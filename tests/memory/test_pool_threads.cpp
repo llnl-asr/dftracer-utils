@@ -12,7 +12,7 @@
 #include <memory/child.h>
 #include <memory/fresh_process.h>
 #include <memory/stopped_at.h>
-#include <memory/unix_process.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <array>
@@ -775,20 +775,25 @@ int reuse_cache(const AttribCache* cache, const Pool& pool) {
 // In a new process, where the only free cache is the one of the thread before.
 TEST_CASE("a thread after one that worked in a task" * doctest::skip()) {
     fresh_process::announce();
-    static PoolHandle pool;
+    // Windows has no fork that could lose a thread.
+#ifndef _WIN32
     static const AttribCache* lost;
+#endif
+    static PoolHandle pool;
     pool = root().child("before");
     {
         HeldBlock held{*pool};
         held.give_back();
         CHECK(reuse_cache(held.cache(), *pool) == 0);
     }
+#ifndef _WIN32
     HeldBlock held{*pool};
     lost = held.cache();
     const int status = memory_test::run_in_child(
         [] { ::_exit(reuse_cache(lost, *pool)); }, 30);
     held.give_back();
     CHECK(memory_test::exit_code(status) == 0);
+#endif
     pool.close();
 }
 

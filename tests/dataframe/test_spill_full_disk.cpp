@@ -35,15 +35,14 @@
 #include <disk_room.h>
 #include <doctest/doctest.h>
 #include <file_faults.h>
+#include <kept_spill_names.h>
 #include <memory/fresh_process.h>
 #include <scoped_env.h>
-#include <signal.h>
 #include <small_files.h>
 #include <spill_folders.h>
-#include <sys/wait.h>
 #include <task_result.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -223,6 +222,7 @@ int fill_disk(const SpillDir& dir, Read&& read) {
 void end_in_a_sort(int signal) {
     // doctest has a handler of its own.
     ::signal(signal, SIG_DFL);
+    const dftu_utils_test::KeptSpillNames names;
     const DataFrame df = input();
     const auto sort =
         [&](LazyFrame plan) -> coro::CoroTask<dstd::Result<Morsels>> {
@@ -337,6 +337,7 @@ TEST_CASE("a step that is dropped half way leaves no file") {
 }
 
 TEST_CASE("the close of a run that fails is the error of each step") {
+    const dftu_utils_test::KeptSpillNames names;
     const DataFrame df = input();
     for (const Step& step : STEPS) {
         INFO("step " << step.name);
@@ -351,6 +352,7 @@ TEST_CASE("the close of a run that fails is the error of each step") {
 }
 
 TEST_CASE("the close of the run of an interval join is its error") {
+    const dftu_utils_test::KeptSpillNames names;
     const DataFrame df = input();
     // Far apart, so the join writes pages for each of them.
     const dstd::Vector<std::int64_t> ts{2000, 4000, 6000};
@@ -418,6 +420,7 @@ TEST_CASE("the spill limit is the error of each step that spills") {
 }
 
 TEST_CASE("the spill limit stops an aggregation run and a copy of runs") {
+    const dftu_utils_test::KeptSpillNames names;
     const std::int64_t values[] = {1, 2, 3};
     const Series keys = Series::flat_i64(values, 3);
     const auto spilled = [&](AggSpiller& to) {
@@ -459,6 +462,7 @@ TEST_CASE("the spill limit stops an aggregation run and a copy of runs") {
 }
 
 TEST_CASE("the runs of an aggregation go on in the next folder") {
+    const dftu_utils_test::KeptSpillNames names;
     constexpr std::int64_t GROUPS = 3'000;
     constexpr std::int64_t RUNS = 5;
     const auto folded = [&](std::int64_t first) {
@@ -630,6 +634,7 @@ TEST_CASE("a result and a run outlive the shutdown") {
     CHECK(dftu_utils_test::list_dir(dir.dir.path()).empty());
 }
 
+#ifndef _WIN32
 TEST_CASE("a forked child leaves the run files of its parent") {
     const SpillDir dir;
     const DataFrame df = input();
@@ -651,6 +656,7 @@ TEST_CASE("a forked child leaves the run files of its parent") {
     writer.reset();
     CHECK_FALSE(dstd::fs::exists(path).value());
 }
+#endif
 
 TEST_CASE("a copy of runs asks for its space part by part") {
     const SpillDir dir;
@@ -685,6 +691,7 @@ TEST_CASE("a copy of runs asks for its space part by part") {
     CHECK(ok(dstd::fs::file_size(to->place(0).part->path)) == 200010);
 }
 
+#ifndef _WIN32
 TEST_CASE("a file size limit is an error and not the end of the process") {
     const DataFrame df = input();
     for (const Step& step : STEPS) {
@@ -713,6 +720,7 @@ TEST_CASE("a file size limit is an error and not the end of the process") {
         CHECK(sorted_rows(ok(run(drain(plan)))) == want);
     }
 }
+#endif
 
 TEST_CASE("interrupted and short writes of a spill change no result") {
     const DataFrame df = input();
@@ -737,12 +745,13 @@ TEST_CASE("child: SIGKILL ends a sort" * doctest::skip()) {
 }
 
 TEST_CASE("the next spill removes the files of a killed process") {
+    const dftu_utils_test::KeptSpillNames names;
     const DataFrame df = input();
     const auto want = sorted_rows({&df, 1});
     for (const bool is_kill : {false, true}) {
         CAPTURE(is_kill);
         const SpillDir dir;
-        const auto child = fresh_process::run(
+        auto child = fresh_process::run(
             is_kill ? "child: SIGKILL ends*" : "child: SIGTERM ends*", 60000);
         REQUIRE(child.announced);
         REQUIRE(WIFSIGNALED(child.status));
@@ -802,42 +811,47 @@ TEST_CASE("a failed part holds only what it wrote while an older one lives") {
     const Series large[] = {Series::flat_i64(values.data(), MANY)};
     const DataFrame df = input();
     const SpillDir dir;
-    auto made = ok(common::SpillFile::create());
-    common::SpillFile& file = *made;
-    spill::PartFile parts(std::move(made));
-    const auto older = ok(parts.append(df.columns));
-    const std::uint64_t live = common::spill_bytes().live;
-    const std::uint64_t size = file.size();
+    const std::uint64_t before = common::spill_bytes().live;
     {
-        const DiskRoom none(0);
-        CHECK_FALSE(parts.append(df.columns).has_value());
+        auto made = ok(common::SpillFile::create());
+        common::SpillFile& file = *made;
+        spill::PartFile parts(std::move(made));
+        const auto older = ok(parts.append(df.columns));
+        const std::uint64_t live = common::spill_bytes().live;
+        const std::uint64_t size = file.size();
+        {
+            const DiskRoom none(0);
+            CHECK_FALSE(parts.append(df.columns).has_value());
+        }
+        // Windows cuts no file that is mapped, so there it keeps what it wrote.
+        CHECK(common::spill_bytes().live - live ==
+              ok(file.place(0).part->file.size()) - size);
+#ifndef _WIN32
+        CHECK(common::spill_bytes().live == live);
+#endif
+        CHECK(file.size() == size);
+        {
+            // It takes each write and cannot be mapped to read.
+            auto closed =
+                ok(dstd::File::open(dir.dir.path() / "write_only",
+                                    {.access = dstd::Access::Write,
+                                     .creation = dstd::Creation::AlwaysNew}));
+            auto& used = const_cast<dstd::File&>(file.place(0).part->file);
+            std::swap(used, closed);
+            const auto failed = parts.append(large);
+            std::swap(used, closed);
+            REQUIRE_FALSE(failed.has_value());
+            CHECK(dstd::StringView(failed.error().message())
+                      .find("map a file in") != dstd::StringView::npos);
+        }
+        CHECK(file.size() - size >= MANY * sizeof(std::int64_t));
+        CHECK(common::spill_bytes().live - live == file.size() - size);
+        const auto newer = ok(parts.append(large));
+        CHECK(newer[0].data<std::int64_t>()[MANY - 1] == 7);
+        for (std::int64_t i = 0; i < ROWS; ++i)
+            REQUIRE(older[5].string_at(i) == df.columns[5].string_at(i));
     }
-    CHECK(common::spill_bytes().live == live);
-    CHECK(file.size() == size);
-    {
-        // It takes each write and cannot be mapped to read.
-        auto closed =
-            ok(dstd::File::open(dir.dir.path() / "write_only",
-                                {.access = dstd::Access::Write,
-                                 .creation = dstd::Creation::AlwaysNew}));
-        const dstd::NativeHandle fd = file.place(0).part->file.native_handle();
-        const int saved = ::dup(fd);
-        REQUIRE(saved >= 0);
-        REQUIRE(::dup2(closed.native_handle(), fd) == fd);
-        const auto failed = parts.append(large);
-        REQUIRE(::dup2(saved, fd) == fd);
-        ::close(saved);
-        REQUIRE_FALSE(failed.has_value());
-        CHECK(
-            dstd::StringView(failed.error().message()).find("map a file in") !=
-            dstd::StringView::npos);
-    }
-    CHECK(file.size() - size >= MANY * sizeof(std::int64_t));
-    CHECK(common::spill_bytes().live - live == file.size() - size);
-    const auto newer = ok(parts.append(large));
-    CHECK(newer[0].data<std::int64_t>()[MANY - 1] == 7);
-    for (std::int64_t i = 0; i < ROWS; ++i)
-        REQUIRE(older[5].string_at(i) == df.columns[5].string_at(i));
+    CHECK(common::spill_bytes().live == before);
 }
 
 TEST_CASE("a collect goes on in the next folder and keeps what it needs") {
@@ -899,6 +913,7 @@ TEST_CASE("a failed write names the directory of its file after a change") {
 }
 
 TEST_CASE("files emptied by something else never lose rows without an error") {
+    const dftu_utils_test::KeptSpillNames names;
     const DataFrame df = input();
     for (const Step& step : STEPS) {
         INFO("step " << step.name);

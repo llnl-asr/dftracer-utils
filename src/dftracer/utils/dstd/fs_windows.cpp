@@ -96,19 +96,28 @@ Expected<bool, Error> rename_path(PathView from, PathView to, bool replace) {
     return Unexpected(windows_error(error, from.str(), to.str()));
 }
 
-/// Calls @p write(done, left) until all of @p data is written.
+/// Calls @p write(done, left) until all of @p data is written, then closes
+/// @p file, because a network disk can report a full disk only there.
 template <class Write>
-Expected<void, Error> write_all(StringView data, PathView path, Write write) {
+Expected<void, Error> write_all(File& file, StringView data, PathView path,
+                                Write write) {
+    const auto failed = [&](const Error& error) {
+        return Unexpected(
+            Error(error.condition(),
+                  internal::make_message(path.str(), {}, error.message())));
+    };
     const ByteView all(reinterpret_cast<const std::byte*>(data.data()),
                        data.size());
     std::size_t done = 0;
     while (done < all.size()) {
         auto wrote = write(done, all.subspan(done));
-        if (!wrote) return Unexpected(wrote.error());
+        if (!wrote) return failed(wrote.error());
         if (*wrote == 0)
             return Unexpected(windows_error(ERROR_WRITE_FAULT, path.str()));
         done += *wrote;
     }
+    if (const auto closed = file.close(); !closed)
+        return failed(closed.error());
     return {};
 }
 
@@ -356,7 +365,7 @@ Expected<void, Error> write_file(PathView path, StringView data) {
     auto file = File::open(
         path, {.access = Access::Write, .creation = Creation::AlwaysNew});
     if (!file) return Unexpected(file.error());
-    return write_all(data, path, [&](std::uint64_t done, ByteView left) {
+    return write_all(*file, data, path, [&](std::uint64_t done, ByteView left) {
         return file->write_at(done, left);
     });
 }
@@ -365,7 +374,7 @@ Expected<void, Error> append_file(PathView path, StringView data) {
     auto file = File::open(
         path, {.access = Access::Append, .creation = Creation::IfNeeded});
     if (!file) return Unexpected(file.error());
-    return write_all(data, path, [&](std::uint64_t, ByteView left) {
+    return write_all(*file, data, path, [&](std::uint64_t, ByteView left) {
         return file->append(left);
     });
 }

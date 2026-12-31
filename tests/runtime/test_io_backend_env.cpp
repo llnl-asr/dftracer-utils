@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/runtime/io/io_backend.h>
 #include <dftracer/utils/runtime/io/io_backend_factory.h>
@@ -18,6 +19,13 @@ using namespace dftracer::utils;
 namespace {
 
 constexpr const char* BACKEND_ENV = "DFTRACER_UTILS_IO_BACKEND";
+#ifdef _WIN32
+constexpr dstd::CStringView OTHER_BACKEND = "iocp";
+constexpr dstd::StringView FOREIGN_BACKEND = "threadpool";
+#else
+constexpr dstd::CStringView OTHER_BACKEND = "threadpool";
+constexpr dstd::StringView FOREIGN_BACKEND = "iocp";
+#endif
 
 fresh_process::Result run_with(dstd::CStringView value,
                                dstd::StringView test_case) {
@@ -54,15 +62,16 @@ TEST_CASE("child: start with a bogus backend" * doctest::skip()) {
 
 TEST_CASE("child: a runtime with a bogus backend ends the process" *
           doctest::skip()) {
-    fresh_process::announce();
+    fresh_process::announce_abort();
     Runtime runtime(2);
     std::fprintf(stderr, "started\n");
 }
 
-TEST_CASE("the env var forces the thread pool") {
-    auto result = run_with("threadpool", "child: report the backend");
+TEST_CASE("the env var forces the backend that is not the first choice") {
+    auto result = run_with(OTHER_BACKEND, "child: report the backend");
     CHECK(result.ok());
-    CHECK(result.output.find("backend=threadpool\n") != dstd::String::npos);
+    CHECK(result.output.find(dstd::fmt<"backend={}\n">(OTHER_BACKEND)) !=
+          dstd::String::npos);
 }
 
 TEST_CASE("an unknown backend fails to start") {
@@ -72,13 +81,20 @@ TEST_CASE("an unknown backend fails to start") {
     CHECK(result.output.find("start failed: ") != dstd::String::npos);
     CHECK(result.output.find(BACKEND_ENV) != dstd::String::npos);
     CHECK(result.output.find("'bogus_backend'") != dstd::String::npos);
-    CHECK(result.output.find("threadpool") != dstd::String::npos);
-    CHECK(result.output.find("iocp") == dstd::String::npos);
+    CHECK(result.output.find(OTHER_BACKEND) != dstd::String::npos);
+    CHECK(result.output.find(FOREIGN_BACKEND) == dstd::String::npos);
 }
 
 TEST_CASE("a backend of another system is refused") {
     using runtime::io::IoBackendType;
-    for (const auto type : {IoBackendType::IoRing, IoBackendType::Iocp})
+#ifdef _WIN32
+    constexpr IoBackendType FOREIGN[] = {IoBackendType::IoUring,
+                                         IoBackendType::EpollThreadpool};
+#else
+    constexpr IoBackendType FOREIGN[] = {IoBackendType::IoRing,
+                                         IoBackendType::Iocp};
+#endif
+    for (const auto type : FOREIGN)
         CHECK_FALSE(runtime::io::make_io_backend(1, type).has_value());
 }
 

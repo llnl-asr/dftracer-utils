@@ -2,8 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/domains/server/cancel.h>
 #include <doctest/doctest.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#include <sockets.h>
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::domains::server;
@@ -70,34 +69,27 @@ TEST_SUITE("CancelToken") {
     }
 
     TEST_CASE("token detects peer disconnect via socket probe") {
-        int fds[2];
-        REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        dftu_utils_test::SocketPair ends;
 
         CancelRegistry reg;
-        auto t = reg.create("d", fds[0]);
+        auto t = reg.create("d", ends.server.get());
         CHECK_FALSE(t.cancelled());  // peer still connected
 
-        ::close(fds[1]);             // client goes away
+        ends.client.reset();         // client goes away
 
         // The probe is throttled to every 16th check; poll a few dozen times.
         bool detected = false;
         for (int i = 0; i < 64 && !detected; ++i) detected = t.cancelled();
         CHECK(detected);
-
-        ::close(fds[0]);
     }
 
     TEST_CASE("connected peer with no data is not cancelled") {
-        int fds[2];
-        REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        dftu_utils_test::SocketPair ends;
 
         CancelRegistry reg;
-        auto t = reg.create("d", fds[0]);
+        auto t = reg.create("d", ends.server.get());
         bool any = false;
         for (int i = 0; i < 64; ++i) any = any || t.cancelled();
         CHECK_FALSE(any);
-
-        ::close(fds[0]);
-        ::close(fds[1]);
     }
 }

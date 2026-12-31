@@ -4,6 +4,7 @@
 // DFTRACER_UTILS_ELASTIC decides the mode of a new runtime. The observable is
 // the live worker count.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <child_process.h>
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/common/platform_compat.h>
@@ -13,8 +14,7 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <scoped_env.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <chrono>
 #include <cstdlib>
@@ -52,18 +52,14 @@ bool settles_at(std::size_t want) {
     return true;
 }
 
-// In a fork child, which makes its own runtime: the live workers of the first
+// In a child, which makes its own runtime: the live workers of the first
 // configure under `env`, as the exit status.
 std::size_t first_runtime_workers(dstd::CStringView env) {
-    const pid_t child = ::fork();
-    REQUIRE(child >= 0);
-    if (child == 0) {
+    int status = dftu_utils_test::status_in_child([&] {
         const dftu_utils_test::ScopedEnv set("DFTRACER_UTILS_ELASTIC", env);
         configure_default_runtime({.threads = THREADS});
-        ::_exit(static_cast<int>(live_workers()));
-    }
-    int status = 0;
-    REQUIRE(::waitpid(child, &status, 0) == child);
+        return static_cast<int>(live_workers());
+    });
     REQUIRE(WIFEXITED(status));
     return static_cast<std::size_t>(WEXITSTATUS(status));
 }

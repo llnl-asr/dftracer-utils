@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/common/constants.h>
+#include <dftracer/utils/common/env.h>
 #include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/coro/run_loop.h>
 #include <dftracer/utils/dstd/byte_view.h>
@@ -31,13 +32,13 @@
 #include <file_faults.h>
 #include <memory/fallible_full.h>
 #include <memory/fresh_process.h>
+#include <scoped_env.h>
 #include <short_writes.h>
 #include <small_files.h>
 #include <store/test_support.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <atomic>
 #include <chrono>
@@ -201,6 +202,13 @@ void write_one_without_markers(const dftu_utils_test::ScopedTestDir& dir) {
                 dstd::fs::remove(dstd::PathView(dir.file(name))).has_value());
         }
     }
+}
+
+constexpr const char* CHILD_STORE_ENV = "DFTU_TEST_STORE";
+
+void commit_in_child(const dftu_utils_test::ScopedTestDir& dir) {
+    const dftu_utils_test::ScopedEnv root(CHILD_STORE_ENV, dir.path());
+    REQUIRE(fresh_process::run("child: one commit to the store", 60000).ok());
 }
 
 }  // namespace
@@ -973,11 +981,10 @@ TEST_SUITE("store api") {
         };
 
         int full_count = 0;
-        for (rlim_t room = 4;; room *= 2) {
+        for (std::uint64_t room = 4;; room *= 2) {
             CAPTURE(room);
-            REQUIRE(room < rlim_t{1} << 32);
-            const ScopeKey scope =
-                scope_of(dstd::fmt<"/traces/{}.pfw">(std::uint64_t{room}));
+            REQUIRE(room < std::uint64_t{1} << 32);
+            const ScopeKey scope = scope_of(dstd::fmt<"/traces/{}.pfw">(room));
             const auto done = [&] {
                 const dftu_utils_test::SmallFiles guard(room);
                 return write(scope);
@@ -996,7 +1003,7 @@ TEST_SUITE("store api") {
             // The commit may be whole when only the close failed.
             if (done || !got.empty()) CHECK((got == rows));
             const ScopeKey next = scope_of("/traces/next.pfw");
-            const dstd::String value = dstd::fmt<"{}">(std::uint64_t{room});
+            const dstd::String value = dstd::fmt<"{}">(room);
             put_all(store, ns, next, {{"k", value}});
             REQUIRE(run(store.close()).has_value());
             check_get(store, ns, next, "k", value);
@@ -1222,6 +1229,22 @@ TEST_SUITE("store api") {
         }
     }
 
+    // The store of the parent is in CHILD_STORE_ENV.
+    TEST_CASE("child: one commit to the store" * doctest::skip()) {
+        fresh_process::announce();
+        const auto root = common::Env::get<dstd::StringView>(CHILD_STORE_ENV);
+        REQUIRE(root.has_value());
+        auto opened = Store::open(dstd::PathView(*root));
+        REQUIRE(opened.has_value());
+        CHECK(opened->is_current());
+        auto added = opened->ns(spec_of("dftu.test.marker"));
+        REQUIRE(added.has_value());
+        Batch batch = opened->batch(*added, scope_of("/child"));
+        batch.put(view_of("k"), view_of("child"));
+        CHECK(run(opened->commit(std::move(batch))));
+        CHECK(run(opened->close()));
+    }
+
     TEST_CASE("a store has one marker, shared by every process that opens it") {
         dftu_utils_test::ScopedTestDir dir("store_api_marker_shared");
         Store first = open_store(dir);
@@ -1230,32 +1253,7 @@ TEST_SUITE("store api") {
         REQUIRE(id.size() == 16);
         CHECK(count_suffix(names_in(dir), ".mark") == 1);
 
-        const pid_t pid = ::fork();
-        REQUIRE(pid >= 0);
-        if (pid == 0) {
-            ::alarm(60);
-            auto opened = Store::open(dstd::StringView(
-                dir.path().str().data(), dir.path().str().size()));
-            if (!opened || !opened->is_current())
-                dftu_utils_test::exit_forked_child(1);
-            const Namespace ns = [&] {
-                auto added = opened->ns(spec_of("dftu.test.marker"));
-                return added.has_value() ? *added : Namespace{};
-            }();
-            Batch batch = opened->batch(ns, scope_of("/child"));
-            batch.put(view_of("k"), view_of("child"));
-            if (!run(opened->commit(std::move(batch))))
-                dftu_utils_test::exit_forked_child(2);
-            if (!run(opened->close())) dftu_utils_test::exit_forked_child(3);
-            auto text =
-                dstd::fs::read_file(dstd::PathView(dir.file("store.id")));
-            if (!text || *text != id) dftu_utils_test::exit_forked_child(4);
-            dftu_utils_test::exit_forked_child(0);
-        }
-        int status = 0;
-        REQUIRE(::waitpid(pid, &status, 0) == pid);
-        REQUIRE(WIFEXITED(status));
-        CHECK(WEXITSTATUS(status) == 0);
+        commit_in_child(dir);
         CHECK(store_id_of(dir) == id);
         CHECK(count_suffix(names_in(dir), ".mark") == 1);
         CHECK(first.is_current());
@@ -1382,27 +1380,7 @@ TEST_SUITE("store api") {
         REQUIRE(reader.snapshot().has_value());
         CHECK(count_suffix(names_in(dir), ".mark") == 0);
 
-        const pid_t pid = ::fork();
-        REQUIRE(pid >= 0);
-        if (pid == 0) {
-            ::alarm(60);
-            auto writer = Store::open(dstd::StringView(
-                dir.path().str().data(), dir.path().str().size()));
-            if (!writer) dftu_utils_test::exit_forked_child(1);
-            const Namespace ns = [&] {
-                auto added = writer->ns(spec_of("dftu.test.marker"));
-                return added.has_value() ? *added : Namespace{};
-            }();
-            Batch batch = writer->batch(ns, scope_of("/child"));
-            batch.put(view_of("k"), view_of("child"));
-            if (!run(writer->commit(std::move(batch))))
-                dftu_utils_test::exit_forked_child(2);
-            dftu_utils_test::exit_forked_child(run(writer->close()) ? 0 : 3);
-        }
-        int status = 0;
-        REQUIRE(::waitpid(pid, &status, 0) == pid);
-        REQUIRE(WIFEXITED(status));
-        REQUIRE(WEXITSTATUS(status) == 0);
+        commit_in_child(dir);
         const dstd::String id = store_id_of(dir);
 
         // The reader sees the new data file, opens a snapshot again, and takes
@@ -1415,6 +1393,7 @@ TEST_SUITE("store api") {
         CHECK(count_suffix(names_in(dir), ".mark") == 1);
     }
 
+#ifndef _WIN32
     TEST_CASE("a copy of the directory put in its place is not current") {
         dftu_utils_test::ScopedTestDir dir("store_api_copied_root");
         dftu_utils_test::ScopedTestDir aside("store_api_copied_aside");
@@ -1446,6 +1425,7 @@ TEST_SUITE("store api") {
         Store again = open_store(dir);
         CHECK(again.is_current());
     }
+#endif
 
     TEST_CASE("a reader reads an invalid store.id once") {
         dftu_utils_test::ScopedTestDir dir("store_api_marker_junk");

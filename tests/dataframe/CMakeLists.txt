@@ -80,7 +80,7 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
 
   add_executable(${target_name} ${test_file})
   target_include_directories(${target_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
-  target_link_libraries(${target_name} PRIVATE doctest::doctest dftracer_utils testing_utilities)
+  target_link_libraries(${target_name} PRIVATE doctest::doctest ${DFTU_TEST_LIBRARY} testing_utilities)
   # Some tests include internal SIMD kernel headers (e.g. kernels/sort.h ->
   # hwy/contrib/sort/vqsort.h). The dataframe library links Highway PRIVATE, so
   # its include dir is not propagated to consumers; bring it in for the tests
@@ -353,6 +353,11 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
     set_tests_properties(dataframe/${bin_exec} PROPERTIES RUN_SERIAL TRUE)
   endif()
 endforeach()
+if(WIN32) # It looks for each function of the C ABI in the DLL.
+  target_compile_definitions(
+    dataframe_test_op_parity PRIVATE
+    DFTU_TEST_ENGINE_DLL="$<TARGET_FILE:dftracer_utils::shared>")
+endif()
 
 # ##############################################################################
 # DFTU_SCALAR_* C macros (guarded #ifndef __cplusplus in c_api.h; needs a C TU)
@@ -360,7 +365,15 @@ endforeach()
 
 add_executable(dataframe_test_scalar_macros_c test_scalar_macros_c.c)
 target_include_directories(dataframe_test_scalar_macros_c PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
-target_link_libraries(dataframe_test_scalar_macros_c PRIVATE dftracer_utils)
+target_link_libraries(dataframe_test_scalar_macros_c PRIVATE ${DFTU_TEST_LIBRARY})
 target_set_warnings(dataframe_test_scalar_macros_c)
 set_target_properties(dataframe_test_scalar_macros_c PROPERTIES OUTPUT_NAME test_scalar_macros_c)
 add_test(NAME dataframe/test_scalar_macros_c COMMAND dataframe_test_scalar_macros_c)
+
+# Windows has no zone files.
+if(WIN32)
+  get_directory_property(dataframe_tests TESTS)
+  set_property(
+    TEST ${dataframe_tests} APPEND
+    PROPERTY ENVIRONMENT "DFTRACER_UTILS_TZDIR=${CMAKE_CURRENT_SOURCE_DIR}/data/tz")
+endif()

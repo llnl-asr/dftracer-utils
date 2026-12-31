@@ -37,9 +37,9 @@ inline void check_cell(const ColumnMatch& m, const Series& g,
             CHECK(g.data<double>()[got_row] == w.data<double>()[want_row]);
             break;
         case Cmp::Near: {
-            doctest::Approx near(w.data<double>()[want_row]);
-            if (m.epsilon > 0.0) near.epsilon(m.epsilon);
-            CHECK(g.data<double>()[got_row] == near);
+            doctest::Approx want(w.data<double>()[want_row]);
+            if (m.epsilon > 0.0) want.epsilon(m.epsilon);
+            CHECK(g.data<double>()[got_row] == want);
             break;
         }
         case Cmp::Text:

@@ -77,7 +77,10 @@ dstd::Path write_trace(dftu_utils_test::TestEnvironment& env,
     const dstd::String lines = dftu_seed_test::trace_text(events);
     dstd::fs::write_file(pfw, lines).discard();
     const dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
-    dftu_utils_test::compress_file_to_gzip(pfw.str(), gz);
+    // Windows cuts no file that a reader has mapped.
+    const dstd::Path fresh = dftu_utils_test::with_suffix(gz, ".new");
+    REQUIRE(dftu_utils_test::compress_file_to_gzip(pfw.str(), fresh));
+    REQUIRE(dstd::fs::rename(fresh, gz).has_value());
     dstd::fs::remove(pfw).discard();
     return gz;
 }

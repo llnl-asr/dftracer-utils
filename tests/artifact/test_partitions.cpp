@@ -17,18 +17,21 @@ using artifact::TableOptions;
 using artifact::Writer;
 using artifact::detail::IoStep;
 
-// First, because a child of a process with the threads of a runtime can hang.
+constexpr std::uint64_t WRITERS = 8;
+
+TEST_CASE("child: saves one partition" * doctest::skip()) {
+    const dstd::Path path = child_path();
+    const auto n = static_cast<std::uint64_t>(child_number());
+    require_ok(
+        save_part(path, rows_of(n, n % 2 == 0 ? SMALL : LARGE), n, WRITERS),
+        "save_part");
+}
+
 TEST_CASE("processes that each save a partition of a new file") {
     ScopedTestDir dir("artifact_part_processes");
     const dstd::Path path = dir.file("a.dfa");
-    constexpr std::uint64_t COUNT = 8;
-    dstd::Vector<pid_t> children;
-    for (std::uint64_t n = 0; n < COUNT; ++n)
-        children.push_back(start_child([&] {
-            const DataFrame frame = rows_of(n, n % 2 == 0 ? SMALL : LARGE);
-            return save_part(path, frame, n, COUNT) ? 0 : 1;
-        }));
-    for (const pid_t child : children) CHECK(code_of(child) == 0);
+    constexpr std::uint64_t COUNT = WRITERS;
+    run_children("child: saves one partition", path, COUNT);
     dstd::Vector<DataFrame> want;
     for (std::uint64_t n = 0; n < COUNT; ++n)
         want.push_back(rows_of(n, n % 2 == 0 ? SMALL : LARGE));

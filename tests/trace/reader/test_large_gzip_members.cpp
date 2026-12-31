@@ -12,10 +12,9 @@
 #include <dftracer/utils/trace/index/gzip/gzip_indexer.h>
 #include <dftracer/utils/trace/reader/internal/inflater.h>
 #include <doctest/doctest.h>
-#include <fcntl.h>
 #include <testing_runtime.h>
 #include <trace/gzip_member_helpers.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -54,7 +53,7 @@ dstd::String read_members(dstd::PathView path) {
     auto fd_file = dstd::File::open(path, {});
     REQUIRE(fd_file);
     const dstd::NativeHandle fd = fd_file->native_handle();
-    const auto size = static_cast<std::uint64_t>(::lseek(fd, 0, SEEK_END));
+    const auto size = dftu_utils_test::ok(fd_file->size());
     dstd::String out;
     dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
         auto gen = fileio::compress::decode_gzip_members(fd, size);

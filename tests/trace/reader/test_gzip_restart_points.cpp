@@ -18,7 +18,7 @@
 #include <testing_runtime.h>
 #include <testing_utilities.h>
 #include <trace/gzip_member_helpers.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <cstdint>

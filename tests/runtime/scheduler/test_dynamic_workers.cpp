@@ -15,6 +15,7 @@
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/heap_page.h>
 #include <dftracer/utils/memory/heap_system.h>
+#include <dftracer/utils/memory/os_thread.h>
 #include <dftracer/utils/memory/settings.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/runtime/scheduler/thread_pool_executor.h>
@@ -381,6 +382,7 @@ TEST_SUITE("DynamicWorkers") {
             exec->retire_worker();
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        memory::detail::collect_ended_threads();
         const std::size_t idle = memory::detail::page_idle_backed();
         for (auto& k : kept)
             for (void* b : k) memory::detail::page_deallocate(b, HALF_RUN);

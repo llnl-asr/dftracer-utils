@@ -21,7 +21,7 @@
 #include <sys/stat.h>
 #include <task_result.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <algorithm>
 
@@ -52,7 +52,7 @@ dstd::Vector<dstd::String> names_below(const dstd::Path& root,
     for (const FoundFile& file : files) {
         dstd::StringView text = file.path.str();
         text.remove_prefix(root.str().size() + 1);
-        names.push_back(dstd::String(text));
+        names.push_back(dftu_utils_test::with_slashes(text));
     }
     return names;
 }
@@ -189,9 +189,11 @@ TEST_CASE("find_all - symlinks") {
     write_file_at(real_file, "12345");
     write_file_at(real_dir / "inside.txt", "x");
     REQUIRE(dstd::fs::create_directories(root).has_value());
-    REQUIRE(::symlink(real_file.c_str(), (root / "to_file").c_str()) == 0);
-    REQUIRE(::symlink(real_dir.c_str(), (root / "to_dir").c_str()) == 0);
-    REQUIRE(::symlink("/does/not/exist", (root / "dangling").c_str()) == 0);
+    if (!dftu_utils_test::has_symlink(real_file, root / "to_file")) return;
+    if (!dftu_utils_test::has_symlink(real_dir, root / "to_dir")) return;
+    if (!dftu_utils_test::has_symlink(dstd::PathView("/does/not/exist"),
+                                      root / "dangling"))
+        return;
 
     for (const bool with_stat : {true, false}) {
         dstd::Vector<FoundFile> files;
@@ -270,6 +272,7 @@ TEST_CASE("find_all - many folders that fail give the first error") {
     CHECK(has_failed);
 }
 
+#ifndef _WIN32
 TEST_CASE("find_all - a folder is never left out for lack of open files") {
     dftu_utils_test::ScopedTestDir dir("dftu_test_runtime_fs");
     const dstd::Path root = make_tree(dir);
@@ -286,6 +289,7 @@ TEST_CASE("find_all - a folder is never left out for lack of open files") {
     CHECK(dstd::StringView(failure->c_str()).find(root.str()) !=
           dstd::StringView::npos);
 }
+#endif
 
 TEST_CASE("find - a stream gives each file once and can be dropped") {
     dftu_utils_test::ScopedTestDir dir("dftu_test_runtime_fs");
@@ -320,7 +324,7 @@ TEST_CASE("walk - reports folders and symlinks without entering a link") {
     const dstd::Path root = make_tree(dir);
     const dstd::Path outside = dir.path() / "outside";
     write_file_at(outside / "hidden.txt", "x");
-    REQUIRE(::symlink(outside.c_str(), (root / "link").c_str()) == 0);
+    if (!dftu_utils_test::has_symlink(outside, root / "link")) return;
 
     dstd::Vector<dstd::String> names;
     dstd::Vector<FileKind> kinds;
@@ -334,7 +338,7 @@ TEST_CASE("walk - reports folders and symlinks without entering a link") {
             REQUIRE(item->has_value());
             dstd::StringView text = (*item)->path.str();
             text.remove_prefix(root.str().size() + 1);
-            names.push_back(dstd::String(text));
+            names.push_back(dftu_utils_test::with_slashes(text));
             kinds.push_back((*item)->kind);
         }
     });

@@ -24,6 +24,7 @@
 #include <dftracer/utils/dataframe/udaf.h>
 #include <dftracer/utils/dataframe/udaf_adapter.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
@@ -32,6 +33,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <doctest/doctest.h>
+#include <kept_spill_names.h>
 #include <spill_folders.h>
 
 #include <algorithm>
@@ -921,9 +923,9 @@ TEST_CASE("the last rows of a column with no slice ask for their own room") {
     constexpr std::int64_t ROWS = 65'536;
     const DataFrame plain = numbers(ROWS, 100);
     // Far apart, so that their range does not bound the groups.
-    dstd::Vector<std::int64_t> far(static_cast<std::size_t>(ROWS));
+    dstd::Vector<std::int64_t> shifted(static_cast<std::size_t>(ROWS));
     for (std::int64_t r = 0; r < ROWS; ++r)
-        far[static_cast<std::size_t>(r)] = (r * 7919 % 100) << 40;
+        shifted[static_cast<std::size_t>(r)] = (r * 7919 % 100) << 40;
     dstd::Vector<std::int64_t> every(static_cast<std::size_t>(ROWS));
     std::iota(every.begin(), every.end(), 0);
     const Series flat = lists(ROWS, 1);
@@ -934,7 +936,7 @@ TEST_CASE("the last rows of a column with no slice ask for their own room") {
     const SpillDir dir;
     for (const Series* l : {&flat, &picked}) {
         const DataFrame in = test_types::frame(
-            {"k", "v", "l"}, Series::flat_i64(far.data(), ROWS),
+            {"k", "v", "l"}, Series::flat_i64(shifted.data(), ROWS),
             plain.columns[1].share(), l->share());
         CAPTURE(l == &flat);
         const DataFrame want = answer(in, aggs);
@@ -1160,7 +1162,8 @@ TEST_CASE("the merge of states with new groups has its room") {
             agg(Agg::Skew, dstd::fmt<"v{}">(c), dstd::fmt<"s{}">(c)));
     const DataFrame few = wide(numbers(ROWS, 100));
     constexpr std::size_t BUDGET = 40 * MIB;
-    for (const std::int64_t groups : {10000, 16000}) {
+    // Both almost fill arrays that double and arrays that grow by half.
+    for (const std::int64_t groups : {10000, 12000}) {
         CAPTURE(groups);
         const DataFrame many = wide(numbers(2 * ROWS, groups));
         Fed run(few, aggs, BUDGET);
@@ -1210,6 +1213,7 @@ TEST_CASE("a fold that fails leaves none of its states") {
 TEST_CASE("groups that cannot be read back leave none of their states") {
     const DataFrame in = numbers(100'000, 100'000);
     const SpillDir dir;
+    const dftu_utils_test::KeptSpillNames names;
     Fed run(in, sums(), 32 * MIB);
     for (const std::int64_t at : {0, 50'000}) {
         ok(run.give_all(in.slice(at, 50'000), 50'000));
@@ -1261,8 +1265,12 @@ TEST_CASE("a spill goes to the second folder when the first one is full") {
         CHECK(folders.first.refused.load() > 0);
         CHECK(folders.second.writes.load() > 0);
     }
+    const SpillDir dir;
+    // A file stands where the folder should be.
+    const dstd::Path taken = dir.dir.path() / "taken";
+    ok(dstd::fs::write_file(taken, "x"));
     const dftu_utils_test::ScopedEnv none("DFTRACER_UTILS_SPILL_DIR",
-                                          "/dev/null/no-folder");
+                                          (taken / "no-folder").c_str());
     const auto got = collected(plan, 65536);
     REQUIRE_FALSE(got.has_value());
     CHECK(dstd::StringView(got.error().c_str()).find("no-folder") !=

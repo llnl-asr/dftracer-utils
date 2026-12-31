@@ -8,10 +8,16 @@
 #endif
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dataframe/op.h>
+#include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/string.h>
-#include <dlfcn.h>
 #include <doctest/doctest.h>
+
+#ifdef _WIN32
+#include <dftracer/utils/dstd/shared_library.h>
+#else
+#include <dlfcn.h>
+#endif
 
 #include <cstdint>
 #include <initializer_list>
@@ -20,6 +26,16 @@ using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
 
 namespace {
+
+bool is_exported(dstd::CStringView name) {
+#ifdef _WIN32
+    static const auto library = dstd::SharedLibrary::open(DFTU_TEST_ENGINE_DLL);
+    REQUIRE(library.has_value());
+    return library->symbol(name.c_str()) != nullptr;
+#else
+    return ::dlsym(RTLD_DEFAULT, name.c_str()) != nullptr;
+#endif
+}
 
 dstd::Set<dstd::String> series_def_names() {
     dstd::Set<dstd::String> names;
@@ -170,7 +186,7 @@ TEST_SUITE("op_parity") {
     TEST_CASE("every .def row's function is an exported C ABI symbol") {
         dstd::Set<dstd::String> hidden;
         for (const auto& fn : def_fn_symbols()) {
-            if (dlsym(RTLD_DEFAULT, fn.c_str()) == nullptr) hidden.insert(fn);
+            if (!is_exported(fn)) hidden.insert(fn);
         }
         INFO(def_fn_symbols().size() << " .def functions checked");
         if (!hidden.empty()) {

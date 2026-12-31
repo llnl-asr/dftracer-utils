@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <child_process.h>
+#include <dftracer/utils/common/env.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/file.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
@@ -11,9 +14,9 @@
 #include <dftracer/utils/store/store_id.h>
 #include <doctest/doctest.h>
 #include <file_faults.h>
-#include <sys/wait.h>
+#include <scoped_env.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <atomic>
 #include <cstdint>
@@ -233,48 +236,45 @@ TEST_CASE("a repair that cannot be written keeps the old store.id") {
 }
 #endif
 
+constexpr const char* ROOT_ENV = "DFTU_TEST_ROOT";
+constexpr const char* NUMBERS_ENV = "DFTU_TEST_NUMBERS";
+constexpr int CHILDREN = 2;
+
+TEST_CASE("child: one id of a new store" * doctest::skip()) {
+    fresh_process::announce();
+    const dstd::Path root{common::Env::get<dstd::StringView>(ROOT_ENV).value()};
+    const dstd::PathView numbers(
+        common::Env::get<dstd::StringView>(NUMBERS_ENV).value());
+    const int child = dftu_utils_test::take_number(numbers);
+    REQUIRE(dftu_utils_test::wait_for_number(numbers, CHILDREN - 1));
+    const std::uint64_t id = ensure_id(root);
+    REQUIRE(id != 0);
+    CHECK(dstd::fs::write_file(numbers / dstd::fmt<"said{}">(child),
+                               marker_file_name(id))
+              .has_value());
+}
+
 TEST_CASE("processes and threads that make one store at once agree") {
     for (int round = 0; round < 5; ++round) {
         dftu_utils_test::ScopedTestDir dir("store_id_processes");
-        constexpr int CHILDREN = 2;
-        pid_t children[CHILDREN];
-        for (int c = 0; c < CHILDREN; ++c) {
-            children[c] = ::fork();
-            REQUIRE(children[c] >= 0);
-            if (children[c] == 0) {
-                ::alarm(60);
-                const std::uint64_t id = ensure_id(dir.path());
-                const dstd::Path out =
-                    dir.file(dstd::String("child") + dstd::to_string(c));
-                if (id == 0 || !dstd::fs::write_file(dstd::PathView(out),
-                                                     marker_file_name(id))
-                                    .has_value()) {
-                    ::_exit(1);
-                }
-                ::_exit(0);
-            }
-        }
+        dftu_utils_test::ScopedTestDir numbers("store_id_numbers");
+        const dftu_utils_test::ScopedEnv in_root(ROOT_ENV, dir.path());
+        const dftu_utils_test::ScopedEnv in_numbers(NUMBERS_ENV,
+                                                    numbers.path());
+        dftu_utils_test::ChildProcesses children("child: one id of a new store",
+                                                 CHILDREN, 60000);
+        REQUIRE(dftu_utils_test::wait_for_number(numbers.path(), CHILDREN - 1));
         const auto ids = race_in_threads(dir.path());
-        for (const pid_t child : children) {
-            int status = 0;
-            REQUIRE(::waitpid(child, &status, 0) == child);
-            REQUIRE(WIFEXITED(status));
-            CHECK(WEXITSTATUS(status) == 0);
-        }
+        children.join();
         REQUIRE(ids[0] != 0);
         for (const std::uint64_t id : ids) CHECK(id == ids[0]);
         for (int c = 0; c < CHILDREN; ++c) {
-            auto said = dstd::fs::read_file(dstd::PathView(
-                dir.file(dstd::String("child") + dstd::to_string(c))));
+            auto said =
+                dstd::fs::read_file(numbers.file(dstd::fmt<"said{}">(c)));
             REQUIRE(said.has_value());
             CHECK(*said == marker_file_name(ids[0]));
         }
-        // The children's note files are the only extras.
-        std::size_t marks = 0;
-        for (const dstd::String& name : names_in(dir.path())) {
-            marks += dstd::PathView(name).extension() == ".mark";
-        }
-        CHECK(marks == 1);
+        check_one_store(dir.path(), ids[0]);
     }
 }
 

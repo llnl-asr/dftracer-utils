@@ -9,7 +9,7 @@
 #include <dftracer/utils/dstd/os_windows.h>
 #include <direct.h>
 #else
-#include <unistd.h>
+#include <unix_process.h>
 #endif
 
 namespace dftu_utils_test {

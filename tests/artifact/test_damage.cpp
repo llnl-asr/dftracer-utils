@@ -64,8 +64,8 @@ class Damage {
     ScopedTestDir dir_{"artifact_damage"};
 };
 
-const DataType INT32 = dataframe::scalar(TypeId::Int32);
-const DataType INT64 = dataframe::scalar(TypeId::Int64);
+const DataType INT32_TYPE = dataframe::scalar(TypeId::Int32);
+const DataType INT64_TYPE = dataframe::scalar(TypeId::Int64);
 const DataType TEXT = dataframe::scalar(TypeId::String);
 
 dstd::Result<artifact::detail::Directory> parse_directory(
@@ -80,7 +80,7 @@ dstd::Result<artifact::detail::Directory> parse_directory(
 /// A directory of @p count columns that share one name of @p size bytes.
 Bytes shared_name(std::size_t count, std::size_t size) {
     artifact::detail::DirectoryBuilder directory;
-    directory.add_node({dstd::String(size, 'n'), INT64, true}, false);
+    directory.add_node({dstd::String(size, 'n'), INT64_TYPE, true}, false);
     const Bytes node = directory.nodes;
     for (std::size_t i = 1; i < count; ++i)
         directory.nodes.insert(directory.nodes.end(), node.begin(), node.end());
@@ -113,12 +113,12 @@ TEST_CASE("a directory that takes much memory is an error at the hard limit") {
         bytes = shared_name(1000, std::size_t{128} << 10);
     }
     SUBCASE("many sections") { bytes = unknown_sections(1'000'000); }
-    const pid_t child = start_child([&] {
-        const CapGuard small(cap_with(bytes.size() + (std::size_t{4} << 20)));
-        const auto got = parse_directory(bytes);
-        return !got && got.error().is(Condition::OutOfMemory) ? 0 : 1;
-    });
-    CHECK(code_of(child) == 0);
+    CHECK(dftu_utils_test::status_in_child([&] {
+              const CapGuard small(
+                  cap_with(bytes.size() + (std::size_t{4} << 20)));
+              const auto got = parse_directory(bytes);
+              return !got && got.error().is(Condition::OutOfMemory) ? 0 : 1;
+          }) == 0);
 }
 
 TEST_CASE("a directory counts a name for each node that uses it") {
@@ -172,7 +172,7 @@ TEST_CASE("each prefix of a file is refused") {
     ScopedTestDir dir("artifact_cut");
     const dstd::Path path = dir.file("a.dfa");
     Random random(11);
-    save(path, "t", make_frame(random, {INT64}, 50, 0, Shape::Mixed));
+    save(path, "t", make_frame(random, {INT64_TYPE}, 50, 0, Shape::Mixed));
     const Bytes good = read_bytes(path);
     for (std::size_t size = 0; size < good.size();
          size += size < 32'000 ? 977 : 13) {
@@ -267,7 +267,7 @@ TEST_CASE("pieces with changed bytes and right checksums are safe") {
 TEST_CASE_FIXTURE(Damage, "sizes that a file only claims take no memory") {
     constexpr std::uint64_t HUGE_ROWS = std::uint64_t{1} << 45;
     SUBCASE("a constant with many values") {
-        RawTable raw = raw_table(INT64, HUGE_ROWS);
+        RawTable raw = raw_table(INT64_TYPE, HUGE_ROWS);
         raw.piece(HUGE_ROWS, 0, 2, Bytes(8, 1));
         CHECK(refusal(raw.file()) == Condition::OutOfMemory);
     }
@@ -282,12 +282,12 @@ TEST_CASE_FIXTURE(Damage, "sizes that a file only claims take no memory") {
         CHECK(refusal(raw.file()) == Condition::Parse);
     }
     SUBCASE("many nulls") {
-        RawTable raw = raw_table(INT64, INT64_MAX);
+        RawTable raw = raw_table(INT64_TYPE, INT64_MAX);
         raw.piece(INT64_MAX, INT64_MAX, 0, {});
         CHECK(refusal(raw.file()) == Condition::OutOfMemory);
     }
     SUBCASE("more rows than a table can have") {
-        RawTable raw = raw_table(INT64, UINT64_MAX);
+        RawTable raw = raw_table(INT64_TYPE, UINT64_MAX);
         raw.piece(UINT64_MAX, 0, 2, Bytes(8, 1));
         CHECK(refusal(raw.file()) == Condition::Parse);
     }
@@ -295,21 +295,21 @@ TEST_CASE_FIXTURE(Damage, "sizes that a file only claims take no memory") {
         DataType list;
         list.id = TypeId::FixedSizeList;
         list.set_fixed_size(INT32_MAX);
-        list.fields.push_back(Field{"", INT64, true});
+        list.fields.push_back(Field{"", INT64_TYPE, true});
         RawTable raw = raw_table(list, HUGE_ROWS);
         raw.piece(HUGE_ROWS, 0, 0, {});
         raw.piece(HUGE_ROWS * INT32_MAX, 0, 2, Bytes(8, 1));
         CHECK(refusal(raw.file()) == Condition::Parse);
     }
     SUBCASE("a zstd frame that is larger than its record says") {
-        RawTable raw = raw_table(INT64, 2);
+        RawTable raw = raw_table(INT64_TYPE, 2);
         raw.piece(2, 0, 1, Bytes(std::size_t{32} << 20, 0));
         raw.directory.blocks[0].decoded = 16;
         raw.directory.pieces[0].size = 16;
         CHECK(refusal(raw.file()) == Condition::Parse);
     }
     SUBCASE("a block over the limit") {
-        RawTable raw = raw_table(INT64, 2);
+        RawTable raw = raw_table(INT64_TYPE, 2);
         raw.piece(2, 0, 1, Bytes(16, 0));
         raw.directory.blocks[0].decoded = (64U << 20) + 1;
         CHECK(refusal(raw.file()) == Condition::Parse);
@@ -330,7 +330,7 @@ TEST_CASE_FIXTURE(Damage, "sizes that a file only claims take no memory") {
 TEST_CASE_FIXTURE(Damage, "pieces of very many blocks are refused at once") {
     constexpr std::uint32_t MANY = 1'000'000;
     RawTable raw;
-    raw.directory.add_node(Field{"c", INT64, true}, false);
+    raw.directory.add_node(Field{"c", INT64_TYPE, true}, false);
     raw.directory.parts.assign(MANY, 1);
     SUBCASE("of no bytes") {
         raw.directory.blocks.resize(MANY);
@@ -362,7 +362,7 @@ TEST_CASE("columns that share a million blocks count them once") {
     piece.block_count = MANY;
     piece.size = MANY;
     for (std::size_t c = 0; c < COLUMNS; ++c) {
-        directory.add_node(Field{dstd::fmt<"c{}">(c), INT64, true}, false);
+        directory.add_node(Field{dstd::fmt<"c{}">(c), INT64_TYPE, true}, false);
         directory.pieces.push_back(piece);
     }
     const auto parsed = parse_directory(directory.encode(), 8);
@@ -379,19 +379,19 @@ TEST_CASE_FIXTURE(Damage, "pieces that do not fit are refused") {
     const Bytes four = le32({1, 2, 3, 4});
     SUBCASE("too few and too many values") {
         for (const std::uint64_t rows : {3, 5}) {
-            RawTable raw = raw_table(INT32, rows);
+            RawTable raw = raw_table(INT32_TYPE, rows);
             raw.piece(rows, 0, 1, four);
             CHECK(refusal(raw.file()) == Condition::Parse);
         }
     }
     SUBCASE("a bitmap with another number of nulls, or bits after the end") {
         for (const int bits : {0b0001, 0b1111, 0b10011}) {
-            RawTable raw = raw_table(INT32, 4);
+            RawTable raw = raw_table(INT32_TYPE, 4);
             raw.piece(4, 2, 1,
                       join({static_cast<std::uint8_t>(bits)}, le32({1, 2})));
             CHECK(refusal(raw.file()) == Condition::Parse);
         }
-        RawTable raw = raw_table(INT32, 4);
+        RawTable raw = raw_table(INT32_TYPE, 4);
         raw.piece(4, 2, 1, join({0b0101}, le32({1, 2})));
         CHECK(rows(raw.file()) == 4);
     }
@@ -418,14 +418,14 @@ TEST_CASE_FIXTURE(Damage, "pieces that do not fit are refused") {
         }
     }
     SUBCASE("a list whose values have another number") {
-        RawTable raw = raw_table(dataframe::list_of(INT32, ""), 1);
+        RawTable raw = raw_table(dataframe::list_of(INT32_TYPE, ""), 1);
         raw.piece(1, 0, 5, {3, 0, 0, 0});
         raw.piece(4, 0, 1, four);
         CHECK(refusal(raw.file()) == Condition::Parse);
     }
     SUBCASE("an encoding that the type does not have") {
         for (const int encoding : {0, 5, 6}) {
-            RawTable raw = raw_table(INT32, 4);
+            RawTable raw = raw_table(INT32_TYPE, 4);
             raw.piece(4, 0, encoding, four);
             CHECK(refusal(raw.file()) == Condition::Parse);
         }
@@ -434,7 +434,7 @@ TEST_CASE_FIXTURE(Damage, "pieces that do not fit are refused") {
         CHECK(refusal(raw.file()) == Condition::Parse);
     }
     SUBCASE("a null in a column that has none") {
-        RawTable raw = raw_table(INT32, 4);
+        RawTable raw = raw_table(INT32_TYPE, 4);
         raw.directory.mark(0, artifact::detail::NODE_NEVER_NULL);
         raw.piece(4, 4, 0, {});
         CHECK(refusal(raw.file()) == Condition::Parse);
@@ -458,7 +458,7 @@ TEST_CASE_FIXTURE(Damage, "a zone has at most 255 bytes") {
 TEST_CASE_FIXTURE(Damage, "what a later version adds fails only where it is") {
     RawTable raw;
     for (const char* name : {"known", "later"})
-        raw.directory.add_node(Field{name, INT32, true}, false);
+        raw.directory.add_node(Field{name, INT32_TYPE, true}, false);
     raw.directory.parts.push_back(2);
     raw.piece(2, 0, 1, le32({1, 2}));
     raw.piece(2, 0, 1, le32({3, 4}));
@@ -515,7 +515,8 @@ TEST_CASE("a file of a later version, and start pages that disagree") {
     ScopedTestDir dir("artifact_pages");
     const dstd::Path path = dir.file("a.dfa");
     Random random(14);
-    const DataFrame frame = make_frame(random, {INT64}, 5, 0, Shape::Mixed);
+    const DataFrame frame =
+        make_frame(random, {INT64_TYPE}, 5, 0, Shape::Mixed);
     save(path, "t", frame);
     const Bytes good = read_bytes(path);
     const auto changed = [&](std::size_t at, std::uint8_t value) {

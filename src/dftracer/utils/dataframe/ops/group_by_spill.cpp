@@ -112,7 +112,7 @@ struct WriteCount {
 // Opens the split that the states of this pass go to.
 dstd::Result<void> GroupByOp::open_split() {
     coro::BlockingRegion blocking;
-    auto file = common::SpillFile::create(common::SpillFile::MANY);
+    auto file = common::SpillFile::create(common::SpillFile::many());
     if (!file) return file.error();
     pass_.split.file = dstd::to_shared_ptr(std::move(*file));
     pass_.split.parts.resize(GROUP_SPILL_PARTS);

@@ -403,8 +403,13 @@ TEST_CASE("streaming reports the cause of open and write failures") {
     TestEnvironment env(0);
     auto directory = StreamingFileWriterUtility::open(env.dir());
     REQUIRE_FALSE(directory);
-    CHECK(directory.error().message().find("Is a directory") !=
-          dstd::StringView::npos);
+#ifdef _WIN32
+    constexpr dstd::StringView CAUSE = "Permission denied";
+#else
+    constexpr dstd::StringView CAUSE = "Is a directory";
+#endif
+    CHECK(directory.error().message().find(CAUSE) != dstd::StringView::npos);
+#ifndef _WIN32
     const auto path = env.dir() / "out";
     auto writer = StreamingFileWriterUtility::open(path);
     REQUIRE(writer);
@@ -416,4 +421,5 @@ TEST_CASE("streaming reports the cause of open and write failures") {
     CHECK(result.error().message().find("File too large") !=
           dstd::StringView::npos);
     CHECK(result.error().message().find(path.str()) != dstd::StringView::npos);
+#endif
 }

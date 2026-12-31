@@ -388,18 +388,18 @@ TEST_CASE("an aggregate on disk keeps one row a key or names the column") {
 
 TEST_CASE("an aggregate on disk past one state keeps the order of two forms") {
     constexpr std::int64_t MANY = 5000;
-    constexpr std::int64_t FAR = (std::int64_t{1} << 53) + 1;
-    dstd::Vector<std::int64_t> whole, far, value;
+    constexpr std::int64_t FAR_OFF = (std::int64_t{1} << 53) + 1;
+    dstd::Vector<std::int64_t> whole, far_off, value;
     dstd::Vector<double> real;
     for (std::int64_t i = 0; i < MANY; ++i) {
         whole.push_back(i - 2500);
-        far.push_back(FAR + i);
+        far_off.push_back(FAR_OFF + i);
         real.push_back(static_cast<double>(i - 2500));
         value.push_back(1);
     }
     const Series ints = Series::flat_i64(whole.data(), MANY);
     const Series floats = Series::flat_f64(real.data(), MANY);
-    const Series wide = Series::flat_i64(far.data(), MANY);
+    const Series wide = Series::flat_i64(far_off.data(), MANY);
     const Series ones = Series::flat_i64(value.data(), MANY);
     const auto drain = [&](const Series& a, const Series& b) {
         AggSpiller spiller(1);

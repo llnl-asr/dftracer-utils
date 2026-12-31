@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/path_list.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/temp_dir.h>
@@ -18,8 +19,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <fcntl.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <atomic>
 #include <chrono>
@@ -29,6 +29,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <initializer_list>
 #include <type_traits>
 
 #ifdef DFTRACER_UTILS_VALGRIND_MODE
@@ -162,12 +163,19 @@ inline int valgrind_threads(int n) {
     ::_exit(code);
 }
 
-/// The file descriptors of this process that are open now, below 1024.
+/// The file descriptors of this process that are open now, below 1024. On
+/// Windows all its handles.
 inline int open_descriptor_count() {
+#ifdef _WIN32
+    DWORD count = 0;
+    ::GetProcessHandleCount(::GetCurrentProcess(), &count);
+    return static_cast<int>(count);
+#else
     int open = 0;
     for (int fd = 0; fd < 1024; ++fd)
         if (::fcntl(fd, F_GETFD) != -1) ++open;
     return open;
+#endif
 }
 
 /// Removes `path` when this process exits normally, so a test that never
@@ -297,6 +305,12 @@ class TestEnvironment {
 inline int run_process(
     dftracer::utils::dstd::CStringView binary,
     dftracer::utils::dstd::Span<const dftracer::utils::dstd::String> args) {
+#ifdef _WIN32
+    const int status = unix_process::run_program(
+        binary, args, 0, unix_process::Stream::Ours, unix_process::Stream::Ours,
+        static_cast<dftracer::utils::dstd::String*>(nullptr));
+    if (status == -1) return 127;  // no such program
+#else
     // A fixed array, so the forked child (which exits with _exit and never
     // unwinds) holds no heap block of its own for a leak checker to count.
     constexpr std::size_t MAX_ARGS = 64;
@@ -314,6 +328,7 @@ inline int run_process(
     }
     int status = 0;
     ::waitpid(pid, &status, 0);
+#endif
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
@@ -331,6 +346,9 @@ inline dftracer::utils::dstd::String find_binary_by_name(
          {"./", "../", "../../", "../bin/", "../../bin/"}) {
         dftracer::utils::dstd::String path = prefix;
         path += name;
+#ifdef _WIN32
+        path += ".exe";
+#endif
         if (::access(path.c_str(), X_OK) == 0) return path;
     }
     return "";
@@ -509,6 +527,60 @@ class LineStream {
     std::size_t pos_ = 0;
 };
 
+/// `folder / name` with the separators of this system in `name`, as the engine
+/// writes a path that it found itself.
+inline dftracer::utils::dstd::Path native_path(
+    dftracer::utils::dstd::PathView folder,
+    dftracer::utils::dstd::StringView name) {
+    dftracer::utils::dstd::String text(name);
+    for (char& c : text)
+        if (c == '/') c = dftracer::utils::dstd::PATH_SEPARATOR;
+    return folder / text;
+}
+
+/// The root of the current directory: "/", or a drive such as "C:\\" on
+/// Windows.
+inline dftracer::utils::dstd::Path root_directory() {
+    return dftracer::utils::dstd::Path(
+        dftracer::utils::dstd::fs::current_path().value().view().root());
+}
+
+/// `path` with '/' as its only separator, to compare it with a literal.
+inline dftracer::utils::dstd::String with_slashes(
+    dftracer::utils::dstd::StringView path) {
+    dftracer::utils::dstd::String text(path);
+    for (char& c : text)
+        if (c == dftracer::utils::dstd::PATH_SEPARATOR) c = '/';
+    return text;
+}
+
+/// `text` with each path below `folder` cut to what follows it, with '/' for
+/// the separator that joined the two.
+inline dftracer::utils::dstd::String without_folder(
+    dftracer::utils::dstd::StringView text,
+    dftracer::utils::dstd::StringView folder) {
+    dftracer::utils::dstd::String out(text);
+    for (auto at = out.find(folder); at != dftracer::utils::dstd::String::npos;
+         at = out.find(folder, at)) {
+        out.erase(at, folder.size());
+        if (at < out.size() && out[at] == dftracer::utils::dstd::PATH_SEPARATOR)
+            out[at] = '/';
+    }
+    return out;
+}
+
+/// `paths` as one text, as in PATH.
+inline dftracer::utils::dstd::String path_list(
+    std::initializer_list<dftracer::utils::dstd::StringView> paths) {
+    dftracer::utils::dstd::String text;
+    for (const auto path : paths) {
+        text.append(path);
+        text.push_back(dftracer::utils::dstd::PATH_LIST_SEPARATOR);
+    }
+    if (!text.empty()) text.pop_back();
+    return text;
+}
+
 /// A scratch directory that exists for the lifetime of the object. The path is
 /// unique per process (make_unique_test_path), and the destructor removes the
 /// tree, so a test case that returns early or throws still cleans up.
@@ -530,7 +602,7 @@ class ScopedTestDir {
     /// `name` resolved inside the directory.
     dftracer::utils::dstd::Path file(
         dftracer::utils::dstd::StringView name) const {
-        return path_ / name;
+        return native_path(path_, name);
     }
 
     /// Write `content` at `relative_path`, creating any parent directories.
@@ -568,6 +640,22 @@ char* temp_template(char (&buf)[N], dftracer::utils::dstd::PathView folder,
     std::memcpy(buf, path.str().data(), size);
     buf[size] = '\0';
     return buf;
+}
+
+/// Makes a symlink. False where the user may not make one, as on Windows
+/// without the developer mode.
+inline bool has_symlink(dftracer::utils::dstd::PathView target,
+                        dftracer::utils::dstd::PathView link) {
+    const auto made = dftracer::utils::dstd::fs::create_symlink(target, link);
+#ifdef _WIN32
+    if (!made && made.error().message().find("Windows error 1314") !=
+                     dftracer::utils::dstd::StringView::npos) {
+        std::fputs("skipped: this user may not make a symlink\n", stderr);
+        return false;
+    }
+#endif
+    require_ok(made, "create_symlink");
+    return true;
 }
 
 /// A new empty directory in `folder`, named `prefix` and six random

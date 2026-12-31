@@ -29,7 +29,6 @@
 #include <plugins/plugin_load.h>
 #include <plugins/scratch_dirs.h>
 #include <sys/stat.h>
-#include <sys/time.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 
@@ -523,12 +522,9 @@ static void rewrite_same_size(dstd::PathView dir, dstd::StringView name,
                               std::int64_t first, std::int64_t rows,
                               dstd::StringView magic) {
     const dstd::Path path = write_rows(dir, name, first, rows, magic);
-    struct stat st;
-    REQUIRE(::stat(path.c_str(), &st) == 0);
-    struct timeval times[2];
-    times[0].tv_sec = times[1].tv_sec = st.st_mtime + 60;
-    times[0].tv_usec = times[1].tv_usec = 0;
-    REQUIRE(::utimes(path.c_str(), times) == 0);
+    const auto minute = std::uint64_t{60'000'000'000};
+    const auto now = dftu_utils_test::ok(dstd::fs::mtime_ns(path));
+    REQUIRE(dstd::fs::set_mtime_ns(path, now + minute).has_value());
 }
 
 TEST_CASE("a scan of a rewritten file ignores its stale index") {

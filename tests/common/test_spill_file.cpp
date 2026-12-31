@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <child_process.h>
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/external_sort.h>
@@ -20,10 +21,11 @@
 #include <few_files.h>
 #include <scoped_env.h>
 #include <small_files.h>
-#include <sys/resource.h>
-#include <sys/wait.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
 #if DFTRACER_UTILS_TEST_PROBES
 #include <spill_folders.h>
 #endif
@@ -40,6 +42,11 @@ using Name = common::SpillFile::Name;
 namespace {
 
 constexpr std::size_t BLOCK = 1000;
+#ifdef EDQUOT
+[[maybe_unused]] constexpr int FULL_DISK_ERRORS[] = {ENOSPC, EDQUOT};
+#else
+[[maybe_unused]] constexpr int FULL_DISK_ERRORS[] = {ENOSPC};
+#endif
 
 struct SpillRoot {
     dstd::TempDir dir = dftu_utils_test::make_temp_dir(
@@ -77,20 +84,6 @@ std::size_t files_below(dstd::PathView dir) {
     for (const auto& entry : dftu_utils_test::walk_dir(dir))
         files += !dstd::fs::is_directory(entry.path).value();
     return files;
-}
-
-// What a forked child gives back, 0 when all went as it should.
-template <class Child>
-int in_child(Child child) {
-    const pid_t pid = ::fork();
-    REQUIRE(pid >= 0);
-    if (pid == 0) {
-        ::alarm(60);
-        ::_exit(child());
-    }
-    int status = 0;
-    REQUIRE(::waitpid(pid, &status, 0) == pid);
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
 }  // namespace
@@ -162,6 +155,7 @@ TEST_CASE("a kept file is named, reads after close and goes with its object") {
     CHECK(dftu_utils_test::list_dir(root.dir.path()).empty());
 }
 
+#ifndef _WIN32
 TEST_CASE("many kept files that are closed need few open files") {
     const SpillRoot root;
     rlimit before{};
@@ -181,6 +175,7 @@ TEST_CASE("many kept files that are closed need few open files") {
     CHECK(::setrlimit(RLIMIT_NOFILE, &before) == 0);
     CHECK(good == 300);
 }
+#endif
 
 TEST_CASE("a kept file that something cut is an error and not an end") {
     const SpillRoot root;
@@ -206,6 +201,7 @@ TEST_CASE("a private folder that something removed is made again") {
     CHECK(read(*file, 0, BLOCK) == block(0));
 }
 
+#ifndef _WIN32  // no limit of the size of a file there
 TEST_CASE("a file size limit gives more files in the same folder") {
     const SpillRoot root;
     for (const Name name : {Name::None, Name::Kept}) {
@@ -248,7 +244,7 @@ TEST_CASE("a forked child neither uses nor removes the file of its parent") {
         auto file = SpillFile::create(name).value();
         REQUIRE(add(*file, 0).has_value());
         const std::size_t names = files_below(root.dir.path());
-        CHECK(in_child([&] {
+        CHECK(dftu_utils_test::status_in_child([&] {
                   const auto wrote = add(*file, 1);
                   if (wrote || !wrote.error().is(dstd::Condition::ForkedHandle))
                       return 1;
@@ -267,6 +263,7 @@ TEST_CASE("a forked child neither uses nor removes the file of its parent") {
         CHECK(read(*file, 0, 2 * BLOCK) == block(0) + block(1));
     }
 }
+#endif
 
 TEST_CASE("one bad folder of two is passed over and two are one error") {
     const dstd::TempDir dir = dftu_utils_test::make_temp_dir(
@@ -279,13 +276,13 @@ TEST_CASE("one bad folder of two is passed over and two are one error") {
     {
         const dftu_utils_test::ScopedEnv var(
             common::constants::SPILL_DIR_ENV,
-            dstd::fmt<"{}:{}">(bad.str(), good.str()));
+            dftu_utils_test::path_list({bad.str(), good.str()}));
         const auto made = SpillFile::create().value();
         CHECK(made->place(0).part->dir == good);
     }
     const dftu_utils_test::ScopedEnv var(
         common::constants::SPILL_DIR_ENV,
-        dstd::fmt<"{}:{}">(bad.str(), worse.str()));
+        dftu_utils_test::path_list({bad.str(), worse.str()}));
     const auto none = SpillFile::create();
     REQUIRE_FALSE(none.has_value());
     CHECK(common::errorcode_of(none.error()) == common::ErrorCode::Io);
@@ -356,9 +353,11 @@ TEST_CASE("a reader goes over the border of two parts") {
         all += block(i);
     }
     REQUIRE(file->close().has_value());
+#ifndef _WIN32  // which has no limit on open files
     // It lets the handle of a part go before it opens the next one.
     dftu_utils_test::FewFiles few;
     few.leave(1);
+#endif
     auto reader = SpillFile::Reader::open(file).value();
     dstd::String got(all.size(), '\0');
     constexpr std::size_t WINDOW = 700;
@@ -413,11 +412,13 @@ TEST_CASE("a full disk is not tried again under another folder") {
     CHECK(folders.second.writes == 0);
     CHECK(live() == before);
     CHECK(file->size() == BLOCK);
+#ifdef EDQUOT
     SUBCASE("but a quota counts for its folder only") {
         folders.first.error = EDQUOT;
         CHECK(add(*file, 1).value() == BLOCK);
         CHECK(file->place(BLOCK).part->dir == folders.second.path);
     }
+#endif
 }
 
 TEST_CASE("with every folder full one error tells of each") {
@@ -664,8 +665,9 @@ TEST_CASE("a close that failed fails again until a rewind") {
     CHECK(read(*file, 2 * BLOCK, BLOCK) == block(3));
 }
 
+#ifndef _WIN32  // no limit of the size of a file there
 TEST_CASE("past the file size limit a full folder sends the file to the next") {
-    for (const int error : {ENOSPC, EDQUOT}) {
+    for (const int error : FULL_DISK_ERRORS) {
         SpillFolders folders;
         const dftu_utils_test::SmallFiles small(BLOCK);
         const auto file = SpillFile::create(Name::Kept).value();
@@ -681,6 +683,7 @@ TEST_CASE("past the file size limit a full folder sends the file to the next") {
         CHECK(folders.first.creates + folders.second.creates == made);
     }
 }
+#endif
 
 TEST_CASE("the close of a file with no bytes does not fail the next one") {
     SpillFolders folders;
@@ -754,6 +757,7 @@ TEST_CASE("the first file of a folder leaves no memory in its pool") {
     CHECK(pool->live() == 0);
 }
 
+#ifndef _WIN32
 TEST_CASE("the copies of a reader need one handle for a part") {
     const SpillRoot root;
     const dstd::SharedPtr<SpillFile> file =
@@ -772,6 +776,7 @@ TEST_CASE("the copies of a reader need one handle for a part") {
             reader.read(0, text.data(), BLOCK).has_value() && text == block(0);
     CHECK(good == readers.size());
 }
+#endif
 
 TEST_CASE("every folder on a full disk tells its free space") {
     SpillFolders folders;

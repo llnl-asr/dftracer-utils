@@ -26,7 +26,7 @@ foreach(test_file ${ARTIFACT_TEST_SOURCES})
   target_include_directories(${target_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
   target_compile_definitions(${target_name} PRIVATE
       ARTIFACT_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/data")
-  target_link_libraries(${target_name} PRIVATE doctest::doctest dftracer_utils testing_utilities)
+  target_link_libraries(${target_name} PRIVATE doctest::doctest ${DFTU_TEST_LIBRARY} testing_utilities)
   target_set_warnings(${target_name})
   target_enable_coroutine(${target_name})
   set_target_properties(${target_name} PROPERTIES OUTPUT_NAME ${bin_exec})

@@ -17,7 +17,6 @@
 #include <dftracer/utils/trace/index/build/batch_builder.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <testing_utilities.h>
-#include <unistd.h>
 #include <zlib.h>
 
 #include <algorithm>

@@ -18,7 +18,6 @@
 #include <task_result.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
-#include <unistd.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -88,17 +87,15 @@ inline dftracer::utils::dstd::Vector<std::uint8_t> gzip_member(
 
 // A temp file holding `bytes`, removed on destruction.
 struct TempFile {
-    dftracer::utils::dstd::String path;
+    dftracer::utils::dstd::TempDir dir =
+        dftu_utils_test::make_temp_dir("dftu_gzip_members_");
+    dftracer::utils::dstd::String path{(dir.path() / "members.gz").str()};
     explicit TempFile(dftracer::utils::dstd::Span<const std::uint8_t> bytes) {
-        char tmpl[] = "/tmp/dftu_gzip_members_XXXXXX";
-        const int fd = ::mkstemp(tmpl);
-        REQUIRE(fd >= 0);
-        path = tmpl;
-        REQUIRE(::write(fd, bytes.data(), bytes.size()) ==
-                static_cast<ssize_t>(bytes.size()));
-        ::close(fd);
+        REQUIRE(dftracer::utils::dstd::fs::write_file(
+                    path,
+                    {reinterpret_cast<const char*>(bytes.data()), bytes.size()})
+                    .has_value());
     }
-    ~TempFile() { std::remove(path.c_str()); }
 };
 
 // Lines `first` to `last` of the file `indexer` covers.

@@ -350,10 +350,10 @@ dstd::Result<DataFrame> in_memory(Tight tight, const DataFrame& free,
             CHECK(same_bits(a, b));
             continue;
         }
-        std::int64_t far = 0;
+        std::int64_t far_off = 0;
         for (std::int64_t r = 0; r < b.length(); ++r)
-            far += same_double(a, r, b, r, 0.0) ? 0 : 1;
-        CHECK(far == 0);
+            far_off += same_double(a, r, b, r, 0.0) ? 0 : 1;
+        CHECK(far_off == 0);
     }
     return dstd::Unexpected(dstd::Error::from_format<"it went through disk">(
         dstd::Condition::OutOfMemory));

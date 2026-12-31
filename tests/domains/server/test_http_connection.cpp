@@ -10,15 +10,11 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
-#include <fcntl.h>
-#include <sys/socket.h>
-#include <sys/time.h>
+#include <sockets.h>
 #include <task_result.h>
 #include <testing_runtime.h>
-#include <unistd.h>
 
 #include <algorithm>
-#include <csignal>
 #include <cstddef>
 
 using namespace dftracer::utils;
@@ -26,10 +22,10 @@ using namespace dftracer::utils::domains::server;
 
 namespace {
 
-// Closes `peer` before the first line when it is a descriptor.
-HttpResponse::StreamGenerator one_line(int peer) {
+// Closes `peer` before the first line when there is one.
+HttpResponse::StreamGenerator one_line(dstd::ScopedSocket* peer) {
     static constexpr dstd::StringView LINE[] = {"line"};
-    if (peer >= 0) ::close(peer);
+    if (peer != nullptr) peer->reset();
     const HttpResponse::StreamChunk chunk{LINE};
     co_yield chunk;
 }
@@ -46,15 +42,12 @@ std::size_t count_of(dstd::StringView text, dstd::StringView needle) {
 // Sends the pipelined bytes at once, runs the connection to its end and gives
 // everything the server wrote back.
 dstd::String serve(dstd::StringView pipelined) {
-    int fds[2];
-    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    dftu_utils_test::SocketPair ends;
 
     // Both ends hold the whole input, so the write below never blocks.
     const int buffer_size = 1 << 20;
-    ::setsockopt(fds[1], SOL_SOCKET, SO_SNDBUF, &buffer_size,
-                 sizeof(buffer_size));
-    ::setsockopt(fds[0], SOL_SOCKET, SO_RCVBUF, &buffer_size,
-                 sizeof(buffer_size));
+    dftu_utils_test::set_option(ends.client.get(), SO_SNDBUF, buffer_size);
+    dftu_utils_test::set_option(ends.server.get(), SO_RCVBUF, buffer_size);
 
     Router router;
     router.get("/a",
@@ -63,20 +56,17 @@ dstd::String serve(dstd::StringView pipelined) {
                    co_return HttpResponse::ok("a");
                });
 
-    REQUIRE(::write(fds[1], pipelined.data(), pipelined.size()) ==
-            static_cast<ssize_t>(pipelined.size()));
-    ::shutdown(fds[1], SHUT_WR);
+    REQUIRE(dftu_utils_test::send_text(ends.client.get(), pipelined));
+    ::shutdown(ends.client.get(), dftu_utils_test::NO_MORE_SENDS);
 
-    dftu_utils_test::run_here(handle_connection(fds[0], router));
-    ::close(fds[0]);
+    dftu_utils_test::run_here(handle_connection(ends.server.get(), router));
+    // A close with input that nobody read would drop what the client has not
+    // read yet.
+    ::shutdown(ends.server.get(), dftu_utils_test::NO_MORE_SENDS);
 
     dstd::String out;
-    char chunk[4096];
-    ssize_t n;
-    while ((n = ::read(fds[1], chunk, sizeof(chunk))) > 0) {
-        out.append(chunk, static_cast<std::size_t>(n));
+    while (dftu_utils_test::receive_some(ends.client.get(), out)) {
     }
-    ::close(fds[1]);
     return out;
 }
 
@@ -106,8 +96,7 @@ TEST_CASE("pipelined keep-alive requests are served") {
 }
 
 TEST_CASE("two keep-alive requests in one write are both answered") {
-    int fds[2];
-    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    dftu_utils_test::SocketPair ends;
 
     Router router;
     router.get("/a",
@@ -119,40 +108,30 @@ TEST_CASE("two keep-alive requests in one write are both answered") {
     // The client keeps its write side open until it has both responses, so a
     // server that waits for more input before it parses the second request
     // leaves the client to time out.
-    struct timeval timeout{};
-    timeout.tv_sec = 3;
-    REQUIRE(::setsockopt(fds[1], SOL_SOCKET, SO_RCVTIMEO, &timeout,
-                         sizeof(timeout)) == 0);
+    REQUIRE(
+        dftu_utils_test::set_time_limit(ends.client.get(), SO_RCVTIMEO, 3000));
 
     dstd::String out;
     dstd::Thread client([&] {
         const dstd::StringView both =
             "GET /a HTTP/1.1\r\nHost: localhost\r\n\r\n"
             "GET /a HTTP/1.1\r\nHost: localhost\r\n\r\n";
-        if (::write(fds[1], both.data(), both.size()) !=
-            static_cast<ssize_t>(both.size()))
-            return;
-        char chunk[4096];
-        while (count_of(out, "HTTP/1.1 200") < 2) {
-            const ssize_t n = ::read(fds[1], chunk, sizeof(chunk));
-            if (n <= 0) break;
-            out.append(chunk, static_cast<std::size_t>(n));
+        if (!dftu_utils_test::send_text(ends.client.get(), both)) return;
+        while (count_of(out, "HTTP/1.1 200") < 2 &&
+               dftu_utils_test::receive_some(ends.client.get(), out)) {
         }
-        ::shutdown(fds[1], SHUT_WR);
+        ::shutdown(ends.client.get(), dftu_utils_test::NO_MORE_SENDS);
     });
 
-    dftu_utils_test::run_here(handle_connection(fds[0], router));
+    dftu_utils_test::run_here(handle_connection(ends.server.get(), router));
     client.join();
-    ::close(fds[0]);
-    ::close(fds[1]);
     CHECK(count_of(out, "HTTP/1.1 200") == 2);
 }
 
 TEST_CASE("a body is sent when a copy of it gets no memory") {
     constexpr std::size_t MIB = std::size_t{1} << 20;
     constexpr std::size_t BODY = 16 * MIB;
-    int fds[2];
-    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    dftu_utils_test::SocketPair ends;
 
     Router router;
     dstd::String body(BODY, 'b');
@@ -163,41 +142,39 @@ TEST_CASE("a body is sent when a copy of it gets no memory") {
                });
     const dstd::StringView request =
         "GET /big HTTP/1.1\r\nConnection: close\r\n\r\n";
-    REQUIRE(::write(fds[1], request.data(), request.size()) ==
-            static_cast<ssize_t>(request.size()));
+    REQUIRE(dftu_utils_test::send_text(ends.client.get(), request));
 
     std::size_t body_bytes = 0;
     dstd::Thread client([&] {
-        char chunk[1 << 16];
-        ssize_t n;
-        while ((n = ::read(fds[1], chunk, sizeof(chunk))) > 0)
-            body_bytes +=
-                static_cast<std::size_t>(std::count(chunk, chunk + n, 'b'));
+        dstd::String part;
+        while (dftu_utils_test::receive_some(ends.client.get(), part)) {
+            body_bytes += static_cast<std::size_t>(
+                std::count(part.begin(), part.end(), 'b'));
+            part.clear();
+        }
     });
     {
         memory::detail::trim(memory::detail::Mode::All);
         const CapGuard cap(cap_for(memory::detail::backed_total() + 4 * MIB));
-        dftu_utils_test::run_here(handle_connection(fds[0], router));
+        dftu_utils_test::run_here(handle_connection(ends.server.get(), router));
     }
-    ::close(fds[0]);
+    ends.server.reset();
     client.join();
-    ::close(fds[1]);
     CHECK(body_bytes == BODY);
 }
 
 TEST_CASE("a stream that cannot be sent ends the connection") {
-    std::signal(SIGPIPE, SIG_IGN);
+    dftu_utils_test::ignore_broken_pipes();
     bool headers_sent = false;
     SUBCASE("the client is gone before the headers") {}
     SUBCASE("the client leaves before the first line") { headers_sent = true; }
-    int fds[2];
-    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    dftu_utils_test::SocketPair ends;
     int answered = 0;
     Router router;
     router.get("/stream",
                [&](const HttpRequest&,
                    const QueryParams&) -> coro::CoroTask<HttpResponse> {
-                   auto lines = one_line(headers_sent ? fds[1] : -1);
+                   auto lines = one_line(headers_sent ? &ends.client : nullptr);
                    co_return HttpResponse::streaming(
                        dstd::make_unique<HttpResponse::StreamGenerator>(
                            std::move(lines)));
@@ -210,25 +187,20 @@ TEST_CASE("a stream that cannot be sent ends the connection") {
                });
     const dstd::StringView both =
         "GET /stream HTTP/1.1\r\n\r\nGET /a HTTP/1.1\r\n\r\n";
-    REQUIRE(::write(fds[1], both.data(), both.size()) ==
-            static_cast<ssize_t>(both.size()));
-    if (!headers_sent) ::close(fds[1]);
+    REQUIRE(dftu_utils_test::send_text(ends.client.get(), both));
+    if (!headers_sent) ends.client.reset();
 
-    dftu_utils_test::run_here(handle_connection(fds[0], router));
-    ::close(fds[0]);
+    dftu_utils_test::run_here(handle_connection(ends.server.get(), router));
     CHECK(answered == 0);
 }
 
 TEST_CASE("an answer larger than the socket buffer arrives whole") {
-    std::signal(SIGPIPE, SIG_IGN);
-    int fds[2];
-    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    dftu_utils_test::ignore_broken_pipes();
+    dftu_utils_test::SocketPair ends;
     // Without O_NONBLOCK a send waits for the peer and never takes a part.
-    REQUIRE(::fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0);
-    struct timeval timeout{};
-    timeout.tv_sec = 30;
-    REQUIRE(::setsockopt(fds[1], SOL_SOCKET, SO_RCVTIMEO, &timeout,
-                         sizeof(timeout)) == 0);
+    REQUIRE(dftu_utils_test::stop_blocking(ends.server.get()));
+    REQUIRE(
+        dftu_utils_test::set_time_limit(ends.client.get(), SO_RCVTIMEO, 30000));
 
     dstd::String body;
     while (body.size() < (4u << 20)) body += dstd::to_string(body.size());
@@ -241,17 +213,14 @@ TEST_CASE("an answer larger than the socket buffer arrives whole") {
 
     const dstd::StringView request =
         "GET /large HTTP/1.1\r\nConnection: close\r\n\r\n";
-    REQUIRE(::write(fds[1], request.data(), request.size()) ==
-            static_cast<ssize_t>(request.size()));
+    REQUIRE(dftu_utils_test::send_text(ends.client.get(), request));
 
     dstd::String out;
     dstd::Thread client([&] {
-        char chunk[65536];
-        ssize_t n;
-        while ((n = ::read(fds[1], chunk, sizeof(chunk))) > 0)
-            out.append(chunk, static_cast<std::size_t>(n));
+        while (dftu_utils_test::receive_some(ends.client.get(), out)) {
+        }
         // A server that still sends must fail, not wait for ever.
-        ::shutdown(fds[1], SHUT_RDWR);
+        ::shutdown(ends.client.get(), dftu_utils_test::NO_MORE_BYTES);
     });
 
     ExecutorConfig config;
@@ -259,12 +228,11 @@ TEST_CASE("an answer larger than the socket buffer arrives whole") {
     config.io_backend_type = runtime::io::IoBackendType::Threadpool;
     Runtime rt(config);
     dftu_utils_test::ok(
-        rt.submit(handle_connection(fds[0], router), "large").wait());
+        rt.submit(handle_connection(ends.server.get(), router), "large")
+            .wait());
     rt.shutdown();
-    ::shutdown(fds[0], SHUT_RDWR);
+    ::shutdown(ends.server.get(), dftu_utils_test::NO_MORE_BYTES);
     client.join();
-    ::close(fds[0]);
-    ::close(fds[1]);
 
     const auto start = out.find("\r\n\r\n");
     REQUIRE(start != dstd::String::npos);

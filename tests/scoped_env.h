@@ -7,7 +7,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
 #include <doctest/doctest.h>
-#include <stdlib.h>
+#include <unix_process.h>
 
 #include <utility>
 

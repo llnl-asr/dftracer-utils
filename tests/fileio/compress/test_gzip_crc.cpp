@@ -23,7 +23,7 @@
 #include <task_result.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 #include <zlib.h>
 
 #include <atomic>

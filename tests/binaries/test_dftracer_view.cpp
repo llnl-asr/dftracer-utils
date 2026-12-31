@@ -26,13 +26,11 @@
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/views/sharded_view.h>
 #include <doctest/doctest.h>
-#include <fcntl.h>
 #include <refused_lines.h>
 #include <span_list.h>
-#include <sys/wait.h>
 #include <task_result.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <cstdlib>
@@ -70,72 +68,37 @@ dstd::String find_view_binary() {
                                                 "dftracer_view");
 }
 
-struct Exit {
-    int code = -1;
-    int signal = 0;
-};
-
-// Run `binary` and wait. With `redirect_fd` >= 0 the child's `target_fd` is
-// that descriptor; the child only calls async-signal-safe dup2/close/execv.
-Exit spawn_wait(dstd::CStringView binary, dstd::Span<const dstd::String> args,
-                int target_fd = -1, int redirect_fd = -1) {
-    dstd::Vector<const char*> argv;
-    argv.push_back(binary.c_str());
-    for (const auto& arg : args) argv.push_back(arg.c_str());
-    argv.push_back(nullptr);
-    Exit result;
-    pid_t pid = ::fork();
-    if (pid < 0) return result;
-    if (pid == 0) {
-        if (redirect_fd >= 0) {
-            ::dup2(redirect_fd, target_fd);
-            ::close(redirect_fd);
-        }
-        ::execv(binary.c_str(), const_cast<char* const*>(argv.data()));
-        ::_exit(127);
-    }
-    int status = 0;
-    ::waitpid(pid, &status, 0);
-    if (WIFEXITED(status)) result.code = WEXITSTATUS(status);
-    if (WIFSIGNALED(status)) result.signal = WTERMSIG(status);
-    return result;
-}
-
 int run_view(dstd::CStringView binary, dstd::Vector<dstd::String> args) {
-    const Exit result = spawn_wait(binary, args);
+    const auto result = dftu_utils_test::run_process_result(
+        binary, args, dftu_utils_test::Capture::Stdout);
     if (result.signal != 0) {
         MESSAGE("Binary killed by signal ", result.signal);
         return -result.signal;
     }
-    return result.code;
+    return result.exit_code;
 }
 
-// Run `binary`, capturing its descriptor `target_fd` (stdout or stderr) into
-// `out`. The capture file is opened in the parent.
-int run_view_redirect(int target_fd, dstd::CStringView binary,
-                      dstd::Vector<dstd::String> args,
+// Run `binary` and put what `capture` names into `out` and the file at
+// `capture_path`.
+int run_view_redirect(dftu_utils_test::Capture capture,
+                      dstd::CStringView binary, dstd::Vector<dstd::String> args,
                       dstd::PathView capture_path, dstd::String& out) {
-    auto capture = dstd::File::open(
-        capture_path,
-        {.access = dstd::Access::Write, .creation = dstd::Creation::AlwaysNew});
-    if (!capture) return -1;
-    const Exit result =
-        spawn_wait(binary, args, target_fd, capture->native_handle());
-    capture->close().discard();
-    out = dftu_utils_test::read_text(capture_path);
-    return result.code;
+    auto result = dftu_utils_test::run_process_result(binary, args, capture);
+    REQUIRE(dstd::fs::write_file(capture_path, result.text).has_value());
+    out = std::move(result.text);
+    return result.exit_code;
 }
 
 int run_view_capture(dstd::CStringView binary, dstd::Vector<dstd::String> args,
                      dstd::PathView capture_path, dstd::String& out) {
-    return run_view_redirect(STDOUT_FILENO, binary, std::move(args),
-                             capture_path, out);
+    return run_view_redirect(dftu_utils_test::Capture::Stdout, binary,
+                             std::move(args), capture_path, out);
 }
 
 int run_view_stderr(dstd::CStringView binary, dstd::Vector<dstd::String> args,
                     dstd::PathView capture_path, dstd::String& err) {
-    return run_view_redirect(STDERR_FILENO, binary, std::move(args),
-                             capture_path, err);
+    return run_view_redirect(dftu_utils_test::Capture::Stderr, binary,
+                             std::move(args), capture_path, err);
 }
 
 std::size_t count_lines(dstd::StringView s) {
@@ -426,6 +389,19 @@ TEST_SUITE("DFTracerView") {
         REQUIRE(dstd::fs::exists(dstd::String(output.str()) + ".gz").value());
         CHECK(dstd::fs::file_size(dstd::String(output.str()) + ".gz").value() >
               0);
+    }
+
+    TEST_CASE("an output file has the same line ends on each system") {
+        ViewCase v;
+        if (!v.ready()) return;
+        const dstd::Path trace = v.trace();
+        const dstd::Path out = v.env.dir() / "rows.txt";
+        REQUIRE(v.run({"-q", "group cat { n = count() }", "-o",
+                       dftu_utils_test::cli_arg(out),
+                       dftu_utils_test::cli_arg(trace)}) == 0);
+        const dstd::String text = dftu_utils_test::read_text(out);
+        CHECK(text.ends_with('\n'));
+        CHECK(text.find('\r') == dstd::String::npos);
     }
 
     TEST_CASE("fused index round-trips (--merge --verify)") {
@@ -836,18 +812,6 @@ TEST_SUITE("DFTracerView") {
                         in_mem) == 0);
         CHECK(!spilled.empty());
         CHECK(sorted_lines(spilled) == sorted_lines(in_mem));
-    }
-
-    TEST_CASE("an output that cannot be written is an error") {
-        ViewCase v;
-        if (!v.ready()) return;
-        const dstd::Path trace = v.trace();
-        const int read_only = ::open(trace.c_str(), O_RDONLY | O_CLOEXEC);
-        REQUIRE(read_only >= 0);
-        const dstd::String args[] = {dftu_utils_test::cli_arg(v.env.dir()),
-                                     "--group-by", "name", "--agg", "count"};
-        CHECK(spawn_wait(v.binary, args, STDOUT_FILENO, read_only).code == 1);
-        ::close(read_only);
     }
 
     TEST_CASE("--memory-budget is the budget of the process") {

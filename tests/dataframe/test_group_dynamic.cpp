@@ -28,6 +28,7 @@
 #include <dftracer/utils/memory/heap_page.h>
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
+#include <kept_spill_names.h>
 #include <memory/fresh_process.h>
 #include <scoped_env.h>
 #include <small_files.h>
@@ -191,17 +192,17 @@ void check_near(const DataFrame& got, const DataFrame& want) {
     for (std::size_t c = 1; c < want.columns.size(); ++c) {
         const Series a = got.columns[c].materialize();
         const Series b = want.columns[c].materialize();
-        std::int64_t far = 0;
+        std::int64_t far_off = 0;
         for (std::int64_t r = 0; r < a.length(); ++r) {
-            if (a.is_null(r) != b.is_null(r)) ++far;
+            if (a.is_null(r) != b.is_null(r)) ++far_off;
             if (a.is_null(r) || b.is_null(r)) continue;
             const double x = a.data<double>()[r], y = b.data<double>()[r];
-            far += std::fabs(x - y) > 1e-12 * std::max(1.0, std::fabs(y));
+            far_off += std::fabs(x - y) > 1e-12 * std::max(1.0, std::fabs(y));
         }
         INFO("column " << doctest::String(
                  want.names[c].view().data(),
                  static_cast<unsigned>(want.names[c].size())));
-        CHECK(far == 0);
+        CHECK(far_off == 0);
     }
 }
 
@@ -311,7 +312,7 @@ TEST_CASE("a budget changes no window, no order, no type and no value") {
                     return ok(collected(plan, batch));
                 };
                 const DataFrame want = whole(exact_aggs());
-                const DataFrame near = whole(rounded_aggs());
+                const DataFrame nearby = whole(rounded_aggs());
                 const dstd::Pair<std::uint64_t, std::int64_t> runs[] = {
                     {0, 97}, {250'000, 97}, {1'000'000, 5000}};
                 for (const auto& [budget, batch] : runs) {
@@ -320,7 +321,7 @@ TEST_CASE("a budget changes no window, no order, no type and no value") {
                     const std::uint64_t spills =
                         lazy_internal::group_by_spills();
                     check_same(lazy(exact_aggs(), budget, batch), want);
-                    check_near(lazy(rounded_aggs(), budget, batch), near);
+                    check_near(lazy(rounded_aggs(), budget, batch), nearby);
                     spilled += lazy_internal::group_by_spills() != spills;
                 }
             }
@@ -610,6 +611,7 @@ TEST_CASE("two windows whose values are sorted together keep their medians") {
 }
 
 TEST_CASE("a stream dropped half way leaves no file") {
+    const dftu_utils_test::KeptSpillNames names;
     const SpillDir dir;
     const auto read_one = [](LazyFrame plan,
                              const SpillDir& files) -> coro::CoroTask<bool> {
@@ -661,7 +663,7 @@ TEST_CASE("a write that fails gives its error and leaves no file") {
         const dftu_utils_test::SmallFiles guard(64);
         return default_runtime().submit(drain(plan)).get();
     }();
-    dftu_utils_test::expect_error(got, common::ErrorCode::Io);
+    dftu_utils_test::expect_error(got, dftu_utils_test::PAST_LIMIT_CODE);
     CHECK(dir.empty());
     check_wide(ok(default_runtime().submit(drain(plan)).get()));
 }
@@ -705,7 +707,7 @@ TEST_CASE("an input with no window gives the types of the eager result") {
 }
 
 TEST_CASE("times at the ends of the Int64 range are in their windows") {
-    constexpr std::int64_t FAR = 5'000'000'000'000'000'000;
+    constexpr std::int64_t FAR_OFF = 5'000'000'000'000'000'000;
     struct Input {
         dstd::Vector<std::int64_t> ts;
         std::int64_t every;
@@ -728,9 +730,9 @@ TEST_CASE("times at the ends of the Int64 range are in their windows") {
         // The start of the first window is no Int64 and wraps.
         {{INT64_MIN + 5, INT64_MIN + 2000, INT64_MIN + 2001}, 1000, 1000, 2},
         {{INT64_MIN + 5, INT64_MIN + 2000, INT64_MIN + 2001}, 1000, 3000, 3},
-        {{-FAR, FAR, FAR + 10}, 1000, 1000, 2},
-        {{-FAR, FAR, FAR + 10}, 1000, 3000, 4},
-        {{-FAR, FAR, FAR + 10}, 1000, 5'000'000, 5001},
+        {{-FAR_OFF, FAR_OFF, FAR_OFF + 10}, 1000, 1000, 2},
+        {{-FAR_OFF, FAR_OFF, FAR_OFF + 10}, 1000, 3000, 4},
+        {{-FAR_OFF, FAR_OFF, FAR_OFF + 10}, 1000, 5'000'000, 5001},
         {{INT64_MIN, INT64_MAX - 1, INT64_MAX}, 1, 3, 5}};
     const SpillDir dir;
     for (const Input& input : inputs) {
@@ -982,12 +984,12 @@ TEST_CASE("hard cap: a cluster of windows far from the first" *
           doctest::skip()) {
     fresh_process::announce();
     if (memory::config().backend == memory::Backend::System) return;
-    constexpr std::int64_t FAR = 1'000'000'000'000'000;
-    constexpr std::int64_t NEAR = 4;
+    constexpr std::int64_t FAR_OFF = 1'000'000'000'000'000;
+    constexpr std::int64_t NEAR_ROWS = 4;
     constexpr std::int64_t PERIOD = 2000;
     dstd::Vector<std::int64_t> ts;
-    for (std::int64_t r = 0; r < NEAR; ++r) ts.push_back(r);
-    for (std::int64_t r = 0; r < PERIOD; ++r) ts.push_back(FAR + r);
+    for (std::int64_t r = 0; r < NEAR_ROWS; ++r) ts.push_back(r);
+    for (std::int64_t r = 0; r < PERIOD; ++r) ts.push_back(FAR_OFF + r);
     const auto rows = static_cast<std::int64_t>(ts.size());
     const DataFrame in = test_types::frame(
         {"ts", "x"}, Series::flat_i64(ts.data(), rows),
@@ -1003,7 +1005,7 @@ TEST_CASE("hard cap: a cluster of windows far from the first" *
     const auto got = collected(in.lazy()
                                    .group_by_dynamic("ts", 1, PERIOD, aggs)
                                    .memory_budget(4 * MIB),
-                               NEAR);
+                               NEAR_ROWS);
     INFO("error " << doctest::String(got ? "" : got.error().format().c_str()));
     REQUIRE(got.has_value());
     check_same(*got, want);

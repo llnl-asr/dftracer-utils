@@ -3,6 +3,7 @@
 #include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/file.h>
+#include <dftracer/utils/dstd/file_probe.h>
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/os_windows.h>
 #include <dftracer/utils/memory/detail/heap.h>
@@ -437,6 +438,9 @@ bool WorkerRings::submit(IoOp& op) noexcept {
     if (op.kind != IoOpKind::Pread && op.kind != IoOpKind::Pwrite) return false;
     WorkerRing* const ring = calling_ring();
     if (ring == nullptr) return false;
+    // The pool reports the full disk of a test.
+    if (op.kind == IoOpKind::Pwrite && !dstd::detail::take_disk_room(op.length))
+        return false;
     ring->in_flight.fetch_add(1, std::memory_order_acq_rel);
     ring->fresh.push(op);
     return true;

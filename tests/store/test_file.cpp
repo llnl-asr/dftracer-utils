@@ -25,7 +25,7 @@
 #include <doctest/doctest.h>
 #include <store/test_support.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <chrono>

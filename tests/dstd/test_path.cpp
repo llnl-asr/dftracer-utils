@@ -76,6 +76,7 @@ TEST_CASE("the root keeps its own parent") {
     CHECK_FALSE(dstd::PathView("").is_absolute());
 }
 
+#ifndef _WIN32  // "//" starts the name of a network share there
 TEST_CASE("a doubled leading separator collapses to one root") {
     CHECK(dstd::PathView("//").root() == "/");
     CHECK(dstd::PathView("//").filename() == "");
@@ -84,6 +85,7 @@ TEST_CASE("a doubled leading separator collapses to one root") {
     CHECK(dstd::PathView("//a").filename() == "a");
     CHECK(dstd::PathView("//a").parent().str() == "/");
 }
+#endif
 
 TEST_CASE("a dotfile and a multi-dot name") {
     CHECK(dstd::PathView(".bashrc").extension() == "");

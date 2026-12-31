@@ -29,7 +29,7 @@
 #include <testing_runtime.h>
 #include <testing_utilities.h>
 #include <trace/index/trace_index_helpers.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <atomic>
 #include <chrono>
@@ -445,6 +445,7 @@ TEST_SUITE("SchemaRegistry") {
         CHECK(mentions(what, "bogus"));
     }
 
+#ifndef _WIN32
     TEST_CASE("a schema file that is slow to read holds up no other load") {
         dftu_utils_test::TestEnvironment env(1);
         const auto slow = env.dir() / "slow.yaml";
@@ -483,6 +484,7 @@ TEST_SUITE("SchemaRegistry") {
         CHECK(dftu_utils_test::ok(trace::index::find_schema("load_slow")) !=
               nullptr);
     }
+#endif
 
     TEST_CASE("detection picks a user schema and never one requiring nothing") {
         dftu_utils_test::ok_ref(trace::index::register_schema(

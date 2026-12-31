@@ -16,11 +16,11 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
-#include <sys/resource.h>
+#include <process_usage.h>
 #include <sys/stat.h>
 #include <task_result.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <atomic>
@@ -35,6 +35,7 @@ using namespace std::chrono_literals;
 
 namespace {
 
+#ifndef _WIN32  // which does not count them for a process
 // Voluntary only on Linux: a thread that polls gives up the CPU itself, while
 // preemptions grow with the load of the machine. macOS counts every switch,
 // sleeps too, as involuntary.
@@ -47,15 +48,7 @@ std::int64_t context_switches() {
     return static_cast<std::int64_t>(usage.ru_nvcsw);
 #endif
 }
-
-std::chrono::microseconds cpu_time() {
-    rusage usage{};
-    getrusage(RUSAGE_SELF, &usage);
-    auto us = [](const timeval& tv) {
-        return static_cast<std::int64_t>(tv.tv_sec) * 1000000 + tv.tv_usec;
-    };
-    return std::chrono::microseconds(us(usage.ru_utime) + us(usage.ru_stime));
-}
+#endif
 
 // Runs an operation only in flush(), so a poll from another thread never
 // starts it.
@@ -122,6 +115,7 @@ dstd::UniquePtr<runtime::io::IoBackend> make_flush_only(void*) {
 }  // namespace
 
 TEST_SUITE("ExecutorWakeups") {
+#ifndef _WIN32
     TEST_CASE("idle workers between bursts do not poll on the short timer") {
         // With every worker on the backoff ladder a gap costs about 8 switches
         // per worker, and with one poller far fewer. The bound sits
@@ -155,6 +149,7 @@ TEST_SUITE("ExecutorWakeups") {
         CHECK(switches / BURSTS < MAX_SWITCHES_PER_GAP);
 #endif
     }
+#endif
     TEST_CASE("a worker blocked in get() parks while its task waits") {
         // The task waits on a semaphore that this thread releases after WAIT.
         // A waiter that spins burns about the whole wait of CPU, and one that
@@ -186,8 +181,10 @@ TEST_SUITE("ExecutorWakeups") {
 
         // Let the pool settle on its idle backoff first.
         std::this_thread::sleep_for(100ms);
+#ifndef _WIN32
         const auto before = context_switches();
-        const auto cpu_before = cpu_time();
+#endif
+        const auto cpu_before = dftu_utils_test::cpu_time();
         dstd::Vector<std::chrono::nanoseconds> latencies;
         for (int round = 0; round < ROUNDS; ++round) {
             TaskHandle handle = rt.submit(outer(), "Outer");
@@ -198,20 +195,22 @@ TEST_SUITE("ExecutorWakeups") {
             latencies.push_back(std::chrono::nanoseconds(finished_ns.load()) -
                                 released.time_since_epoch());
         }
+#ifndef _WIN32
         const auto switches = context_switches() - before;
-        const auto cpu = cpu_time() - cpu_before;
+        MESSAGE("context switches over the waits: " << switches);
+#endif
+        const auto cpu = dftu_utils_test::cpu_time() - cpu_before;
         rt.shutdown();
 
         std::sort(latencies.begin(), latencies.end());
         const auto median = latencies[latencies.size() / 2];
-        MESSAGE("context switches over the waits: " << switches);
         MESSAGE("cpu over the waits: " << cpu.count() << " us");
         MESSAGE("median get() return after the release: "
                 << std::chrono::duration_cast<std::chrono::microseconds>(median)
                        .count()
                 << " us");
         CHECK(cpu < MAX_CPU);
-#ifndef DFTRACER_UTILS_VALGRIND_MODE
+#if !defined(DFTRACER_UTILS_VALGRIND_MODE) && !defined(_WIN32)
         // Valgrind runs one thread at a time and switches between them on its
         // own, so the count says nothing there.
         CHECK(switches < MAX_SWITCHES);

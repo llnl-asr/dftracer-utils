@@ -30,6 +30,7 @@
 #include <dftracer/utils/trace/views/fold.h>
 #include <dftracer/utils/trace/views/fold_event.h>
 #include <doctest/doctest.h>
+#include <kept_spill_names.h>
 #include <plugins/fold_harness.h>
 #include <plugins/test_abi_ctx.h>
 #include <scoped_env.h>
@@ -437,6 +438,7 @@ TEST_CASE("the spill runs of a state go on in the next folder") {
 #endif
 
 TEST_CASE("a spill run of a state that fails or was cut tells the reason") {
+    const dftu_utils_test::KeptSpillNames names;
     const dstd::TempDir dir = dftu_utils_test::make_temp_dir(
         "dftu_state_spill_", dstd::fs::temp_directory());
     const dftu_utils_test::ScopedEnv var(common::constants::SPILL_DIR_ENV,
@@ -461,10 +463,12 @@ TEST_CASE("a spill run of a state that fails or was cut tells the reason") {
             return fold();
         }();
         REQUIRE_FALSE(full.has_value());
-        CHECK(common::errorcode_of(full.error()) == common::ErrorCode::Io);
+        CHECK(common::errorcode_of(full.error()) ==
+              dftu_utils_test::PAST_LIMIT_CODE);
         const dstd::String text(full.error().message());
         for (const dstd::StringView part :
-             {dstd::StringView(STATE_NAME), dstd::StringView("File too large"),
+             {dstd::StringView(STATE_NAME),
+              dstd::StringView(dftu_utils_test::PAST_LIMIT_TEXT),
               dstd::StringView(dir.path().str()),
               dstd::StringView(common::constants::SPILL_DIR_ENV)})
             CHECK(text.find(part) != dstd::String::npos);

@@ -136,7 +136,17 @@ struct OneThreadSum {
     }
 };
 
-enum : std::int32_t { NUM, INT, TEXT, SHORT, LIST, DEC, DICT, SAME, VALUES };
+enum : std::int32_t {
+    NUM,
+    INT_COLUMN,
+    TEXT,
+    SHORT_COLUMN,
+    LIST,
+    DEC,
+    DICT,
+    SAME,
+    VALUES
+};
 
 // A group-by's inputs, each of them a view of some layout.
 struct Views {
@@ -237,18 +247,18 @@ dstd::Vector<AggSpec> all_specs() {
     for (const AggOp op : {AggOp::Sum, AggOp::Mean, AggOp::Min, AggOp::Max,
                            AggOp::CountValid, AggOp::First, AggOp::Last}) {
         add(op, NUM);
-        add(op, INT);
+        add(op, INT_COLUMN);
         add(op, DICT);
         add(op, SAME);
     }
     add(AggOp::First, TEXT);
     add(AggOp::Last, TEXT);
-    add(AggOp::First, SHORT);
-    add(AggOp::SetUnion, SHORT);
-    add(AggOp::ListSorted, TEXT, 5, INT);
+    add(AggOp::First, SHORT_COLUMN);
+    add(AggOp::SetUnion, SHORT_COLUMN);
+    add(AggOp::ListSorted, TEXT, 5, INT_COLUMN);
     add(AggOp::SetUnion, LIST);
     add(AggOp::Quantile, NUM, 0.25);
-    add(AggOp::ArgMax, TEXT, 0, INT);
+    add(AggOp::ArgMax, TEXT, 0, INT_COLUMN);
     add(AggOp::Sum, DEC);
     return out;
 }
@@ -378,15 +388,15 @@ TEST_CASE("specs that need the row order fold by window on one thread") {
     auto reg = make_udaf<OneThreadSum>();
     REQUIRE(reg.has_value());
     const Views in = make_views(ROWS, 40, true);
-    dstd::Vector<AggSpec> specs{{AggOp::ArgMaxPos, INT, "hi"},
+    dstd::Vector<AggSpec> specs{{AggOp::ArgMaxPos, INT_COLUMN, "hi"},
                                 {AggOp::ArgMinPos, NUM, "lo"}};
-    AggSpec one{AggOp::Udaf, INT, "u"};
+    AggSpec one{AggOp::Udaf, INT_COLUMN, "u"};
     one.fn = OneThreadSum::NAME;
     // The UDAF reads no null, so the null rows go first.
     Views full;
     full.key = in.key.share();
     for (const Series& v : in.values) full.values.push_back(v.share());
-    full.values[INT] = in.values[DICT].share();
+    full.values[INT_COLUMN] = in.values[DICT].share();
     for (const bool udaf : {false, true}) {
         CAPTURE(udaf);
         const Views& from = udaf ? full : in;
@@ -408,7 +418,7 @@ TEST_CASE("a cap that refuses the flat copy still groups the views") {
     // flat copy is 40 columns of 8 bytes a row.
     constexpr std::size_t WIDE = 40;
     Views in = make_views(ROWS, 100, false);
-    const Series num = in.values[INT].share();
+    const Series num = in.values[INT_COLUMN].share();
     in.values.clear();
     dstd::Vector<AggSpec> specs;
     for (std::size_t c = 0; c < WIDE; ++c) {
@@ -536,7 +546,7 @@ TEST_CASE("a window of a flat list is charged for its own rows") {
 
 TEST_CASE("a large copy stays when the lanes would hold more") {
     const dstd::Vector<AggSpec> specs{{AggOp::Var, NUM, "v"},
-                                      {AggOp::SumSq, INT, "s"}};
+                                      {AggOp::SumSq, INT_COLUMN, "s"}};
     const AlwaysWindows windows(false);
     for (const std::int64_t groups : {std::int64_t{40}, ROWS / 3}) {
         CAPTURE(groups);
@@ -551,7 +561,7 @@ TEST_CASE("a large copy stays when the lanes would hold more") {
     Views in;
     in.key = all.key.share();
     dstd::Vector<AggSpec> kept;
-    for (const std::int32_t col : {INT, NUM, DICT}) {
+    for (const std::int32_t col : {INT_COLUMN, NUM, DICT}) {
         kept.push_back({AggOp::Quantile, static_cast<std::int32_t>(kept.size()),
                         dstd::fmt<"q{}">(col), 0.5});
         in.values.push_back(all.values[static_cast<std::size_t>(col)].share());
@@ -573,7 +583,7 @@ TEST_CASE("a large copy stays when the lanes would hold more") {
 
 TEST_CASE("a first run of one group does not hide the many that follow") {
     const dstd::Vector<AggSpec> specs{{AggOp::Var, NUM, "v"},
-                                      {AggOp::SumSq, INT, "s"}};
+                                      {AggOp::SumSq, INT_COLUMN, "s"}};
     const Views all = make_views(ROWS, 40, false);
     dstd::Vector<std::int64_t> keys(static_cast<std::size_t>(ROWS), 0);
     for (std::int64_t i = MORSEL / 8; i < ROWS; ++i)
@@ -603,7 +613,7 @@ TEST_CASE("a window holds the text of a key that rows share once") {
         CAPTURE(dict);
         Views in;
         in.key = dict ? dictionary(ROWS, flat) : picked.front().share();
-        in.values.push_back(all.values[INT].share());
+        in.values.push_back(all.values[INT_COLUMN].share());
         const DataFrame want = dftu_utils_test::ok(group(in, specs));
         const AlwaysWindows windows;
         const std::uint64_t before = runs();
@@ -628,7 +638,7 @@ TEST_CASE("a key's dictionary longer than a window is not always copied out") {
         Views in;
         in.key = dictionary(
             ROWS, Series::strings(dstd::Span<const dstd::String>(names)));
-        in.values.push_back(all.values[INT].share());
+        in.values.push_back(all.values[INT_COLUMN].share());
         const DataFrame want = dftu_utils_test::ok(group(in, specs));
         const AlwaysWindows windows;
         const std::uint64_t before = runs();
@@ -699,13 +709,13 @@ TEST_CASE("under a cap the windows refuse nothing the copy has room for") {
     // Wide states over keys whose count their dictionary shows: the merge of
     // the lanes asks more than the copy and the tables of those keys.
     Views in = make_views(MOST_ROWS, 40, false);
-    in.values.resize(INT + 1);
+    in.values.resize(INT_COLUMN + 1);
     dstd::Vector<dstd::String> names;
     for (std::int64_t g = 0; g < (std::int64_t{1} << 13); ++g)
         names.push_back(dstd::fmt<"group {}">(g));
     in.key = dictionary(MOST_ROWS,
                         Series::strings(dstd::Span<const dstd::String>(names)));
-    const dstd::Vector<AggSpec> specs{{AggOp::First, INT, "s"},
+    const dstd::Vector<AggSpec> specs{{AggOp::First, INT_COLUMN, "s"},
                                       {AggOp::Last, NUM, "k"}};
     // Two runs take the same memory only on one thread: idle workers keep freed
     // pages for a while, and how many workers overlap moves the peak. So with
@@ -784,7 +794,7 @@ TEST_CASE("text of each layout folds by window as its plain rows do") {
     const auto views = [&](Series (*make)(test_types::CellSpan),
                            bool is_selected) {
         Views out;
-        out.values.push_back(all.values[INT].share());
+        out.values.push_back(all.values[INT_COLUMN].share());
         if (!is_selected) {
             out.key = make(key_rows);
             out.values.insert(out.values.begin(), make(text_rows));
@@ -809,7 +819,7 @@ TEST_CASE("text of each layout folds by window as its plain rows do") {
     Views plain;
     plain.key = test_types::make_string(key_rows);
     plain.values.push_back(test_types::make_string(text_rows));
-    plain.values.push_back(all.values[INT].materialize());
+    plain.values.push_back(all.values[INT_COLUMN].materialize());
     const DataFrame want = dftu_utils_test::ok(group(plain, specs));
     const DataFrame want_no_lists = dftu_utils_test::ok(group(plain, no_lists));
     REQUIRE(want.num_rows() > 500);

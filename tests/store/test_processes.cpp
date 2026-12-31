@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
-#include <dftracer/utils/dstd/clock.h>
+#include <child_process.h>
+#include <dftracer/utils/common/env.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/little_endian.h>
@@ -16,18 +17,15 @@
 #include <dftracer/utils/store/snapshot.h>
 #include <dftracer/utils/store/writer.h>
 #include <doctest/doctest.h>
-#include <signal.h>
+#include <scoped_env.h>
 #include <store/test_support.h>
-#include <sys/wait.h>
 #include <task_result.h>
 #include <testing_utilities.h>
-#include <unistd.h>
 
-#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
+#include <cstdlib>
 #include <utility>
 
 using namespace dftracer::utils;
@@ -38,7 +36,7 @@ using namespace dftracer::utils::store;
 using namespace dftracer::utils::store::test_support;
 
 constexpr int CHILDREN = 8;
-constexpr int RUNTIME_THREADS = 4;
+constexpr int CHILD_THREADS = 4;
 constexpr int RAW_SCOPES = 20;
 constexpr int FOLD_SCOPES = 20;
 constexpr std::uint32_t EXTENT_BYTES = 16 * 1024;
@@ -47,7 +45,10 @@ constexpr std::uint32_t EXTENT_BYTES = 16 * 1024;
 constexpr std::uint64_t EXTENT_QUOTA_BYTES = EXTENT_BYTES;
 constexpr int RETRY_ATTEMPTS = 4000;
 constexpr std::chrono::seconds CHILD_LIMIT{90};
-constexpr std::chrono::seconds REAP_LIMIT{120};
+constexpr int REAP_LIMIT_MS = 120000;
+constexpr const char* ROOT_ENV = "DFTU_TEST_ROOT";
+constexpr const char* NUMBERS_ENV = "DFTU_TEST_NUMBERS";
+constexpr const char* ROUND_ENV = "DFTU_TEST_ROUND";
 constexpr std::int64_t SHARED_BASE = 7;
 constexpr std::int64_t ROUND_STEP = 100;
 constexpr const char* SHARED_SCOPE = "/shared/dup.pfw";
@@ -342,18 +343,10 @@ struct Namespaces {
     engine::NamespaceId durable;
 };
 
-/// What the child reports for a failing workload. The child never returns into
-/// doctest: it writes one line and exits.
+/// What a failing workload says.
 struct ChildFailure {
     dstd::String message;
 };
-
-[[noreturn]] void child_fail(dstd::StringView message) {
-    const dstd::String line = dstd::fmt<"store_processes child: {}\n">(message);
-    std::fputs(line.c_str(), stderr);
-    std::fflush(stderr);
-    ::_exit(1);
-}
 
 /// Commits @p entries, retrying while the writer is busy. When that fails,
 /// notes "<what>: <error>" in @p failure and gives false.
@@ -432,157 +425,15 @@ coro::CoroTask<int> run_workload(engine::Writer& writer, const Namespaces& ids,
     co_return 0;
 }
 
-void run_child(dstd::PathView root, int child, int round, int barrier_read) {
-    // The runtime is built before the barrier so the create that follows the
-    // barrier is the first store call this process makes.
-    Runtime runtime(RUNTIME_THREADS);
-
-    char release = 0;
-    ssize_t got = 0;
-    do {
-        got = ::read(barrier_read, &release, 1);
-    } while (got < 0 && errno == EINTR);
-    if (got < 0) child_fail("barrier read failed");
-    (void)::close(barrier_read);
-
-    engine::WriterOptions options;
-    options.extent_size = EXTENT_BYTES;
-    options.extent_quota_bytes = EXTENT_QUOTA_BYTES;
-    options.commit_bytes = std::uint64_t{1} << 20;
-    options.commit_interval = std::chrono::milliseconds{20};
-    options.host = dstd::String("proc");
-    options.label = dstd::String(dstd::fmt<"round{}">(round));
-
-    auto created = engine::Writer::create(root, *runtime.executor(), options);
-    if (!created.has_value()) {
-        child_fail(dstd::fmt<"create: {}">(created.error().message()));
-    }
-    dstd::UniquePtr<engine::Writer> writer = std::move(*created);
-
-    auto raw = writer->add_namespace(put_spec("proc.raw"));
-    if (!raw.has_value()) child_fail("add proc.raw");
-    auto sum = writer->add_namespace(fold_spec("proc.sum", FoldKind::SumI64));
-    if (!sum.has_value()) child_fail("add proc.sum");
-    auto durable = writer->add_namespace(durable_spec("proc.durable"));
-    if (!durable.has_value()) child_fail("add proc.durable");
-    const Namespaces ids{*raw, *sum, *durable};
-
-    ChildFailure failure;
-    TypedTaskHandle<int> workload =
-        runtime.submit(run_workload(*writer, ids, child, round, failure));
-    if (workload.future.wait_for(CHILD_LIMIT) != std::future_status::ready) {
-        child_fail("workload timed out");
-    }
-    if (dftu_utils_test::ok(workload.get()) != 0) {
-        child_fail(failure.message.empty() ? "workload failed"
-                                           : failure.message);
-    }
-
-    TypedTaskHandle<dstd::Expected<void, dstd::Error>> closing =
-        runtime.submit(writer->close());
-    if (closing.future.wait_for(CHILD_LIMIT) != std::future_status::ready) {
-        child_fail("close timed out");
-    }
-    auto closed = closing.get();
-    if (!closed.has_value()) {
-        child_fail(dstd::fmt<"close: {}">(closed.error().message()));
-    }
-    ::_exit(0);
-}
-
-bool child_succeeded(int status) {
-    return WIFEXITED(status) != 0 && WEXITSTATUS(status) == 0;
-}
-
-dstd::String exit_report(pid_t pid, int status) {
-    if (WIFEXITED(status)) {
-        return dstd::fmt<"child pid {} exited with code {}">(
-            pid, WEXITSTATUS(status));
-    }
-    if (WIFSIGNALED(status)) {
-        return dstd::fmt<"child pid {} was killed by signal {}">(
-            pid, WTERMSIG(status));
-    }
-    return dstd::fmt<"child pid {} ended with status {}">(pid, status);
-}
-
-void reap_children(dstd::Span<const pid_t> pids) {
-    struct ChildExit {
-        pid_t pid;
-        bool done;
-        int status;
-    };
-    dstd::Vector<ChildExit> exits;
-    exits.reserve(pids.size());
-    for (const pid_t pid : pids) exits.push_back({pid, false, 0});
-
-    const auto start = dstd::steady_now();
-    std::size_t remaining = exits.size();
-    while (remaining > 0) {
-        for (ChildExit& child : exits) {
-            if (child.done) continue;
-            int status = 0;
-            const pid_t reaped = ::waitpid(child.pid, &status, WNOHANG);
-            if (reaped == child.pid) {
-                child.done = true;
-                child.status = status;
-                --remaining;
-            }
-        }
-        if (remaining == 0) break;
-        if (dstd::steady_now() - start > REAP_LIMIT) {
-            for (ChildExit& child : exits) {
-                if (!child.done) ::kill(child.pid, SIGKILL);
-            }
-            for (ChildExit& child : exits) {
-                if (!child.done) {
-                    ::waitpid(child.pid, &child.status, 0);
-                    child.done = true;
-                }
-            }
-            FAIL("the children did not finish within " << REAP_LIMIT.count()
-                                                       << "s");
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds{2});
-    }
-
-    for (ChildExit& child : exits) {
-        const bool succeeded = child_succeeded(child.status);
-        CHECK_MESSAGE(succeeded, exit_report(child.pid, child.status));
-    }
-}
-
 void run_round(dstd::PathView root, int round) {
-    int barrier[2];
-    if (::pipe(barrier) != 0) {
-        FAIL("pipe failed: " << std::strerror(errno));
-    }
-
-    dstd::Vector<pid_t> pids;
-    bool forked = true;
-    for (int child = 0; child < CHILDREN && forked; ++child) {
-        const pid_t pid = ::fork();
-        if (pid < 0) {
-            forked = false;
-            break;
-        }
-        if (pid == 0) {
-            (void)::close(barrier[1]);
-            run_child(root, child, round, barrier[0]);
-        }
-        pids.push_back(pid);
-    }
-
-    (void)::close(barrier[0]);
-    (void)::close(barrier[1]);
-
-    if (!forked) {
-        for (const pid_t pid : pids) ::kill(pid, SIGKILL);
-        for (const pid_t pid : pids) ::waitpid(pid, nullptr, 0);
-        FAIL("fork failed: " << std::strerror(errno));
-    }
-
-    reap_children(pids);
+    const dftu_utils_test::ScopedTestDir numbers("store_processes_numbers");
+    const dftu_utils_test::ScopedEnv in_root(ROOT_ENV, dstd::Path(root));
+    const dftu_utils_test::ScopedEnv in_numbers(NUMBERS_ENV, numbers.path());
+    const dftu_utils_test::ScopedEnv in_round(ROUND_ENV,
+                                              dstd::to_string(round));
+    dftu_utils_test::ChildProcesses("child: one writer of eight", CHILDREN,
+                                    REAP_LIMIT_MS)
+        .join();
 }
 
 void copy_files(dstd::PathView from, dstd::PathView to) {
@@ -597,14 +448,60 @@ void copy_files(dstd::PathView from, dstd::PathView to) {
 
 }  // namespace
 
+TEST_CASE("child: one writer of eight" * doctest::skip()) {
+    fresh_process::announce();
+    const dstd::PathView root(
+        common::Env::get<dstd::StringView>(ROOT_ENV).value());
+    const dstd::PathView numbers(
+        common::Env::get<dstd::StringView>(NUMBERS_ENV).value());
+    const int round = common::Env::get<int>(ROUND_ENV).value();
+
+    // The runtime is built before the wait, so that the create after it is the
+    // first store call this process makes.
+    Runtime runtime(CHILD_THREADS);
+    const int child = dftu_utils_test::take_number(numbers);
+    REQUIRE(
+        dftu_utils_test::wait_for_number(numbers, CHILDREN - 1, CHILD_LIMIT));
+
+    engine::WriterOptions options;
+    options.extent_size = EXTENT_BYTES;
+    options.extent_quota_bytes = EXTENT_QUOTA_BYTES;
+    options.commit_bytes = std::uint64_t{1} << 20;
+    options.commit_interval = std::chrono::milliseconds{20};
+    options.host = dstd::String("proc");
+    options.label = dstd::String(dstd::fmt<"round{}">(round));
+
+    auto created = engine::Writer::create(root, *runtime.executor(), options);
+    REQUIRE_MESSAGE(created.has_value(), created.error().message());
+    dstd::UniquePtr<engine::Writer> writer = std::move(*created);
+
+    auto raw = writer->add_namespace(put_spec("proc.raw"));
+    REQUIRE(raw.has_value());
+    auto sum = writer->add_namespace(fold_spec("proc.sum", FoldKind::SumI64));
+    REQUIRE(sum.has_value());
+    auto durable = writer->add_namespace(durable_spec("proc.durable"));
+    REQUIRE(durable.has_value());
+    const Namespaces ids{*raw, *sum, *durable};
+
+    ChildFailure failure;
+    TypedTaskHandle<int> workload =
+        runtime.submit(run_workload(*writer, ids, child, round, failure));
+    REQUIRE(workload.future.wait_for(CHILD_LIMIT) == std::future_status::ready);
+    REQUIRE_MESSAGE(dftu_utils_test::ok(workload.get()) == 0, failure.message);
+
+    TypedTaskHandle<dstd::Expected<void, dstd::Error>> closing =
+        runtime.submit(writer->close());
+    REQUIRE(closing.future.wait_for(CHILD_LIMIT) == std::future_status::ready);
+    const auto closed = closing.get();
+    REQUIRE_MESSAGE(closed.has_value(), closed.error().message());
+}
+
 TEST_CASE("processes: eight writers on one root read back once") {
     dftu_utils_test::ScopedTestDir dir("store_processes_root");
     dftu_utils_test::ScopedTestDir first("store_processes_round_one");
 
-    // Both rounds fork before the parent starts any thread: a snapshot open
-    // starts the default runtime's workers, and ThreadSanitizer refuses a
-    // fork after that. Data files never change once closed, so a copy taken
-    // after round one is the root as round one left it.
+    // Data files never change once closed, so a copy taken after round one is
+    // the root as round one left it.
     run_round(dir.path(), 1);
     copy_files(dir.path(), first.path());
     run_round(dir.path(), 2);

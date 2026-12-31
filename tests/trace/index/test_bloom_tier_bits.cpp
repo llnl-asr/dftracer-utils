@@ -67,11 +67,7 @@ dstd::Map<dstd::String, std::uint64_t> namespace_digests(
     dstd::PathView index_path, dstd::StringView dir) {
     dstd::Map<dstd::String, std::uint64_t> out;
     const auto without_dir = [&dir](dstd::StringView bytes) {
-        dstd::String text(bytes);
-        for (auto at = text.find(dir); at != dstd::String::npos;
-             at = text.find(dir, at))
-            text.erase(at, dir.size());
-        return text;
+        return dftu_utils_test::without_folder(bytes, dir);
     };
     for (const auto& r : dftu_utils_test::dump_index(index_path)) {
         auto [it, fresh] =

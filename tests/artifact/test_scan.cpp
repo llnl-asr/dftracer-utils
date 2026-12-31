@@ -12,7 +12,6 @@
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/memory/pool.h>
 #include <scoped_env.h>
-#include <unistd.h>
 
 #include <chrono>
 #include <condition_variable>
@@ -321,10 +320,13 @@ TEST_CASE("an open follows a symlink once") {
                              rows_of(folder[0] == 'o' ? 1 : 2, LARGE), 0),
                    "save");
     }
-    REQUIRE(::symlink("one/a.dfa", link.c_str()) == 0);
+    const auto point_to = [&](dstd::StringView folder) {
+        return dftu_utils_test::has_symlink(dstd::Path(folder) / "a.dfa", link);
+    };
+    if (!point_to("one")) return;
     dstd::Function<void()> change = [&] {
-        REQUIRE(::unlink(link.c_str()) == 0);
-        REQUIRE(::symlink("two/a.dfa", link.c_str()) == 0);
+        require_ok(dstd::fs::remove(link), "remove");
+        REQUIRE(point_to("two"));
     };
     artifact::detail::call_before_read(&change);
     const auto file = File::open(link);

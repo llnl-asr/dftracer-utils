@@ -18,9 +18,11 @@
 #include <doctest/doctest.h>
 #include <fcntl.h>
 #include <file_faults.h>
-#include <sys/mman.h>
+#include <mapped_pages.h>
 #include <sys/stat.h>
+#include <task_result.h>
 #include <testing_utilities.h>
+#include <unix_process.h>
 
 #include <atomic>
 #include <cerrno>
@@ -49,6 +51,29 @@ dstd::OpenOptions options(dstd::Access access, dstd::Creation creation) {
     o.access = access;
     o.creation = creation;
     return o;
+}
+
+#ifndef _WIN32
+/// The bytes of the disk that @p file holds, which can pass its size.
+std::uint64_t reserved_bytes(const dstd::File& file) {
+    struct stat st{};
+    REQUIRE(::fstat(file.native_handle(), &st) == 0);
+    return static_cast<std::uint64_t>(st.st_blocks) * 512;
+}
+#endif
+
+/// Whether a program that this process starts gets the open @p file.
+bool is_inherited(const dstd::File& file) {
+#ifdef _WIN32
+    DWORD flags = 0;
+    REQUIRE(::GetHandleInformation(
+                reinterpret_cast<HANDLE>(file.native_handle()), &flags) != 0);
+    return (flags & HANDLE_FLAG_INHERIT) != 0;
+#else
+    const int flags = ::fcntl(file.native_handle(), F_GETFD);
+    REQUIRE(flags >= 0);
+    return (flags & FD_CLOEXEC) == 0;
+#endif
 }
 
 /// Creates the file "a.bin" in @p dir, open with @p access.
@@ -278,14 +303,11 @@ TEST_CASE("bypass caching opens or reports Unsupported") {
     }
     REQUIRE(align != 0);
     REQUIRE(align <= 4096);
-    void* raw = nullptr;
-    REQUIRE(::posix_memalign(&raw, align, 4096) == 0);
-    auto* buf = static_cast<std::uint8_t*>(raw);
+    alignas(4096) static std::uint8_t buf[4096];
     auto n = f->read_at(4096, dstd::Span<std::uint8_t>(buf, 4096));
     CHECK(n.value() == 4096);
     CHECK(buf[0] == 7);
     CHECK(buf[4095] == 7);
-    std::free(raw);
 }
 
 TEST_CASE("temporary storage and buffered positional IO") {
@@ -299,9 +321,7 @@ TEST_CASE("temporary storage and buffered positional IO") {
     REQUIRE(entries);
     CHECK(entries->begin() == entries->end());
     auto& file = temp->file();
-    const auto flags = ::fcntl(file.native_handle(), F_GETFD);
-    REQUIRE(flags >= 0);
-    CHECK((flags & FD_CLOEXEC) != 0);
+    CHECK_FALSE(is_inherited(file));
     std::uint8_t buffer[3];
     dstd::FileWriter writer(file, buffer, 1);
     REQUIRE(writer.write({"a", 1}));
@@ -327,17 +347,14 @@ TEST_CASE("temporary storage and buffered positional IO") {
 
 TEST_CASE("one write or read may hold more than 2 GiB") {
     constexpr std::size_t SIZE = (std::size_t{1} << 31) + 4096;
-    // Mapped and never touched, so it takes no memory.
-    void* const mapped = ::mmap(nullptr, SIZE, PROT_READ | PROT_WRITE,
-                                MAP_PRIVATE | MAP_ANON, -1, 0);
-    REQUIRE(mapped != MAP_FAILED);
-    const dstd::Span<std::uint8_t> block(static_cast<std::uint8_t*>(mapped),
-                                         SIZE);
-    const auto null =
-        dstd::File::open("/dev/null", {.access = dstd::Access::ReadWrite});
+    const dftu_utils_test::MappedPages mapped(SIZE);
+    const dstd::Span<std::uint8_t> block(
+        reinterpret_cast<std::uint8_t*>(mapped.data()), SIZE);
+    const auto null = dstd::File::open(unix_process::NULL_DEVICE,
+                                       {.access = dstd::Access::ReadWrite});
     REQUIRE(null);
-    const dstd::ByteView bytes(reinterpret_cast<const std::byte*>(mapped),
-                               SIZE);
+    const dstd::ByteView bytes(
+        reinterpret_cast<const std::byte*>(mapped.data()), SIZE);
     const dstd::Span<const dstd::ByteView> parts(&bytes, 1);
     CHECK(null->write_at(0, bytes).value_or(0) == dstd::File::MAX_IO_BYTES);
     CHECK(null->write_vectored_at(0, parts).value_or(0) ==
@@ -350,7 +367,6 @@ TEST_CASE("one write or read may hold more than 2 GiB") {
     CHECK(null->read_at(0, block).value_or(1) == 0);
     const dstd::Span<const dstd::Span<std::uint8_t>> blocks(&block, 1);
     CHECK(null->read_vectored_at(0, blocks).value_or(1) == 0);
-    ::munmap(mapped, SIZE);
 }
 
 TEST_CASE(
@@ -382,11 +398,14 @@ TEST_CASE("preallocate reserves space and keeps the file size") {
     REQUIRE(temp);
     auto& f = temp->file();
     REQUIRE(f.write_all_at(0, {"abc", 3}));
+#ifdef _WIN32
+    dftu_utils_test::expect_condition(f.preallocate(0, SPACE_BYTES),
+                                      dstd::Condition::Unsupported);
+#else
     REQUIRE(f.preallocate(0, SPACE_BYTES));
+    CHECK(reserved_bytes(f) >= SPACE_BYTES);
+#endif
     CHECK(*f.size() == 3);
-    struct stat st{};
-    REQUIRE(::fstat(f.native_handle(), &st) == 0);
-    CHECK(static_cast<std::uint64_t>(st.st_blocks) * 512 >= SPACE_BYTES);
     std::uint8_t first[3];
     REQUIRE(f.read_exact_at(0, first));
     CHECK(std::memcmp(first, "abc", 3) == 0);
@@ -490,8 +509,10 @@ TEST_CASE("temporary directory ownership follows moves") {
 TEST_CASE("storage errors preserve the portable condition") {
     CHECK(dstd::internal::condition_from_errno(ENOSPC) ==
           dstd::Condition::NoSpace);
+#ifdef EDQUOT
     CHECK(dstd::internal::condition_from_errno(EDQUOT) ==
           dstd::Condition::NoSpace);
+#endif
     CHECK(dstd::internal::condition_from_errno(ENOMEM) ==
           dstd::Condition::OutOfMemory);
 }
@@ -510,10 +531,12 @@ TEST_CASE("a lack of files or memory is told apart from a bad file") {
     CHECK_FALSE(dstd::is_os_exhausted(full_budget));
     CHECK_FALSE(
         dstd::is_out_of_resources(dstd::internal::errno_error(EIO, "open")));
+#ifdef EDQUOT
     const auto quota = dstd::internal::errno_error(EDQUOT, "pwrite");
     CHECK(quota.is(dstd::Condition::NoSpace));
     CHECK(quota.is_code(dstd::OsError::QuotaReached));
     CHECK_FALSE(dstd::is_out_of_resources(quota));
+#endif
     CHECK_FALSE(dstd::internal::errno_error(ENOSPC, "pwrite")
                     .is_code(dstd::OsError::QuotaReached));
 

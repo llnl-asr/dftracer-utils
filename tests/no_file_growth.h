@@ -2,14 +2,27 @@
 #ifndef DFTRACER_UTILS_TESTS_NO_FILE_GROWTH_H
 #define DFTRACER_UTILS_TESTS_NO_FILE_GROWTH_H
 
+#include <cstddef>
+
+#ifdef _WIN32
+#include <disk_room.h>
+
+#include <cstdint>
+#else
 #include <signal.h>
 #include <sys/resource.h>
-
-#include <cstddef>
+#endif
 
 // Until it ends, a write past `bytes` of any file of the process fails with
 // EFBIG, as one on a full disk fails with ENOSPC. Only for a fresh process.
 struct NoFileGrowth {
+#ifdef _WIN32
+    explicit NoFileGrowth(std::size_t bytes)
+        : room_(static_cast<std::int64_t>(bytes)) {}
+
+   private:
+    dftu_utils_test::DiskRoom room_;
+#else
     explicit NoFileGrowth(std::size_t bytes) {
         ::signal(SIGXFSZ, SIG_IGN);
         ::getrlimit(RLIMIT_FSIZE, &before_);
@@ -23,6 +36,7 @@ struct NoFileGrowth {
 
    private:
     rlimit before_{};
+#endif
 };
 
 #endif  // DFTRACER_UTILS_TESTS_NO_FILE_GROWTH_H

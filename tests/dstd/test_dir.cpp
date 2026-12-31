@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/temp_dir.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
+#include <testing_utilities.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -66,21 +67,6 @@ bool exists(const dstd::Path& path) {
     return dstd::fs::exists(path).value_or(false);
 }
 
-/// Makes a symlink. False where the user may not make one, as on Windows
-/// without the developer mode.
-bool has_symlink(dstd::PathView target, dstd::PathView link) {
-    const auto made = dstd::fs::create_symlink(target, link);
-#ifdef _WIN32
-    if (!made && made.error().message().find("Windows error 1314") !=
-                     dstd::StringView::npos) {
-        MESSAGE("this user may not make a symlink");
-        return false;
-    }
-#endif
-    REQUIRE(made.has_value());
-    return true;
-}
-
 dstd::Expected<void, dstd::Error> copy_tree_in(const Folder& dir,
                                                dstd::StringView from,
                                                dstd::StringView to,
@@ -97,7 +83,7 @@ TEST_CASE("remove_all counts what it removed and never follows a link") {
     dir.create_file("root/sub/nested/c.txt", "x");
     dir.create_file("keep/d.txt", "x");
     const dstd::Path link = dir.file("root/link");
-    if (!has_symlink(dir.file("keep"), link)) return;
+    if (!dftu_utils_test::has_symlink(dir.file("keep"), link)) return;
 
     const auto removed = dstd::fs::remove_all(in(dir, "root").view());
     REQUIRE(removed.has_value());
@@ -120,7 +106,7 @@ TEST_CASE("Dir lists names and kinds without a stat") {
     dir.create_file("root/a.txt", "hello");
     dir.create_file("root/b.txt", "x");
     dir.create_dir("root/sub");
-    if (!has_symlink("a.txt", dir.file("root/link"))) return;
+    if (!dftu_utils_test::has_symlink("a.txt", dir.file("root/link"))) return;
 
     auto handle = dstd::Dir::open(in(dir, "root").view());
     REQUIRE(handle.has_value());
@@ -227,7 +213,7 @@ TEST_CASE("Dir removes a directory only when it is empty, in one step") {
 TEST_CASE("Dir opens its own handle and refuses a symlink when asked") {
     const Folder dir("dstd_fs_dir_nofollow");
     dir.create_file("root/real/a.txt", "a");
-    if (!has_symlink("real", in(dir, "root/alias"))) return;
+    if (!dftu_utils_test::has_symlink("real", in(dir, "root/alias"))) return;
     auto handle = dstd::Dir::open(in(dir, "root").view());
     REQUIRE(handle.has_value());
 
@@ -244,7 +230,7 @@ TEST_CASE("Dir opens its own handle and refuses a symlink when asked") {
     CHECK_FALSE(handle->open_dir_nofollow("alias").has_value());
     CHECK(handle->open_dir("alias").has_value());
 
-    REQUIRE(has_symlink("a.txt", in(dir, "root/real/link")));
+    REQUIRE(dftu_utils_test::has_symlink("a.txt", in(dir, "root/real/link")));
     const auto file = dstd::internal::open_file_nofollow(*real, "a.txt");
     REQUIRE(file.has_value());
     CHECK(file->size().value_or(0) == 1);
@@ -256,7 +242,8 @@ TEST_CASE("Dir renames and links by handle without replacing an entry") {
     dir.create_file("from/a.txt", "a");
     dir.create_file("from/b.txt", "b");
     dir.create_file("to/b.txt", "old");
-    const bool has_dangling = has_symlink("nowhere", dir.file("to/dangling"));
+    const bool has_dangling =
+        dftu_utils_test::has_symlink("nowhere", dir.file("to/dangling"));
     auto from = dstd::Dir::open(in(dir, "from").view());
     auto to = dstd::Dir::open(in(dir, "to").view());
     REQUIRE(from.has_value());
@@ -370,7 +357,9 @@ TEST_CASE("walk is depth first and visits a parent before its children") {
 TEST_CASE("walk does not follow a symlinked directory") {
     const Folder dir("dstd_fs_walk_link");
     dir.create_file("root/sub/b.txt", "x");
-    if (!has_symlink(dir.file("root/sub"), dir.file("root/link"))) return;
+    if (!dftu_utils_test::has_symlink(dir.file("root/sub"),
+                                      dir.file("root/link")))
+        return;
 
     dstd::Vector<dstd::String> visited;
     const auto walked = dstd::fs::walk(
@@ -391,7 +380,8 @@ TEST_CASE("a trailing separator never follows a symlinked directory") {
     const Folder dir("dstd_fs_trailing_sep");
     dir.create_file("victim/keep", "x");
     dir.create_file("victim/sub/deep", "x");
-    if (!has_symlink(dir.file("victim"), dir.file("lnk"))) return;
+    if (!dftu_utils_test::has_symlink(dir.file("victim"), dir.file("lnk")))
+        return;
     const dstd::Path link(dstd::fmt<"{}/">(dir.file("lnk")));
 
     dstd::Vector<dstd::String> visited;
@@ -412,7 +402,8 @@ TEST_CASE("a trailing separator never follows a symlinked directory") {
     CHECK(exists(dir.file("victim/keep")));
     CHECK(exists(dir.file("victim/sub/deep")));
 
-    if (!has_symlink(dir.file("victim"), dir.file("lnk2"))) return;
+    if (!dftu_utils_test::has_symlink(dir.file("victim"), dir.file("lnk2")))
+        return;
     dstd::fs::remove(dstd::Path(dstd::fmt<"{}/">(dir.file("lnk2"))).view())
         .discard();
     CHECK(exists(dir.file("victim/keep")));
@@ -469,7 +460,7 @@ TEST_CASE("copy_tree copies files, directories and symlinks") {
     dir.create_dir("src/sub");
     dir.create_file("src/a.txt", "alpha");
     dir.create_file("src/sub/b.txt", "beta");
-    if (!has_symlink("a.txt", dir.file("src/ln"))) return;
+    if (!dftu_utils_test::has_symlink("a.txt", dir.file("src/ln"))) return;
 
     REQUIRE(copy_tree_in(dir, "src", "dst", dstd::fs::CopyMode::FailIfExists)
                 .has_value());
@@ -518,8 +509,8 @@ TEST_CASE("copy_tree copies a link to a folder that comes later") {
     const Folder dir("dstd_fs_copy_links");
     dir.create_dir("src/z");
     dir.create_file("src/z/inner", "x");
-    if (!has_symlink("z", dir.file("src/a"))) return;
-    if (!has_symlink("gone", dir.file("src/b"))) return;
+    if (!dftu_utils_test::has_symlink("z", dir.file("src/a"))) return;
+    if (!dftu_utils_test::has_symlink("gone", dir.file("src/b"))) return;
 
     REQUIRE(copy_tree_in(dir, "src", "dst", dstd::fs::CopyMode::FailIfExists)
                 .has_value());

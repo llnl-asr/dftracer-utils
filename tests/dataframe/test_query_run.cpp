@@ -136,7 +136,7 @@ TEST_CASE("a query gets the memory that another one gives back") {
         REQUIRE(build);
         CHECK(build->push() == memory::Status::Pending);
     }
-    auto task = full.rt.submit(wait_in(&b, 32 * MIB, LONG));
+    auto task = full.rt.submit(wait_in(&b, 32 * MIB, LONG_TIMES));
     REQUIRE(is_parked());
     a.held.release();
     finish(task);
@@ -339,8 +339,8 @@ TEST_CASE("a grant that comes too late stops nobody") {
         CHECK(b.how == WaitEnd::Refused);
     }
     SUBCASE("within the last try of the first part") {
-        times.retry = LONG.part;
-        times.total = LONG.total;
+        times.retry = LONG_TIMES.part;
+        times.total = LONG_TIMES.total;
         auto task = full.rt.submit(wait_in(&b, 32 * MIB, times));
         REQUIRE(is_parked());
         Tries tries;
@@ -571,7 +571,7 @@ bool was_stopped(const dstd::Result<DataFrame>& got) {
 }  // namespace
 
 TEST_CASE("a sort waits for the memory that another query took") {
-    const Times times(LONG);
+    const Times times(LONG_TIMES);
     const CapGuard cap(cap_with(256 * MIB));
     Query other(1);
     Grabber grabber(other.part->pool());
@@ -602,7 +602,7 @@ TEST_CASE("a sort waits for the memory that another query took") {
 }
 
 TEST_CASE("a group by waits for the memory that another query took") {
-    const Times times(LONG);
+    const Times times(LONG_TIMES);
     const CapGuard cap(cap_with(256 * MIB));
     Query other(1);
     Grabber grabber(other.part->pool());
@@ -632,7 +632,7 @@ coro::CoroTask<void> give_back(Grabber* grabber) {
 TEST_CASE("a group by of lists that have no slice waits for its room") {
     // A morsel never fits, and a few of its rows do.
     constexpr std::int32_t ITEMS = 64;
-    const Times times(LONG);
+    const Times times(LONG_TIMES);
     dstd::Vector<std::int64_t> k(static_cast<std::size_t>(MORSEL));
     dstd::Vector<std::int32_t> ends(k.size() + 1);
     for (std::size_t r = 0; r < k.size(); ++r) {
@@ -662,7 +662,7 @@ TEST_CASE("a group by of lists that have no slice waits for its room") {
 }
 
 TEST_CASE("a group by waits for the room to read its groups back") {
-    const Times times(LONG);
+    const Times times(LONG_TIMES);
     const CapGuard cap(cap_with(256 * MIB));
     Query other(1);
     Grabber grabber(other.part->pool());
@@ -680,7 +680,7 @@ TEST_CASE("a group by waits for the room to read its groups back") {
 }
 
 TEST_CASE("a group by that waits leaves its one worker to the others") {
-    const Times times(LONG);
+    const Times times(LONG_TIMES);
     const CapGuard cap(cap_with(256 * MIB));
     Query other(1);
     Grabber grabber(other.part->pool());
@@ -698,7 +698,7 @@ TEST_CASE("a group by that waits leaves its one worker to the others") {
 }
 
 TEST_CASE("windows that wait leave their one worker to the others") {
-    const Times times(LONG);
+    const Times times(LONG_TIMES);
     const CapGuard cap(cap_with(256 * MIB));
     Query other(1);
     Grabber grabber(other.part->pool());
@@ -827,7 +827,7 @@ TEST_CASE("two sorts that need the last memory") {
     });
     const std::size_t before = wait_count();
     SUBCASE("the one that waits gets it, and both are whole") {
-        const Times times(LONG);
+        const Times times(LONG_TIMES);
         small = run(plan);
         REQUIRE(has_begun(before));
         grabber.give_back();
@@ -841,7 +841,7 @@ TEST_CASE("two sorts that need the last memory") {
     }
     SUBCASE("the larger one ends with an error, and the other is whole") {
         WaitTimes long_stop = times_of(SCALE > 1 ? 3000 : 10000);
-        long_stop.total = LONG.total;
+        long_stop.total = LONG_TIMES.total;
         const Times times(long_stop);
         small = run(plan);
         REQUIRE(are_asking(1));
@@ -1022,7 +1022,7 @@ struct Paused {
 }  // namespace
 
 TEST_CASE("a merge that another sort left no room waits for it") {
-    const Times times(LONG);
+    const Times times(LONG_TIMES);
     const CapGuard cap(cap_with(256 * MIB));
     Puller puller(
         LazyFrame::scan(dstd::make_shared<test_types::HookedSource>(
@@ -1613,7 +1613,7 @@ TEST_CASE("a shutdown ends the waits, and what they held is free") {
     SUBCASE("of a query") {
         Full full;
         Query a(40 * MIB), b(8 * MIB);
-        auto task = full.rt.submit(wait_in(&b, 32 * MIB, LONG));
+        auto task = full.rt.submit(wait_in(&b, 32 * MIB, LONG_TIMES));
         REQUIRE(is_parked());
         full.rt.shutdown();
         static_cast<void>(task.get());
@@ -1622,7 +1622,7 @@ TEST_CASE("a shutdown ends the waits, and what they held is free") {
         CHECK_FALSE(a.part->should_stop());
     }
     SUBCASE("of a stream that then goes") {
-        const Times times(LONG);
+        const Times times(LONG_TIMES);
         const CapGuard cap(cap_with(256 * MIB));
         for (LazyFrame (*const plan_of)(Hook) : {&sort_rows, &group_rows}) {
             const std::size_t admitted =
@@ -1681,7 +1681,7 @@ void query_in_child() {
 TEST_CASE("a forked child has queries of its own beside a wait of its parent") {
     Full full;
     Query a(40 * MIB), b(8 * MIB);
-    auto task = full.rt.submit(wait_in(&b, 32 * MIB, LONG));
+    auto task = full.rt.submit(wait_in(&b, 32 * MIB, LONG_TIMES));
     REQUIRE(is_parked());
     int status = memory_test::run_in_child(query_in_child, 60 * SCALE);
     REQUIRE(WIFEXITED(status));

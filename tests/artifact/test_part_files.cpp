@@ -6,8 +6,6 @@
 #include <dftracer/utils/artifact/part_file.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/pair.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include <utility>
 
@@ -64,38 +62,36 @@ void change_list(const dstd::Path& path, Change change) {
 
 }  // namespace
 
-// First, because a child of a process with the threads of a runtime can hang.
+// It ends before the first file gets its last name, or while the other bytes
+// are copied to a file that is there.
+TEST_CASE("child: dies before the last names" * doctest::skip()) {
+    const dstd::Path folder = child_path();
+    const bool is_there = child_number() == 1;
+    const dstd::Path path = folder / (is_there ? "old.dfa" : "new.dfa");
+    if (is_there) add_note(path, "n", "1");
+    Writer writer = open_writer(path);
+    Random random(1);
+    Bytes bytes(2 * artifact::detail::Output::WRITE_BYTES);
+    for (std::uint8_t& b : bytes) b = static_cast<std::uint8_t>(random());
+    require_ok(writer.add_blob("b", bytes, "x/y"), "add_blob");
+    for (const std::uint64_t n : {0, 1})
+        require_ok(writer.add_table("t", rows_of(n, LARGE), {.partition = n}),
+                   "add_table");
+    int links = 0;
+    // The first one is that of the lock.
+    const ChangeHook hook([&](IoStep step) -> dstd::Result<void> {
+        if (is_there ? step == IoStep::Write
+                     : step == IoStep::Link && ++links == 2)
+            ::_exit(0);
+        return {};
+    });
+    static_cast<void>(writer.commit().has_value());
+    FAIL("the commit came to its end");
+}
+
 TEST_CASE("a crash before the last names leaves only files that go") {
     ScopedTestDir dir("artifact_parts_crash");
-    // It ends before the first file gets its last name, or while the other
-    // bytes are copied to a file that is there.
-    const auto start = [&](const dstd::Path& path, bool is_there) {
-        return start_child([&]() -> int {
-            if (is_there) add_note(path, "n", "1");
-            Writer writer = open_writer(path);
-            Random random(1);
-            Bytes bytes(2 * artifact::detail::Output::WRITE_BYTES);
-            for (std::uint8_t& b : bytes)
-                b = static_cast<std::uint8_t>(random());
-            if (!writer.add_blob("b", bytes, "x/y")) return 1;
-            for (const std::uint64_t n : {0, 1})
-                if (!writer.add_table("t", rows_of(n, LARGE), {.partition = n}))
-                    return 1;
-            int links = 0;
-            // The first one is that of the lock.
-            const ChangeHook hook([&](IoStep step) -> dstd::Result<void> {
-                if (is_there ? step == IoStep::Write
-                             : step == IoStep::Link && ++links == 2)
-                    ::_exit(0);
-                return {};
-            });
-            static_cast<void>(writer.commit().has_value());
-            return 2;
-        });
-    };
-    const pid_t children[] = {start(dir.file("new.dfa"), false),
-                              start(dir.file("old.dfa"), true)};
-    for (const pid_t child : children) REQUIRE(code_of(child) == 0);
+    run_children("child: dies before the last names", dir.path(), 2);
     for (const bool is_there : {false, true}) {
         CAPTURE(is_there);
         const dstd::Path path = dir.file(is_there ? "old.dfa" : "new.dfa");
@@ -439,7 +435,7 @@ TEST_CASE("a part file stays for the readers of a copy that moved away") {
     }
     // The drop gave it the time of now, and its owner may not write to it.
     age(file, 26 * 3600);
-    REQUIRE(::chmod(file.c_str(), 0444) == 0);
+    set_mode(file, 0444);
     const auto plan = plan_of(b, "t");
     REQUIRE(plan.has_value());
     require_ok(artifact::compact(b), "compact");
@@ -529,12 +525,12 @@ TEST_CASE("a drop gives no new time to what a link names") {
     SUBCASE("the folder is a link") {
         const dstd::Path moved = elsewhere / file.view().filename();
         require_ok(dstd::fs::rename(folder, elsewhere), "rename");
-        REQUIRE(::symlink(elsewhere.c_str(), folder.c_str()) == 0);
+        if (!dftu_utils_test::has_symlink(elsewhere, folder)) return;
         file = moved;
     }
     SUBCASE("the file is a link") {
         require_ok(dstd::fs::rename(file, elsewhere), "rename");
-        REQUIRE(::symlink(elsewhere.c_str(), file.c_str()) == 0);
+        if (!dftu_utils_test::has_symlink(elsewhere, file)) return;
         file = elsewhere;
     }
     SUBCASE("there is no link") { is_link = false; }
@@ -618,8 +614,8 @@ TEST_CASE("a file beside that can use the parts keeps them") {
         change_later();
     }
     SUBCASE("nobody may read it now") {
-        if (::getuid() == 0) return;
-        REQUIRE(::chmod(beside.c_str(), 0) == 0);
+        if (::geteuid() == 0) return;
+        set_mode(beside, 0);
         is_known = false;
     }
     if (hours_later > 0)
@@ -682,7 +678,7 @@ TEST_CASE("a parts folder that is a link is read and never cleaned") {
         CHECK(files_in(elsewhere).size() == 2);
     };
     SUBCASE("a link") {
-        REQUIRE(::symlink("elsewhere", folder.c_str()) == 0);
+        if (!dftu_utils_test::has_symlink("elsewhere", folder)) return;
         check();
         CHECK(reads_as(path, {1}));
         const ShiftedClock clock(9 * 24);

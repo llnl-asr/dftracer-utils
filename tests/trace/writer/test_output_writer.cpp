@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <child_process.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/named.h>
 #include <dftracer/utils/coro/scope.h>
@@ -8,8 +9,10 @@
 #include <dftracer/utils/dataframe/internal/decimal_arith.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/file.h>
+#include <dftracer/utils/dstd/file_probe.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/open_dirs.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
@@ -28,13 +31,13 @@
 #include <memory/fresh_process.h>
 #include <small_files.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <trace/views/test_view_common.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -345,20 +348,33 @@ dstd::Vector<dstd::String> names_in(dstd::PathView dir) {
     return names;
 }
 
-std::uint64_t dead_pid() {
-    const pid_t child = ::fork();
-    REQUIRE(child >= 0);
-    if (child == 0) ::_exit(0);
-    int status = 0;
-    REQUIRE(::waitpid(child, &status, 0) == child);
-    return static_cast<std::uint64_t>(child);
-}
-
 bool has_name(dstd::PathView dir, dstd::StringView name) {
     for (const dstd::String& n : names_in(dir))
         if (dstd::StringView(n) == name) return true;
     return false;
 }
+
+#if DFTRACER_UTILS_TEST_PROBES
+// Windows tries the rename of a closed output again for a moment.
+int rename_tries() {
+    static const int s_tries = [] {
+        int tries = 1;
+        while (dstd::internal::wait_to_move_dir(tries - 1)) ++tries;
+        return tries;
+    }();
+    return s_tries;
+}
+
+// The renames that fail after the one that fails now.
+std::atomic<int> g_later_faults{0};
+
+void fail_next_rename() {
+    if (g_later_faults.fetch_sub(1) > 0)
+        dstd::detail::plan_file_fault(dftu_utils_test::FileCall::Rename,
+                                      dftu_utils_test::FileFault::Failed, 0,
+                                      &fail_next_rename);
+}
+#endif
 
 // Whether the last component of `path` is one of `dir`'s entries.
 bool has_entry(dstd::PathView dir, dstd::PathView path) {
@@ -479,7 +495,7 @@ TEST_SUITE("trace.writer.output_writer") {
 
     TEST_CASE("the next write removes leftover staging siblings only") {
         TestEnvironment env(0);
-        const std::uint64_t gone = dead_pid();
+        const std::uint64_t gone = dftu_utils_test::ended_process();
         const dstd::Path tmp =
             env.dir() / dstd::fmt<".t.pfw.gz.tmp-{}-1">(gone);
         const dstd::Path old =
@@ -499,13 +515,14 @@ TEST_SUITE("trace.writer.output_writer") {
 
     TEST_CASE("a write keeps the whole output that a stopped one left") {
         TestEnvironment env(0);
-        const dstd::String name = dstd::fmt<".out.new-{}-1">(dead_pid());
+        const dstd::String name =
+            dstd::fmt<".out.new-{}-1">(dftu_utils_test::ended_process());
         REQUIRE(dstd::fs::create_directories(env.dir() / dstd::StringView(name))
                     .has_value());
         REQUIRE(
             run(records_to(env.dir() / "out"), one(ints(0, 2))).has_value());
         // The same for an output with the name of a staging folder.
-        const std::uint64_t gone = dead_pid();
+        const std::uint64_t gone = dftu_utils_test::ended_process();
         const dstd::String other =
             dstd::fmt<".out.tmp-{}-1.new-{}-2">(gone, gone);
         REQUIRE(dstd::fs::create_directories(env.dir() / other).has_value());
@@ -529,7 +546,7 @@ TEST_SUITE("trace.writer.output_writer") {
 
     TEST_CASE("the next write removes the container of a stopped removal") {
         TestEnvironment env(0);
-        const std::uint64_t gone = dead_pid();
+        const std::uint64_t gone = dftu_utils_test::ended_process();
         // A removal of a leftover that stopped after its tree moved.
         const dstd::String name =
             dstd::fmt<"..t.pfw.gz.tmp-{}-1.removed.AbC123">(gone);
@@ -784,7 +801,9 @@ TEST_SUITE("trace.writer.output_writer") {
             o.mode = c.mode;
             dstd::Optional<dftu_utils_test::PlannedFault> fault;
             const auto plan = [&] {
-                fault.emplace(FileCall::Rename, FileFault::Failed, c.skip);
+                g_later_faults.store(rename_tries() - 1);
+                fault.emplace(FileCall::Rename, FileFault::Failed, c.skip,
+                              &fail_next_rename);
             };
             auto done = default_runtime().block_on(coro::named(
                 "write_then_plan", write_then(o, ints(0, 40), plan)));
@@ -854,9 +873,9 @@ TEST_SUITE("trace.writer.output_writer") {
             REQUIRE(old.has_value());
             o.mode = OutputMode::Overwrite;
             int full_count = 0;
-            for (rlim_t room = 16;; room *= 4) {
+            for (std::uint64_t room = 16;; room *= 4) {
                 CAPTURE(room);
-                REQUIRE(room < rlim_t{1} << 32);
+                REQUIRE(room < std::uint64_t{1} << 32);
                 const auto done = [&] {
                     const SmallFiles guard(room);
                     auto result = run(o, one(keyed(keys, ROWS)));
@@ -869,8 +888,12 @@ TEST_SUITE("trace.writer.output_writer") {
                     CHECK(rows_in(done->files) == ROWS);
                     break;
                 }
-                CHECK(common::errorcode_of(done.error()) ==
-                      common::ErrorCode::Io);
+                const auto code = common::errorcode_of(done.error());
+                CHECK((code == common::ErrorCode::Io ||
+                       code == dftu_utils_test::PAST_LIMIT_CODE));
+                CHECK(done.error().message().find(
+                          dftu_utils_test::PAST_LIMIT_TEXT) !=
+                      dstd::StringView::npos);
                 CHECK(rows_in(old->files) == 10);
                 ++full_count;
             }
@@ -902,7 +925,7 @@ TEST_SUITE("trace.writer.output_writer") {
 
     TEST_CASE("the sweep takes only ids of the form digits-digits") {
         TestEnvironment env(0);
-        const std::uint64_t gone = dead_pid();
+        const std::uint64_t gone = dftu_utils_test::ended_process();
         const dstd::Path sibling = env.dir() / "a.tmp-x";
         OutputOptions live = records_to(sibling.str());
         auto opening = OutputWriter::open(std::move(live));
@@ -939,17 +962,12 @@ TEST_SUITE("trace.writer.output_writer") {
     TEST_CASE(
         "the sweep keeps the staging of a live process, takes a dead one") {
         TestEnvironment env(0);
-        const pid_t child = ::fork();
-        REQUIRE(child >= 0);
-        if (child == 0) ::_exit(0);
-        int status = 0;
-        REQUIRE(::waitpid(child, &status, 0) == child);
         const dstd::Path alive =
             (env.dir() /
-             dstd::fmt<".a.tmp-{}-1">(static_cast<std::uint64_t>(::getppid())));
+             dstd::fmt<".a.tmp-{}-1">(dftu_utils_test::running_process()));
         const dstd::Path dead =
             (env.dir() /
-             dstd::fmt<".a.tmp-{}-1">(static_cast<std::uint64_t>(child)));
+             dstd::fmt<".a.tmp-{}-1">(dftu_utils_test::ended_process()));
         REQUIRE(
             dstd::fs::create_directories(dstd::PathView(alive)).has_value());
         REQUIRE(dstd::fs::create_directories(dstd::PathView(dead)).has_value());

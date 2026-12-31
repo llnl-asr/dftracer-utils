@@ -51,7 +51,11 @@ file(WRITE "${PROJECT_DIR}/CMakeLists.txt"
      "add_library(sdk OBJECT ${sources})\n"
      "target_include_directories(sdk PRIVATE \"${header_root}\" "
      "\"${BUILD_DIR}/include\")\n"
-     "target_compile_options(sdk PRIVATE -fno-exceptions -Wall -Wextra -Werror)\n")
+     "if(MSVC)\n"
+     "  target_compile_options(sdk PRIVATE /EHs-c- /D_HAS_EXCEPTIONS=0 /W4 /WX)\n"
+     "else()\n"
+     "  target_compile_options(sdk PRIVATE -fno-exceptions -Wall -Wextra -Werror)\n"
+     "endif()\n")
 
 execute_process(
   COMMAND

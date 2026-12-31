@@ -143,7 +143,7 @@ inline void check_spilled_rows(const Rows& spilled, const Rows& held) {
         auto a =
             dftu_utils_test::ok(AggPartial::deserialize(bytes(at->second)));
         auto b = dftu_utils_test::ok(AggPartial::deserialize(bytes(value)));
-        auto near = [](double x, double y) {
+        auto is_near = [](double x, double y) {
             if (std::isnan(x) || std::isnan(y))
                 return std::isnan(x) && std::isnan(y);
             return std::fabs(x - y) <=
@@ -154,10 +154,10 @@ inline void check_spilled_rows(const Rows& spilled, const Rows& held) {
                   &a.duration, &b.duration},
               {&a.size, &b.size},
               {&a.offset, &b.offset}}) {
-            CHECK(near(sa->mean(), sb->mean()));
-            CHECK(near(sa->variance(false), sb->variance(false)));
-            CHECK(near(sa->skewness(), sb->skewness()));
-            CHECK(near(sa->kurtosis(), sb->kurtosis()));
+            CHECK(is_near(sa->mean(), sb->mean()));
+            CHECK(is_near(sa->variance(false), sb->variance(false)));
+            CHECK(is_near(sa->skewness(), sb->skewness()));
+            CHECK(is_near(sa->kurtosis(), sb->kurtosis()));
             sa->shift = sb->shift;
             sa->cmean = sb->cmean;
             sa->cm2 = sb->cm2;

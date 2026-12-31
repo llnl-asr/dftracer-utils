@@ -93,8 +93,13 @@ int internal::next_entry(void* listing, DirEntry& out) {
                                reinterpret_cast<const std::byte*>(&entry) +
                                entry.NextEntryOffset);
         if (is_dots(entry)) continue;
-        state.name =
-            narrow(entry.FileName, entry.FileNameLength / sizeof(wchar_t));
+        const std::size_t units = entry.FileNameLength / sizeof(wchar_t);
+        // As narrow, but it keeps the memory of the last name.
+        state.name.resize(units * 3);
+        state.name.resize(static_cast<std::size_t>(::WideCharToMultiByte(
+            CP_UTF8, 0, entry.FileName, static_cast<int>(units),
+            state.name.data(), static_cast<int>(state.name.size()), nullptr,
+            nullptr)));
         // This field has the tag of a reparse point.
         out = {state.name, kind_of(entry.FileAttributes, entry.EaSize)};
         return 0;

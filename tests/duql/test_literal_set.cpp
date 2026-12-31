@@ -6,7 +6,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/literal_set.h>
 #include <doctest/doctest.h>
-#include <sys/mman.h>
+#include <mapped_pages.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -74,13 +74,9 @@ TEST_CASE("a line longer than 4 GiB is not scanned") {
     REQUIRE(set);
     const std::size_t size =
         std::size_t{std::numeric_limits<std::uint32_t>::max()} + 2;
-    // Untouched pages: the mapping costs address space only.
-    void* data =
-        ::mmap(nullptr, size, PROT_READ, MAP_PRIVATE | MAP_ANON, -1, 0);
-    REQUIRE(data != MAP_FAILED);
-    CHECK(set.scan(dstd::StringView(static_cast<const char*>(data), size)) ==
-          nullptr);
-    ::munmap(data, size);
+    // Untouched pages, which cost address space only.
+    const dftu_utils_test::MappedPages pages(size);
+    CHECK(set.scan(dstd::StringView(pages.data(), size)) == nullptr);
 }
 
 TEST_CASE("a thread scans with any literal set after any other one") {

@@ -71,7 +71,12 @@ dftracer::utils::plugins::Task read_probe(dftracer::utils::plugins::Host h,
     if (fd < 0) co_return;
     char buf[128];
     std::int64_t n = 0;
+#ifdef _WIN32
+    // A regular file has no position there.
+    co_await io.pread(fd, dstd::MutableByteView(buf, sizeof(buf)), 0, &n);
+#else
     co_await io.read(fd, dstd::MutableByteView(buf, sizeof(buf)), &n);
+#endif
     if (n > 0) *bytes += n;
     co_await dftracer::utils::plugins::detail::await_result(
         h, dftracer::utils::plugins::detail::release_op(io.close(fd)));

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <capture_log.h>
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/common/error.h>
@@ -16,6 +17,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/shutdown.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/temp_file.h>
@@ -27,9 +29,8 @@
 #include <memory/fresh_process.h>
 #include <scoped_env.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 #include <working_directory.h>
 #if DFTRACER_UTILS_TEST_PROBES
 #include <disk_room.h>
@@ -38,6 +39,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -89,36 +91,11 @@ dstd::Result<dstd::Path> first_of(dstd::Span<const dstd::Path> dirs,
     return first;
 }
 
-// The warnings from here to take().
-class LogText {
-   public:
-    LogText() : sink_(std::tmpfile()) {
-        REQUIRE(sink_ != nullptr);
-        common::logger::Config to_sink;
-        to_sink.level = common::logger::Level::Warn;
-        to_sink.sink = sink_;
-        common::logger::init(to_sink);
-    }
-    LogText(const LogText&) = delete;
-    LogText& operator=(const LogText&) = delete;
-    ~LogText() {
-        common::logger::init(common::logger::Config{});
-        std::fclose(sink_);
-    }
-    dstd::String take() {
-        common::logger::init(common::logger::Config{});
-        std::fflush(sink_);
-        std::rewind(sink_);
-        dstd::String text;
-        char buf[4096];
-        for (std::size_t n; (n = std::fread(buf, 1, sizeof(buf), sink_)) > 0;)
-            text.append(buf, n);
-        return text;
-    }
-
-   private:
-    std::FILE* sink_;
-};
+common::logger::Config warnings() {
+    common::logger::Config config;
+    config.level = common::logger::Level::Warn;
+    return config;
+}
 
 // Takes `folder` away under an open spill file. A network disk keeps the open
 // file in it, so only a rename works there. Windows refuses that rename.
@@ -152,10 +129,14 @@ TEST_CASE("a list names each folder once and in its order") {
             dstd::fmt_append<"{} ">(out, dir.str());
         return out;
     };
-    CHECK(names("/b:/a") == "/b /a ");
-    CHECK(names(":/b::/a:/b:") == "/b /a ");
-    CHECK(names("/b") == "/b ");
-    CHECK(names("::") == "");
+    const dstd::Path root = dftu_utils_test::root_directory();
+    const dstd::String a((root / "a").str());
+    const dstd::String b((root / "b").str());
+    const dstd::String both = dstd::fmt<"{} {} ">(b, a);
+    CHECK(names(dftu_utils_test::path_list({b, a})) == both);
+    CHECK(names(dftu_utils_test::path_list({"", b, "", a, b, ""})) == both);
+    CHECK(names(b) == dstd::fmt<"{} ">(b));
+    CHECK(names(dftu_utils_test::path_list({"", "", ""})) == "");
     CHECK(names("") == "");
 }
 
@@ -172,8 +153,8 @@ TEST_CASE("an unset variable gives every folder that today's search finds") {
     for (std::size_t i = 0; i < roots.size(); ++i)
         CHECK(all.dirs[1 + i].str() == roots[i].str());
     // So does one that names none.
-    const dftu_utils_test::ScopedEnv empty(common::constants::SPILL_DIR_ENV,
-                                           "::");
+    const dftu_utils_test::ScopedEnv empty(
+        common::constants::SPILL_DIR_ENV, dftu_utils_test::path_list({"", ""}));
     CHECK_FALSE(common::detail::spill_dirs().value().is_named);
 }
 
@@ -267,6 +248,7 @@ TEST_CASE("the temp folder of the job comes before the local disk") {
 #endif
 }
 
+#ifndef _WIN32
 TEST_CASE("a TMPDIR that is only /tmp is nobody's choice") {
     const DiskDir d("spill_dir_tmp");
     const dftu_utils_test::ScopedEnv unset(common::constants::SPILL_DIR_ENV);
@@ -276,7 +258,7 @@ TEST_CASE("a TMPDIR that is only /tmp is nobody's choice") {
         return common::spill_dir().value();
     }();
     const dstd::Path link = d.path() / "link";
-    REQUIRE(::symlink("/tmp", link.c_str()) == 0);
+    if (!dftu_utils_test::has_symlink(dstd::PathView("/tmp"), link)) return;
     for (const char* same : {"/tmp", "/tmp/", link.c_str()}) {
         CAPTURE(same);
         const dftu_utils_test::ScopedEnv tmp_var("TMPDIR", same);
@@ -286,21 +268,25 @@ TEST_CASE("a TMPDIR that is only /tmp is nobody's choice") {
     const dftu_utils_test::ScopedEnv flux("FLUX_JOB_TMPDIR", "/tmp");
     CHECK(common::spill_dir().value().str() == "/tmp");
 }
+#endif
 
 TEST_CASE("the working directory on a network disk comes before the home") {
     using common::FilesystemKind;
     using common::detail::spill_fallbacks;
+    const dstd::Path home =
+        dstd::PathView("/h") / ".cache" / "dftracer-utils" / "spill";
     for (const auto kind : {FilesystemKind::Lustre, FilesystemKind::Nfs}) {
         const auto dirs = spill_fallbacks("/tmp", "/p/lustre/run", kind, "/h");
         REQUIRE(dirs.size() == 3);
         CHECK(dirs[0].str() == "/tmp");
-        CHECK(dirs[1].str() == "/p/lustre/run/.dftracer-utils-spill");
-        CHECK(dirs[2].str() == "/h/.cache/dftracer-utils/spill");
+        CHECK(dirs[1] ==
+              dstd::PathView("/p/lustre/run") / ".dftracer-utils-spill");
+        CHECK(dirs[2] == home);
     }
     const auto local =
         spill_fallbacks("", "/work", FilesystemKind::Local, "/h");
     REQUIRE(local.size() == 1);
-    CHECK(local[0].str() == "/h/.cache/dftracer-utils/spill");
+    CHECK(local[0] == home);
 }
 
 TEST_CASE("child: spill and exit" * doctest::skip()) {
@@ -363,7 +349,7 @@ TEST_CASE("an empty spill folder of the working directory goes at the end") {
     // A link of the user stays, and what it names.
     const dstd::Path target = d.path() / "target";
     REQUIRE(dstd::fs::create_directories(target).has_value());
-    REQUIRE(::symlink(target.c_str(), hidden.c_str()) == 0);
+    if (!dftu_utils_test::has_symlink(target, hidden)) return;
     REQUIRE(run());
     CHECK(dstd::fs::lstat(hidden).has_value());
     CHECK(dstd::fs::exists(target).value());
@@ -679,6 +665,7 @@ TEST_CASE("a spill folder that is gone is asked for its space by its parent") {
     CHECK(past.error().is(dstd::Condition::NoSpace));
 }
 
+#ifndef _WIN32
 TEST_CASE("a forked child spills and counts from zero") {
     const DiskDir d("spill_fork");
     const dftu_utils_test::ScopedEnv dir(common::constants::SPILL_DIR_ENV,
@@ -761,6 +748,7 @@ TEST_CASE("a forked child leaves the spill folder that its parent made") {
     folder.reset();
     CHECK_FALSE(dstd::fs::exists(hidden).value());
 }
+#endif
 
 TEST_CASE("the written spill bytes stay when the files are gone") {
     const DiskDir d("spill_written");
@@ -789,7 +777,7 @@ TEST_CASE("a named folder that takes no new file is told once") {
     const DiskDir disk("spill_create_error");
     dftu_utils_test::SpillFolders folders(disk.path());
     folders.first.create_error = EIO;
-    LogText log;
+    dftu_utils_test::LogText log(warnings());
     for (int i = 0; i < 2; ++i) {
         const auto file = common::SpillFile::create().value();
         REQUIRE(file->append("0123", 4).has_value());
@@ -1028,6 +1016,7 @@ TEST_CASE("bytes let in while the free space is read take their part of it") {
     two.written(two.bytes());
 }
 
+#ifndef _WIN32
 TEST_CASE("a child forked while the free space is read can spill") {
     const DiskDir d("spill_fork_lock");
     const dftu_utils_test::ScopedEnv dir(common::constants::SPILL_DIR_ENV,
@@ -1059,6 +1048,7 @@ TEST_CASE("a child forked while the free space is read can spill") {
     CHECK(WIFEXITED(status));
     CHECK(WEXITSTATUS(status) == 0);
 }
+#endif
 
 TEST_CASE("a folder that goes away before its check is made once more") {
     const DiskDir d("spill_dir_gone");
@@ -1129,10 +1119,15 @@ TEST_CASE("the sweep removes dead directories of this host only") {
     const auto mine = root.path() / (dstd::fmt<"{}{}_0">(host, dead_pid));
     // Cut to the 32 bits of a pid this is the dead one.
     const auto no_pid = root.path() / (dstd::fmt<"{}6442450942_0">(host));
-    const auto too_big = root.path() / (dstd::fmt<"{}2147483648_0">(host));
+#ifdef _WIN32
+    constexpr std::uint64_t PAST_ANY_PID = 4294967296;
+#else
+    constexpr std::uint64_t PAST_ANY_PID = 2147483648;
+#endif
+    const auto too_big =
+        root.path() / (dstd::fmt<"{}{}_0">(host, PAST_ANY_PID));
     // The same host name with the pids of another container.
-    char name[256] = {};
-    ::gethostname(name, sizeof(name) - 1);
+    const dstd::String name = dstd::internal::host_name();
     const auto container =
         root.path() / (dstd::fmt<"sweeptest_{}-1_{}_0">(name, dead_pid));
     const auto other =
@@ -1164,7 +1159,7 @@ TEST_CASE("a spill dir on tmpfs warns once") {
         MESSAGE("warnings are compiled out; test not run");
         return;
     }
-    LogText log;
+    dftu_utils_test::LogText log(warnings());
     const dstd::String ram =
         dstd::fmt<"/dev/shm/dftu_spill_warn_{}">(::getpid());
     {

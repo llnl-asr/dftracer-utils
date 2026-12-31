@@ -212,7 +212,7 @@ void check_pid_spans(const Got& got, const Spans& spans) {
     }
 }
 
-inline bool near(double a, double b, double scale, double tol) {
+inline bool is_near(double a, double b, double scale, double tol) {
     return std::abs(a - b) <= tol * std::max(scale, 1e-300);
 }
 
@@ -220,9 +220,9 @@ inline bool near(double a, double b, double scale, double tol) {
 template <class Stat>
 void check_central_moments(const Stat& a, const Stat& b, double tol) {
     const double s2 = std::max(std::abs(a.cm2), std::abs(b.cm2));
-    CHECK(near(a.cm2, b.cm2, s2, tol));
-    CHECK(near(a.cm3, b.cm3, std::pow(s2, 1.5), tol));
-    CHECK(near(a.cm4, b.cm4, s2 * s2, tol));
+    CHECK(is_near(a.cm2, b.cm2, s2, tol));
+    CHECK(is_near(a.cm3, b.cm3, std::pow(s2, 1.5), tol));
+    CHECK(is_near(a.cm4, b.cm4, s2 * s2, tol));
 }
 
 }  // namespace agg_events

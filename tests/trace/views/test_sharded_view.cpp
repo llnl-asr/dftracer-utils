@@ -38,7 +38,7 @@
 #include <testing_runtime.h>
 #include <testing_utilities.h>
 #include <trace/views/test_view_common.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <atomic>
@@ -766,7 +766,7 @@ TEST_SUITE("ShardedView") {
         build_shard_index(a, {}, shard);
         trace::index::release_root(shard);
         REQUIRE(dstd::fs::rename(shard, scratch).has_value());
-        REQUIRE(::symlink(scratch.c_str(), shard.c_str()) == 0);
+        if (!dftu_utils_test::has_symlink(scratch, shard)) return;
         const dstd::Path dirs[] = {shard};
         CHECK(dftu_utils_test::ok(views::consolidate_shard_set(root, dirs)) ==
               1);
@@ -782,7 +782,7 @@ TEST_SUITE("ShardedView") {
         const dstd::Path shards = trace::index::shards_dir(root);
         REQUIRE(dstd::fs::create_directories(root).has_value());
         REQUIRE(dstd::fs::create_directories(target).has_value());
-        REQUIRE(::symlink(target.c_str(), shards.c_str()) == 0);
+        if (!dftu_utils_test::has_symlink(target, shards)) return;
         const dstd::Path run = shards / "run-1";
         const dstd::Path dirs[] = {run / "0"};
 
@@ -807,7 +807,7 @@ TEST_SUITE("ShardedView") {
         const dstd::Path run = trace::index::shards_dir(root) / "run-1";
         build_shard_index(a, {}, run / "0");
         const dstd::Path link = env.dir() / "link";
-        REQUIRE(::symlink(real.c_str(), link.c_str()) == 0);
+        if (!dftu_utils_test::has_symlink(real, link)) return;
         const dstd::Path linked = link / ".dftindex";
 
         const dstd::Path named[] = {run / "0"};
@@ -965,7 +965,8 @@ TEST_SUITE("ShardedView") {
 #endif
 
 #if DFTRACER_UTILS_TEST_PROBES
-    TEST_CASE("a file that takes the name of a folder of shards stays") {
+    TEST_CASE("a file that takes the name of a folder of shards stays" *
+              doctest::skip(!dstd::internal::can_move_open_dirs())) {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
         const dstd::Path root = env.dir() / "root" / ".dftindex";
@@ -1042,7 +1043,9 @@ TEST_SUITE("ShardedView") {
         const dstd::Path root = env.dir() / "root" / ".dftindex";
         auto run = dftu_utils_test::ok(views::start_shard_run(root));
         const dstd::Path manifest = trace::index::shard_manifest_path(root);
-        REQUIRE(::symlink("shards.json", manifest.c_str()) == 0);
+        if (!dftu_utils_test::has_symlink(dstd::PathView("shards.json"),
+                                          manifest))
+            return;
         REQUIRE(run.lock.close().has_value());
 
         using dftracer::utils::common::ErrorCode;
@@ -1100,19 +1103,22 @@ TEST_SUITE("ShardedView") {
         CHECK(shards_are_gone(root));
     }
 
+#ifndef _WIN32
     TEST_CASE("a run on another file system than the index is refused") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
         const dstd::Path root = env.dir() / "root" / ".dftindex";
         REQUIRE(dstd::fs::create_directories(root).has_value());
         const dstd::Path shards = trace::index::shards_dir(root);
-        REQUIRE(::symlink("/dev", shards.c_str()) == 0);
+        if (!dftu_utils_test::has_symlink(dstd::PathView("/dev"), shards))
+            return;
         const auto refused = views::start_shard_run(root);
         REQUIRE_FALSE(refused.has_value());
         CHECK(refused.error().is(dstd::Condition::InvalidArgument));
         CHECK(dstd::StringView(refused.error().message()).find("file system") !=
               dstd::StringView::npos);
     }
+#endif
 
     TEST_CASE("a discard of a run takes only a run folder") {
         TestEnvironment env(200);
@@ -1138,7 +1144,7 @@ TEST_SUITE("ShardedView") {
         for (const dstd::Path& root : {one, two}) {
             REQUIRE(dstd::fs::create_directories(root).has_value());
             const dstd::Path link = trace::index::shards_dir(root);
-            REQUIRE(::symlink(scratch.c_str(), link.c_str()) == 0);
+            if (!dftu_utils_test::has_symlink(scratch, link)) return;
         }
         const dstd::Path a = make_x_trace(env, "tr", 30, 20);
         auto pending = dftu_utils_test::ok(views::start_shard_run(one));
@@ -1171,7 +1177,7 @@ TEST_SUITE("ShardedView") {
         SUBCASE("in a folder of the root") {}
         SUBCASE("in a folder that other roots may share") {
             is_shared = true;
-            REQUIRE(::symlink(target.c_str(), shards.c_str()) == 0);
+            if (!dftu_utils_test::has_symlink(target, shards)) return;
         }
         const dstd::Path real = dftu_utils_test::ok(dstd::fs::canonical(root));
         const dstd::String staged =
@@ -1244,7 +1250,7 @@ TEST_SUITE("ShardedView") {
         auto dead = dftu_utils_test::ok(views::start_shard_run(root));
         REQUIRE(dead.lock.close().has_value());
         const dstd::Path latest = shards / "run-latest";
-        REQUIRE(::symlink(dead.dir.c_str(), latest.c_str()) == 0);
+        if (!dftu_utils_test::has_symlink(dead.dir, latest)) return;
         const dstd::Path real = dftu_utils_test::ok(dstd::fs::canonical(root));
         const dstd::String staged =
             dstd::fmt<".new-{:016x}-AbC123">(dstd::hash::xxh3_64(real.str()));
@@ -1294,7 +1300,7 @@ TEST_SUITE("ShardedView") {
             link = trace::index::store_dir(link);
             to = trace::index::store_dir(elsewhere);
         }
-        REQUIRE(::symlink(to.c_str(), link.c_str()) == 0);
+        if (!dftu_utils_test::has_symlink(to, link)) return;
 
         dftu_utils_test::ok(views::discard_shard_run(root, run));
         // The cleanup ran, since it took the shard that is a plain folder.
@@ -1316,8 +1322,9 @@ TEST_SUITE("ShardedView") {
         dftu_utils_test::ok(trace::index::close_root(elsewhere).get());
         const auto held = data_files_below(elsewhere);
         REQUIRE(dstd::fs::create_directories(shard).has_value());
-        REQUIRE(::symlink(trace::index::store_dir(elsewhere).c_str(),
-                          trace::index::store_dir(shard).c_str()) == 0);
+        if (!dftu_utils_test::has_symlink(trace::index::store_dir(elsewhere),
+                                          trace::index::store_dir(shard)))
+            return;
         const dstd::Path named[] = {shard};
         dftu_utils_test::ok(views::write_shard_set(root, named));
         dftu_utils_test::ok(views::discard_shard_set(root));
@@ -1358,7 +1365,8 @@ TEST_SUITE("ShardedView") {
         const dstd::Path root = env.dir() / "root" / ".dftindex";
         REQUIRE(dstd::fs::create_directories(root).has_value());
         const dstd::Path shards = trace::index::shards_dir(root);
-        REQUIRE(::symlink("shards", shards.c_str()) == 0);
+        if (!dftu_utils_test::has_symlink(dstd::PathView("shards"), shards))
+            return;
         CHECK_FALSE(views::has_unfinished_run(root).has_value());
         CHECK_FALSE(views::start_shard_run(root).has_value());
     }
@@ -1403,8 +1411,9 @@ TEST_SUITE("ShardedView") {
                   0);
             CHECK_MESSAGE(dstd::fs::exists(dead.dir).value(), hidden);
         }
-        dftracer::utils::common::g_mount_table.store(
-            "mds:/a / lustre rw,flock 0 0\n");
+        const auto shared = dstd::fmt<"mds:/a {} lustre rw,flock 0 0\n">(
+            dstd::fs::canonical(env.dir()).value().view().root());
+        dftracer::utils::common::g_mount_table.store(shared.c_str());
         CHECK(dftu_utils_test::ok(views::consolidate_shard_set(root, {})) == 0);
         dftracer::utils::common::g_mount_table.store(nullptr);
         CHECK_FALSE(dstd::fs::exists(dead.dir).value());

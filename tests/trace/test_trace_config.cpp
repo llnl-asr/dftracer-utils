@@ -150,6 +150,7 @@ TEST_SUITE("trace-config") {
         CHECK(cfgs[0].args["app.model"].get<dstd::StringView>() == "resnet50");
     }
 
+#ifndef _WIN32
     TEST_CASE("a view that failed gives its cause, not a default" *
               doctest::skip(dftu_utils_test::NO_FILES_BLIND_UBSAN)) {
         TestEnvironment env(200);
@@ -177,6 +178,7 @@ TEST_SUITE("trace-config") {
         check(failed.schema_status());
         CHECK(ok(open().config()).size() == 1);
     }
+#endif
 
     // Scattered end (not in the last member): tail probe misses it, so
     // View::config falls back to a bloom-pruned scan over the index.

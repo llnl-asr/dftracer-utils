@@ -91,7 +91,8 @@ TEST_CASE("StripedWriter - a chunk that fits in part is an error") {
         CHECK(run_writes(make_striped_writer, path, {}, writes,
                          "striped_part") == 3);
     }
-    CHECK(dftu_utils_test::read_text(path) == "first\nsec");
+    CHECK(dftu_utils_test::read_text(path) ==
+          (dftu_utils_test::WRITES_UP_TO_LIMIT ? "first\nsec" : "first\n"));
     CHECK(run_writes(make_striped_writer, path, {}, writes, "striped_room") ==
           0);
     CHECK(dftu_utils_test::read_text(path) == "first\nsecond\n");

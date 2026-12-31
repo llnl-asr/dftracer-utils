@@ -9,7 +9,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 namespace dftu_utils_test {
 

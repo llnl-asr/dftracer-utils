@@ -7,8 +7,6 @@
 #include <dftracer/utils/artifact/staging.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/thread.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -22,7 +20,7 @@ using artifact::ArtifactError;
 using artifact::File;
 using artifact::Writer;
 using artifact::detail::IoStep;
-using artifact::detail::LockFile;
+using Lock = artifact::detail::LockFile;
 using std::chrono::milliseconds;
 
 namespace {
@@ -44,20 +42,23 @@ dstd::String record_of(int process, dstd::StringView id) {
         process, id);
 }
 
-/// A child that dies in the first step `step` of taking the lock of `path`, or
-/// with the lock when there is no such step.
-pid_t start_dying(const dstd::Path& path, dstd::Optional<IoStep> last,
-                  bool has_links = true) {
-    return start_child([&]() -> int {
-        dstd::Function<dstd::Result<void>(IoStep)> hook =
-            [&](IoStep step) -> dstd::Result<void> {
-            if (step == last) ::_exit(0);
-            return has_links ? dstd::Result<void>{} : old_file_system(step);
-        };
-        artifact::detail::call_before_change(&hook);
-        const auto lock = LockFile::take(path);
-        ::_exit(lock && !last ? 0 : 1);
-    });
+constexpr const char* LAST_STEP_ENV = "DFTU_TEST_LAST_STEP";
+constexpr const char* OLD_FILES_ENV = "DFTU_TEST_OLD_FILES";
+
+/// Whether the parent of this child test case wants no hard links.
+bool wants_old_file_system() {
+    return common::Env::get<int>(OLD_FILES_ENV).value_or(0) != 0;
+}
+
+/// Runs a process that dies in the first step @p last of taking the lock of
+/// @p path, or with the lock when there is no such step.
+void die_with_lock(const dstd::Path& path,
+                   dstd::Optional<IoStep> last = dstd::nullopt,
+                   bool has_links = true) {
+    const ScopedEnv step(LAST_STEP_ENV,
+                         dstd::to_string(last ? static_cast<int>(*last) : -1));
+    const ScopedEnv links(OLD_FILES_ENV, has_links ? "0" : "1");
+    run_children("child: dies with a lock", path);
 }
 
 dstd::String text_at(const dstd::Path& path) {
@@ -98,37 +99,55 @@ Bytes random_bytes(std::size_t size) {
 
 }  // namespace
 
-// First, because a child of a process with the threads of a runtime can hang.
+TEST_CASE("child: dies with a lock" * doctest::skip()) {
+    const dstd::Path path = child_path();
+    const int last = common::Env::get<int>(LAST_STEP_ENV).value();
+    dstd::Function<dstd::Result<void>(IoStep)> hook =
+        [&](IoStep step) -> dstd::Result<void> {
+        if (static_cast<int>(step) == last) ::_exit(0);
+        return wants_old_file_system() ? old_file_system(step)
+                                       : dstd::Result<void>{};
+    };
+    artifact::detail::call_before_change(&hook);
+    const auto lock = Lock::take(path);
+    ::_exit(lock && last < 0 ? 0 : 1);
+}
+
+TEST_CASE("child: saves five notes" * doctest::skip()) {
+    const dstd::Path path = child_path();
+    const int child = child_number();
+    // The folder for temporary files can differ.
+    const dstd::Path own = child_folder() / dstd::fmt<"tmp{}">(child);
+    REQUIRE(dstd::fs::create_directory(own).has_value());
+    const ScopedEnv temporary("TMPDIR", own);
+    dstd::Function<dstd::Result<void>(IoStep)> hook = old_file_system;
+    if (wants_old_file_system()) artifact::detail::call_before_change(&hook);
+    for (int n = 0; n < 5; ++n) {
+        auto writer = Writer::open(path);
+        require_ok(writer, "open");
+        require_ok(writer->add_note(dstd::fmt<"{}-{}">(child, n), "x"),
+                   "add_note");
+        require_ok(writer->commit(), "commit");
+    }
+    artifact::detail::call_before_change(nullptr);
+}
+
+// First, because a child that fork makes of a process with the threads of a
+// runtime can hang.
 TEST_CASE("one of many waiters takes over the lock of a dead process") {
     ScopedTestDir dir("artifact_take_over");
     const dstd::Path path = dir.file("a.dfa");
     bool is_old = false;
     SUBCASE("") {}
     SUBCASE("with no hard links") { is_old = true; }
-    REQUIRE(code_of(start_dying(path, dstd::nullopt)) == 0);
+    die_with_lock(path);
     REQUIRE(*dstd::fs::exists(dir.file("a.dfa.lock")));
-    dstd::Vector<pid_t> children;
-    for (int c = 0; c < 4; ++c)
-        children.push_back(start_child([&] {
-            // The folder for temporary files can differ.
-            const dstd::Path own = dir.file(dstd::fmt<"tmp{}">(c));
-            if (!dstd::fs::create_directory(own).has_value() ||
-                ::setenv("TMPDIR", own.c_str(), 1) != 0)
-                return 3;
-            dstd::Function<dstd::Result<void>(IoStep)> hook = old_file_system;
-            if (is_old) artifact::detail::call_before_change(&hook);
-            for (int n = 0; n < 5; ++n) {
-                auto writer = Writer::open(path);
-                if (!writer || !writer->add_note(dstd::fmt<"{}-{}">(c, n), "x"))
-                    return 1;
-                if (!writer->commit()) return 2;
-            }
-            return 0;
-        }));
-    for (const pid_t child : children) CHECK(code_of(child) == 0);
+    {
+        const ScopedEnv links(OLD_FILES_ENV, is_old ? "1" : "0");
+        run_children("child: saves five notes", path, 4);
+    }
     CHECK(names_in(path).size() == 20);
-    CHECK(others_in(dir.path(), {"a.dfa", "tmp0", "tmp1", "tmp2", "tmp3"})
-              .empty());
+    CHECK(others_in(dir.path(), {"a.dfa"}).empty());
 }
 
 TEST_CASE("writers that die while they take a lock over") {
@@ -138,18 +157,17 @@ TEST_CASE("writers that die while they take a lock over") {
     bool has_links = true;
     SUBCASE("") {}
     SUBCASE("with no hard links") { has_links = false; }
-    REQUIRE(code_of(start_dying(path, dstd::nullopt)) == 0);
+    die_with_lock(path);
     const dstd::String dead = text_at(lock);
     // Each dies before it puts its record in place of the one before it.
-    for (int i = 0; i < 3; ++i)
-        REQUIRE(code_of(start_dying(path, IoStep::Rename, has_links)) == 0);
+    for (int i = 0; i < 3; ++i) die_with_lock(path, IoStep::Rename, has_links);
     CHECK(text_at(lock) == dead);
     int next = 0;
     for (const dstd::String& name : others_in(dir.path(), {}))
         if (name.ends_with(".next")) ++next;
     CHECK(next == 3);
     {
-        const auto taken = LockFile::take(path, milliseconds(0));
+        const auto taken = Lock::take(path, milliseconds(0));
         require_ok(taken, "take");
         CHECK(text_at(lock) != dead);
     }
@@ -159,8 +177,8 @@ TEST_CASE("writers that die while they take a lock over") {
         CHECK(!name.ends_with(".next"));
     }
     // Somebody removes the lock while the record of a take-over is there.
-    REQUIRE(code_of(start_dying(path, dstd::nullopt)) == 0);
-    REQUIRE(code_of(start_dying(path, IoStep::Rename, has_links)) == 0);
+    die_with_lock(path);
+    die_with_lock(path, IoStep::Rename, has_links);
     require_ok(dstd::fs::remove(lock), "remove");
     add_note(path, "n", "1");
     next = 0;
@@ -176,7 +194,7 @@ TEST_CASE("a waiter that saw a dead holder does not replace a live one") {
     ScopedTestDir dir("artifact_take_over_late");
     const dstd::Path path = dir.file("a.dfa");
     const dstd::Path lock = dir.file("a.dfa.lock");
-    REQUIRE(code_of(start_dying(path, dstd::nullopt)) == 0);
+    die_with_lock(path);
     const dstd::String live = record_of(5, "00000000000000bb");
     // Another writer takes the dead lock over, ends, and a third one has the
     // lock, all of it before this one asks for the right to take it over.
@@ -186,7 +204,7 @@ TEST_CASE("a waiter that saw a dead holder does not replace a live one") {
             require_ok(dstd::fs::write_file(lock, live), "write");
         return {};
     });
-    const auto got = LockFile::take(path, milliseconds(50));
+    const auto got = Lock::take(path, milliseconds(50));
     CHECK(links >= 2);
     REQUIRE(!got.has_value());
     CHECK(got.error().is_code(ArtifactError::Busy));
@@ -198,7 +216,7 @@ TEST_CASE("a take-over that another process holds up") {
     ScopedTestDir dir("artifact_take_over_held");
     const dstd::Path path = dir.file("a.dfa");
     const dstd::Path lock = dir.file("a.dfa.lock");
-    REQUIRE(code_of(start_dying(path, dstd::nullopt)) == 0);
+    die_with_lock(path);
     const dstd::Path next = next_of(lock);
     dstd::String text = record_of(77, "00000000000000cc");
     dstd::StringView want = "process 77 on host far-away";
@@ -209,14 +227,14 @@ TEST_CASE("a take-over that another process holds up") {
         want = "names no writer that can be read";
     }
     SUBCASE("and whose record nobody may read") {
-        if (::getuid() == 0) return;
+        if (::geteuid() == 0) return;
         want = "names no writer that can be read";
         is_readable = false;
     }
     require_ok(dstd::fs::write_file(next, text), "write");
-    if (!is_readable) REQUIRE(::chmod(next.c_str(), 0) == 0);
+    if (!is_readable) set_mode(next, 0);
     const dstd::String dead = text_at(lock);
-    const auto got = LockFile::take(path, milliseconds(50));
+    const auto got = Lock::take(path, milliseconds(50));
     REQUIRE(!got.has_value());
     CHECK(got.error().is_code(ArtifactError::Busy));
     const dstd::StringView message = got.error().message();
@@ -227,11 +245,11 @@ TEST_CASE("a take-over that another process holds up") {
 }
 
 TEST_CASE("a record of a take-over whose answer is lost goes") {
-    if (::getuid() == 0) return;
+    if (::geteuid() == 0) return;
     ScopedTestDir dir("artifact_take_over_lost");
     const dstd::Path path = dir.file("a.dfa");
     const dstd::Path lock = dir.file("a.dfa.lock");
-    REQUIRE(code_of(start_dying(path, dstd::nullopt)) == 0);
+    die_with_lock(path);
     const dstd::Path next = next_of(lock);
     int links = 0;
     const auto got = [&] {
@@ -242,24 +260,24 @@ TEST_CASE("a record of a take-over whose answer is lost goes") {
                 const auto record = record_beside(lock);
                 REQUIRE(record.has_value());
                 REQUIRE(::link(record->c_str(), next.c_str()) == 0);
-                REQUIRE(::chmod(next.c_str(), 0) == 0);
+                set_mode(next, 0);
                 return dstd::Error{dstd::Condition::Io, "the answer is lost"};
             }
             // The wait ends at the next look, which fails too.
             if (links == 3) {
-                REQUIRE(::chmod(next.c_str(), 0644) == 0);
-                REQUIRE(::chmod(lock.c_str(), 0) == 0);
+                set_mode(next, 0644);
+                set_mode(lock, 0);
             }
             return {};
         });
-        return LockFile::take(path, milliseconds(1));
+        return Lock::take(path, milliseconds(1));
     }();
-    REQUIRE(::chmod(lock.c_str(), 0644) == 0);
+    set_mode(lock, 0644);
     REQUIRE(!got.has_value());
     CHECK(got.error().is_code(ArtifactError::Busy));
     CHECK(links == 3);
     CHECK(!*dstd::fs::exists(next));
-    require_ok(LockFile::take(path, milliseconds(0)), "take");
+    require_ok(Lock::take(path, milliseconds(0)), "take");
     CHECK(others_in(dir.path(), {}).empty());
 }
 
@@ -271,7 +289,7 @@ TEST_CASE("a take-over makes the names in the folder durable") {
     bool is_lost = false;
     SUBCASE("") {}
     SUBCASE("and the answer to the rename is lost") { is_lost = true; }
-    REQUIRE(code_of(start_dying(path, dstd::nullopt)) == 0);
+    die_with_lock(path);
     const dstd::Path next = next_of(lock);
     dstd::Vector<IoStep> steps;
     const ChangeHook hook([&](IoStep step) -> dstd::Result<void> {
@@ -280,12 +298,12 @@ TEST_CASE("a take-over makes the names in the folder durable") {
         require_ok(dstd::fs::rename(next, lock), "rename");
         return dstd::Error{dstd::Condition::Io, "the answer is lost"};
     });
-    require_ok(LockFile::take(path, milliseconds(0)), "take");
+    require_ok(Lock::take(path, milliseconds(0)), "take");
     REQUIRE(steps.size() > 2);
     CHECK(steps[steps.size() - 2] == IoStep::SyncFolder);
     CHECK(steps.back() == IoStep::Rename);
     steps.clear();
-    require_ok(LockFile::take(path, milliseconds(0)), "take");
+    require_ok(Lock::take(path, milliseconds(0)), "take");
     CHECK(std::count(steps.begin(), steps.end(), IoStep::SyncFolder) == 0);
 }
 
@@ -293,7 +311,7 @@ TEST_CASE("a take-over whose sync fails leaves it to the next writer") {
     ScopedTestDir dir("artifact_take_over_no_sync");
     const dstd::Path path = dir.file("a.dfa");
     const dstd::Path lock = dir.file("a.dfa.lock");
-    REQUIRE(code_of(start_dying(path, dstd::nullopt)) == 0);
+    die_with_lock(path);
     const dstd::String dead = text_at(lock);
     int syncs = 0;
     for (const bool is_failing : {true, true, false}) {
@@ -304,7 +322,7 @@ TEST_CASE("a take-over whose sync fails leaves it to the next writer") {
             if (is_failing) return dstd::Error{dstd::Condition::Io, "no sync"};
             return {};
         });
-        const auto got = LockFile::take(path, milliseconds(0));
+        const auto got = Lock::take(path, milliseconds(0));
         CHECK(got.has_value() == !is_failing);
         if (is_failing) {
             CHECK(got.error().is(dstd::Condition::Io));
@@ -316,17 +334,18 @@ TEST_CASE("a take-over whose sync fails leaves it to the next writer") {
     CHECK(syncs == 3);
 }
 
+#ifndef _WIN32  // which has no fork
 TEST_CASE("a child process leaves the lock of its parent alone") {
     ScopedTestDir dir("artifact_forked_lock");
     const dstd::Path path = dir.file("a.dfa");
     const dstd::Path lock = dir.file("a.dfa.lock");
-    auto held = LockFile::take(path, milliseconds(0), milliseconds(0),
-                               milliseconds(10));
+    auto held =
+        Lock::take(path, milliseconds(0), milliseconds(0), milliseconds(10));
     require_ok(held, "take");
     const dstd::String text = text_at(lock);
     const pid_t child = start_child([&] {
-        LockFile other = std::move(*held);
-        other = LockFile();
+        Lock other = std::move(*held);
+        other = Lock();
         return 0;
     });
     CHECK(code_of(child) == 0);
@@ -342,6 +361,7 @@ TEST_CASE("a child process leaves the lock of its parent alone") {
     held->release();
     CHECK(!*dstd::fs::exists(lock));
 }
+#endif
 
 TEST_CASE("the answer to a request for the lock is lost") {
     ScopedTestDir dir("artifact_lost_answer");
@@ -352,7 +372,7 @@ TEST_CASE("the answer to a request for the lock is lost") {
     SUBCASE("of a link, and the second one says that it is there") {}
     SUBCASE("of a link") { has_error = true; }
     SUBCASE("of a rename") {
-        REQUIRE(code_of(start_dying(path, dstd::nullopt)) == 0);
+        die_with_lock(path);
         lost = IoStep::Rename;
         has_error = true;
     }
@@ -373,7 +393,7 @@ TEST_CASE("the answer to a request for the lock is lost") {
         return dstd::Error{dstd::Condition::Io, "the answer is lost"};
     });
     {
-        const auto got = LockFile::take(path, milliseconds(0));
+        const auto got = Lock::take(path, milliseconds(0));
         require_ok(got, "take");
         CHECK(count == 1);
         CHECK(*dstd::fs::exists(lock));
@@ -381,6 +401,7 @@ TEST_CASE("the answer to a request for the lock is lost") {
     CHECK(others_in(dir.path(), {}).empty());
 }
 
+#ifndef _WIN32  // which has no fork
 TEST_CASE("a child process leaves the private files of its parent alone") {
     ScopedTestDir dir("artifact_forked_files");
     const dstd::Path path = dir.file("a.dfa");
@@ -399,13 +420,14 @@ TEST_CASE("a child process leaves the private files of its parent alone") {
     CHECK(others_in(dir.path(), {}) == dstd::Vector<dstd::String>{"a.dfa"});
     CHECK(*File::open(path)->bytes("b") == random_bytes(65 << 20));
 }
+#endif
 
 TEST_CASE("the lock is free while a writer packs") {
     ScopedTestDir dir("artifact_free_lock");
     const dstd::Path path = dir.file("a.dfa");
     Writer first = open_writer(path);
     require_ok(first.add_table("t", numbers(0)), "add_table");
-    CHECK(LockFile::take(path, milliseconds(0)).has_value());
+    CHECK(Lock::take(path, milliseconds(0)).has_value());
     CHECK(others_in(dir.path(), {}).empty());
     add_note(path, "other", "o");
     require_ok(first.commit(), "commit");
@@ -500,7 +522,7 @@ TEST_CASE("a waiter goes on while the holder of the lock changes") {
     });
     const auto waited = [&](milliseconds wait, milliseconds longest) {
         const std::uint64_t start = dstd::steady_now_ns();
-        const auto got = LockFile::take(path, wait, longest);
+        const auto got = Lock::take(path, wait, longest);
         REQUIRE(!got.has_value());
         CHECK(got.error().is_code(ArtifactError::Busy));
         return milliseconds((dstd::steady_now_ns() - start) / 1'000'000);
@@ -520,14 +542,13 @@ TEST_CASE("a holder shows that it lives") {
     const dstd::Path path = dir.file("a.dfa");
     const dstd::Path lock = dir.file("a.dfa.lock");
     const auto take = [&](milliseconds wait) {
-        return LockFile::take(path, wait, milliseconds(60'000),
-                              milliseconds(20));
+        return Lock::take(path, wait, milliseconds(60'000), milliseconds(20));
     };
     auto first = take(milliseconds(0));
     require_ok(first, "take");
     // The thread goes on when the lock moves.
-    LockFile held = std::move(*first);
-    dstd::Optional<LockFile> moved(std::move(held));
+    Lock held = std::move(*first);
+    dstd::Optional<Lock> moved(std::move(held));
     const auto now = moved->now_us();
     require_ok(now, "now_us");
     CHECK(static_cast<std::uint64_t>(*now) ==
@@ -546,13 +567,13 @@ TEST_CASE("a holder shows that it lives") {
 }
 
 TEST_CASE("a lock that nobody may read") {
-    if (::getuid() == 0) return;
+    if (::geteuid() == 0) return;
     ScopedTestDir dir("artifact_unreadable");
     const dstd::Path path = dir.file("a.dfa");
     const dstd::Path lock = dir.file("a.dfa.lock");
     require_ok(dstd::fs::write_file(lock, record_of(5, "00000000000000bb")),
                "write");
-    REQUIRE(::chmod(lock.c_str(), 0) == 0);
+    set_mode(lock, 0);
     // A look that fails is no sign of life.
     bool is_every = false;
     SUBCASE("at any time") { is_every = true; }
@@ -562,12 +583,12 @@ TEST_CASE("a lock that nobody may read") {
     const auto got = [&] {
         const ChangeHook hook([&](IoStep step) -> dstd::Result<void> {
             if (step == IoStep::Link)
-                ::chmod(lock.c_str(), is_every || ++count % 2 == 0 ? 0 : 0600);
+                set_mode(lock, is_every || ++count % 2 == 0 ? 0 : 0600);
             return {};
         });
-        return LockFile::take(path, milliseconds(300), milliseconds(60'000));
+        return Lock::take(path, milliseconds(300), milliseconds(60'000));
     }();
-    REQUIRE(::chmod(lock.c_str(), 0) == 0);
+    set_mode(lock, 0);
     const std::uint64_t waited = dstd::steady_now_ns() - start;
     REQUIRE(!got.has_value());
     CHECK(got.error().is_code(ArtifactError::Busy));
@@ -582,7 +603,7 @@ TEST_CASE("a lock that nobody may read") {
             return {};
         });
         const auto again =
-            LockFile::take(path, milliseconds(20), milliseconds(1000));
+            Lock::take(path, milliseconds(20), milliseconds(1000));
         REQUIRE(!again.has_value());
         CHECK(again.error().is_code(ArtifactError::Busy));
         CHECK(dstd::StringView(again.error().message()).find(lock.str()) !=
@@ -609,7 +630,7 @@ TEST_CASE("a lock that comes and goes is no error") {
     for (const bool has_links : {true, false}) {
         if (!has_links) artifact::detail::call_before_change(&hook);
         for (int i = 0; i < 100; ++i) {
-            const auto got = LockFile::take(path);
+            const auto got = Lock::take(path);
             require_ok(got, "take");
         }
         artifact::detail::call_before_change(nullptr);
@@ -649,7 +670,7 @@ TEST_CASE("a lock that names no writer stays") {
             if (!has_links) artifact::detail::call_before_change(&hook);
             require_ok(dstd::fs::write_file(lock, text), "write");
             age(lock, 3600);
-            const auto got = LockFile::take(path, milliseconds(30));
+            const auto got = Lock::take(path, milliseconds(30));
             artifact::detail::call_before_change(nullptr);
             REQUIRE(!got.has_value());
             CHECK(got.error().is_code(ArtifactError::Busy));

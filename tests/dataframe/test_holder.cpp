@@ -20,7 +20,7 @@
 #include <memory/child.h>
 #include <scoped_env.h>
 #include <testing_runtime.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -619,6 +619,7 @@ TEST_CASE("a holder and a governor ask each other") {
     }
 }
 
+#ifndef _WIN32
 TEST_CASE("a fork leaves an open holder usable in both processes") {
     Query query(64 * MIB, 64 * MIB);
     static dstd::UniquePtr<Holder> h;
@@ -644,6 +645,7 @@ TEST_CASE("a fork leaves an open holder usable in both processes") {
     h.reset();
     CHECK(query.pool->reserved() == 0);
 }
+#endif
 
 namespace {
 

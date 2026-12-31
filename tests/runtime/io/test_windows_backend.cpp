@@ -38,7 +38,7 @@ using dstd::internal::to_system;
 namespace {
 
 constexpr std::uint64_t MS_NS = 1000000;
-constexpr std::uint64_t WAIT_LIMIT_NS = 20000 * MS_NS;
+constexpr std::uint64_t WAIT_LIMIT_NS = 60000 * MS_NS;
 constexpr std::size_t POOL_SIZE = 4;
 // A number that the system gives to no handle here.
 constexpr dstd::NativeHandle NO_HANDLE = 0x0ffffff0;

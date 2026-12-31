@@ -44,8 +44,8 @@
 #include <doctest/doctest.h>
 #include <plugins/fold_harness.h>
 #include <scoped_env.h>
+#include <small_files.h>
 #include <store/test_support.h>
-#include <sys/resource.h>
 #include <testing_utilities.h>
 
 #include <atomic>
@@ -389,28 +389,6 @@ class ScopedCap {
     ScopedCap& operator=(const ScopedCap&) = delete;
 };
 
-/// Every file write past `limit` bytes of its file fails while it lives.
-class ScopedFileLimit {
-   public:
-    explicit ScopedFileLimit(std::uint64_t limit) {
-        old_handler_ = std::signal(SIGXFSZ, SIG_IGN);
-        ::getrlimit(RLIMIT_FSIZE, &old_);
-        rlimit now = old_;
-        now.rlim_cur = static_cast<rlim_t>(limit);
-        ::setrlimit(RLIMIT_FSIZE, &now);
-    }
-    ~ScopedFileLimit() {
-        ::setrlimit(RLIMIT_FSIZE, &old_);
-        std::signal(SIGXFSZ, old_handler_);
-    }
-    ScopedFileLimit(const ScopedFileLimit&) = delete;
-    ScopedFileLimit& operator=(const ScopedFileLimit&) = delete;
-
-   private:
-    rlimit old_{};
-    void (*old_handler_)(int) = SIG_DFL;
-};
-
 }  // namespace
 
 TEST_CASE("a batch that fails keeps nothing and the next one counts") {
@@ -566,7 +544,7 @@ TEST_CASE("a write error in the commit keeps the batch out") {
     // A big value is written in the commit.
     bad.value = noise(store::engine::BIG_VALUE_BYTES * 2);
     {
-        const ScopedFileLimit limit(4096);
+        const dftu_utils_test::SmallFiles limit(4096);
         const auto failed = run.step(bad, 1000);
         REQUIRE_FALSE(failed.has_value());
         CHECK_MESSAGE(failed.error().message().find("the commit failed") !=
@@ -607,7 +585,7 @@ TEST_CASE("a write error after the commit fails the run and shows nothing") {
             }
             return DFTU_OK;
         };
-        const ScopedFileLimit limit(4096);
+        const dftu_utils_test::SmallFiles limit(4096);
         REQUIRE(run.step(late, 1000).has_value());
         check_failed();
         CHECK(run.stored("r0") == "-");
@@ -630,8 +608,11 @@ TEST_CASE("a spill that fails refuses the batch before the store commit") {
     Run run(1);
     REQUIRE(run.step(full_batch("k1"), 10).has_value());
     {
+        const dftu_utils_test::ScopedTestDir dir("batch_no_spill");
+        const dstd::Path file = dir.file("file");
+        REQUIRE(dstd::fs::write_file(file, "").has_value());
         const dftu_utils_test::ScopedEnv no_dir(
-            common::constants::SPILL_DIR_ENV, "/dev/null/spill");
+            common::constants::SPILL_DIR_ENV, file / "spill");
         for (const bool with_store : {true, false}) {
             Batch bad = full_batch("k2");
             if (!with_store) bad.key.clear();

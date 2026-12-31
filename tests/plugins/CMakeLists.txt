@@ -3,6 +3,18 @@
 # Plugin Host Tests
 # ##############################################################################
 
+set(plugins_testing_utilities testing_utilities)
+set(plugins_static_library ${DFTU_TEST_LIBRARY})
+if(WIN32)
+  # A plugin brings the DLL, and it must meet the engine that its test uses.
+  set(DFTU_TEST_LIBRARY dftracer_utils::shared)
+  set(plugins_testing_utilities testing_utilities_shared)
+  add_testing_utilities(testing_utilities_shared dftracer_utils::shared)
+endif()
+
+# Without the two options cl has no stdatomic.h.
+add_compile_options("$<$<COMPILE_LANG_AND_ID:C,MSVC>:/std:c11;/experimental:c11atomics>")
+
 set(PLUGINS_TEST_SOURCES
     test_plugin_host_services.cpp
     test_plugin_io_writer.cpp
@@ -80,7 +92,13 @@ foreach(test_file ${PLUGINS_TEST_SOURCES})
 
   add_executable(${target_name} ${test_file})
   target_include_directories(${target_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
-  target_link_libraries(${target_name} PRIVATE doctest::doctest dftracer_utils testing_utilities)
+  if(bin_exec MATCHES "^test_plugin_(phase_seed|state)$")
+    # These load no plugin, and the DLL has a copy of its own of each inline
+    # variable that they set.
+    target_link_libraries(${target_name} PRIVATE doctest::doctest ${plugins_static_library} testing_utilities)
+  else()
+    target_link_libraries(${target_name} PRIVATE doctest::doctest ${DFTU_TEST_LIBRARY} ${plugins_testing_utilities})
+  endif()
   target_set_warnings(${target_name})
   target_enable_coroutine(${target_name})
 
@@ -149,8 +167,8 @@ set(cabi_sources test_plugin_c_abi.cpp
                  memory_abi_c_consumer.c)
 add_executable(${cabi_target} ${cabi_sources})
 target_include_directories(${cabi_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
-target_link_libraries(${cabi_target} PRIVATE doctest::doctest dftracer_utils
-                                             testing_utilities)
+target_link_libraries(${cabi_target} PRIVATE doctest::doctest ${DFTU_TEST_LIBRARY}
+                                             ${plugins_testing_utilities})
 target_enable_coroutine(${cabi_target})
 target_set_warnings(${cabi_target})
 set_target_properties(${cabi_target} PROPERTIES OUTPUT_NAME test_plugin_c_abi
@@ -165,8 +183,8 @@ add_test(NAME plugins/test_plugin_c_abi COMMAND ${cabi_target})
 set(store_target plugins_test_plugin_store)
 add_executable(${store_target} test_plugin_store.cpp store_abi_c_consumer.c)
 target_include_directories(${store_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
-target_link_libraries(${store_target} PRIVATE doctest::doctest dftracer_utils
-                                                 testing_utilities)
+target_link_libraries(${store_target} PRIVATE doctest::doctest ${DFTU_TEST_LIBRARY}
+                                                 ${plugins_testing_utilities})
 target_enable_coroutine(${store_target})
 target_set_warnings(${store_target})
 set_target_properties(${store_target} PROPERTIES OUTPUT_NAME test_plugin_store
@@ -182,8 +200,8 @@ set(ports_abi_target plugins_test_plugin_ports_abi)
 add_executable(${ports_abi_target} test_plugin_ports_abi.cpp
                                    ports_abi_c_consumer.c)
 target_include_directories(${ports_abi_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
-target_link_libraries(${ports_abi_target} PRIVATE doctest::doctest dftracer_utils
-                                                  testing_utilities)
+target_link_libraries(${ports_abi_target} PRIVATE doctest::doctest ${DFTU_TEST_LIBRARY}
+                                                  ${plugins_testing_utilities})
 target_enable_coroutine(${ports_abi_target})
 target_set_warnings(${ports_abi_target})
 set_target_properties(${ports_abi_target} PROPERTIES OUTPUT_NAME test_plugin_ports_abi
@@ -219,6 +237,8 @@ endforeach()
 
 if(APPLE)
   target_link_options(short_plugin PRIVATE -undefined dynamic_lookup)
+elseif(WIN32)
+  target_link_libraries(short_plugin PRIVATE dftracer_utils::shared)
 endif()
 
 if(TARGET plugins_test_plugin_abi_gate)
@@ -700,3 +720,6 @@ if(TARGET plugins_test_plugin_reference)
     REFERENCE_PLUGIN_PATH="$<TARGET_FILE:reference_plugin>")
   add_dependencies(plugins_test_plugin_reference reference_plugin)
 endif()
+
+get_property(plugin_tests DIRECTORY PROPERTY TESTS)
+tests_find_dll(${plugin_tests})

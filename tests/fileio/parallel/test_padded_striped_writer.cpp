@@ -21,6 +21,7 @@
 #include <fileio/parallel/writer_support.h>
 #include <memory/fresh_process.h>
 #include <no_file_growth.h>
+#include <small_files.h>
 #include <task_result.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
@@ -436,8 +437,9 @@ TEST_CASE("PaddedStripedWriter - a refusal behind a failed write" *
         const NoFileGrowth full(STRIPE);
         // Each member sends the stripe before it to the file, which is full.
         // The packer keeps 16 stripes in flight, so it has met the end of the
-        // first one when it takes the last member.
-        for (int i = 0; i < 18; ++i) {
+        // first two when it takes the last member. On Windows the disk has
+        // room for the first one.
+        for (int i = 0; i < 19; ++i) {
             const auto rc = co_await w->write_chunk(0, as_bv(member));
             REQUIRE(rc == 0);
         }
@@ -449,8 +451,8 @@ TEST_CASE("PaddedStripedWriter - a refusal behind a failed write" *
         }
         names_memory = w->refusal().has_value();
     });
-    CHECK(refused_rc == -EFBIG);
-    CHECK(close_rc == -EFBIG);
+    CHECK(refused_rc == -dftu_utils_test::PAST_LIMIT_ERRNO);
+    CHECK(close_rc == -dftu_utils_test::PAST_LIMIT_ERRNO);
     CHECK_FALSE(names_memory);
     dstd::fs::remove(path).discard();
 }

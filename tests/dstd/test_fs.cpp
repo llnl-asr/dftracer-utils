@@ -6,25 +6,28 @@
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/fs_internal.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/temp_dir.h>
+#include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
 #include <file_faults.h>
-#include <signal.h>
 #include <small_files.h>
-#include <sys/resource.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <task_result.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
@@ -56,13 +59,27 @@ dstd::Expected<void, dstd::Error> copy_in(
     return dstd::fs::copy_file(in(dir, from).view(), in(dir, to).view(), mode);
 }
 
-dstd::Expected<void, dstd::Error> copy_tree_in(
+[[maybe_unused]] dstd::Expected<void, dstd::Error> copy_tree_in(
     const dftu_utils_test::ScopedTestDir& dir, dstd::StringView from,
     dstd::StringView to, dstd::fs::CopyMode mode) {
     return dstd::fs::copy_tree(in(dir, from).view(), in(dir, to).view(), mode);
 }
 
 bool running_as_root() { return ::geteuid() == 0; }
+
+#ifdef _WIN32
+// Windows finds nothing under a name that it cannot hold, keeps one bit of a
+// mode, counts the time of a file in steps of 100 ns and copies by itself.
+constexpr auto NAME_TOO_LONG = dstd::Condition::NotFound;
+constexpr std::uint32_t KEPT_MODE = 0200;
+constexpr std::uint64_t MTIME_STEP_NS = 100;
+[[maybe_unused]] constexpr std::uint32_t SHORT_WRITES = 2;
+#else
+constexpr auto NAME_TOO_LONG = dstd::Condition::InvalidArgument;
+constexpr std::uint32_t KEPT_MODE = 07777;
+constexpr std::uint64_t MTIME_STEP_NS = 1;
+[[maybe_unused]] constexpr std::uint32_t SHORT_WRITES = 9;
+#endif
 
 bool contains(dstd::StringView text, dstd::StringView part) {
     return text.find(part) != dstd::StringView::npos;
@@ -91,7 +108,7 @@ TEST_CASE("stat reports size, kind and mtime") {
     CHECK(sub->kind == dstd::fs::FileKind::Directory);
 
     const dstd::Path link = dir.file("link");
-    REQUIRE(::symlink("a.txt", link.c_str()) == 0);
+    if (!dftu_utils_test::has_symlink(dstd::PathView("a.txt"), link)) return;
     const auto via_lstat = dstd::fs::lstat(dstd::Path(link).view());
     REQUIRE(via_lstat.has_value());
     CHECK(via_lstat->kind == dstd::fs::FileKind::Symlink);
@@ -132,13 +149,11 @@ TEST_CASE("a failure carries the errno text and its condition") {
 
     const auto too_long =
         dstd::fs::stat(in(dir, dstd::String(300, 'a')).view());
-    dftu_utils_test::expect_condition(too_long,
-                                      dstd::Condition::InvalidArgument);
+    dftu_utils_test::expect_condition(too_long, NAME_TOO_LONG);
 
     const auto over_path_max =
         dstd::fs::stat(in(dir, dstd::String(5000, 'b')).view());
-    dftu_utils_test::expect_condition(over_path_max,
-                                      dstd::Condition::InvalidArgument);
+    dftu_utils_test::expect_condition(over_path_max, NAME_TOO_LONG);
 
     const auto on_file = dstd::Dir::open(in(dir, "nope").view());
     dftu_utils_test::expect_condition(on_file, dstd::Condition::NotFound);
@@ -324,7 +339,9 @@ TEST_CASE("walk reports a file and refuses a missing root") {
 TEST_CASE("absolute and canonical") {
     dftu_utils_test::ScopedTestDir dir("dstd_fs_abs");
     dir.create_file("target.txt", "x");
-    REQUIRE(::symlink("target.txt", dir.file("link.txt").c_str()) == 0);
+    if (!dftu_utils_test::has_symlink(dstd::PathView("target.txt"),
+                                      dir.file("link.txt")))
+        return;
 
     const dstd::Path expected = dstd::fs::current_path().value() / "child";
     const auto relative_to_cwd = dstd::fs::absolute(dstd::PathView("child"));
@@ -369,7 +386,7 @@ TEST_CASE("space and temp_directory") {
 TEST_CASE("copy_file refuses to copy a file onto itself") {
     dftu_utils_test::ScopedTestDir dir("dstd_fs_copy_self");
     dir.create_file("f", "hello");
-    REQUIRE(::symlink(dir.file("f").c_str(), dir.file("sl").c_str()) == 0);
+    if (!dftu_utils_test::has_symlink(dir.file("f"), dir.file("sl"))) return;
     REQUIRE(::link(dir.file("f").c_str(), dir.file("hard").c_str()) == 0);
 
     const auto same = copy_in(dir, "f", "f", dstd::fs::CopyMode::Overwrite);
@@ -403,6 +420,7 @@ TEST_CASE("a failed copy leaves no target this call created") {
     CHECK(::access(dir.file("target2").c_str(), F_OK) != 0);
 }
 
+#ifndef _WIN32
 TEST_CASE("walk and remove_all hold one descriptor per level") {
     dftu_utils_test::ScopedTestDir dir("dstd_fs_deep");
     dstd::Path relative("root");
@@ -429,13 +447,17 @@ TEST_CASE("walk and remove_all hold one descriptor per level") {
     CHECK(*removed == 201);
     CHECK(::access(dir.file("root").c_str(), F_OK) != 0);
 }
+#endif
 
 TEST_CASE("is_directory and is_regular_file are false for a missing entry") {
     dftu_utils_test::ScopedTestDir dir("dstd_fs_kinds");
     dir.create_file("a.txt", "x");
     dir.create_dir("sub");
-    REQUIRE(::symlink("sub", dir.file("dlink").c_str()) == 0);
-    REQUIRE(::symlink("a.txt", dir.file("flink").c_str()) == 0);
+    if (!dftu_utils_test::has_symlink(dstd::PathView("sub"), dir.file("dlink")))
+        return;
+    if (!dftu_utils_test::has_symlink(dstd::PathView("a.txt"),
+                                      dir.file("flink")))
+        return;
 
     CHECK(dstd::fs::is_directory(in(dir, "sub").view()).value());
     CHECK_FALSE(dstd::fs::is_directory(in(dir, "a.txt").view()).value());
@@ -463,7 +485,8 @@ TEST_CASE(
     "weakly_canonical resolves the existing prefix and appends the rest") {
     dftu_utils_test::ScopedTestDir dir("dstd_fs_weak");
     dir.create_dir("real");
-    REQUIRE(::symlink("real", dir.file("link").c_str()) == 0);
+    if (!dftu_utils_test::has_symlink(dstd::PathView("real"), dir.file("link")))
+        return;
     const dstd::Path base = dstd::fs::canonical(dir.path()).value();
 
     const auto existing = dstd::fs::weakly_canonical(in(dir, "link").view());
@@ -533,12 +556,13 @@ TEST_CASE("interrupted and short calls of fs lose no byte") {
                   .has_value());
         CHECK(copy_in(dir, "from", "to", dstd::fs::CopyMode::Overwrite)
                   .has_value());
-        CHECK(cut.end() > 8);
+        CHECK(cut.end() >= SHORT_WRITES);
     }
     CHECK((read_text(in(dir, "from")) == text + text));
     CHECK((read_text(in(dir, "to")) == text + text));
 }
 
+#ifndef _WIN32  // nothing interrupts an open or a close there
 TEST_CASE("an interrupted open or close of fs is no error") {
     dftu_utils_test::ScopedTestDir dir("dstd_fs_eintr");
     dir.create_file("from", "hello");
@@ -574,6 +598,7 @@ TEST_CASE("an interrupted open or close of fs is no error") {
     CHECK(read_text(in(dir, "a")) == "xy");
     CHECK(read_text(in(dir, "b")) == "hello");
 }
+#endif
 
 TEST_CASE("fs reports a write of no byte and a failed write or close") {
     dftu_utils_test::ScopedTestDir dir("dstd_fs_faults");
@@ -597,10 +622,12 @@ TEST_CASE("fs reports a write of no byte and a failed write or close") {
         };
         check("text",
               [&] { return dstd::fs::write_file(in(dir, "text"), "x"); });
+#ifndef _WIN32  // the system itself writes a copy there
         check("copy", [&] {
             return copy_in(dir, "from", "copy", dstd::fs::CopyMode::Overwrite);
         });
         CHECK_FALSE(dstd::fs::exists(in(dir, "copy")).value());
+#endif
     }
 }
 #endif
@@ -626,17 +653,48 @@ TEST_CASE("absolute only joins the current directory") {
 
     const auto dotted = dstd::fs::absolute(dstd::PathView("a/../b"));
     REQUIRE(dotted.has_value());
-    CHECK(dotted->str() == (base / "a" / ".." / "b").str());
+    CHECK(dotted->str() == (base / "a/../b").str());
 
     const auto trailing = dstd::fs::absolute(dstd::PathView("x/"));
     REQUIRE(trailing.has_value());
-    CHECK(trailing->str() == dstd::fmt<"{}/x/">(base));
+    CHECK(trailing->str() == (base / "x/").str());
 
-    const auto kept = dstd::fs::absolute(dstd::PathView("/p/./q/../r"));
+    const dstd::Path rooted = dstd::PathView(base.view().root()) / "p/./q/../r";
+    const auto kept = dstd::fs::absolute(rooted);
     REQUIRE(kept.has_value());
-    CHECK(kept->str() == "/p/./q/../r");
+    CHECK(kept->str() == rooted.str());
 }
 
+TEST_CASE("canonical gives the name of a file that is replaced meanwhile") {
+    dftu_utils_test::ScopedTestDir dir("dstd_fs_canonical_race");
+    dir.create_file("a.txt", "x");
+    const auto want = dstd::fs::canonical(in(dir, "a.txt").view());
+    REQUIRE(want.has_value());
+    std::atomic<bool> is_done{false};
+    int refused = 0;
+    dstd::Thread writer([&] {
+        for (int i = 0; i < 2000; ++i) {
+            const bool is_moved =
+                dstd::fs::write_file(in(dir, "new"), "y").has_value() &&
+                dstd::fs::rename(in(dir, "new"), in(dir, "a.txt")).has_value();
+            refused += !is_moved;
+        }
+        is_done.store(true);
+    });
+    dstd::String wrong;
+    while (!is_done.load()) {
+        const auto got = dstd::fs::canonical(in(dir, "a.txt").view());
+        // Windows can have no file of that name while it replaces it.
+        if (!got && !got.error().is(dstd::Condition::NotFound))
+            wrong = got.error().message();
+        if (got && got->str() != want->str()) wrong = got->str();
+    }
+    writer.join();
+    CHECK(refused == 0);
+    CHECK(wrong == "");
+}
+
+#ifndef _WIN32
 TEST_CASE("weakly_canonical ends when the current directory is gone") {
     const pid_t child = ::fork();
     REQUIRE(child >= 0);
@@ -665,6 +723,7 @@ TEST_CASE("weakly_canonical ends when the current directory is gone") {
     CHECK(WIFEXITED(status));
     CHECK(WEXITSTATUS(status) == 0);
 }
+#endif
 
 TEST_CASE("set_permissions replaces the mode bits it is given") {
     dftu_utils_test::ScopedTestDir dir("dstd_fs_permissions");
@@ -674,12 +733,18 @@ TEST_CASE("set_permissions replaces the mode bits it is given") {
     REQUIRE(dstd::fs::set_permissions(file.view(), 0600).has_value());
     const auto first = dstd::fs::stat(file.view());
     REQUIRE(first.has_value());
-    CHECK((first->mode & 07777) == 0600);
+    CHECK((first->mode & KEPT_MODE) == (0600 & KEPT_MODE));
 
     REQUIRE(dstd::fs::set_permissions(file.view(), 0755).has_value());
     const auto second = dstd::fs::stat(file.view());
     REQUIRE(second.has_value());
-    CHECK((second->mode & 07777) == 0755);
+    CHECK((second->mode & KEPT_MODE) == (0755 & KEPT_MODE));
+
+    REQUIRE(dstd::fs::set_permissions(file.view(), 0444).has_value());
+    const auto third = dstd::fs::stat(file.view());
+    REQUIRE(dstd::fs::set_permissions(file.view(), 0600).has_value());
+    REQUIRE(third.has_value());
+    CHECK((third->mode & KEPT_MODE) == (0444 & KEPT_MODE));
 
     if (!running_as_root()) {
         REQUIRE(dstd::fs::set_permissions(file.view(), 0).has_value());
@@ -734,7 +799,7 @@ TEST_CASE("current_path names the working directory") {
     dftu_utils_test::ScopedTestDir dir("dstd_fs_current_path");
     const auto resolved = dstd::fs::canonical(in(dir, ".").view());
     REQUIRE(resolved.has_value());
-    REQUIRE(::chdir(dir.path().c_str()) == 0);
+    REQUIRE(::chdir(resolved->c_str()) == 0);
     const auto moved = dstd::fs::current_path();
     REQUIRE(::chdir(base.c_str()) == 0);
     REQUIRE(moved.has_value());
@@ -757,9 +822,9 @@ TEST_CASE("set_mtime_ns sets the time that mtime_ns reports") {
     REQUIRE(::stat(file.c_str(), &after) == 0);
     CHECK(after.st_atime == before.st_atime);
 
-    REQUIRE(dstd::fs::set_mtime_ns(in(dir, "sub").view(), 123456789ULL)
-                .has_value());
-    CHECK(dstd::fs::mtime_ns(in(dir, "sub").view()).value() == 123456789ULL);
+    constexpr std::uint64_t EARLY = 123456789 / MTIME_STEP_NS * MTIME_STEP_NS;
+    REQUIRE(dstd::fs::set_mtime_ns(in(dir, "sub").view(), EARLY).has_value());
+    CHECK(dstd::fs::mtime_ns(in(dir, "sub").view()).value() == EARLY);
 
     const auto missing = dstd::fs::set_mtime_ns(in(dir, "nope").view(), target);
     dftu_utils_test::expect_condition(missing, dstd::Condition::NotFound);
@@ -770,20 +835,16 @@ TEST_CASE("create_symlink makes a link to a target that need not exist") {
     dir.create_file("a.txt", "x");
     const dstd::Path link = in(dir, "link");
 
-    REQUIRE(dstd::fs::create_symlink(dstd::PathView("a.txt"), link.view())
-                .has_value());
+    if (!dftu_utils_test::has_symlink(dstd::PathView("a.txt"), link)) return;
     const auto info = dstd::fs::lstat(link.view());
     REQUIRE(info.has_value());
     CHECK(info->kind == dstd::fs::FileKind::Symlink);
     CHECK(dstd::fs::file_size(link.view()).value() == 1);
-    char text[64] = {};
-    const auto got = ::readlink(link.c_str(), text, 63);
-    REQUIRE(got > 0);
-    CHECK(dstd::String(text, static_cast<std::size_t>(got)) == "a.txt");
+    CHECK(dstd::internal::read_symlink(link.view()).value().target == "a.txt");
 
-    REQUIRE(dstd::fs::create_symlink(dstd::PathView("nope"),
-                                     in(dir, "dangling").view())
-                .has_value());
+    if (!dftu_utils_test::has_symlink(dstd::PathView("nope"),
+                                      in(dir, "dangling")))
+        return;
     CHECK_FALSE(dstd::fs::exists(in(dir, "dangling").view()).value());
     const auto dangling = dstd::fs::lstat(in(dir, "dangling").view());
     REQUIRE(dangling.has_value());
@@ -799,6 +860,7 @@ TEST_CASE("create_symlink makes a link to a target that need not exist") {
     dftu_utils_test::expect_condition(again, dstd::Condition::Io);
 }
 
+#ifndef _WIN32
 TEST_CASE("a temporary directory needs no right to list its parent") {
     dftu_utils_test::ScopedTestDir dir("dstd_fs_temp_parent");
     dir.create_dir("parent");
@@ -831,6 +893,7 @@ TEST_CASE("copy_tree keeps file and directory modes") {
     CHECK(mode_of("dst/private") == 0700);
     CHECK(mode_of("dst/private/inner.txt") == 0640);
 }
+#endif
 
 TEST_CASE("match_name") {
     using dstd::fs::match_name;

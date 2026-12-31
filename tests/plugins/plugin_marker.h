@@ -10,7 +10,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/temp_dir.h>
 #include <plugins/plugin_load.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <cstdio>
 #include <cstdlib>

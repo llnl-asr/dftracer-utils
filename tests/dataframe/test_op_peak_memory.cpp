@@ -23,6 +23,7 @@
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/hash/fnv1a.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -35,12 +36,12 @@
 #include <doctest/doctest.h>
 #include <fcntl.h>
 #include <instrumentation.h>
-#include <poll.h>
-#include <signal.h>
-#include <sys/resource.h>
-#include <sys/wait.h>
 #include <task_result.h>
-#include <unistd.h>
+#include <unix_process.h>
+#ifndef _WIN32
+#include <poll.h>
+#include <sys/resource.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -719,6 +720,19 @@ constexpr std::size_t MAX_PARALLEL_CHILDREN = 4;
 ChildResult run_child(dstd::CStringView op) {
     const auto started = dstd::steady_now();
     ChildResult r;
+#ifdef _WIN32
+    using unix_process::Stream;
+    const dstd::CStringView args[] = {"--child", op};
+    const auto limit =
+        std::chrono::duration_cast<std::chrono::milliseconds>(CHILD_TIMEOUT);
+    const int status = unix_process::run_program(
+        g_self, args, static_cast<unsigned>(limit.count()), Stream::Captured,
+        Stream::Ours, &r.out, &r.peak_bytes);
+    r.status = WIFEXITED(status) ? WEXITSTATUS(status) : -2;
+    r.seconds =
+        std::chrono::duration<double>(dstd::steady_now() - started).count();
+    return r;
+#else
     int fds[2];
     pid_t pid;
     {
@@ -791,6 +805,7 @@ ChildResult run_child(dstd::CStringView op) {
     r.peak_bytes = static_cast<std::uint64_t>(ru.ru_maxrss) * 1024;
 #endif
     return r;
+#endif
 }
 
 }  // namespace
@@ -834,6 +849,7 @@ TEST_CASE("each op stays within its bound at a small budget" *
     REQUIRE(base.piped);
     REQUIRE(base.forked);
     REQUIRE(base.status == 0);
+    REQUIRE(base.peak_bytes > 0);
     const std::uint64_t bound = BOUND_BUDGETS * BUDGET;
     if (report)
         std::printf("baseline %llu MiB, budget %llu MiB, bound %llu MiB\n",
@@ -868,6 +884,7 @@ TEST_CASE("each op stays within its bound at a small budget" *
         REQUIRE_MESSAGE(r.status != -2, name, " ran past ",
                         CHILD_TIMEOUT.count(), " s");
         REQUIRE_MESSAGE(r.status == 0, name, " exited with ", r.status);
+        REQUIRE(r.peak_bytes > 0);
         const std::uint64_t extra =
             r.peak_bytes > base.peak_bytes ? r.peak_bytes - base.peak_bytes : 0;
         if (report) {
@@ -904,9 +921,8 @@ TEST_CASE("each op stays within its bound at a small budget" *
 int main(int argc, char** argv) {
     if (argc >= 3 && dstd::String(argv[1]) == "--child")
         return child_main(argv[2]);
-    char* resolved = ::realpath(argv[0], nullptr);
-    g_self = resolved ? resolved : argv[0];
-    std::free(resolved);
+    const auto resolved = dstd::fs::canonical(argv[0]);
+    g_self = resolved ? resolved->str() : dstd::StringView(argv[0]);
     doctest::Context ctx;
     ctx.applyCommandLine(argc, argv);
     return ctx.run();

@@ -31,10 +31,9 @@
 #include <plugins/abi_c_consumers.h>
 #include <plugins/test_abi_ctx.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
 #include <testing_utilities.h>
 #include <trace/views/indexed_files_helpers.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <cstdint>
 #include <cstdio>

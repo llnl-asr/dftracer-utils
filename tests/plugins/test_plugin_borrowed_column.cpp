@@ -13,7 +13,7 @@
 #include <dftracer/utils/plugins/host/plugins.h>
 #include <doctest/doctest.h>
 #include <plugins/plugin_marker.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <cstdint>
 #include <cstdio>

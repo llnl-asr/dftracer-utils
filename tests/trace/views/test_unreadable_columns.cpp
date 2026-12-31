@@ -23,14 +23,11 @@
 using namespace dftracer::utils;
 using namespace dftracer::utils::trace::views;
 using dataframe::LazyFrame;
-using dftu_utils_test::FewFiles;
 using dftu_utils_test::ok;
 
 namespace {
 
 constexpr int EVENTS = 20;
-// The columns of an event start with name, cat, pid, tid, ts, dur.
-constexpr int DUR = 5;
 constexpr std::uint64_t TIGHT_BUDGET = 1;
 
 // A trace with no index, so its columns are read with a scan.
@@ -51,9 +48,13 @@ struct NewTrace {
     LazyFrame lazy() const { return View::from_file(path).lazy(); }
 };
 
+#ifndef _WIN32  // which has no limit on open files
+// The columns of an event start with name, cat, pid, tid, ts, dur.
+constexpr int DUR = 5;
+
 template <class Build>
 auto without_files(Build&& build) {
-    FewFiles few;
+    dftu_utils_test::FewFiles few;
     few.leave(0);
     return build();
 }
@@ -64,6 +65,8 @@ void check_cause(const dstd::Result<void>& status) {
     CAPTURE(text);
     CHECK(text.find("Too many open files") != dstd::String::npos);
 }
+
+#endif
 
 // The scan of a plan that ended with `error`.
 ViewSource failed_scan(dstd::Error error) {
@@ -79,6 +82,7 @@ std::int64_t row_count(const LazyFrame& plan) {
 }  // namespace
 
 TEST_SUITE("UnreadableColumns") {
+#ifndef _WIN32
     TEST_CASE("a plan builds again when files can open again" *
               doctest::skip(dftu_utils_test::NO_FILES_BLIND_UBSAN)) {
         const NewTrace trace;
@@ -116,6 +120,7 @@ TEST_SUITE("UnreadableColumns") {
         REQUIRE_FALSE(answer.has_value());
         check_cause(answer.error());
     }
+#endif
 
     TEST_CASE("a view with a tight memory budget builds and runs its plans") {
         const NewTrace trace, other;

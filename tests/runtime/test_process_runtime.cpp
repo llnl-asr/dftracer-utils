@@ -10,11 +10,10 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <memory/fresh_process.h>
-#include <sys/resource.h>
-#include <sys/wait.h>
+#include <process_usage.h>
 #include <task_result.h>
 #include <testing_runtime.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <atomic>
 #include <chrono>
@@ -25,12 +24,12 @@ using namespace dftracer::utils;
 
 namespace {
 
-struct Concurrency {
+struct Tally {
     std::atomic<int> now{0};
     std::atomic<int> most{0};
 };
 
-coro::CoroTask<void> busy(Concurrency* c, std::chrono::milliseconds hold) {
+coro::CoroTask<void> busy(Tally* c, std::chrono::milliseconds hold) {
     const int running = c->now.fetch_add(1) + 1;
     int seen = c->most.load();
     while (running > seen && !c->most.compare_exchange_weak(seen, running)) {
@@ -41,7 +40,7 @@ coro::CoroTask<void> busy(Concurrency* c, std::chrono::milliseconds hold) {
 }
 
 int most_at_once(int tasks) {
-    Concurrency c;
+    Tally c;
     dstd::Vector<TaskHandle> handles;
     for (int i = 0; i < tasks; ++i)
         handles.push_back(default_runtime().submit(
@@ -51,17 +50,6 @@ int most_at_once(int tasks) {
 }
 
 coro::CoroTask<void> tiny() { co_return; }
-
-std::chrono::microseconds cpu_time() {
-    rusage usage{};
-    ::getrusage(RUSAGE_SELF, &usage);
-    const auto us = [](const timeval& t) {
-        return std::chrono::seconds(t.tv_sec) +
-               std::chrono::microseconds(t.tv_usec);
-    };
-    return std::chrono::duration_cast<std::chrono::microseconds>(
-        us(usage.ru_utime) + us(usage.ru_stime));
-}
 
 coro::CoroTask<void> wait_for(std::atomic<bool>* go, std::atomic<bool>* done) {
     while (!go->load())
@@ -132,7 +120,7 @@ TEST_SUITE("ProcessRuntime") {
             return;
         }
         configure_default_runtime({.threads = 8, .eager = true});
-        Concurrency held;
+        Tally held;
         dstd::Vector<TaskHandle> long_tasks;
         for (int i = 0; i < 3; ++i)
             long_tasks.push_back(default_runtime().submit(
@@ -145,9 +133,9 @@ TEST_SUITE("ProcessRuntime") {
         dstd::Vector<TaskHandle> waiting;
         for (int i = 0; i < 4; ++i)
             waiting.push_back(default_runtime().submit(tiny(), "tiny"));
-        const auto before = cpu_time();
+        const auto before = dftu_utils_test::cpu_time();
         std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        const auto used = cpu_time() - before;
+        const auto used = dftu_utils_test::cpu_time() - before;
         for (auto& h : long_tasks) dftu_utils_test::ok(h.wait());
         for (auto& h : waiting) dftu_utils_test::ok(h.wait());
         MESSAGE("cpu while waiting: " << used.count() << " us");
@@ -171,6 +159,7 @@ TEST_SUITE("ProcessRuntime") {
         CHECK(most_at_once(1) == 1);
     }
 
+#ifndef _WIN32
     TEST_CASE("the child of a fork makes its own runtime") {
 #ifdef DFTRACER_UTILS_TSAN_ENABLED
         // ThreadSanitizer stops a child of a multi-threaded fork that starts
@@ -190,7 +179,9 @@ TEST_SUITE("ProcessRuntime") {
         CHECK(WIFEXITED(status));
         CHECK(WEXITSTATUS(status) == 0);
     }
+#endif
 
+#ifndef _WIN32
     TEST_CASE("the child of a fork after the shutdown" * doctest::skip()) {
         memory::detail::set_exit_check(false);
         fresh_process::announce();
@@ -229,6 +220,7 @@ TEST_SUITE("ProcessRuntime") {
             fresh_process::run("the child of a fork after the shutdown", 300000)
                 .ok());
     }
+#endif
 
     TEST_CASE("a task refused after the stop leaves a posted frame alone") {
         Runtime rt(1);

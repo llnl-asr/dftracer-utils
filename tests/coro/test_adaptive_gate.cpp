@@ -96,14 +96,14 @@ TEST_SUITE("AdaptiveLimit") {
 
 namespace {
 
-struct Concurrency {
+struct Tally {
     std::atomic<int> running{0};
     std::atomic<int> peak{0};
 };
 
 // A unit that holds a ticket across a blocking call of `t`, as a stat batch
 // does. A named coroutine with by-value parameters, not a capturing lambda.
-coro::CoroTask<int> gated_unit(coro::AdaptiveGate& gate, Concurrency& c, int i,
+coro::CoroTask<int> gated_unit(coro::AdaptiveGate& gate, Tally& c, int i,
                                std::chrono::microseconds t) {
     auto admitted = co_await gate.enter(1);
     const int now = c.running.fetch_add(1) + 1;
@@ -125,7 +125,7 @@ coro::CoroTask<int> failing_unit(coro::AdaptiveGate& gate) {
 TEST_SUITE("AdaptiveGate") {
     TEST_CASE("runs every unit and never more than the cap at once") {
         coro::AdaptiveGate gate(8);
-        Concurrency c;
+        Tally c;
         const int n = 64;
 
         dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
@@ -145,7 +145,7 @@ TEST_SUITE("AdaptiveGate") {
 
     TEST_CASE("units keep running after slow ones cut the limit") {
         coro::AdaptiveGate gate(8);
-        Concurrency c;
+        Tally c;
         const int phase = 24;
         std::size_t lowest = 8;
 
@@ -172,7 +172,7 @@ TEST_SUITE("AdaptiveGate") {
 
     TEST_CASE("a unit that fails gives its slot back") {
         coro::AdaptiveGate gate(1);
-        Concurrency c;
+        Tally c;
         int after = 0;
 
         dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {

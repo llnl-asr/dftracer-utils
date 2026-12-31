@@ -6,6 +6,7 @@
 // would never make.
 
 #include <artifact/frames.h>
+#include <child_process.h>
 #include <dftracer/utils/artifact/artifact.h>
 #include <dftracer/utils/artifact/codec.h>
 #include <dftracer/utils/artifact/directory.h>
@@ -13,12 +14,13 @@
 #include <dftracer/utils/artifact/format.h>
 #include <dftracer/utils/artifact/lock_file.h>
 #include <dftracer/utils/artifact/start_page.h>
+#include <dftracer/utils/common/env.h>
 #include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
-#include <sys/wait.h>
+#include <scoped_env.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -29,6 +31,7 @@
 namespace dftracer::utils::artifact::test_files {
 
 using dftu_utils_test::require_ok;
+using dftu_utils_test::ScopedEnv;
 using dftu_utils_test::ScopedTestDir;
 using Bytes = dstd::Vector<std::uint8_t>;
 
@@ -116,7 +119,39 @@ inline DataFrame numbers(std::int64_t first, std::int64_t rows = 500) {
     return out;
 }
 
-/// Runs @p body in a child process and gives its exit code.
+inline constexpr const char* CHILD_PATH_ENV = "DFTU_TEST_ARTIFACT_PATH";
+inline constexpr const char* CHILD_NUMBERS_ENV = "DFTU_TEST_ARTIFACT_NUMBERS";
+
+/// The path that @ref run_children gives. A child test case asks for it first.
+inline dstd::Path child_path() {
+    fresh_process::announce();
+    return dstd::Path(
+        common::Env::get<dstd::StringView>(CHILD_PATH_ENV).value());
+}
+
+/// A folder for the children of one @ref run_children.
+inline dstd::Path child_folder() {
+    return dstd::Path(
+        common::Env::get<dstd::StringView>(CHILD_NUMBERS_ENV).value());
+}
+
+/// The number of this child from 0. Each call takes a new one.
+inline int child_number() {
+    return dftu_utils_test::take_number(child_folder());
+}
+
+/// Runs the skipped test case @p test_case for @p path in @p count processes at
+/// the same time and checks that each one exits with 0.
+inline void run_children(dstd::StringView test_case, const dstd::Path& path,
+                         int count = 1) {
+    const ScopedTestDir numbers("artifact_children");
+    const ScopedEnv in_path(CHILD_PATH_ENV, path);
+    const ScopedEnv in_numbers(CHILD_NUMBERS_ENV, numbers.path());
+    dftu_utils_test::ChildProcesses(test_case, count, 120'000).join();
+}
+
+#ifndef _WIN32
+/// Runs @p body in a child process that fork makes and gives its exit code.
 template <class Body>
 pid_t start_child(Body body) {
     const pid_t child = ::fork();
@@ -133,6 +168,7 @@ inline int code_of(pid_t child) {
     ::waitpid(child, &status, 0);
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
+#endif
 
 /// The state in the file, as the library reads it.
 inline artifact::detail::FileState state_of(const dstd::Path& path) {
@@ -161,6 +197,10 @@ inline void age(const dstd::Path& path, std::uint64_t seconds) {
     require_ok(dstd::fs::set_mtime_ns(path, dstd::fs::stat(path)->mtime_ns -
                                                 seconds * 1'000'000'000),
                "set_mtime_ns");
+}
+
+inline void set_mode(const dstd::Path& path, std::uint32_t mode) {
+    require_ok(dstd::fs::set_permissions(path, mode), "set_permissions");
 }
 
 /// The names in @p folder that end with none of @p known, sorted.

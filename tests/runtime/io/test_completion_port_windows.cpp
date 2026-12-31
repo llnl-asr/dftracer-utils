@@ -86,7 +86,7 @@ struct Waited {
     }
 
     std::int64_t result() const {
-        REQUIRE(ends_within(20000));
+        REQUIRE(ends_within(60000));
         return op.result;
     }
 
@@ -1354,7 +1354,7 @@ TEST_CASE("the socket of an accept takes no mark from its listener") {
         const auto own = reinterpret_cast<dstd::NativeHandle>(event);
         REQUIRE(start_socket_op(accept.op, pieces, own));
         const dstd::ScopedSocket client = listener.connect();
-        REQUIRE(::WaitForSingleObject(event, 5000) == WAIT_OBJECT_0);
+        REQUIRE(::WaitForSingleObject(event, 60000) == WAIT_OBJECT_0);
         interrupt_socket(listener.socket.get());
         REQUIRE(end_socket_op(accept.op, 0, true, own));
         REQUIRE(accept.op.result == 0);

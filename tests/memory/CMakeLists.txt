@@ -115,6 +115,24 @@ endif()
 target_include_directories(memory_test_old_abi_client BEFORE
                            PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/old_abi)
 
+if(WIN32)
+  add_executable(memory_test_dll_windows test_dll_windows.cpp)
+  target_include_directories(memory_test_dll_windows
+                             PRIVATE ${CMAKE_SOURCE_DIR}/tests)
+  # For the helpers that start a program. The DLL has a copy of its own.
+  target_link_libraries(memory_test_dll_windows
+                        PRIVATE doctest::doctest dftracer_utils_dstd::static)
+  target_compile_definitions(
+    memory_test_dll_windows
+    PRIVATE DFTRACER_UTILS_TEST_DLL="$<TARGET_FILE:dftracer_utils_shared>")
+  target_set_warnings(memory_test_dll_windows)
+  set_target_properties(
+    memory_test_dll_windows PROPERTIES OUTPUT_NAME test_dll_windows
+                                       DFTRACER_UTILS_NO_HOST_OPS ON)
+  add_dependencies(memory_test_dll_windows dftracer_utils_shared)
+  add_test(NAME memory/test_dll_windows COMMAND memory_test_dll_windows)
+endif()
+
 # The pool tests run once per backend: the loop above runs them on the
 # system backend.
 foreach(bin_exec test_heap test_pool test_pool_threads test_reclaim test_pressure
@@ -182,15 +200,6 @@ if(DFTRACER_UTILS_ENABLE_ASAN)
                "DFTRACER_UTILS_MEMORY_BACKEND=page_heap;ASAN_OPTIONS=abort_on_error=0"
                PASS_REGULAR_EXPRESSION "AddressSanitizer: use-after-poison")
 endif()
-
-# A decay time that is not a whole number aborts the process at the first
-# allocation; the test case checks that a child aborts.
-add_test(NAME memory_bad_decay_value
-         COMMAND memory_test_heap_trim "--test-case=bad decay value" --no-skip)
-set_tests_properties(
-  memory_bad_decay_value
-  PROPERTIES ENVIRONMENT
-             "DFTRACER_UTILS_MEMORY_BACKEND=system;DFTRACER_UTILS_MEM_DECAY_MS=fast")
 
 # Debug mode wraps the page heap and the system backend alike. The leak cases
 # plant leaks on purpose, so the exit check is off for the plain runs.

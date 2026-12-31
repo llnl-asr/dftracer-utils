@@ -31,8 +31,14 @@ if(NOT generate_result EQUAL 0)
   message(FATAL_ERROR "plugin_abi_manifest_self: the generator failed:\n${generate_output}")
 endif()
 
+# cl reads _Generic only as C11.
+set(c_standard "")
+get_filename_component(compiler_name ${C_COMPILER} NAME_WE)
+if(compiler_name STREQUAL "cl")
+  set(c_standard /std:c11)
+endif()
 execute_process(
-  COMMAND ${C_COMPILER} -I ${fixture}/include -o ${binary} ${generated}
+  COMMAND ${C_COMPILER} ${c_standard} -I ${fixture}/include -o ${binary} ${generated}
   RESULT_VARIABLE compile_result
   OUTPUT_VARIABLE compile_output
   ERROR_VARIABLE compile_output)

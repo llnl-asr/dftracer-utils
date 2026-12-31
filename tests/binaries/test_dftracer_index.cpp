@@ -17,10 +17,9 @@
 #include <dftracer/utils/trace/internal/utils.h>
 #include <doctest/doctest.h>
 #include <span_list.h>
-#include <sys/wait.h>
 #include <task_result.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 #include <zlib.h>
 
 #include <cstdlib>
@@ -259,7 +258,7 @@ TEST_SUITE("DFTracerIndex") {
     TEST_CASE("a memory budget of one byte still builds the index") {
         auto binary = find_index_binary();
         DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_index");
-        CHECK(dftu_utils_test::index_build_cap(binary, "",
+        CHECK(dftu_utils_test::index_build_cap(binary, "64MB",
                                                {"--memory-budget", "1"}) > 0);
     }
 

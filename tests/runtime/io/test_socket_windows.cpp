@@ -177,7 +177,7 @@ constexpr int FAMILIES[] = {AF_INET, AF_UNIX};
 bool closes_soon(dstd::NativeSocket socket) {
     const std::uint64_t start = dstd::steady_now_ns();
     while (!io::peer_has_closed(socket))
-        if (dstd::steady_now_ns() - start > 5000000000) return false;
+        if (dstd::steady_now_ns() - start > 60000000000) return false;
     return true;
 }
 

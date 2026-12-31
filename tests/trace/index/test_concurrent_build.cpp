@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
@@ -14,11 +15,10 @@
 #include <doctest/doctest.h>
 #include <memory/fresh_process.h>
 #include <stdlib.h>
-#include <sys/wait.h>
 #include <task_result.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <atomic>
 #include <chrono>
@@ -97,6 +97,7 @@ bool build_directory(Runtime& rt, dstd::PathView directory) {
 }  // namespace
 
 TEST_SUITE("trace/index/concurrent_build") {
+#ifndef _WIN32
     // A store that an earlier case left open stays in a child on purpose.
     TEST_CASE("idle tables at a fork" * doctest::skip()) {
         fresh_process::announce();
@@ -150,6 +151,7 @@ TEST_SUITE("trace/index/concurrent_build") {
         REQUIRE_MESSAGE(WIFEXITED(status), "child wait status ", status);
         CHECK(WEXITSTATUS(status) == 0);
     }
+#endif
 
     TEST_CASE("a build that starts while another builds the same index waits") {
         Runtime rt(4);
@@ -196,10 +198,8 @@ TEST_SUITE("trace/index/concurrent_build") {
         const auto other = env.create_dft_test_gzip_file(2100);
         // The working directory is a real path, so the relative and the
         // absolute spelling name one directory for the store too.
-        char* real = ::realpath(dstd::String(other.str()).c_str(), nullptr);
-        REQUIRE(real != nullptr);
-        const dstd::String absolute{real};
-        ::free(real);
+        const dstd::Path real = dftu_utils_test::ok(dstd::fs::canonical(other));
+        const dstd::String absolute{real.str()};
         const dstd::PathView other_file{absolute};
         const dstd::String above{other_file.parent().parent().str()};
         const dstd::Path relative =

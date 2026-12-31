@@ -2396,8 +2396,8 @@ TEST_SUITE("kernels read every layout") {
         for (const std::int64_t rows : {5'000, 600'000}) {
             Whole mixed;
             for (std::int64_t i = 0; i < rows; ++i) {
-                const std::int64_t near = i % 3 == 0 ? LOW + i : TOP - i;
-                mixed.push_back(i % 5 == 4 ? -i : near);
+                const std::int64_t nearby = i % 3 == 0 ? LOW + i : TOP - i;
+                mixed.push_back(i % 5 == 4 ? -i : nearby);
             }
             sets.push_back(std::move(mixed));
         }

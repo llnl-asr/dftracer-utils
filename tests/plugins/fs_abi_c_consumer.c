@@ -8,6 +8,12 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifdef _WIN32
+#define SUB_B "sub\\b.txt"
+#else
+#define SUB_B "sub/b.txt"
+#endif
+
 /* Checks that the op failed, with any error status. */
 static void expect_failed(scn* s, const char* what, dftu_status got,
                           const char* in_message) {
@@ -174,7 +180,7 @@ void dftu_test_fs_ops(dftu_ctx* ctx, const dftu_plugin_host* h,
     hn->expect("find_all finds both files with their sizes",
                list != NULL && fs->list_count(list) == 2 &&
                    has_name(fs, list, "a.txt", DFTU_FILE_FILE) &&
-                   has_name(fs, list, "sub/b.txt", DFTU_FILE_FILE));
+                   has_name(fs, list, SUB_B, DFTU_FILE_FILE));
     if (list && fs->list_count(list) == 2) {
         dftu_path_entry first;
         fs->list_entry(ctx, list, 0, &first);

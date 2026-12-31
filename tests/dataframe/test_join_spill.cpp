@@ -759,6 +759,7 @@ static DataFrame collected_from_disk(const LazyFrame& plan) {
 }
 
 TEST_SUITE("join spill") {
+#ifndef _WIN32
     TEST_CASE("a join on disk opens few files") {
         Table l, r;
         block_tables(l, r);
@@ -781,6 +782,7 @@ TEST_SUITE("join spill") {
             }
         }
     }
+#endif
 
     TEST_CASE("a spill stores a repeated text view once per part") {
         dstd::Vector<DataFrame> parts;
@@ -910,10 +912,13 @@ TEST_SUITE("join spill") {
                 CHECK(rows(mixed(ROWS / 4), floats(0)) == want);
                 CHECK(rows(mixed(ROWS / 4), mixed(0)) == want);
                 // Two of these integers round to one double.
-                constexpr auto FAR = std::int64_t{1} << 53;
-                const auto want_far = rows(floats(FAR + ROWS / 4), floats(FAR));
-                CHECK(rows(floats(FAR + ROWS / 4), mixed(FAR)) == want_far);
-                CHECK(rows(mixed(FAR + ROWS / 4), floats(FAR)) == want_far);
+                constexpr auto FAR_OFF = std::int64_t{1} << 53;
+                const auto want_far =
+                    rows(floats(FAR_OFF + ROWS / 4), floats(FAR_OFF));
+                CHECK(rows(floats(FAR_OFF + ROWS / 4), mixed(FAR_OFF)) ==
+                      want_far);
+                CHECK(rows(mixed(FAR_OFF + ROWS / 4), floats(FAR_OFF)) ==
+                      want_far);
             }
     }
 
@@ -957,9 +962,9 @@ TEST_SUITE("join spill") {
     }
 
     TEST_CASE("what a left block matches does not depend on the one before") {
-        constexpr std::int64_t FAR = std::int64_t{1} << 53;
-        const std::int64_t whole[] = {FAR, FAR + 1};
-        const double rounded[] = {static_cast<double>(FAR)};
+        constexpr std::int64_t FAR_OFF = std::int64_t{1} << 53;
+        const std::int64_t whole[] = {FAR_OFF, FAR_OFF + 1};
+        const double rounded[] = {static_cast<double>(FAR_OFF)};
         const auto right = test_types::frame({"k"}, Series::flat_i64(whole, 2));
         for (const JoinHow how : {JoinHow::Inner, JoinHow::Outer})
             for (const bool floats_first : {false, true}) {
@@ -1137,8 +1142,8 @@ TEST_SUITE("join spill") {
                     .lazy());
         }
         SUBCASE("integers past 2^53 as text, JSON and numbers") {
-            constexpr std::int64_t FAR = (std::int64_t{1} << 53) + 1;
-            for (const std::int64_t from : {FAR, -FAR - N}) {
+            constexpr std::int64_t FAR_OFF = (std::int64_t{1} << 53) + 1;
+            for (const std::int64_t from : {FAR_OFF, -FAR_OFF - N}) {
                 CAPTURE(from);
                 test_types::Cells ids;
                 for (std::int64_t i = 0; i < N; ++i)

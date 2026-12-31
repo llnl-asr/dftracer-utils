@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/hash/xxh3.h>
 #include <dftracer/utils/dstd/map.h>
+#include <dftracer/utils/dstd/open_dirs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -25,7 +26,7 @@
 #include <trace/index/trace_index_helpers.h>
 #include <trace/views/indexed_files_helpers.h>
 #include <trace/views/test_view_common.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <atomic>
@@ -359,9 +360,9 @@ TEST_SUITE("ViewMV") {
         const View view = t.view().duql("size > 100");
         const auto want = t.over(100, false);
         int full_count = 0;
-        for (rlim_t room = 16;; room *= 2) {
+        for (std::uint64_t room = 16;; room *= 2) {
             CAPTURE(room);
-            REQUIRE(room < rlim_t{1} << 32);
+            REQUIRE(room < std::uint64_t{1} << 32);
             const auto saved = [&] {
                 const dftu_utils_test::SmallFiles guard(room);
                 return view.materialize().get();
@@ -1132,7 +1133,7 @@ source: |
         SUBCASE("a save by one rank beside a link to a folder") {
             const dstd::Path away = t.env.dir() / "away";
             save.write(wide, away / "part.pfw.gz");
-            dftu_utils_test::ok(dstd::fs::create_symlink(away, parts / "link"));
+            if (!dftu_utils_test::has_symlink(away, parts / "link")) return;
             dstd::Vector<dstd::Path> written;
             written.emplace_back(first.view().parent());
             written.push_back(second);
@@ -1154,7 +1155,7 @@ source: |
             const dstd::Path link = parts / "link";
             save.write(wide, away / "part.pfw.gz");
             save.write(wide, away / "other.pfw.gz");
-            dftu_utils_test::ok(dstd::fs::create_symlink(away, link));
+            if (!dftu_utils_test::has_symlink(away, link)) return;
             dstd::Vector<dstd::Path> written;
             written.push_back(link / "part.pfw.gz");
             const auto mixed = wide.register_materialized(dir, written);
@@ -1229,10 +1230,9 @@ source: |
         TestEnvironment beside(1);
         const dstd::Path sub = t.env.dir() / "sub";
         REQUIRE(dstd::fs::create_directories(sub).has_value());
-        REQUIRE(
-            dstd::fs::create_symlink(sub, beside.dir() / "link").has_value());
-        REQUIRE(dstd::fs::create_symlink(t.gz, beside.dir() / "alias.pfw.gz")
-                    .has_value());
+        if (!dftu_utils_test::has_symlink(sub, beside.dir() / "link")) return;
+        if (!dftu_utils_test::has_symlink(t.gz, beside.dir() / "alias.pfw.gz"))
+            return;
         const auto wide = [&](const dstd::Path& path,
                               dstd::StringView query = "size > 100") {
             return View::from_file(path, t.idx).views_root(t.views).duql(query);
@@ -1240,8 +1240,10 @@ source: |
         const dstd::StringView name = t.gz.view().filename();
         const dstd::Path others[] = {
             t.env.dir() / "." / name,
-            // Taken out of the text, the ".." names no file.
+#ifndef _WIN32
+            // Taken out of the text, as Windows does, the ".." names no file.
             beside.dir() / "link" / ".." / name,
+#endif
             beside.dir() / "alias.pfw.gz",
         };
         // The folder can be a link to another volume.
@@ -1260,7 +1262,7 @@ source: |
             dftu_utils_test::ok(wide(other).sink_trace(opts).get());
             if (is_linked) {
                 dftu_utils_test::ok(dstd::fs::rename(dir, volume));
-                dftu_utils_test::ok(dstd::fs::create_symlink(volume, dir));
+                if (!dftu_utils_test::has_symlink(volume, dir)) return;
             }
             dftu_utils_test::ok(indexed_files_helpers::register_parts(
                 wide(t.gz, "size>100"), dir));
@@ -1325,8 +1327,8 @@ source: |
             save(archive);
             // One is listed before the view and one after it, on most systems.
             for (const dstd::StringView link : {"a-link", "z-link"})
-                REQUIRE(dstd::fs::create_symlink(archive, t.views / link)
-                            .has_value());
+                if (!dftu_utils_test::has_symlink(archive, t.views / link))
+                    return;
             const auto size_of = [](const dstd::Path& file) {
                 return dftu_utils_test::ok(dstd::fs::file_size(file));
             };
@@ -1359,7 +1361,7 @@ source: |
             const dstd::Path outside = beside.dir() / "part.pfw.gz";
             const auto bytes = dftu_utils_test::ok(dstd::fs::file_size(part));
             dftu_utils_test::ok(dstd::fs::rename(part, outside));
-            REQUIRE(dstd::fs::create_symlink(outside, part).has_value());
+            if (!dftu_utils_test::has_symlink(outside, part)) return;
             dftu_utils_test::ok(
                 indexed_files_helpers::register_parts(wide, linked));
             const auto manifest =
@@ -1378,8 +1380,8 @@ source: |
             REQUIRE(dstd::fs::create_directories(outside).has_value());
             REQUIRE(dstd::fs::create_directories(t.views).has_value());
             for (const dstd::StringView link : {"a-link", "z-link"})
-                REQUIRE(dstd::fs::create_symlink(outside, t.views / link)
-                            .has_value());
+                if (!dftu_utils_test::has_symlink(outside, t.views / link))
+                    return;
             save(t.views / "a-link");
             // Its size is known once a link is resolved.
             dftu_utils_test::ok(
@@ -1434,6 +1436,7 @@ source: |
             CHECK_FALSE(dstd::fs::exists(large).value());
             CHECK(dstd::fs::exists(small / "manifest").value());
         }
+#ifndef _WIN32
         SUBCASE("through a link in the folder of another view") {
             const dstd::Path other = t.env.dir() / "other.pfw.gz";
             dftu_utils_test::ok(dstd::fs::copy_file(
@@ -1447,15 +1450,16 @@ source: |
             const dstd::Path dir = dftu_utils_test::ok(wide.materialize_dir());
             REQUIRE(theirs != dir);
             save(dir);
-            REQUIRE(dstd::fs::create_symlink(
-                        dftracer::utils::trace::index::view_parts_dir(dir),
-                        theirs / "link")
-                        .has_value());
+            if (!dftu_utils_test::has_symlink(
+                    dftracer::utils::trace::index::view_parts_dir(dir),
+                    theirs / "link"))
+                return;
             // Taken out of the text, the ".." names the other view.
             dftu_utils_test::ok(indexed_files_helpers::register_parts(
                 wide, theirs / "link" / ".."));
             check_export(wide, t.over(100, false), true);
         }
+#endif
         SUBCASE("with a link to a folder that is named as another view") {
             save(t.views / "archive");
             const auto one = dftu_utils_test::ok(dstd::fs::file_size(
@@ -1465,8 +1469,8 @@ source: |
             TestEnvironment beside(1);
             const dstd::Path archive = beside.dir() / "archive";
             REQUIRE(dstd::fs::create_directories(archive).has_value());
-            REQUIRE(dstd::fs::create_symlink(archive, t.views / "current")
-                        .has_value());
+            if (!dftu_utils_test::has_symlink(archive, t.views / "current"))
+                return;
             ::setenv("DFTRACER_UTILS_CACHE_MAX_BYTES",
                      dstd::to_string(one / 2).c_str(), 1);
             save(t.views / "current");
@@ -1476,7 +1480,8 @@ source: |
         }
     }
 
-    TEST_CASE("MV - a view of a relative path moves with its folder") {
+    TEST_CASE("MV - a view of a relative path moves with its folder" *
+              doctest::skip(!dstd::internal::can_move_open_dirs())) {
         const SizedTrace t(IndexMode::Full);
         const dstd::Path run = t.env.dir() / "run";
         const dstd::Path moved = t.env.dir() / "moved";
@@ -1607,9 +1612,10 @@ source: |
                 indexed_files_helpers::register_parts(data, dir / "." / ""));
         }
         SUBCASE("in a folder that the views link to") {
+            if (!dstd::internal::can_move_open_dirs()) return;
             const dstd::Path moved = t.env.dir() / "moved";
             dftu_utils_test::ok(dstd::fs::rename(dir, moved));
-            dftu_utils_test::ok(dstd::fs::create_symlink(moved, dir));
+            if (!dftu_utils_test::has_symlink(moved, dir)) return;
             dftu_utils_test::ok(
                 indexed_files_helpers::register_parts(data, dir));
         }

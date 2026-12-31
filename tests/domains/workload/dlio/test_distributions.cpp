@@ -200,7 +200,7 @@ TEST_SUITE("make_sampler") {
     }
 
     TEST_CASE("invalid fit sampler scenario" * doctest::skip()) {
-        fresh_process::announce();
+        fresh_process::announce_abort();
         FittedDistribution fit;  // valid = false
         auto sampler = make_sampler(fit);
     }

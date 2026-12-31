@@ -22,7 +22,7 @@ namespace {
 
 using Leaves = dstd::Vector<dstd::Pair<std::uint32_t, std::uint8_t>>;
 
-constexpr auto INT =
+constexpr auto INT_ARG =
     static_cast<std::uint8_t>(trace::index::store::PathType::Int);
 constexpr auto STR =
     static_cast<std::uint8_t>(trace::index::store::PathType::String);
@@ -37,12 +37,12 @@ struct Fixture {
     Fixture() {
         auto id = [&](dstd::StringView p) { return intern.get_or_insert(p); };
         shapes = {
-            {{id("args.size"), INT}, {id("args.io.off"), INT}},
-            {{id("args.size"), INT}, {id("args.io.off"), STR}},
-            {{id("args.size"), INT},
+            {{id("args.size"), INT_ARG}, {id("args.io.off"), INT_ARG}},
+            {{id("args.size"), INT_ARG}, {id("args.io.off"), STR}},
+            {{id("args.size"), INT_ARG},
              {id("args.retry"), NUL},
              {id("args.hosts.0"), STR}},
-            {{id("args.size"), INT}},
+            {{id("args.size"), INT_ARG}},
         };
         for (std::size_t i = 0; i < 4000; ++i)
             order.push_back((i % 7 == 0 ? i / 7 : i / 50) % shapes.size());

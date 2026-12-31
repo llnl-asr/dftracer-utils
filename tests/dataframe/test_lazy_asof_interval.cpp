@@ -42,6 +42,7 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <instrumentation.h>
+#include <kept_spill_names.h>
 #include <scoped_env.h>
 #include <span_list.h>
 #include <task_result.h>
@@ -349,6 +350,7 @@ struct SpillDirGuard {
     dstd::TempDir temp;
     const dstd::Path& dir = temp.path();
     dftu_utils_test::ScopedEnv var{"DFTRACER_UTILS_SPILL_DIR", dir};
+    dftu_utils_test::KeptSpillNames names;
 };
 
 // Takes all the room left under the hard cap but `keep` bytes.
@@ -933,12 +935,12 @@ TEST_CASE("one wide cell that repeats is cut by its own bytes") {
     dstd::Vector<I> rts = point;
     const DataFrame aleft = frame({"ts"}, i64s(ts));
     const DataFrame aright = frame({"ts", "text"}, i64s(rts), strs(text));
-    const Streamed near = dftu_utils_test::ok(stream_all_away(
+    const Streamed nearby = dftu_utils_test::ok(stream_all_away(
         budgeted(aleft, BUDGET)
             .asof(aright.lazy(), "ts", {}, AsofDirection::Backward),
         4096));
-    CHECK(near.rows == MATCHES);
-    CHECK(near.widest <= BUDGET / 4 + 2 * WIDE);
+    CHECK(nearby.rows == MATCHES);
+    CHECK(nearby.widest <= BUDGET / 4 + 2 * WIDE);
 }
 
 TEST_CASE("an interval join under a hard cap spills or refuses") {

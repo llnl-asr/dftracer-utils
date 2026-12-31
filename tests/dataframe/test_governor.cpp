@@ -41,11 +41,12 @@
 #include <dftracer/utils/memory/settings.h>
 #include <dftracer/utils/store/page_cache.h>
 #include <doctest/doctest.h>
+#include <kept_spill_names.h>
 #include <scoped_env.h>
 #include <task_result.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -637,6 +638,7 @@ struct SpillFolder {
     const dstd::Path dir = dstd::fs::temp_directory() /
                            (dstd::fmt<"dftu_governor_{}">(::getpid()));
     const dftu_utils_test::ScopedEnv var{"DFTRACER_UTILS_SPILL_DIR", dir};
+    const dftu_utils_test::KeptSpillNames names;
 };
 
 }  // namespace

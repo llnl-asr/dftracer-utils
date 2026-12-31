@@ -4,7 +4,7 @@
 
 #include <dftracer/utils/common/platform_compat.h>
 #include <doctest/doctest.h>
-#include <memory/unix_process.h>
+#include <unix_process.h>
 
 #ifdef _WIN32
 #include <cstdint>
@@ -30,7 +30,7 @@ int run_in_fork(Body body, unsigned seconds) {
         ::dup2(null, STDERR_FILENO);
 #endif
         ::dup2(null, STDOUT_FILENO);
-        default_abort();
+        unix_process::default_abort();
         body();
         ::_exit(0);
     }
@@ -70,10 +70,17 @@ inline int run_in_new_process(std::uintptr_t body, std::string_view value,
                               unsigned seconds) {
     constexpr unsigned MOST_SECONDS = 60;
     ::setenv(BODY_ENV, std::to_string(body - program_base()).c_str(), 1);
-    ::setenv(VALUE_ENV, value, 1);
-    const int status =
-        run_self("\"--test-case=the body of a child\" --no-skip",
-                 (seconds != 0 ? seconds : MOST_SECONDS) * 1000, nullptr);
+    if (value.empty())
+        ::unsetenv(VALUE_ENV);
+    else
+        ::setenv(VALUE_ENV, value, 1);
+    const std::string_view args[] = {"--test-case=the body of a child",
+                                     "--no-skip"};
+    const int status = unix_process::run_program(
+        dftracer::utils::dstd::internal::program_path(), args,
+        (seconds != 0 ? seconds : MOST_SECONDS) * 1000,
+        unix_process::Stream::Nothing, unix_process::Stream::Nothing,
+        static_cast<dftracer::utils::dstd::String*>(nullptr));
     ::unsetenv(BODY_ENV);
     return status;
 }
@@ -95,7 +102,7 @@ TEST_CASE("the body of a child" * doctest::skip()) {
     const std::uintptr_t body =
         program_base() + std::strtoull(place, nullptr, 10);
     const char* const value = std::getenv(VALUE_ENV);
-    default_abort();
+    unix_process::default_abort();
     if (value == nullptr) {
         reinterpret_cast<void (*)()>(body)();
     } else {

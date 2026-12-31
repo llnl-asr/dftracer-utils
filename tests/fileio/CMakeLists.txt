@@ -37,7 +37,7 @@ foreach(test_file ${FILEIO_TEST_SOURCES})
 
   add_executable(${target_name} ${test_file})
   target_include_directories(${target_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
-  target_link_libraries(${target_name} PRIVATE doctest::doctest dftracer_utils testing_utilities)
+  target_link_libraries(${target_name} PRIVATE doctest::doctest ${DFTU_TEST_LIBRARY} testing_utilities)
   target_set_warnings(${target_name})
   target_enable_coroutine(${target_name})
 

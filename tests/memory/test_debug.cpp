@@ -9,7 +9,7 @@
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
 #include <memory/fresh_process.h>
-#include <memory/unix_process.h>
+#include <unix_process.h>
 
 #include <atomic>
 #include <chrono>
@@ -247,7 +247,7 @@ TEST_CASE("many threads allocate and free across threads") {
 
 TEST_CASE("a redzone overrun is caught" * doctest::skip()) {
     fresh_process::announce();
-    memory_test::default_abort();
+    unix_process::default_abort();
     auto* p = static_cast<char*>(allocate(32, 16));
     p[32] = 1;
     deallocate(p);
@@ -255,7 +255,7 @@ TEST_CASE("a redzone overrun is caught" * doctest::skip()) {
 
 TEST_CASE("a double free is caught" * doctest::skip()) {
     fresh_process::announce();
-    memory_test::default_abort();
+    unix_process::default_abort();
     void* p = allocate(32, 16);
     deallocate(p);
     deallocate(p);
@@ -263,7 +263,7 @@ TEST_CASE("a double free is caught" * doctest::skip()) {
 
 TEST_CASE("a write to a freed block is caught" * doctest::skip()) {
     fresh_process::announce();
-    memory_test::default_abort();
+    unix_process::default_abort();
     auto* p = static_cast<char*>(allocate(64, 16));
     deallocate(p);
     p[8] = 1;
@@ -320,7 +320,7 @@ TEST_CASE("the pool overload charges its pool under the debug wrapper") {
 
 TEST_CASE("a resize with the wrong old size is caught" * doctest::skip()) {
     fresh_process::announce();
-    memory_test::default_abort();
+    unix_process::default_abort();
     void* p = allocate(64, 16);
     p = reallocate(p, 32, 128, 16);
     deallocate(p, 128);
@@ -328,13 +328,13 @@ TEST_CASE("a resize with the wrong old size is caught" * doctest::skip()) {
 
 TEST_CASE("a sized free of another size is caught" * doctest::skip()) {
     fresh_process::announce();
-    memory_test::default_abort();
+    unix_process::default_abort();
     deallocate(allocate(64, 16), 32);
 }
 
 TEST_CASE("a pointer that was never allocated is caught" * doctest::skip()) {
     fresh_process::announce();
-    memory_test::default_abort();
+    unix_process::default_abort();
     char local[64];
     deallocate(local);
 }
@@ -385,16 +385,18 @@ TEST_CASE("check turned off at exit" * doctest::skip()) {
 TEST_CASE("busy threads at exit" * doctest::skip()) {
     fresh_process::announce();
     plant_a(123);
+    static std::atomic<int> busy{0};
     for (int i = 0; i < 4; ++i) {
         std::thread([] {
             Pool& root = Manager::get().root();
-            while (true) {
+            for (bool is_first = true;; is_first = false) {
                 PoolHandle pool = root.child("busy");
                 deallocate(allocate(64, 16, *pool));
+                if (is_first) busy.fetch_add(1);
             }
         }).detach();
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    while (busy.load() < 4) std::this_thread::yield();
 }
 
 // Run only by the ctest memory_exit_check_leak, which turns the exit check on.

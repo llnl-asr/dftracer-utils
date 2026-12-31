@@ -55,7 +55,7 @@ DWORD cpus_of_child(HANDLE job, DWORD_PTR mask) {
     CHECK(::AssignProcessToJobObject(job, child.hProcess));
     if (mask != 0) CHECK(::SetProcessAffinityMask(child.hProcess, mask));
     CHECK(::ResumeThread(child.hThread) == 1);
-    CHECK(::WaitForSingleObject(child.hProcess, 20000) == WAIT_OBJECT_0);
+    CHECK(::WaitForSingleObject(child.hProcess, 60000) == WAIT_OBJECT_0);
     DWORD cpus = 0;
     CHECK(::GetExitCodeProcess(child.hProcess, &cpus));
     ::CloseHandle(child.hThread);

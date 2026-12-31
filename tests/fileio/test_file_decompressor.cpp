@@ -310,6 +310,7 @@ TEST_CASE("a file of zeros only is not decompressed") {
     }
 }
 
+#ifndef _WIN32
 TEST_CASE("decompression reports the cause of a buffered write failure") {
     const fileio_test::ScratchDir dir("dftu_flush");
     const auto path = dir.file("small.txt");
@@ -324,3 +325,4 @@ TEST_CASE("decompression reports the cause of a buffered write failure") {
           dstd::StringView::npos);
     CHECK_FALSE(dstd::fs::exists(path).value());
 }
+#endif

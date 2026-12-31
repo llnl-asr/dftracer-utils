@@ -37,7 +37,7 @@ execute_process(
 if(_rc EQUAL 0)
   message(FATAL_ERROR "z_defs: the build succeeded, -z defs is not applied")
 endif()
-if(NOT "${_out}\n${_err}" MATCHES "undefined (reference|symbol)")
+if(NOT "${_out}\n${_err}" MATCHES "undefined (reference|symbol)|unresolved external symbol")
   message(FATAL_ERROR "z_defs: the build failed without an undefined-symbol error:\n${_out}\n${_err}")
 endif()
 message(STATUS "z_defs: the link failed with an undefined-symbol error")

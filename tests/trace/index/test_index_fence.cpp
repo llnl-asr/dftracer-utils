@@ -38,7 +38,8 @@ namespace {
 
 // Before anything reads the scratch root, which is read once.
 const int g_scratch = [] {
-    ::setenv("DFTRACER_UTILS_INDEX_SCRATCH", "/tmp", 1);
+    ::setenv("DFTRACER_UTILS_INDEX_SCRATCH", dstd::fs::temp_directory().c_str(),
+             1);
     return 0;
 }();
 

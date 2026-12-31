@@ -23,7 +23,7 @@ foreach(name test_duql_syntax test_duql_golden test_parser test_evaluator
   add_executable(${target} ${name}.cpp)
   target_include_directories(${target} PRIVATE ${CMAKE_SOURCE_DIR}/src
                                                ${CMAKE_CURRENT_SOURCE_DIR}/..)
-  target_link_libraries(${target} PRIVATE doctest::doctest dftracer_utils
+  target_link_libraries(${target} PRIVATE doctest::doctest ${DFTU_TEST_LIBRARY}
                                           testing_utilities)
   target_compile_definitions(
     ${target}

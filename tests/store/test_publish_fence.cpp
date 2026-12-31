@@ -28,7 +28,7 @@
 #include <store/fence_process.h>
 #include <sys/stat.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <atomic>
@@ -1185,7 +1185,7 @@ TEST_SUITE("store publish fence") {
             writer.ok("put raw /x k v");
             writer.ok("close");
         }
-        REQUIRE(::symlink(into.c_str(), alias.c_str()) == 0);
+        if (!dftu_utils_test::has_symlink(into, alias)) return;
         Helper adopter(root.file("adopter"));
         for (const auto& [from, to] :
              {dstd::Pair<dstd::PathView, dstd::PathView>{into, into},
@@ -1583,6 +1583,8 @@ TEST_SUITE("store publish fence") {
         Helper reader(root.path());
         Helper packer(root.path());
         writer.ok("put durable /d a 1");
+        // Only the close records the next batch, however slow this is.
+        writer.ok("holdrecords 1");
         writer.ok("putnf durable /d b 2");
         dstd::String own;
         for (const dstd::String& name : data_files()) {
@@ -2121,7 +2123,7 @@ TEST_SUITE("store publish fence") {
         const dstd::Path real = root.file("real");
         const dstd::Path alias = root.file("alias");
         REQUIRE(dstd::fs::create_directory(real.view()).has_value());
-        REQUIRE(::symlink(real.c_str(), alias.c_str()) == 0);
+        if (!dftu_utils_test::has_symlink(real, alias)) return;
         ::setenv(common::constants::store::STORE_SINGLE_WRITER_ENV, "1", 1);
         internal::set_lock_errno(ENOTSUP);
         {
@@ -2328,7 +2330,7 @@ TEST_SUITE("store publish fence") {
             l.ok("put raw /x k live");
             l.ok("close");
         }
-        REQUIRE(::symlink(live.c_str(), alias.c_str()) == 0);
+        if (!dftu_utils_test::has_symlink(live, alias)) return;
         Helper remover(root.file("remover"));
         Helper contender(root.file("contender"));
         remover.send(dstd::fmt<"pause retiremoved removeroot {}">(alias.str()));
@@ -2344,9 +2346,9 @@ TEST_SUITE("store publish fence") {
         CHECK(remover.reply() == "OK removed");
         CHECK(remover.call(dstd::fmt<"install {} {}">(staged.str(),
                                                       live.str())) == "OK won");
-        struct stat link_stat{};
-        REQUIRE(::lstat(alias.c_str(), &link_stat) == 0);
-        CHECK(S_ISLNK(link_stat.st_mode));
+        const auto left = dstd::fs::lstat(alias);
+        REQUIRE(left.has_value());
+        CHECK(left->kind == dstd::fs::FileKind::Symlink);
         Helper reader(alias);
         CHECK(value_of(reader, "raw", "/x", "k") == "staged");
         for (const dstd::String& name : names_in(root.path())) {
@@ -3099,7 +3101,8 @@ TEST_SUITE("store publish fence") {
         CHECK(value_of(reader, "shared", "/s", "a") == "-");
     }
 
-    TEST_CASE("a copied tree with a hard-linked lock file is another root") {
+    TEST_CASE("a copied tree with a hard-linked lock file is another root" *
+              NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_linked_lock");
         const dstd::Path live = root.file("live");
         const dstd::Path copy = root.file("copy");
@@ -4277,8 +4280,8 @@ TEST_SUITE("store publish fence") {
         std::sort(names.begin(), names.end());
         // A dangling symlink at the second name in sorted order.
         const dstd::Path link = into / dstd::StringView(names[1]);
-        REQUIRE(dstd::fs::create_symlink(dstd::PathView("nowhere"), link.view())
-                    .has_value());
+        if (!dftu_utils_test::has_symlink(dstd::PathView("nowhere"), link))
+            return;
         Helper adopter(root.file("adopter"));
         for (const dstd::StringView support : {"0", "1", "2"}) {
             adopter.ok(dstd::fmt<"movesupport {}">(support));
@@ -4360,7 +4363,8 @@ TEST_SUITE("store publish fence") {
         CHECK(value_of(reader, "raw", "/a", "k") == "1");
     }
 
-    TEST_CASE("a fenced view of a root whose tree moved names the stale root") {
+    TEST_CASE("a fenced view of a root whose tree moved names the stale root" *
+              NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_view_tree_moved");
         const dstd::Path tree = root.file("shard");
         const dstd::Path live = tree / dstd::StringView("store");
@@ -4392,7 +4396,8 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE(
         "a store whose tree moved away is stale and works when the tree is "
-        "back") {
+        "back" *
+        NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_tree_moved_back");
         const dstd::Path tree = root.file("shard");
         const dstd::Path live = tree / dstd::StringView("store");
@@ -4986,7 +4991,8 @@ TEST_SUITE("store publish fence") {
     }
 
     TEST_CASE(
-        "a tree removal retires a root whose parent another process moved") {
+        "a tree removal retires a root whose parent another process moved" *
+        NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_tree_parent_moved");
         const dstd::Path outer = root.file("outer");
         const dstd::Path inner = outer / dstd::StringView("inner");
@@ -5323,7 +5329,8 @@ TEST_SUITE("store publish fence") {
 
     TEST_CASE(
         "an old fence reads its own root while its path names another "
-        "folder") {
+        "folder" *
+        NEEDS_DIR_MOVES) {
         dftu_utils_test::ScopedTestDir root("fence_view_by_descriptor");
         const dstd::Path part = root.file("part");
         const dstd::Path away = root.file("away");

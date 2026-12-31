@@ -20,7 +20,7 @@
 #include <doctest/doctest.h>
 #include <fcntl.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <atomic>
@@ -126,15 +126,19 @@ class FaultBackend : public runtime::io::ThreadPoolBackend {
     }
 
    private:
-    static ssize_t pwrite_some(int fd, const void* buf, std::size_t len,
-                               off_t offset) {
-        const ssize_t written = ::pwrite(fd, buf, len, offset);
-        return written < 0 ? static_cast<ssize_t>(-errno) : written;
+    static std::int64_t pwrite_some(dstd::NativeHandle handle, const void* buf,
+                                    std::size_t len, std::int64_t offset) {
+        dstd::File file = dstd::File::from_native_handle(handle);
+        const auto written =
+            file.write_at(static_cast<std::uint64_t>(offset),
+                          {static_cast<const std::uint8_t*>(buf), len});
+        (void)file.release();
+        return written ? static_cast<std::int64_t>(*written) : -EIO;
     }
 
     void run(runtime::io::IoOp& op) {
         const void* buf = op.buffer;
-        ssize_t result = 0;
+        std::int64_t result = 0;
         switch (fault_) {
             case Fault::None:
                 result = pwrite_some(op.handle, buf, op.length, op.offset);
@@ -148,13 +152,13 @@ class FaultBackend : public runtime::io::ThreadPoolBackend {
             case Fault::EintrOnce:
                 result =
                     eintr_pending_.exchange(false)
-                        ? static_cast<ssize_t>(-EINTR)
+                        ? static_cast<std::int64_t>(-EINTR)
                         : pwrite_some(op.handle, buf, op.length, op.offset);
                 break;
             case Fault::ZeroOnce:
                 result =
                     zero_pending_.exchange(false)
-                        ? static_cast<ssize_t>(0)
+                        ? static_cast<std::int64_t>(0)
                         : pwrite_some(op.handle, buf, op.length, op.offset);
                 break;
         }
@@ -221,23 +225,18 @@ dstd::Vector<std::uint8_t> make_segment_of(std::uint32_t id,
     return {};
 }
 
-dstd::Vector<std::uint8_t> read_range(int fd, std::uint64_t offset,
+dstd::Vector<std::uint8_t> read_range(const dstd::File& file,
+                                      std::uint64_t offset,
                                       std::size_t length) {
     dstd::Vector<std::uint8_t> bytes(length);
-    std::size_t done = 0;
-    while (done < length) {
-        const ssize_t read = ::pread(fd, bytes.data() + done, length - done,
-                                     static_cast<off_t>(offset + done));
-        REQUIRE(read > 0);
-        done += static_cast<std::size_t>(read);
-    }
+    REQUIRE(file.read_exact_at(offset, bytes));
     return bytes;
 }
 
 dstd::Vector<std::uint8_t> read_extent_raw(
-    int fd, const engine::WrittenExtent& extent) {
+    const dstd::File& file, const engine::WrittenExtent& extent) {
     const dstd::Vector<std::uint8_t> stored =
-        read_range(fd, extent.offset, extent.length);
+        read_range(file, extent.offset, extent.length);
     CHECK(store::engine::crc32(0, stored.data(), stored.size()) == extent.crc);
     dstd::Vector<std::uint8_t> bytes(stored.begin(), stored.end());
     REQUIRE(store::engine::decode_extent(bytes).has_value());
@@ -264,11 +263,11 @@ void check_extent_layout(dstd::Vector<engine::WrittenExtent>& extents,
     }
 }
 
-void check_extents_on_disk(int fd,
+void check_extents_on_disk(const dstd::File& file,
                            dstd::Span<const engine::WrittenExtent> extents,
                            dstd::Vector<int>& seen) {
     for (const engine::WrittenExtent& extent : extents) {
-        const dstd::Vector<std::uint8_t> bytes = read_extent_raw(fd, extent);
+        const dstd::Vector<std::uint8_t> bytes = read_extent_raw(file, extent);
         std::uint64_t previous_end = 0;
         for (const engine::ExtentSegment& segment : extent.segments) {
             CHECK(segment.offset_in_extent >= previous_end);
@@ -316,7 +315,7 @@ class DiskFile {
         : file_(dstd::File::open(path, {})) {
         REQUIRE(file_);
     }
-    int fd() const { return file_->native_handle(); }
+    const dstd::File& file() const { return *file_; }
 
    private:
     dstd::Expected<dstd::File, dstd::Error> file_;
@@ -381,7 +380,7 @@ dstd::Vector<int> read_seen(const dstd::Path& path,
                             std::size_t total) {
     DiskFile disk(path);
     dstd::Vector<int> seen(total, 0);
-    check_extents_on_disk(disk.fd(), extents, seen);
+    check_extents_on_disk(disk.file(), extents, seen);
     return seen;
 }
 
@@ -431,7 +430,7 @@ void check_one_segment_extent(WriterRig& rig, std::size_t length,
     CHECK(extent.segments.front().entry_count == 5);
 
     DiskFile disk(rig.file_path);
-    CHECK(read_extent_raw(disk.fd(), extent) ==
+    CHECK(read_extent_raw(disk.file(), extent) ==
           dstd::Vector<std::uint8_t>(payload.begin(), payload.end()));
 }
 
@@ -582,8 +581,8 @@ TEST_CASE(
     DiskFile disk(rig.file_path);
     dstd::Vector<std::uint8_t> expected = a;
     expected.insert(expected.end(), b.begin(), b.end());
-    CHECK(read_extent_raw(disk.fd(), full) == expected);
-    CHECK(read_extent_raw(disk.fd(), rest) == c);
+    CHECK(read_extent_raw(disk.file(), full) == expected);
+    CHECK(read_extent_raw(disk.file(), rest) == c);
 }
 
 TEST_CASE("store open extent: a failed write latches and reports no extent") {
@@ -745,8 +744,8 @@ TEST_CASE(
     REQUIRE(extents[1].segments.size() == 1);
 
     DiskFile disk(rig.file_path);
-    CHECK(read_extent_raw(disk.fd(), extents[0]) == first);
-    CHECK(read_extent_raw(disk.fd(), extents[1]) == second);
+    CHECK(read_extent_raw(disk.file(), extents[0]) == first);
+    CHECK(read_extent_raw(disk.file(), extents[1]) == second);
 }
 
 TEST_CASE("store open extent: sealing an empty extent holds no buffer") {

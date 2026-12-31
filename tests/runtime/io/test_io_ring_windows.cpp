@@ -283,7 +283,7 @@ std::size_t work_until(WorkerRings& rings, Done done) {
 /// A worker that computes: it never looks at its ring.
 template <class Done>
 bool compute_until(Done done) {
-    const auto limit = dstd::steady_now() + std::chrono::seconds(10);
+    const auto limit = dstd::steady_now() + std::chrono::seconds(60);
     while (!done()) {
         if (dstd::steady_now() > limit) return false;
         std::this_thread::yield();

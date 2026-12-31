@@ -19,13 +19,12 @@
 #include <dftracer/utils/trace/reader/trace_reader.h>
 #include <doctest/doctest.h>
 #include <generator_ok.h>
-#include <sys/wait.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
 #include <trace/gzip_member_helpers.h>
 #include <trace/reader/member_cache_helpers.h>
 #include <trace/views/indexed_files_helpers.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <cstdint>
 
@@ -126,6 +125,7 @@ TEST_SUITE("member_cache_integration") {
         const auto end = data.size();
         REQUIRE(dftu_utils_test::ok(
                     stream_reader->read(0, end, data.data(), 4096)) == 4096);
+#ifndef _WIN32
         const pid_t child = ::fork();
         if (child == 0) {
             ::alarm(dftu_utils_test::SLOW_BUILD ? 120 : 60);
@@ -140,6 +140,7 @@ TEST_SUITE("member_cache_integration") {
         int status = 0;
         REQUIRE(::waitpid(child, &status, 0) == child);
         CHECK_MESSAGE(status == 0, "child wait status ", status);
+#endif
 
         const auto large = at.dir / "large.pfw.gz";
         gzip_member_helpers::write_single_member(large, make_trace(40000));

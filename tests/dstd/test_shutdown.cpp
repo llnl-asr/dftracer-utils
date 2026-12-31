@@ -5,8 +5,7 @@
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
-#include <sys/wait.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <atomic>
 #include <cstddef>
@@ -65,6 +64,7 @@ TEST_CASE("a second shutdown runs nothing") {
     CHECK(g_ran == after_first);
 }
 
+#ifndef _WIN32
 TEST_CASE("a child of a fork can add a hook while threads of its parent did") {
     // Once shutdown began, an add only takes the lock.
     dstd::shutdown();
@@ -94,3 +94,4 @@ TEST_CASE("a child of a fork can add a hook while threads of its parent did") {
     INFO("signal=" << WTERMSIG(status) << " exit code=" << WEXITSTATUS(status));
     CHECK(status == 0);
 }
+#endif

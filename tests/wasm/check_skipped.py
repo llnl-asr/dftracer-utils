@@ -60,7 +60,7 @@ class Tests:
     def read(self, path):
         """The code of a test file, and what in it or its headers starts a process."""
         if path not in self.known:
-            code = wasm_code(path.read_text())
+            code = wasm_code(path.read_text(encoding="utf-8"))
             names = {CALL.format("fork"), CALL.format("posix_spawnp?")}
             self.known[path] = code, names
             for name in INCLUDE.findall(code):
@@ -86,11 +86,11 @@ def uses(body, names):
 
 
 def main(root):
-    presets = json.loads((root / "CMakePresets.json").read_text())["testPresets"]
+    presets = json.loads((root / "CMakePresets.json").read_text(encoding="utf-8"))["testPresets"]
     wasm = next(p for p in presets if p["name"] == "wasm-tests")
     built = re.compile(wasm["filter"]["include"]["name"])
     left_out = re.compile(wasm["filter"]["exclude"]["name"])
-    skipped = set((root / "tests/wasm/skipped.txt").read_text().splitlines())
+    skipped = set((root / "tests/wasm/skipped.txt").read_text(encoding="utf-8").splitlines())
     tests = Tests(root / "tests")
     found, missing = 0, []
     for path in sorted(tests.root.rglob("test_*.cpp")):

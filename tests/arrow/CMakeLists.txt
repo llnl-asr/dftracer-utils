@@ -23,13 +23,17 @@ set(ARROW_TEST_SOURCES
     test_chunked_nested_export.cpp
 )
 
+if(WIN32) # The shared one brings a second copy of the engine.
+  set(DFTRACER_UTILS_ARROW_TARGET dftracer_utils_arrow::static)
+endif()
+
 foreach(test_file ${ARROW_TEST_SOURCES})
   string(REPLACE ".cpp" "" bin_exec ${test_file})
   string(REPLACE "/" "_" target_name "arrow_${bin_exec}")
 
   add_executable(${target_name} ${test_file})
   target_include_directories(${target_name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
-  target_link_libraries(${target_name} PRIVATE doctest::doctest dftracer_utils ${DFTRACER_UTILS_ARROW_TARGET} testing_utilities)
+  target_link_libraries(${target_name} PRIVATE doctest::doctest ${DFTU_TEST_LIBRARY} ${DFTRACER_UTILS_ARROW_TARGET} testing_utilities)
   target_set_warnings(${target_name})
   target_enable_coroutine(${target_name})
 
@@ -55,3 +59,9 @@ foreach(test_file ${ARROW_TEST_SOURCES})
   set_tests_properties(arrow/${bin_exec} PROPERTIES
                        WORKING_DIRECTORY "${test_working_directory}")
 endforeach()
+
+# Windows has no zone files.
+if(WIN32)
+  set_property(TEST arrow/test_arrow_types APPEND
+               PROPERTY ENVIRONMENT "DFTRACER_UTILS_TZDIR=${CMAKE_SOURCE_DIR}/tests/dataframe/data/tz")
+endif()

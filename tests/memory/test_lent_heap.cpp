@@ -10,7 +10,7 @@
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
 #include <memory/child.h>
-#include <memory/unix_process.h>
+#include <unix_process.h>
 
 #include <atomic>
 #include <chrono>
@@ -411,7 +411,8 @@ TEST_CASE("a request that waits finds a heap that is lent meanwhile") {
 // its block once the limit is higher.
 template <bool HAS_HEAP>
 void raise_limit_in_wait() {
-    deallocate(allocate(64, 16));
+    // A request above the whole limit does not wait.
+    void* const held = allocate(IDLE_RUN, 16);
     trim(Mode::All);
     set_cap_probe(probe);
     set_fallible_reserve_max(0);
@@ -434,6 +435,7 @@ void raise_limit_in_wait() {
     c.hard_cap += 4 * IDLE_RUN;
     configure(c);
     asker.join();
+    static_cast<void>(held);
     ::_exit(got != nullptr ? 0 : 5);
 }
 

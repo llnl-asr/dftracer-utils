@@ -74,14 +74,20 @@ set(_dirs
     tests/trace)
 
 set(_extra_files
+    tests/child_process.h
     tests/index_test_helpers.h
     tests/instrumentation.h
+    tests/mapped_pages.h
     tests/mmix_lcg.h
     tests/no_core_dump.h
+    tests/process_usage.h
+    tests/sockets.h
     tests/test_testing_utilities.cpp
     tests/testing_runtime.h
     tests/testing_utilities.cpp
-    tests/testing_utilities.h)
+    tests/testing_utilities.h
+    tests/unix_process.h
+    tests/zlib_ng_names.h)
 
 set(_skip include/dftracer/utils/dstd/vendor)
 

@@ -141,7 +141,7 @@ TEST_SUITE("FittedMixture pdf/cdf/sampler") {
     }
 
     TEST_CASE("invalid mixture sampler scenario" * doctest::skip()) {
-        fresh_process::announce();
+        fresh_process::announce_abort();
         FittedMixture m;  // valid = false
         auto sampler = make_sampler(m);
     }

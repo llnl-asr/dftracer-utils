@@ -390,6 +390,7 @@ TEST_SUITE("LiveView") {
     }
 #endif
 
+#ifndef _WIN32
     TEST_CASE("a call for new rows that fails returns none of them" *
               doctest::skip(dftu_utils_test::NO_FILES_BLIND_UBSAN)) {
         int refused = 0;
@@ -427,6 +428,7 @@ TEST_SUITE("LiveView") {
         }
         CHECK(refused > 0);
     }
+#endif
 
     TEST_CASE("new rows start over when a new file replaces the old one") {
         TestEnvironment env(10);

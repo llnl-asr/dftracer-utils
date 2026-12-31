@@ -10,7 +10,7 @@
 #include <span_list.h>
 #include <sys/stat.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 using namespace dftracer::utils;
 

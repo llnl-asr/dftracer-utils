@@ -7,8 +7,8 @@
 #include <dftracer/utils/memory/heap_page.h>
 #include <doctest/doctest.h>
 #include <memory/child.h>
-#include <memory/unix_process.h>
 #include <signal.h>
+#include <unix_process.h>
 
 #include <cstddef>
 #include <cstdint>

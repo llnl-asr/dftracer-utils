@@ -16,7 +16,8 @@ using namespace dftracer::utils;
 namespace {
 
 constexpr dstd::CStringView FIXTURE = SHARED_LIBRARY_FIXTURE_PATH;
-constexpr dstd::CStringView KEPT_FIXTURE = SHARED_LIBRARY_KEPT_FIXTURE_PATH;
+[[maybe_unused]] constexpr dstd::CStringView KEPT_FIXTURE =
+    SHARED_LIBRARY_KEPT_FIXTURE_PATH;
 
 using Count = int (*)();
 

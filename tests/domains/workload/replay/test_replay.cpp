@@ -11,10 +11,13 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
 #include <domains/workload/replay/gz_trace_writer.h>
-#include <sys/stat.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+
+#ifndef _WIN32
+#include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <chrono>
 #include <sstream>
@@ -478,6 +481,7 @@ ReplayResult replay_io(const dstd::Path& dir,
                          });
 }
 
+#ifndef _WIN32
 // Closes the open descriptor of `path` behind the back of its owner.
 bool close_descriptor_of(const dstd::Path& path) {
     struct stat want{};
@@ -490,6 +494,7 @@ bool close_descriptor_of(const dstd::Path& path) {
     }
     return false;
 }
+#endif
 
 // Each event is executed, failed or filtered.
 void check_totals(const ReplayResult& result) {
@@ -499,6 +504,9 @@ void check_totals(const ReplayResult& result) {
 
 }  // namespace
 
+// Windows has no pipe in a folder and no way to close the handle of another
+// owner without a fault.
+#ifndef _WIN32
 TEST_CASE("DFTracer Replay - a failed read or write is a failed event") {
     const dstd::TempDir dir =
         dftu_utils_test::make_temp_dir("replay_failed_io");
@@ -538,6 +546,7 @@ TEST_CASE("DFTracer Replay - a failed close is a failed event") {
     CHECK(result.failed_events == 1);
     check_totals(result);
 }
+#endif
 
 TEST_CASE("DFTracer Replay - a read past the end of the file is executed") {
     const dstd::TempDir dir = dftu_utils_test::make_temp_dir("replay_short");

@@ -226,10 +226,10 @@ TEST_SUITE("summaries") {
             CHECK(!counts.compile_counts(eq)->all_match_counts(map));
 
             // A text that is not in the counts is still a proof.
-            const auto far = double_value(0.25);
-            CHECK(!may(counts, TypeId::Float64, leaf(ExtensionOp::Eq, far),
+            const auto far_off = double_value(0.25);
+            CHECK(!may(counts, TypeId::Float64, leaf(ExtensionOp::Eq, far_off),
                        payload));
-            CHECK(counts.compile_counts(leaf(ExtensionOp::Ne, far))
+            CHECK(counts.compile_counts(leaf(ExtensionOp::Ne, far_off))
                       ->all_match_counts(map));
         }
         // An integral number has a text of its own.
@@ -565,7 +565,8 @@ TEST_SUITE("feeders") {
     TEST_CASE("the column feeder writes an index the pruner reads") {
         auto dir = dftu_utils_test::make_unique_test_path("column_feeder");
         REQUIRE(dstd::fs::create_directories(dir).has_value());
-        const dstd::String trace = "/fake/column.pfw.gz";
+        const dstd::Path trace = dftu_utils_test::native_path(
+            dftu_utils_test::root_directory(), "fake/column.pfw.gz");
         const dstd::String path((dir / ".dftindex").str());
         ColumnFeeder feeder(
             {dstd::make_shared<ZonemapSummary>(0),
@@ -574,7 +575,7 @@ TEST_SUITE("feeders") {
         const std::int64_t high[] = {100, 500, 900};
         {
             auto idx = dftu_utils_test::open_test_index(path);
-            auto w = dftu_utils_test::register_test_file(idx, trace, 1);
+            auto w = dftu_utils_test::register_test_file(idx, trace.str(), 1);
             for (std::uint64_t c = 0; c < 2; ++c) {
                 trace::index::put_gzip_member(
                     w, {c, c * 100, 100, c * 200, 200, c * 3 + 1, c * 3 + 3});

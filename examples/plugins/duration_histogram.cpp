@@ -12,6 +12,7 @@
 #include <dftracer/utils/plugins/plugin.h>
 
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 
@@ -26,7 +27,7 @@ struct DurationHistogram {
     void step(const Batch& b, Host) {
         for (const Event& e : b) {
             if (!e.has_dur()) continue;
-            int bucket = e.dur() ? 63 - __builtin_clzll(e.dur()) : 0;
+            int bucket = e.dur() ? 63 - std::countl_zero(e.dur()) : 0;
             ++bins[bucket];
         }
     }

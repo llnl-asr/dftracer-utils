@@ -19,6 +19,23 @@ using namespace dftracer::utils;
 
 using namespace dftu_utils_test;
 
+namespace {
+
+#ifdef _WIN32
+constexpr const char* SHELL = "cmd.exe";
+constexpr const char* SHELL_FLAG = "/c";
+constexpr const char* TWO_STREAMS = "echo out&echo err 1>&2";
+constexpr const char* MANY_LINES =
+    "for /L %i in (1,1,40000) do @echo abcdefghij";
+#else
+constexpr const char* SHELL = "/bin/sh";
+constexpr const char* SHELL_FLAG = "-c";
+constexpr const char* TWO_STREAMS = "echo out; echo err 1>&2";
+constexpr const char* MANY_LINES = "yes abcdefghij | head -n 40000";
+#endif
+
+}  // namespace
+
 TEST_SUITE("testing utilities") {
     TEST_CASE("a failed check prints the text of a character pointer") {
         char text[] = "why";
@@ -66,30 +83,28 @@ TEST_SUITE("testing utilities") {
     }
 
     TEST_CASE("run_process reports the child's exit code") {
-        CHECK(run_process("/bin/sh", span_of<dstd::String>({"-c", "exit 0"})) ==
-              0);
-        CHECK(run_process("/bin/sh", span_of<dstd::String>({"-c", "exit 7"})) ==
-              7);
+        CHECK(run_process(SHELL,
+                          span_of<dstd::String>({SHELL_FLAG, "exit 0"})) == 0);
+        CHECK(run_process(SHELL,
+                          span_of<dstd::String>({SHELL_FLAG, "exit 7"})) == 7);
         CHECK(run_process("/nonexistent/binary", {}) == 127);
     }
 
     TEST_CASE("run_process_capture reads stdout, and stderr only when asked") {
         int rc = -99;
         CHECK(run_process_capture(
-                  "/bin/sh",
-                  span_of<dstd::String>({"-c", "echo out; echo err 1>&2"}),
+                  SHELL, span_of<dstd::String>({SHELL_FLAG, TWO_STREAMS}),
                   false, &rc) == "out\n");
         CHECK(rc == 0);
 
         const dstd::String both = run_process_capture(
-            "/bin/sh", span_of<dstd::String>({"-c", "echo out; echo err 1>&2"}),
-            true, &rc);
+            SHELL, span_of<dstd::String>({SHELL_FLAG, TWO_STREAMS}), true, &rc);
         CHECK(both.find("out") != dstd::String::npos);
         CHECK(both.find("err") != dstd::String::npos);
         CHECK(rc == 0);
 
-        run_process_capture("/bin/sh", span_of<dstd::String>({"-c", "exit 3"}),
-                            false, &rc);
+        run_process_capture(
+            SHELL, span_of<dstd::String>({SHELL_FLAG, "exit 3"}), false, &rc);
         CHECK(rc == 3);
     }
 
@@ -98,9 +113,7 @@ TEST_SUITE("testing utilities") {
         // waiting before draining would deadlock rather than fail.
         int rc = -99;
         const dstd::String out = run_process_capture(
-            "/bin/sh",
-            span_of<dstd::String>({"-c", "yes abcdefghij | head -n 40000"}),
-            false, &rc);
+            SHELL, span_of<dstd::String>({SHELL_FLAG, MANY_LINES}), false, &rc);
         CHECK(rc == 0);
         CHECK(out.size() == 40000 * 11);
     }

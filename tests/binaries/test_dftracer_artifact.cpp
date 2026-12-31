@@ -15,13 +15,15 @@
 #include <dftracer/utils/trace/writer/output_writer.h>
 #include <dftracer/utils/trace/writer/sink_plan.h>
 #include <doctest/doctest.h>
-#include <fcntl.h>
-#include <poll.h>
 #include <scoped_env.h>
-#include <sys/wait.h>
 #include <task_result.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
+
+#ifndef _WIN32
+#include <fcntl.h>
+#include <poll.h>
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -115,6 +117,7 @@ dstd::String table_file(const ArtifactCase& c) {
     return path;
 }
 
+#ifndef _WIN32
 /// Runs the tool with `out` as its stdout.
 pid_t run_with_stdout(dstd::Vector<dstd::String> args, int out) {
     const dstd::String binary = tool();
@@ -131,6 +134,7 @@ pid_t run_with_stdout(dstd::Vector<dstd::String> args, int out) {
     REQUIRE(child > 0);
     return child;
 }
+#endif
 
 }  // namespace
 
@@ -428,6 +432,7 @@ TEST_CASE("a file that the memory cannot hold twice is refused") {
     c.good({"save", c.dfa, "x", file, "--memory-budget", "6000"});
 }
 
+#ifndef _WIN32  // where test_cli_output has the pipe and the console
 TEST_CASE("a reader that goes away ends the rows without an error") {
     const ArtifactCase c;
     save(c.dfa, "events", numbers(0, 50'000));
@@ -468,3 +473,4 @@ TEST_CASE("a terminal gets text and no bytes of a blob") {
     ::close(screen);
     ::close(terminal);
 }
+#endif

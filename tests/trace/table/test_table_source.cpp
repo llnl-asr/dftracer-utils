@@ -537,7 +537,7 @@ TEST_SUITE("trace::table source") {
         dstd::Vector<dstd::String> paths;
         for (const char* name : {"x/part-10.pfw", "x/part-2.pfw",
                                  "y/part-1.pfw", "x/part-1.pfw"}) {
-            const dstd::Path p = env.dir() / name;
+            const dstd::Path p = dftu_utils_test::native_path(env.dir(), name);
             put(p, table_text(row(1, "1.0", "\"a\""), 1));
             paths.push_back(dstd::String(p.str()));
         }

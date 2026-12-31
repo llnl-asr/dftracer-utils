@@ -1260,7 +1260,7 @@ def test_a_union_gives_all_its_rows_with_no_index_on_a_side(tmp_path, stages, wa
                 with Indexer(files=[str(path)]) as indexer:
                     indexer.ensure()
             paths.append(path)
-        program = f'union (from "{paths[1]}") | {stages}'
+        program = f"union (from {json.dumps(str(paths[1]))}) | {stages}"
         got = TraceViewer(str(paths[0])).duql(program).collect().to_arrow().to_pydict()
         assert got == want, (left_warm, right_warm)
 

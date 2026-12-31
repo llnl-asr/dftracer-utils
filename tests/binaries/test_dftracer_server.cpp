@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
-#include <arpa/inet.h>
 #include <binaries/cli_tool.h>
+#include <binaries/json_root.h>
 #include <binaries/process_result.h>
 #include <dftracer/utils/domains/server/trace_index.h>
 #include <dftracer/utils/dstd/ascii.h>
@@ -9,19 +9,17 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
+#include <dftracer/utils/json/fmt.h>
 #include <doctest/doctest.h>
-#include <netinet/in.h>
-#include <read_child.h>
 #include <scoped_env.h>
-#include <signal.h>
-#include <sys/socket.h>
-#include <sys/wait.h>
+#include <sockets.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 #include <zlib.h>
 
 #include <algorithm>
@@ -32,6 +30,7 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <utility>
 
 using namespace dftracer::utils;
 
@@ -84,42 +83,16 @@ dstd::String find_server_binary() {
 }
 
 /// Check if a TCP port is accepting connections.
-bool port_is_listening(int port, int timeout_ms = 100) {
-    int sock = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (sock < 0) return false;
-
-    struct sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<std::uint16_t>(port));
-    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-
-    struct timeval tv{};
-    tv.tv_sec = timeout_ms / 1000;
-    tv.tv_usec = (timeout_ms % 1000) * 1000;
-    ::setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    int result = ::connect(sock, reinterpret_cast<struct sockaddr*>(&addr),
-                           sizeof(addr));
-    ::close(sock);
-    return result == 0;
+bool port_is_listening(int port) {
+    const auto sock = dftu_utils_test::tcp_socket();
+    if (!sock.valid()) return false;
+    dftu_utils_test::set_time_limit(sock.get(), SO_SNDTIMEO, 100);
+    return dftu_utils_test::connect_to(sock.get(), port);
 }
 
 bool can_bind_local_tcp_socket() {
-    int sock = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (sock < 0) return false;
-
-    int opt = 1;
-    ::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    struct sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons(0);
-
-    const int rc =
-        ::bind(sock, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
-    ::close(sock);
-    return rc == 0;
+    const auto sock = dftu_utils_test::tcp_socket();
+    return sock.valid() && dftu_utils_test::bind_to(sock.get(), 0);
 }
 
 /// Wait until port is listening or timeout expires.
@@ -144,43 +117,25 @@ bool wait_for_port(int port, int timeout_s = 60) {
 /// one that was too slow.
 dstd::String http_request(int port, dstd::StringView request,
                           int recv_timeout_s = 60) {
-    int sock = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (sock < 0) {
+    const auto sock = dftu_utils_test::tcp_socket();
+    if (!sock.valid()) {
         MESSAGE("http_request: socket() failed");
         return "";
     }
-
-    struct sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<std::uint16_t>(port));
-    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-
-    if (::connect(sock, reinterpret_cast<struct sockaddr*>(&addr),
-                  sizeof(addr)) < 0) {
-        ::close(sock);
+    if (!dftu_utils_test::connect_to(sock.get(), port)) {
         MESSAGE("http_request: connect to port " << port << " failed");
         return "";
     }
-
-    ssize_t sent = ::send(sock, request.data(), request.size(), 0);
-    if (sent < 0) {
-        ::close(sock);
+    if (!dftu_utils_test::send_text(sock.get(), request)) {
         MESSAGE("http_request: send failed");
         return "";
     }
-
-    struct timeval tv{};
-    tv.tv_sec = recv_timeout_s * valgrind_timeout_scale();
-    tv.tv_usec = 0;
-    ::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    dftu_utils_test::set_time_limit(
+        sock.get(), SO_RCVTIMEO,
+        recv_timeout_s * valgrind_timeout_scale() * 1000);
 
     dstd::String response;
-    char buf[4096];
-    while (true) {
-        ssize_t n = ::recv(sock, buf, sizeof(buf), 0);
-        if (n <= 0) break;
-        response.append(buf, static_cast<std::size_t>(n));
-
+    while (dftu_utils_test::receive_some(sock.get(), response)) {
         // Check if we have a complete response (headers + full body)
         auto hdr_end = response.find("\r\n\r\n");
         if (hdr_end != dstd::String::npos) {
@@ -197,7 +152,6 @@ dstd::String http_request(int port, dstd::StringView request,
         }
     }
 
-    ::close(sock);
     if (response.empty()) {
         MESSAGE("http_request: no response within " << recv_timeout_s << "s");
     }
@@ -386,30 +340,18 @@ class GzTrace {
 /// cases here used pick_port()+1..+4 - so a request could be answered by
 /// another test's server, which serves a different trace directory.
 int pick_port() {
-    int sock = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (sock < 0) return 0;
-
-    struct sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-
-    int port = 0;
-    if (::bind(sock, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) ==
-        0) {
-        socklen_t len = sizeof(addr);
-        if (::getsockname(sock, reinterpret_cast<struct sockaddr*>(&addr),
-                          &len) == 0) {
-            port = ntohs(addr.sin_port);
-        }
-    }
-    ::close(sock);
-    return port;
+    const auto sock = dftu_utils_test::tcp_socket();
+    if (!sock.valid() || !dftu_utils_test::bind_to(sock.get(), 0)) return 0;
+    return dftu_utils_test::port_of(sock.get());
 }
 
 /// RAII server process manager.
 struct ServerProcess {
+#ifdef _WIN32
+    dstd::Optional<unix_process::Program> program;
+#else
     pid_t pid = -1;
+#endif
     int port = 0;
 
     ~ServerProcess() { stop(); }
@@ -431,12 +373,60 @@ struct ServerProcess {
     bool start_once(dstd::CStringView binary, dstd::CStringView data_dir,
                     int p) {
         port = p;
+        if (!launch(binary, data_dir)) return false;
+
+        // The server indexes its trace directory before binding, which can
+        // take long on a loaded runner.
+        return wait_for_port(port) && wait_for_http(port);
+    }
+
+#ifdef _WIN32
+    bool launch(dstd::CStringView binary, dstd::CStringView data_dir) {
+        const dstd::String port_text = dstd::to_string(port);
+        const dstd::CStringView args[] = {data_dir,
+                                          "-p",
+                                          port_text,
+                                          "--bind",
+                                          "127.0.0.1",
+                                          "--allow-origin",
+                                          "https://my.site",
+                                          "--executor-threads",
+                                          "2",
+                                          "--io-threads",
+                                          "2"};
+        // A group of its own gets the key of ask_to_stop() alone.
+        return program.emplace().start(
+            binary, args,
+            {.output = ::GetStdHandle(STD_OUTPUT_HANDLE),
+             .error = ::GetStdHandle(STD_ERROR_HANDLE)},
+            CREATE_NEW_PROCESS_GROUP);
+    }
+
+    void ask_to_stop() const {
+        CHECK(::GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, program->id()) != 0);
+    }
+
+    bool ends_within(std::chrono::milliseconds limit) {
+        if (!program->ends_within(static_cast<DWORD>(limit.count())))
+            return false;
+        program.reset();
+        return true;
+    }
+
+    void stop() {
+        if (!program) return;
+        if (program->is_started()) {
+            ask_to_stop();
+            if (ends_within(std::chrono::seconds(5))) return;
+        }
+        program.reset();
+    }
+#else
+    bool launch(dstd::CStringView binary, dstd::CStringView data_dir) {
         // Build before fork: the child may only call async-signal-safe
         // functions until execl, and dstd::to_string allocates.
         auto port_str = dstd::to_string(port);
         pid = ::fork();
-        if (pid < 0) return false;
-
         if (pid == 0) {
             ::execl(binary.c_str(), binary.c_str(), data_dir.c_str(), "-p",
                     port_str.c_str(), "--bind", "127.0.0.1", "--allow-origin",
@@ -444,28 +434,30 @@ struct ServerProcess {
                     "--io-threads", "2", nullptr);
             ::_exit(127);
         }
+        return pid > 0;
+    }
 
-        // The server indexes its trace directory before binding, which can
-        // take long on a loaded runner.
-        return wait_for_port(port) && wait_for_http(port);
+    void ask_to_stop() const { ::kill(pid, SIGTERM); }
+
+    bool ends_within(std::chrono::milliseconds limit) {
+        const auto end = dstd::steady_now() + limit;
+        int status = 0;
+        while (::waitpid(pid, &status, WNOHANG) <= 0) {
+            if (dstd::steady_now() > end) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        pid = -1;
+        return true;
     }
 
     void stop() {
-        if (pid > 0) {
-            ::kill(pid, SIGTERM);
-            int status = 0;
-            for (int i = 0; i < 50; ++i) {
-                if (::waitpid(pid, &status, WNOHANG) > 0) {
-                    pid = -1;
-                    return;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            }
-            ::kill(pid, SIGKILL);
-            ::waitpid(pid, &status, 0);
-            pid = -1;
-        }
+        if (pid <= 0) return;
+        ask_to_stop();
+        if (ends_within(std::chrono::seconds(5))) return;
+        ::kill(pid, SIGKILL);
+        ends_within(std::chrono::seconds(60));
     }
+#endif
 };
 
 /// A test directory and a server over it. ready() says whether the binary
@@ -583,17 +575,15 @@ TEST_CASE("DFTracer Server - start and respond to endpoints") {
         REQUIRE(extract_status_code(list_resp) == 200);
 
         // Extract a file path from the response
-        auto list_body = extract_body(list_resp);
-        auto path_pos = list_body.find("\"path\":\"");
-        REQUIRE(path_pos != dstd::String::npos);
-        auto path_start = path_pos + 8;  // skip '"path":"'
-        auto path_end = list_body.find('"', path_start);
-        REQUIRE(path_end != dstd::String::npos);
-        auto file_path = list_body.substr(path_start, path_end - path_start);
+        const dftu_utils_test::JsonRoot list(extract_body(list_resp));
+        auto file_path = list.root["files"].at(0)["path"].get_string();
+        REQUIRE(!file_path.error());
 
         // Now query file info
-        get_object(port, "/api/files/info?file=" + file_path, "\"path\"",
-                   "\"has_bloom_data\"");
+        get_object(port,
+                   dstd::fmt<"/api/files/info?file={}">(
+                       dstd::StringView(file_path.value())),
+                   "\"path\"", "\"has_bloom_data\"");
     }
 
     // -- GET /api/files/info returns 400 without file param --
@@ -731,26 +721,12 @@ TEST_CASE("DFTracer Server - graceful shutdown via SIGTERM") {
 
     CHECK(port_is_listening(port));
 
-    ::kill(fx.server.pid, SIGTERM);
+    fx.server.ask_to_stop();
 
-    int status = 0;
-    bool exited = false;
     // A generous exit budget: the graceful teardown (close listen fd, drain the
     // async runtime + index store) can be CPU-starved when the full suite runs
     // many process-spawning tests unbounded-parallel.
-    for (int i = 0; i < 600; ++i) {
-        if (::waitpid(fx.server.pid, &status, WNOHANG) > 0) {
-            exited = true;
-            fx.server.pid = -1;
-            break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
-
-    CHECK(exited);
-    if (exited) {
-        CHECK((WIFEXITED(status) || WIFSIGNALED(status)));
-    }
+    CHECK(fx.server.ends_within(std::chrono::seconds(60)));
 
     std::this_thread::sleep_for(std::chrono::milliseconds(500));
     CHECK_FALSE(port_is_listening(port));
@@ -782,7 +758,7 @@ TEST_CASE("DFTracer Server - a damaged file is named and left out") {
         dstd::fs::write_file(bad, *good + dstd::String(100, 'x')).has_value());
 
     const dstd::String said =
-        "\"error\":\"failed to index " + dstd::String(bad.str()) + ": ";
+        json::fmt<"\"error\":\"failed to index {}: ">(bad);
     const dstd::StringView why = "is damaged: there is no gzip member at byte ";
     const dstd::StringView window = "begin=0&end=100000000&summary=1";
     const auto events = dstd::fmt<"/api/viz/events?{}">(window);

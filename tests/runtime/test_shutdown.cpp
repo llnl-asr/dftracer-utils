@@ -19,7 +19,6 @@
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/future.h>
 #include <dftracer/utils/dstd/memory.h>
-#include <dftracer/utils/dstd/scoped_fd.h>
 #include <dftracer/utils/dstd/scoped_socket.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -30,10 +29,13 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
-#include <sys/socket.h>
+#include <sockets.h>
 #include <sys/stat.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
+#ifndef _WIN32
+#include <dftracer/utils/dstd/scoped_fd.h>
+#endif
 
 #include <atomic>
 #include <cerrno>
@@ -356,33 +358,39 @@ TEST_CASE("a frame blocked on each awaitable completes at shutdown") {
     }
 
     SUBCASE("read on the IO backend") {
-        int fds[2];
-        REQUIRE(::pipe(fds) == 0);
+#ifdef _WIN32
+        HANDLE ends[2];
+        REQUIRE(::CreatePipe(&ends[0], &ends[1], nullptr, 0) != 0);
+        const unix_process::Handle read_end(ends[0]);
+        const unix_process::Handle write_end(ends[1]);
+        const auto source = reinterpret_cast<dstd::NativeHandle>(ends[0]);
+#else
+        int ends[2];
+        REQUIRE(::pipe(ends) == 0);
+        const dstd::ScopedFd read_end(ends[0]);
+        const dstd::ScopedFd write_end(ends[1]);
+        const dstd::NativeHandle source = ends[0];
+#endif
         auto frame = [&]() -> coro::CoroTask<void> {
             probe.entered.store(true);
             char byte = 0;
-            ssize_t n = co_await runtime::io::read(fds[0], &byte, 1);
+            ssize_t n = co_await runtime::io::read(source, &byte, 1);
             probe.cancelled.store(n == -ECANCELED);
             probe.finished.store(true);
             co_return;
         };
         rt.submit(frame(), "BlockedOnRead");
         expect_cancelled_at_shutdown(rt, probe);
-        ::close(fds[0]);
-        ::close(fds[1]);
     }
 
 #if !defined(__EMSCRIPTEN__)  // which has no socket pairs and no named pipes
     SUBCASE("a recv from a silent peer on the IO backend") {
-        int fds[2];
-        REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
-        const dstd::ScopedSocket socket(fds[0]);
-        const dstd::ScopedSocket silent(fds[1]);
+        const dftu_utils_test::SocketPair ends;
         char byte = 0;
         auto frame = [&]() -> coro::CoroTask<void> {
             probe.entered.store(true);
             const ssize_t n = co_await runtime::io::recv(
-                socket.get(), &byte, 1, runtime::io::MessageFlags::None);
+                ends.server.get(), &byte, 1, runtime::io::MessageFlags::None);
             probe.cancelled.store(n == -ECANCELED);
             probe.finished.store(true);
         };
@@ -390,6 +398,7 @@ TEST_CASE("a frame blocked on each awaitable completes at shutdown") {
         expect_cancelled_at_shutdown(rt, probe);
     }
 
+#ifndef _WIN32  // where a pipe takes no read at an offset
     SUBCASE("read of a silent pipe through the file system") {
         const dftu_utils_test::ScopedTestDir dir("shutdown_pipe");
         const dstd::Path pipe = dir.path() / "pipe";
@@ -416,6 +425,7 @@ TEST_CASE("a frame blocked on each awaitable completes at shutdown") {
         rt.submit(frame(), "BlockedOnPipe");
         expect_cancelled_at_shutdown(rt, probe);
     }
+#endif
 #endif
 }
 

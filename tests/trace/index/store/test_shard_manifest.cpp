@@ -12,7 +12,7 @@
 #include <sys/stat.h>
 #include <task_result.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 using namespace dftracer::utils;
 
@@ -111,14 +111,15 @@ TEST_SUITE("shard_manifest") {
             trace::index::store::write_shard_manifest(dir.path(), sample()));
         const auto before = dftu_utils_test::file_texts(dir.path());
         REQUIRE(before.size() == 1);
-        for (const rlim_t room : {0, 20}) {
+        for (const std::uint64_t room : {0, 20}) {
             CAPTURE(room);
             const dftu_utils_test::SmallFiles guard(room);
             const auto full =
                 trace::index::store::write_shard_manifest(dir.path(), sample());
             REQUIRE_FALSE(full.has_value());
             CHECK(dstd::StringView(full.error().message())
-                      .find("File too large") != dstd::StringView::npos);
+                      .find(dftu_utils_test::PAST_LIMIT_TEXT) !=
+                  dstd::StringView::npos);
             CHECK(count_of(full.error().message(), "shards.json") == 1);
             CHECK((dftu_utils_test::file_texts(dir.path()) == before));
         }

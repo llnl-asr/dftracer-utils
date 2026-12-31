@@ -23,11 +23,12 @@
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
+#include <kept_spill_names.h>
 #include <scoped_env.h>
 #include <stdlib.h>
 #include <task_result.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <cstdint>
 #include <utility>
@@ -217,6 +218,7 @@ TEST_SUITE("collect spill") {
     }
 
     TEST_CASE("a spill file goes to the directory the variable names") {
+        const dftu_utils_test::KeptSpillNames names;
         SpillDirVar var("dftu_cs_dir");
         {
             const auto writer = dftu_utils_test::ok(

@@ -166,11 +166,7 @@ dstd::Map<dstd::String, std::uint64_t> namespace_digests(
     dstd::PathView index_path, dstd::PathView dir) {
     dstd::Map<dstd::String, std::uint64_t> out;
     const auto without_dir = [&dir](dstd::StringView bytes) {
-        dstd::String text(bytes);
-        for (auto at = text.find(dir); at != dstd::String::npos;
-             at = text.find(dir, at))
-            text.erase(at, dir.str().size());
-        return text;
+        return dftu_utils_test::without_folder(bytes, dir.str());
     };
     auto opened =
         dftracer::utils::store::Store::open((index_path / "store").str());

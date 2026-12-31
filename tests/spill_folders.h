@@ -48,8 +48,8 @@ class SpillFolders {
     explicit SpillFolders(dftracer::utils::dstd::PathView parent)
         : dir_(make_temp_dir("dftu_folders_", parent)),
           var_(dftracer::utils::common::constants::SPILL_DIR_ENV,
-               dftracer::utils::dstd::fmt<"{}:{}">((dir_.path() / "a").str(),
-                                                   (dir_.path() / "b").str())) {
+               path_list(
+                   {(dir_.path() / "a").str(), (dir_.path() / "b").str()})) {
         first.path = dir_.path() / "a";
         second.path = dir_.path() / "b";
         first.disk = 1;

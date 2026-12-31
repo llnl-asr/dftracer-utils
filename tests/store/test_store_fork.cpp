@@ -13,9 +13,8 @@
 #include <dftracer/utils/store/store.h>
 #include <dftracer/utils/store/transaction.h>
 #include <doctest/doctest.h>
-#include <sys/wait.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <atomic>
 #include <chrono>
@@ -27,6 +26,140 @@ using namespace dftracer::utils;
 namespace {
 
 using namespace dftracer::utils::store;
+
+dstd::ByteView view_of(dstd::StringView bytes) {
+    return {bytes.data(), bytes.size()};
+}
+
+NamespaceSpec shared_spec() {
+    NamespaceSpec made;
+    made.name = "dftu.test.shared";
+    made.shared = true;
+    return made;
+}
+
+dstd::Expected<void, dstd::Error> run(
+    coro::CoroTask<dstd::Expected<void, dstd::Error>> task) {
+    return default_runtime().submit(std::move(task)).get();
+}
+
+dstd::Expected<void, dstd::Error> put(Store& store, const Namespace& ns,
+                                      const ScopeKey& scope,
+                                      dstd::StringView key,
+                                      dstd::StringView value) {
+    Batch batch = store.batch(ns, scope);
+    batch.put(view_of(key), view_of(value));
+    return run(store.commit(std::move(batch)));
+}
+
+/// @p wanted registered in the store of @p opened, which must hold one.
+auto register_in(dstd::Expected<Store, dstd::Error>& opened,
+                 const NamespaceSpec& wanted) {
+    REQUIRE(opened.has_value());
+    return opened->ns(wanted);
+}
+
+/// The store at @p path with the namespace @p wanted registered; both are
+/// checked.
+struct Opened {
+    Opened(dstd::PathView path, const NamespaceSpec& wanted)
+        : opened(Store::open(path)), ns(register_in(opened, wanted)) {
+        REQUIRE(ns.has_value());
+    }
+
+    dstd::Expected<Store, dstd::Error> opened;
+    decltype(register_in(opened, NamespaceSpec{})) ns;
+};
+
+/// A snapshot of @p store taken after a flush; both are checked.
+auto flushed_snapshot(Store& store) {
+    REQUIRE(run(store.flush()).has_value());
+    auto view = store.snapshot();
+    REQUIRE(view.has_value());
+    return view;
+}
+
+}  // namespace
+
+TEST_CASE("a shared namespace refuses a fold, and a drop clears it") {
+    dftu_utils_test::ScopedTestDir dir("store_shared_rules");
+    auto opened = Store::open(
+        dstd::StringView(dir.path().str().data(), dir.path().str().size()));
+    REQUIRE(opened.has_value());
+    NamespaceSpec folded = shared_spec();
+    folded.name = "dftu.test.shared_fold";
+    folded.fold = FoldKind::Last;
+    CHECK(opened->ns(folded).error().is(dstd::Condition::InvalidArgument));
+
+    auto ns = opened->ns(shared_spec());
+    REQUIRE(ns.has_value());
+    REQUIRE(put(*opened, *ns, ScopeKey::root(), "k", "v").has_value());
+    const dstd::String key = "k";
+
+    REQUIRE(opened->drop(*ns, ScopeKey::root()).has_value());
+    auto view = flushed_snapshot(*opened);
+    auto gone = view->get(*ns, ScopeKey::root(), view_of(key));
+    REQUIRE(gone.has_value());
+    CHECK(!gone->has_value());
+}
+
+TEST_CASE("a shared namespace erase hides only the keys of this copy") {
+    dftu_utils_test::ScopedTestDir dir("store_shared_erase");
+    const dstd::Path path = dir.path();
+    const dstd::String old_key = "old", own_key = "own", kept_key = "kept";
+    {
+        Opened store(path, shared_spec());
+        auto& [opened, ns] = store;
+        REQUIRE(put(*opened, *ns, ScopeKey::root(), "old", "1").has_value());
+        REQUIRE(run(opened->close()).has_value());
+    }
+    Opened store(path, shared_spec());
+    auto& [opened, ns] = store;
+    REQUIRE(put(*opened, *ns, ScopeKey::root(), "own", "2").has_value());
+    REQUIRE(put(*opened, *ns, ScopeKey::root(), "kept", "3").has_value());
+    const dstd::String begin = "ow", end = "ox";
+    REQUIRE(opened->erase(*ns, ScopeKey::root(), view_of(begin), view_of(end))
+                .has_value());
+    auto view = flushed_snapshot(*opened);
+    CHECK(view->get(*ns, ScopeKey::root(), view_of(old_key))->has_value());
+    CHECK(view->get(*ns, ScopeKey::root(), view_of(kept_key))->has_value());
+    CHECK_FALSE(
+        view->get(*ns, ScopeKey::root(), view_of(own_key))->has_value());
+}
+
+TEST_CASE("publish with replaces_older hides the older copies of a scope") {
+    dftu_utils_test::ScopedTestDir dir("store_shared_replace");
+    const dstd::Path path = dir.path();
+    const dstd::String old_key = "old", new_key = "new", other_key = "other";
+    const ScopeKey other = ScopeKey::file(dstd::StringView("other"));
+    {
+        Opened store(path, shared_spec());
+        auto& [opened, ns] = store;
+        REQUIRE(put(*opened, *ns, ScopeKey::root(), "old", "1").has_value());
+        REQUIRE(put(*opened, *ns, other, "other", "1").has_value());
+        REQUIRE(run(opened->close()).has_value());
+    }
+    Opened store(path, shared_spec());
+    auto& [opened, ns] = store;
+    Batch batch = opened->building_batch(*ns, ScopeKey::root());
+    batch.put(view_of(new_key), view_of(new_key));
+    REQUIRE(run(opened->commit(std::move(batch))).has_value());
+    const ScopeKey root = ScopeKey::root();
+    Publish change;
+    change.ns = &*ns;
+    change.scope = &root;
+    change.replaces_older = true;
+    REQUIRE(run(opened->publish(dstd::Span<const Publish>(&change, 1)))
+                .has_value());
+    auto view = flushed_snapshot(*opened);
+    CHECK_FALSE(
+        view->get(*ns, ScopeKey::root(), view_of(old_key))->has_value());
+    CHECK(view->get(*ns, ScopeKey::root(), view_of(new_key))->has_value());
+    CHECK(view->get(*ns, other, view_of(other_key))->has_value());
+}
+
+#ifndef _WIN32  // which has no fork
+namespace {
 
 #if defined(__SANITIZE_THREAD__)
 constexpr bool TSAN_BUILD = true;
@@ -56,40 +189,15 @@ pid_t fork_process() {
     return pid;
 }
 
-dstd::ByteView view_of(dstd::StringView bytes) {
-    return {bytes.data(), bytes.size()};
-}
-
 NamespaceSpec spec() {
     NamespaceSpec made;
     made.name = "dftu.test.fork";
     return made;
 }
 
-NamespaceSpec shared_spec() {
-    NamespaceSpec made;
-    made.name = "dftu.test.shared";
-    made.shared = true;
-    return made;
-}
-
 ScopeKey scope_of(dstd::PathView path) {
     return ScopeKey::file(
         dstd::StringView(path.str().data(), path.str().size()));
-}
-
-dstd::Expected<void, dstd::Error> run(
-    coro::CoroTask<dstd::Expected<void, dstd::Error>> task) {
-    return default_runtime().submit(std::move(task)).get();
-}
-
-dstd::Expected<void, dstd::Error> put(Store& store, const Namespace& ns,
-                                      const ScopeKey& scope,
-                                      dstd::StringView key,
-                                      dstd::StringView value) {
-    Batch batch = store.batch(ns, scope);
-    batch.put(view_of(key), view_of(value));
-    return run(store.commit(std::move(batch)));
 }
 
 dstd::Expected<PackReport, dstd::Error> run_pack(Store& store) {
@@ -230,33 +338,6 @@ int count_keys_in_child(dstd::PathView dir, const NamespaceSpec& made) {
     }
     if (scanned != found_count) ::_exit(KEYS + 7);
     ::_exit(found_count);
-}
-
-/// @p wanted registered in the store of @p opened, which must hold one.
-auto register_in(dstd::Expected<Store, dstd::Error>& opened,
-                 const NamespaceSpec& wanted) {
-    REQUIRE(opened.has_value());
-    return opened->ns(wanted);
-}
-
-/// The store at @p path with the namespace @p wanted registered; both are
-/// checked.
-struct Opened {
-    Opened(dstd::PathView path, const NamespaceSpec& wanted)
-        : opened(Store::open(path)), ns(register_in(opened, wanted)) {
-        REQUIRE(ns.has_value());
-    }
-
-    dstd::Expected<Store, dstd::Error> opened;
-    decltype(register_in(opened, NamespaceSpec{})) ns;
-};
-
-/// A snapshot of @p store taken after a flush; both are checked.
-auto flushed_snapshot(Store& store) {
-    REQUIRE(run(store.flush()).has_value());
-    auto view = store.snapshot();
-    REQUIRE(view.has_value());
-    return view;
 }
 
 }  // namespace
@@ -484,83 +565,6 @@ TEST_CASE("pack keeps a shared scope whole and a later writer adds to it") {
     CHECK(wait_for(later) == 0);
 }
 
-TEST_CASE("a shared namespace refuses a fold, and a drop clears it") {
-    dftu_utils_test::ScopedTestDir dir("store_shared_rules");
-    auto opened = Store::open(
-        dstd::StringView(dir.path().str().data(), dir.path().str().size()));
-    REQUIRE(opened.has_value());
-    NamespaceSpec folded = shared_spec();
-    folded.name = "dftu.test.shared_fold";
-    folded.fold = FoldKind::Last;
-    CHECK(opened->ns(folded).error().is(dstd::Condition::InvalidArgument));
-
-    auto ns = opened->ns(shared_spec());
-    REQUIRE(ns.has_value());
-    REQUIRE(put(*opened, *ns, ScopeKey::root(), "k", "v").has_value());
-    const dstd::String key = "k";
-
-    REQUIRE(opened->drop(*ns, ScopeKey::root()).has_value());
-    auto view = flushed_snapshot(*opened);
-    auto gone = view->get(*ns, ScopeKey::root(), view_of(key));
-    REQUIRE(gone.has_value());
-    CHECK(!gone->has_value());
-}
-
-TEST_CASE("a shared namespace erase hides only the keys of this copy") {
-    dftu_utils_test::ScopedTestDir dir("store_shared_erase");
-    const dstd::Path path = dir.path();
-    const dstd::String old_key = "old", own_key = "own", kept_key = "kept";
-    {
-        Opened store(path, shared_spec());
-        auto& [opened, ns] = store;
-        REQUIRE(put(*opened, *ns, ScopeKey::root(), "old", "1").has_value());
-        REQUIRE(run(opened->close()).has_value());
-    }
-    Opened store(path, shared_spec());
-    auto& [opened, ns] = store;
-    REQUIRE(put(*opened, *ns, ScopeKey::root(), "own", "2").has_value());
-    REQUIRE(put(*opened, *ns, ScopeKey::root(), "kept", "3").has_value());
-    const dstd::String begin = "ow", end = "ox";
-    REQUIRE(opened->erase(*ns, ScopeKey::root(), view_of(begin), view_of(end))
-                .has_value());
-    auto view = flushed_snapshot(*opened);
-    CHECK(view->get(*ns, ScopeKey::root(), view_of(old_key))->has_value());
-    CHECK(view->get(*ns, ScopeKey::root(), view_of(kept_key))->has_value());
-    CHECK_FALSE(
-        view->get(*ns, ScopeKey::root(), view_of(own_key))->has_value());
-}
-
-TEST_CASE("publish with replaces_older hides the older copies of a scope") {
-    dftu_utils_test::ScopedTestDir dir("store_shared_replace");
-    const dstd::Path path = dir.path();
-    const dstd::String old_key = "old", new_key = "new", other_key = "other";
-    const ScopeKey other = ScopeKey::file(dstd::StringView("other"));
-    {
-        Opened store(path, shared_spec());
-        auto& [opened, ns] = store;
-        REQUIRE(put(*opened, *ns, ScopeKey::root(), "old", "1").has_value());
-        REQUIRE(put(*opened, *ns, other, "other", "1").has_value());
-        REQUIRE(run(opened->close()).has_value());
-    }
-    Opened store(path, shared_spec());
-    auto& [opened, ns] = store;
-    Batch batch = opened->building_batch(*ns, ScopeKey::root());
-    batch.put(view_of(new_key), view_of(new_key));
-    REQUIRE(run(opened->commit(std::move(batch))).has_value());
-    const ScopeKey root = ScopeKey::root();
-    Publish change;
-    change.ns = &*ns;
-    change.scope = &root;
-    change.replaces_older = true;
-    REQUIRE(run(opened->publish(dstd::Span<const Publish>(&change, 1)))
-                .has_value());
-    auto view = flushed_snapshot(*opened);
-    CHECK_FALSE(
-        view->get(*ns, ScopeKey::root(), view_of(old_key))->has_value());
-    CHECK(view->get(*ns, ScopeKey::root(), view_of(new_key))->has_value());
-    CHECK(view->get(*ns, other, view_of(other_key))->has_value());
-}
-
 namespace {
 
 /// One writer process, which closes its handle before it ends.
@@ -713,3 +717,4 @@ TEST_CASE("the newest copy wins and pack and a drop keep that order") {
               return 0;
           }) == 0);
 }
+#endif

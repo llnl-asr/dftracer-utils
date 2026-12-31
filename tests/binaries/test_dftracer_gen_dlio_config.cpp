@@ -9,9 +9,8 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
-#include <sys/wait.h>
 #include <testing_utilities.h>
-#include <unistd.h>
+#include <unix_process.h>
 #include <zlib.h>
 
 #include <cstdint>
@@ -222,6 +221,7 @@ TEST_SUITE("DFTracerGenDlioConfig") {
         // (fitter may pick any of single/GMM-2/GMM-3 depending on data).
         check_yaml_has(c.out, {"train:", "computation_time:", "reader:",
                                "preprocess_time:", "type:", "max_bound:"});
+        CHECK(read_file(c.out.str()).find('\r') == dstd::String::npos);
     }
 
     TEST_CASE("DLIO reads the ranks in a subfolder too") {

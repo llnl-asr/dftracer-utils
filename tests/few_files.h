@@ -2,11 +2,15 @@
 #ifndef DFTRACER_UTILS_TESTS_FEW_FILES_H
 #define DFTRACER_UTILS_TESTS_FEW_FILES_H
 
+// Windows sets no limit on the open files of a process, so a case that needs
+// one stays out there.
+#ifndef _WIN32
+
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
 #include <sys/resource.h>
-#include <unistd.h>
+#include <unix_process.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -63,5 +67,7 @@ class FewFiles {
 };
 
 }  // namespace dftu_utils_test
+
+#endif
 
 #endif  // DFTRACER_UTILS_TESTS_FEW_FILES_H

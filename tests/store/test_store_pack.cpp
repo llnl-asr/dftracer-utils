@@ -16,7 +16,6 @@
 #include <doctest/doctest.h>
 #include <store/test_support.h>
 #include <testing_utilities.h>
-#include <unistd.h>
 
 #include <cstdint>
 #include <utility>
@@ -340,7 +339,8 @@ TEST_SUITE("store pack") {
     TEST_CASE("a data file that cannot be found is an error") {
         dftu_utils_test::ScopedTestDir dir("store_pack_away");
         const dstd::Path away = dir.path() / "w-away.dfs";
-        REQUIRE(::symlink("no-such-file", away.c_str()) == 0);
+        if (!dftu_utils_test::has_symlink(dstd::PathView("no-such-file"), away))
+            return;
         const auto snapshot = engine::Snapshot::open(dir.path());
         REQUIRE_FALSE(snapshot.has_value());
         CHECK(snapshot.error().is(dstd::Condition::Io));

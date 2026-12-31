@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -25,7 +26,6 @@
 #include <dftracer/utils/trace/chunk_verifier_utility.h>
 #include <fcntl.h>
 #include <sys/stat.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -131,7 +131,8 @@ struct RechunkDir {
         std::lock_guard<std::mutex> lock(mu);
         if (path.empty()) {
             const dstd::String name = dstd::fmt<"dftracer_rechunk_{}_{}">(
-                dstd::system_now_ns() / 1000000000ULL, getpid());
+                dstd::system_now_ns() / 1000000000ULL,
+                dstd::internal::process_id());
             path = dstd::fs::temp_directory().view() / dstd::PathView(name);
             auto created = dstd::fs::create_directories(path.view());
             if (!created.has_value()) {

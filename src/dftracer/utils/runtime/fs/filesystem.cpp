@@ -15,6 +15,7 @@
 #include <dftracer/utils/runtime/fs/local_stat.h>
 #include <dftracer/utils/runtime/fs/on_io.h>
 #include <dftracer/utils/runtime/io/ops.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <cerrno>
@@ -99,13 +100,12 @@ class LocalFile final : public FileSystemFile {
     coro::CoroTask<dstd::Expected<std::size_t, dstd::Error>> read_at(
         std::uint64_t offset, dstd::Span<std::uint8_t> out) override {
         for (;;) {
-            ssize_t got = co_await runtime::io::pread(
-                file_.native_handle(), out.data(), out.size(), offset);
-            // A pipe has no offsets, so read it in order.
-            if (got == -ESPIPE) {
-                got = co_await runtime::io::read(file_.native_handle(),
-                                                 out.data(), out.size());
-            }
+            const int fd = file_.native_handle();
+            auto reading =
+                has_offsets_
+                    ? runtime::io::pread(fd, out.data(), out.size(), offset)
+                    : runtime::io::read(fd, out.data(), out.size());
+            const ssize_t got = co_await reading;
             if (got == -EINTR) continue;
             if (got < 0) {
                 co_return dstd::Unexpected(dstd::internal::errno_error(
@@ -141,6 +141,9 @@ class LocalFile final : public FileSystemFile {
    private:
     dstd::File file_;
     dstd::Path path_;
+    // Asked once, not learned from ESPIPE: io_uring reads a pipe at any offset,
+    // in a way that a shutdown cannot cancel. This query does no I/O.
+    bool has_offsets_ = ::lseek(file_.native_handle(), 0, SEEK_CUR) >= 0;
 };
 
 class LocalFileSystem final : public FileSystem {

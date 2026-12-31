@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/algorithm.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/shutdown_singleton.h>
 #include <dftracer/utils/memory/budget.h>
 #include <pwd.h>
@@ -230,7 +231,7 @@ bool should_stage(dstd::CStringView dest) noexcept {
 }
 
 ScratchSession::ScratchSession(std::uint64_t estimated_bytes)
-    : maker_(::getpid()) {
+    : maker_(dstd::internal::process_id()) {
     const dstd::Path root = compute_scratch_root(estimated_bytes);
     if (root.empty()) return;
     const std::uint64_t id =
@@ -249,7 +250,7 @@ ScratchSession::ScratchSession(ScratchSession&& other) noexcept
 }
 
 ScratchSession::~ScratchSession() {
-    if (dir_.empty() || keep_ || maker_ != ::getpid()) return;
+    if (dir_.empty() || keep_ || maker_ != dstd::internal::process_id()) return;
     dstd::fs::remove_all(dir_.view()).discard();
 }
 

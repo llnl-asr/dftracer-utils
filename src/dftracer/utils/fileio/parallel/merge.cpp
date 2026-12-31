@@ -8,10 +8,9 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/parallel/merge.h>
+#include <dftracer/utils/fileio/parallel/write_fully.h>
 #include <dftracer/utils/runtime/io/io.h>
 #include <fcntl.h>
-
-#include <cerrno>
 
 namespace dftracer::utils::fileio::parallel {
 
@@ -42,18 +41,12 @@ coro::CoroTask<int> stream_shard_to_fd(int out_fd, dstd::CStringView shard,
             DFTRACER_UTILS_LOG_ERROR("merge_shards: read failed on {}", shard);
             co_return input_error(n);
         }
-        std::size_t remaining = static_cast<std::size_t>(n);
-        const char* ptr = buf.data();
-        while (remaining > 0) {
-            auto w = co_await ::dftracer::utils::runtime::io::write(out_fd, ptr,
-                                                                    remaining);
-            if (w <= 0) {
-                DFTRACER_UTILS_LOG_ERROR(
-                    "merge_shards: write failed while draining {}", shard);
-                co_return w < 0 ? static_cast<int>(w) : -EIO;
-            }
-            remaining -= static_cast<std::size_t>(w);
-            ptr += w;
+        const dstd::ByteView chunk(buf.data(), static_cast<std::size_t>(n));
+        const int rc = co_await write_fully(out_fd, chunk);
+        if (rc != 0) {
+            DFTRACER_UTILS_LOG_ERROR(
+                "merge_shards: write failed while draining {}", shard);
+            co_return rc;
         }
     }
     const int closed = co_await ::dftracer::utils::runtime::io::close_file(in);

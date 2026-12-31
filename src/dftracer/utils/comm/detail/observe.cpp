@@ -7,9 +7,9 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <utility>
@@ -76,7 +76,7 @@ dstd::SharedPtr<Tracer> Tracer::make(dstd::Path directory) {
 
 Tracer::Tracer(dstd::Path directory, std::uint64_t number)
     : directory_(std::move(directory)),
-      pid_(static_cast<std::uint64_t>(::getpid())),
+      pid_(dstd::internal::process_id()),
       number_(number) {}
 
 Tracer::~Tracer() { flush(); }

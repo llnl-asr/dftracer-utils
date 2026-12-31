@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/os_error.h>
+#include <unistd.h>
 
 #include <cerrno>
 #include <cstring>
@@ -86,6 +87,18 @@ Error errno_error(int error, StringView first, StringView second) {
     if (error == ENOMEM) return Error(OsError::OutOfMemory, text);
     if (error == EDQUOT) return Error(OsError::QuotaReached, text);
     return Error(condition_from_errno(error), text);
+}
+
+int read_to_end(int fd, String& out) {
+    char chunk[64 * 1024];
+    for (;;) {
+        const ssize_t got = ::read(fd, chunk, sizeof(chunk));
+        if (got == 0) return 0;
+        if (got > 0)
+            out.append(chunk, static_cast<std::size_t>(got));
+        else if (errno != EINTR)
+            return errno;
+    }
 }
 
 Error unlink_failed(File file, StringView path, int error) {

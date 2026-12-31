@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/parallel/parallel_writer.h>
+#include <dftracer/utils/fileio/parallel/write_fully.h>
 #include <dftracer/utils/runtime/io/io.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -50,27 +51,22 @@ class ShardedWriter final : public ParallelWriter {
 
     coro::CoroTask<int> write_header(dstd::ByteView data) override {
         if (shard_fds_.empty()) co_return -EINVAL;
-        auto rc = co_await write_all(shard_fds_.front(), data);
-        if (rc == 0) shard_offsets_.front() += data.size();
-        co_return rc;
+        co_return co_await append(0, data);
     }
 
     coro::CoroTask<int> write_chunk(std::size_t worker_idx,
                                     dstd::ByteView data) override {
         if (worker_idx >= shard_fds_.size()) co_return -EINVAL;
         const auto base = shard_offsets_[worker_idx];
-        auto rc = co_await write_all(shard_fds_[worker_idx], data);
+        const int rc = co_await append(worker_idx, data);
         if (rc != 0) co_return rc;
-        shard_offsets_[worker_idx] += data.size();
         per_worker_last_[worker_idx] = MemberSpan{base, data.size()};
         co_return 0;
     }
 
     coro::CoroTask<int> write_footer(dstd::ByteView data) override {
         if (shard_fds_.empty()) co_return -EINVAL;
-        auto rc = co_await write_all(shard_fds_.back(), data);
-        if (rc == 0) shard_offsets_.back() += data.size();
-        co_return rc;
+        co_return co_await append(shard_fds_.size() - 1, data);
     }
 
     coro::CoroTask<int> close() override {
@@ -116,19 +112,14 @@ class ShardedWriter final : public ParallelWriter {
     }
 
    private:
-    coro::CoroTask<int> write_all(int fd, dstd::ByteView data) {
-        if (data.size() == 0) co_return 0;
-        const auto* bytes = reinterpret_cast<const char*>(data.data());
-        std::size_t written = 0;
-        while (written < data.size()) {
-            auto n = co_await ::dftracer::utils::runtime::io::write(
-                fd, bytes + written, data.size() - written);
-            if (n <= 0) {
-                DFTRACER_UTILS_LOG_ERROR("write failed on shard fd={}", fd);
-                co_return n < 0 ? static_cast<int>(n) : -EIO;
-            }
-            written += static_cast<std::size_t>(n);
+    coro::CoroTask<int> append(std::size_t shard, dstd::ByteView data) {
+        const int rc = co_await write_fully(shard_fds_[shard], data);
+        if (rc != 0) {
+            DFTRACER_UTILS_LOG_ERROR("write failed on {}",
+                                     shard_paths_[shard].str());
+            co_return rc;
         }
+        shard_offsets_[shard] += data.size();
         co_return 0;
     }
 

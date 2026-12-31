@@ -12,24 +12,20 @@
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
-#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/detail/constants.h>
 #include <dftracer/utils/plugins/host/plugins.h>
 #include <signal.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
-#include <cerrno>
 #include <cstdio>
 
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #endif
-
-extern char** environ;
 
 using namespace dftracer::utils;
 
@@ -163,8 +159,8 @@ class TempIndexRoot {
     TempIndexRoot() {
         static int counter = 0;
         path_ = dstd::fs::temp_directory() /
-                dstd::fmt<"dftracer_plugin_{}_{}">(
-                    static_cast<long long>(::getpid()), ++counter);
+                dstd::fmt<"dftracer_plugin_{}_{}">(dstd::internal::process_id(),
+                                                   ++counter);
         auto made = dstd::fs::create_directories(path_);
         if (!made.has_value()) path_ = {};
     }
@@ -335,93 +331,31 @@ const char* signal_name(int number) {
     }
 }
 
-/// `K=V` entries for the child: the memory debug mode, the exit check and the
-/// plugin frame check, all on. A value the caller set for one of the three goes
-/// away first, so the child always starts with all three on.
-dstd::Vector<dstd::String> child_env() {
-    const dstd::StringView names[] = {memory::detail::constants::DEBUG_ENV,
-                                      memory::detail::constants::EXIT_CHECK_ENV,
-                                      common::constants::plugins::CHECK_ENV};
-    dstd::Vector<dstd::String> env;
-    for (char** it = environ; *it != nullptr; ++it) {
-        const dstd::StringView entry(*it);
-        bool replaced = false;
-        for (const dstd::StringView name : names) {
-            if (entry.size() > name.size() && entry[name.size()] == '=' &&
-                entry.starts_with(name))
-                replaced = true;
-        }
-        if (!replaced) env.emplace_back(entry);
-    }
-    for (const dstd::StringView name : names)
-        env.emplace_back(dstd::fmt<"{}={}">(name, "1"));
-    return env;
-}
-
 int run_check(dstd::StringView argv0, dstd::PathView lib, dstd::PathView tests,
               bool record) {
-    dstd::Vector<dstd::String> owned;
-    owned.push_back(self_path(argv0));
-    owned.push_back(dstd::String(CHECK_CHILD_FLAG));
-    owned.push_back(dstd::String(lib.str()));
+    const dstd::String self = self_path(argv0);
+    const dstd::String lib_path(lib.str());
+    const dstd::String tests_path(tests.str());
+    dstd::Vector<dstd::CStringView> args{CHECK_CHILD_FLAG, lib_path};
     if (!tests.empty()) {
-        owned.push_back(dstd::String("--tests"));
-        owned.push_back(dstd::String(tests.str()));
+        args.push_back("--tests");
+        args.push_back(tests_path);
     }
-    if (record) owned.push_back(dstd::String("--record"));
-    dstd::Vector<char*> argv;
-    argv.reserve(owned.size() + 1);
-    for (dstd::String& arg : owned) argv.push_back(arg.data());
-    argv.push_back(nullptr);
-
-    dstd::Vector<dstd::String> env = child_env();
-    dstd::Vector<char*> envp;
-    envp.reserve(env.size() + 1);
-    for (dstd::String& entry : env) envp.push_back(entry.data());
-    envp.push_back(nullptr);
-
-    int fds[2];
-    if (::pipe(fds) != 0) {
-        DFTRACER_UTILS_LOG_ERROR("{}", dstd::internal::errno_error(
-                                           errno, "Error: cannot make a pipe")
-                                           .message());
+    if (record) args.push_back("--record");
+    const dstd::internal::EnvVar checks[] = {
+        {memory::detail::constants::DEBUG_ENV, "1"},
+        {memory::detail::constants::EXIT_CHECK_ENV, "1"},
+        {common::constants::plugins::CHECK_ENV, "1"}};
+    const auto child = dstd::internal::run_program(self, args, checks);
+    if (!child) {
+        DFTRACER_UTILS_LOG_ERROR("Error: cannot run the check: {}",
+                                 child.error().message());
         return 1;
-    }
-    const pid_t child = ::fork();
-    if (child < 0) {
-        DFTRACER_UTILS_LOG_ERROR(
-            "{}",
-            dstd::internal::errno_error(errno, "Error: cannot fork").message());
-        return 1;
-    }
-    if (child == 0) {
-        ::close(fds[0]);
-        ::dup2(fds[1], STDOUT_FILENO);
-        ::dup2(fds[1], STDERR_FILENO);
-        ::close(fds[1]);
-        ::execve(argv[0], argv.data(), envp.data());
-        _exit(127);
-    }
-    ::close(fds[1]);
-    dstd::String captured;
-    char buffer[4096];
-    for (;;) {
-        const ssize_t got = ::read(fds[0], buffer, sizeof(buffer));
-        if (got < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (got == 0) break;
-        captured.append(buffer, static_cast<std::size_t>(got));
-    }
-    ::close(fds[0]);
-    int status = 0;
-    while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {
     }
     // The child runs with the debug allocator, which ranks its live sites at
     // exit. Those lines say nothing about the plugin, so they stay out of the
     // report; every other line the child wrote is shown as it came.
-    const dstd::StringView all(captured);
+    const dstd::StringView all(child->output);
     std::size_t at = 0;
     while (at < all.size()) {
         const std::size_t nl = all.find('\n', at);
@@ -435,25 +369,23 @@ int run_check(dstd::StringView argv0, dstd::PathView lib, dstd::PathView tests,
         at = nl == dstd::StringView::npos ? all.size() : nl + 1;
     }
 
-    if (WIFSIGNALED(status)) {
-        const int number = WTERMSIG(status);
-        std::printf("crash: the child died from signal %d (%s)\n", number,
-                    signal_name(number));
+    if (child->end == dstd::internal::ProgramEnd::Killed) {
+        std::printf("crash: the child died from signal %d (%s)\n", child->code,
+                    signal_name(child->code));
         return 1;
     }
     const bool leaks =
-        captured.find("exit check failed") != dstd::String::npos ||
-        captured.find("memory: leak:") != dstd::String::npos;
-    const int code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+        all.find("exit check failed") != dstd::StringView::npos ||
+        all.find("memory: leak:") != dstd::StringView::npos;
     if (leaks)
         std::printf("leaks: the child reported memory the plugin kept\n");
     else
         std::printf("no leaks\n");
-    if (code == 0) {
+    if (child->code == 0) {
         std::printf("check: ok\n");
         return 0;
     }
-    std::printf("check: failed (child exit %d)\n", code);
+    std::printf("check: failed (child exit %d)\n", child->code);
     return 1;
 }
 

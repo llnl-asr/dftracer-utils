@@ -64,7 +64,8 @@ Runtime dependencies
 PCRE2 and Vectorscan are the regex engines of duql, and Vectorscan also
 prefilters raw lines. Vectorscan is built unless you configure with
 ``-DDFTRACER_UTILS_ENABLE_VECTORSCAN=OFF``, and it needs ``ragel`` at build
-time.
+time. On Windows we build it with the changes in
+``cmake/patches/vectorscan_windows.cmake``.
 
 Two of these rows are vendored single headers: moodycamel concurrentqueue and
 unordered_dense. Their full text, unchanged apart from one provenance line, is in

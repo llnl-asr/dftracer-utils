@@ -253,19 +253,24 @@ Vectorscan build needs
 ^^^^^^^^^^^^^^^^^^^^^^
 
 With ``DFTRACER_UTILS_ENABLE_VECTORSCAN=ON``, CMake gets three build-time
-inputs and builds Vectorscan 5.4.12 as a static library:
+inputs and builds Vectorscan as a static library:
 
-- ``ragel`` from ``PATH``, or Ragel 6.10, which CMake downloads and builds at
-  configure time.
+- ``ragel`` from ``PATH``, or Ragel 6.10, which CMake downloads and builds.
 - Boost headers 1.61 or later from the system (1.92 or later on macOS, because
   an older one gives wrong regex answers with a new libc++), or the Boost 1.92
   release, which CMake downloads through CPM.
-- Vectorscan 5.4.12, which CMake downloads through CPM and patches: a search it
-  uses for speed skips bytes that matter (``cmake/patches/``).
+- Vectorscan at the commit that ``cmake/modules/Dependencies.cmake`` names,
+  which CMake downloads through CPM. On Windows CMake also applies
+  ``cmake/patches/vectorscan_windows.cmake``.
 
 Ragel and Boost are needed at build time only; nothing new ships at run time.
-A Linux x86_64 build uses Vectorscan's fat runtime, which picks SSE4.2, AVX2
-or AVX-512 at run time.
+A build for x86-64 on Linux or Windows uses Vectorscan's fat runtime, which
+picks SSE4.2, AVX2 or AVX-512 at run time.
+
+The fat runtime needs ``clang-cl`` on Windows. A build with ``cl`` uses the
+``clang-cl`` of Visual Studio for this one library when it is installed.
+Without it ``cl`` builds Vectorscan too, for SSE4.2 only, so patterns run
+slower on a processor with AVX2 or AVX-512.
 
 For an offline build, fill ``CPM_SOURCE_CACHE`` (``.cpmsource/``) ahead of
 time. The Ragel, Boost and Vectorscan sources join the other vendored

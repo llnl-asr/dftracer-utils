@@ -99,6 +99,10 @@ bool has_lost_reader(std::FILE* file) noexcept;
 
 std::tm local_time(std::time_t time) noexcept;
 
+/// Sets a variable of this process, for its own later reads too. Call it before
+/// other threads read the environment.
+void set_environment(CStringView name, CStringView value) noexcept;
+
 /// A path as a syscall needs it, '\0'-terminated. A PathView promises no
 /// terminator, so short paths are copied into one stack buffer and long ones
 /// into one dstd::String.

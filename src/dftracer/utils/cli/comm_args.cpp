@@ -7,6 +7,7 @@
 #include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -134,8 +135,8 @@ dstd::Result<void> CommArgs::after_parse() {
     auto share = node_share(node_);
     if (!share) return dstd::Unexpected(share.error());
     const dstd::String threads = dstd::to_string(*share);
-    ::setenv("DFTRACER_UTILS_THREADS", threads.c_str(), 1);
-    ::setenv("DFTRACER_UTILS_IO_THREADS", threads.c_str(), 1);
+    dstd::internal::set_environment("DFTRACER_UTILS_THREADS", threads);
+    dstd::internal::set_environment("DFTRACER_UTILS_IO_THREADS", threads);
     return {};
 }
 

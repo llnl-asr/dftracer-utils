@@ -10,7 +10,7 @@ if [[ "${1:-}" == native-commit ]]; then
   cd "$(git rev-parse --show-toplevel)"
   git log --first-parent -1 --format=%H -- \
     CMakeLists.txt LICENSE NOTICE THIRD-PARTY-NOTICES.md VERSION cmake include pyproject.toml src web \
-    .github/actions/wheel-build .github/workflows/{wheel.yml,python-publish.yaml} scripts/ci/{deps_cache,install_sccache,version}.sh scripts/ci/packaging.py \
+    .github/actions/wheel-build .github/workflows/{wheel.yml,python-publish.yaml} scripts/ci/{deps_cache,install_sccache,version}.sh scripts/ci/jobs/{common,wheel}.sh scripts/ci/packaging.py \
     ':!src/dftracer/utils/python'
   exit
 fi

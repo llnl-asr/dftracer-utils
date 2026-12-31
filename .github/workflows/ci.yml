@@ -82,11 +82,12 @@ jobs:
               - '.github/workflows/ci.yml'
             risky:
               - '{include/dftracer/utils,src/dftracer/utils,tests}/{memory,coro,runtime,store,fileio}/**'
-              - '{include/dftracer/utils,src/dftracer/utils,tests}/{common,dataframe}/**/*{spill,memory}*'
+              - '{include/dftracer/utils,src/dftracer/utils,tests}/{common,dataframe}/**/*{spill,memory,query_run}*'
               - 'tests/dataframe/test_cap_gaps.cpp'
               - 'tests/trace/**/*memory*'
               - 'cmake/**'
               - '.github/workflows/{test,sanitizers}.yml'
+              - 'scripts/ci/{start_sccache,jobs/{common,sanitizer,test}}.sh'
             wasm:
               - 'tests/wasm/**'
               - 'cmake/**'
@@ -97,7 +98,7 @@ jobs:
               - 'src/dftracer/utils/dstd/{rename,file_lock}.*'
               - 'src/dftracer/utils/dataframe/exec/parts.h'
               - '.github/workflows/wasm.yml'
-              - 'scripts/ci/install_emsdk.sh'
+              - 'scripts/ci/{install_emsdk,start_sccache,jobs/{common,wasm}}.sh'
             packaging:
               - 'pyproject.toml'
               - 'setup.py'

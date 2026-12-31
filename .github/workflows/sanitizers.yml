@@ -42,8 +42,7 @@ jobs:
       AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
       CPM_SOURCE_CACHE: ${{ github.workspace }}/.cpmsource
-      ALL: ${{ inputs.all }}
-      TESTS: (memory|coro|runtime|store|fileio)/([a-z_]+/)*test_[a-z0-9_]+|(common|dataframe)/test_[a-z0-9_]*(spill|memory|cap_gaps)[a-z0-9_]*|trace/[a-z]+/test_[a-z0-9_]*memory[a-z0-9_]*
+      JOB: ${{ inputs.preset }} ${{ inputs.all && 'all' || 'risky' }} ${{ matrix.shard }} ${{ strategy.job-total }}
     steps:
       - uses: actions/checkout@v7.0.1
 
@@ -56,18 +55,8 @@ jobs:
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@v0.0.11
 
-      # The server checks the remote cache when it starts and the client waits
-      # 10 s for it, so a slow first answer fails the build. Start it here and
-      # retry; a server that is already up answers --show-stats.
       - name: Start sccache
-        run: |
-          for _ in 1 2 3; do
-            if sccache --start-server || sccache --show-stats >/dev/null; then
-              exit 0
-            fi
-            sleep 15
-          done
-          echo "sccache did not start; the build starts it again"
+        run: scripts/ci/start_sccache.sh
 
       - name: Restore dependency installs
         run: scripts/ci/deps_cache.sh restore "ci-RelWithDebInfo" "$DFTRACER_UTILS_DEPS_PREFIX"
@@ -81,34 +70,13 @@ jobs:
             cpmsource-lite-v1-
 
       - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build zlib1g-dev libsqlite3-dev pkg-config
+        run: scripts/ci/jobs/sanitizer.sh install ${{ env.JOB }}
 
       - name: Build the tests
-        run: |
-          flags=(-DDFTRACER_UTILS_WARNINGS_AS_ERRORS=ON)
-          if [ "$PRESET" != tsan ]; then
-            flags+=(-DCMAKE_C_FLAGS=-fno-sanitize-recover=all -DCMAKE_CXX_FLAGS=-fno-sanitize-recover=all)
-          fi
-          if [ "$ALL" = true ]; then
-            cmake --preset "$PRESET" "${flags[@]}" -DDFTRACER_UTILS_PACKAGE_TESTS=OFF
-            cmake --build --preset "$PRESET"
-            exit 0
-          fi
-          cmake --preset "$PRESET" "${flags[@]}"
-          all=$(ninja -C "build/build-$PRESET" -t targets all)
-          names=$(sed -nE "s#^tests/($TESTS): .*#tests/\1#p" <<<"$all" | sort -u)
-          [ -n "$names" ] || { echo "::error::no test target"; exit 1; }
-          mapfile -t targets <<<"$names"
-          ninja -C "build/build-$PRESET" "${targets[@]}"
+        run: scripts/ci/jobs/sanitizer.sh build ${{ env.JOB }}
 
-      # The peak-memory bounds hold for an optimized build, not this one.
       - name: Run the tests
-        run: |
-          tests=(-R "^($TESTS|memory_asan_)" -E test_op_peak_memory)
-          if [ "$ALL" = true ]; then tests=(-E 'test_op_peak_memory|test_group_kept'); fi
-          ctest --preset "$PRESET" "${tests[@]}" -I ${{ matrix.shard }},,${{ strategy.job-total }} --timeout 3600
+        run: scripts/ci/jobs/sanitizer.sh run ${{ env.JOB }}
 
       - name: List the tests near the time limit
         if: ${{ !cancelled() }}

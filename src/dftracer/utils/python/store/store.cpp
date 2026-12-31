@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/python/core/call.h>
 #include <dftracer/utils/python/core/errors.h>
+#include <dftracer/utils/python/core/in_use.h>
 #include <dftracer/utils/python/core/list_helpers.h>
 #include <dftracer/utils/python/core/method.h>
 #include <dftracer/utils/python/core/runtime_mixin.h>
@@ -25,6 +26,7 @@
 #include <utility>
 
 using dftracer::utils::python::core::guard;
+using dftracer::utils::python::core::InUse;
 using dftracer::utils::python::core::parse_kw;
 using dftracer::utils::python::core::parse_seq;
 
@@ -801,26 +803,9 @@ void Cursor_dealloc(CursorObject *self) {
 // The key and value are views that die at the next advance, and they are
 // copied to bytes after the GIL is back. One thread at a time may use a
 // cursor, which keeps that copy free.
-struct CursorUse {
-    explicit CursorUse(CursorObject *cursor) : cursor_(cursor) {
-        bool idle = false;
-        held_ = cursor_->busy.compare_exchange_strong(idle, true);
-    }
-    ~CursorUse() {
-        if (held_) cursor_->busy.store(false);
-    }
-    CursorUse(const CursorUse &) = delete;
-    CursorUse &operator=(const CursorUse &) = delete;
-    bool held() const { return held_; }
-
-   private:
-    CursorObject *cursor_;
-    bool held_;
-};
-
 PyObject *Cursor_iternext(CursorObject *self) {
     if (!self->cursor) return NULL;
-    CursorUse use(self);
+    InUse use(self->busy);
     if (!use.held()) {
         PyErr_SetString(dftracer::utils::python::core::g_dft_error,
                         "the cursor is in use by another thread");

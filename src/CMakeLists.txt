@@ -3425,6 +3425,7 @@ if(DFTRACER_UTILS_BUILD_PYTHON)
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/core/errors.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/core/errors.h
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/core/call.h
+      ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/core/in_use.h
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/core/api.def
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/core/api_methods.h
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/index/indexer.cpp
@@ -3486,6 +3487,8 @@ if(DFTRACER_UTILS_BUILD_PYTHON)
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/formats/value.h
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/formats/writer.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/formats/writer.h
+      ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/artifact/artifact.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/artifact/artifact.h
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/store/store.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/store/store.h
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/runtime/task_handle.cpp

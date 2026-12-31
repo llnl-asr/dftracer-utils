@@ -72,6 +72,7 @@ Read an item
 
 ``scan`` gives a plan that reads only the columns and rows that the query needs, so use it for a large table.
 A table that came from pandas gives the same pandas frame back with ``run.read_table(name).to_pandas()``.
+When two columns have one name, most columns come back with plain types, such as ``int64`` for ``Int64``.
 
 .. code-block:: bash
 

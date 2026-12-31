@@ -876,6 +876,10 @@ def pandas_to_native(s: pd.Series) -> Series:
         if all(isinstance(c, str) for c in categories):
             # the codes as pandas holds them, not the copy s.cat.codes makes
             return _dictionary(cast("pd.Categorical", s.array).codes, categories)
+        if (number := getattr(dtype.categories.dtype, "kind", "")) in "iuf" and s.isna().all():
+            # Objects without a value would be text, and the labels are numbers.
+            zeros = np.zeros(len(s), dtype=np.float64 if number == "f" else np.int64)
+            return numpy_to_native(zeros, np.ones(len(s), dtype=bool))
         s = s.astype(object)
         dtype = s.dtype
     if isinstance(dtype, pd.StringDtype) or getattr(dtype, "kind", None) == "O":

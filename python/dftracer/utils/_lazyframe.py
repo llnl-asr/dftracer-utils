@@ -59,6 +59,7 @@ from ._agg import (
     value_columns,
 )
 from ._aliases import install as _install_aliases
+from ._artifact_header import StoredHeader
 from ._dataframe import (
     DataFrame,
     JoinHow,
@@ -362,8 +363,11 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
     # ``_st`` holds ``(runtime, marks)``, so building a plan from one reads a
     # single slot. A plan that a native call built has none until it is given
     # one (see ``_new``).
-    __slots__ = ("_st", "_open", "_index_hint")
+    __slots__ = ("_st", "_open", "_index_hint", "_stored")
     _open: bool
+    # What an artifact file says of the pandas frame of its table. Only the plan
+    # of the whole table has it.
+    _stored: StoredHeader
     _index_hint: Sequence[str]
 
     # The native type has no constructor of its own: its factories build this
@@ -1467,17 +1471,17 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
     def memory_budget(self, nbytes: int) -> LazyFrame:
         """Out-of-core spill budget for the pipeline breakers (bytes). 0 means
         auto (``DFTRACER_UTILS_MEM_BUDGET``, else ~1/3 of memory); a huge value disables spilling."""
-        return self._rows(_ext.LazyFrame.memory_budget(self, nbytes))
+        return self._with_stored(self._rows(_ext.LazyFrame.memory_budget(self, nbytes)))
 
     def auto_spill(self) -> LazyFrame:
         """Set the spill budget to the one that 0 means now."""
-        return self._rows(_ext.LazyFrame.auto_spill(self))
+        return self._with_stored(self._rows(_ext.LazyFrame.auto_spill(self)))
 
     def collect(self, batch_size: int = 0) -> DataFrame:
         """Run the pipeline and materialize a :class:`DataFrame`. ``batch_size``
         is the chunk a streaming source is pulled in; ``0`` (the default) is
         auto, and runs a resident source whole-column, as the eager path."""
-        return self._marker()(_ext.LazyFrame.collect(self, batch_size, self._runtime))
+        return self._finisher()(_ext.LazyFrame.collect(self, batch_size, self._runtime))
 
     def _marker(self) -> Callable[[DataFrame], DataFrame]:
         """Puts the kinds that this plan has now on rows that the engine gives for it."""
@@ -1490,6 +1494,13 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
 
         return marked
 
+    def _finisher(self) -> Callable[[DataFrame], DataFrame]:
+        """:meth:`_marker` for all rows of this plan, which also get the header of
+        the file they come from."""
+        marked = self._marker()
+        stored = getattr(self, "_stored", None)
+        return marked if stored is None else lambda out: stored.attach(marked(out))
+
     def collect_async(self, batch_size: int = 0) -> TaskHandle[DataFrame]:
         """Start :meth:`collect` on the native pool and return at once.
 
@@ -1497,13 +1508,13 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
         do not reach it. ``get()`` returns the :class:`DataFrame` ``collect`` would,
         or raises its error, and releases the GIL while it waits.
         """
-        marked = self._marker()
+        finish = self._finisher()
         native = _ext.LazyFrame.collect_async(self, batch_size, self._runtime)
         return TaskHandle(
             native=native,
             name=native.name,
             task_id=native.task_id,
-            finish=marked,
+            finish=finish,
         )
 
     def _sink_target(self) -> tuple[LazyFrame, dict[str, Any], Runtime | None]:
@@ -1530,6 +1541,13 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
         out = _ext.LazyFrame.share(self)
         out._st = getattr(self, "_st", _NO_STATE)
         out._open = getattr(self, "_open", False)
+        return self._with_stored(out)
+
+    def _with_stored(self, out: LazyFrame) -> LazyFrame:
+        """``out``, a plan with the rows and columns of this one, with the header
+        of the file they come from."""
+        if stored := getattr(self, "_stored", None):
+            out._stored = stored
         return out
 
     def __deepcopy__(self, memo: object) -> LazyFrame:
@@ -2512,7 +2530,7 @@ def collect_all(
             out.append(root._finish(frames[at : at + n]))
             at += n
         else:
-            out.append(frames[at])
+            out.append(root._finisher()(frames[at]) if isinstance(root, LazyFrame) else frames[at])
             at += 1
     return out
 

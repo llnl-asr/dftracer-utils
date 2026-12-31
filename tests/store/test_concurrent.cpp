@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
@@ -312,6 +313,7 @@ TEST_CASE("a batch appears whole or not at all in a snapshot taken mid-write") {
     std::atomic<int> next_batch{0};
     std::atomic<int> running{THREADS};
     std::atomic<bool> failed{false};
+    std::atomic<bool> can_end{false};
     dstd::Vector<dstd::Thread> workers;
     workers.reserve(THREADS);
     for (int t = 0; t < THREADS; ++t) {
@@ -319,6 +321,11 @@ TEST_CASE("a batch appears whole or not at all in a snapshot taken mid-write") {
             for (;;) {
                 const int batch = next_batch.fetch_add(1);
                 if (batch >= THREADS * BATCHES) break;
+                if (batch == THREADS * BATCHES / 2 &&
+                    !flush_writer(*writer).has_value())
+                    failed = true;
+                // The last batch comes after a copy that shows an earlier one.
+                if (batch == THREADS * BATCHES - 1) can_end.wait(false);
                 Batch entries = writer->batch(space, scope, 0);
                 for (int k = 0; k < KEYS; ++k) {
                     const dstd::String key =
@@ -334,8 +341,15 @@ TEST_CASE("a batch appears whole or not at all in a snapshot taken mid-write") {
         });
     }
 
-    std::size_t ready_samples = 0;
-    std::size_t visible_samples = 0;
+    const auto let_end = [&] {
+        can_end = true;
+        can_end.notify_all();
+    };
+    // A failed check leaves here, and the threads are joined then.
+    const dstd::ScopeExit end_workers(let_end);
+    constexpr std::chrono::seconds LIMIT{60};
+    bool has_seen_batch = false;
+    bool was_in_time = true;
     const auto sample = [&] {
         const dstd::Path copy =
             copy_out(dstd::String(writer->path()), copies, file_name);
@@ -348,7 +362,6 @@ TEST_CASE("a batch appears whole or not at all in a snapshot taken mid-write") {
             snapshot->state(spec, scope) != ScopeState::Ready) {
             return;
         }
-        ++ready_samples;
         auto cursor = snapshot->scan_all(spec, {}, {});
         dstd::Map<int, std::size_t> per_batch;
         while (!cursor.at_end()) {
@@ -363,16 +376,21 @@ TEST_CASE("a batch appears whole or not at all in a snapshot taken mid-write") {
         for (const auto& entry : per_batch) {
             REQUIRE(entry.second == static_cast<std::size_t>(KEYS));
         }
-        visible_samples += per_batch.empty() ? 0 : 1;
+        has_seen_batch |= !per_batch.empty();
     };
-    while (running.load() > 0) sample();
-    REQUIRE(flush_writer(*writer).has_value());
+    const auto start = dstd::steady_now();
+    while (running.load() > 0) {
+        sample();
+        if (can_end.load()) continue;
+        was_in_time = dstd::steady_now() - start < LIMIT;
+        if (!has_seen_batch && !failed.load() && was_in_time) continue;
+        let_end();
+    }
     for (int i = 0; i < 3; ++i) sample();
 
     for (dstd::Thread& worker : workers) worker.join();
     REQUIRE_FALSE(failed.load());
-    CHECK(ready_samples > 0);
-    CHECK(visible_samples > 0);
+    REQUIRE(was_in_time);
 
     auto closed = close_writer(*writer);
     REQUIRE(closed.has_value());

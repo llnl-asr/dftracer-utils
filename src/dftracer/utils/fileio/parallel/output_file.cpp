@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
-#include <dftracer/utils/dstd/os.h>
+#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/fileio/parallel/output_file.h>
-#include <sys/stat.h>
 
 #include <utility>
 
@@ -9,9 +8,7 @@ namespace dftracer::utils::fileio::parallel {
 
 OutputFile make_output_file(dstd::Path path, int fd) {
     OutputFile out;
-    struct stat info{};
-    if (::fstat(fd, &info) == 0)
-        out.stat = dstd::internal::make_file_stat(info);
+    if (auto stat = dstd::File::stat_of(fd)) out.stat = *stat;
     out.real_path = dstd::fs::canonical(path).value_or(path);
     out.path = std::move(path);
     return out;

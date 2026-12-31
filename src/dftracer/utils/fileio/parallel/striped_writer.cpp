@@ -7,7 +7,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/parallel/parallel_writer.h>
-#include <dftracer/utils/fileio/parallel/pwrite_fully.h>
+#include <dftracer/utils/fileio/parallel/write_fully.h>
 #include <dftracer/utils/runtime/io/io.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -56,9 +56,7 @@ class StripedWriter final : public ParallelWriter {
         if (worker_idx < per_worker_layout_.size()) {
             per_worker_layout_[worker_idx].push_back({base, data.size()});
         }
-        const int rc = co_await pwrite_fully(
-            fd_, reinterpret_cast<const std::uint8_t*>(data.data()),
-            data.size(), static_cast<off_t>(base));
+        const int rc = co_await write_fully(fd_, data, base);
         if (rc != 0)
             DFTRACER_UTILS_LOG_ERROR("pwrite failed on {} at offset {}",
                                      output_->path.str(),
@@ -116,9 +114,7 @@ class StripedWriter final : public ParallelWriter {
         if (data.size() == 0) co_return 0;
         const auto base =
             offset_.fetch_add(data.size(), std::memory_order_relaxed);
-        const int rc = co_await pwrite_fully(
-            fd_, reinterpret_cast<const std::uint8_t*>(data.data()),
-            data.size(), static_cast<off_t>(base));
+        const int rc = co_await write_fully(fd_, data, base);
         if (rc != 0)
             DFTRACER_UTILS_LOG_ERROR("pwrite failed on {} at offset {}",
                                      output_->path.str(),

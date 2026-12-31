@@ -13,7 +13,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/long_lived_release.h>
 #include <dftracer/utils/fileio/parallel/parallel_writer.h>
-#include <dftracer/utils/fileio/parallel/pwrite_fully.h>
+#include <dftracer/utils/fileio/parallel/write_fully.h>
 #include <dftracer/utils/runtime/io/io.h>
 #include <fcntl.h>
 
@@ -303,8 +303,9 @@ struct PaddedStripedImpl {
 
     coro::CoroTask<int> pwrite_bytes(const std::uint8_t* bytes,
                                      std::size_t size, off_t offset) {
-        const int rc =
-            co_await pwrite_fully(file.native_handle(), bytes, size, offset);
+        const dstd::ByteView data(bytes, size);
+        const int rc = co_await write_fully(file.native_handle(), data,
+                                            static_cast<std::uint64_t>(offset));
         if (rc != 0) {
             DFTRACER_UTILS_LOG_ERROR("pwrite failed on {} at offset {}",
                                      output->path.str(),

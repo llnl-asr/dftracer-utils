@@ -61,6 +61,20 @@ if FEW_CASES:
     MODES, ALL = ("eager", "collect(4096)"), ("int64", "nullable", "long")
 
 
+def _cases(kinds, one_row):
+    """Each kind in each mode. Blocks of one row take most of the time, so a
+    quick run gives them to the kinds of `one_row` only."""
+    return [
+        (kind, mode)
+        for kind in kinds
+        for mode in MODES
+        if not QUICK or mode != "collect(1)" or kind in one_row
+    ]
+
+
+CASES = _cases(ALL, ("int64", "view", "nullable"))
+
+
 def _keys(kind: str, ids: np.ndarray) -> pa.Array:
     """The keys of group ids `ids` as `kind`, one distinct key a distinct id."""
     if kind in INTS:
@@ -279,6 +293,7 @@ WIDTHS = (12, 13, 16, 17)
 LAYOUTS = ("string", "view", "binary", "binary_view")
 if FEW_CASES:
     WIDTHS, LAYOUTS = (16, 17), ("string",)
+TEXTS = tuple(f"{layout}:{width}" for layout in LAYOUTS for width in WIDTHS)
 
 
 def _check_route(route: str, kind: str, mode: str) -> None:
@@ -294,33 +309,27 @@ def _check_route(route: str, kind: str, mode: str) -> None:
     _check_nans(_run(frame, mode, NAN_SPECS, where=where), nans)
 
 
-@pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("kind", ALL)
+@pytest.mark.parametrize(("kind", "mode"), CASES)
 def test_groups_past_the_lane_cut_match_a_plain_fold(kind, mode):
     _check_route("lanes", kind, mode)
 
 
-@pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("kind", ALL)
+@pytest.mark.parametrize(("kind", "mode"), CASES)
 def test_a_hot_prefix_before_a_tail_of_new_keys_matches_a_plain_fold(kind, mode):
     _check_route("prefix", kind, mode)
 
 
-@pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("width", WIDTHS)
-@pytest.mark.parametrize("layout", LAYOUTS)
-def test_text_keys_at_the_packed_bound_match_a_plain_fold(layout, width, mode):
-    _check_route("text", f"{layout}:{width}", mode)
+@pytest.mark.parametrize(("text", "mode"), _cases(TEXTS, ("string:16", "string:17")))
+def test_text_keys_at_the_packed_bound_match_a_plain_fold(text, mode):
+    _check_route("text", text, mode)
 
 
-@pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("kind", ALL)
+@pytest.mark.parametrize(("kind", "mode"), CASES)
 def test_a_compare_filter_into_a_group_sum_matches_a_plain_fold(kind, mode):
     _check_route("filter", kind, mode)
 
 
-@pytest.mark.parametrize("mode", MODES)
-@pytest.mark.parametrize("kind", ALL)
+@pytest.mark.parametrize(("kind", "mode"), CASES)
 def test_keys_new_in_each_block_match_a_plain_fold(kind, mode):
     _check_route("blocks", kind, mode)
 
@@ -376,41 +385,40 @@ def test_a_float_sum_over_many_dense_groups_matches_a_plain_fold(kind, mode):
 # quick run repeats them on the short frame only.
 POOL_MODES = tuple(m for m in MODES if not (QUICK and m == "collect(1)"))
 
-_ALL_ROUTES = """
+
+def _check_whole_route(route: str) -> None:
+    if route == "sums":
+        for kind in BLOCKED:
+            for mode in BLOCKED_MODES:
+                _check_blocked(kind, mode)
+        return
+    kinds = TEXTS if route == "text" else ALL
+    modes = ("collect(1)",) if route.startswith("short") else POOL_MODES
+    for kind in kinds:
+        for mode in modes:
+            _check_route(route, kind, mode)
+
+
+_CHILD = """
 import sys
 sys.path.insert(0, {here!r})
 import test_group_route_cuts as t
-cases = [(r, k) for r in ("lanes", "prefix", "filter", "blocks") for k in t.ALL]
-cases += [("text", f"{{a}}:{{w}}") for a in t.LAYOUTS for w in t.WIDTHS]
-for route, kind in cases:
-    for mode in t.POOL_MODES:
-        t._check_route(route, kind, mode)
-for route in ("short", "short filter"):
-    for kind in t.ALL:
-        t._check_route(route, kind, "collect(1)")
-for kind in t.BLOCKED:
-    for mode in t.BLOCKED_MODES:
-        t._check_blocked(kind, mode)
-print("ROUTES_OK", len(cases))
+t._check_whole_route({route!r})
+print("ROUTE_OK")
 """
 
 
 @pytest.mark.skipif(UNDER_VALGRIND, reason="Valgrind runs cap a pool at 2 threads")
-def test_every_route_matches_a_plain_fold_on_each_pool_size():
+@pytest.mark.parametrize("threads", ["1", "2", "8"])
+@pytest.mark.parametrize("route", [*IDS, "text", "sums"])
+def test_every_route_matches_a_plain_fold_on_each_pool_size(route, threads):
     # The routes size their partitions and windows from the pool's threads.
-    # The pools run side by side, one process each.
     here = os.path.dirname(os.path.abspath(__file__))
-    runs = {
-        threads: subprocess.Popen(
-            [sys.executable, "-c", _ALL_ROUTES.format(here=here)],
-            env=dict(os.environ, DFTRACER_UTILS_THREADS=threads),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        for threads in ("1", "2", "8")
-    }
-    for threads, run in runs.items():
-        out, err = run.communicate()
-        assert run.returncode == 0, (threads, err[-2000:])
-        assert out.strip().splitlines()[-1].startswith("ROUTES_OK"), threads
+    run = subprocess.run(
+        [sys.executable, "-c", _CHILD.format(here=here, route=route)],
+        env=dict(os.environ, DFTRACER_UTILS_THREADS=threads),
+        capture_output=True,
+        text=True,
+    )
+    assert run.returncode == 0, run.stderr[-2000:]
+    assert run.stdout.endswith("ROUTE_OK\n")

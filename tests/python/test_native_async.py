@@ -389,12 +389,9 @@ class TestHandleCycles:
         # A collection of a large process can take longer than the task.
         gc.collect()
         gc.freeze()
-        try:
-            ref = _pending_cycle(called)
-            gc.collect()
-            gc.collect()
-        finally:
-            gc.unfreeze()
+        ref = _pending_cycle(called)
+        gc.collect()
+        gc.collect()
         holder = ref()
         assert holder is not None
         assert not holder.handle.done()

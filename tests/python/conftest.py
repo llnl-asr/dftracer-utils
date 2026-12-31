@@ -2,6 +2,7 @@
 """Pytest configuration for dftracer-utils tests."""
 
 import functools
+import gc
 import os
 import re
 import subprocess
@@ -119,3 +120,10 @@ def pytest_collection_modifyitems(config, items):
     if deselected:
         config.hook.pytest_deselected(items=deselected)
         items[:] = selected
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_finish():
+    # A test that collects garbage would walk every collected test, too.
+    gc.collect()
+    gc.freeze()

@@ -5,12 +5,15 @@
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/scoped_fd.h>
 #include <dftracer/utils/dstd/span.h>
+#include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/fileio/parallel/merge.h>
 #include <dftracer/utils/fileio/parallel/output_file.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
 #include <fileio/parallel/writer_support.h>
 #include <small_files.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <cstdio>
 
@@ -30,6 +33,13 @@ namespace {
 
 void cleanup(dstd::Span<const dstd::Path> paths) {
     for (const auto& p : paths) std::remove(p.c_str());
+}
+
+dstd::String read_pipe(const dstd::ScopedFd& reader) {
+    char text[64];
+    const ssize_t got = ::read(reader.get(), text, sizeof(text));
+    return got < 0 ? dstd::String()
+                   : dstd::String(text, static_cast<std::size_t>(got));
 }
 
 }  // namespace
@@ -137,6 +147,64 @@ TEST_CASE("merge_shards - joins the shards in order") {
     }
     cleanup(paths);
     std::remove(base.c_str());
+}
+
+TEST_CASE("shards and a merge can go to a pipe") {
+    const dstd::Path base = tmp_path("test_pipe");
+    const auto shard = dftu_utils_test::with_suffix(base, ".shard_0");
+    const auto pipe = dftu_utils_test::with_suffix(base, ".pipe");
+    REQUIRE(::mkfifo(pipe.c_str(), 0600) == 0);
+    // The open for writing does not wait while this end is there.
+    const dstd::ScopedFd reader(::open(pipe.c_str(), O_RDWR | O_NONBLOCK));
+    REQUIRE(reader.valid());
+    SUBCASE("a shard") {
+        REQUIRE(dstd::fs::create_symlink(pipe, shard));
+        const Write writes[] = {header(sv("HDR")), chunk(0, sv("one")),
+                                footer(sv("END"))};
+        CHECK(run_writes(make_sharded_writer, base, {.workers = 1}, writes,
+                         "pipe") == 0);
+        CHECK(read_pipe(reader) == "HDRoneEND");
+    }
+    SUBCASE("a merge") {
+        REQUIRE(dstd::fs::write_file(shard, "one"));
+        const auto second = dftu_utils_test::with_suffix(base, ".shard_1");
+        REQUIRE(dstd::fs::write_file(second, "two"));
+        Runtime rt(2);
+        CHECK(
+            dftu_utils_test::ok(
+                rt.submit(merge_shards(pipe.c_str(), {shard, second})).get()) ==
+            0);
+        CHECK(read_pipe(reader) == "onetwo");
+    }
+    dstd::fs::remove(shard).discard();
+    dstd::fs::remove(pipe).discard();
+}
+
+TEST_CASE("merge_shards - reads a shard that is a pipe") {
+    const dftu_utils_test::ScopedTestDir dir("merge_pipe");
+    const dstd::Path pipe = dir.path() / "pipe";
+    const dstd::Path target = dir.path() / "whole";
+    REQUIRE(::mkfifo(pipe.c_str(), 0600) == 0);
+    ssize_t written = -1;
+    dstd::Thread writer([&] {
+        // Fails until the merge has the other end open.
+        for (int tries = 0; tries < 10000; ++tries) {
+            const dstd::ScopedFd end(
+                ::open(pipe.c_str(), O_WRONLY | O_NONBLOCK));
+            if (end.valid()) {
+                written = ::write(end.get(), "piped", 5);
+                return;
+            }
+            ::usleep(1000);
+        }
+    });
+    Runtime rt(2);
+    const int merged = dftu_utils_test::ok(
+        rt.submit(merge_shards(target.c_str(), {pipe})).get());
+    writer.join();
+    CHECK(merged == 0);
+    CHECK(written == 5);
+    CHECK(dftu_utils_test::ok(dstd::fs::read_file(target)) == "piped");
 }
 
 TEST_CASE("cleanup keeps a file with the same inode on another device") {

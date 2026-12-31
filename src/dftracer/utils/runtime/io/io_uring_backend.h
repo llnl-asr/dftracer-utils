@@ -3,16 +3,16 @@
 #define DFTRACER_UTILS_RUNTIME_IO_IO_URING_BACKEND_H
 #ifdef DFTRACER_UTILS_HAVE_IO_URING
 
-#include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/scoped_fd.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/runtime/io/io_uring_wrapper.h>
+#include <dftracer/utils/runtime/io/op_queue.h>
 #include <dftracer/utils/runtime/io/thread_pool_file_ops.h>
+#include <dftracer/utils/runtime/io/worker_slots.h>
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <mutex>
 
 namespace dftracer::utils::runtime::io {
 
@@ -100,7 +100,6 @@ class IoUringBackend : public ThreadPoolFileOps {
 
     void ring_loop() noexcept;
     void wake() noexcept;
-    void take_incoming() noexcept;
     void fill_ring() noexcept;
     std::size_t reap() noexcept;
     void fail(IoOp& op, std::int64_t result) noexcept;
@@ -128,8 +127,7 @@ class IoUringBackend : public ThreadPoolFileOps {
     // One for each SQE, because the kernel reads the header of a Sendv when it
     // takes the request.
     struct msghdr send_headers_[RING_ENTRIES];
-    IoOp* backlog_head_ = nullptr;
-    IoOp* backlog_tail_ = nullptr;
+    OpQueue backlog_;
     IoOp* waiting_head_ = nullptr;
     unsigned in_ring_ = 0;
     bool wake_armed_ = false;
@@ -137,18 +135,14 @@ class IoUringBackend : public ThreadPoolFileOps {
 
     dstd::Thread thread_;
     dstd::ScopedFd wake_fd_;
-    std::atomic<IoOp*> incoming_{nullptr};
+    IncomingOps incoming_;
     std::atomic<std::size_t> in_flight_{0};
     std::atomic<bool> parked_{false};
     std::atomic<bool> cancelling_{false};
     std::atomic<bool> cancel_requested_{false};
     std::atomic<bool> stopping_{false};
 
-    // Grows only, until stop(). A retired worker's ring is reused, so thieves
-    // never read freed memory.
-    std::mutex worker_rings_mutex_;
-    dstd::UniquePtr<WorkerRing> worker_rings_owned_;
-    std::atomic<WorkerRing*> worker_rings_{nullptr};
+    WorkerSlots<WorkerRing> worker_rings_;
 };
 
 }  // namespace dftracer::utils::runtime::io

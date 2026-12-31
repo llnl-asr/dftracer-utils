@@ -301,6 +301,8 @@ dstd/test_file: punch_hole zeroes the range and keeps the file size
 dstd/test_file: stat of an open file matches the path stat
 dstd/test_file: temporary storage and buffered positional IO
 dstd/test_file: vectored writes cross the batch limit and keep file size on allocation
+fileio/parallel/test_sharded_writer: merge_shards - reads a shard that is a pipe
+fileio/parallel/test_sharded_writer: shards and a merge can go to a pipe
 fileio/test_gzip_line_writer: a merge that fails keeps a pipe or a link and removes a file
 fileio/test_gzip_line_writer: a write follows its directory to another name
 fileio/test_gzip_line_writer: a write that fails keeps a pipe or a link and removes a file

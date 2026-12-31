@@ -1,18 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/common/filesystem_info.h>
+#include <dftracer/utils/common/filesystem_info_internal.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/vector.h>
-#include <sys/stat.h>
-
-#ifdef __linux__
-#include <sys/vfs.h>
-#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || \
-    defined(__NetBSD__)
-#include <sys/mount.h>
-#include <sys/param.h>
-#endif
 
 #ifdef DFTRACER_UTILS_HAVE_LUSTREAPI
 #include <lustre/lustreapi.h>
@@ -23,41 +15,13 @@
 
 namespace dftracer::utils::common {
 
-namespace {
-
-#ifdef __linux__
-// From linux/magic.h; inlined to avoid a hard kernel-header dep.
-constexpr unsigned long TMPFS_MAGIC = 0x01021994;
-constexpr unsigned long RAMFS_MAGIC = 0x858458f6;
-constexpr unsigned long NFS_MAGIC = 0x6969;
-constexpr unsigned long LUSTRE_MAGIC = 0x0BD00BD0;
-constexpr unsigned long GPFS_MAGIC = 0x47504653;  // "GPFS"
-constexpr unsigned long BEEGFS_MAGIC = 0x19830326;
-
-FilesystemKind classify_magic(unsigned long magic) noexcept {
-    switch (magic) {
-        case TMPFS_MAGIC:
-        case RAMFS_MAGIC:
-            return FilesystemKind::Tmpfs;
-        case NFS_MAGIC:
-            return FilesystemKind::Nfs;
-        case LUSTRE_MAGIC:
-            return FilesystemKind::Lustre;
-        case GPFS_MAGIC:
-            return FilesystemKind::Gpfs;
-        case BEEGFS_MAGIC:
-            return FilesystemKind::Beegfs;
-        default:
-            return FilesystemKind::Local;
-    }
-}
-#endif
+namespace detail {
 
 // Classify a mount-table filesystem type name. Recognized disk filesystems map
 // to LOCAL, tmpfs/ramfs to TMPFS, known network stores to their kind, and
 // pseudo/kernel filesystems (proc, sysfs, ...) to UNKNOWN so they are never
 // mistaken for usable local storage.
-FilesystemKind classify_fstype_name(dstd::StringView name) noexcept {
+FilesystemKind kind_of_name(dstd::StringView name) noexcept {
     if (name == "tmpfs" || name == "ramfs") return FilesystemKind::Tmpfs;
     if (name == "nfs" || name == "nfs4") return FilesystemKind::Nfs;
     if (name == "lustre") return FilesystemKind::Lustre;
@@ -72,7 +36,12 @@ FilesystemKind classify_fstype_name(dstd::StringView name) noexcept {
     return FilesystemKind::Unknown;
 }
 
-// The path, or the nearest folder above it that exists.
+}  // namespace detail
+
+namespace {
+
+// The path, or the nearest folder above it that exists. On a drive or a server
+// that is not there not even the root exists, so it gives the path itself.
 dstd::Path probe_path(dstd::PathView path) noexcept {
     dstd::PathView current = path;
     while (!current.empty()) {
@@ -82,7 +51,7 @@ dstd::Path probe_path(dstd::PathView path) noexcept {
         if (parent.str() == current.str()) break;
         current = parent;
     }
-    return dstd::Path(".");
+    return path.root().empty() ? dstd::Path(".") : dstd::Path(path);
 }
 
 bool same_device(dstd::PathView a, dstd::PathView b) noexcept {
@@ -93,7 +62,7 @@ bool same_device(dstd::PathView a, dstd::PathView b) noexcept {
 }
 
 // Decode /proc/mounts octal escapes (e.g. "\040" for space).
-[[maybe_unused]] dstd::String unescape_mount_field(dstd::StringView in) {
+dstd::String unescape_mount_field(dstd::StringView in) {
     dstd::String out;
     out.reserve(in.size());
     for (std::size_t i = 0; i < in.size(); ++i) {
@@ -138,9 +107,14 @@ bool has_option(dstd::StringView options, dstd::StringView wanted) noexcept {
 }
 
 bool is_below(dstd::StringView path, dstd::StringView mountpoint) noexcept {
-    if (mountpoint == "/") return path.starts_with('/');
+    const auto is_separator = [](char c) {
+        return c == '/' || c == dstd::PATH_SEPARATOR;
+    };
+    // The root of a file system ends with a separator of its own.
     return path.starts_with(mountpoint) &&
-           (path.size() == mountpoint.size() || path[mountpoint.size()] == '/');
+           (path.size() == mountpoint.size() ||
+            (!mountpoint.empty() && is_separator(mountpoint.back())) ||
+            is_separator(path[mountpoint.size()]));
 }
 
 }  // namespace
@@ -159,7 +133,7 @@ dstd::Vector<MountInfo> parse_mount_table(dstd::StringView text) {
         const dstd::StringView options = next_field(line);
         if (spec.empty() || mountpoint.empty() || fstype.empty()) continue;
         mounts.push_back({dstd::Path(unescape_mount_field(mountpoint)),
-                          classify_fstype_name(fstype), dstd::String(options)});
+                          detail::kind_of_name(fstype), dstd::String(options)});
     }
     return mounts;
 }
@@ -191,6 +165,7 @@ bool has_cluster_flock(dstd::PathView path,
                     options.find("local_lock") == dstd::StringView::npos);
         case FilesystemKind::Gpfs:
         case FilesystemKind::Beegfs:
+        case FilesystemKind::NetworkShare:
         case FilesystemKind::Unknown:
             return false;
     }
@@ -207,22 +182,7 @@ bool has_cluster_flock(dstd::PathView path) {
 }
 
 FilesystemKind filesystem_kind(dstd::PathView path) noexcept {
-    [[maybe_unused]] const dstd::Path target = probe_path(path);
-#if defined(__linux__)
-    struct statfs st{};
-    if (::statfs(target.c_str(), &st) != 0) return FilesystemKind::Unknown;
-    return classify_magic(static_cast<unsigned long>(st.f_type));
-#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || \
-    defined(__NetBSD__)
-    struct statfs st{};
-    if (::statfs(target.c_str(), &st) != 0) return FilesystemKind::Unknown;
-    return classify_fstype_name(st.f_fstypename);
-#elif defined(__EMSCRIPTEN__)
-    // Its files belong to this one process, on whatever disk.
-    return FilesystemKind::Local;
-#else
-    return FilesystemKind::Unknown;
-#endif
+    return detail::kind_of_existing(probe_path(path));
 }
 
 dstd::Path find_mountpoint(dstd::PathView path) noexcept {
@@ -239,25 +199,6 @@ dstd::Path find_mountpoint(dstd::PathView path) noexcept {
         cur = parent_path;
     }
     return cur;
-}
-
-dstd::Vector<MountInfo> list_mounts() noexcept {
-    dstd::Vector<MountInfo> mounts;
-#if defined(__linux__)
-    const auto table = dstd::fs::read_file(dstd::PathView("/proc/mounts"));
-    if (table) mounts = parse_mount_table(*table);
-#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || \
-    defined(__NetBSD__)
-    struct statfs* buf = nullptr;
-    const int n = ::getmntinfo(&buf, MNT_NOWAIT);
-    for (int i = 0; i < n; ++i)
-        mounts.push_back({dstd::Path(buf[i].f_mntonname),
-                          classify_fstype_name(buf[i].f_fstypename),
-                          dstd::String()});
-#elif defined(__EMSCRIPTEN__)
-    mounts.push_back({dstd::Path("/"), FilesystemKind::Local, dstd::String()});
-#endif
-    return mounts;
 }
 
 StripeInfo lustre_stripe([[maybe_unused]] dstd::PathView path) noexcept {

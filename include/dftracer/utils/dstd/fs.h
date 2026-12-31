@@ -107,7 +107,7 @@ Expected<void, Error> sync_directory(PathView path);
 /// resolves against the current directory. An empty path gives an empty path.
 Expected<Path, Error> weakly_canonical(PathView path);
 /// TMPDIR when it is set and not empty, else /tmp, or the folder that Windows
-/// gives. Names an existing directory.
+/// gives. Does not check that it exists.
 Path temp_directory();
 /// getcwd, so the result names an existing directory. A path longer than
 /// PATH_MAX is an error.

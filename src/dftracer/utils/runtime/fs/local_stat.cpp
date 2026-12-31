@@ -4,6 +4,7 @@
 #include <dftracer/utils/runtime/fs/fs.h>
 #include <dftracer/utils/runtime/fs/local_stat.h>
 #include <dftracer/utils/runtime/io/ops.h>
+#include <dftracer/utils/runtime/io/ops_posix.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>

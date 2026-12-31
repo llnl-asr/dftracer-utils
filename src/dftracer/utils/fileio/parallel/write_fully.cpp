@@ -16,7 +16,7 @@ coro::CoroTask<int> write_fully(dstd::NativeHandle file, dstd::ByteView data,
                            ? runtime::io::pwrite(file, left.data(), left.size(),
                                                  *offset + done)
                            : runtime::io::write(file, left.data(), left.size());
-        const ssize_t n = co_await writing;
+        const std::int64_t n = co_await writing;
         if (n == -EINTR) continue;
         if (n <= 0) co_return n < 0 ? static_cast<int>(n) : -EIO;
         done += static_cast<std::size_t>(n);

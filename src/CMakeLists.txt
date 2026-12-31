@@ -2240,6 +2240,12 @@ foreach(variant objects shared static)
     # the shared half only ever failed on Linux.
     if(APPLE)
       set(host_ops_anchor "LINKER:-u,_dftu_register_host_ops")
+    elseif(MSVC)
+      # The one library also serves programs of the lowest layers, and the
+      # initializer allocates before their main().
+      set(host_ops_anchor
+          "$<$<NOT:$<BOOL:$<TARGET_PROPERTY:DFTRACER_UTILS_NO_HOST_OPS>>>:LINKER:/INCLUDE:dftu_register_host_ops>"
+      )
     elseif(EMSCRIPTEN)
       # emcc takes a bare -u as an input file.
       set(host_ops_anchor "LINKER:--undefined=dftu_register_host_ops")

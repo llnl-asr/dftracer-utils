@@ -23,6 +23,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/os_thread.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/runtime/scheduler/task_executor.h>
 #include <dftracer/utils/runtime/scheduler/thread_pool_executor.h>
@@ -31,7 +32,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
-#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -263,10 +263,18 @@ std::mutex& default_mtx() {
     static dstd::NoDestructor<std::mutex> mtx;
     return *mtx;
 }
-dstd::SharedPtr<Runtime> g_default_runtime;
+// Never destroyed: stop_at_exit() stops it, and an exit that skips the exit
+// hooks on Windows ends the workers before the static destructors.
+dstd::SharedPtr<Runtime>& process_runtime() {
+    static dstd::NoDestructor<dstd::SharedPtr<Runtime>> runtime;
+    return *runtime;
+}
 // The process runtime from the start of its stop at exit to its end. Only a
 // task that runs on it sees it.
-dstd::SharedPtr<Runtime> g_stopping_runtime;
+dstd::SharedPtr<Runtime>& stopping_runtime() {
+    static dstd::NoDestructor<dstd::SharedPtr<Runtime>> runtime;
+    return *runtime;
+}
 // What a thread gets that goes on after the stop at exit. Never freed, as such
 // a thread can hold the reference of default_runtime().
 dstd::SharedPtr<Runtime>& stopped_runtime() {
@@ -291,7 +299,7 @@ DFTRACER_UTILS_NO_THREAD_SAFETY_ANALYSIS void drop_inherited_default() {
     // Parked in static storage and never destroyed. Allocates nothing: the
     // heap's own child handlers can still have to run.
     using Held = dstd::SharedPtr<Runtime>;
-    Held* const held[] = {&g_default_runtime, &g_stopping_runtime,
+    Held* const held[] = {&process_runtime(), &stopping_runtime(),
                           &stopped_runtime()};
     alignas(Held) static std::byte inherited[std::size(held)][sizeof(Held)];
     for (std::size_t i = 0; i < std::size(held); ++i)
@@ -336,21 +344,22 @@ ExecutorConfig config_of(const RuntimeSettings& settings) {
 
 void Runtime::become_process_runtime() {
     process_runtime_ = true;
-    [[maybe_unused]] static const bool hooked =
-        (dstd::add_shutdown_hook(dstd::ShutdownStage::StopRuntime,
-                                 &Runtime::stop_at_exit),
-         true);
+    // Refused once the hooks run, such as in the child of a later fork.
+    if (!dstd::add_shutdown_hook(dstd::ShutdownStage::StopRuntime,
+                                 &Runtime::stop_at_exit) &&
+        !memory::detail::at_process_exit([] { Runtime::stop_at_exit(); }))
+        dstd::fatal("runtime: cannot register at exit");
 }
 
 void Runtime::stop_at_exit() noexcept {
     dstd::SharedPtr<Runtime> rt;
     {
         std::lock_guard<std::mutex> lock(default_mtx());
-        rt = std::move(g_default_runtime);
-        g_default_runtime = nullptr;
-        g_stopping_runtime = rt;
+        rt = std::move(process_runtime());
+        process_runtime() = nullptr;
+        stopping_runtime() = rt;
         // The exit check counts the runtime, so under the check it is freed.
-        if (!memory::detail::exit_check_enabled()) stopped_runtime() = rt;
+        if (rt && !memory::detail::exit_check_enabled()) stopped_runtime() = rt;
         g_process_exit.store(ProcessExit::Stopped, std::memory_order_release);
     }
     // Shutdown stops the runtime before the memory exit check reads the
@@ -358,7 +367,7 @@ void Runtime::stop_at_exit() noexcept {
     if (rt) {
         rt->stop();
         std::lock_guard<std::mutex> lock(default_mtx());
-        g_stopping_runtime = nullptr;
+        stopping_runtime() = nullptr;
     }
 }
 
@@ -368,10 +377,10 @@ namespace {
 // A task of the runtime that stops at exit stays on it: nothing would stop a
 // second one.
 const dstd::SharedPtr<Runtime>& current_default() {
-    if (g_stopping_runtime &&
-        coro::Executor::current() == g_stopping_runtime->executor())
-        return g_stopping_runtime;
-    return g_default_runtime;
+    if (stopping_runtime() &&
+        coro::Executor::current() == stopping_runtime()->executor())
+        return stopping_runtime();
+    return process_runtime();
 }
 
 }  // namespace
@@ -402,9 +411,9 @@ dstd::SharedPtr<Runtime> default_runtime_shared() {
     if (const auto& known = current_default()) return known;
     if (g_process_exit.load(std::memory_order_acquire) == ProcessExit::Stopped)
         return Runtime::after_exit();
-    g_default_runtime = dstd::make_shared<Runtime>(config_of({}));
-    g_default_runtime->become_process_runtime();
-    return g_default_runtime;
+    process_runtime() = dstd::make_shared<Runtime>(config_of({}));
+    process_runtime()->become_process_runtime();
+    return process_runtime();
 }
 
 Runtime& default_runtime() { return *default_runtime_shared(); }
@@ -432,13 +441,13 @@ Runtime& configure_default_runtime(const RuntimeSettings& settings) {
     std::lock_guard<std::mutex> lock(default_mtx());
     if (g_process_exit.load(std::memory_order_acquire) == ProcessExit::Stopped)
         return *Runtime::after_exit();
-    if (!g_default_runtime) {
-        g_default_runtime = dstd::make_shared<Runtime>(config_of(settings));
-        g_default_runtime->become_process_runtime();
-        return *g_default_runtime;
+    if (!process_runtime()) {
+        process_runtime() = dstd::make_shared<Runtime>(config_of(settings));
+        process_runtime()->become_process_runtime();
+        return *process_runtime();
     }
-    g_default_runtime->configure(settings);
-    return *g_default_runtime;
+    process_runtime()->configure(settings);
+    return *process_runtime();
 }
 
 dstd::SharedPtr<Runtime> peek_default_runtime() {

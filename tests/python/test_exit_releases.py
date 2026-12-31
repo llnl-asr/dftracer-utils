@@ -253,3 +253,32 @@ def test_a_child_forked_while_a_callback_runs_exits():
     )
     assert done.returncode == 0, done.stderr
     assert done.stdout.split() == ["0", "2"]
+
+
+_END_DURING_CALLBACK = """
+import os
+import threading
+from dftracer.utils import DataFrame
+
+entered = threading.Event()
+
+def build(plan):
+    entered.set()
+    threading.Event().wait(60)
+    return plan
+
+stream = DataFrame({"a": [1, 2]}).lazy()._later("wait", build).stream()
+assert entered.wait(60)
+os._exit(3)
+"""
+
+
+def test_an_exit_with_no_cleanup_does_not_wait_for_a_running_task():
+    # Windows ends the threads and then runs the static destructors of a DLL.
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", _END_DURING_CALLBACK],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert done.returncode == 3, done.stderr

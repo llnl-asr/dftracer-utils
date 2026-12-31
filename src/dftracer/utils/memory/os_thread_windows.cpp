@@ -91,6 +91,13 @@ bool others_were_ended() noexcept {
     return g_is_shutdown != nullptr && g_is_shutdown() != 0;
 }
 
+// Once ExitProcess() has begun, the system keeps its status over that of a
+// second one.
+void end_process(int status) noexcept {
+    (void)::TerminateProcess(::GetCurrentProcess(), static_cast<UINT>(status));
+    ::_Exit(status);
+}
+
 void yield_thread() noexcept {
     if (others_were_ended()) {
         if (exit_check_enabled())

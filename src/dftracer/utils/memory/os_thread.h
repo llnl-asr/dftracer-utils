@@ -62,6 +62,10 @@ bool others_were_ended() noexcept;
 constexpr bool others_were_ended() noexcept { return false; }
 #endif
 
+/// Ends the process now with @p status and runs nothing else, also where its
+/// end has begun with another status.
+[[noreturn]] void end_process(int status) noexcept;
+
 /// Gives the processor to a thread that the caller waits for. When
 /// others_were_ended() it does not return: the process ends with its status.
 void yield_thread() noexcept;

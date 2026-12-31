@@ -993,7 +993,7 @@ void ManagerAccess::exit_check() noexcept {
                                             sizeof(text) - 1)});
     }
     if (debug_enabled()) report_sites(m, DEBUG_ALL_POOLS);
-    ::_Exit(constants::EXIT_CHECK_STATUS);
+    end_process(constants::EXIT_CHECK_STATUS);
 }
 
 void rearm_exit_check() noexcept {

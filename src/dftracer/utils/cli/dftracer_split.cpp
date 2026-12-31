@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/path_parts.h>
 #include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/span.h>
@@ -259,8 +260,8 @@ dstd::Result<dstd::Vector<dstd::Path>> collect_inputs(
     auto inside = [](dstd::PathView p, dstd::PathView root) {
         if (root.empty()) return false;
         const dstd::Path rel = dstd::relative(p, root);
-        const dstd::StringView text = rel.str();
-        return !text.empty() && text != ".." && !text.starts_with("../");
+        dstd::StringView text = rel.str();
+        return !text.empty() && dstd::internal::take_component(text) != "..";
     };
     for (const auto& entry : *matched) {
         if (inside(entry.path.view(), out_canonical.view()) ||

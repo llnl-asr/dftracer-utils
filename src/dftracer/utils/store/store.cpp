@@ -26,6 +26,7 @@
 #include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/path_parts.h>
 #include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/shutdown.h>
 #include <dftracer/utils/dstd/string.h>
@@ -1432,13 +1433,11 @@ dstd::Expected<dstd::Dir, dstd::Error> open_below(const dstd::Dir& top,
                                                   dstd::StringView rel) {
     auto at = dstd::Dir::open_handle(top.native_handle());
     if (!at) return at;
-    while (!rel.empty()) {
-        const std::size_t cut = rel.find('/');
-        auto next = at->open_dir_nofollow(rel.substr(0, cut));
+    for (dstd::StringView name = dstd::internal::take_component(rel);
+         !name.empty(); name = dstd::internal::take_component(rel)) {
+        auto next = at->open_dir_nofollow(name);
         if (!next) return next;
         *at = std::move(*next);
-        rel = cut == dstd::StringView::npos ? dstd::StringView()
-                                            : rel.substr(cut + 1);
     }
     return at;
 }
@@ -4536,9 +4535,7 @@ dstd::Expected<std::size_t, dstd::Error> internal::StoreAccess::adopt(
     const dstd::Path from_key = std::move(*from_resolved);
     const dstd::Path key = std::move(*to_resolved);
     // A destination inside the source would move with a retired source.
-    if (key.str().size() > from_key.str().size() &&
-        key.str().starts_with(from_key.str()) &&
-        key.str()[from_key.str().size()] == '/') {
+    if (!dstd::internal::part_below(key, from_key).empty()) {
         return dstd::Unexpected<dstd::Error>(
             dstd::Error::from_format<"store: cannot adopt {} into {} inside "
                                      "it">(dstd::Condition::InvalidArgument,

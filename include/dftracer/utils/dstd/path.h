@@ -14,8 +14,7 @@
 namespace dftracer::utils::dstd {
 
 /// Separator, root and component rules of one platform family. The host style
-/// is HOST_PATH_STYLE. dstd::fs is POSIX only, so the Windows rules are
-/// reachable through path_detail on any platform.
+/// is HOST_PATH_STYLE, and path_detail takes either one on any platform.
 enum class PathStyle : std::uint8_t { Posix, Windows };
 
 #if defined(_WIN32)

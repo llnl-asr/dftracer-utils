@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/path_list.h>
+#include <dftracer/utils/dstd/path_parts.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/detail/heap.h>
@@ -317,6 +318,8 @@ TEST_CASE("the Windows style rules run on any platform") {
     CHECK(dstd::normalize(dstd::PathView("\\\\srv\\share\\a\\..\\x"),
                           dstd::PathStyle::Windows)
               .str() == "\\\\srv\\share\\x");
+    CHECK(dstd::normalize(dstd::PathView("C:/a/b"), dstd::PathStyle::Windows)
+              .str() == "C:\\a\\b");
     CHECK(dstd::relative(dstd::PathView("C:\\a\\b"), dstd::PathView("C:/a"),
                          dstd::PathStyle::Windows)
               .str() == "b");
@@ -346,3 +349,35 @@ TEST_CASE("a list of paths splits as PATH does") {
 #endif
     CHECK(dstd::split_path_list("").empty());
 }
+
+TEST_CASE("the components of a path come one by one") {
+    dstd::StringView rest = "//a/b.c//d/";
+    CHECK(dstd::internal::take_component(rest) == "a");
+    CHECK(dstd::internal::take_component(rest) == "b.c");
+    CHECK(dstd::internal::take_component(rest) == "d");
+    CHECK(dstd::internal::take_component(rest).empty());
+}
+
+TEST_CASE("the part below a folder") {
+    using dstd::internal::part_below;
+    CHECK(part_below("/a/b/c", "/a") == "b/c");
+    CHECK(part_below("/a/b", "/a/") == "b");
+    CHECK(part_below("/a", "/") == "a");
+    CHECK(part_below("a/b", "a") == "b");
+    CHECK(part_below("/a", "/a").empty());
+    CHECK(part_below("/a/", "/a").empty());
+    CHECK(part_below("/ab/c", "/a").empty());
+    CHECK(part_below("/b/c", "/a").empty());
+    CHECK(part_below("/a/b", "").empty());
+}
+
+#ifdef _WIN32
+TEST_CASE("each separator of Windows cuts a path") {
+    dstd::StringView rest = "a\\b/c";
+    CHECK(dstd::internal::take_component(rest) == "a");
+    CHECK(dstd::internal::take_component(rest) == "b");
+    CHECK(rest == "/c");
+    CHECK(dstd::internal::part_below("C:\\x\\y", "C:\\x") == "y");
+    CHECK(dstd::internal::part_below("C:\\x", "C:\\") == "x");
+}
+#endif

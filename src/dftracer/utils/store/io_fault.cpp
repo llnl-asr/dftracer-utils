@@ -17,11 +17,12 @@ namespace {
 
 /// The recorder: one descriptor, one log, one lock, plus the counters of the
 /// counting mode. Both modes share one word, so a write or sync with neither on
-/// costs one relaxed load. Bits 0..31 are the recording descriptor plus one (0
-/// means none) and bit 63 is set while counting.
+/// costs one relaxed load. Bits 0..31 are the recording file plus one (0 means
+/// none; Windows handles too have only 32 significant bits) and bit 63 is set
+/// while counting.
 struct Recorder {
     static constexpr std::uint64_t COUNTING = std::uint64_t{1} << 63;
-    static constexpr std::uint64_t FD_MASK = 0xFFFFFFFFULL;
+    static constexpr std::uint64_t FILE_MASK = 0xFFFFFFFFULL;
 
     std::atomic<std::uint64_t> mode{0};
     std::atomic<std::uint64_t> writes[KINDS]{};
@@ -36,9 +37,14 @@ struct Recorder {
 /// so a recorder left over at exit must not free through it.
 Recorder& recorder() { return dstd::Singleton<Recorder>::get(); }
 
-bool records(std::uint64_t mode, int fd) {
-    return fd >= 0 &&
-           (mode & Recorder::FD_MASK) == static_cast<std::uint64_t>(fd) + 1U;
+std::uint64_t file_bits(dstd::NativeHandle file) {
+    if (file == dstd::INVALID_HANDLE) return 0;
+    return (static_cast<std::uint64_t>(file) + 1U) & Recorder::FILE_MASK;
+}
+
+bool records(std::uint64_t mode, dstd::NativeHandle file) {
+    const std::uint64_t bits = file_bits(file);
+    return bits != 0 && (mode & Recorder::FILE_MASK) == bits;
 }
 
 void count_write(Recorder& log, WriteKind kind, std::uint64_t length) {
@@ -54,15 +60,13 @@ void count_write(Recorder& log, WriteKind kind, std::uint64_t length) {
 
 }  // namespace
 
-void start(int fd) {
+void start(dstd::NativeHandle file) {
     Recorder& log = recorder();
     std::lock_guard<std::mutex> lock(log.mutex);
     log.events.clear();
     const std::uint64_t counting =
         log.mode.load(std::memory_order_relaxed) & Recorder::COUNTING;
-    const std::uint64_t recording =
-        fd < 0 ? 0 : static_cast<std::uint64_t>(fd) + 1U;
-    log.mode.store(counting | recording, std::memory_order_release);
+    log.mode.store(counting | file_bits(file), std::memory_order_release);
 }
 
 dstd::Vector<Event> stop() {
@@ -92,8 +96,9 @@ void start_counting() {
 
 Counts stop_counting() {
     Recorder& log = recorder();
-    log.mode.store(log.mode.load(std::memory_order_relaxed) & Recorder::FD_MASK,
-                   std::memory_order_release);
+    log.mode.store(
+        log.mode.load(std::memory_order_relaxed) & Recorder::FILE_MASK,
+        std::memory_order_release);
     Counts out;
     for (std::size_t at = 0; at < KINDS; ++at) {
         out.writes[at] = log.writes[at].load(std::memory_order_relaxed);
@@ -104,13 +109,13 @@ Counts stop_counting() {
     return out;
 }
 
-void on_write(int fd, WriteKind kind, std::uint64_t offset,
+void on_write(dstd::NativeHandle file, WriteKind kind, std::uint64_t offset,
               const std::uint8_t* data, std::uint64_t length) {
     Recorder& log = recorder();
     const std::uint64_t mode = log.mode.load(std::memory_order_relaxed);
     if (mode == 0) return;
     if ((mode & Recorder::COUNTING) != 0) count_write(log, kind, length);
-    if (!records(mode, fd)) return;
+    if (!records(mode, file)) return;
     Event event;
     event.type = Event::Type::Write;
     event.kind = kind;
@@ -123,14 +128,14 @@ void on_write(int fd, WriteKind kind, std::uint64_t offset,
     log.events.push_back(std::move(event));
 }
 
-void on_sync(int fd) {
+void on_sync(dstd::NativeHandle file) {
     Recorder& log = recorder();
     const std::uint64_t mode = log.mode.load(std::memory_order_relaxed);
     if (mode == 0) return;
     if ((mode & Recorder::COUNTING) != 0) {
         log.syncs.fetch_add(1, std::memory_order_relaxed);
     }
-    if (!records(mode, fd)) return;
+    if (!records(mode, file)) return;
     Event event;
     event.type = Event::Type::Sync;
     std::lock_guard<std::mutex> lock(log.mutex);

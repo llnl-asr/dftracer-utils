@@ -13,6 +13,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/path_parts.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/temp_dir.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -464,12 +465,7 @@ dstd::Expected<void, dstd::Error> remove_view(dstd::PathView dir) {
                                            dstd::fs::FileKind::Directory)) {
         dstd::Path root = index_root_in(sub);
         // A part subdir whose index is outside the view keeps it.
-        const dstd::StringView named = root.str();
-        const dstd::StringView inside = dir.str();
-        if (!named.starts_with(inside) || named.size() <= inside.size() ||
-            named[inside.size()] != '/') {
-            continue;
-        }
+        if (dstd::internal::part_below(root, dir).empty()) continue;
         bool known = false;
         for (const dstd::Path& seen : roots) known = known || seen == root;
         if (!known) roots.push_back(std::move(root));

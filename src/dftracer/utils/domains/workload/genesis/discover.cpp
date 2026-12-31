@@ -291,12 +291,14 @@ dstd::Result<void> discover_dir(dstd::PathView root, dstd::PathView dir,
 struct ComponentLess {
     using is_transparent = void;
     static unsigned rank(char c) {
-        return c == '/' ? 0u : static_cast<unsigned char>(c) + 1u;
+        return dstd::path_detail::is_separator(c, dstd::HOST_PATH_STYLE)
+                   ? 0u
+                   : static_cast<unsigned char>(c) + 1u;
     }
     bool operator()(dstd::StringView a, dstd::StringView b) const noexcept {
         const std::size_t n = std::min(a.size(), b.size());
         for (std::size_t i = 0; i < n; ++i) {
-            if (a[i] != b[i]) return rank(a[i]) < rank(b[i]);
+            if (rank(a[i]) != rank(b[i])) return rank(a[i]) < rank(b[i]);
         }
         return a.size() < b.size();
     }

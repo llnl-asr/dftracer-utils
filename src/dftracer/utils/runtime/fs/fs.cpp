@@ -4,6 +4,7 @@
 #include <dftracer/utils/coro/channel.h>
 #include <dftracer/utils/coro/combinators.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/fs_internal.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/os.h>
@@ -419,19 +420,6 @@ coro::CoroTask<dstd::Expected<void, dstd::Error>> write_owned(
 
 #ifdef __linux__
 
-// The path without trailing separators, so lstat names a symlink itself.
-dstd::StringView strip_trailing_separators(dstd::StringView path) noexcept {
-    const std::size_t root =
-        dstd::path_detail::root_size(path, dstd::HOST_PATH_STYLE);
-    std::size_t end = path.size();
-    while (
-        end > root && end > 1 &&
-        dstd::path_detail::is_separator(path[end - 1], dstd::HOST_PATH_STYLE)) {
-        --end;
-    }
-    return path.substr(0, end);
-}
-
 coro::CoroTask<dstd::Expected<bool, dstd::Error>> exists_owned(
     dstd::Path path) {
     auto stat_call = local_stat(path.view(), true);
@@ -497,7 +485,9 @@ coro::CoroTask<dstd::Expected<bool, dstd::Error>> create_directories_owned(
 
 coro::CoroTask<dstd::Expected<bool, dstd::Error>> remove_owned(
     dstd::Path path) {
-    const dstd::StringView bytes = strip_trailing_separators(path.str());
+    // Without them lstat names a symlink itself.
+    const dstd::StringView bytes =
+        dstd::internal::strip_trailing_separators(path.str());
     auto stat_call = local_stat(dstd::PathView(bytes), false);
     auto found = co_await std::move(stat_call);
     if (!found) {

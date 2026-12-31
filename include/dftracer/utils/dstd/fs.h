@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/function_ref.h>
 #include <dftracer/utils/dstd/path.h>
 
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -16,16 +17,30 @@ namespace dftracer::utils::dstd::fs {
 
 enum class FileKind : std::uint8_t { Unknown, File, Directory, Symlink, Other };
 
+/// Tells the entries of this host apart. An id is free again once its entry is
+/// gone. Only Windows uses ino_high, where an id can have 128 bits.
+struct FileId {
+    std::uint64_t dev = 0;
+    std::uint64_t ino = 0;
+    std::uint64_t ino_high = 0;
+
+    friend auto operator<=>(const FileId&, const FileId&) = default;
+};
+
 /// What one metadata call reports. mtime_ns counts nanoseconds since the Unix
-/// epoch. dev and ino identify the entry on this host.
+/// epoch.
 struct FileStat {
     std::uint64_t size = 0;
     std::uint64_t mtime_ns = 0;
-    std::uint64_t dev = 0;
-    std::uint64_t ino = 0;
+    FileId id{};
     std::uint32_t mode = 0;
     FileKind kind = FileKind::Unknown;
 };
+
+/// Whether both name one entry, as two paths to one file do.
+constexpr bool same_file(const FileStat& a, const FileStat& b) noexcept {
+    return a.id == b.id;
+}
 
 /// Bytes of a file system, from statvfs.
 struct SpaceInfo {
@@ -83,7 +98,9 @@ Expected<void, Error> copy_tree(PathView from, PathView to, CopyMode mode);
 /// mode with a bit above 017777 is InvalidArgument.
 Expected<void, Error> set_permissions(PathView path, std::uint32_t mode);
 /// A symlink to target, stored as given, so it may be relative to the
-/// directory holding the link and it may name nothing.
+/// directory holding the link and it may name nothing. Windows keeps in the
+/// link whether it names a directory, and takes a target that is not there for
+/// a file.
 Expected<void, Error> create_symlink(PathView target, PathView link);
 /// The path with the current working directory prepended when it is relative.
 /// Nothing is removed, so "." and ".." components and a trailing separator

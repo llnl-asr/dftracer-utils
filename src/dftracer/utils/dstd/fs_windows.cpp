@@ -2,11 +2,14 @@
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/fs_internal.h>
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/os_windows.h>
 #include <windows.h>
+#include <winioctl.h>
 
 #include <algorithm>
+#include <cstring>
 #include <cwchar>
 
 namespace dftracer::utils::dstd::fs {
@@ -27,10 +30,7 @@ Expected<File, Error> open_entry(PathView path, DWORD access, Links links) {
     StringView text = path.str();
     // The system follows a link whose name has a separator at its end.
     if (links == Links::Keep) {
-        const std::size_t root = path_detail::root_size(text, HOST_PATH_STYLE);
-        while (text.size() > root &&
-               path_detail::is_separator(text.back(), HOST_PATH_STYLE))
-            text.remove_suffix(1);
+        text = internal::strip_trailing_separators(text);
     }
     const WidePath name(text);
     if (name.error() != 0)
@@ -93,6 +93,18 @@ Expected<void, Error> write_all(StringView data, PathView path, Write write) {
     return {};
 }
 
+/// The start of what the system gives for a link, from the driver headers. The
+/// names follow, after four more bytes in a symlink.
+struct LinkData {
+    ULONG tag;
+    USHORT size;
+    USHORT reserved;
+    USHORT full_name_offset;
+    USHORT full_name_bytes;
+    USHORT name_offset;
+    USHORT name_bytes;
+};
+
 }  // namespace
 
 Expected<FileStat, Error> stat(PathView path) {
@@ -131,17 +143,10 @@ Expected<bool, Error> create_directory(PathView path) {
     // The root of a drive refuses the call with another error.
     if (error != ERROR_ALREADY_EXISTS && error != ERROR_ACCESS_DENIED)
         return Unexpected(windows_error(error, path.str()));
-    const auto found = stat(path);
-    if (!found)
-        return Unexpected(error == ERROR_ACCESS_DENIED
-                              ? windows_error(error, path.str())
-                              : found.error());
-    if (found->kind != FileKind::Directory)
-        return Unexpected(
-            Error(Condition::Io,
-                  internal::make_message(path.str(), {},
-                                         "exists and is not a directory")));
-    return false;
+    auto known = internal::accept_directory(path);
+    if (!known.has_value() && error == ERROR_ACCESS_DENIED)
+        return Unexpected(windows_error(error, path.str()));
+    return known;
 }
 
 Expected<bool, Error> remove(PathView path) {
@@ -178,7 +183,7 @@ Expected<void, Error> copy_file(PathView from, PathView to, CopyMode mode) {
     if (mode == CopyMode::Overwrite) {
         const auto old = stat(from);
         const auto now = stat(to);
-        if (old && now && old->dev == now->dev && old->ino == now->ino)
+        if (old && now && same_file(*old, *now))
             return Unexpected(Error(Condition::InvalidArgument,
                                     "source and target are the same file"));
     }
@@ -224,24 +229,14 @@ Expected<void, Error> set_permissions(PathView path, std::uint32_t mode) {
 }
 
 Expected<void, Error> create_symlink(PathView target, PathView link) {
-    Vector<wchar_t> to;
-    const DWORD wrong = internal::widen(target.str(), to);
-    if (wrong != 0) return Unexpected(windows_error(wrong, target.str()));
-    // The system follows no '/' in a stored target.
-    std::replace(to.begin(), to.end(), L'/', L'\\');
-    const WidePath from(link.str());
-    if (from.error() != 0)
-        return Unexpected(windows_error(from.error(), link.str()));
-    // The link says itself whether it names a directory.
     const auto named = stat(link.parent() / target.str());
-    const DWORD kind = named && named->kind == FileKind::Directory
-                           ? SYMBOLIC_LINK_FLAG_DIRECTORY
-                           : 0;
-    if (!::CreateSymbolicLinkW(
-            from.c_str(), to.data(),
-            kind | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE))
+    const auto made = internal::make_symlink(
+        {String(target.str()), named && named->kind == FileKind::Directory},
+        link);
+    if (!made.has_value()) return Unexpected(made.error());
+    if (!*made)
         return Unexpected(
-            windows_error(::GetLastError(), link.str(), target.str()));
+            windows_error(ERROR_ALREADY_EXISTS, link.str(), target.str()));
     return {};
 }
 
@@ -267,13 +262,34 @@ Expected<Path, Error> absolute(PathView path) {
     return current->view() / text;
 }
 
+namespace {
+
+Expected<Vector<wchar_t>, Error> final_name(PathView path) {
+    // A file system can also count no links at all.
+    constexpr int ATTEMPTS = 16;
+    for (int attempt = 1;; ++attempt) {
+        auto entry = open_entry(path, FILE_READ_ATTRIBUTES, Links::Follow);
+        if (!entry) return Unexpected(entry.error());
+        auto full = read_text(path.str(), [&](wchar_t* out, DWORD room) {
+            return ::GetFinalPathNameByHandleW(
+                to_system(entry->native_handle()), out, room, VOLUME_NAME_DOS);
+        });
+        // One that another file replaced since the open has no name
+        // or one below \$Extend\$Deleted.
+        const auto links = entry->link_count();
+        if (!links) {
+            full.discard();
+            return Unexpected(links.error());
+        }
+        if (*links != 0 || attempt == ATTEMPTS) return full;
+        full.discard();
+    }
+}
+
+}  // namespace
+
 Expected<Path, Error> canonical(PathView path) {
-    auto entry = open_entry(path, FILE_READ_ATTRIBUTES, Links::Follow);
-    if (!entry) return Unexpected(entry.error());
-    auto full = read_text(path.str(), [&](wchar_t* out, DWORD room) {
-        return ::GetFinalPathNameByHandleW(to_system(entry->native_handle()),
-                                           out, room, VOLUME_NAME_DOS);
-    });
+    const auto full = final_name(path);
     if (!full) return Unexpected(full.error());
     // Without the prefix that WidePath adds where a path needs it.
     const String text = internal::narrow(full->data(), full->size());
@@ -328,6 +344,16 @@ Expected<void, Error> append_file(PathView path, StringView data) {
     return write_all(data, path, [&](std::uint64_t, ByteView left) {
         return file->append(left);
     });
+}
+
+Expected<void, Error> sync_directory(PathView path) {
+    const Expected<File, Error> dir = File::open(path, {});
+    if (!dir) return Unexpected(dir.error());
+    auto synced = dir->sync(SyncMode::All);
+    if (!synced && (synced.error().is(Condition::InvalidArgument) ||
+                    synced.error().is(Condition::Unsupported)))
+        return {};
+    return synced;
 }
 
 Path temp_directory() {
@@ -387,3 +413,86 @@ Expected<void, Error> set_mtime_ns(PathView path, std::uint64_t ns) {
 }
 
 }  // namespace dftracer::utils::dstd::fs
+
+namespace dftracer::utils::dstd {
+
+Expected<bool, Error> internal::make_directory(PathView path, int /*mode*/) {
+    const WidePath name(path.str());
+    DWORD error = name.error();
+    if (error == 0) {
+        if (::CreateDirectoryW(name.c_str(), nullptr)) return true;
+        error = ::GetLastError();
+        if (error == ERROR_ALREADY_EXISTS) return false;
+    }
+    return Unexpected(windows_error(error, path.str()));
+}
+
+Expected<internal::Symlink, Error> internal::read_symlink(PathView path) {
+    const auto entry =
+        fs::open_entry(path, FILE_READ_ATTRIBUTES, fs::Links::Keep);
+    if (!entry) return Unexpected(entry.error());
+    HANDLE handle = to_system(entry->native_handle());
+    FILE_ATTRIBUTE_TAG_INFO info;
+    alignas(fs::LinkData) char bytes[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+    DWORD size = 0;
+    if (!::GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &info,
+                                        sizeof(info)) ||
+        !::DeviceIoControl(handle, FSCTL_GET_REPARSE_POINT, nullptr, 0, bytes,
+                           sizeof(bytes), &size, nullptr))
+        return Unexpected(windows_error(::GetLastError(), path.str()));
+    fs::LinkData link;
+    if (size < sizeof(link))
+        return Unexpected(windows_error(ERROR_INVALID_DATA, path.str()));
+    std::memcpy(&link, bytes, sizeof(link));
+    if (link.tag != IO_REPARSE_TAG_SYMLINK &&
+        link.tag != IO_REPARSE_TAG_MOUNT_POINT)
+        return Unexpected(
+            windows_error(ERROR_REPARSE_TAG_MISMATCH, path.str()));
+    const std::size_t names =
+        sizeof(link) + (link.tag == IO_REPARSE_TAG_SYMLINK ? 4 : 0);
+    // The name that people see can be left out.
+    const bool has_name = link.name_bytes != 0;
+    const std::size_t begin =
+        names + (has_name ? link.name_offset : link.full_name_offset);
+    const std::size_t length =
+        has_name ? link.name_bytes : link.full_name_bytes;
+    if (begin + length > size)
+        return Unexpected(windows_error(ERROR_INVALID_DATA, path.str()));
+    Vector<wchar_t> target(length / sizeof(wchar_t));
+    std::memcpy(target.data(), bytes + begin, target.size() * sizeof(wchar_t));
+    std::wstring_view name(target.data(), target.size());
+    // Starts the full name of a target that is not relative. A program writes
+    // it as "\\?\", and leaves it out before a drive letter.
+    constexpr std::wstring_view DRIVER_PREFIX = L"\\??\\";
+    if (!has_name && name.starts_with(DRIVER_PREFIX)) {
+        if (name.substr(DRIVER_PREFIX.size() + 1).starts_with(L':'))
+            name.remove_prefix(DRIVER_PREFIX.size());
+        else
+            target[1] = L'\\';
+    }
+    return Symlink{narrow(name.data(), name.size()),
+                   (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0};
+}
+
+Expected<bool, Error> internal::make_symlink(const Symlink& link,
+                                             PathView path) {
+    const WidePath name(path.str());
+    if (name.error() != 0)
+        return Unexpected(windows_error(name.error(), path.str()));
+    Vector<wchar_t> target;
+    const DWORD wrong = widen(link.target, target);
+    if (wrong != 0) return Unexpected(windows_error(wrong, link.target));
+    // The system follows no '/' in a stored target.
+    std::replace(target.begin(), target.end(), L'/', L'\\');
+    if (::CreateSymbolicLinkW(
+            name.c_str(), target.data(),
+            (link.to_directory ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0) |
+                SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE))
+        return true;
+    const DWORD error = ::GetLastError();
+    if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS)
+        return false;
+    return Unexpected(windows_error(error, path.str(), link.target));
+}
+
+}  // namespace dftracer::utils::dstd

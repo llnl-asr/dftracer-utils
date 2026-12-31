@@ -219,6 +219,9 @@ void dftu_test_fs_ops(dftu_ctx* ctx, const dftu_plugin_host* h,
                statuses[1] == DFTU_E_NOT_FOUND);
     hn->expect("stat_batch of a directory",
                statuses[2] == DFTU_OK && stats[2].kind == DFTU_FILE_DIRECTORY);
+    hn->expect("dev, ino and ino_high tell two files apart",
+               stats[0].dev != stats[2].dev || stats[0].ino != stats[2].ino ||
+                   stats[0].ino_high != stats[2].ino_high);
     expect_status(s, "stat_batch with a NULL path array",
                   fs->stat_batch(ctx, h->h, NULL, 3, stats, statuses, &t),
                   DFTU_E_INVALID, NULL);

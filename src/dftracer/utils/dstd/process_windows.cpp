@@ -251,6 +251,8 @@ String user_name() {
     return narrow(name, size - 1);
 }
 
+void ignore_closed_pipes() noexcept {}
+
 String kill_reason(int code) {
     const auto status = static_cast<DWORD>(code);
     return fmt<"status 0x{:08X} ({})">(static_cast<std::uint32_t>(status),

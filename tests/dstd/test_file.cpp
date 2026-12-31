@@ -226,7 +226,7 @@ TEST_CASE("stat of an open file matches the path stat") {
     REQUIRE(by_path);
     CHECK(by_file->size == 5);
     CHECK(by_file->kind == dstd::fs::FileKind::File);
-    CHECK(by_file->ino == by_path->ino);
+    CHECK(dstd::fs::same_file(*by_file, *by_path));
     CHECK(by_file->mtime_ns == by_path->mtime_ns);
 }
 
@@ -623,13 +623,15 @@ TEST_CASE("touch gives the file the time of now") {
     REQUIRE(dstd::fs::write_file(path, "text"));
     const std::uint64_t now = dstd::fs::stat(path)->mtime_ns;
     constexpr std::uint64_t DAY_NS = std::uint64_t{86'400} * 1'000'000'000;
-    REQUIRE(dstd::fs::set_mtime_ns(path, now - DAY_NS));
-    const auto file =
-        dstd::File::open(path, {.access = dstd::Access::ReadWrite});
-    REQUIRE(file);
-    REQUIRE(file->touch());
-    CHECK(file->stat()->mtime_ns >= now - 1'000'000'000);
-    CHECK(file->stat()->mtime_ns < now + DAY_NS);
+    for (const auto access : {dstd::Access::ReadWrite, dstd::Access::Read}) {
+        CAPTURE(static_cast<int>(access));
+        REQUIRE(dstd::fs::set_mtime_ns(path, now - DAY_NS));
+        const auto file = dstd::File::open(path, {.access = access});
+        REQUIRE(file);
+        REQUIRE(file->touch());
+        CHECK(file->stat()->mtime_ns >= now - 1'000'000'000);
+        CHECK(file->stat()->mtime_ns < now + DAY_NS);
+    }
     CHECK(*dstd::fs::read_file(path) == "text");
     CHECK_FALSE(dstd::File().touch());
 }

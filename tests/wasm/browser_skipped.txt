@@ -7,18 +7,19 @@ artifact/test_lock: a second name that a crash left does no harm
 artifact/test_part_files: a drop gives no new time to what a link names
 artifact/test_part_files: a parts folder that is a link is read and never cleaned
 common/test_spill_dir: a TMPDIR that is only /tmp is nobody's choice
-dstd/test_fs: Dir lists names and kinds without a stat
-dstd/test_fs: Dir opens its own descriptor and refuses a symlink when asked
-dstd/test_fs: Dir renames and links by descriptor without replacing an entry
-dstd/test_fs: a trailing separator never follows a symlinked directory
+dstd/test_dir: Dir lists names and kinds without a stat
+dstd/test_dir: Dir opens its own handle and refuses a symlink when asked
+dstd/test_dir: Dir renames and links by handle without replacing an entry
+dstd/test_dir: a trailing separator never follows a symlinked directory
 dstd/test_fs: absolute and canonical
 dstd/test_fs: copy_file refuses to copy a file onto itself
-dstd/test_fs: copy_tree copies files, directories and symlinks
+dstd/test_dir: copy_tree copies a link to a folder that comes later
+dstd/test_dir: copy_tree copies files, directories and symlinks
 dstd/test_fs: create_symlink makes a link to a target that need not exist
 dstd/test_fs: is_directory and is_regular_file are false for a missing entry
-dstd/test_fs: remove_all counts what it removed and never follows a link
+dstd/test_dir: remove_all counts what it removed and never follows a link
 dstd/test_fs: stat reports size, kind and mtime
-dstd/test_fs: walk does not follow a symlinked directory
+dstd/test_dir: walk does not follow a symlinked directory
 dstd/test_fs: weakly_canonical resolves the existing prefix and appends the rest
 trace/views/test_sharded_view: a cleanup leaves a folder that only looks like one of a run
 trace/views/test_sharded_view: a discard never follows a link that it finds in a run

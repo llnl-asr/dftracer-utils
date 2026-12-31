@@ -102,6 +102,7 @@ class File {
     /// The open(2) flags @ref open uses for @p options, with the same
     /// failure for an invalid combination. Caching::Bypass needs more than
     /// flags on macOS, so it fails here with Condition::Unsupported there.
+    /// Windows has no such flags, so this gives 0 there.
     static Expected<int, Error> native_open_flags(OpenOptions options);
 
     /// The alignment that Caching::Bypass needs for files at @p path, from
@@ -151,12 +152,14 @@ class File {
     /// Retries until all buffers have been written or a write fails.
     Expected<void, Error> write_all_vectored_at(
         std::uint64_t offset, Span<const ByteView> data) const;
-    /// A zero length extends the hint to the end of the file.
+    /// A zero length extends the hint to the end of the file. Windows takes no
+    /// hint, so this does nothing there.
     Expected<void, Error> advise(Advice advice, std::uint64_t offset,
                                  std::uint64_t length) const;
     /// Reserves storage without changing the logical file size. On macOS the
     /// storage grows from the physical end of the file, so holes before it
-    /// stay holes.
+    /// stay holes. Windows cannot, so this fails there with
+    /// Condition::Unsupported.
     Expected<void, Error> preallocate(std::uint64_t offset,
                                       std::uint64_t length) const;
     /// Releases storage without changing file size. macOS keeps partial blocks.
@@ -209,6 +212,7 @@ class File {
 
     /// Sets the times of the file to now, by the clock of its file system. A
     /// network file system gets it at once and not when the file closes.
+    /// Windows sets only the time of the last write, by its own clock.
     Expected<void, Error> touch() const;
 
     bool is_open() const noexcept { return handle_ != INVALID_HANDLE; }

@@ -29,7 +29,6 @@
 #include <dftracer/utils/store/scope_directory.h>
 #include <dftracer/utils/store/scope_filter.h>
 #include <dftracer/utils/store/varint.h>
-#include <fcntl.h>
 
 #include <algorithm>
 #include <chrono>
@@ -510,9 +509,7 @@ dstd::Expected<bool, dstd::Error> drop_shared_link(const dstd::Dir& from,
                                                    dstd::StringView name) {
     const auto kept = from.lstat(name);
     const auto linked = to.lstat(name);
-    if (!kept || !linked || kept->dev != linked->dev ||
-        kept->ino != linked->ino)
-        return false;
+    if (!kept || !linked || !dstd::fs::same_file(*kept, *linked)) return false;
     if (auto unlinked = to.unlink(name); !unlinked)
         return dstd::Unexpected<dstd::Error>(unlinked.error());
     return true;
@@ -669,9 +666,7 @@ dstd::Path summary_path(dstd::PathView dir) { return dir / SUMMARY_FILE_NAME; }
 /// The file `name` of the open directory `dir`, opened to read.
 dstd::Expected<dstd::File, dstd::Error> open_in(const dstd::Dir& dir,
                                                 dstd::StringView name) {
-    auto fd = dir.open_file(name, O_RDONLY);
-    if (!fd) return dstd::Unexpected<dstd::Error>(fd.error());
-    return dstd::File::from_native_handle(fd->release());
+    return dir.open_file(name, dstd::OpenOptions{});
 }
 
 void append_summary(const dstd::File& dir, dstd::PathView data_path,

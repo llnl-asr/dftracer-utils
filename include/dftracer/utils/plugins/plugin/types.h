@@ -514,6 +514,8 @@ class FileStat {
     std::uint64_t mtime_ns() const noexcept { return raw_.mtime_ns; }
     std::uint64_t dev() const noexcept { return raw_.dev; }
     std::uint64_t ino() const noexcept { return raw_.ino; }
+    /// 0 but on Windows, where dev, ino and this together name the file.
+    std::uint64_t ino_high() const noexcept { return raw_.ino_high; }
     std::uint32_t mode() const noexcept { return raw_.mode; }
     FileKind kind() const noexcept { return static_cast<FileKind>(raw_.kind); }
 

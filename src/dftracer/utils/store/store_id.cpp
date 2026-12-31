@@ -96,7 +96,8 @@ bool make_store_id(const dstd::File& dir, OldId old) {
     bool is_named = false;
     if (old == OldId::Replace) {
         is_named = dir.rename_at(name, STORE_ID_FILE).has_value();
-    } else if (const auto opened = dstd::Dir::open_fd(dir.native_handle())) {
+    } else if (const auto opened =
+                   dstd::Dir::open_handle(dir.native_handle())) {
         is_named = name_new_store_id(*opened, name);
     }
     // A hard link leaves the first name too.

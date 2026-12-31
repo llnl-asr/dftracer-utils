@@ -19,7 +19,6 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/json/dom_value.h>
 #include <dftracer/utils/json/writer.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -64,7 +63,7 @@ Holder this_process(std::uint64_t id) {
     return {known(dstd::internal::host_name()),
             known(dstd::internal::boot_id()),
             common::detail::pid_space().value_or(dstd::String(UNKNOWN)),
-            static_cast<std::uint64_t>(::getpid()), id};
+            dstd::internal::process_id(), id};
 }
 
 dstd::String lock_text(const Holder& holder) {
@@ -392,7 +391,7 @@ void shift_clock_for_test(std::int64_t us) {
 struct LockFile::Held {
     dstd::Path path;
     dstd::String text;
-    const pid_t taker = ::getpid();
+    const std::uint64_t taker = dstd::internal::process_id();
     std::mutex mutex;
     std::condition_variable wakes;
     /// The lock file, once this process has it.
@@ -496,7 +495,7 @@ void LockFile::release() {
     if (held_ == nullptr) return;
     // In a child process that fork made there is no thread to join, the mutex
     // can be locked for good, and the lock belongs to the parent.
-    if (held_->taker != ::getpid()) {
+    if (held_->taker != dstd::internal::process_id()) {
         static_cast<void>(held_.release());
         return;
     }

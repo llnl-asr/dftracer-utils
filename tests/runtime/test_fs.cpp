@@ -364,7 +364,7 @@ TEST_CASE("single calls and stat_many") {
         CHECK(one->size == 5);
         const auto direct = dstd::fs::stat(written);
         REQUIRE(direct.has_value());
-        CHECK(one->ino == direct->ino);
+        CHECK(one->id == direct->id);
         const dstd::Path gone = root / "gone";
         auto none = co_await stat(gone);
         REQUIRE_FALSE(none.has_value());

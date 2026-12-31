@@ -24,9 +24,9 @@
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/json/writer.h>
 #include <dftracer/utils/runtime/runtime.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <utility>
@@ -95,11 +95,11 @@ struct Writer::Impl {
     std::uint64_t touched_ns = 0;
     /// Empty when the change is over.
     dstd::Optional<detail::Staging> staging;
-    const pid_t opener = ::getpid();
+    const std::uint64_t opener = dstd::internal::process_id();
 
     dstd::Result<void> check_open() const {
         // A child process that fork made leaves the files to its parent.
-        if (opener != ::getpid())
+        if (opener != dstd::internal::process_id())
             return common::make_error<
                 "a writer works only in the process that opened it">(
                 dstd::Condition::ForkedHandle);

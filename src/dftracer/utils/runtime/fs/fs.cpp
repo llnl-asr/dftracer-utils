@@ -144,8 +144,7 @@ coro::CoroTask<void> stat_slice(dstd::SharedPtr<WalkPlan> plan,
         if (found->kind != FileKind::File) continue;
         item.file.size = found->size;
         item.file.mtime_ns = found->mtime_ns;
-        item.file.dev = found->dev;
-        item.file.ino = found->ino;
+        item.file.id = found->id;
         item.kind = FileKind::File;
         files.push_back(std::move(item));
     }

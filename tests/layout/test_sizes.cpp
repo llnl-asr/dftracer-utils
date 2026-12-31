@@ -62,8 +62,9 @@ constexpr std::size_t RESULT_VOID_BUDGET = 24;
 // A store data file writer keeps every item of a file until its footer, so the
 // largest item that is not the once-per-file tail sets the size.
 constexpr std::size_t RECORD_ITEM_BUDGET = 72;
-// Four counts, a mode and a kind, laid out by decreasing alignment.
-constexpr std::size_t FILE_STAT_BUDGET = 40;
+// Two counts, a mode, a kind and the three words that name a file: ReFS has
+// file numbers of 128 bits.
+constexpr std::size_t FILE_STAT_BUDGET = 48;
 // Lives in the frame of each task that awaits I/O. On Windows it also holds a
 // handle of 8 bytes and the kernel's request block of 32.
 #ifdef _WIN32

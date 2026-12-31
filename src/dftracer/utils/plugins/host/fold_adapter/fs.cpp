@@ -429,8 +429,9 @@ coro::CoroTask<void> stat_batch_body(plugins::AbiTask*,
             const dstd::fs::FileStat& st = *results[i];
             stat.size = st.size;
             stat.mtime_ns = st.mtime_ns;
-            stat.dev = st.dev;
-            stat.ino = st.ino;
+            stat.dev = st.id.dev;
+            stat.ino = st.id.ino;
+            stat.ino_high = st.id.ino_high;
             stat.mode = st.mode;
             stat.kind = kind_of(st.kind);
         } else {

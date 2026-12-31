@@ -11,7 +11,7 @@
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
-#include <dftracer/utils/dstd/scoped_fd.h>
+#include <dftracer/utils/dstd/scoped_file.h>
 #include <dftracer/utils/fileio/types/streaming.h>
 
 #include <cerrno>

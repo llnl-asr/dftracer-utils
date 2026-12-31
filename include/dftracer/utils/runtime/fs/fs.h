@@ -25,9 +25,8 @@ struct FoundFile {
     dstd::Path path;
     std::uint64_t size = 0;
     std::uint64_t mtime_ns = 0;
-    /// The device and inode, both 0 when the file was not stat'ed.
-    std::uint64_t dev = 0;
-    std::uint64_t ino = 0;
+    /// All 0 when the file was not stat'ed.
+    dstd::fs::FileId id{};
 
     /// The mtime in whole seconds.
     std::uint64_t mtime_seconds() const noexcept {

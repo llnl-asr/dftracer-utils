@@ -19,8 +19,7 @@ void remove_partial_output(const OutputFile& file) {
     if (file.stat.kind != dstd::fs::FileKind::File) return;
     for (const auto* path : {&file.real_path, &file.path}) {
         const auto now = dstd::fs::stat(*path);
-        if (!now || now->dev != file.stat.dev || now->ino != file.stat.ino)
-            continue;
+        if (!now || !dstd::fs::same_file(*now, file.stat)) continue;
         dstd::fs::remove(dstd::fs::canonical(*path).value_or(*path)).discard();
         return;
     }

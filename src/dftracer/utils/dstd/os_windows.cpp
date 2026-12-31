@@ -65,16 +65,6 @@ SetInformation set_information() noexcept {
     return call;
 }
 
-fs::FileKind kind_of(DWORD attributes, DWORD reparse_tag) noexcept {
-    if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
-        (reparse_tag == IO_REPARSE_TAG_SYMLINK ||
-         reparse_tag == IO_REPARSE_TAG_MOUNT_POINT))
-        return fs::FileKind::Symlink;
-    return (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
-               ? fs::FileKind::Directory
-               : fs::FileKind::File;
-}
-
 /// The mode bits a Unix program expects: Windows keeps only "read only".
 std::uint32_t mode_of(fs::FileKind kind, DWORD attributes) noexcept {
     constexpr std::uint32_t LINK_TYPE = 0120000;
@@ -83,6 +73,52 @@ std::uint32_t mode_of(fs::FileKind kind, DWORD attributes) noexcept {
     return _S_IFREG |
            ((attributes & FILE_ATTRIBUTE_READONLY) != 0 ? 0444 : 0644);
 }
+
+/// The name a rename or a hard link gives, as the system takes it for both: in
+/// the directory @p root, or a path when it is null.
+class NewName {
+   public:
+    NewName(HANDLE root, StringView name) {
+        Vector<wchar_t> relative;
+        const WidePath path(root == nullptr ? name : StringView());
+        const wchar_t* text = path.c_str();
+        std::size_t units = path.size();
+        error_ = path.error();
+        if (root != nullptr) {
+            error_ = widen_relative(name, relative);
+            text = relative.data();
+            units = relative.size() - 1;
+        }
+        if (error_ != 0) return;
+        const std::size_t bytes = units * sizeof(wchar_t);
+        size_ = static_cast<DWORD>(sizeof(FILE_RENAME_INFO) + bytes);
+        storage_.resize(size_ / sizeof(std::uint64_t) + 1);
+        info()->RootDirectory = root;
+        info()->FileNameLength = static_cast<DWORD>(bytes);
+        std::memcpy(info()->FileName, text, bytes);
+    }
+
+    DWORD error() const noexcept { return error_; }
+    FILE_RENAME_INFO* info() noexcept {
+        return reinterpret_cast<FILE_RENAME_INFO*>(storage_.data());
+    }
+    DWORD size() const noexcept { return size_; }
+
+    /// Gives the name to the open @p entry with the call of the driver, because
+    /// SetFileInformationByHandle refuses a name relative to a directory.
+    DWORD set(HANDLE entry, ULONG information) noexcept {
+        if (set_information() == nullptr) return ERROR_CALL_NOT_IMPLEMENTED;
+        IO_STATUS_BLOCK status;
+        const NTSTATUS result =
+            set_information()(entry, &status, info(), size_, information);
+        return result < 0 ? ::RtlNtStatusToDosError(result) : 0;
+    }
+
+   private:
+    Vector<std::uint64_t> storage_;
+    DWORD size_ = 0;
+    DWORD error_ = 0;
+};
 
 std::uint64_t join(DWORD high, DWORD low) noexcept {
     return static_cast<std::uint64_t>(high) << 32 | low;
@@ -97,6 +133,16 @@ std::uint64_t unix_ns(const FILETIME& time) noexcept {
 }
 
 }  // namespace
+
+fs::FileKind kind_of(DWORD attributes, DWORD reparse_tag) noexcept {
+    if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+        (reparse_tag == IO_REPARSE_TAG_SYMLINK ||
+         reparse_tag == IO_REPARSE_TAG_MOUNT_POINT))
+        return fs::FileKind::Symlink;
+    return (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+               ? fs::FileKind::Directory
+               : fs::FileKind::File;
+}
 
 DWORD widen(StringView text, Vector<wchar_t>& out) {
     if (text.find('\0') != StringView::npos) return ERROR_INVALID_PARAMETER;
@@ -154,6 +200,8 @@ int errno_from_windows(DWORD error) noexcept {
             return ENAMETOOLONG;
         case ERROR_NOT_SAME_DEVICE:
             return EXDEV;
+        case ERROR_TOO_MANY_LINKS:
+            return EMLINK;
         case ERROR_WRITE_PROTECT:
             return EROFS;
         case ERROR_DISK_FULL:
@@ -305,8 +353,20 @@ Expected<fs::FileStat, Error> stat_handle(HANDLE handle, StringView name) {
     fs::FileStat out;
     out.size = join(info.nFileSizeHigh, info.nFileSizeLow);
     out.mtime_ns = unix_ns(info.ftLastWriteTime);
-    out.dev = info.dwVolumeSerialNumber;
-    out.ino = join(info.nFileIndexHigh, info.nFileIndexLow);
+    // Only this call gives the whole id. FAT does not know it, but another
+    // failure must not name the file by another id than the last time.
+    FILE_ID_INFO id;
+    if (::GetFileInformationByHandleEx(handle, FileIdInfo, &id, sizeof(id))) {
+        static_assert(sizeof(id.FileId) == 2 * sizeof(std::uint64_t));
+        std::uint64_t halves[2];
+        std::memcpy(halves, &id.FileId, sizeof(halves));
+        out.id = {id.VolumeSerialNumber, halves[0], halves[1]};
+    } else if (const DWORD error = ::GetLastError(); !is_unknown_call(error)) {
+        return Unexpected(windows_error(error, name));
+    } else {
+        out.id = {info.dwVolumeSerialNumber,
+                  join(info.nFileIndexHigh, info.nFileIndexLow)};
+    }
     out.kind = kind_of(info.dwFileAttributes, tag);
     out.mode = mode_of(out.kind, info.dwFileAttributes);
     return out;
@@ -425,6 +485,18 @@ DWORD open_relative(HANDLE root, StringView name, const RelativeOpen& how,
     return 0;
 }
 
+Expected<File, Error> open_entry(HANDLE root, StringView name,
+                                 ACCESS_MASK access) {
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    const DWORD error =
+        open_relative(root, name,
+                      {access | SYNCHRONIZE, FILE_OPEN,
+                       FILE_OPEN_REPARSE_POINT | FILE_OPEN_FOR_BACKUP_INTENT},
+                      handle);
+    if (error != 0) return Unexpected(windows_error(error, name));
+    return File::from_native_handle(from_system(handle));
+}
+
 DWORD remove_open(HANDLE entry) noexcept {
     FILE_DISPOSITION_INFO_EX at_once{
         FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS |
@@ -469,53 +541,33 @@ DWORD remove_entry(StringView path, bool wants_directory) {
 }
 
 DWORD rename_open(HANDLE entry, HANDLE root, StringView name, bool replace) {
-    Vector<wchar_t> relative;
-    const wchar_t* target = nullptr;
-    std::size_t size = 0;
-    const WidePath path(root == nullptr ? name : StringView());
-    if (root == nullptr) {
-        if (path.error() != 0) return path.error();
-        target = path.c_str();
-        size = path.size();
-    } else {
-        const DWORD error = widen_relative(name, relative);
-        if (error != 0) return error;
-        target = relative.data();
-        size = relative.size() - 1;
-    }
-    const std::size_t bytes = size * sizeof(wchar_t);
-    const std::size_t room = sizeof(FILE_RENAME_INFO) + bytes;
-    Vector<std::uint64_t> storage(room / sizeof(std::uint64_t) + 1);
-    auto* info = reinterpret_cast<FILE_RENAME_INFO*>(storage.data());
-    info->RootDirectory = root;
-    info->FileNameLength = static_cast<DWORD>(bytes);
-    std::memcpy(info->FileName, target, bytes);
-
-    // SetFileInformationByHandle refuses a name relative to a directory.
-    const auto set = [&](FILE_INFO_BY_HANDLE_CLASS by_path,
-                         ULONG by_root) -> DWORD {
-        if (root == nullptr)
-            return ::SetFileInformationByHandle(entry, by_path, info,
-                                                static_cast<DWORD>(room))
-                       ? 0
-                       : ::GetLastError();
-        if (set_information() == nullptr) return ERROR_CALL_NOT_IMPLEMENTED;
-        IO_STATUS_BLOCK status;
-        const NTSTATUS result = set_information()(
-            entry, &status, info, static_cast<ULONG>(room), by_root);
-        return result < 0 ? ::RtlNtStatusToDosError(result) : 0;
-    };
     // The numbers of the driver headers.
     constexpr DWORD IGNORE_READONLY = 0x40;
     constexpr ULONG RENAME_INFORMATION = 10;
     constexpr ULONG RENAME_INFORMATION_EX = 65;
-    info->Flags = FILE_RENAME_FLAG_POSIX_SEMANTICS | IGNORE_READONLY |
-                  (replace ? FILE_RENAME_FLAG_REPLACE_IF_EXISTS : 0);
+    NewName target(root, name);
+    if (target.error() != 0) return target.error();
+    const auto set = [&](FILE_INFO_BY_HANDLE_CLASS by_path, ULONG by_root) {
+        if (root != nullptr) return target.set(entry, by_root);
+        return ::SetFileInformationByHandle(entry, by_path, target.info(),
+                                            target.size())
+                   ? 0
+                   : ::GetLastError();
+    };
+    target.info()->Flags = FILE_RENAME_FLAG_POSIX_SEMANTICS | IGNORE_READONLY |
+                           (replace ? FILE_RENAME_FLAG_REPLACE_IF_EXISTS : 0);
     const DWORD error = set(FileRenameInfoEx, RENAME_INFORMATION_EX);
     if (!is_unknown_call(error)) return error;
-    info->Flags = 0;
-    info->ReplaceIfExists = replace ? TRUE : FALSE;
+    target.info()->Flags = 0;
+    target.info()->ReplaceIfExists = replace ? TRUE : FALSE;
     return set(FileRenameInfo, RENAME_INFORMATION);
+}
+
+DWORD link_open(HANDLE entry, HANDLE root, StringView name) {
+    constexpr ULONG LINK_INFORMATION = 11;
+    NewName target(root, name);
+    if (target.error() != 0) return target.error();
+    return target.set(entry, LINK_INFORMATION);
 }
 
 // The files here are handles, which have no limit but memory.
@@ -593,6 +645,10 @@ Expected<void, Error> check_can_add_files(CStringView dir) {
 
 int remove_empty_directory(CStringView path) noexcept {
     return errno_from_windows(remove_entry(path, /*wants_directory=*/true));
+}
+
+int remove_file(CStringView path) noexcept {
+    return errno_from_windows(remove_entry(path, /*wants_directory=*/false));
 }
 
 bool has_offsets(NativeHandle file) noexcept {

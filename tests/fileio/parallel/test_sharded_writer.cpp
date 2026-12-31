@@ -242,7 +242,7 @@ TEST_CASE("cleanup keeps a file with the same inode on another device") {
     const dstd::ScopedFd fd(::open(path.c_str(), O_RDONLY));
     REQUIRE(fd.valid());
     auto recorded = make_output_file(path, fd.get());
-    ++recorded.stat.dev;
+    ++recorded.stat.id.dev;
     remove_partial_output(recorded);
     CHECK(dstd::fs::exists(path.view()).value());
 }

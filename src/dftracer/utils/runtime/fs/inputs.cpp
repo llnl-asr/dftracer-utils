@@ -34,6 +34,11 @@ bool is_skipped(dstd::StringView name) {
     return false;
 }
 
+// False before a stat, and on a file system that numbers no file.
+bool has_file_number(const FoundFile& file) {
+    return file.id.ino != 0 || file.id.ino_high != 0;
+}
+
 FindOptions scan_options(InputOptions options) {
     FindOptions scan;
     scan.patterns = std::move(options.patterns);
@@ -190,12 +195,13 @@ coro::CoroTask<Files> expand_glob(coro::Scope& scope, dstd::StringView pattern,
     // A scan stats what it finds, so only the files matched by name are left.
     dstd::Vector<dstd::Path> named;
     for (const FoundFile& file : matched)
-        if (file.ino == 0) named.push_back(file.path);
+        if (!has_file_number(file)) named.push_back(file.path);
     auto statting = stat_inputs(named);
     const auto stats = co_await std::move(statting);
     std::size_t next = 0;
     for (FoundFile& file : matched)
-        if (file.ino == 0) file = found_input(file.path, stats[next++]);
+        if (!has_file_number(file))
+            file = found_input(file.path, stats[next++]);
     co_return matched;
 }
 
@@ -232,8 +238,7 @@ FoundFile found_input(
     const dstd::Expected<common::InputFileStat, dstd::Error>& stat) {
     FoundFile file{dstd::Path(path)};
     if (!stat) return file;
-    file.dev = stat->dev;
-    file.ino = stat->ino;
+    file.id = stat->id;
     if (!stat->is_regular_file) return file;
     file.size = stat->size;
     file.mtime_ns = static_cast<std::uint64_t>(stat->mtime_ns);
@@ -251,14 +256,15 @@ coro::CoroTask<dstd::Expected<ExpandedInputs, dstd::Error>> expand_inputs(
     const FindOptions scan = scan_options(std::move(options));
 
     ExpandedInputs out;
-    dstd::HashSet<dstd::Pair<std::uint64_t, std::uint64_t>> seen;
+    dstd::HashSet<dstd::Tuple<std::uint64_t, std::uint64_t, std::uint64_t>>
+        seen;
     // The paths with no stat.
     dstd::HashSet<dstd::String> seen_paths;
     const auto is_new = [&](const FoundFile& file) {
         if (!check_overlap) return true;
-        if (file.ino == 0)
+        if (!has_file_number(file))
             return seen_paths.insert(dstd::String(file.path.str())).second;
-        return seen.insert({file.dev, file.ino}).second;
+        return seen.insert({file.id.dev, file.id.ino, file.id.ino_high}).second;
     };
 
     auto statting = stat_inputs(inputs);

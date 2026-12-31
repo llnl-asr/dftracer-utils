@@ -626,8 +626,9 @@ field dftu_find_options.struct_size offset 0 size 4
 field dftu_find_options.with_stat offset 40 size 4
 field dftu_fs_stat.dev offset 16 size 8
 field dftu_fs_stat.ino offset 24 size 8
-field dftu_fs_stat.kind offset 36 size 4
-field dftu_fs_stat.mode offset 32 size 4
+field dftu_fs_stat.ino_high offset 32 size 8
+field dftu_fs_stat.kind offset 44 size 4
+field dftu_fs_stat.mode offset 40 size 4
 field dftu_fs_stat.mtime_ns offset 8 size 8
 field dftu_fs_stat.size offset 0 size 8
 field dftu_group_agg.column offset 8 size 8
@@ -1427,7 +1428,7 @@ struct dftu_error size 32 align 8
 struct dftu_explain_out size 24 align 8
 struct dftu_file_format_vt size 112 align 8
 struct dftu_find_options size 48 align 8
-struct dftu_fs_stat size 40 align 8
+struct dftu_fs_stat size 48 align 8
 struct dftu_group_agg size 24 align 8
 struct dftu_gz_options size 24 align 8
 struct dftu_gz_summary size 40 align 8

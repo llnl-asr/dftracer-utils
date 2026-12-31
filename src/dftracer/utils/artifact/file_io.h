@@ -74,11 +74,11 @@ struct ByteRange {
     std::uint64_t end() const { return offset + size; }
 };
 
-/// Some ranges of a file, held in memory. Ranges with less than NEAR bytes
+/// Some ranges of a file, held in memory. Ranges with less than NEAR_BYTES
 /// between them come from one read, as that costs less than two.
 class RangeReads {
    public:
-    static constexpr std::uint64_t NEAR = 64 * 1024;
+    static constexpr std::uint64_t NEAR_BYTES = 64 * 1024;
     static constexpr std::uint64_t MAX_READ = std::uint64_t{8} << 20;
 
     /// Reads @p ranges, in any order, whose offsets count from @p base. Their

@@ -2,6 +2,7 @@
 #include <dftracer/utils/artifact/file_io.h>
 #include <dftracer/utils/artifact/private_file.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/random.h>
 
 #include <utility>
@@ -43,7 +44,7 @@ dstd::Result<bool> PrivateFile::rename_new(dstd::Path to) {
 
 void PrivateFile::remove() {
     file_.close().discard();
-    if (!path_.empty() && maker_ == ::getpid())
+    if (!path_.empty() && maker_ == dstd::internal::process_id())
         dstd::fs::remove(path_).discard();
     path_ = dstd::Path();
 }

@@ -991,26 +991,26 @@ std::int64_t slow_group_words(AggState& st, dstd::Span<const PlainKey> k,
         [](std::size_t) { return false; });
 }
 
-bool light_reducers(const AggState& st) {
+// Every reducer is a count, sum, mean, min, max or one of `Others`.
+template <AggOp... Others>
+bool has_light_ops(const AggState& st) {
     for (const AggSpec& sp : st.specs)
         if (sp.op != AggOp::Count && sp.op != AggOp::CountValid &&
             sp.op != AggOp::Sum && sp.op != AggOp::Mean &&
-            sp.op != AggOp::Min && sp.op != AggOp::Max && sp.op != AggOp::Pct &&
-            sp.op != AggOp::Hist)
+            sp.op != AggOp::Min && sp.op != AggOp::Max &&
+            ((sp.op != Others) && ...))
             return false;
     return true;
+}
+
+bool light_reducers(const AggState& st) {
+    return has_light_ops<AggOp::Pct, AggOp::Hist>(st);
 }
 
 // Every reducer reads only what a light row keeps: count, sum, mean, min and
 // max, and a variance or standard deviation through the moment words.
 bool light_cells(const AggState& st) {
-    for (const AggSpec& sp : st.specs)
-        if (sp.op != AggOp::Count && sp.op != AggOp::CountValid &&
-            sp.op != AggOp::Sum && sp.op != AggOp::Mean &&
-            sp.op != AggOp::Min && sp.op != AggOp::Max && sp.op != AggOp::Var &&
-            sp.op != AggOp::Std)
-            return false;
-    return true;
+    return has_light_ops<AggOp::Var, AggOp::Std>(st);
 }
 
 // The tables of one summed column as a row loop reads them: the loop takes

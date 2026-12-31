@@ -1476,10 +1476,8 @@ coro::CoroTask<dstd::Result<dataframe::DataFrame>> run_collect_via_engine(
     if (auto resolved = resolve_record_schema(plan_in); !resolved)
         co_return resolved.error();
     ViewPlan plan = plan_in;
-    if (plan.bucket_origin_min) {
-        auto origin = co_await set_bucket_origin(plan);
-        if (!origin) co_return origin.error();
-    }
+    const auto origin = co_await set_bucket_origin(plan);
+    if (!origin) co_return origin.error();
     ensure_schema(plan);
 
     // The rollup carries occupancy delta-maps (bootstrap/tier do not), so it is
@@ -1521,10 +1519,8 @@ coro::CoroTask<dstd::Result<dataframe::AggStatePtr>> build_engine_agg_state(
     if (auto resolved = resolve_record_schema(plan_in); !resolved)
         co_return resolved.error();
     ViewPlan plan = plan_in;
-    if (plan.bucket_origin_min) {
-        auto origin = co_await set_bucket_origin(plan);
-        if (!origin) co_return origin.error();
-    }
+    const auto origin = co_await set_bucket_origin(plan);
+    if (!origin) co_return origin.error();
     ensure_schema(plan);
     dataframe::AggStatePtr scanned;
     // Named, not awaited in the condition: GCC 12.1 miscompiles a co_await in

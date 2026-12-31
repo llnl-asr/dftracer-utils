@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <atomic>
 #include <mutex>
+#include <tuple>
 #include <utility>
 
 namespace dftracer::utils::trace::views {
@@ -717,15 +718,14 @@ View::duql_plan_typed(dstd::StringView text, const duql::Params& params,
             case duql::InputKind::All:
             case duql::InputKind::Side: {
                 auto all = dstd::make_shared<detail::ViewPlan>();
-                all->files = plan_->files;
-                all->record_schema = plan_->record_schema;
-                all->names_schema = plan_->names_schema;
-                all->scanned_catalogs = plan_->scanned_catalogs;
-                all->rollup_root = plan_->rollup_root;
-                all->views_root = plan_->views_root;
-                all->memory_budget = plan_->memory_budget;
-                all->cancelled = plan_->cancelled;
-                all->scan_counter = plan_->scan_counter;
+                const auto kept = [](auto& plan) {
+                    return std::tie(plan.files, plan.record_schema,
+                                    plan.names_schema, plan.scanned_catalogs,
+                                    plan.rollup_root, plan.views_root,
+                                    plan.memory_budget, plan.cancelled,
+                                    plan.scan_counter);
+                };
+                kept(*all) = kept(std::as_const(*plan_));
                 all->all_records = true;
                 return detail::view_of(std::move(all));
             }

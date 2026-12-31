@@ -250,9 +250,9 @@ constexpr RuleTable make_rules() {
     table.add({Rule::DtPart, EVERY, DFTU_TOK_I32, DFTU_TOK_I32},
               "dftu.series.dt_part");
     table.add({Rule::StrCount, TEXTUAL}, "dftu.series.str_count");
-    table.add({Rule::StrMatches, TEXTUAL}, "dftu.series.str_count_matches");
     table.add({Rule::Extract, TEXTUAL, DFTU_TOK_I64},
               "dftu.series.str_extract");
+    table.add({Rule::StrMatches, TEXTUAL}, "dftu.series.str_count_matches");
     table.add({Rule::Zone, EVERY}, "dftu.series.with_timezone");
     table.add({Rule::Localize, EVERY, DFTU_TOK_I64}, "dftu.series.tz_localize");
     table.add({Rule::NumpyScalar, EVERY, DFTU_TOK_NONE, DFTU_TOK_I32},

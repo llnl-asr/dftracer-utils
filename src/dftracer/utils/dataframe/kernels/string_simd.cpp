@@ -790,24 +790,29 @@ void set_pred_strategy(PredStrategy s) {
     g_pred_strategy.store(static_cast<int>(s), std::memory_order_relaxed);
 }
 
-void class_rows(BitKind kind, const std::uint8_t* data, const std::int32_t* off,
-                std::int64_t lo, std::int64_t r0, std::int64_t r1,
-                std::uint8_t* res, std::uint8_t* aside) {
+template <class Kernel, class Off>
+static void class_rows_with(Kernel kernel, BitKind kind,
+                            const std::uint8_t* data, const Off* off,
+                            std::int64_t lo, std::int64_t r0, std::int64_t r1,
+                            std::uint8_t* res, std::uint8_t* aside) {
     if (scalar_forced())
         class_rows_scalar(kind, data, off, lo, r0, r1, res, aside);
     else
-        HWY_DYNAMIC_DISPATCH(ClassRows32)
-    (static_cast<int>(kind), data, off, lo, r0, r1, res, aside);
+        kernel(static_cast<int>(kind), data, off, lo, r0, r1, res, aside);
+}
+
+void class_rows(BitKind kind, const std::uint8_t* data, const std::int32_t* off,
+                std::int64_t lo, std::int64_t r0, std::int64_t r1,
+                std::uint8_t* res, std::uint8_t* aside) {
+    class_rows_with(HWY_DYNAMIC_DISPATCH(ClassRows32), kind, data, off, lo, r0,
+                    r1, res, aside);
 }
 
 void class_rows(BitKind kind, const std::uint8_t* data, const std::int64_t* off,
                 std::int64_t lo, std::int64_t r0, std::int64_t r1,
                 std::uint8_t* res, std::uint8_t* aside) {
-    if (scalar_forced())
-        class_rows_scalar(kind, data, off, lo, r0, r1, res, aside);
-    else
-        HWY_DYNAMIC_DISPATCH(ClassRows64)
-    (static_cast<int>(kind), data, off, lo, r0, r1, res, aside);
+    class_rows_with(HWY_DYNAMIC_DISPATCH(ClassRows64), kind, data, off, lo, r0,
+                    r1, res, aside);
 }
 
 const char* target_name() { return HWY_DYNAMIC_DISPATCH(TargetNameFn)(); }

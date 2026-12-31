@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/dir_internal.h>
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/rename.h>
+#include <dftracer/utils/dstd/stat_posix.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>

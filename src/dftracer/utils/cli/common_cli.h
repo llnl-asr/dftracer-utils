@@ -44,7 +44,6 @@
 #include <dftracer/utils/trace/index/build/resolver.h>
 #include <dftracer/utils/trace/index/index.h>
 #include <dftracer/utils/trace/index/indexer.h>
-#include <poll.h>
 
 #include <algorithm>
 #include <atomic>
@@ -95,15 +94,15 @@ inline void apply_log_level_arg(dstd::StringView name) {
 inline std::atomic<int> g_stdout_error{0};
 
 // The errno of a write to `stream` that failed now, or of the first one for
-// standard output. A failed std::printf leaves none, so the state of the file
-// then tells whether its reader left.
+// standard output. A failed std::printf leaves none, and Windows has EINVAL for
+// a pipe that nobody reads, so the state of the file tells that.
 inline int output_error(std::FILE* stream) {
     int error = errno;
-    if (error == 0) {
-        struct pollfd file{::fileno(stream), POLLOUT, 0};
-        const bool has_left = ::poll(&file, 1, 0) > 0 &&
-                              (file.revents & (POLLERR | POLLHUP)) != 0;
-        error = has_left ? EPIPE : EIO;
+    if (error == 0 || error == EINVAL) {
+        if (dstd::internal::has_lost_reader(stream))
+            error = EPIPE;
+        else if (error == 0)
+            error = EIO;
     }
     int first = 0;
     if (stream != stdout ||

@@ -8,10 +8,19 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/temp_dir.h>
 #include <doctest/doctest.h>
+#ifdef _WIN32
+#include <dftracer/utils/dstd/os_windows.h>
+#include <dftracer/utils/dstd/vector.h>
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 
 using namespace dftracer::utils;
 
@@ -84,6 +93,38 @@ TEST_CASE("an empty folder goes, but no file and no full folder") {
     REQUIRE(dstd::fs::remove(file).has_value());
     CHECK(remove(inner) == 0);
     CHECK(remove(inner) == ENOENT);
+}
+
+TEST_CASE("a pipe tells when its reader left, and a file never does") {
+    int ends[2] = {-1, -1};
+#ifdef _WIN32
+    REQUIRE(::_pipe(ends, 4096, _O_BINARY) == 0);
+    std::FILE* writer = ::_fdopen(ends[1], "wb");
+    const auto close_reader = [&] { return ::_close(ends[0]); };
+#else
+    REQUIRE(::pipe(ends) == 0);
+    std::FILE* writer = ::fdopen(ends[1], "wb");
+    const auto close_reader = [&] { return ::close(ends[0]); };
+#endif
+    REQUIRE(writer != nullptr);
+    CHECK_FALSE(dstd::internal::has_lost_reader(writer));
+    REQUIRE(close_reader() == 0);
+    CHECK(dstd::internal::has_lost_reader(writer));
+    std::fclose(writer);
+
+    auto dir = dstd::TempDir::create("process_info");
+    REQUIRE(dir.has_value());
+    const dstd::Path path = dir->path() / "file";
+#if defined(_WIN32)
+    dstd::Vector<wchar_t> wide;
+    REQUIRE(dstd::internal::widen(path.str(), wide) == 0);
+    std::FILE* file = ::_wfopen(wide.data(), L"wb");
+#else
+    std::FILE* file = std::fopen(path.c_str(), "wb");
+#endif
+    REQUIRE(file != nullptr);
+    CHECK_FALSE(dstd::internal::has_lost_reader(file));
+    std::fclose(file);
 }
 
 TEST_CASE("kill_reason tells what ended a program") {

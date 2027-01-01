@@ -1215,41 +1215,60 @@ dstd::Result<void> Reader::seek(std::uint64_t pos) {
         return common::make_error<"spill: cannot seek in a run file">(
             common::ErrorCode::Io);
     pos_ = pos;
+    head_.reset();
     return {};
 }
 
 void Reader::drop_buffer() noexcept { raw_.release(); }
 
-coro::CoroTask<MorselResult> Reader::next(std::int64_t /*max_rows*/) {
-    const std::uint64_t end = in_.end();
-    if (pos_ == end) co_return dstd::nullopt;
-    std::int64_t sizes[2] = {0, 0};
-    if (end - pos_ < sizeof(sizes)) co_return short_run_read();
-    const auto read = [&](std::uint64_t from, void* to, std::size_t n) {
-        coro::BlockingRegion blocking;
-        return in_.read(from, to, n);
-    };
-    if (auto got = read(pos_, sizes, sizeof(sizes)); !got)
-        co_return got.error();
-    const std::uint64_t at = pos_ + sizeof(sizes);
-    if (sizes[0] < 0 || sizes[1] < 0 ||
-        static_cast<std::uint64_t>(sizes[0]) > end - at)
-        co_return common::make_error<
-            "spill: corrupt run file (bad morsel size)">(
+dstd::Result<void> Reader::read(std::uint64_t from, void* to, std::size_t n) {
+    coro::BlockingRegion blocking;
+    return in_.read(from, to, n);
+}
+
+dstd::Result<void> Reader::read_head() {
+    if (head_) return {};
+    const std::uint64_t left = in_.end() - pos_;
+    Head head;
+    if (left < sizeof(head)) return short_run_read();
+    DFTRACER_UTILS_TRY_VOID(read(pos_, &head, sizeof(head)));
+    if (head.stored < 0 || head.raw < 0 ||
+        static_cast<std::uint64_t>(head.stored) > left - sizeof(head))
+        return common::make_error<"spill: corrupt run file (bad morsel size)">(
             common::ErrorCode::Parse);
-    const auto stored = static_cast<std::size_t>(sizes[0]);
-    const auto raw = static_cast<std::size_t>(sizes[1]);
-    // Under a hard cap or a promise a read asks room for the buffers it grows
-    // and the columns it decodes, about one raw copy, and drops it once they
-    // exist. The stored bytes and the decompressor go before the columns are
-    // made.
+    head_ = head;
+    return {};
+}
+
+// The buffers it grows and the columns it decodes, about one raw copy. The
+// stored bytes and the decompressor go before the columns are made.
+std::size_t Reader::head_bytes() const noexcept {
+    const auto stored = static_cast<std::size_t>(head_->stored);
+    const auto raw = static_cast<std::size_t>(head_->raw);
+    const std::size_t need =
+        stored == raw ? raw : std::max(raw, decompress_bytes(stored));
+    return raw > raw_.capacity() ? dstd::bits::add_sat(need, raw) : need;
+}
+
+dstd::Result<std::uint64_t> Reader::next_bytes() {
+    if (!has_next()) return std::uint64_t{0};
+    DFTRACER_UTILS_TRY_VOID(read_head());
+    return std::uint64_t{head_bytes()};
+}
+
+coro::CoroTask<MorselResult> Reader::next(std::int64_t /*max_rows*/) {
+    if (pos_ == in_.end()) co_return dstd::nullopt;
+    if (auto got = read_head(); !got) co_return got.error();
+    const std::uint64_t at = pos_ + sizeof(Head);
+    const auto stored = static_cast<std::size_t>(head_->stored);
+    const auto raw = static_cast<std::size_t>(head_->raw);
+    // Under a hard cap or a promise a read asks room for what it takes, and
+    // drops it once that exists.
     dstd::Optional<memory::Reservation> room;
     // A buffer too small for this morsel goes first, so its bytes are room too.
     if (raw > raw_.capacity()) drop_buffer();
     if (asks_room(promise_)) {
-        std::size_t need = raw;
-        if (stored != raw) need = std::max(need, decompress_bytes(stored));
-        if (raw > raw_.capacity()) need = dstd::bits::add_sat(need, raw);
+        const std::size_t need = head_bytes();
         room = room_beside(promise_, need);
         if (!room) co_return no_room(need, "read a run");
     }
@@ -1298,6 +1317,7 @@ coro::CoroTask<MorselResult> Reader::next(std::int64_t /*max_rows*/) {
         m.columns.push_back(std::move(*column));
     }
     pos_ = at + stored;
+    head_.reset();
     co_return std::move(m);
 }
 

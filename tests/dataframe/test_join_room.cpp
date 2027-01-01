@@ -19,13 +19,16 @@
 #include <dftracer/utils/dataframe/internal/step_loop.h>
 #include <dftracer/utils/dataframe/join.h>
 #include <dftracer/utils/dataframe/kernels/dictionary.h>
+#include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/query/vectorize.h>
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/hash/partition.h>
 #include <dftracer/utils/dstd/hash/xxh3.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -1526,4 +1529,390 @@ TEST_CASE("a cross join with a side of no rows gives its columns") {
             }
         }
     }
+}
+
+namespace {
+
+// Each cell that `plan` streams, row by row, whatever the parts are. `each`
+// runs after each part.
+dstd::Result<dstd::String> cells_of(
+    const LazyFrame& plan, std::int64_t max_rows,
+    dstd::Function<void()> each = [] {}) {
+    dstd::String out;
+    DFTRACER_UTILS_TRY_VOID(dftu_utils_test::run_here(
+        stream_rows(plan, max_rows, [&](const DataFrame& part) {
+            dstd::Vector<Series> columns;
+            for (const Series& c : part.columns)
+                columns.push_back(c.materialize());
+            for (std::int64_t r = 0; r < part.num_rows(); ++r) {
+                for (const Series& c : columns)
+                    dstd::fmt_append<"{};">(out, c.is_null(r)
+                                                     ? dstd::String("null")
+                                                     : cell_to_string(c, r));
+                out += '\n';
+            }
+            each();
+        })));
+    return out;
+}
+
+// The columns of both.
+DataFrame beside(DataFrame out, const DataFrame& more) {
+    for (std::size_t c = 0; c < more.columns.size(); ++c) {
+        out.names.push_back(more.names[c]);
+        out.columns.push_back(more.columns[c].share());
+    }
+    return out;
+}
+
+// Each by-group of an as-of and of an interval join: `points` left rows, and
+// `rights` right rows with a text of `width` that start before the first point.
+// Half of the intervals hold every point, the others end at the third.
+struct Timed {
+    std::int64_t groups = 2;
+    std::int64_t points = 6;
+    std::int64_t rights = 400;
+    std::size_t width = 200;
+
+    DataFrame left() const {
+        dstd::Vector<std::int64_t> group, at, id;
+        for (std::int64_t i = 0; i < groups * points; ++i) {
+            group.push_back(i / points);
+            at.push_back(rights + 10 * (i % points));
+            id.push_back(i);
+        }
+        return frame({"g", "ts", "l"}, i64s(group), i64s(at), i64s(id));
+    }
+    DataFrame right() const {
+        dstd::Vector<std::int64_t> group, lo, hi;
+        for (std::int64_t i = 0; i < groups * rights; ++i) {
+            group.push_back(i / rights);
+            lo.push_back(i % rights);
+            hi.push_back(rights + (i % 2 == 0 ? 20 : 10 * points));
+        }
+        return beside(frame({"g", "ts", "hi"}, i64s(group), i64s(lo), i64s(hi)),
+                      wide_rows(groups * rights, width, "r"));
+    }
+};
+
+LazyFrame nearest(const DataFrame& left, const DataFrame& right,
+                  std::uint64_t budget) {
+    return scan_of(left).memory_budget(budget).asof(
+        scan_of(right), "ts", {"g"}, AsofDirection::Nearest, dstd::nullopt);
+}
+
+LazyFrame within(const DataFrame& left, const DataFrame& right,
+                 std::uint64_t budget) {
+    return scan_of(left).memory_budget(budget).interval(
+        scan_of(right), "ts", "ts", "hi", {"g"}, true);
+}
+
+}  // namespace
+
+TEST_CASE("an as-of or interval join that is refused room loses no row") {
+    const dftu_utils_test::SpillDir folder;
+    Timed timed;
+    timed.rights = 400;
+    timed.points = 4;
+    const DataFrame left = timed.left();
+    const DataFrame right = timed.right();
+    timed.points = 50;
+    const DataFrame many_left = timed.left();
+    struct Case {
+        dstd::StringView name;
+        LazyFrame (*plan)(const DataFrame&, const DataFrame&, std::uint64_t);
+        const DataFrame& left;
+        std::uint64_t budget;
+        dstd::Vector<dstd::StringView> asks;
+    };
+    // The second one keeps its open rows in memory until it is refused.
+    const Case cases[] = {
+        {"asof", nearest, many_left, 1 << 16, {"make its rows"}},
+        {"interval", within, left, 1 << 24, {"keep its open rows"}},
+        {"interval",
+         within,
+         left,
+         1 << 18,
+         {"keep its open rows", "read its open rows"}}};
+    enum class Refused { Ask, Request };
+    for (const Case& c : cases) {
+        CAPTURE(c.name);
+        CAPTURE(c.budget);
+        const dstd::String want =
+            ok(cells_of(c.plan(c.left, right, memory::NO_SPILL_BUDGET), 64));
+        for (const Refused what : {Refused::Ask, Refused::Request}) {
+            CAPTURE(static_cast<int>(what));
+            dstd::Vector<int> refused(c.asks.size(), 0);
+            int recovered = 0;
+            for (int nth = 1;; ++nth) {
+                CAPTURE(nth);
+                g_refused_ask = what == Refused::Ask ? nth : 0;
+                // The requests that follow the two sorts.
+                dstd::Optional<RefuseNth> hook;
+                const auto got =
+                    cells_of(c.plan(c.left, right, c.budget), 64, [&] {
+                        if (what == Refused::Request && !hook)
+                            hook.emplace(nth);
+                    });
+                const bool was_refused = what == Refused::Ask
+                                             ? g_refused_ask.exchange(0) == 0
+                                             : hook->was_refused();
+                hook.reset();
+                if (got) {
+                    const bool is_same = *got == want;
+                    CHECK(is_same);
+                    recovered += was_refused;
+                } else {
+                    const dstd::StringView text = got.error().c_str();
+                    CAPTURE(text);
+                    CHECK(was_refused);
+                    CHECK(got.error().is(dstd::Condition::OutOfMemory));
+                    CHECK(text.starts_with(c.name));
+                    for (std::size_t i = 0; i < c.asks.size(); ++i)
+                        refused[i] += text.ends_with(c.asks[i]);
+                }
+                CHECK(common::spill_bytes().live == 0);
+                CHECK(is_empty(folder));
+                if (!was_refused) break;
+            }
+            if (what == Refused::Request) {
+                CHECK(recovered > 0);
+                continue;
+            }
+            for (std::size_t i = 0; i < c.asks.size(); ++i) {
+                CAPTURE(c.asks[i]);
+                CHECK(refused[i] > 0);
+            }
+        }
+    }
+}
+
+TEST_CASE("a page of open rows that is refused writes those in memory") {
+    // The rows that start at the second point are open beside those on disk.
+    const dftu_utils_test::SpillDir folder;
+    constexpr std::uint64_t BUDGET = 1 << 20;
+    constexpr std::int64_t EARLY = 832;
+    constexpr std::int64_t LATE = 128;
+    dstd::Vector<std::int64_t> lo, hi;
+    for (std::int64_t i = 0; i < EARLY + LATE; ++i) {
+        lo.push_back(i < EARLY ? 0 : 15);
+        hi.push_back(100);
+    }
+    const DataFrame right = beside(frame({"lo", "hi"}, i64s(lo), i64s(hi)),
+                                   wide_rows(EARLY + LATE, 400, "r"));
+    const DataFrame left = frame({"at"}, i64s({10, 20, 30}));
+    const auto plan = [&](std::uint64_t budget) {
+        return scan_of(left).memory_budget(budget).interval(
+            scan_of(right), "at", "lo", "hi", {}, false);
+    };
+    constexpr std::int64_t MAX_ROWS = 64;
+    const dstd::String want =
+        ok(cells_of(plan(memory::NO_SPILL_BUDGET), MAX_ROWS));
+    const auto& pages = lazy_internal::g_interval_pages_written;
+    const std::uint64_t before = pages;
+    CHECK((ok(cells_of(plan(BUDGET), MAX_ROWS)) == want));
+    const std::uint64_t plain = pages - before;
+    CHECK(plain > 0);
+    int wrote = 0;
+    for (int nth = 1;; ++nth) {
+        CAPTURE(nth);
+        std::int64_t parts = 0;
+        dstd::Optional<RefuseNth> hook;
+        const std::uint64_t at = pages;
+        const auto got = cells_of(plan(BUDGET), MAX_ROWS, [&] {
+            // From the last part of the first point on.
+            if (++parts == (EARLY + MAX_ROWS - 1) / MAX_ROWS) hook.emplace(nth);
+        });
+        const bool was_refused = hook->was_refused();
+        hook.reset();
+        if (got) CHECK((*got == want));
+        wrote += got.has_value() && pages - at > plain;
+        CHECK(is_empty(folder));
+        if (!was_refused) break;
+    }
+    CHECK(wrote > 0);
+}
+
+TEST_CASE("as-of and interval joins stay near the budget with many rows") {
+    constexpr std::uint64_t BUDGET = 1 << 20;
+    Timed timed;
+    timed.points = 3;
+    timed.width = 1000;
+    timed.rights = 6 * BUDGET / timed.width;
+    const DataFrame left = timed.left();
+    const DataFrame right = timed.right();
+    const auto& pages = lazy_internal::g_interval_pages_written;
+    const std::uint64_t written = pages;
+    for (const auto& plan : {nearest, within}) {
+        std::int64_t rows = 0;
+        const std::size_t peak = dftu_utils_test::peak_of([&] {
+            ok(dftu_utils_test::run_here(stream_rows(
+                plan(left, right, BUDGET), 256,
+                [&](const DataFrame& part) { rows += part.num_rows(); })));
+        });
+        CHECK(peak < 2 * BUDGET);
+        CHECK(rows ==
+              (plan == within ? 2 * 3 * timed.rights : left.num_rows()));
+    }
+    CHECK(pages > written);
+}
+
+namespace {
+
+struct ProcessBudget {
+    explicit ProcessBudget(std::size_t bytes) {
+        memory::Config c;
+        c.budget = bytes;
+        memory::configure(c);
+    }
+    ~ProcessBudget() { memory::configure(memory::Config{}); }
+    ProcessBudget(const ProcessBudget&) = delete;
+    ProcessBudget& operator=(const ProcessBudget&) = delete;
+};
+
+// What the queries hold.
+std::size_t query_bytes() {
+    std::size_t out = 0;
+    for (const memory::detail::PoolStats& p : memory::detail::pool_stats())
+        if (p.path == "root/query/plan") out += p.reserved;
+    return out;
+}
+
+// Asks for `more` than the process budget has left, as another query does.
+memory::Status ask_past_budget(std::size_t more) {
+    memory::detail::Manager& m = memory::detail::Manager::get();
+    memory::PoolHandle pool = m.root().child("other");
+    return memory::detail::PoolAccess::reserve(
+               *pool, m.budget() - m.root().reserved() + more)
+        .status();
+}
+
+}  // namespace
+
+TEST_CASE("a request of another query takes the open rows of its by-group") {
+    constexpr std::uint64_t BUDGET = 64 * cap_wait::MIB;
+    constexpr std::size_t MORE = cap_wait::MIB;
+    const ProcessBudget process(BUDGET);
+    Timed timed;
+    timed.points = 3;
+    timed.rights = 4000;
+    timed.width = 1000;
+    const DataFrame left = timed.left();
+    const DataFrame right = timed.right();
+    const dstd::String want = ok(
+        cells_of(within(left, right, memory::NO_SPILL_BUDGET), timed.rights));
+    const auto& pages = lazy_internal::g_interval_pages_written;
+    // A part has the rows of one point. It is asked after this one.
+    for (const std::int64_t at : {1, 3, 4}) {
+        CAPTURE(at);
+        const bool ends_group = at == 3;
+        const std::uint64_t before = pages;
+        std::int64_t parts = 0;
+        std::size_t held = 0;
+        std::size_t left_over = SIZE_MAX;
+        const dstd::String got = ok(cells_of(
+            within(left, right, memory::NO_SPILL_BUDGET - 1), timed.rights,
+            [&] {
+                ++parts;
+                if (parts == at) {
+                    held = query_bytes();
+                    CHECK(ask_past_budget(MORE) == memory::Status::Pending);
+                } else if (parts == at + 1) {
+                    left_over = query_bytes();
+                }
+            }));
+        const bool is_same = got == want;
+        CHECK(is_same);
+        // The rows of a by-group that ended just go.
+        CHECK((pages > before) == !ends_group);
+        if (!ends_group) CHECK(left_over + MORE <= held);
+    }
+}
+
+TEST_CASE("as-of and interval joins with no disk take the memory they need") {
+    const Timed timed;
+    const DataFrame left = timed.left();
+    const DataFrame right = timed.right();
+    for (const auto& plan : {nearest, within}) {
+        const dstd::String want =
+            ok(cells_of(plan(left, right, memory::NO_SPILL_BUDGET), 64));
+        common::detail::g_no_spill_disk = true;
+        const auto end =
+            dstd::defer([] { common::detail::g_no_spill_disk = false; });
+        const auto& pages = lazy_internal::g_interval_pages_written;
+        const std::uint64_t written = pages;
+        const auto got = cells_of(plan(left, right, 1 << 16), 64);
+        CHECK((ok(got) == want));
+        CHECK(pages == written);
+    }
+    // Each by-group has more open rows than the hard limit leaves.
+    Timed wide;
+    wide.rights = 4000;
+    wide.width = 1000;
+    const LazyFrame plan = within(wide.left(), wide.right(), 1 << 20);
+    const cap_wait::CapRoom cap(3 * cap_wait::MIB);
+    const auto run = [&] {
+        return dftu_utils_test::run_here(
+            stream_rows(plan, 64, [](const DataFrame&) {}));
+    };
+    ok(run());
+    common::detail::g_no_spill_disk = true;
+    const auto end =
+        dstd::defer([] { common::detail::g_no_spill_disk = false; });
+    const auto got = run();
+    REQUIRE_FALSE(got);
+    const dstd::StringView text = got.error().c_str();
+    CAPTURE(text);
+    CHECK(got.error().is(dstd::Condition::OutOfMemory));
+    CHECK(text.starts_with("interval: "));
+}
+
+TEST_CASE("an as-of or interval join that is stopped leaves no file") {
+    const dftu_utils_test::SpillDir folder;
+    const Timed timed;
+    const DataFrame left = timed.left();
+    const DataFrame right = timed.right();
+    const auto& pages = lazy_internal::g_interval_pages_written;
+    for (const auto& plan : {nearest, within}) {
+        const std::uint64_t written = pages;
+        const std::size_t before = promised();
+        {
+            auto rows = plan(left, right, 1 << 16).stream(1);
+            const auto first = [&]() -> coro::CoroTask<dstd::Result<void>> {
+                const auto part = co_await rows.next();
+                co_return !part || *part ? dstd::Result<void>{} : part->error();
+            };
+            ok(dftu_utils_test::run_here(first()));
+            CHECK_FALSE(is_empty(folder));
+            CHECK(promised() > before);
+            if (plan == within) CHECK(pages > written);
+        }
+        default_runtime().wait_all();
+        CHECK(is_empty(folder));
+        CHECK(promised() == before);
+    }
+}
+
+TEST_CASE("an as-of join counts its left rows and its candidate row") {
+    // No point is as near as the tolerance says, so no output has the text.
+    constexpr std::size_t WIDE = 8 * cap_wait::MIB;
+    constexpr std::int64_t LEFTS = 1 << 20;
+    dstd::Vector<std::int64_t> at(static_cast<std::size_t>(LEFTS));
+    for (std::size_t i = 0; i < at.size(); ++i)
+        at[i] = 10 + static_cast<std::int64_t>(i);
+    const DataFrame left = frame({"ts"}, i64s(at));
+    DataFrame right = wide_rows(1, WIDE, "r");
+    right.names[0] = dstd::SharedString{"ts"};
+    std::size_t least = SIZE_MAX;
+    std::int64_t rows = 0;
+    ok(dftu_utils_test::run_here(stream_rows(
+        scan_of(left)
+            .memory_budget(std::uint64_t{1} << 28)
+            .asof(scan_of(right), "ts", {}, AsofDirection::Backward, 1.0),
+        LEFTS / 4, [&](const DataFrame& part) {
+            rows += part.num_rows();
+            if (rows < LEFTS) least = std::min(least, query_bytes());
+        })));
+    CHECK(rows == LEFTS);
+    CHECK(least >= WIDE + LEFTS / 4 * sizeof(std::int64_t));
 }

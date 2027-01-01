@@ -241,6 +241,8 @@ class Writer {
     /// The bytes written so far: where the next morsel starts.
     std::uint64_t bytes() const noexcept { return file_->size(); }
     std::uint64_t morsel_count() const noexcept { return morsel_count_; }
+    /// What it keeps in memory between two writes.
+    std::uint64_t buffer_bytes() const noexcept { return blob_.capacity(); }
 
    private:
     explicit Writer(dstd::SharedPtr<common::SpillFile> file)
@@ -300,6 +302,12 @@ class Reader : public Cursor {
     dstd::Result<void> seek(std::uint64_t pos);
     /// Frees the read buffer, which the next call of next() makes again.
     void drop_buffer() noexcept;
+    /// Takes the read buffer of `from`, which makes its own again.
+    void take_buffer(Reader& from) noexcept { raw_ = std::move(from.raw_); }
+    std::uint64_t buffer_bytes() const noexcept { return raw_.capacity(); }
+    /// What the next call of next() takes beside the buffer that it has, and 0
+    /// at the end. The errors of next().
+    dstd::Result<std::uint64_t> next_bytes();
     /// Whether a morsel is left to read.
     bool has_next() const noexcept { return pos_ < in_.end(); }
     /// As @ref Writer::set_promise, for the buffers and columns of a read.
@@ -308,9 +316,21 @@ class Reader : public Cursor {
     }
 
    private:
+    // The sizes before the payload of a morsel.
+    struct Head {
+        std::int64_t stored = 0;
+        std::int64_t raw = 0;
+    };
+    // Reads head_ of the morsel at pos_, when that is not done yet.
+    dstd::Result<void> read_head();
+    // What the morsel of head_ takes beside raw_.
+    std::size_t head_bytes() const noexcept;
+    dstd::Result<void> read(std::uint64_t from, void* to, std::size_t n);
+
     common::SpillFile::Reader in_;
     const memory::Reservation* promise_ = nullptr;
     std::uint64_t pos_ = 0;
+    dstd::Optional<Head> head_;
     dstd::RawBuffer<char> raw_;
 };
 

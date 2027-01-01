@@ -322,7 +322,7 @@ They come out in morsels of a quarter of the budget.
 The pairs of one point that lies in more ranges than fit that share are cut into several morsels.
 A plan with no budget runs under the automatic one.
 When a plan's columns are only known after it runs (a ``pivot``, a ``to_dummies``), both plans are collected and the eager op runs.
-When the open ranges pass the budget, their rows go to disk.
+When the open ranges pass a quarter of the budget, or when another query needs the memory, their rows go to disk.
 So ``interval`` over ranges that all contain one point stays near the budget too, but it reads those rows again for each batch of points.
 
 Some ops do not follow the budget.

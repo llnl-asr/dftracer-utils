@@ -2854,8 +2854,9 @@ DFTU_EXPORT dftu_lazyframe* dftu_lazyframe_asof(
     double tolerance);
 
 /** dftu_dataframe_interval over the two plans, streamed under a memory budget
- * as dftu_lazyframe_asof is: the ranges open at the current point stay in
- * memory and the pairs of one point leave in morsels within the budget.
+ * as dftu_lazyframe_asof is: the ranges open at the current point go to disk
+ * when they pass a quarter of it, and the pairs of one point leave in morsels
+ * within the budget.
  * Ownership and error behavior are those of dftu_lazyframe_asof. */
 DFTU_EXPORT dftu_lazyframe* dftu_lazyframe_interval(
     const dftu_lazyframe* lf, const dftu_lazyframe* other, const char* point,

@@ -93,6 +93,11 @@ class StepLoop {
     /// Whether another query waits for what is on offer.
     bool has_request() noexcept { return holder_.has_request(); }
 
+    /// As @ref Holder::add_spare: room for work that can also be left out.
+    bool add_spare(std::uint64_t bytes) noexcept {
+        return holder_.add_spare(bytes);
+    }
+
     /// Call it after each step: tells the holder what the offer holds now.
     void hold() noexcept;
     void raise_budget(std::uint64_t least) noexcept {

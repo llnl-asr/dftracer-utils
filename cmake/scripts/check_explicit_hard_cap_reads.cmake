@@ -9,7 +9,7 @@ if(NOT SOURCE_DIR)
   message(FATAL_ERROR "check_explicit_hard_cap_reads.cmake requires -DSOURCE_DIR=...")
 endif()
 
-set(MOST_READS 67)
+set(MOST_READS 66)
 
 file(GLOB_RECURSE _files RELATIVE "${SOURCE_DIR}" "${SOURCE_DIR}/src/*.cpp" "${SOURCE_DIR}/src/*.h"
      "${SOURCE_DIR}/include/*.h")

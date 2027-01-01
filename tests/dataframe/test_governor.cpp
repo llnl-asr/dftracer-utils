@@ -1458,7 +1458,7 @@ TEST_CASE("a step that gives out its rows does not offer them") {
              return points.lazy().interval(
                  lf.with_column("hi", col(1) + lit(at)), "at", "v", "hi", {});
          },
-         "plan/interval"}};
+         "root/query/plan"}};
     for (const auto& [plan, tail] : cases) {
         CAPTURE(tail);
         const AfterFirst r = dftu_utils_test::ok(

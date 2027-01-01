@@ -9,7 +9,6 @@
 
 #include <dftracer/utils/dataframe/flame_arena.h>
 #include <dftracer/utils/dstd/vector.h>
-#include <simdjson.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -23,36 +22,52 @@ using dataframe::deserialize_flame_arena;
 using dataframe::FlameNode;
 
 // Emit one arena node (and its subtree) as JSON, children sorted by total,
-// then by name.
-inline void serialize_flame_node(simdjson::builder::string_builder& sb,
-                                 dstd::Vector<FlameNode>& arena,
-                                 std::uint32_t idx) {
-    FlameNode& n = arena[idx];
-    sb.start_object();
-    sb.append_key_value("name", n.name);
-    sb.append_comma();
-    sb.append_key_value("total", n.total);
-    sb.append_comma();
-    sb.append_key_value("self", n.self < 0 ? 0.0 : n.self);
-    sb.append_comma();
-    sb.append_key_value("count", n.count);
-    std::sort(n.children.begin(), n.children.end(),
-              [&arena](std::uint32_t a, std::uint32_t b) {
-                  const FlameNode& x = arena[a];
-                  const FlameNode& y = arena[b];
-                  return x.total != y.total ? x.total > y.total
-                                            : x.name < y.name;
-              });
-    sb.append_comma();
-    sb.escape_and_append_with_quotes("children");
-    sb.append_colon();
-    sb.start_array();
-    for (std::size_t i = 0; i < n.children.size(); ++i) {
-        if (i > 0) sb.append_comma();
-        serialize_flame_node(sb, arena, n.children[i]);
+// then by name. The text nests as deep as the calls of the trace.
+template <class Builder>
+void serialize_flame_node(Builder& sb, dstd::Vector<FlameNode>& arena,
+                          std::uint32_t idx) {
+    struct Open {
+        std::uint32_t node;
+        std::size_t next;  // child to write next
+    };
+    // A stack on the heap: a trace can nest deeper than a thread's stack holds.
+    dstd::Vector<Open> open;
+    const auto enter = [&](std::uint32_t at) {
+        FlameNode& n = arena[at];
+        sb.start_object();
+        sb.append_key_value("name", n.name);
+        sb.append_comma();
+        sb.append_key_value("total", n.total);
+        sb.append_comma();
+        sb.append_key_value("self", n.self < 0 ? 0.0 : n.self);
+        sb.append_comma();
+        sb.append_key_value("count", n.count);
+        std::sort(n.children.begin(), n.children.end(),
+                  [&arena](std::uint32_t a, std::uint32_t b) {
+                      const FlameNode& x = arena[a];
+                      const FlameNode& y = arena[b];
+                      return x.total != y.total ? x.total > y.total
+                                                : x.name < y.name;
+                  });
+        sb.append_comma();
+        sb.escape_and_append_with_quotes("children");
+        sb.append_colon();
+        sb.start_array();
+        open.push_back({at, 0});
+    };
+    enter(idx);
+    while (!open.empty()) {
+        Open& top = open.back();
+        const auto& children = arena[top.node].children;
+        if (top.next == children.size()) {
+            sb.end_array();
+            sb.end_object();
+            open.pop_back();
+            continue;
+        }
+        if (top.next > 0) sb.append_comma();
+        enter(children[top.next++]);
     }
-    sb.end_array();
-    sb.end_object();
 }
 
 }  // namespace dftracer::utils::domains::server

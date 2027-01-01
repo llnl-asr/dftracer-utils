@@ -23,6 +23,7 @@
 #include <dftracer/utils/trace/views/view_plan_ops.h>
 #include <dftracer/utils/trace/views/view_source.h>
 #include <doctest/doctest.h>
+#include <nested_calls.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <trace/views/test_view_common.h>
@@ -852,6 +853,20 @@ TEST_SUITE("View - trace terminals") {
         CHECK(rows_of(ct, TREE_COLS) ==
               rows_of(scan_call_tree(nested_plan()), TREE_COLS));
         CHECK(ct.num_rows() == 32);
+    }
+
+    TEST_CASE("calls nested 200000 deep make one node per level") {
+        constexpr int DEPTH = 200000;
+        const dstd::TempDir dir = dftu_utils_test::make_temp_dir("deep");
+        const dstd::Path gz = dir.path() / "deep.pfw.gz";
+        dftu_utils_test::write_gz_trace(gz,
+                                        dftu_utils_test::nested_calls(DEPTH));
+        const dataframe::DataFrame flame =
+            test_view_common::run(View::from_file(gz).flamegraph().collect());
+        REQUIRE(flame.num_rows() == DEPTH + 1);
+        CHECK(flame.column("level").data<std::int64_t>()[DEPTH] == DEPTH);
+        CHECK(flame.column("total").data<double>()[DEPTH] == 2);
+        CHECK(flame.column("self").data<double>()[DEPTH - 1] == 2);
     }
 
     TEST_CASE("a flamegraph group roots one subtree per value") {

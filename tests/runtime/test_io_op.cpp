@@ -149,8 +149,7 @@ void wait_for(const std::atomic<int>& count, int target) {
 }
 
 Runtime make_runtime(runtime::io::IoBackendType type) {
-    return Runtime(ExecutorConfig{.thread_count = 4, .io_backend_type = type},
-                   false);
+    return Runtime(ExecutorConfig{.thread_count = 4, .io_backend_type = type});
 }
 
 void check_thread_that_exits(runtime::io::IoBackendType type) {
@@ -384,8 +383,7 @@ void run_with_pending_read(Body body) {
         return;
     }
     Runtime rt(ExecutorConfig{.thread_count = 1,
-                              .io_backend_factory = &make_no_timed_enter},
-               false);
+                              .io_backend_factory = &make_no_timed_enter});
     runtime::io::IoBackend& backend = rt.executor()->io_backend();
     REQUIRE(backend.name() == "io_uring");
     int fds[2];
@@ -460,8 +458,7 @@ void on_each_backend(Body body) {
 #ifdef DFTRACER_UTILS_HAVE_IO_URING
     if (has_ring()) {
         Runtime rt(ExecutorConfig{.thread_count = 4,
-                                  .io_backend_factory = &make_pool_for_files},
-                   false);
+                                  .io_backend_factory = &make_pool_for_files});
         body(rt);
     } else {
         MESSAGE("skipped the pool run: needs the io_uring backend");
@@ -494,8 +491,7 @@ TEST_CASE("io op: a user backend from the options runs the operations") {
     REQUIRE(::pwrite(file.fd(), text, 3, 0) == 3);
     Runtime rt(ExecutorConfig{.thread_count = 2,
                               .io_backend_factory = &make_counting,
-                              .io_backend_context = &ops},
-               false);
+                              .io_backend_context = &ops});
     CHECK(rt.executor()->io_backend().name() == "counting");
     char read_back[4] = {};
     ssize_t got = 0;
@@ -520,7 +516,7 @@ TEST_CASE("io op: a cached read on a worker ends inside its flush") {
     char data[64] = {};
     REQUIRE(::pwrite(file.fd(), data, sizeof(data), 0) ==
             static_cast<ssize_t>(sizeof(data)));
-    Runtime rt(ExecutorConfig{.thread_count = 1}, false);
+    Runtime rt(ExecutorConfig{.thread_count = 1});
     runtime::io::IoBackend& backend = rt.executor()->io_backend();
     if (backend.name() != "io_uring") {
         MESSAGE("skipped: needs the io_uring backend");
@@ -563,7 +559,7 @@ TEST_CASE("io op: a read on tmpfs gives the right bytes") {
     const char text[] = "tmpfs";
     REQUIRE(::pwrite(file.fd(), text, sizeof(text), 0) ==
             static_cast<ssize_t>(sizeof(text)));
-    Runtime rt(ExecutorConfig{.thread_count = 2}, false);
+    Runtime rt(ExecutorConfig{.thread_count = 2});
     char read_back[sizeof(text)] = {};
     ssize_t got = 0;
     auto body = [&]() -> coro::CoroTask<void> {
@@ -578,7 +574,7 @@ TEST_CASE("io op: a read on tmpfs gives the right bytes") {
 TEST_CASE("io op: a parked worker resumes when its own fsync ends") {
     TempFile file;
     std::atomic<int> bad{0};
-    Runtime rt(ExecutorConfig{.thread_count = 1}, false);
+    Runtime rt(ExecutorConfig{.thread_count = 1});
     dftu_utils_test::ok(rt.block_on(sync_many(file.fd(), 200, bad)));
     CHECK(bad.load() == 0);
 }
@@ -587,7 +583,7 @@ TEST_CASE("io op: a completion arrives while its worker never reaps") {
     // One worker, which spins here without leaving the slice, so only the
     // sysmon can reap its ring.
     TempFile file;
-    Runtime rt(ExecutorConfig{.thread_count = 1}, false);
+    Runtime rt(ExecutorConfig{.thread_count = 1});
     runtime::io::IoBackend& backend = rt.executor()->io_backend();
     std::atomic<int> done{0};
     bool arrived = false;
@@ -620,7 +616,7 @@ TEST_CASE("io op: a retired worker's writes all end") {
     // destroyed never completes anything, so a worker must drain first.
     TempFile file;
     std::atomic<int> bad{0};
-    Runtime rt(ExecutorConfig{.thread_count = 8}, false);
+    Runtime rt(ExecutorConfig{.thread_count = 8});
     auto* pool = dynamic_cast<ThreadPoolExecutor*>(rt.executor());
     REQUIRE(pool != nullptr);
     std::atomic<bool> stop{false};
@@ -646,7 +642,7 @@ TEST_CASE("io op: a retired worker's writes all end") {
 }
 
 TEST_CASE("io op: new work wakes a worker parked on its own ring") {
-    Runtime rt(ExecutorConfig{.thread_count = 1}, false);
+    Runtime rt(ExecutorConfig{.thread_count = 1});
     runtime::io::IoBackend& backend = rt.executor()->io_backend();
     if (backend.name() != "io_uring") {
         MESSAGE("skipped: needs the io_uring backend");
@@ -857,8 +853,7 @@ bool ends_while_pool_busy(IoOpKind kind, std::uint64_t masked_kinds,
                           int window_ms, ssize_t& result) {
     Runtime rt(ExecutorConfig{.thread_count = 1,
                               .io_backend_factory = &make_one_thread_ring,
-                              .io_backend_context = &masked_kinds},
-               false);
+                              .io_backend_context = &masked_kinds});
     runtime::io::IoBackend& backend = rt.executor()->io_backend();
     TempDir dir;
     RingCase c;
@@ -937,8 +932,7 @@ TEST_CASE("io op: a polled ring runs ops after its kernel thread sleeps") {
     unsigned masked = 0;
     Runtime rt(ExecutorConfig{.thread_count = 2,
                               .io_backend_factory = &make_sq_polled,
-                              .io_backend_context = &masked},
-               false);
+                              .io_backend_context = &masked});
     auto& backend =
         static_cast<runtime::io::IoUringBackend&>(rt.executor()->io_backend());
     if (!backend.is_sq_polled()) {
@@ -1014,8 +1008,7 @@ TEST_CASE("io op: a kernel without unfixed files on SQPOLL runs without it") {
     unsigned masked = IORING_FEAT_SQPOLL_NONFIXED;
     Runtime rt(ExecutorConfig{.thread_count = 2,
                               .io_backend_factory = &make_sq_polled,
-                              .io_backend_context = &masked},
-               false);
+                              .io_backend_context = &masked});
     auto& backend =
         static_cast<runtime::io::IoUringBackend&>(rt.executor()->io_backend());
     CHECK_FALSE(backend.is_sq_polled());
@@ -1300,8 +1293,7 @@ TEST_CASE("io op: a parked worker resumes, with no timed enter") {
     TempFile file;
     std::atomic<int> bad{0};
     Runtime rt(ExecutorConfig{.thread_count = 1,
-                              .io_backend_factory = &make_no_timed_enter},
-               false);
+                              .io_backend_factory = &make_no_timed_enter});
     dftu_utils_test::ok(rt.block_on(sync_many(file.fd(), 200, bad)));
     CHECK(bad.load() == 0);
 }

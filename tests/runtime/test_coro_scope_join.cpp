@@ -35,7 +35,7 @@ int run_in_child(Body body) {
 
 TEST_CASE("an un-joined scope terminates") {
     int status = run_in_child([] {
-        Runtime rt(ExecutorConfig{.thread_count = 2}, false);
+        Runtime rt(ExecutorConfig{.thread_count = 2});
         auto scope = dstd::make_unique<coro::Scope>(rt.executor());
         scope->spawn([]() -> coro::CoroTask<void> { co_return; });
         scope.reset();
@@ -46,7 +46,7 @@ TEST_CASE("an un-joined scope terminates") {
 
 TEST_CASE("a joined scope is destroyed without terminating") {
     int status = run_in_child([] {
-        Runtime rt(ExecutorConfig{.thread_count = 2}, false);
+        Runtime rt(ExecutorConfig{.thread_count = 2});
         auto scope = dstd::make_unique<coro::Scope>(rt.executor());
         scope->spawn([]() -> coro::CoroTask<void> { co_return; });
         dftu_utils_test::ok(
@@ -60,7 +60,7 @@ TEST_CASE("a joined scope is destroyed without terminating") {
 }
 
 TEST_CASE("with_scope joins when its body fails") {
-    Runtime rt(ExecutorConfig{.thread_count = 2}, false);
+    Runtime rt(ExecutorConfig{.thread_count = 2});
     std::atomic<int> done{0};
     const auto result = rt.block_on(coro::named(
         "fails", coro::with_scope([&](coro::Scope& s) -> coro::CoroTask<void> {

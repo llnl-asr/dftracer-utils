@@ -47,7 +47,7 @@ void run_fork_joins(Runtime& rt, int tasks) {
 }  // namespace
 
 TEST_CASE("fork-join from workers starts a thread only for a handoff") {
-    Runtime rt(ExecutorConfig{.thread_count = POOL_THREADS}, false);
+    Runtime rt(ExecutorConfig{.thread_count = POOL_THREADS});
     run_fork_joins(rt, 200);
     auto& pool = pool_of(rt);
     // A worker that waits for a helper keeps its permit until the sysmon takes
@@ -73,7 +73,7 @@ coro::CoroTask<void> gated_fork_join(Runtime* rt, std::int64_t chunks,
 }  // namespace
 
 TEST_CASE("fork-join from a worker queues every helper where others steal") {
-    Runtime rt(ExecutorConfig{.thread_count = POOL_THREADS}, false);
+    Runtime rt(ExecutorConfig{.thread_count = POOL_THREADS});
     auto& pool = pool_of(rt);
     const auto chunks = static_cast<std::int64_t>(POOL_THREADS);
     for (int round = 0; round < 20; ++round) {
@@ -89,7 +89,7 @@ TEST_CASE("fork-join from a worker queues every helper where others steal") {
 }
 
 TEST_CASE("fork-join with no helper never enters a blocking region") {
-    Runtime rt(ExecutorConfig{.thread_count = 1}, false);
+    Runtime rt(ExecutorConfig{.thread_count = 1});
     run_fork_joins(rt, 200);
     auto& pool = pool_of(rt);
     CHECK(pool.blocking_regions() == 0);

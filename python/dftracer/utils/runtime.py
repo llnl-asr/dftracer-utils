@@ -18,7 +18,6 @@ from typing import (
     overload,
 )
 
-from ._enums import coerce_duration as _coerce_duration
 from ._memory_advice import MemoryBudgetAdvice, memory_budget_advice
 from ._public import set_home as _set_home
 from ._workers import WorkerShare, apply_worker_share, worker_share
@@ -523,18 +522,6 @@ class Runtime:
     def is_responsive(self) -> bool:
         """Return True if the runtime is making progress."""
         return self._native.is_responsive()
-
-    def set_timeout(self, global_ms: int | float | str = 0) -> None:
-        """Set the global timeout. A bare number is milliseconds; a string such
-        as "30s" or "5m" is converted."""
-        ms = int(round(_coerce_duration(global_ms, 1e3, "global_ms")))
-        self._native.set_timeout(global_ms=ms)
-
-    def set_default_task_timeout(self, ms: int | float | str = 0) -> None:
-        """Set the default per-task timeout. A bare number is milliseconds; a
-        string such as "30s" or "5m" is converted."""
-        ms_val = int(round(_coerce_duration(ms, 1e3, "ms")))
-        self._native.set_default_task_timeout(ms=ms_val)
 
     @property
     def threads(self) -> int:

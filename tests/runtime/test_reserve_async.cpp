@@ -645,7 +645,7 @@ TEST_CASE("a blocking get() on its own run loop does not wait") {
 }
 
 TEST_CASE("a frame destroyed while it waits leaks nothing") {
-    Runtime rt(ExecutorConfig{.thread_count = 2, .task_history = 0}, false);
+    Runtime rt(ExecutorConfig{.thread_count = 2, .task_history = 0});
     Budget budget(64 * MIB);
     memory::PoolHandle holds = open_pool("holds");
     memory::PoolHandle pool = open_pool("task");
@@ -1126,7 +1126,9 @@ TEST_CASE("a purge inside an allocation lets a cap waiter through") {
         std::this_thread::sleep_for(
             std::chrono::milliseconds(memory::detail::decay_ms() + 50));
         CHECK_FALSE(out.done.load());
-        holder.run([&] { large.add(1, 2 * MIB); });
+        // A purge stops at the end of the span list, so the first one can see
+        // a single span. The second starts at the head.
+        holder.run([&] { large.add(2, 2 * MIB); });
         CHECK(out.ends());
         CHECK(out.status.load() == memory::Status::Ok);
     }

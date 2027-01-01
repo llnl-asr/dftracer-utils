@@ -152,7 +152,7 @@ struct IgnoresCancel {
 }  // namespace
 
 TEST_CASE("a frame blocked on each awaitable completes at shutdown") {
-    Runtime rt(ExecutorConfig{.thread_count = 2}, false);
+    Runtime rt(ExecutorConfig{.thread_count = 2});
     Probe probe;
 
     SUBCASE("semaphore") {
@@ -409,7 +409,7 @@ TEST_CASE("a frame that a shutdown gives up on outlives the pool") {
     };
     coro::CoroTask<void> task = wait();
     {
-        Runtime rt(ExecutorConfig{.thread_count = 2}, false);
+        Runtime rt(ExecutorConfig{.thread_count = 2});
         rt.executor()->post(task.handle());
         wait_until_entered(probe);
         shutdown_or_fail(rt);
@@ -418,7 +418,7 @@ TEST_CASE("a frame that a shutdown gives up on outlives the pool") {
 }
 
 TEST_CASE("a worker blocked as shutdown begins can wait for another worker") {
-    Runtime rt(ExecutorConfig{.thread_count = 2}, false);
+    Runtime rt(ExecutorConfig{.thread_count = 2});
     Probe probe;
     Gate gate;
     dstd::Promise<void> resumed;
@@ -457,7 +457,7 @@ TEST_CASE("a worker blocked as shutdown begins can wait for another worker") {
 
 TEST_CASE("a task submitted as the executor stops is refused") {
     // A thread that passed the runtime's own check just before the stop.
-    Runtime rt(ExecutorConfig{.thread_count = 1}, false);
+    Runtime rt(ExecutorConfig{.thread_count = 1});
     rt.executor()->shutdown();
     auto nothing = []() -> coro::CoroTask<void> { co_return; };
     auto number = []() -> coro::CoroTask<int> { co_return 1; };
@@ -471,7 +471,7 @@ TEST_CASE("a task submitted as the executor stops is refused") {
 }
 
 TEST_CASE("a generator dropped after a scope fan-out does not terminate") {
-    Runtime rt(ExecutorConfig{.thread_count = 4}, false);
+    Runtime rt(ExecutorConfig{.thread_count = 4});
 
     struct Source {
         static coro::AsyncGenerator<int> numbers(std::atomic<int>* fanned) {
@@ -516,7 +516,7 @@ TEST_CASE("a generator dropped after a scope fan-out does not terminate") {
 }
 
 TEST_CASE("when_any cancels a CoroTask loser that never ends") {
-    Runtime rt(ExecutorConfig{.thread_count = 4}, false);
+    Runtime rt(ExecutorConfig{.thread_count = 4});
 
     std::atomic<std::size_t> winner_index{99};
     std::atomic<bool> loser_started{false};
@@ -576,8 +576,7 @@ void check_foreign_resume(dstd::StringView name, bool thread_outlives) {
     constexpr int ROUNDS = 50;
     int ended = 0;
     for (int round = 0; round < ROUNDS; ++round) {
-        auto rt = dstd::make_unique<Runtime>(ExecutorConfig{.thread_count = 2},
-                                             false);
+        auto rt = dstd::make_unique<Runtime>(ExecutorConfig{.thread_count = 2});
         ForeignHandoff handoff;
         std::atomic<bool> finished{false};
         std::atomic<bool> released{false};

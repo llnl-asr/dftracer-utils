@@ -15,8 +15,6 @@
 #include <dftracer/utils/python/core/type_helpers.h>
 #include <dftracer/utils/python/runtime/runtime.h>
 
-#include <chrono>
-
 using dftracer::utils::python::core::guard;
 using dftracer::utils::python::core::parse_kw;
 
@@ -197,29 +195,6 @@ static PyObject *Runtime_is_responsive(RuntimeObject *self,
     Py_END_ALLOW_THREADS return PyBool_FromLong(resp ? 1 : 0);
 }
 
-template <dftracer::utils::dstd::Result<void> (dftracer::utils::Runtime::*Set)(
-              std::chrono::milliseconds),
-          dftracer::utils::python::core::detail::FormatString Keyword>
-static PyObject *Runtime_set_ms(RuntimeObject *self, PyObject *args,
-                                PyObject *kwds) {
-    Py_ssize_t ms = 0;
-
-    if (!parse_kw<"|n">(args, kwds, {Keyword.text}, &ms)) {
-        return NULL;
-    }
-
-    if (!runtime_ready(self)) return NULL;
-
-    dftracer::utils::dstd::Result<void> set;
-    Py_BEGIN_ALLOW_THREADS set =
-        ((*self->runtime).*Set)(std::chrono::milliseconds(ms));
-    Py_END_ALLOW_THREADS if (!set) {
-        dftracer::utils::python::core::set_py_error(set.error());
-        return NULL;
-    }
-    Py_RETURN_NONE;
-}
-
 static PyObject *Runtime_wait_all(RuntimeObject *self,
                                   PyObject *Py_UNUSED(ignored)) {
     if (!runtime_ready(self)) return NULL;
@@ -285,24 +260,6 @@ static PyMethodDef Runtime_methods[] = {
      "queued, failed."},
     {"is_responsive", DFTRACER_UTILS_PYCFUNCTION(Runtime_is_responsive),
      METH_NOARGS, "Return True if the runtime is making progress."},
-    {"set_timeout",
-     DFTRACER_UTILS_PYCFUNCTION(
-         Runtime_set_ms<&dftracer::utils::Runtime::set_global_timeout,
-                        "global_ms">),
-     METH_VARARGS | METH_KEYWORDS,
-     "Set global timeout in milliseconds.\n"
-     "\n"
-     "Args:\n"
-     "    global_ms (int): Timeout in milliseconds (0 = no timeout).\n"},
-    {"set_default_task_timeout",
-     DFTRACER_UTILS_PYCFUNCTION(
-         Runtime_set_ms<&dftracer::utils::Runtime::set_default_task_timeout,
-                        "ms">),
-     METH_VARARGS | METH_KEYWORDS,
-     "Set default per-task timeout in milliseconds.\n"
-     "\n"
-     "Args:\n"
-     "    ms (int): Timeout in milliseconds (0 = no timeout).\n"},
     {"wait_all", DFTRACER_UTILS_PYCFUNCTION(Runtime_wait_all), METH_NOARGS,
      "Wait for all outstanding submitted tasks to complete."},
     {"__enter__", DFTRACER_UTILS_PYCFUNCTION(Runtime_enter), METH_NOARGS,

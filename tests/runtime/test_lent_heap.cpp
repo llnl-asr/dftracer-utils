@@ -144,7 +144,7 @@ void check_park_beside_read(const ExecutorConfig& config, Read read) {
     int fds[2];
     REQUIRE(::pipe(fds) == 0);
     const dstd::ScopedFd read_end(fds[0]);
-    Runtime rt(config, false);
+    Runtime rt(config);
     // Closed before the runtime ends, which waits for the read.
     const dstd::ScopedFd write_end(fds[1]);
     const auto reads = [&]() -> coro::CoroTask<ssize_t> {
@@ -235,8 +235,7 @@ TEST_CASE("the park of a backend that the caller gave lends nothing") {
     };
     Runtime rt(ExecutorConfig{.thread_count = 2,
                               .io_backend_factory = make,
-                              .io_backend_context = &parks},
-               false);
+                              .io_backend_context = &parks});
     CHECK(cap_wait::until([&] {
         memory::detail::trim(memory::detail::Mode::All);
         return parks.load() >= 20;

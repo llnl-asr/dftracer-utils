@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
-#include <dftracer/utils/dataframe/internal/pairwise_sum.h>
 #include <dftracer/utils/dataframe/internal/reduce_simd.h>
 
 #include <bit>
@@ -129,12 +128,6 @@ T minmax(const T* p, std::int64_t n) {
         }
         return settle_float_extreme<T, IsMax>(p, n, best);
     }
-}
-
-void SumF64(const void* p, std::int64_t n, dftu_scalar* out) {
-    out->kind = DFTU_SCALAR_TAG_F64;
-    const auto* x = static_cast<const double*>(p);
-    out->value.d = pairwise_sum([x](std::int64_t i) { return x[i]; }, 0, n);
 }
 
 // First index whose value equals `target`, scanned SIMD (FindFirstTrue gives
@@ -268,54 +261,6 @@ std::uint8_t OrMaskBytes(const std::uint8_t* data, const std::uint8_t* valid,
     return (vec_set || sacc != 0) ? 1 : 0;
 }
 
-template <class T, bool = std::is_integral_v<T>>
-struct ProductType {
-    using type = T;
-};
-template <class T>
-struct ProductType<T, true> {
-    using type = std::make_unsigned_t<T>;
-};
-
-// Lanewise running product then a horizontal fold. For i64/u64 the low-bits
-// (wrapping) multiply is associative, so the result equals the sequential
-// product exactly; for f64 the summation-style reassociation may differ in the
-// last ULP from a strict left fold.
-template <class T>
-T prod_novalid(const T* p, std::int64_t n) {
-    const hwy::HWY_NAMESPACE::ScalableTag<T> d;
-    const std::int64_t lanes =
-        static_cast<std::int64_t>(hwy::HWY_NAMESPACE::Lanes(d));
-    auto acc = hwy::HWY_NAMESPACE::Set(d, T{1});
-    std::int64_t i = 0;
-    for (; i + lanes <= n; i += lanes)
-        acc = hwy::HWY_NAMESPACE::Mul(acc, hwy::HWY_NAMESPACE::LoadU(d, p + i));
-    HWY_ALIGN T buf[64];
-    hwy::HWY_NAMESPACE::StoreU(acc, d, buf);
-    // Integers multiply unsigned: a signed product that overflows is UB.
-    using M = typename ProductType<T>::type;
-    M r = M{1};
-    for (std::int64_t k = 0; k < lanes; ++k)
-        r = static_cast<M>(r * static_cast<M>(buf[k]));
-    for (; i < n; ++i) r = static_cast<M>(r * static_cast<M>(p[i]));
-    return static_cast<T>(r);
-}
-
-void ProdI64(const void* p, std::int64_t n, dftu_scalar* o) {
-    o->kind = DFTU_SCALAR_TAG_I64;
-    o->value.i =
-        prod_novalid<std::int64_t>(static_cast<const std::int64_t*>(p), n);
-}
-void ProdU64(const void* p, std::int64_t n, dftu_scalar* o) {
-    o->kind = DFTU_SCALAR_TAG_U64;
-    o->value.u =
-        prod_novalid<std::uint64_t>(static_cast<const std::uint64_t*>(p), n);
-}
-void ProdF64(const void* p, std::int64_t n, dftu_scalar* o) {
-    o->kind = DFTU_SCALAR_TAG_F64;
-    o->value.d = prod_novalid<double>(static_cast<const double*>(p), n);
-}
-
 // The largest magnitude among the cells. An infinity gives infinity; a NaN is
 // dropped or kept as the target's Max does.
 void AbsMaxF64(const double* p, std::int64_t n, double* out) {
@@ -382,7 +327,6 @@ HWY_AFTER_NAMESPACE();
 #if HWY_ONCE
 namespace dftracer::utils::dataframe {
 
-HWY_EXPORT(SumF64);
 HWY_EXPORT(MinMaxI64);
 HWY_EXPORT(MinMaxU64);
 HWY_EXPORT(MinMaxF64);
@@ -400,9 +344,6 @@ HWY_EXPORT(ArgExtI32);
 HWY_EXPORT(ArgExtU32);
 HWY_EXPORT(ArgExtF32);
 HWY_EXPORT(OrMaskBytes);
-HWY_EXPORT(ProdI64);
-HWY_EXPORT(ProdU64);
-HWY_EXPORT(ProdF64);
 HWY_EXPORT(AbsMaxF64);
 HWY_EXPORT(FiniteAbsMaxF64);
 
@@ -413,15 +354,7 @@ bool reduce(const dftu_series& v, std::int32_t op, dftu_scalar& out) {
     const void* p = v.data.data();
     std::int64_t n = v.length;
 
-    if (op == DFTU_REDUCE_SUM) {
-        // Only Float64 needs help; integer sums already auto-vectorize and f32
-        // sum accumulates in double (scalar) to hold precision.
-        if (v.type == TypeId::Float64) {
-            HWY_DYNAMIC_DISPATCH(SumF64)(p, n, &out);
-            return true;
-        }
-        return false;
-    }
+    // The scalar sums vectorize as they are.
     if (op != DFTU_REDUCE_MIN && op != DFTU_REDUCE_MAX) return false;
     bool is_max = (op == DFTU_REDUCE_MAX);
     switch (v.type) {
@@ -538,25 +471,6 @@ bool all_bits(const dftu_series& v) {
         if ((nd & vb & s.partial_mask) != 0) return false;
     }
     return true;
-}
-
-bool product_simd(const dftu_series& v, dftu_scalar& out) {
-    if (v.validity.block()) return false;  // null-skip stays on the scalar path
-    const void* p = v.data.data();
-    const std::int64_t n = v.length;
-    switch (v.type) {
-        case TypeId::Int64:
-            HWY_DYNAMIC_DISPATCH(ProdI64)(p, n, &out);
-            return true;
-        case TypeId::Uint64:
-            HWY_DYNAMIC_DISPATCH(ProdU64)(p, n, &out);
-            return true;
-        case TypeId::Float64:
-            HWY_DYNAMIC_DISPATCH(ProdF64)(p, n, &out);
-            return true;
-        default:
-            return false;  // narrow types accumulate in a wider domain: scalar
-    }
 }
 
 double finite_abs_max(const double* p, std::int64_t n) {

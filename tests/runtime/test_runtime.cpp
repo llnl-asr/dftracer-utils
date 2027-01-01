@@ -284,7 +284,7 @@ TEST_CASE("Runtime - progress task details") {
 }
 
 TEST_CASE("Runtime - progress keeps only the task history limit") {
-    Runtime rt(ExecutorConfig{.thread_count = 2, .task_history = 2}, false);
+    Runtime rt(ExecutorConfig{.thread_count = 2, .task_history = 2});
     dftu_utils_test::ok(rt.submit(noop_async(), "first").wait());
     dftu_utils_test::ok(rt.submit(noop_async(), "second").wait());
     dftu_utils_test::ok(rt.submit(noop_async(), "third").wait());
@@ -294,7 +294,7 @@ TEST_CASE("Runtime - progress keeps only the task history limit") {
 }
 
 TEST_CASE("Runtime - a task that fails counts as failed") {
-    Runtime rt(ExecutorConfig{.thread_count = 2, .task_history = 0}, false);
+    Runtime rt(ExecutorConfig{.thread_count = 2, .task_history = 0});
     check_failed(rt.submit(throw_async(), "throw").get(), "test error");
     check_failed(rt.submit(throw_void_async(), "throw_void").wait(),
                  "schedule error");
@@ -304,7 +304,7 @@ TEST_CASE("Runtime - a task that fails counts as failed") {
 }
 
 TEST_CASE("Runtime - a failed task keeps its message in the history") {
-    Runtime rt(ExecutorConfig{.thread_count = 2, .task_history = 2}, false);
+    Runtime rt(ExecutorConfig{.thread_count = 2, .task_history = 2});
     check_failed(rt.submit(throw_async(), "throw").get(), "test error");
     auto p = rt.progress();
     REQUIRE(p.root_tasks.size() == 1);

@@ -127,7 +127,7 @@ void require_ran(const dstd::Result<void> &ran) {
 // Runs `body` as the only top-level coroutine and returns what it stored.
 template <class Body>
 Result run_on_executor(Body body) {
-    Runtime rt(ExecutorConfig{.thread_count = THREADS}, false);
+    Runtime rt(ExecutorConfig{.thread_count = THREADS});
     Result result;
     require_ran(rt.block_on(body(result)));
     return result;

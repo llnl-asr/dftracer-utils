@@ -4,7 +4,9 @@
 
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/types.h>
+#include <dftracer/utils/dstd/result.h>
 
 namespace dftracer::utils::dataframe {
 
@@ -20,14 +22,15 @@ constexpr TypeId arithmetic_type(TypeId t) noexcept {
 /// point runs before dispatch (see is_arithmetic_type's documentation):
 /// Float16 -> Float32 (exact) and Decimal128/Decimal256 -> Float64 (lossy).
 /// Every other type, including the plain numeric ones, passes through
-/// unchanged. Returns `v` itself when no promotion applies; otherwise returns
-/// a new column via `owned`, which the caller must dftu_series_free.
-inline const dftu_series* promote_for_arithmetic(const dftu_series* v,
-                                                 dftu_series*& owned) {
-    owned = nullptr;
+/// unchanged. Points @p v at the promoted column and gives its owner, which is
+/// invalid when no promotion applies.
+inline dstd::Result<Series> promote_for_arithmetic(const dftu_series*& v) {
     const TypeId to = arithmetic_type(v->type);
-    if (to != v->type) owned = dftu_series_cast(v, static_cast<dftu_dtype>(to));
-    return owned != nullptr ? owned : v;
+    if (to == v->type) return Series{};
+    DFTRACER_UTILS_TRY(Series owned, try_entry(dftu_series_cast, v,
+                                               static_cast<dftu_dtype>(to)));
+    if (owned.valid()) v = owned.handle();
+    return owned;
 }
 
 }  // namespace dftracer::utils::dataframe

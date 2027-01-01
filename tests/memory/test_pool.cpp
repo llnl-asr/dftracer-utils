@@ -7,11 +7,13 @@
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
 #include <dftracer/utils/memory/pool.h>
+#include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
 #include <memory/fresh_process.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -667,3 +669,48 @@ TEST_CASE("a child of root_pool reserves, counts a container and closes") {
     handle.close();
     CHECK_FALSE(handle);
 }
+
+TEST_CASE("the next request of its size takes a block made ahead") {
+    constexpr std::size_t SIZE = 4096, OTHER = 8192, ALIGN = 16;
+    const std::size_t before = general_live();
+    {
+        const BlockAhead ahead(SIZE, ALIGN);
+        REQUIRE(ahead.has_room());
+        const std::size_t with_one = general_live();
+        CHECK(with_one >= before + SIZE);
+        const BlockAhead inner(OTHER, ALIGN);
+        REQUIRE(inner.has_room());
+        const std::size_t with_two = general_live();
+
+        void* const first = allocate(SIZE, ALIGN);
+        CHECK(general_live() == with_two);
+        void* const second = allocate(SIZE, ALIGN);
+        CHECK(general_live() == with_two + (with_one - before));
+        CHECK(first != second);
+        deallocate(first, SIZE);
+        deallocate(second, SIZE);
+        CHECK(general_live() == with_two - (with_one - before));
+    }
+    CHECK(general_live() == before);
+}
+
+TEST_CASE("a small block is only tried ahead, and a refused one is none") {
+    const std::size_t before = general_live();
+    const BlockAhead small(BlockAhead::LEAST / 2, 16);
+    CHECK(small.has_room());
+    CHECK(general_live() == before);
+    const BlockAhead huge(std::numeric_limits<std::size_t>::max() / 4, 16);
+    CHECK_FALSE(huge.has_room());
+    CHECK(general_live() == before);
+}
+
+#if DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("a block of no bytes ahead asks the heap for nothing") {
+    set_request_probe([](std::size_t, bool) noexcept { return false; });
+    const BlockAhead none(0, 16);
+    const BlockAhead some(1, 16);
+    set_request_probe(nullptr);
+    CHECK(none.has_room());
+    CHECK_FALSE(some.has_room());
+}
+#endif

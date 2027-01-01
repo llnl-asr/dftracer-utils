@@ -816,13 +816,20 @@ dstd::Result<Pushdown> key_sets(const duql::Pipeline& p) {
                    ((pass->data<std::uint8_t>()[r >> 3] >> (r & 7)) & 1);
         };
         duql::detail::ArrayNode arr;
-        for (const auto& [key, rows] : t.rows)
-            for (const std::int64_t r : rows)
-                if (passes(r)) {
-                    if (auto lit = literal_of(keys, r))
-                        arr.elements.push_back(std::move(*lit));
-                    break;
-                }
+        const dstd::Span<const std::int64_t> rows = t.rows;
+        for (std::size_t k = 0;
+             k + 1 < t.starts.size() &&
+             arr.elements.size() <= trace::index::plan::SEMI_JOIN_CAP;
+             ++k) {
+            const auto of_key = rows.subspan(
+                static_cast<std::size_t>(t.starts[k]),
+                static_cast<std::size_t>(t.starts[k + 1] - t.starts[k]));
+            const auto first =
+                std::find_if(of_key.begin(), of_key.end(), passes);
+            if (first == of_key.end()) continue;
+            if (auto lit = literal_of(keys, *first))
+                arr.elements.push_back(std::move(*lit));
+        }
         // Past the cap the list prunes nothing, and the lookup term filters
         // the same rows without a per-record scan of the list.
         if (arr.elements.size() > trace::index::plan::SEMI_JOIN_CAP) return;

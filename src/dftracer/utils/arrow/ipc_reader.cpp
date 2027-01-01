@@ -229,9 +229,11 @@ dstd::Result<dstd::Optional<DataFrame>> Reader::Impl::next_batch() {
     nano_error.message[0] = '\0';
     ArrowBufferView header;
     ArrowBufferView body;
+    // The place moves after a good read, so an error leaves out no batch.
+    std::size_t next_pos = pos;
     if (is_file) {
         if (index >= blocks.size()) return dstd::Optional<DataFrame>{};
-        const ArrowIpcFileBlock& block = blocks[index++];
+        const ArrowIpcFileBlock& block = blocks[index];
         header = view_at(data, block.offset, block.metadata_length);
         body = view_at(data, block.offset + block.metadata_length,
                        block.body_length);
@@ -256,8 +258,8 @@ dstd::Result<dstd::Optional<DataFrame>> Reader::Impl::next_batch() {
         header = view_at(data, static_cast<std::int64_t>(pos), header_size);
         body = view_at(data, static_cast<std::int64_t>(pos) + header_size,
                        body_size);
-        pos += static_cast<std::size_t>(header_size) +
-               static_cast<std::size_t>(body_size);
+        next_pos += static_cast<std::size_t>(header_size) +
+                    static_cast<std::size_t>(body_size);
     }
 
     if (ArrowIpcDecoderDecodeHeader(decoder, header, &nano_error) !=
@@ -286,6 +288,8 @@ dstd::Result<dstd::Optional<DataFrame>> Reader::Impl::next_batch() {
             "'{}'">(common::ErrorCode::NotFound, frame.names[i]);
     }
     rows += frame.num_rows();
+    if (is_file) ++index;
+    pos = next_pos;
     return dstd::Optional<DataFrame>(std::move(frame));
 }
 

@@ -4,7 +4,6 @@
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dstd/memory.h>
-#include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/python/core/arrow_helpers.h>
 #include <dftracer/utils/python/frame/series_detail.h>
 #include <dftracer/utils/python/runtime/task_handle.h>
@@ -126,22 +125,12 @@ bool numpy_format_type(const char* fmt, Py_ssize_t itemsize, TypeId* out) {
     return false;
 }
 
-// What a borrowed numpy column owns: the Py_buffer that keeps the data alive,
-// and a copy of the null mask, because the mask the caller built lives on this
-// frame's stack and the column only borrows bitmaps.
-struct BorrowedColumn {
-    Py_buffer* view = nullptr;
-    dftracer::utils::dstd::Vector<std::uint8_t> mask;
-};
-
 // Drop a borrowed numpy buffer once the column's last reference is gone. Runs
 // from Series destruction, which may be off the interpreter thread. After the
 // interpreter exits the array is left to the process exit.
 void numpy_buffer_release(void* ctx) {
-    dftracer::utils::dstd::UniquePtr<BorrowedColumn> held(
-        static_cast<BorrowedColumn*>(ctx));
-    if (!held) return;
-    dftracer::utils::dstd::UniquePtr<Py_buffer> view(held->view);
+    if (ctx == nullptr) return;
+    dstd::UniquePtr<Py_buffer> view(static_cast<Py_buffer*>(ctx));
     dftracer::utils::python::runtime::with_gil(
         [&] { PyBuffer_Release(view.get()); });
 }
@@ -178,84 +167,52 @@ PyObject* vec_from_numpy(PyObject* /*self*/, PyObject* call_args) {
     }
     const std::int64_t n = view->shape ? view->shape[0] : 0;
 
-    // A bitmap of the nulls and one of the bools. A Bool column copies both.
-    const std::size_t bitmaps = type == TypeId::Bool
-                                    ? (mask_obj != Py_None ? 4 : 2)
-                                    : (mask_obj != Py_None ? 1 : 0);
-    memory::Reservation room;
-    if (!admit_import(room, bitmaps * static_cast<std::size_t>((n + 7) / 8))) {
+    // A byte per row, nonzero where null.
+    Py_buffer mask{};
+    if (mask_obj != Py_None &&
+        PyObject_GetBuffer(mask_obj, &mask, PyBUF_SIMPLE) != 0) {
         PyBuffer_Release(view);
         return nullptr;
     }
-
-    // Null rows: a byte per row, nonzero where null.
-    dstd::Vector<std::uint8_t> validity;
-    if (mask_obj != Py_None) {
-        Py_buffer m{};
-        if (PyObject_GetBuffer(mask_obj, &m, PyBUF_SIMPLE) != 0) {
-            PyBuffer_Release(view);
-            return nullptr;
+    const auto with_mask = [&](Series column) -> PyObject* {
+        if (mask_obj != Py_None && column.valid()) {
+            const auto* nulls = static_cast<const std::uint8_t*>(mask.buf);
+            auto made = with_nulls(std::move(column), [nulls](std::int64_t i) {
+                return nulls[i] != 0;
+            });
+            column = refused("Series", made) ? Series{} : std::move(*made);
         }
-        if (m.len != n) {
-            PyBuffer_Release(&m);
-            PyBuffer_Release(view);
-            PyErr_SetString(PyExc_ValueError,
-                            "mask and array differ in length");
-            return nullptr;
-        }
-        validity.assign(static_cast<std::size_t>((n + 7) / 8), 0);
-        const auto* bytes = static_cast<const std::uint8_t*>(m.buf);
-        for (std::int64_t i = 0; i < n; ++i)
-            if (!bytes[i])
-                validity[static_cast<std::size_t>(i >> 3)] |=
-                    static_cast<std::uint8_t>(1U << (i & 7));
-        PyBuffer_Release(&m);
-    }
-    const std::uint8_t* valid = validity.empty() ? nullptr : validity.data();
-
-    if (type == TypeId::Bool) {  // one byte per bool -> bit-packed
-        dstd::Vector<std::uint8_t> packed(static_cast<std::size_t>((n + 7) / 8),
-                                          0);
-        const auto* bytes = static_cast<const std::uint8_t*>(view->buf);
-        for (std::int64_t i = 0; i < n; ++i)
-            if (bytes[i])
-                packed[static_cast<std::size_t>(i >> 3)] |=
-                    static_cast<std::uint8_t>(1U << (i & 7));
+        if (mask_obj != Py_None) PyBuffer_Release(&mask);
+        return column.valid()
+                   ? make_series(std::move(column))
+                   : invalid_result(PyExc_RuntimeError,
+                                    "cannot make a column of the array");
+    };
+    if (mask_obj != Py_None && mask.len != n) {
+        PyBuffer_Release(&mask);
         PyBuffer_Release(view);
-        return make_series(Series::flat(TypeId::Bool, packed.data(), n, valid));
+        PyErr_SetString(PyExc_ValueError, "mask and array differ in length");
+        return nullptr;
+    }
+    if (type == TypeId::Bool) {  // one byte per bool -> bit-packed
+        auto packed = dataframe::MarkedBits::try_make(n);
+        if (!refused("Series", packed)) {
+            const auto* bytes = static_cast<const std::uint8_t*>(view->buf);
+            for (std::int64_t i = 0; i < n; ++i) packed->set(i, bytes[i] != 0);
+        }
+        PyBuffer_Release(view);
+        return with_mask(packed ? packed->finish() : Series{});
     }
     // An empty array has no memory to borrow (the release would not run on a
     // null/zero-length buffer), so copy the (empty) column and free the view.
     if (n == 0 || view->buf == nullptr) {
-        Series col = Series::flat(type, view->buf, n, valid);
         PyBuffer_Release(view);
-        if (!col.valid()) {
-            PyErr_SetString(PyExc_RuntimeError,
-                            "failed to build an empty column");
-            return nullptr;
-        }
-        return make_series(std::move(col));
+        return with_mask(Series::flat(type, nullptr, 0, nullptr));
     }
-    // The column borrows the data and the bitmap, so the release context keeps
-    // both alive: the Py_buffer and a heap copy of the mask, which lives on
-    // this frame.
-    dftracer::utils::dstd::UniquePtr<BorrowedColumn> held =
-        dftracer::utils::dstd::make_unique<BorrowedColumn>();
-    held->view = view;
-    held->mask = std::move(validity);
-    view_owner.release();
-    BorrowedColumn* ctx = held.release();
-    dftu_series* h = dftu_series_new_flat_borrowed(
-        static_cast<dftu_dtype>(type), view->buf, n,
-        ctx->mask.empty() ? nullptr : ctx->mask.data(), numpy_buffer_release,
-        ctx);
-    if (!h) {
-        // The constructor already ran the release, which freed `ctx`.
-        PyErr_SetString(PyExc_RuntimeError,
-                        "failed to borrow the numpy buffer");
-        return nullptr;
-    }
-    return make_series(Series{h});
+    // The column borrows the data, so its release gives the Py_buffer back.
+    return with_mask(Series{dftu_series_new_flat_borrowed(
+        static_cast<dftu_dtype>(type), view->buf, n, nullptr,
+        numpy_buffer_release, view_owner.release())});
 }
 
 }  // namespace dftracer::utils::python::frame::series_detail

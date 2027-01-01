@@ -142,20 +142,16 @@ inline dstd::Optional<TemporalResult> temporal_scalarop_result(TypeId a_id,
     return dstd::nullopt;
 }
 
-/// Rescales `n` int64 ticks in `from` up to the finer `to` (multiplying by
-/// the exact integer ratio between the two granularities), checked for
-/// int64 overflow. Only called when `from != to`, coarse-to-fine (see
-/// finer_unit): the caller never asks this to divide, which would truncate.
-inline dstd::Optional<dstd::Vector<std::int64_t>> rescale_ticks_up(
-    const std::int64_t* p, std::size_t n, TimeUnit from, TimeUnit to) {
-    const std::int64_t ratio = nanos_per_unit(from) / nanos_per_unit(to);
-    dstd::Vector<std::int64_t> out(n);
-    for (std::size_t i = 0; i < n; ++i) {
-        std::int64_t r;
-        if (dstd::bits::mul_overflow(p[i], ratio, &r)) return dstd::nullopt;
-        out[i] = r;
-    }
-    return out;
+/// Puts `n` ticks times `ratio`, the finer ticks in one of theirs, into `out`.
+/// False when one passes int64.
+template <class T>
+bool rescale_ticks(const T* p, std::size_t n, std::int64_t ratio,
+                   std::int64_t* out) {
+    for (std::size_t i = 0; i < n; ++i)
+        if (dstd::bits::mul_overflow(static_cast<std::int64_t>(p[i]), ratio,
+                                     &out[i]))
+            return false;
+    return true;
 }
 
 }  // namespace dftracer::utils::dataframe

@@ -13,6 +13,7 @@
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/budget_share.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
+#include <dftracer/utils/dataframe/internal/byte_writer.h>
 #include <dftracer/utils/dataframe/internal/child_range.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/holder.h>
@@ -30,6 +31,7 @@
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/ptr_hash.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/try_reserve.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/heap.h>
@@ -51,8 +53,8 @@ namespace dftracer::utils::dataframe::spill {
 namespace {
 
 template <class T>
-void put_pod(dstd::String& out, T v) {
-    out.append(reinterpret_cast<const char*>(&v), sizeof(T));
+void put_pod(ByteWriter& out, T v) {
+    out.append(&v, sizeof(T));
 }
 
 // The bytes of a blob being read. A read past the end sets `bad` and gives
@@ -75,10 +77,6 @@ T get_pod(In& in) {
     return v;
 }
 
-void put_bytes(dstd::String& out, const void* data, std::size_t n) {
-    out.append(static_cast<const char*>(data), n);
-}
-
 const std::uint8_t* take_bytes(In& in, std::size_t n) {
     if (in.bad || static_cast<std::size_t>(in.end - in.p) < n) {
         in.bad = true;
@@ -98,15 +96,26 @@ dstd::Unexpected<dstd::Error> short_run_read() {
     return common::make_error<"spill: short run read">(common::ErrorCode::Io);
 }
 
-// Validity bitmap (Arrow layout, 1 = valid) built from per-row null flags.
-dstd::Vector<std::uint8_t> validity_bitmap(const Series& s) {
+// The error of a step, `what`, that the hard limit has no room for.
+dstd::Unexpected<dstd::Error> no_room(std::size_t bytes,
+                                      dstd::StringView what) {
+    return dstd::Unexpected(
+        dstd::Error::from_format<"spill: no memory for {} bytes to {}">(
+            dstd::Condition::OutOfMemory, bytes, what));
+}
+
+std::size_t validity_size(std::int64_t rows) {
+    return static_cast<std::size_t>((rows + 7) / 8);
+}
+
+// Writes the validity bitmap of the FLAT column `s`, which has nulls, to `to`.
+// The bits past the last row are 0.
+void write_validity(const Series& s, void* to) {
     const std::int64_t n = s.length();
-    dstd::Vector<std::uint8_t> bits(static_cast<std::size_t>((n + 7) / 8), 0);
-    for (std::int64_t i = 0; i < n; ++i)
-        if (!s.is_null(i))
-            bits[static_cast<std::size_t>(i >> 3)] |=
-                static_cast<std::uint8_t>(1u << (i & 7));
-    return bits;
+    auto* const bits = static_cast<std::uint8_t*>(to);
+    std::memcpy(bits, s.handle()->validity.data(), validity_size(n));
+    if (n % 8 != 0)
+        bits[n / 8] &= static_cast<std::uint8_t>((1u << (n % 8)) - 1);
 }
 
 }  // namespace
@@ -226,9 +235,13 @@ class SpoolReader : public Cursor {
         MorselResult mem;
         if (try_next(max_rows, mem)) co_return std::move(mem);
         if (at_ == offsets_->size()) co_return dstd::nullopt;
-        const auto sought = disk_->seek((*offsets_)[at_++]);
+        const auto sought = disk_->seek((*offsets_)[at_]);
         if (!sought) co_return sought.error();
-        co_return co_await disk_->next(max_rows);
+        auto reading = disk_->next(max_rows);
+        MorselResult read = co_await std::move(reading);
+        // A read that failed can be tried again.
+        if (read) ++at_;
+        co_return read;
     }
 
     // True only while replaying the in-memory prefix, which shares buffers and
@@ -288,8 +301,10 @@ class SpoolReverseReader : public Cursor {
         if (!offsets_.empty()) {
             const auto sought = disk_->seek(offsets_.back());
             if (!sought) co_return sought.error();
-            offsets_.pop_back();
-            co_return co_await disk_->next(max_rows);
+            auto reading = disk_->next(max_rows);
+            MorselResult read = co_await std::move(reading);
+            if (read) offsets_.pop_back();
+            co_return read;
         }
         if (left_ == 0) co_return dstd::nullopt;
         const Morsel& m = (*mem_)[--left_];
@@ -318,7 +333,7 @@ constexpr std::uint8_t TRAILER_JSON = 1;
 constexpr std::uint8_t TRAILER_NAMED = 2;
 constexpr std::uint8_t TRAILER_UNTYPED = 4;
 
-void put_series_trailer(dstd::String& out, const Series& s) {
+void put_series_trailer(ByteWriter& out, const Series& s) {
     const dftu_series& h = *s.handle();
     const dstd::StringView name = s.name();
     put_pod<std::uint8_t>(
@@ -329,74 +344,115 @@ void put_series_trailer(dstd::String& out, const Series& s) {
     put_pod<std::int32_t>(out, static_cast<std::int32_t>(h.time_unit()));
     put_pod<std::uint32_t>(out,
                            static_cast<std::uint32_t>(h.timezone().size()));
-    put_bytes(out, h.timezone().data(), h.timezone().size());
+    out.append(h.timezone().data(), h.timezone().size());
     if (name.empty()) return;
     put_pod<std::uint32_t>(out, static_cast<std::uint32_t>(name.size()));
-    put_bytes(out, name.data(), name.size());
+    out.append(name.data(), name.size());
 }
 
 // Offsets are written from 0, so a slice that shares its parent's buffers
 // costs only its own bytes.
 template <class Off>
-void put_offsets_and_data(dstd::String& out, const Off* offs, std::int64_t n,
+void put_offsets(ByteWriter& out, const Off* offs, std::int64_t n) {
+    char* to = out.extend(static_cast<std::size_t>(n + 1) * sizeof(Off));
+    if (to == nullptr) return;
+    for (std::int64_t i = 0; i <= n; ++i, to += sizeof(Off)) {
+        const Off from_0 = n > 0 ? static_cast<Off>(offs[i] - offs[0]) : Off{0};
+        std::memcpy(to, &from_0, sizeof(Off));
+    }
+}
+
+template <class Off>
+void put_offsets_and_data(ByteWriter& out, const Off* offs, std::int64_t n,
                           const std::uint8_t* data) {
-    const Off base = n > 0 ? offs[0] : Off{0};
-    const std::int64_t nbytes = n > 0 ? offs[n] - base : 0;
+    const std::int64_t nbytes = n > 0 ? offs[n] - offs[0] : 0;
     put_pod<std::int64_t>(out, nbytes);
-    for (std::int64_t i = 0; i <= n; ++i)
-        put_pod<Off>(out, n > 0 ? static_cast<Off>(offs[i] - base) : Off{0});
+    put_offsets(out, offs, n);
     if (nbytes > 0)
-        put_bytes(out, data + base, static_cast<std::size_t>(nbytes));
+        out.append(data + offs[0], static_cast<std::size_t>(nbytes));
+}
+
+// The offsets of the list column `s` and the values between them.
+template <class Off>
+dstd::Result<void> put_list(ByteWriter& out, const Series& s, const Off* offs) {
+    const std::int64_t n = s.length();
+    put_offsets(out, offs, n);
+    const std::int64_t first = n > 0 ? offs[0] : 0;
+    const std::int64_t end = n > 0 ? offs[n] : 0;
+    DFTRACER_UTILS_TRY(
+        const Series values,
+        (child_range<false, "spill: cannot gather a {} list child">(
+            s.child(0), first, end - first)));
+    return put_series(out, values);
+}
+
+// The values, offsets and validity of `c` once it is FLAT.
+std::size_t flat_size(const Series& c) {
+    using dstd::bits::add_sat;
+    using dstd::bits::mul_sat;
+    const dftu_series& h = *c.handle();
+    const auto rows = static_cast<std::size_t>(h.length);
+    const std::size_t bits = (rows + 7) / 8;
+    if (is_text_field_type(h.type)) {
+        const std::size_t text = text_bytes(h, 0, h.length);
+        const bool is_wide =
+            is_wide_offset_type(h.type) || !fits_int32_offsets(text);
+        const std::size_t offsets =
+            (rows + 1) *
+            (is_wide ? sizeof(std::int64_t) : sizeof(std::int32_t));
+        return add_sat(text, offsets + bits);
+    }
+    if (const auto w = byte_width(h.type, h.fixed_size()))
+        return add_sat(mul_sat(rows, *w), bits);
+    return add_sat(flat_bytes(c), bits);
 }
 
 }  // namespace
 
-dstd::Result<void> put_series(dstd::String& out, const Series& s_in) {
-    Series s =
-        s_in.encoding() == Encoding::Flat ? s_in.share() : s_in.materialize();
+std::size_t encoded_bytes(const Series& s) {
+    using dstd::bits::add_sat;
+    // The type, the counts, the parameters and the trailer.
+    constexpr std::size_t FIXED = 64;
+    const dftu_series& h = *s.handle();
+    const std::size_t head = FIXED + h.timezone().size() + s.name().size();
+    if (!s.is_flat() || !is_nested(h.type)) return add_sat(head, flat_size(s));
+    const auto rows = static_cast<std::size_t>(h.length);
+    std::size_t bytes = head + rows / 8 + (rows + 1) * sizeof(std::int64_t);
+    for (const dftu_nested& n : h.nested)
+        bytes = add_sat(
+            bytes, n.name.size() + encoded_bytes(Series{
+                                       dftu_series_share(n.series.get())}));
+    return bytes;
+}
+
+dstd::Result<void> put_series(ByteWriter& out, const Series& s_in) {
+    DFTRACER_UTILS_TRY(const Series s, try_materialize(*s_in.handle()));
     const TypeId t = s.type();
     const std::int64_t n = s.length();
     const std::int64_t nulls = s.null_count();
     put_pod<std::int32_t>(out, static_cast<std::int32_t>(t));
     put_pod<std::int64_t>(out, n);
     put_pod<std::int64_t>(out, nulls);
-    if (nulls > 0) {
-        dstd::Vector<std::uint8_t> v = validity_bitmap(s);
-        put_bytes(out, v.data(), v.size());
-    }
+    if (nulls > 0)
+        if (char* const to = out.extend(validity_size(n)))
+            write_validity(s, to);
     if (t == TypeId::FixedSizeList) {
         const std::int32_t width = s.handle()->fixed_size();
         put_pod<std::int32_t>(out, width);
-        auto values =
-            child_range<false, "spill: cannot gather a {} list child">(
-                s.child(0), 0, n * width);
-        if (!values) return values.error();
-        auto put = put_series(out, *values);
-        if (!put) return put;
+        DFTRACER_UTILS_TRY(
+            const Series values,
+            (child_range<false, "spill: cannot gather a {} list child">(
+                s.child(0), 0, n * width)));
+        DFTRACER_UTILS_TRY_VOID(put_series(out, values));
         put_series_trailer(out, s);
-        return {};
+        return out.state();
     }
     if (t == TypeId::List || t == TypeId::LargeList || t == TypeId::Map) {
-        const bool wide = t == TypeId::LargeList;
-        dstd::Vector<std::int64_t> offs(static_cast<std::size_t>(n + 1));
-        for (std::int64_t i = 0; i <= n; ++i)
-            offs[static_cast<std::size_t>(i)] =
-                wide ? s.offsets64()[i] : s.offsets()[i];
-        const std::int64_t base = offs.front();
-        for (auto& o : offs) o -= base;
-        for (const std::int64_t o : offs)
-            if (wide)
-                put_pod<std::int64_t>(out, o);
-            else
-                put_pod<std::int32_t>(out, static_cast<std::int32_t>(o));
-        auto values =
-            child_range<false, "spill: cannot gather a {} list child">(
-                s.child(0), base, offs.back());
-        if (!values) return values.error();
-        auto put = put_series(out, *values);
-        if (!put) return put;
+        DFTRACER_UTILS_TRY_VOID(t == TypeId::LargeList
+                                    ? put_list(out, s, s.offsets64())
+                                    : put_list(out, s, s.offsets()));
         put_series_trailer(out, s);
-        return {};
+        return out.state();
     }
     if (t == TypeId::Struct) {
         const std::int64_t fields = s.num_children();
@@ -405,24 +461,23 @@ dstd::Result<void> put_series(dstd::String& out, const Series& s_in) {
             const dstd::String name = s.field_name(i);
             put_pod<std::uint32_t>(out,
                                    static_cast<std::uint32_t>(name.size()));
-            put_bytes(out, name.data(), name.size());
-            auto put = put_series(out, s.child(i));
-            if (!put) return put;
+            out.append(name.data(), name.size());
+            DFTRACER_UTILS_TRY_VOID(put_series(out, s.child(i)));
         }
         put_series_trailer(out, s);
-        return {};
+        return out.state();
     }
     if (t == TypeId::Decimal128 || t == TypeId::Decimal256) {
         // read_f64 divides by 10^decimal_scale, so it must round-trip too.
         const DataType dt = s.data_type();
         put_pod<std::int32_t>(out, dt.decimal_precision());
         put_pod<std::int32_t>(out, dt.decimal_scale());
-        put_bytes(out, dftu_series_data(s.handle()), buffer_bytes(t, n));
+        out.append(dftu_series_data(s.handle()), buffer_bytes(t, n));
     } else if (t == TypeId::FixedSizeBinary) {
         const std::int32_t width = dftu_series_fixed_size(s.handle());
         put_pod<std::int32_t>(out, width);
-        put_bytes(
-            out, dftu_series_data(s.handle()),
+        out.append(
+            dftu_series_data(s.handle()),
             static_cast<std::size_t>(n) * static_cast<std::size_t>(width));
     } else if (is_wide_offset_type(t)) {  // LargeString / LargeBinary
         put_offsets_and_data(
@@ -434,22 +489,30 @@ dstd::Result<void> put_series(dstd::String& out, const Series& s_in) {
             static_cast<const std::uint8_t*>(dftu_series_data(s.handle())));
     } else {
         const std::size_t bytes = buffer_bytes(t, n);
-        put_bytes(out, dftu_series_data(s.handle()), bytes);
+        out.append(dftu_series_data(s.handle()), bytes);
     }
     put_series_trailer(out, s);
-    return {};
+    return out.state();
 }
 
 namespace {
 
 dstd::Result<Series> get_series_data(In& in);
 
-// Gives `col` a copy of the validity bits read for it, when there are nulls.
-void set_validity(dftu_series* col, const std::uint8_t* validity,
-                  std::int64_t n, std::int64_t nulls) {
-    if (validity == nullptr) return;
-    col->validity = copy_bitmap(validity, n);
-    col->null_count = nulls;
+// A FLAT column of `n` rows that has no values yet and, when there are nulls, a
+// copy of the validity bits read for it.
+dstd::Result<Series> without_values(TypeId type, std::int64_t n,
+                                    const std::uint8_t* validity,
+                                    std::int64_t nulls) {
+    Series s{new dftu_series()};
+    dftu_series& h = *s.handle();
+    h.type = type;
+    h.encoding = Encoding::Flat;
+    h.length = n;
+    if (validity == nullptr) return s;
+    DFTRACER_UTILS_TRY(h.validity, try_copy_buffer(validity, validity_size(n)));
+    h.null_count = nulls;
+    return s;
 }
 
 dstd::Result<Series> get_series_in(In& in) {
@@ -496,23 +559,18 @@ dstd::Result<Series> get_series_data(In& in) {
     const std::int64_t nulls = get_pod<std::int64_t>(in);
     if (in.bad) return truncated_read();
     const std::uint8_t* validity = nullptr;
-    if (nulls > 0)
-        validity = take_bytes(in, static_cast<std::size_t>((n + 7) / 8));
+    if (nulls > 0) validity = take_bytes(in, validity_size(n));
     if (in.bad) return truncated_read();
-    const auto dt = static_cast<dftu_dtype>(static_cast<std::int32_t>(type));
+    DFTRACER_UTILS_TRY(Series s, without_values(type, n, validity, nulls));
+    dftu_series* const col = s.handle();
     if (type == TypeId::FixedSizeList) {
         const auto width = get_pod<std::int32_t>(in);
         if (in.bad) return truncated_read();
         auto child = get_series_in(in);
         if (!child) return child;
-        auto* col = new dftu_series();
-        col->type = type;
-        col->encoding = Encoding::Flat;
-        col->length = n;
         col->set_fixed_size(width);
         col->set_child(adopt_series(child->release()));
-        set_validity(col, validity, n, nulls);
-        return Series{col};
+        return s;
     }
     if (type == TypeId::List || type == TypeId::LargeList ||
         type == TypeId::Map) {
@@ -524,26 +582,13 @@ dstd::Result<Series> get_series_data(In& in) {
         if (in.bad) return truncated_read();
         auto child = get_series_in(in);
         if (!child) return child;
-        auto* col = new dftu_series();
-        col->type = type;
-        col->encoding = Encoding::Flat;
-        col->length = n;
-        auto buffer = new_buffer(off_bytes);
-        if (off_bytes != 0) std::memcpy(writable(buffer), offs, off_bytes);
-        col->offsets = std::move(buffer);
+        DFTRACER_UTILS_TRY(col->offsets, try_copy_buffer(offs, off_bytes));
         col->set_child(adopt_series(child->release()));
-        set_validity(col, validity, n, nulls);
-        return Series{col};
+        return s;
     }
     if (type == TypeId::Struct) {
         const auto fields = get_pod<std::int32_t>(in);
         if (in.bad) return truncated_read();
-        auto* col = new dftu_series();
-        col->type = type;
-        col->encoding = Encoding::Flat;
-        col->length = n;
-        // Frees the column on a failed read.
-        Series owner{col};
         for (std::int32_t i = 0; i < fields; ++i) {
             const auto name_bytes = get_pod<std::uint32_t>(in);
             const auto* name = take_bytes(in, name_bytes);
@@ -554,8 +599,7 @@ dstd::Result<Series> get_series_data(In& in) {
             col->nested.push_back(
                 {adopt_series(child->release()), std::move(field)});
         }
-        set_validity(col, validity, n, nulls);
-        return owner;
+        return s;
     }
     if (type == TypeId::Decimal128 || type == TypeId::Decimal256) {
         const std::int32_t precision = get_pod<std::int32_t>(in);
@@ -563,14 +607,9 @@ dstd::Result<Series> get_series_data(In& in) {
         const std::size_t bytes = buffer_bytes(type, n);
         const std::uint8_t* data = take_bytes(in, bytes);
         if (in.bad) return truncated_read();
-        auto* col = new dftu_series();
-        col->type = type;
-        col->encoding = Encoding::Flat;
-        col->length = n;
         col->set_decimal(precision, scale);
-        col->data = copy_buffer(data, bytes);
-        set_validity(col, validity, n, nulls);
-        return Series{col};
+        DFTRACER_UTILS_TRY(col->data, try_copy_buffer(data, bytes));
+        return s;
     }
     if (type == TypeId::FixedSizeBinary) {
         const std::int32_t width = get_pod<std::int32_t>(in);
@@ -578,14 +617,9 @@ dstd::Result<Series> get_series_data(In& in) {
             static_cast<std::size_t>(n) * static_cast<std::size_t>(width);
         const std::uint8_t* data = take_bytes(in, bytes);
         if (in.bad) return truncated_read();
-        auto* col = new dftu_series();
-        col->type = type;
-        col->encoding = Encoding::Flat;
-        col->length = n;
         col->set_fixed_size(width);
-        col->data = copy_buffer(data, bytes);
-        set_validity(col, validity, n, nulls);
-        return Series{col};
+        DFTRACER_UTILS_TRY(col->data, try_copy_buffer(data, bytes));
+        return s;
     }
     if (is_wide_offset_type(type) || !byte_width(type)) {
         // String, Binary, LargeString and LargeBinary. The offsets sit at any
@@ -599,19 +633,16 @@ dstd::Result<Series> get_series_data(In& in) {
         const std::uint8_t* data =
             take_bytes(in, static_cast<std::size_t>(nbytes));
         if (in.bad) return truncated_read();
-        auto* col = new dftu_series();
-        col->type = type;
-        col->encoding = Encoding::Flat;
-        col->length = n;
-        col->offsets = copy_buffer(offs, off_bytes);
-        col->data = copy_buffer(data, static_cast<std::size_t>(nbytes));
-        set_validity(col, validity, n, nulls);
-        return Series{col};
+        DFTRACER_UTILS_TRY(col->offsets, try_copy_buffer(offs, off_bytes));
+        DFTRACER_UTILS_TRY(
+            col->data, try_copy_buffer(data, static_cast<std::size_t>(nbytes)));
+        return s;
     }
     const std::size_t bytes = buffer_bytes(type, n);
     const std::uint8_t* data = take_bytes(in, bytes);
     if (in.bad) return truncated_read();
-    return Series{dftu_series_new_flat(dt, data, n, validity)};
+    DFTRACER_UTILS_TRY(col->data, try_copy_buffer(data, bytes));
+    return s;
 }
 
 }  // namespace
@@ -649,7 +680,6 @@ struct Piece {
     const void* src = nullptr;
     std::size_t bytes = 0;
     std::size_t at = 0;
-    dstd::Vector<std::uint8_t> owned;
 };
 
 struct ColumnPlan {
@@ -657,7 +687,7 @@ struct ColumnPlan {
     // Whether the values behind the rows of `flat` stay in memory.
     bool is_shared = false;
     Piece text, validity, offsets, data;
-    BufferView rebased_offsets;
+    BufferView bits, rebased_offsets;
 };
 
 // The views of a VIEW column, or the row numbers of a selection over one, when
@@ -672,10 +702,12 @@ Series repeated_views(const Series& c) {
         flat_bytes(c) / FAR_ABOVE <=
             static_cast<std::size_t>(dftu_series_buffer_bytes(&h)))
         return Series{};
-    Series rows{new_flat_like(
-        h, is_selection ? TypeId::Int64 : TypeId::FixedSizeBinary, 0)};
+    Series rows =
+        flat_over(is_selection ? TypeId::Int64 : TypeId::FixedSizeBinary,
+                  h.data, h.length);
     if (!is_selection) rows.handle()->set_fixed_size(VIEW_BYTES);
-    rows.handle()->data = h.data;
+    rows.handle()->null_count = h.null_count;
+    rows.handle()->validity = h.validity;
     return rows;
 }
 
@@ -689,12 +721,14 @@ bool is_one_text(const Series& c) {
 }
 
 // The rows of `c`, all one text, as views of one copy of it.
-Series views_of_one_text(const Series& c) {
-    const Series one = c.slice(0, 1).materialize();
+dstd::Result<Series> views_of_one_text(const Series& c) {
+    DFTRACER_UTILS_TRY(Series one, try_slice(*c.handle(), 0, 1));
+    DFTRACER_UTILS_TRY(one, try_materialize(*one.handle()));
     ViewBuilder views;
     views.reserve(c.length());
+    // The text is at the start of its buffer, so no row makes a copy of it.
     for (std::int64_t i = 0; i < c.length(); ++i)
-        views.append_row(*one.handle(), 0);
+        (void)views.append_row(*one.handle(), 0);
     Series out = views.finish(c.type(), c.is_json());
     adopt_type_from(*out.handle(), *c.handle());
     return out;
@@ -784,7 +818,7 @@ dstd::Result<dstd::Vector<Series>> PartFile::append(
             c.encoding() == Encoding::Constant)
             continue;
         if (is_one_text(c)) {
-            cp.flat = views_of_one_text(c);
+            DFTRACER_UTILS_TRY(cp.flat, views_of_one_text(c));
             const dftu_series& views = *cp.flat.handle();
             if (!views.blobs->empty())
                 place(cp.text, views.blobs->front().data(),
@@ -797,40 +831,42 @@ dstd::Result<dstd::Vector<Series>> PartFile::append(
         else
             cp.flat = repeated_views(c);
         cp.is_shared = cp.flat.valid();
-        if (!cp.is_shared)
-            cp.flat =
-                c.encoding() == Encoding::Flat ? c.share() : c.materialize();
+        if (!cp.is_shared) {
+            DFTRACER_UTILS_TRY(cp.flat, try_materialize(*c.handle()));
+        }
         const Series& s = cp.flat;
         const TypeId t = s.type();
         const std::int64_t n = s.length();
         if (s.null_count() > 0) {
-            cp.validity.owned = validity_bitmap(s);
-            place(cp.validity, cp.validity.owned.data(),
-                  cp.validity.owned.size());
+            DFTRACER_UTILS_TRY(cp.bits, try_make_buffer(validity_size(n)));
+            write_validity(s, writable(cp.bits));
+            place(cp.validity, cp.bits.data(), cp.bits.size());
         }
         std::size_t nbytes;
         const std::uint8_t* data =
             static_cast<const std::uint8_t*>(dftu_series_data(s.handle()));
-        const auto place_offsets = [&](const auto* offs) {
+        const auto place_offsets = [&](const auto* offs) -> dstd::Result<void> {
             using Off = std::remove_const_t<
                 std::remove_pointer_t<std::remove_reference_t<decltype(offs)>>>;
             place(cp.offsets, offs,
                   static_cast<std::size_t>(n + 1) * sizeof(Off));
             const Off base = offs[0];
             nbytes = static_cast<std::size_t>(offs[n] - base);
-            if (base == 0) return;
-            cp.rebased_offsets =
-                new_buffer(static_cast<std::size_t>(n + 1) * sizeof(Off));
+            if (base == 0) return {};
+            DFTRACER_UTILS_TRY(cp.rebased_offsets,
+                               try_make_buffer(cp.offsets.bytes));
             Off* dst = reinterpret_cast<Off*>(writable(cp.rebased_offsets));
             for (std::int64_t k = 0; k <= n; ++k) dst[k] = offs[k] - base;
             cp.offsets.src = dst;
             data += base;
+            return {};
         };
         if (is_wide_offset_type(t)) {
-            place_offsets(s.offsets64());
+            DFTRACER_UTILS_TRY_VOID(place_offsets(s.offsets64()));
         } else if (!byte_width(t) && t != TypeId::FixedSizeBinary &&
                    t != TypeId::Decimal128 && t != TypeId::Decimal256) {
-            place_offsets(dftu_series_offsets(s.handle()));
+            DFTRACER_UTILS_TRY_VOID(
+                place_offsets(dftu_series_offsets(s.handle())));
         } else if (t == TypeId::FixedSizeBinary) {
             nbytes =
                 static_cast<std::size_t>(n) *
@@ -977,84 +1013,40 @@ void Writer::choose_compression() {
     is_compressed_ = spill_compression_on(folder_);
 }
 
-namespace {
-
-// What put_series writes beside the values of `c` and of its fields.
-std::size_t head_bytes(const dftu_series& c) {
-    constexpr std::size_t COLUMN_HEAD = 256;
-    std::size_t bytes = COLUMN_HEAD;
-    for (const dftu_nested& n : c.nested)
-        if (n.series) bytes += n.name.size() + head_bytes(*n.series);
-    return bytes;
-}
-
-}  // namespace
-
 // Each morsel is [stored bytes][raw bytes][payload]; the payload is zstd when
 // the two differ.
 dstd::Result<void> Writer::write(dstd::Span<const Series> cols,
                                  std::int64_t rows) {
-    // Under a hard cap or a promise the encoded morsel is asked first: a column
-    // made FLAT, the blob with the one it grows from, and for a nested column
-    // its gathered children, two 8 B indexes for each child value and the 8 B
-    // offsets of each level.
+    // Under a hard cap or a promise the encoded morsel is asked first, with the
+    // plain copy of a column that needs one and the numbers of the child rows
+    // that the copy takes. It is asked two times, as the read of it holds the
+    // encoded bytes and the columns: a caller cuts a piece that is too large.
     dstd::Optional<memory::Reservation> room;
-    std::size_t blob_bytes = 0;
-    if (asks_room(promise_)) {
-        std::size_t need = 0;
-        // With a promise the blob gets its size at once.
-        const std::size_t blob_copies = promise_ ? 1 : 3;
-        constexpr std::size_t FLAT_COPY = 1;
-        constexpr std::size_t CHILD_GATHER = 2;
-        constexpr std::size_t FLAT_INDEXES = 2;
-        constexpr std::size_t MADE_FLAT_INDEXES = 3;
-        for (const Series& c : cols) {
-            const bool nested = is_nested(c.type());
-            const bool flat = c.encoding() == Encoding::Flat;
-            const std::size_t copies = blob_copies + (flat ? 0 : FLAT_COPY) +
-                                       (nested ? CHILD_GATHER : 0);
-            const std::size_t values = flat_bytes(c);
-            const std::size_t heads = head_bytes(*c.handle());
-            blob_bytes = dstd::bits::add_sat(
-                blob_bytes, dstd::bits::add_sat(values, heads));
-            need = dstd::bits::add_sat(
-                need, dstd::bits::add_sat(dstd::bits::mul_sat(values, copies),
-                                          heads));
-            const bool repeated = nested && c.encoding() == Encoding::Constant;
-            const auto column_rows = static_cast<std::size_t>(c.length());
-            if (repeated) {
-                constexpr std::size_t ROW_INDEXES = 2;
-                need = dstd::bits::add_sat(
-                    need, dstd::bits::mul_sat(
-                              column_rows, ROW_INDEXES * sizeof(std::int64_t)));
-            }
-            if (nested)
-                need = dstd::bits::add_sat(
-                    need, dstd::bits::add_sat(
-                              dstd::bits::mul_sat(
-                                  dstd::bits::mul_sat(
-                                      child_index_bytes(c),
-                                      repeated ? column_rows : std::size_t{1}),
-                                  flat ? FLAT_INDEXES : MADE_FLAT_INDEXES),
-                              dstd::bits::mul_sat(
-                                  static_cast<std::size_t>(c.length()) + 1,
-                                  sizeof(std::int64_t))));
-        }
-        room = room_beside(promise_, need);
-        if (!room)
-            return dstd::Unexpected(
-                dstd::Error::from_format<"spill: no memory for {} bytes to "
-                                         "write a morsel">(
-                    dstd::Condition::OutOfMemory, need));
+    std::size_t blob_bytes = sizeof(std::int64_t) + sizeof(std::int32_t);
+    std::size_t copies = 0;
+    for (const Series& c : cols) {
+        const std::size_t bytes = encoded_bytes(c);
+        blob_bytes = dstd::bits::add_sat(blob_bytes, bytes);
+        if (c.is_flat()) continue;
+        const std::size_t repeats = c.encoding() == Encoding::Constant
+                                        ? static_cast<std::size_t>(c.length())
+                                        : 1;
+        copies = dstd::bits::add_sat(
+            copies,
+            dstd::bits::add_sat(
+                bytes, dstd::bits::mul_sat(child_index_bytes(c), repeats)));
     }
-    blob_.clear();
-    // Else it doubles as it grows.
-    if (promise_) blob_.reserve(blob_bytes);
+    if (asks_room(promise_)) {
+        const std::size_t need =
+            dstd::bits::add_sat(blob_bytes, std::max(blob_bytes, copies));
+        room = room_beside(promise_, need);
+        if (!room) return no_room(need, "write a morsel");
+    }
+    DFTRACER_UTILS_TRY_VOID(named("spill", blob_.restart(blob_bytes)));
     put_pod<std::int64_t>(blob_, rows);
     put_pod<std::int32_t>(blob_, static_cast<std::int32_t>(cols.size()));
     for (const Series& c : cols) {
-        auto put = put_series(blob_, c);
-        if (!put) return put;
+        DFTRACER_UTILS_TRY_VOID(named("spill", put_series(blob_, c)));
     }
     const char* payload = blob_.data();
     std::int64_t stored = static_cast<std::int64_t>(blob_.size());
@@ -1063,7 +1055,8 @@ dstd::Result<void> Writer::write(dstd::Span<const Series> cols,
     room.reset();
     BufferView packed;
     if (blob_.size() >= COMPRESS_MIN_BYTES && is_compressed_) {
-        const std::size_t n = compress(blob_, packed, promise_);
+        const std::size_t n =
+            compress({blob_.data(), blob_.size()}, packed, promise_);
         if (n != 0) {
             payload = reinterpret_cast<const char*>(packed.data());
             stored = static_cast<std::int64_t>(n);
@@ -1121,16 +1114,30 @@ std::int64_t rows_in_bytes(dstd::Span<const Series> cols, std::int64_t first,
     return n;
 }
 
-// What `count` of the `rows` rows of `c`, from `first` on, take made FLAT.
-// Reads only these rows of a text view, as a run has many pieces.
-std::size_t piece_flat_bytes(const Series& c, std::int64_t first,
-                             std::int64_t count, std::int64_t rows) {
-    const bool is_view =
-        c.encoding() == Encoding::View || c.encoding() == Encoding::Dictionary;
-    return is_view && value_domain(c.type()) == ValueDomain::Bytes
-               ? range_gather_bytes(c, first, count)
-               : part_flat_bytes(c, static_cast<std::size_t>(count),
-                                 static_cast<std::size_t>(rows));
+// The rows [first, first + count) of the columns made FLAT, from `whole` when
+// it holds them.
+dstd::Result<dstd::Vector<Series>> flat_piece(dstd::Span<const Series> cols,
+                                              const DataFrame& whole,
+                                              std::int64_t first,
+                                              std::int64_t count) {
+    dstd::Vector<Series> piece;
+    piece.reserve(cols.size());
+    if (!whole.columns.empty()) {
+        DFTRACER_UTILS_TRY(const DataFrame part,
+                           try_slice({}, whole, first, count));
+        for (const Series& c : part.columns) {
+            DFTRACER_UTILS_TRY(Series flat, try_materialize(*c.handle()));
+            piece.push_back(std::move(flat));
+        }
+        return piece;
+    }
+    for (const Series& c : cols) {
+        DFTRACER_UTILS_TRY(
+            Series part, try_slice(*c.without_index().handle(), first, count));
+        DFTRACER_UTILS_TRY(part, try_materialize(*part.handle()));
+        piece.push_back(std::move(part));
+    }
+    return piece;
 }
 
 // With `offsets` or a promise, a piece that finds no room is cut in halves. The
@@ -1160,70 +1167,10 @@ dstd::Result<RunSize> write_pieces(Writer& w, dstd::Span<const Series> cols,
         std::int64_t len = std::min(rows_per_morsel, rows - off);
         if (most != UINT64_MAX)
             len = guess = rows_in_bytes(cols, off, len, guess, most);
-        dstd::Vector<Series> piece;
-        piece.reserve(cols.size());
-        // Under a hard cap or a promise a slice made FLAT is asked first.
-        dstd::Optional<memory::Reservation> room;
-        if (asks_room(w.promise())) {
-            std::size_t need = 0;
-            for (const Series& c : cols)
-                if (c.encoding() != Encoding::Flat || is_nested(c.type()))
-                    need = dstd::bits::add_sat(
-                        need,
-                        dstd::bits::add_sat(piece_flat_bytes(c, off, len, rows),
-                                            child_index_bytes(c)));
-            // A gathered column also needs the slice's row index.
-            if (need != 0)
-                need = dstd::bits::add_sat(
-                    need, dstd::bits::mul_sat(static_cast<std::size_t>(len),
-                                              sizeof(std::int64_t)));
-            // A slice that does not start on a byte repacks its bits: a Bool
-            // column's values and a nullable column's validity. A CHUNKED
-            // column slices each chunk, which rounds its own bitmap up, and
-            // builds a new chunk start table.
-            const std::size_t bits = (static_cast<std::size_t>(len) + 7) / 8;
-            for (const Series& c : cols) {
-                const Encoding e = c.encoding();
-                if (e != Encoding::Flat && e != Encoding::Chunked) continue;
-                const bool chunked = e == Encoding::Chunked;
-                const std::size_t chunks =
-                    chunked ? c.handle()->nested.size() : 0;
-                const std::size_t each = dstd::bits::add_sat(bits, chunks);
-                if (c.type() == TypeId::Bool)
-                    need = dstd::bits::add_sat(need, each);
-                if (chunked || c.handle()->validity.block())
-                    need = dstd::bits::add_sat(need, each);
-                if (chunked)
-                    need = dstd::bits::add_sat(
-                        need, dstd::bits::mul_sat(
-                                  dstd::bits::add_sat(chunks, std::size_t{1}),
-                                  sizeof(std::int64_t)));
-            }
-            if (need != 0) {
-                room = room_beside(w.promise(), need);
-                if (!room && can_cut && len > 1) {
-                    rows_per_morsel = len / 2;
-                    continue;
-                }
-                if (!room)
-                    return dstd::Unexpected(
-                        dstd::Error::from_format<"spill: no memory for {} "
-                                                 "bytes to write a run">(
-                            dstd::Condition::OutOfMemory, need));
-            }
-        }
-        if (has_gathered) {
-            DataFrame part = whole.slice(off, len);
-            for (const Series& c : part.columns)
-                piece.push_back(c.materialize());
-        } else {
-            for (const Series& c : cols)
-                piece.push_back(
-                    c.without_index().slice(off, len).materialize());
-        }
-        room.reset();
+        const auto piece = named("spill", flat_piece(cols, whole, off, len));
         const auto start = w.bytes();
-        auto wrote = w.write(piece, len);
+        const dstd::Result<void> wrote =
+            piece ? w.write(*piece, len) : dstd::Result<void>(piece.error());
         if (!wrote && can_cut && len > 1 &&
             wrote.error().is(dstd::Condition::OutOfMemory)) {
             rows_per_morsel = len / 2;
@@ -1232,9 +1179,9 @@ dstd::Result<RunSize> write_pieces(Writer& w, dstd::Span<const Series> cols,
         if (!wrote) return wrote.error();
         if (offsets) offsets->push_back(start);
         largest.bytes =
-            std::max<std::uint64_t>(largest.bytes, columns_bytes(piece));
+            std::max<std::uint64_t>(largest.bytes, columns_bytes(*piece));
         largest.child_index = std::max<std::uint64_t>(
-            largest.child_index, columns_child_index_bytes(piece));
+            largest.child_index, columns_child_index_bytes(*piece));
         largest.rows = std::max(largest.rows, len);
         off += len;
     }
@@ -1270,10 +1217,7 @@ dstd::Result<void> Reader::seek(std::uint64_t pos) {
     return {};
 }
 
-void Reader::drop_buffer() noexcept {
-    raw_.reset();
-    raw_cap_ = 0;
-}
+void Reader::drop_buffer() noexcept { raw_.release(); }
 
 coro::CoroTask<MorselResult> Reader::next(std::int64_t /*max_rows*/) {
     const std::uint64_t end = in_.end();
@@ -1300,36 +1244,30 @@ coro::CoroTask<MorselResult> Reader::next(std::int64_t /*max_rows*/) {
     // made.
     dstd::Optional<memory::Reservation> room;
     // A buffer too small for this morsel goes first, so its bytes are room too.
-    if (raw > raw_cap_) drop_buffer();
+    if (raw > raw_.capacity()) drop_buffer();
     if (asks_room(promise_)) {
         std::size_t need = raw;
         if (stored != raw) need = std::max(need, decompress_bytes(stored));
-        if (raw > raw_cap_) need = dstd::bits::add_sat(need, raw);
+        if (raw > raw_.capacity()) need = dstd::bits::add_sat(need, raw);
         room = room_beside(promise_, need);
-        if (!room)
-            co_return dstd::Unexpected(
-                dstd::Error::from_format<"spill: no memory for {} bytes to "
-                                         "read a run">(
-                    dstd::Condition::OutOfMemory, need));
+        if (!room) co_return no_room(need, "read a run");
     }
-    const auto grow_raw = [&] {
-        if (raw <= raw_cap_) return;
-        raw_ = dstd::make_unique_for_overwrite<char[]>(raw);
-        raw_cap_ = raw;
-    };
     if (stored == raw) {
-        grow_raw();
-        if (auto got = read(at, raw_.get(), stored); !got)
+        if (auto grown = raw_.try_reserve(raw); !grown)
+            co_return no_room(raw, "read a run");
+        if (auto got = read(at, raw_.data(), stored); !got)
             co_return got.error();
     } else {
-        BufferView packed = new_buffer(stored);
+        BufferView packed = try_new_buffer(stored);
+        if (!packed.block()) co_return no_room(stored, "read a run");
         if (auto got = read(at, writable(packed), stored); !got)
             co_return got.error();
         if (ZSTD_getFrameContentSize(packed.data(), stored) != raw)
             co_return common::make_error<
                 "spill: corrupt run file (bad compressed size)">(
                 common::ErrorCode::Parse);
-        grow_raw();
+        if (auto grown = raw_.try_reserve(raw); !grown)
+            co_return no_room(raw, "read a run");
         // Under the default cap nothing is reserved, and the heap can refuse
         // the decompressor. zstd then takes it from the system.
         const std::size_t state_bytes = ZSTD_estimateDCtxSize();
@@ -1338,14 +1276,13 @@ coro::CoroTask<MorselResult> Reader::next(std::int64_t /*max_rows*/) {
             state.block()
                 ? ZSTD_decompressDCtx(
                       ZSTD_initStaticDCtx(writable(state), state_bytes),
-                      raw_.get(), raw, packed.data(), stored)
-                : ZSTD_decompress(raw_.get(), raw, packed.data(), stored);
+                      raw_.data(), raw, packed.data(), stored)
+                : ZSTD_decompress(raw_.data(), raw, packed.data(), stored);
         if (made != raw)
             co_return common::make_error<"spill: corrupt compressed morsel">(
                 common::ErrorCode::Parse);
     }
-    pos_ = at + stored;
-    const auto* p = reinterpret_cast<const std::uint8_t*>(raw_.get());
+    const auto* p = reinterpret_cast<const std::uint8_t*>(raw_.data());
     const std::uint8_t* pend = p + raw;
     In in{p, pend};
     Morsel m;
@@ -1355,10 +1292,11 @@ coro::CoroTask<MorselResult> Reader::next(std::int64_t /*max_rows*/) {
         co_return truncated_read();
     m.columns.reserve(static_cast<std::size_t>(ncols));
     for (std::int32_t c = 0; c < ncols; ++c) {
-        auto column = get_series(p, pend);
+        auto column = named("spill", get_series(p, pend));
         if (!column) co_return column.error();
         m.columns.push_back(std::move(*column));
     }
+    pos_ = at + stored;
     co_return std::move(m);
 }
 
@@ -1505,9 +1443,20 @@ dstd::Result<void> Spool::write(Writer& writer,
 
 dstd::Result<void> Spool::add(dstd::Vector<Series> columns, std::int64_t rows) {
     if (read_) dstd::fatal("spool: a morsel was added after a reader");
+    if (failed_) return *failed_;
     const std::size_t bytes = columns_bytes(columns);
+    auto kept = keep(std::move(columns), rows, bytes);
+    if (!kept) {
+        failed_ = kept.error();
+        return kept;
+    }
     total_bytes_ += bytes;
     rows_ += rows;
+    return kept;
+}
+
+dstd::Result<void> Spool::keep(dstd::Vector<Series> columns, std::int64_t rows,
+                               std::size_t bytes) {
     if (!spilling_ && files_ &&
         (files_->memory_ == 0 || files_->held_ + bytes > files_->memory_)) {
         auto opened = open_run();
@@ -1708,6 +1657,7 @@ dstd::Result<void> Spool::open_run() {
 }
 
 dstd::Result<std::uint64_t> Spool::spill() {
+    if (failed_) return *failed_;
     if (read_ || files_ || (spilling_ && mem_.empty())) return std::uint64_t{0};
     auto prefix = dstd::make_unique<Spool>(0);
     auto opened = prefix->open_run();
@@ -1741,6 +1691,7 @@ dstd::Result<void> Spool::close_run() {
 }
 
 dstd::Result<dstd::SharedPtr<Reader>> Spool::open_disk() {
+    if (failed_) return *failed_;
     // The run is closed by the first reader; any number of readers may follow.
     read_ = true;
     if (files_ && spilling_) return files_->reader(file_);
@@ -1833,9 +1784,7 @@ dstd::Result<void> end_run(common::SpillFile& file, std::uint64_t mark,
 }  // namespace
 
 dstd::Result<AggRun> write_agg_run(AggState& state, common::SpillFile& file) {
-    agg_sort_groups(state);
-    if (dstd::Result<void> checked = agg_check(state); !checked)
-        return checked.error();
+    DFTRACER_UTILS_TRY_VOID(agg_sort_groups(state));
     auto held = write_buffer();
     if (!held) return held.error();
     const dstd::Span<std::uint8_t> buffer(*held);
@@ -1863,10 +1812,10 @@ dstd::Result<AggRun> write_agg_run(AggState& state, common::SpillFile& file) {
     const auto put_groups = [&]() -> dstd::Result<void> {
         const std::int64_t ng = agg_group_count(state);
         for (std::int64_t g = 0; g < ng; ++g) {
-            const AggStatePtr one = agg_extract_group(state, g);
-            const dstd::String blob = agg_serialize(*one, true);
-            if (dstd::Result<void> checked = agg_check(*one); !checked)
-                return checked;
+            DFTRACER_UTILS_TRY(const AggStatePtr one,
+                               agg_extract_group(state, g));
+            DFTRACER_UTILS_TRY(const dstd::String blob,
+                               agg_serialize(*one, true));
             if (blob.size() > most)
                 return common::make_error<
                     "agg spill: a group state is over 4 GiB">(
@@ -1949,6 +1898,13 @@ dstd::Result<void> AggRunReader::read(dstd::Span<std::uint8_t> out) {
 }
 
 dstd::Result<void> AggRunReader::advance() {
+    if (failed_) return *failed_;
+    auto made = read_group();
+    if (!made) failed_ = made.error();
+    return made;
+}
+
+dstd::Result<void> AggRunReader::read_group() {
     if (pos_ == end_) {
         valid_ = false;
         return {};
@@ -1978,7 +1934,10 @@ dstd::Result<void> AggRunReader::advance() {
                                          "to read a state">(
                     dstd::Condition::OutOfMemory, need));
     }
-    dstd::String blob(len, '\0');
+    const memory::detail::GrantedScope granted;
+    dstd::String blob;
+    DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(blob, len));
+    blob.resize(len);
     if (auto got =
             read({reinterpret_cast<std::uint8_t*>(blob.data()), blob.size()});
         !got)

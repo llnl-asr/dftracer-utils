@@ -2,8 +2,10 @@
 #ifndef DFTRACER_UTILS_DATAFRAME_KERNELS_ORDER_H
 #define DFTRACER_UTILS_DATAFRAME_KERNELS_ORDER_H
 
+#include <dftracer/utils/dataframe/internal/value_ids.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/types.h>
+#include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
@@ -93,8 +95,8 @@ class ColumnReader {
 
 /// The row indices [0, n) ordered by `keys` ascending, a null sorting after
 /// every value, ties in row order.
-dstd::Vector<std::int64_t> order_rows(dstd::Span<const ColumnReader> keys,
-                                      std::int64_t n);
+dstd::Result<RowVector> order_rows(dstd::Span<const ColumnReader> keys,
+                                   std::int64_t n);
 
 /// Whether rows `a` and `b` hold the same key tuple, a null equal to a null.
 bool same_keys(dstd::Span<const ColumnReader> keys, std::int64_t a,

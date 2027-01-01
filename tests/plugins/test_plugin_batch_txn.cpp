@@ -6,6 +6,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
 #include <dataframe/nested_cells.h>
+#include <dataframe/refuse_steps.h>
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -1866,3 +1867,66 @@ TEST_CASE("batches of two threads fail apart from each other") {
     }
     CHECK(run.totals() == Totals{good * 2, good * 3});
 }
+
+#if DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("a batch whose merge is refused fails and does not lose its rows") {
+    constexpr std::int64_t KEYS = 200;
+    // Sums that can need two parts fold into a state of their own, which the
+    // commit then merges.
+    const auto batch_from = [](std::int64_t first) {
+        dstd::Vector<std::int64_t> keys(static_cast<std::size_t>(KEYS));
+        std::iota(keys.begin(), keys.end(), first);
+        Batch out;
+        out.typed = typed_columns(ints(std::move(keys)),
+                                  floats(dstd::Vector<double>(
+                                      static_cast<std::size_t>(KEYS), 1e307)));
+        return out;
+    };
+    for (const bool in_slices : {false, true}) {
+        CAPTURE(in_slices);
+        int refused = 0, lost = 0;
+        bool was_refused = true;
+        for (int nth = 0; was_refused; ++nth) {
+            CAPTURE(nth);
+            Run run;
+            const auto slice = run.fold->slice();
+            auto& second = in_slices
+                               ? static_cast<plugins::host::PluginFold&>(*slice)
+                               : *run.fold;
+            REQUIRE(run.step(batch_from(0), 1).has_value());
+            if (in_slices)
+                REQUIRE(Run::step_fold(second, run.intern, run.dir.path(),
+                                       batch_from(KEYS), 1)
+                            .has_value());
+            const auto done = [&]() -> dstd::Result<void> {
+                const dataframe::op_inputs::RefuseNth hook(nth);
+                auto out = in_slices ? run.fold->merge(second)
+                                     : run.step(batch_from(KEYS), 1);
+                was_refused = hook.was_refused();
+                return out;
+            }();
+            if (!done) {
+                ++refused;
+                CHECK(done.error().is(dstd::Condition::OutOfMemory));
+                if (in_slices) continue;
+                // A batch after it commits its store only beside its rows.
+                Batch next = batch_from(0);
+                next.key = "next";
+                const bool is_in = run.step(next, 1).has_value();
+                run.flush();
+                CHECK(run.stored("next") == (is_in ? "v" : "-"));
+                lost += is_in ? 0 : 1;
+                continue;
+            }
+            REQUIRE(run.finalize().has_value());
+            dftu_dataframe* const frame = result_frame(run.named, "typed");
+            REQUIRE(frame != nullptr);
+            dftu_series* const sum = dftu_dataframe_column(frame, "sum_v");
+            CHECK(dftu_series_length(sum) == 2 * KEYS);
+            dftu_series_free(sum);
+        }
+        CHECK(refused > 2);
+        CHECK((lost > 0) == !in_slices);
+    }
+}
+#endif

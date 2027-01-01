@@ -134,7 +134,7 @@ enum class AggOp {
     /// are merged in row order (`other` holds the rows after `into`), which a
     /// serial accumulation, the batches of a streamed group-by and the spill
     /// of one stream satisfy; merging a state that starts before `into` for a
-    /// shared group is refused by agg_check. Not available to the trace-view
+    /// shared group is an error of the merge. Not available to the trace-view
     /// aggregation, whose files have no common row order.
     ArgMaxPos = 41,
     /// As ArgMaxPos for the least present value; a tie keeps the first row.
@@ -262,6 +262,12 @@ using AggStatePtr = std::unique_ptr<AggState, AggStateDeleter>;
 /// A fresh partial for `specs`, grouping by N key columns. `dyn` (optional)
 /// enables the name-keyed dyn side-table: each spec in `dyn` is one reduction
 /// applied to every argument name fed through agg_accumulate's dyn inputs.
+///
+/// A call below that takes a state and gives an error leaves the state as it
+/// was, or failed when its groups are not whole any more: memory was refused or
+/// a user-defined aggregate gave an error in the middle of a change. Each call
+/// that reads or changes the groups of a failed state gives the error that
+/// failed it. To free one is always fine.
 AggStatePtr agg_new(dstd::Vector<AggSpec> specs,
                     dstd::Vector<AggDynSpec> dyn = {});
 
@@ -273,12 +279,11 @@ AggStatePtr agg_new(dstd::Vector<AggSpec> specs,
 /// other than FLAT, chunks of FLAT or text is copied flat on each call, so a
 /// caller that folds one by row ranges materializes it first.
 ///
-/// Returns an InvalidArgument error, and leaves `state` unusable, for a spec
-/// the columns cannot feed (a key column type that cannot be grouped, a
-/// numeric reduction over a String column, a SetUnion over an unsupported
-/// type or over a string that holds the separator byte 0x1e, a text
-/// aggregate over a nested column, an unsupported dyn op, a dyn input that
-/// holds no numbers).
+/// Returns an InvalidArgument error for a spec the columns cannot feed (a key
+/// column type that cannot be grouped, a numeric reduction over a String
+/// column, a SetUnion over an unsupported type or over a string that holds the
+/// separator byte 0x1e, a text aggregate over a nested column, an unsupported
+/// dyn op, a dyn input that holds no numbers).
 dstd::Result<void> agg_accumulate(AggState& state,
                                   dstd::Span<const Series* const> keys,
                                   dstd::Span<const Series* const> values,
@@ -320,7 +325,7 @@ dstd::Result<void> agg_accumulate_exact(AggState& state,
 /// aggregate with no key is one group, even over no rows, so finalizing the
 /// state after this gives one row. Does nothing for a state with keys or one
 /// that has its group.
-void agg_open_global_group(AggState& state);
+dstd::Result<void> agg_open_global_group(AggState& state);
 
 /// Number rows of the batches that later agg_accumulate calls fold from
 /// `base` (row 0 of a batch is row `base`), so First/Last and the group order
@@ -346,12 +351,11 @@ bool agg_needs_row_order(AggOp op);
 
 /// Combine `other` into `into` (associative; for spill + distributed merge).
 /// Two partials that hold a temporal value column of another type, unit or zone
-/// are not merged: `into` is left as it was and the error is held for
-/// @ref agg_check, as for a failing UDAF.
-void agg_merge(AggState& into, const AggState& other);
+/// are not merged, which is an InvalidArgument error.
+dstd::Result<void> agg_merge(AggState& into, const AggState& other);
 /// The same, other's groups taken in `order` (indices into its groups).
-void agg_merge(AggState& into, const AggState& other,
-               dstd::Span<const std::int64_t> order);
+dstd::Result<void> agg_merge(AggState& into, const AggState& other,
+                             dstd::Span<const std::int64_t> order);
 
 /// The share of `other`'s groups that `into` holds, by key, read from a sample
 /// of at most 256 of them: 0 when either has no group. It adds nothing, so it
@@ -367,9 +371,9 @@ double agg_overlap(const AggState& into, const AggState& other);
 /// before regrouping (coarsening a finer time grain to a coarser one). The
 /// result shares src's specs and value/field layout; finalize with
 /// agg_finalize. Every index in `keep` must be a valid src key column.
-AggStatePtr agg_regroup(const AggState& src,
-                        dstd::Span<const std::int32_t> keep,
-                        std::int64_t bucket_recut = 0);
+dstd::Result<AggStatePtr> agg_regroup(const AggState& src,
+                                      dstd::Span<const std::int32_t> keep,
+                                      std::int64_t bucket_recut = 0);
 
 /// Bound every group's occupancy (Busy/Concurrency/Utilization/Active) by the
 /// time window [lo, hi), whose length becomes the span Utilization divides by.
@@ -380,19 +384,21 @@ AggStatePtr agg_regroup(const AggState& src,
 /// inside it (adding a group for a bucket an interval only runs through), and
 /// the span is the bucket within the window. The intervals must already lie in
 /// [lo, hi). The result shares src's specs and finalizes with agg_finalize.
-AggStatePtr agg_clip_occupancy(const AggState& src, std::uint64_t lo,
-                               std::uint64_t hi, std::int64_t bucket_width = 0,
-                               double bucket_scale = 1.0,
-                               std::int64_t bucket_origin = 0);
+dstd::Result<AggStatePtr> agg_clip_occupancy(const AggState& src,
+                                             std::uint64_t lo, std::uint64_t hi,
+                                             std::int64_t bucket_width = 0,
+                                             double bucket_scale = 1.0,
+                                             std::int64_t bucket_origin = 0);
 
 /// Materialize the result: one key column per `key_names` (in order, each
 /// keeping its original type) plus one column per spec, in spec order. Text of
 /// more than INT32_MAX bytes takes the Large form of its type. JSON has none,
-/// so a JSON key of that size is an error held for @ref agg_check.
-DataFrame agg_finalize(const AggState& state,
-                       dstd::Span<const dstd::String> key_names);
+/// so a JSON key of that size is an error. So is a column that gets no memory.
+dstd::Result<DataFrame> agg_finalize(const AggState& state,
+                                     dstd::Span<const dstd::String> key_names);
 /// Single-key convenience: forwards to the vector form with `{key_name}`.
-DataFrame agg_finalize(const AggState& state, dstd::StringView key_name);
+dstd::Result<DataFrame> agg_finalize(const AggState& state,
+                                     dstd::StringView key_name);
 
 /// The dyn argument names of a result with the value domain of each. A result
 /// built from several states (spill parts) finalizes each under the layout of
@@ -402,9 +408,9 @@ using AggDynLayout = dstd::Map<dstd::String, FieldStatDomain>;
 /// its domain.
 void agg_dyn_layout_add(AggDynLayout& layout, const AggState& state);
 /// agg_finalize with the dyn columns of `layout` in place of the state's own.
-DataFrame agg_finalize(const AggState& state,
-                       dstd::Span<const dstd::String> key_names,
-                       const AggDynLayout& layout);
+dstd::Result<DataFrame> agg_finalize(const AggState& state,
+                                     dstd::Span<const dstd::String> key_names,
+                                     const AggDynLayout& layout);
 
 /// Serialize a partial to a portable byte blob (distributed partials / spill)
 /// and reconstruct it; round-trips exactly.
@@ -413,7 +419,8 @@ DataFrame agg_finalize(const AggState& state,
 /// (about a third of the bytes for a sum or a count). It is for blobs that live
 /// for one query, such as a spill; a blob that is stored keeps the default,
 /// and a reader must pass the same `compact` as the writer.
-dstd::String agg_serialize(const AggState& state, bool compact = false);
+dstd::Result<dstd::String> agg_serialize(const AggState& state,
+                                         bool compact = false);
 /// Returns an InvalidArgument error for a blob that is truncated or corrupt,
 /// and a Parse error for one in the other (compact or full) format.
 ///
@@ -425,13 +432,6 @@ dstd::String agg_serialize(const AggState& state, bool compact = false);
 dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob,
                                           bool compact = false,
                                           const AggState* like = nullptr);
-
-/// The first error of a user-defined aggregate in `state` from a call that has
-/// no way to return one: a merge, a reorder, a serialize or a finalize. The
-/// state holds the failure; a caller that finalizes, serializes or merges a
-/// state with a Udaf spec checks it afterwards. Success for a state without
-/// one.
-dstd::Result<void> agg_check(const AggState& state);
 
 /// Whether `state` holds a UDAF that two threads must not feed at once (one
 /// without DFTU_AGG_PARALLEL_SAFE). A driver that folds batches into separate
@@ -474,12 +474,13 @@ int agg_key_cmp(const AggState& a, std::int64_t ga, const AggState& b,
 
 /// Sort `state`'s groups in place by ascending composite key. Used to write a
 /// spill run in the key order a k-way merge needs.
-void agg_sort_groups(AggState& state);
+dstd::Result<void> agg_sort_groups(AggState& state);
 
 /// A fresh state holding only group `g` of `state`, sharing its specs and key
 /// layout - serializable via agg_serialize and mergeable via agg_merge into
 /// another state. The unit written to and read back from a spill run.
-AggStatePtr agg_extract_group(const AggState& state, std::int64_t g);
+dstd::Result<AggStatePtr> agg_extract_group(const AggState& state,
+                                            std::int64_t g);
 
 /// Like agg_extract_group for several groups, in the order given. The result
 /// has no key index, so it is for serializing or finalizing, not for
@@ -488,8 +489,8 @@ AggStatePtr agg_extract_group(const AggState& state, std::int64_t g);
 /// A state with a UDAF settles its state tables to its group count when it is
 /// extracted from, serialized, finalized or merged from, although it is const:
 /// two threads must not call these on one such state at once.
-AggStatePtr agg_extract_groups(const AggState& state,
-                               dstd::Span<const std::int64_t> groups);
+dstd::Result<AggStatePtr> agg_extract_groups(
+    const AggState& state, dstd::Span<const std::int64_t> groups);
 
 /// Like group_agg but returns the mergeable partial instead of finalizing: the
 /// same one-pass parallel accumulate over `keys`/`values`, stopping before
@@ -521,9 +522,11 @@ void agg_seed_begin(AggState& state, std::size_t nkeys);
 /// key k null (empty means none). Repeated calls for a key merge. Call
 /// agg_seed_finalize once, after all calls and before agg_finalize/serialize.
 /// Ends the process when a spec has no seed representation.
-void agg_seed_group(AggState& state, dstd::Span<const dstd::String> str_keys,
-                    dstd::Span<const std::uint8_t> null_keys,
-                    std::uint64_t count, dstd::Span<const AggSeedValue> values);
+dstd::Result<void> agg_seed_group(AggState& state,
+                                  dstd::Span<const dstd::String> str_keys,
+                                  dstd::Span<const std::uint8_t> null_keys,
+                                  std::uint64_t count,
+                                  dstd::Span<const AggSeedValue> values);
 
 /// Fix each value column's finalized integer/float domain from the seeded
 /// per-group stats, as one column of all the values has it. A group with no

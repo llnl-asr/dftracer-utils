@@ -3,12 +3,14 @@
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/label_index.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/hash/constants.h>
 #include <dftracer/utils/dstd/hash/splitmix64.h>
 #include <dftracer/utils/dstd/hash/xxh3.h>
 #include <dftracer/utils/dstd/memory.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -165,15 +167,23 @@ dstd::Result<CellColumn> CellColumn::make(const Series& column) {
             type_name(t));
     CellColumn out;
     out.type_ = t;
-    out.column_ = column.is_flat() ? column.share() : column.materialize();
+    if (column.is_flat()) {
+        out.column_ = column.share();
+    } else {
+        DFTRACER_UTILS_TRY(out.column_,
+                           try_series([&] { return column.materialize(); }));
+    }
     if (!out.column_.valid())
         return invalid_argument<"labels of type {} cannot be read">(
             type_name(t));
     const Series& c = out.column_;
     const std::int64_t n = c.length();
-    out.kind_.assign(static_cast<std::size_t>(n),
-                     static_cast<std::uint8_t>(CellKind::Null));
-    out.bits_.assign(static_cast<std::size_t>(n), 0);
+    DFTRACER_UTILS_TRY(out.kind_,
+                       Scratch<std::uint8_t>::try_make(
+                           static_cast<std::size_t>(n),
+                           static_cast<std::uint8_t>(CellKind::Null)));
+    DFTRACER_UTILS_TRY(out.bits_, Scratch<std::uint64_t>::try_make(
+                                      static_cast<std::size_t>(n), 0));
     const dftu_series& raw = *c.handle();
     const std::uint8_t* valid =
         raw.validity.block() ? raw.validity.data() : nullptr;
@@ -305,11 +315,15 @@ dstd::Result<CellColumn> CellColumn::make(const Series& column) {
     return out;
 }
 
-CellColumn CellColumn::copy() const {
+dstd::Result<CellColumn> CellColumn::copy() const {
     CellColumn out;
     out.column_ = column_.share();
-    out.bits_ = bits_;
-    out.kind_ = kind_;
+    DFTRACER_UTILS_TRY(out.bits_,
+                       Scratch<std::uint64_t>::try_make(bits_.size()));
+    DFTRACER_UTILS_TRY(out.kind_,
+                       Scratch<std::uint8_t>::try_make(kind_.size()));
+    std::copy_n(bits_.data(), bits_.size(), out.bits_.data());
+    std::copy_n(kind_.data(), kind_.size(), out.kind_.data());
     out.type_ = type_;
     out.has_unit_ = has_unit_;
     out.unit_ = unit_;
@@ -317,7 +331,7 @@ CellColumn CellColumn::copy() const {
 }
 
 dstd::Result<CellColumn> CellColumn::in_unit(TimeUnit to) const {
-    CellColumn out = copy();
+    DFTRACER_UTILS_TRY(CellColumn out, copy());
     if (!has_unit_ || to == unit_) return out;
     std::int64_t ratio = 1;
     for (int u = static_cast<int>(unit_); u < static_cast<int>(to); ++u)
@@ -434,55 +448,65 @@ bool LabelIndex::matches(dstd::Span<const Series> levels) const noexcept {
     return true;
 }
 
-const LabelIndex::Table& LabelIndex::table(std::size_t prefix) const {
+dstd::Result<const LabelIndex::Table*> LabelIndex::table(
+    std::size_t prefix) const {
     Slot& slot = *tables_[prefix - 1];
-    std::call_once(slot.once, [&] {
-        const std::size_t n = static_cast<std::size_t>(rows_);
-        dstd::Vector<std::uint64_t> row_hash(n, 0);
-        for (std::size_t l = 0; l < prefix; ++l)
-            for (std::size_t i = 0; i < n; ++i)
-                row_hash[i] = combine(
-                    row_hash[i], levels_[l].hash(static_cast<std::int64_t>(i)));
-        Table& t = slot.table;
-        t.slots.assign(pow2_at_least(2 * n), 0);
-        const std::size_t mask = t.slots.size() - 1;
-        dstd::Vector<std::uint32_t> group_of(n);
-        for (std::size_t i = 0; i < n; ++i) {
-            const std::uint64_t h = row_hash[i];
-            std::size_t at = static_cast<std::size_t>(h) & mask;
-            for (;;) {
-                const std::uint32_t s = t.slots[at];
-                if (s == 0) {
-                    t.slots[at] =
-                        static_cast<std::uint32_t>(t.first.size()) + 1;
-                    group_of[i] = static_cast<std::uint32_t>(t.first.size());
-                    t.first.push_back(static_cast<std::int64_t>(i));
-                    t.hashes.push_back(h);
-                    break;
-                }
-                const std::uint32_t g = s - 1;
-                bool same = t.hashes[g] == h;
-                for (std::size_t l = 0; same && l < prefix; ++l)
-                    same = CellColumn::equal(levels_[l], t.first[g], levels_[l],
-                                             static_cast<std::int64_t>(i));
-                if (same) {
-                    group_of[i] = g;
-                    break;
-                }
-                at = (at + 1) & mask;
-            }
-        }
-        const std::size_t groups = t.first.size();
-        t.start.assign(groups + 1, 0);
-        for (std::size_t i = 0; i < n; ++i) ++t.start[group_of[i] + 1];
-        for (std::size_t g = 0; g < groups; ++g) t.start[g + 1] += t.start[g];
-        t.rows.resize(n);
-        dstd::Vector<std::int64_t> fill(t.start.begin(), t.start.end() - 1);
+    DFTRACER_UTILS_TRY_VOID(slot.once.run([&]() -> dstd::Result<void> {
+        DFTRACER_UTILS_TRY(slot.table, make_table(prefix));
+        return {};
+    }));
+    return &slot.table;
+}
+
+dstd::Result<LabelIndex::Table> LabelIndex::make_table(
+    std::size_t prefix) const {
+    const std::size_t n = static_cast<std::size_t>(rows_);
+    DFTRACER_UTILS_TRY(auto row_hash, Scratch<std::uint64_t>::try_make(n, 0));
+    for (std::size_t l = 0; l < prefix; ++l)
         for (std::size_t i = 0; i < n; ++i)
-            t.rows[static_cast<std::size_t>(fill[group_of[i]]++)] =
-                static_cast<std::int64_t>(i);
-    });
-    return slot.table;
+            row_hash[i] = combine(
+                row_hash[i], levels_[l].hash(static_cast<std::int64_t>(i)));
+    Table t;
+    DFTRACER_UTILS_TRY(
+        t.slots, Scratch<std::uint32_t>::try_make(pow2_at_least(2 * n), 0));
+    const std::size_t mask = t.slots.size() - 1;
+    DFTRACER_UTILS_TRY(auto group_of, Scratch<std::uint32_t>::try_make(n));
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::uint64_t h = row_hash[i];
+        std::size_t at = static_cast<std::size_t>(h) & mask;
+        for (;;) {
+            const std::uint32_t s = t.slots[at];
+            if (s == 0) {
+                t.slots[at] = static_cast<std::uint32_t>(t.first.size()) + 1;
+                group_of[i] = static_cast<std::uint32_t>(t.first.size());
+                DFTRACER_UTILS_TRY_VOID(
+                    t.first.try_push_back(static_cast<std::int64_t>(i)));
+                DFTRACER_UTILS_TRY_VOID(t.hashes.try_push_back(h));
+                break;
+            }
+            const std::uint32_t g = s - 1;
+            bool same = t.hashes[g] == h;
+            for (std::size_t l = 0; same && l < prefix; ++l)
+                same = CellColumn::equal(levels_[l], t.first[g], levels_[l],
+                                         static_cast<std::int64_t>(i));
+            if (same) {
+                group_of[i] = g;
+                break;
+            }
+            at = (at + 1) & mask;
+        }
+    }
+    const std::size_t groups = t.first.size();
+    DFTRACER_UTILS_TRY(t.start, Scratch<std::int64_t>::try_make(groups + 1, 0));
+    for (std::size_t i = 0; i < n; ++i) ++t.start[group_of[i] + 1];
+    for (std::size_t g = 0; g < groups; ++g) t.start[g + 1] += t.start[g];
+    DFTRACER_UTILS_TRY(t.rows, Scratch<std::int64_t>::try_make(n));
+    DFTRACER_UTILS_TRY(auto fill, Scratch<std::int64_t>::try_make(groups));
+    std::copy_n(t.start.data(), groups, fill.data());
+    for (std::size_t i = 0; i < n; ++i)
+        t.rows[static_cast<std::size_t>(fill[group_of[i]]++)] =
+            static_cast<std::int64_t>(i);
+    return t;
 }
 
 std::int64_t LabelIndex::find(const Table& t, std::uint64_t hash,
@@ -532,84 +556,89 @@ dstd::Result<dstd::Vector<CellColumn>> key_cells(dstd::Span<const Series> keys,
 
 }  // namespace
 
-const LabelIndex::IntTable& LabelIndex::int_table() const {
-    std::call_once(int_once_, [&] {
-        if (levels_.size() != 1 || rows_ == 0) return;
-        const CellColumn& level = levels_.front();
-        const std::uint8_t kind = static_cast<std::uint8_t>(level.kind(0));
-        const bool signed_ints =
-            kind == static_cast<std::uint8_t>(CellKind::Int);
-        const bool tagged = kind >= TAGGED && level.is_number(0);
-        if (!signed_ints && !tagged) return;
-        for (std::int64_t i = 1; i < rows_; ++i)
-            if (static_cast<std::uint8_t>(level.kind(i)) != kind) return;
-        IntTable& t = int_;
-        t.kind = kind;
-        t.slots.assign(pow2_at_least(2 * static_cast<std::size_t>(rows_)),
-                       IntSlot{});
-        const std::size_t mask = t.slots.size() - 1;
-        for (std::int64_t i = 0; i < rows_; ++i) {
-            const auto label = static_cast<std::int64_t>(level.bits(i));
-            std::size_t at = static_cast<std::size_t>(
-                                 dstd::hash::splitmix64(level.bits(i))) &
-                             mask;
-            while (t.slots[at].row_plus_one != 0) {
-                if (t.slots[at].label == label) {
-                    t.state = IntState::Duplicate;
-                    return;
-                }
-                at = (at + 1) & mask;
+dstd::Result<LabelIndex::IntTable> LabelIndex::make_int_table() const {
+    IntTable t;
+    if (levels_.size() != 1 || rows_ == 0) return t;
+    const CellColumn& level = levels_.front();
+    const std::uint8_t kind = static_cast<std::uint8_t>(level.kind(0));
+    const bool signed_ints = kind == static_cast<std::uint8_t>(CellKind::Int);
+    const bool tagged = kind >= TAGGED && level.is_number(0);
+    if (!signed_ints && !tagged) return t;
+    for (std::int64_t i = 1; i < rows_; ++i)
+        if (static_cast<std::uint8_t>(level.kind(i)) != kind) return t;
+    t.kind = kind;
+    DFTRACER_UTILS_TRY(
+        t.slots,
+        Scratch<IntSlot>::try_make(
+            pow2_at_least(2 * static_cast<std::size_t>(rows_)), IntSlot{}));
+    const std::size_t mask = t.slots.size() - 1;
+    for (std::int64_t i = 0; i < rows_; ++i) {
+        const auto label = static_cast<std::int64_t>(level.bits(i));
+        std::size_t at =
+            static_cast<std::size_t>(dstd::hash::splitmix64(level.bits(i))) &
+            mask;
+        while (t.slots[at].row_plus_one != 0) {
+            if (t.slots[at].label == label) {
+                t.state = IntState::Duplicate;
+                return t;
             }
-            t.slots[at] = IntSlot{label, static_cast<std::uint32_t>(i) + 1};
+            at = (at + 1) & mask;
         }
-        t.state = IntState::Usable;
-    });
-    return int_;
+        t.slots[at] = IntSlot{label, static_cast<std::uint32_t>(i) + 1};
+    }
+    t.state = IntState::Usable;
+    return t;
 }
 
-const LabelIndex::IntTable* LabelIndex::int_table_for(
+dstd::Result<const LabelIndex::IntTable*> LabelIndex::int_table_for(
     dstd::Span<const CellColumn> keys) const {
-    if (levels_.size() != 1 || keys.size() != 1) return nullptr;
-    const IntTable& t = int_table();
-    if (t.state == IntState::Unusable) return nullptr;
+    const IntTable* const none = nullptr;
+    if (levels_.size() != 1 || keys.size() != 1) return none;
+    DFTRACER_UTILS_TRY_VOID(int_once_.run([&]() -> dstd::Result<void> {
+        DFTRACER_UTILS_TRY(int_, make_int_table());
+        return {};
+    }));
+    if (int_.state == IntState::Unusable) return none;
     const CellColumn& key = keys.front();
     for (std::int64_t i = 0; i < key.size(); ++i)
-        if (static_cast<std::uint8_t>(key.kind(i)) != t.kind) return nullptr;
-    return &t;
+        if (static_cast<std::uint8_t>(key.kind(i)) != int_.kind) return none;
+    return &int_;
 }
 
-Located LabelIndex::locate_cells(dstd::Span<const CellColumn> keys,
-                                 std::int64_t count) const {
+dstd::Result<Located> LabelIndex::locate_cells(
+    dstd::Span<const CellColumn> keys, std::int64_t count) const {
     Located out;
-    if (const IntTable* it = int_table_for(keys);
-        it != nullptr && it->state == IntState::Usable) {
-        const dstd::Vector<std::int64_t> found =
-            int_rows(*it, keys.front(), count);
-        out.positions.reserve(found.size());
+    DFTRACER_UTILS_TRY(const IntTable* const it, int_table_for(keys));
+    if (it != nullptr && it->state == IntState::Usable) {
+        DFTRACER_UTILS_TRY(const RowVector found,
+                           int_rows(*it, keys.front(), count));
+        DFTRACER_UTILS_TRY_VOID(out.positions.try_reserve(found.size()));
         for (std::int64_t r = 0; r < count; ++r) {
             const std::int64_t row = found[static_cast<std::size_t>(r)];
-            if (row < 0)
-                out.missing.push_back(r);
-            else
-                out.positions.push_back(row);
+            DFTRACER_UTILS_TRY_VOID(row < 0 ? out.missing.try_push_back(r)
+                                            : out.positions.try_push_back(row));
         }
         return out;
     }
     const std::size_t prefix = keys.size();
-    const Table& t = table(prefix);
+    DFTRACER_UTILS_TRY(const Table* const built, table(prefix));
+    const Table& t = *built;
     for (std::int64_t r = 0; r < count; ++r) {
         std::uint64_t h = 0;
         for (std::size_t l = 0; l < prefix; ++l)
             h = combine(h, keys[l].hash(r));
         const std::int64_t g = find(t, h, keys, r, prefix);
         if (g < 0) {
-            out.missing.push_back(r);
+            DFTRACER_UTILS_TRY_VOID(out.missing.try_push_back(r));
             continue;
         }
-        const auto from = t.rows.begin() + t.start[static_cast<std::size_t>(g)];
-        const auto to =
-            t.rows.begin() + t.start[static_cast<std::size_t>(g) + 1];
-        out.positions.insert(out.positions.end(), from, to);
+        const std::int64_t* const rows = t.rows.data();
+        const auto from = rows + t.start[static_cast<std::size_t>(g)];
+        const auto to = rows + t.start[static_cast<std::size_t>(g) + 1];
+        const std::size_t at = out.positions.size();
+        DFTRACER_UTILS_TRY_VOID(
+            out.positions.try_resize(at + static_cast<std::size_t>(to - from)));
+        std::copy(from, to, out.positions.begin() + at);
     }
     return out;
 }
@@ -711,7 +740,8 @@ dstd::Result<std::int64_t> LabelIndex::bound_cells(
     if (count != 1)
         return invalid_argument<"a label slice bound is one label">();
     const std::size_t prefix = keys.size();
-    const Table& t = table(prefix);
+    DFTRACER_UTILS_TRY(const Table* const built, table(prefix));
+    const Table& t = *built;
     std::uint64_t h = 0;
     for (std::size_t l = 0; l < prefix; ++l) h = combine(h, keys[l].hash(0));
     const std::int64_t g = find(t, h, keys, 0, prefix);
@@ -823,7 +853,7 @@ dstd::Result<LabelSpan> LabelIndex::locate_range_cells(
 // is the row of the nearest label before key `r` in label order (the key's own
 // row when it is a label), `after[r]` the nearest after, -1 where there is
 // none.
-dstd::Result<dstd::Vector<std::int64_t>> LabelIndex::reindex_fill(
+dstd::Result<RowVector> LabelIndex::reindex_fill(
     dstd::Span<const CellColumn> keys, std::int64_t count,
     const ReindexOptions& options) const {
     order();
@@ -846,9 +876,9 @@ dstd::Result<dstd::Vector<std::int64_t>> LabelIndex::reindex_fill(
     const int dir = increasing_ ? 1 : -1;
     const std::size_t depth = levels_.size();
     const std::size_t n = static_cast<std::size_t>(count);
-    dstd::Vector<std::int64_t> before(n, -1);
-    dstd::Vector<std::int64_t> after(n, -1);
-    dstd::Vector<std::uint8_t> exact(n, 0);
+    DFTRACER_UTILS_TRY(auto before, Scratch<std::int64_t>::try_make(n, -1));
+    DFTRACER_UTILS_TRY(auto after, Scratch<std::int64_t>::try_make(n, -1));
+    DFTRACER_UTILS_TRY(auto exact, Scratch<std::uint8_t>::try_make(n, 0));
 
     bool walk = count > 1 && count * 16 >= rows_;
     for (std::int64_t r = 1; walk && r < count; ++r) {
@@ -949,7 +979,7 @@ dstd::Result<dstd::Vector<std::int64_t>> LabelIndex::reindex_fill(
                 "and target are monotonic">(which);
         // A row fills at most `limit` consecutive targets; an exact match
         // fills itself and counts for nothing.
-        auto cap = [&](dstd::Vector<std::int64_t>& from, bool forward) {
+        auto cap = [&](Scratch<std::int64_t>& from, bool forward) {
             std::int64_t last = -1;
             std::int64_t run = 0;
             for (std::int64_t step = 0; step < count; ++step) {
@@ -969,7 +999,8 @@ dstd::Result<dstd::Vector<std::int64_t>> LabelIndex::reindex_fill(
         if (options.method != FillMethod::Pad) cap(after, false);
     }
 
-    dstd::Vector<std::int64_t> out(n, -1);
+    RowVector out;
+    DFTRACER_UTILS_TRY_VOID(out.try_resize(n));
     // |key - label| of key `r` and label row `row`: an exact unsigned count
     // for integer and temporal cells, a double only when a float is involved.
     struct Dist {
@@ -1066,7 +1097,7 @@ dstd::Result<dstd::Vector<std::int64_t>> LabelIndex::reindex_fill(
     return out;
 }
 
-dstd::Result<dstd::Vector<std::int64_t>> LabelIndex::reindex(
+dstd::Result<RowVector> LabelIndex::reindex(
     dstd::Span<const Series> keys, const ReindexOptions& options) const {
     return with_key_cells(
         keys, [&](const LabelIndex& index, dstd::Span<const CellColumn> cells,
@@ -1077,10 +1108,12 @@ dstd::Result<dstd::Vector<std::int64_t>> LabelIndex::reindex(
 
 // The row of each of the `count` keys in the table, -1 where a key is not a
 // label. Lookups do not depend on each other, so they run in parallel.
-dstd::Vector<std::int64_t> LabelIndex::int_rows(const IntTable& t,
-                                                const CellColumn& key,
-                                                std::int64_t count) const {
-    dstd::Vector<std::int64_t> out(static_cast<std::size_t>(count), -1);
+dstd::Result<RowVector> LabelIndex::int_rows(const IntTable& t,
+                                             const CellColumn& key,
+                                             std::int64_t count) const {
+    RowVector out;
+    DFTRACER_UTILS_TRY_VOID(
+        out.try_assign(static_cast<std::size_t>(count), -1));
     const std::size_t mask = t.slots.size() - 1;
     parallel_for(
         count, std::int64_t{1} << 14, [&](std::int64_t from, std::int64_t to) {
@@ -1108,10 +1141,11 @@ dstd::Vector<std::int64_t> LabelIndex::int_rows(const IntTable& t,
 // monotonic (see reindex_fill): the label itself or the nearest before it for
 // Pad, the nearest after it for Backfill. A key at or after the previous one
 // (in label order) searches on from the previous answer.
-dstd::Vector<std::int64_t> LabelIndex::int_fill_rows(const CellColumn& key,
-                                                     std::int64_t count,
-                                                     FillMethod method) const {
-    dstd::Vector<std::int64_t> out(static_cast<std::size_t>(count), -1);
+dstd::Result<RowVector> LabelIndex::int_fill_rows(const CellColumn& key,
+                                                  std::int64_t count,
+                                                  FillMethod method) const {
+    RowVector out;
+    DFTRACER_UTILS_TRY_VOID(out.try_resize(static_cast<std::size_t>(count)));
     const CellColumn& level = levels_.front();
     const bool inc = increasing_;
     const bool pad = method == FillMethod::Pad;
@@ -1156,7 +1190,7 @@ dstd::Vector<std::int64_t> LabelIndex::int_fill_rows(const CellColumn& key,
     return out;
 }
 
-dstd::Result<dstd::Vector<std::int64_t>> LabelIndex::reindex_cells(
+dstd::Result<RowVector> LabelIndex::reindex_cells(
     dstd::Span<const CellColumn> keys, std::int64_t count,
     const ReindexOptions& options) const {
     if (keys.size() != levels_.size())
@@ -1170,7 +1204,8 @@ dstd::Result<dstd::Vector<std::int64_t>> LabelIndex::reindex_cells(
             for (std::size_t l = 0; same && l < levels_.size(); ++l)
                 same = CellColumn::equal(levels_[l], r, keys[l], r);
         if (same) {
-            dstd::Vector<std::int64_t> out(n);
+            RowVector out;
+            DFTRACER_UTILS_TRY_VOID(out.try_resize(n));
             for (std::size_t r = 0; r < n; ++r)
                 out[r] = static_cast<std::int64_t>(r);
             return out;
@@ -1187,7 +1222,7 @@ dstd::Result<dstd::Vector<std::int64_t>> LabelIndex::reindex_cells(
         return invalid_argument<
             "tolerance argument only valid if doing pad, backfill or nearest "
             "reindexing">();
-    const IntTable* typed = int_table_for(keys);
+    DFTRACER_UTILS_TRY(const IntTable* const typed, int_table_for(keys));
     if (typed != nullptr && typed->state == IntState::Duplicate)
         return invalid_argument<
             "cannot reindex on an axis with duplicate labels">();
@@ -1195,7 +1230,7 @@ dstd::Result<dstd::Vector<std::int64_t>> LabelIndex::reindex_cells(
     const std::size_t prefix = levels_.size();
     const Table* t = nullptr;
     if (!use_typed) {
-        t = &table(prefix);
+        DFTRACER_UTILS_TRY(t, table(prefix));
         if (t->first.size() != static_cast<std::size_t>(rows_))
             return invalid_argument<
                 "cannot reindex on an axis with duplicate labels">();
@@ -1210,8 +1245,9 @@ dstd::Result<dstd::Vector<std::int64_t>> LabelIndex::reindex_cells(
         }
         return reindex_fill(keys, count, options);
     }
-    dstd::Vector<std::int64_t> out(n, -1);
     if (use_typed) return int_rows(*typed, keys.front(), count);
+    RowVector out;
+    DFTRACER_UTILS_TRY_VOID(out.try_assign(n, -1));
     for (std::int64_t r = 0; r < count; ++r) {
         std::uint64_t h = 0;
         for (std::size_t l = 0; l < prefix; ++l)
@@ -1232,11 +1268,11 @@ namespace {
 dstd::Result<dstd::SharedPtr<const LabelIndex>> index_of(
     LabelCache* cache, dstd::Span<const Series> levels) {
     if (cache) {
-        std::call_once(cache->once, [&] {
-            auto built = LabelIndex::make(levels);
-            if (built) cache->index = std::move(*built);
-        });
-        if (cache->index && cache->index->matches(levels)) return cache->index;
+        DFTRACER_UTILS_TRY_VOID(cache->once.run([&]() -> dstd::Result<void> {
+            DFTRACER_UTILS_TRY(cache->index, LabelIndex::make(levels));
+            return {};
+        }));
+        if (cache->index->matches(levels)) return cache->index;
     }
     return LabelIndex::make(levels);
 }
@@ -1252,10 +1288,9 @@ dstd::Result<Located> locate_positions(std::int64_t rows,
     for (std::int64_t r = 0; r < count; ++r) {
         const bool whole = key.kind(r) == CellKind::Int;
         const std::int64_t v = static_cast<std::int64_t>(key.bits(r));
-        if (whole && v >= 0 && v < rows)
-            out.positions.push_back(v);
-        else
-            out.missing.push_back(r);
+        DFTRACER_UTILS_TRY_VOID(whole && v >= 0 && v < rows
+                                    ? out.positions.try_push_back(v)
+                                    : out.missing.try_push_back(r));
     }
     return out;
 }
@@ -1272,9 +1307,11 @@ dstd::Result<Located> locate_labels(LabelCache* cache,
     return (*index)->locate(keys);
 }
 
-dstd::Result<dstd::Vector<std::int64_t>> reindex_labels(
-    LabelCache* cache, dstd::Span<const Series> levels, std::int64_t rows,
-    dstd::Span<const Series> keys, const ReindexOptions& options) {
+dstd::Result<RowVector> reindex_labels(LabelCache* cache,
+                                       dstd::Span<const Series> levels,
+                                       std::int64_t rows,
+                                       dstd::Span<const Series> keys,
+                                       const ReindexOptions& options) {
     if (levels.empty()) {
         if (options.method == FillMethod::None && options.limit < 0 &&
             !std::isfinite(options.tolerance) && !options.tolerance_is_nanos) {
@@ -1282,7 +1319,9 @@ dstd::Result<dstd::Vector<std::int64_t>> reindex_labels(
             std::int64_t count = 0;
             auto cells = key_cells(keys, 1, count);
             if (!cells) return dstd::Unexpected<dstd::Error>(cells.error());
-            dstd::Vector<std::int64_t> out(static_cast<std::size_t>(count), -1);
+            RowVector out;
+            DFTRACER_UTILS_TRY_VOID(
+                out.try_assign(static_cast<std::size_t>(count), -1));
             const CellColumn& key = cells->front();
             for (std::int64_t r = 0; r < count; ++r) {
                 const auto v = static_cast<std::int64_t>(key.bits(r));
@@ -1291,10 +1330,12 @@ dstd::Result<dstd::Vector<std::int64_t>> reindex_labels(
             }
             return out;
         }
-        dstd::Vector<std::int64_t> v(static_cast<std::size_t>(rows));
-        for (std::int64_t i = 0; i < rows; ++i)
-            v[static_cast<std::size_t>(i)] = i;
-        const Series positions[] = {Series::flat_i64(v.data(), rows)};
+        DFTRACER_UTILS_TRY(const Series numbers, try_entry([&] {
+                               return dftu_fixed_column<std::int64_t>(
+                                   TypeId::Int64, rows,
+                                   [](std::int64_t i) { return i; });
+                           }));
+        const Series positions[] = {numbers.share()};
         auto index = LabelIndex::make(positions);
         if (!index) return dstd::Unexpected<dstd::Error>(index.error());
         return (*index)->reindex(keys, options);

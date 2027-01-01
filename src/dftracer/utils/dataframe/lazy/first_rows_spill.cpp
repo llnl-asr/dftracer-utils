@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/internal/governor.h>
+#include <dftracer/utils/dataframe/internal/radix_dedup.h>
+#include <dftracer/utils/dataframe/internal/row_keys.h>
+#include <dftracer/utils/dataframe/internal/text_writer.h>
 #include <dftracer/utils/dataframe/internal/value_key.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/lazy/hash_arena.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/hash/xxh3.h>
-#include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/queue.h>
+#include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
@@ -25,26 +28,23 @@ namespace {
 
 // Writes the pending ids as one morsel and empties `ids`.
 dstd::Result<void> write_ids(spill::Spool& out,
-                             dstd::Vector<std::int64_t>& ids) {
+                             dstd::RawBuffer<std::int64_t>& ids) {
     if (ids.empty()) return {};
     const auto n = static_cast<std::int64_t>(ids.size());
+    DFTRACER_UTILS_TRY(
+        BufferView cells,
+        try_copy_buffer(ids.data(), ids.size() * sizeof(std::int64_t)));
     dstd::Vector<Series> cols;
-    cols.push_back(Series::flat_i64(ids.data(), n));
-    auto wrote = out.add(std::move(cols), n);
+    cols.push_back(flat_over(TypeId::Int64, std::move(cells), n));
     ids.clear();
-    return wrote;
+    return out.add(std::move(cols), n);
 }
-
-// Rows whose unique() key bytes share one buffer, and the unit of parallel
-// work that builds them.
-constexpr std::size_t KEY_CHUNK_ROWS = std::size_t{1} << 13;
 
 // Fan-out width for the partitioned first-seen dedup below.
 constexpr std::size_t DEDUP_PARTITIONS = 32;
 
-// Approximate per-entry overhead of one string in an unordered_dense::set
-// (node + bucket bookkeeping), added to the key's own byte length when sizing
-// the distinct-key state for the unique() spill trigger below.
+// What one distinct key counts beside its own bytes in the size of the keys
+// that sends the rest of the input to disk.
 constexpr std::size_t DEDUP_ENTRY_OVERHEAD = 48;
 
 // Grace-hash-distinct spill fan-out and recursion bound (unique() below): a
@@ -64,6 +64,106 @@ constexpr std::size_t SURVIVOR_CHUNK = 512;
 // grow with the number of hash leaves.
 constexpr std::size_t MAX_READ_SURVIVORS = 64;
 
+// The value key of each row of a morsel, and its hash.
+struct HashedKeys {
+    RowKeyTexts texts;
+    Scratch<std::uint64_t> hashes;
+
+    dstd::StringView key(std::int64_t row) const {
+        return texts.keys[static_cast<std::size_t>(row)];
+    }
+    std::uint64_t hash(std::int64_t row) const {
+        return hashes[static_cast<std::size_t>(row)];
+    }
+};
+
+dstd::Result<HashedKeys> hashed_keys(dstd::Span<const Series> cols,
+                                     std::int64_t rows) {
+    HashedKeys out;
+    DFTRACER_UTILS_TRY(out.hashes, Scratch<std::uint64_t>::try_make(
+                                       static_cast<std::size_t>(rows)));
+    DFTRACER_UTILS_TRY(
+        out.texts,
+        row_keys(rows, [&](std::int64_t i, PartKey& key, KeyRefusal& refusal) {
+            for (const Series& c : cols) append_value_key(key, c, i, refusal);
+            out.hashes[static_cast<std::size_t>(i)] =
+                dstd::hash::xxh3_64(key.row());
+        }));
+    return out;
+}
+
+// How many rows each key had so far, up to `most`.
+class KeyCounts {
+   public:
+    enum class Added : std::uint8_t {
+        Counted,  // one of the first `most` rows of its key
+        Past,     // the key had `most` rows before
+        Refused,  // no memory, and nothing changed
+    };
+
+    KeyCounts(memory::Pool& pool, std::int64_t most)
+        : pool_(&pool), keys_(pool), most_(most) {}
+
+    // One more row of `key`, which had `before()` rows when it is new here.
+    template <class Before>
+    Added add(std::uint64_t hash, dstd::StringView key, Before&& before) {
+        // A key with one row to keep needs no count.
+        if (most_ > 1 && !has_free_count()) return Added::Refused;
+        const std::int32_t id = keys_.insert(hash, key);
+        if (id == HashArena::REFUSED) return Added::Refused;
+        if (id == HashArena::NEW) {
+            key_bytes_ += key.size();
+            const std::int64_t had = before();
+            if (most_ > 1) counts_.push_back(std::min(had + 1, most_));
+            return had < most_ ? Added::Counted : Added::Past;
+        }
+        if (most_ == 1) return Added::Past;
+        std::int64_t& count = counts_[static_cast<std::size_t>(id)];
+        if (count == most_) return Added::Past;
+        ++count;
+        return Added::Counted;
+    }
+
+    std::int64_t count(std::uint64_t hash, dstd::StringView key) const {
+        const std::int32_t id = keys_.find(hash, key);
+        if (id < 0) return 0;
+        return most_ == 1 ? 1 : counts_[static_cast<std::size_t>(id)];
+    }
+
+    std::uint64_t bytes() const {
+        return keys_.bytes() + counts_.capacity() * sizeof(std::int64_t);
+    }
+    // At most what bytes() gives after `keys` more rows with `key_bytes` of
+    // key, none longer than `key_max`.
+    std::uint64_t bytes_after(std::size_t keys, std::size_t key_bytes,
+                              std::size_t key_max) const {
+        std::size_t room = counts_.capacity();
+        if (most_ > 1 && counts_.size() + keys > room)
+            room = std::max(2 * room, 2 * (counts_.size() + keys));
+        return keys_.bytes_after(keys, key_bytes, key_max) +
+               room * sizeof(std::int64_t);
+    }
+    // The size that counts against the budget.
+    std::uint64_t state_bytes() const {
+        return key_bytes_ + keys_.size() * DEDUP_ENTRY_OVERHEAD;
+    }
+
+   private:
+    bool has_free_count() {
+        const std::size_t n = counts_.size();
+        if (n < counts_.capacity()) return true;
+        const memory::detail::Scope scope(*pool_);
+        return counts_.try_reserve(std::max<std::size_t>(2 * n, 64))
+            .has_value();
+    }
+
+    memory::Pool* pool_;
+    HashArena keys_;
+    std::int64_t most_;
+    dstd::RawBuffer<std::int64_t> counts_;
+    std::uint64_t key_bytes_ = 0;
+};
+
 // The part of "keep the first `keep` rows of each key" that runs past the
 // memory budget. The rows still to come are spooled in order; only their
 // (row id, key) pairs are hash-partitioned to disk, so a partition holds ids in
@@ -73,7 +173,9 @@ constexpr std::size_t MAX_READ_SURVIVORS = 64;
 // emitted, so no row data is merged and every list is read in sequence.
 class FirstRowsSpill {
    public:
-    using Already = dstd::Function<std::int64_t(const dstd::String&)>;
+    // The rows of a key, by its hash and text, before the first row here.
+    using Already =
+        dstd::Function<std::int64_t(std::uint64_t, dstd::StringView)>;
 
     // `gov` is the owning cursor's. `held` is what that cursor keeps in memory
     // beside the spool.
@@ -90,26 +192,20 @@ class FirstRowsSpill {
           spool_(budget / share::SPOOL),
           parts_(spill::make_part_spools(UNIQUE_SPILL_FANOUT, budget)) {}
 
-    dstd::Result<void> add(Morsel&& m, dstd::Vector<dstd::String> keys) {
+    dstd::Result<void> add(Morsel&& m, const HashedKeys& keys) {
         const std::int64_t n = m.rows;
-        dstd::Vector<dstd::Vector<std::int64_t>> ids(UNIQUE_SPILL_FANOUT);
-        dstd::Vector<dstd::Vector<dstd::String>> ks(UNIQUE_SPILL_FANOUT);
-        for (std::int64_t i = 0; i < n; ++i) {
-            dstd::String& key = keys[static_cast<std::size_t>(i)];
-            if (already_(key) >= keep_) continue;
-            const std::size_t p =
-                dstd::hash::partition_of(key, UNIQUE_SPILL_FANOUT);
-            ids[p].push_back(next_id_ + i);
-            ks[p].push_back(std::move(key));
-        }
+        DFTRACER_UTILS_TRY(
+            const PartRows rows,
+            rows_by_part(
+                n, UNIQUE_SPILL_FANOUT, [&](std::int64_t i) -> std::size_t {
+                    const std::uint64_t hash = keys.hash(i);
+                    if (already_(hash, keys.key(i)) >= keep_)
+                        return PartRows::NONE;
+                    return dstd::hash::partition_of(hash, UNIQUE_SPILL_FANOUT);
+                }));
         for (std::size_t p = 0; p < UNIQUE_SPILL_FANOUT; ++p) {
-            if (ids[p].empty()) continue;
-            const auto count = static_cast<std::int64_t>(ids[p].size());
-            dstd::Vector<Series> cols;
-            cols.push_back(Series::flat_i64(ids[p].data(), count));
-            cols.push_back(Series::strings(ks[p]));
-            auto wrote = parts_[p]->add(std::move(cols), count);
-            if (!wrote) return wrote;
+            if (rows.of(p).empty()) continue;
+            DFTRACER_UTILS_TRY_VOID(add_ids(*parts_[p], rows.of(p), keys));
         }
         next_id_ += n;
         auto added = spool_.add(std::move(m.columns), n);
@@ -184,7 +280,10 @@ class FirstRowsSpill {
             const std::int64_t lo = replay_id_;
             const std::int64_t hi = lo + m->rows;
             replay_id_ = hi;
-            dstd::Vector<std::int64_t> keep;
+            // Each row is on one list only.
+            dstd::RawBuffer<std::int64_t> keep;
+            auto room = keep.try_reserve(static_cast<std::size_t>(m->rows));
+            if (!room) co_return room.error();
             for (Run& r : runs_) {
                 while (!r.done) {
                     if (!r.cur || r.pos >= r.cur->rows) {
@@ -205,8 +304,10 @@ class FirstRowsSpill {
             }
             if (keep.empty()) continue;
             std::sort(keep.begin(), keep.end());
-            DataFrame mf = frame_of(std::move(m->columns));
-            co_return MorselResult(morsel_of(take(mf, keep)));
+            const auto kept =
+                try_take({}, frame_of(std::move(m->columns)), keep);
+            if (!kept) co_return kept.error();
+            co_return morsel_of({}, *kept);
         }
         co_return MorselResult(dstd::nullopt);
     }
@@ -230,6 +331,30 @@ class FirstRowsSpill {
         run.list = std::move(list);
         run.reader = std::move(*reader);
         return run;
+    }
+
+    // Adds the ids and the keys of `rows` to `part`.
+    dstd::Result<void> add_ids(spill::Spool& part,
+                               dstd::Span<const std::int64_t> rows,
+                               const HashedKeys& keys) {
+        std::size_t text = 0;
+        for (const std::int64_t row : rows) text += keys.key(row).size();
+        DFTRACER_UTILS_TRY(
+            TextWriter texts,
+            TextWriter::try_make(TypeId::String, rows.size(), text));
+        DFTRACER_UTILS_TRY(BufferView cells,
+                           try_make_buffer(rows.size() * sizeof(std::int64_t)));
+        auto* ids = reinterpret_cast<std::int64_t*>(writable(cells));
+        for (const std::int64_t row : rows) {
+            *ids++ = next_id_ + row;
+            texts.append(keys.key(row));
+            texts.end_row();
+        }
+        const auto count = static_cast<std::int64_t>(rows.size());
+        dstd::Vector<Series> cols;
+        cols.push_back(flat_over(TypeId::Int64, std::move(cells), count));
+        cols.push_back(std::move(texts).finish());
+        return part.add(std::move(cols), count);
     }
 
     // The file of the lists that are written now.
@@ -267,8 +392,9 @@ class FirstRowsSpill {
         }
         auto out =
             dstd::make_unique<spill::Spool>(std::uint64_t{0}, survivors_out_);
-        dstd::Vector<std::int64_t> ids;
-        ids.reserve(SURVIVOR_CHUNK);
+        dstd::RawBuffer<std::int64_t> ids;
+        auto room = ids.try_reserve(SURVIVOR_CHUNK);
+        if (!room) co_return room.error();
         const auto flush = [&]() { return write_ids(*out, ids); };
         while (!heap.empty()) {
             const std::size_t k = heap.top().second;
@@ -307,19 +433,20 @@ class FirstRowsSpill {
                 auto task = reader->next(DEFAULT_BATCH_SIZE);
                 auto m = co_await std::move(task).or_fail();
                 if (!m) break;
-                dstd::Vector<dstd::Vector<std::int64_t>> pick(
-                    UNIQUE_SPILL_FANOUT);
-                for (std::int64_t i = 0; i < m->rows; ++i)
-                    pick[dstd::hash::partition_of(m->columns[1].string_at(i),
-                                                  UNIQUE_SPILL_FANOUT,
-                                                  depth + 1)]
-                        .push_back(i);
-                DataFrame mf = frame_of(std::move(m->columns));
+                const Series& keys = m->columns[1];
+                const auto pick = rows_by_part(
+                    m->rows, UNIQUE_SPILL_FANOUT, [&](std::int64_t i) {
+                        return dstd::hash::partition_of(
+                            keys.string_at(i), UNIQUE_SPILL_FANOUT, depth + 1);
+                    });
+                if (!pick) co_return pick.error();
+                const DataFrame mf = frame_of(std::move(m->columns));
                 for (std::size_t p = 0; p < UNIQUE_SPILL_FANOUT; ++p) {
-                    if (pick[p].empty()) continue;
-                    DataFrame part = take(mf, pick[p]);
-                    const std::int64_t count = part.num_rows();
-                    auto wrote = sub[p]->add(std::move(part.columns), count);
+                    if (pick->of(p).empty()) continue;
+                    auto part = try_take({}, mf, pick->of(p));
+                    if (!part) co_return part.error();
+                    const std::int64_t count = part->num_rows();
+                    auto wrote = sub[p]->add(std::move(part->columns), count);
                     if (!wrote) co_return wrote;
                 }
             }
@@ -332,11 +459,12 @@ class FirstRowsSpill {
             }
             co_return dstd::Result<void>{};
         }
-        dstd::StringViewMap<std::int64_t> emitted;
+        KeyCounts emitted(memory::detail::current_pool(), keep_);
         auto out =
             dstd::make_unique<spill::Spool>(std::uint64_t{0}, survivors_out_);
-        dstd::Vector<std::int64_t> ids;
-        ids.reserve(SURVIVOR_CHUNK);
+        dstd::RawBuffer<std::int64_t> ids;
+        auto room = ids.try_reserve(SURVIVOR_CHUNK);
+        if (!room) co_return room.error();
         const auto flush = [&]() { return write_ids(*out, ids); };
         for (;;) {
             auto task = reader->next(DEFAULT_BATCH_SIZE);
@@ -345,14 +473,12 @@ class FirstRowsSpill {
             const std::int64_t* row_ids = m->columns[0].data<std::int64_t>();
             for (std::int64_t i = 0; i < m->rows; ++i) {
                 const dstd::StringView key = m->columns[1].string_at(i);
-                auto it = emitted.find(key);
-                if (it == emitted.end())
-                    it = emitted
-                             .emplace(dstd::String(key),
-                                      already_(dstd::String(key)))
-                             .first;
-                if (it->second >= keep_) continue;
-                ++it->second;
+                const std::uint64_t hash = dstd::hash::xxh3_64(key);
+                const auto added =
+                    emitted.add(hash, key, [&] { return already_(hash, key); });
+                if (added == KeyCounts::Added::Refused)
+                    co_return dstd::no_memory(key.size());
+                if (added == KeyCounts::Added::Past) continue;
                 ids.push_back(row_ids[i]);
                 if (ids.size() == SURVIVOR_CHUNK) {
                     auto flushed = flush();
@@ -382,423 +508,203 @@ class FirstRowsSpill {
     dstd::UniquePtr<Cursor> replay_;
 };
 
-// A key set cannot leave memory, so a request from another holder frees
-// nothing and only a refused grow sends the rest of the input external.
-bool refused(Governor& gov, std::uint64_t budget, std::uint64_t keys) {
-    return has_cap(budget) && gov.check(keys, 0) != 0;
-}
-
-// What unique and head_by share: the input, the spill of its later rows, and
-// how both and the keys go.
+// The first `keep` rows of each distinct key, in input order. A null key is a
+// key of its own. The fast path holds only the distinct keys and streams input
+// and output morsel by morsel. When those keys outgrow half of the budget, the
+// rest of the input goes through FirstRowsSpill.
 class FirstRowsCursor : public EndingCursor {
    public:
+    // `key_idx` names the key columns, or none for every column. `is_ordered`
+    // says that the rows keep the order that the input claims.
+    FirstRowsCursor(dstd::UniquePtr<Cursor> in, dstd::StringView name,
+                    dstd::Optional<dstd::Vector<std::int64_t>> key_idx,
+                    dstd::Vector<dstd::String> key_names, std::int64_t keep,
+                    bool is_ordered, std::uint64_t budget)
+        : in_(std::move(in)),
+          name_(name),
+          key_idx_(std::move(key_idx)),
+          key_names_(std::move(key_names)),
+          keep_(keep),
+          is_ordered_(is_ordered),
+          budget_(budget),
+          gov_(name) {
+        // The keys never leave the cursor, so they live in its Scratch pool.
+        memory::Pool& pool =
+            gov_.pool() ? *gov_.pool() : memory::detail::current_pool();
+        const std::size_t parts =
+            parallel_backend_installed() ? DEDUP_PARTITIONS : 1;
+        seen_.reserve(parts);
+        while (seen_.size() < parts)
+            seen_.push_back(dstd::make_unique<KeyCounts>(pool, keep));
+    }
+
     std::uint64_t resident_bytes() const override { return gov_.reserved(); }
 
    protected:
-    FirstRowsCursor(dstd::UniquePtr<Cursor> in, std::uint64_t budget,
-                    dstd::StringView name, dstd::Vector<dstd::String> key_names)
-        : in_(std::move(in)),
-          budget_(budget),
-          gov_(name),
-          name_(name),
-          key_names_(std::move(key_names)) {}
-
-    // Refuses key columns whose values the rows so far key in another form.
-    dstd::Result<void> meet_keys(dstd::Span<const Series> keys) {
-        for (std::size_t k = 0; k < keys.size(); ++k) forms_.add(k, keys[k]);
-        return forms_.check_keys(name_, key_names_);
-    }
-
-    virtual void drop_keys() = 0;
-
-    // The spill has every row, so the input goes, and the keys go once the
-    // spill has asked them.
-    coro::CoroTask<dstd::Result<void>> finish_external() {
-        in_.reset();
-        auto finishing = external_->finish();
-        auto finished = co_await std::move(finishing);
-        if (!finished) co_return finished;
-        drop_keys();
-        // The spool is read from here on, so no spill can free its rows.
-        gov_.spilled(external_->memory_bytes(), 0);
-        co_return dstd::Result<void>{};
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
+        if (keep_ <= 0) co_return MorselResult(dstd::nullopt);
+        while (!spilling_) {
+            auto task = in_->next(max_rows);
+            auto m = co_await std::move(task).or_fail();
+            if (!m) co_return MorselResult(dstd::nullopt);
+            MorselResult out = named(name_, first_rows(std::move(*m)));
+            if (!out || *out) co_return out;
+        }
+        if (!external_) {
+            auto spilling = spill_rest(max_rows);
+            auto spilled = co_await std::move(spilling);
+            spilled = named(name_, std::move(spilled));
+            if (!spilled) co_return spilled.error();
+        }
+        auto replaying = external_->next(max_rows);
+        auto rows = co_await std::move(replaying);
+        co_return named(name_, std::move(rows));
     }
 
     void close() override {
         in_.reset();
         external_.reset();
-        drop_keys();
+        seen_.clear();
         gov_.spilled(0);
     }
 
-    dstd::UniquePtr<Cursor> in_;
-    std::uint64_t budget_;
-    // Its pool closes after the keys of the subclass free.
-    Governor gov_;
-    dstd::UniquePtr<FirstRowsSpill> external_;
-
    private:
-    dstd::StringView name_;
-    dstd::Vector<dstd::String> key_names_;
-    PartForms forms_{PartForms::Meet::Value};
-};
-
-// Keeps the first n rows of each distinct key tuple, in input order. Streams:
-// holds one counter per distinct key. A null key is its own key.
-class HeadByCursor : public FirstRowsCursor {
-   public:
-    HeadByCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<std::int64_t> key_idx,
-                 dstd::Vector<dstd::String> key_names, std::int64_t n,
-                 std::uint64_t budget)
-        : FirstRowsCursor(std::move(in), budget, "head_by",
-                          std::move(key_names)),
-          key_idx_(std::move(key_idx)),
-          n_(n) {}
-
-   protected:
-    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
-        if (n_ <= 0) co_return MorselResult(dstd::nullopt);
-        if (!spilling_) {
-            for (;;) {
-                auto task = in_->next(max_rows);
-                auto m = co_await std::move(task).or_fail();
-                if (!m) break;
-                const std::int64_t rows = m->rows;
-                auto keyed = keys_of(*m);
-                if (!keyed) co_return keyed.error();
-                dstd::Vector<dstd::String> keys = std::move(*keyed);
-                dstd::Vector<std::int64_t> keep;
-                keep.reserve(static_cast<std::size_t>(rows));
-                for (std::int64_t i = 0; i < rows; ++i) {
-                    dstd::String& key = keys[static_cast<std::size_t>(i)];
-                    const std::size_t key_bytes =
-                        key.size() + DEDUP_ENTRY_OVERHEAD;
-                    auto [it, fresh] = counts_.try_emplace(std::move(key), 0);
-                    if (fresh) fast_bytes_ += key_bytes;
-                    if (it->second < n_) {
-                        ++it->second;
-                        keep.push_back(i);
-                    }
-                }
-                next_row_id_ += rows;
-                if (budget_ > 0 &&
-                    (fast_bytes_ > budget_ / share::SPILL_STATE ||
-                     refused(gov_, budget_, fast_bytes_)))
-                    spilling_ = true;
-                if (keep.empty()) {
-                    if (spilling_) break;
-                    continue;
-                }
-                if (static_cast<std::int64_t>(keep.size()) == rows)
-                    co_return MorselResult(std::move(m));
-                DataFrame mf = frame_of(std::move(m->columns));
-                Morsel out = morsel_of(take(mf, keep));
-                out.ordering = m->ordering;
-                out.ordered_column = m->ordered_column;
-                out.ordered_descending = m->ordered_descending;
-                co_return MorselResult(std::move(out));
-            }
-            if (!spilling_) co_return MorselResult(dstd::nullopt);
-        }
-        if (!external_) {
-            external_ = dstd::make_unique<FirstRowsSpill>(
-                budget_, n_, next_row_id_,
-                [this](dstd::StringView key) {
-                    const auto it = counts_.find(key);
-                    return it == counts_.end() ? std::int64_t{0} : it->second;
-                },
-                gov_, fast_bytes_);
-            for (;;) {
-                auto task = in_->next(max_rows);
-                auto m = co_await std::move(task).or_fail();
-                if (!m) break;
-                auto keyed = keys_of(*m);
-                if (!keyed) co_return keyed.error();
-                auto added = external_->add(std::move(*m), std::move(*keyed));
-                if (!added) co_return added.error();
-            }
-            auto finishing = finish_external();
-            auto finished = co_await std::move(finishing);
-            if (!finished) co_return finished.error();
-        }
-        auto replaying = external_->next(max_rows);
-        co_return co_await std::move(replaying);
+    KeyCounts& seen_of(std::uint64_t hash) const {
+        return *seen_[dstd::hash::partition_of(hash, seen_.size())];
     }
 
-    void drop_keys() override { counts_ = decltype(counts_)(); }
-
-   private:
-    dstd::Result<dstd::Vector<dstd::String>> keys_of(const Morsel& m) {
+    dstd::Result<HashedKeys> keys_of(const Morsel& m) {
         dstd::Vector<Series> cols;
-        cols.reserve(key_idx_.size());
-        for (std::int64_t c : key_idx_)
-            cols.push_back(m.columns[static_cast<std::size_t>(c)].share());
-        if (auto meet = meet_keys(cols); !meet) return meet.error();
-        dstd::Vector<dstd::String> keys(static_cast<std::size_t>(m.rows));
-        ConcurrentKeyRefusal refusals;
-        parallel_for(
-            m.rows, std::int64_t{1} << 13, [&](std::int64_t b, std::int64_t e) {
-                KeyRefusal refusal;
-                for (std::int64_t i = b; i < e; ++i) {
-                    dstd::String& k = keys[static_cast<std::size_t>(i)];
-                    for (const Series& c : cols)
-                        append_value_key(k, c, i, refusal);
-                }
-                refusals.merge(refusal);
-            });
-        if (refusals.get().refused()) return refusals.get().error();
-        return keys;
-    }
-
-    dstd::Vector<std::int64_t> key_idx_;
-    std::int64_t n_;
-    dstd::HashMap<dstd::String, std::int64_t> counts_;
-    std::size_t fast_bytes_ = 0;
-    std::int64_t next_row_id_ = 0;
-    bool spilling_ = false;
-};
-
-// Streaming distinct (keep first occurrence, original order). The fast path
-// holds only the set of distinct row keys - which is the result itself,
-// materialized by collect anyway - and streams input and output morsel by
-// morsel. When that set outgrows half of `budget_`, the rest of the input
-// goes through FirstRowsSpill with one row kept per key.
-class UniqueCursor : public FirstRowsCursor {
-   public:
-    UniqueCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<dstd::String> sch,
-                 dstd::Vector<std::int64_t> key_idx, std::uint64_t budget)
-        : FirstRowsCursor(std::move(in), budget, "unique",
-                          names_at(sch, key_idx)),
-          sch_(std::move(sch)),
-          key_idx_(std::move(key_idx)) {
-        seen_.emplace(arena_pool());
-        if (parallel_backend_installed()) {
-            seen_p_.reserve(DEDUP_PARTITIONS);
-            for (std::size_t g = 0; g < DEDUP_PARTITIONS; ++g)
-                seen_p_.push_back(dstd::make_unique<HashArena>(arena_pool()));
-        }
-    }
-
-   protected:
-    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
-        if (!spilling_) {
-            for (;;) {
-                auto task = in_->next(max_rows);
-                auto m = co_await std::move(task).or_fail();
-                if (!m) break;
-                const std::int64_t n = m->rows;
-                // Build each row's key bytes once, in parallel: one buffer per
-                // chunk of rows (not one allocation per row) plus the row's
-                // offset, length and hash. The dedup below only compares them.
-                const dstd::Vector<Series> kc = key_cols(m->columns);
-                if (auto meet = meet_keys(kc); !meet) co_return meet.error();
-                const auto nz = static_cast<std::size_t>(n);
-                const std::size_t nchunks =
-                    (nz + KEY_CHUNK_ROWS - 1) / KEY_CHUNK_ROWS;
-                dstd::Vector<dstd::String> chunk_bytes(nchunks);
-                dstd::Vector<std::uint64_t> hashes(nz);
-                dstd::Vector<std::uint64_t> key_off(nz);
-                dstd::Vector<std::uint32_t> key_size(nz);
-                ConcurrentKeyRefusal refusals;
-                parallel_for(
-                    static_cast<std::int64_t>(nchunks), 1,
-                    [&](std::int64_t cb, std::int64_t ce) {
-                        KeyRefusal refusal;
-                        for (std::int64_t c = cb; c < ce; ++c) {
-                            dstd::String& buf =
-                                chunk_bytes[static_cast<std::size_t>(c)];
-                            const std::size_t lo =
-                                static_cast<std::size_t>(c) * KEY_CHUNK_ROWS;
-                            const std::size_t hi =
-                                std::min(nz, lo + KEY_CHUNK_ROWS);
-                            for (std::size_t at = lo; at < hi; ++at) {
-                                const std::size_t start = buf.size();
-                                for (const Series& col : kc)
-                                    append_value_key(
-                                        buf, col, static_cast<std::int64_t>(at),
-                                        refusal);
-                                key_off[at] = start;
-                                key_size[at] = static_cast<std::uint32_t>(
-                                    buf.size() - start);
-                                hashes[at] = dstd::hash::xxh3_64(
-                                    buf.data() + start, buf.size() - start);
-                            }
-                        }
-                        refusals.merge(refusal);
-                    });
-                if (refusals.get().refused()) co_return refusals.get().error();
-                auto key_view = [&](std::size_t at) {
-                    return dstd::StringView(
-                        chunk_bytes[at / KEY_CHUNK_ROWS].data() + key_off[at],
-                        key_size[at]);
-                };
-                dstd::Vector<std::uint8_t> keep_mask(nz, 0);
-                // The arenas reserve before they grow. The bound is what they
-                // would hold if every key of the morsel were new.
-                bool refuse = false;
-                if (seen_p_.empty()) {
-                    if (has_cap(budget_)) {
-                        std::size_t key_total = 0;
-                        std::size_t key_max = 0;
-                        for (std::size_t at = 0; at < nz; ++at) {
-                            key_total += key_size[at];
-                            key_max =
-                                std::max<std::size_t>(key_max, key_size[at]);
-                        }
-                        refuse =
-                            refused(gov_, budget_,
-                                    seen_->bytes_after(nz, key_total, key_max));
-                    }
-                    for (std::size_t at = 0; at < nz; ++at)
-                        if (seen_->insert(hashes[at], key_view(at)))
-                            keep_mask[at] = 1;
-                } else {
-                    const std::size_t p = seen_p_.size();
-                    dstd::Vector<dstd::Vector<std::size_t>> buckets(p);
-                    for (std::size_t at = 0; at < nz; ++at)
-                        buckets[hashes[at] % p].push_back(at);
-                    if (has_cap(budget_)) {
-                        std::uint64_t bound = 0;
-                        for (std::size_t g = 0; g < p; ++g) {
-                            std::size_t key_total = 0;
-                            std::size_t key_max = 0;
-                            for (std::size_t at : buckets[g]) {
-                                key_total += key_size[at];
-                                key_max = std::max<std::size_t>(key_max,
-                                                                key_size[at]);
-                            }
-                            bound += seen_p_[g]->bytes_after(
-                                buckets[g].size(), key_total, key_max);
-                        }
-                        refuse = refused(gov_, budget_, bound);
-                    }
-                    parallel_for(
-                        static_cast<std::int64_t>(p), 1,
-                        [&](std::int64_t pb, std::int64_t pe) {
-                            for (std::int64_t g = pb; g < pe; ++g)
-                                for (std::size_t at :
-                                     buckets[static_cast<std::size_t>(g)])
-                                    if (seen_p_[static_cast<std::size_t>(g)]
-                                            ->insert(hashes[at], key_view(at)))
-                                        keep_mask[at] = 1;
-                        });
-                }
-                dstd::Vector<std::int64_t> keep;
-                keep.reserve(static_cast<std::size_t>(n));
-                for (std::int64_t i = 0; i < n; ++i) {
-                    if (!keep_mask[static_cast<std::size_t>(i)]) continue;
-                    keep.push_back(i);
-                    fast_bytes_ += key_size[static_cast<std::size_t>(i)] +
-                                   DEDUP_ENTRY_OVERHEAD;
-                }
-                next_row_id_ += n;
-                if (budget_ > 0 &&
-                    (fast_bytes_ > budget_ / share::SPILL_STATE || refuse))
-                    spilling_ = true;
-                if (!keep.empty()) {
-                    DataFrame mf = frame_of(std::move(m->columns), sch_names_);
-                    co_return MorselResult(morsel_of(take(mf, keep)));
-                }
-                if (spilling_) break;
-            }
-            if (!spilling_) co_return MorselResult(dstd::nullopt);
-        }
-        if (!external_) {
-            external_ = dstd::make_unique<FirstRowsSpill>(
-                budget_, 1, next_row_id_,
-                [this](dstd::StringView key) {
-                    return already_seen(key) ? std::int64_t{1}
-                                             : std::int64_t{0};
-                },
-                gov_, arena_bytes());
-            for (;;) {
-                auto task = in_->next(max_rows);
-                auto m = co_await std::move(task).or_fail();
-                if (!m) break;
-                dstd::Vector<dstd::String> keys(
-                    static_cast<std::size_t>(m->rows));
-                const dstd::Vector<Series> kc = key_cols(m->columns);
-                if (auto meet = meet_keys(kc); !meet) co_return meet.error();
-                ConcurrentKeyRefusal refusals;
-                parallel_for(m->rows, std::int64_t{1} << 13,
-                             [&](std::int64_t b, std::int64_t e) {
-                                 KeyRefusal refusal;
-                                 for (std::int64_t i = b; i < e; ++i)
-                                     for (const Series& c : kc)
-                                         append_value_key(
-                                             keys[static_cast<std::size_t>(i)],
-                                             c, i, refusal);
-                                 refusals.merge(refusal);
-                             });
-                if (refusals.get().refused()) co_return refusals.get().error();
-                auto added = external_->add(std::move(*m), std::move(keys));
-                if (!added) co_return added.error();
-            }
-            auto finishing = finish_external();
-            auto finished = co_await std::move(finishing);
-            if (!finished) co_return finished.error();
-        }
-        auto replaying = external_->next(max_rows);
-        co_return co_await std::move(replaying);
-    }
-
-    void drop_keys() override {
-        seen_.reset();
-        seen_p_.clear();
-    }
-
-   private:
-    static dstd::Vector<dstd::String> names_at(
-        dstd::Span<const dstd::String> sch, dstd::Span<const std::int64_t> at) {
-        if (at.empty()) return {sch.begin(), sch.end()};
-        dstd::Vector<dstd::String> names;
-        names.reserve(at.size());
-        for (const std::int64_t k : at)
-            names.push_back(sch[static_cast<std::size_t>(k)]);
-        return names;
-    }
-
-    // The columns the row key hashes: every data column, or the subset the
-    // op names (positions against the plan schema).
-    dstd::Vector<Series> key_cols(dstd::Span<const Series> data) const {
-        dstd::Vector<Series> out;
-        if (key_idx_.empty()) {
-            out.reserve(data.size());
-            for (const Series& c : data) out.push_back(c.share());
+        if (key_idx_) {
+            for (const std::int64_t k : *key_idx_)
+                cols.push_back(m.columns[static_cast<std::size_t>(k)].share());
         } else {
-            out.reserve(key_idx_.size());
-            for (std::int64_t k : key_idx_)
-                out.push_back(data[static_cast<std::size_t>(k)].share());
+            for (const Series& c : m.columns) cols.push_back(c.share());
         }
+        // Refuses columns whose values the rows so far key in another form.
+        for (std::size_t k = 0; k < cols.size(); ++k)
+            DFTRACER_UTILS_TRY_VOID(forms_.add(k, cols[k]));
+        DFTRACER_UTILS_TRY_VOID(forms_.check_keys(name_, key_names_));
+        return hashed_keys(cols, m.rows);
+    }
+
+    // The rows of `m` that are among the first of their key, if any.
+    MorselResult first_rows(Morsel&& m) {
+        DFTRACER_UTILS_TRY(const HashedKeys keys, keys_of(m));
+        DFTRACER_UTILS_TRY(
+            const PartRows parts,
+            rows_by_part(m.rows, seen_.size(), [&](std::int64_t i) {
+                return dstd::hash::partition_of(keys.hash(i), seen_.size());
+            }));
+        // The keys cannot leave memory, so a request from another holder frees
+        // nothing and only a refused grow sends the rest of the input to disk.
+        if (has_cap(budget_) &&
+            gov_.check(key_bytes_after(keys, parts), 0) != 0)
+            spilling_ = true;
+        DFTRACER_UTILS_TRY(auto is_kept, Scratch<std::uint8_t>::try_make(
+                                             static_cast<std::size_t>(m.rows)));
+        TaskRefusals no_memory;
+        parallel_for(static_cast<std::int64_t>(seen_.size()), 1,
+                     [&](std::int64_t b, std::int64_t e) {
+                         for (auto p = static_cast<std::size_t>(b);
+                              p < static_cast<std::size_t>(e); ++p)
+                             for (const std::int64_t row : parts.of(p)) {
+                                 const auto added = seen_[p]->add(
+                                     keys.hash(row), keys.key(row),
+                                     [] { return std::int64_t{0}; });
+                                 if (added == KeyCounts::Added::Refused) {
+                                     no_memory.keep(
+                                         dstd::no_memory(keys.key(row).size()));
+                                     return;
+                                 }
+                                 is_kept[static_cast<std::size_t>(row)] =
+                                     added == KeyCounts::Added::Counted;
+                             }
+                     });
+        DFTRACER_UTILS_TRY_VOID(no_memory.result());
+        rows_read_ += m.rows;
+        std::uint64_t held = 0;
+        for (const auto& part : seen_) held += part->state_bytes();
+        if (budget_ > 0 && held > budget_ / share::SPILL_STATE)
+            spilling_ = true;
+
+        dstd::RawBuffer<std::int64_t> kept;
+        DFTRACER_UTILS_TRY_VOID(kept.try_reserve(is_kept.size()));
+        for (std::int64_t i = 0; i < m.rows; ++i)
+            if (is_kept[static_cast<std::size_t>(i)] != 0) kept.push_back(i);
+        if (kept.empty()) return MorselResult(dstd::nullopt);
+        DataFrame rows = frame_of(std::move(m.columns));
+        if (kept.size() < is_kept.size()) {
+            DFTRACER_UTILS_TRY(rows, try_take({}, rows, kept));
+        }
+        MorselResult out = morsel_of({}, rows);
+        if (!out || !is_ordered_) return out;
+        (*out)->ordering = m.ordering;
+        (*out)->ordered_column = m.ordered_column;
+        (*out)->ordered_descending = m.ordered_descending;
         return out;
     }
 
-    bool already_seen(dstd::StringView key) const {
-        const std::uint64_t h = dstd::hash::xxh3_64(key.data(), key.size());
-        if (!seen_p_.empty())
-            return seen_p_[h % seen_p_.size()]->contains(h, key);
-        return seen_->contains(h, key);
-    }
-
-    // The arenas never leave the cursor, so they live in its Scratch pool.
-    memory::Pool& arena_pool() const {
-        return gov_.pool() ? *gov_.pool() : memory::detail::current_pool();
-    }
-
-    std::uint64_t arena_bytes() const {
-        std::uint64_t total = seen_->bytes();
-        for (const dstd::UniquePtr<HashArena>& a : seen_p_) total += a->bytes();
+    // What the keys would hold if every key of a morsel were new.
+    std::uint64_t key_bytes_after(const HashedKeys& keys,
+                                  const PartRows& parts) const {
+        std::uint64_t total = 0;
+        for (std::size_t p = 0; p < seen_.size(); ++p) {
+            std::size_t bytes = 0;
+            std::size_t longest = 0;
+            for (const std::int64_t row : parts.of(p)) {
+                bytes += keys.key(row).size();
+                longest = std::max(longest, keys.key(row).size());
+            }
+            total += seen_[p]->bytes_after(parts.of(p).size(), bytes, longest);
+        }
         return total;
     }
 
-    dstd::Vector<dstd::String> sch_;
-    dstd::Vector<dstd::SharedString> sch_names_ =
-        dstd::make_shared_strings(sch_);
-    dstd::Vector<std::int64_t> key_idx_;
-    dstd::Optional<HashArena> seen_;
-    dstd::Vector<dstd::UniquePtr<HashArena>> seen_p_;
-    std::size_t fast_bytes_ = 0;
-    std::int64_t next_row_id_ = 0;
+    // Reads the rest of the input into the spill. The keys go once the spill
+    // has asked them.
+    coro::CoroTask<dstd::Result<void>> spill_rest(std::int64_t max_rows) {
+        std::uint64_t held = 0;
+        for (const auto& part : seen_) held += part->bytes();
+        external_ = dstd::make_unique<FirstRowsSpill>(
+            budget_, keep_, rows_read_,
+            [this](std::uint64_t hash, dstd::StringView key) {
+                return seen_of(hash).count(hash, key);
+            },
+            gov_, held);
+        for (;;) {
+            auto task = in_->next(max_rows);
+            auto m = co_await std::move(task).or_fail();
+            if (!m) break;
+            const auto keys = keys_of(*m);
+            if (!keys) co_return keys.error();
+            auto added = external_->add(std::move(*m), *keys);
+            if (!added) co_return added;
+        }
+        in_.reset();
+        auto finishing = external_->finish();
+        auto finished = co_await std::move(finishing);
+        if (!finished) co_return finished;
+        seen_.clear();
+        // The spool is read from here on, so no spill can free its rows.
+        gov_.spilled(external_->memory_bytes(), 0);
+        co_return dstd::Result<void>{};
+    }
+
+    dstd::UniquePtr<Cursor> in_;
+    dstd::StringView name_;
+    dstd::Optional<dstd::Vector<std::int64_t>> key_idx_;
+    dstd::Vector<dstd::String> key_names_;
+    std::int64_t keep_;
+    bool is_ordered_;
+    std::uint64_t budget_;
+    // Its pool closes after the keys free.
+    Governor gov_;
+    // Each part has the keys of its hashes, so tasks fill the parts apart.
+    dstd::Vector<dstd::UniquePtr<KeyCounts>> seen_;
+    dstd::UniquePtr<FirstRowsSpill> external_;
+    PartForms forms_{PartForms::Meet::Value};
+    std::int64_t rows_read_ = 0;
     bool spilling_ = false;
 };
 
@@ -810,16 +716,27 @@ CursorResult make_head_by(dstd::UniquePtr<Cursor> in,
                           dstd::Vector<std::int64_t> key_idx,
                           dstd::Vector<dstd::String> key_names, std::int64_t n,
                           std::uint64_t budget) {
-    return dstd::make_unique<HeadByCursor>(std::move(in), std::move(key_idx),
-                                           std::move(key_names), n, budget);
+    return dstd::make_unique<FirstRowsCursor>(
+        std::move(in), "head_by", std::move(key_idx), std::move(key_names), n,
+        true, budget);
 }
 
 CursorResult make_unique_rows(dstd::UniquePtr<Cursor> in,
                               dstd::Vector<dstd::String> sch,
                               dstd::Vector<std::int64_t> key_idx,
                               std::uint64_t budget) {
-    return dstd::make_unique<UniqueCursor>(std::move(in), std::move(sch),
-                                           std::move(key_idx), budget);
+    dstd::Optional<dstd::Vector<std::int64_t>> keys;
+    dstd::Vector<dstd::String> names = std::move(sch);
+    if (!key_idx.empty()) {
+        dstd::Vector<dstd::String> some;
+        for (const std::int64_t k : key_idx)
+            some.push_back(names[static_cast<std::size_t>(k)]);
+        names = std::move(some);
+        keys = std::move(key_idx);
+    }
+    return dstd::make_unique<FirstRowsCursor>(std::move(in), "unique",
+                                              std::move(keys), std::move(names),
+                                              1, false, budget);
 }
 
 }  // namespace lazy_internal

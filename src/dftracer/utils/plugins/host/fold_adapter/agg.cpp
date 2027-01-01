@@ -8,6 +8,7 @@
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -611,7 +612,9 @@ dstd::Result<void> PluginFold::agg_fold(AggAccum& acc,
     for (const dataframe::Series*& c : columns) {
         if (dataframe::read_in_place(*c->handle())) continue;
         if (flat.empty()) flat.reserve(columns.size());
-        flat.push_back(c->materialize());
+        auto made = dataframe::try_materialize(*c->handle());
+        if (!made) return agg_error(acc, "accumulate", made.error());
+        flat.push_back(std::move(*made));
         if (!flat.back().valid())
             return agg_error(acc, "accumulate",
                              dstd::Error::from_format<
@@ -681,14 +684,11 @@ dstd::Result<void> PluginFold::agg_make_room(AggAccum& acc, std::size_t extra) {
 }
 
 dstd::Result<void> PluginFold::agg_prepare(AggAccum& acc) {
-    const auto checked = [&](const dataframe::AggState& state) {
-        const dstd::Result<void> ok = dataframe::agg_check(state);
-        return ok ? dstd::Result<void>()
-                  : agg_error(acc, "accumulate", ok.error());
-    };
-    if (acc.delta) {
-        if (auto ok = checked(*acc.delta); !ok) return ok;
-    }
+    // A plugin can go on after a fold or a merge that was refused.
+    for (const dataframe::AggState* part : {acc.state.get(), acc.delta.get()})
+        if (part != nullptr)
+            if (auto whole = dataframe::agg_check(*part); !whole)
+                return agg_error(acc, "accumulate", whole.error());
     const ColumnTypes* const live = acc.types ? &*acc.types : nullptr;
     const bool copies =
         acc.delta && dataframe::agg_group_count(*acc.state) != 0 &&
@@ -709,8 +709,7 @@ dstd::Result<void> PluginFold::agg_prepare(AggAccum& acc) {
         // The batch becomes the live state, so it folds here, where it may
         // fail, and not after the store commit.
         if (acc.delta) return {};
-        if (auto folded = agg_unstage(acc); !folded) return folded;
-        return checked(*acc.delta);
+        return agg_unstage(acc);
     }
     if (capped) {
         if (auto room = agg_ask_room(acc, need); !room) return room;
@@ -720,9 +719,9 @@ dstd::Result<void> PluginFold::agg_prepare(AggAccum& acc) {
     acc.room.release();
     ++acc.copies;
     acc.next = dataframe::agg_new(dataframe::agg_specs(*acc.state));
-    dataframe::agg_merge(*acc.next, *acc.state);
-    dataframe::agg_merge(*acc.next, *acc.delta);
-    if (auto ok = checked(*acc.next); !ok) return ok;
+    for (const dataframe::AggState* part : {acc.state.get(), acc.delta.get()})
+        if (auto merged = dataframe::agg_merge(*acc.next, *part); !merged)
+            return agg_error(acc, "merge", merged.error());
     acc.delta_types = types_in(*acc.next, std::move(acc.delta_types));
     return {};
 }
@@ -734,7 +733,8 @@ dstd::Result<void> PluginFold::agg_apply(AggAccum& acc) {
         acc.state = std::move(acc.next ? acc.next : acc.delta);
         acc.types = std::move(acc.delta_types);
     } else if (acc.delta) {
-        dataframe::agg_merge(*acc.state, *acc.delta);
+        if (auto merged = dataframe::agg_merge(*acc.state, *acc.delta); !merged)
+            return agg_error(acc, "merge", merged.error());
         if (!(*acc.types == acc.delta_types))
             acc.types = types_in(*acc.state, std::move(*acc.types));
     }
@@ -761,7 +761,8 @@ dstd::Result<void> PluginFold::agg_join(AggAccum& to, AggAccum& from) {
         if (auto room = agg_ask_room(to, need()); !room) return room;
         to.room.release();
     }
-    dataframe::agg_merge(*to.state, *from.state);
+    if (auto merged = dataframe::agg_merge(*to.state, *from.state); !merged)
+        return agg_error(to, "merge", merged.error());
     // The two may have met other column types.
     if (to.types && from.types)
         to.types = types_in(*to.state, std::move(*to.types));

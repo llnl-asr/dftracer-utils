@@ -646,7 +646,8 @@ dstd::Result<dataframe::Expr> Applier::per_batch(const duql::TermRef& t,
             auto out = dataframe::eval(e, inputs);
             if (!out) return out.error();
             if (is_null && out->type() == dataframe::TypeId::Int64)
-                *out = dataframe::untyped_nulls(f.num_rows());
+                out = dataframe::try_untyped_nulls(f.num_rows());
+            if (!out) return out.error();
             f.names.emplace_back(name);
             f.columns.push_back(std::move(*out));
             return f;
@@ -669,7 +670,8 @@ void Applier::map_rows(FrameFn fn,
         v_.lazy(), std::move(schema),
         [in = std::move(in), fn = std::move(fn)](
             dataframe::DataFrame f) -> dstd::Result<dataframe::DataFrame> {
-            auto out = fn(aligned(std::move(f), in));
+            DFTRACER_UTILS_TRY(f, aligned(std::move(f), in));
+            auto out = fn(std::move(f));
             if (out || out.error().message().starts_with("View::duql "))
                 return out;
             // A batch error names the View, as the errors of the compile do,
@@ -943,24 +945,23 @@ dstd::Result<dataframe::DataFrame> run_udf_batch(
 }
 
 // `rows` nulls for the call `t`, whose type is a guess unless it has its own.
-dataframe::Series null_call(const duql::Term& t, std::int64_t rows) {
+dstd::Result<dataframe::Series> null_call(const duql::Term& t,
+                                          std::int64_t rows) {
     if (std::holds_alternative<duql::TIndex>(t.node))
-        return dataframe::untyped_nulls(rows);
+        return dataframe::try_untyped_nulls(rows);
     const auto own = dataframe::query::own_type(t);
-    if (!own) return dataframe::Series::nulls(dataframe::TypeId::Bool, rows);
+    if (!own) return dataframe::try_nulls(dataframe::TypeId::Bool, rows);
     if (own->id != dataframe::TypeId::List)
-        return dataframe::Series::nulls(own->id, rows);
-    return null_cell(*own).take(
-        dstd::Vector<std::int64_t>(static_cast<std::size_t>(rows), 0));
+        return dataframe::try_nulls(own->id, rows);
+    return dataframe::try_null_column_like(null_cell(*own), rows);
 }
 
 // The call `t` over one batch. The type of a result with no value is a guess,
 // which the batches that have one must not meet, unless the call has its own.
-dataframe::Series batch_call(const duql::Term& t,
-                             dstd::Span<const dataframe::Series> values,
-                             dstd::Span<const dstd::String> keys,
-                             const dstd::Optional<dataframe::DataType>& type,
-                             std::int64_t rows) {
+dstd::Result<dataframe::Series> batch_call(
+    const duql::Term& t, dstd::Span<const dataframe::Series> values,
+    dstd::Span<const dstd::String> keys,
+    const dstd::Optional<dataframe::DataType>& type, std::int64_t rows) {
     if (type) {
         dataframe::Series out =
             dataframe::query::call_column(t, values, keys, *type, rows);
@@ -1262,11 +1263,14 @@ Status Applier::call(const duql::TermRef& t, const duql::Term* term) {
                     type && !std::holds_alternative<duql::TList>(term->node) &&
                     !dataframe::is_open_type(arg_types[0]);
                 if (!known && is_item && has_no_items(values[0])) type.reset();
-                f.names.emplace_back(name);
-                f.columns.push_back(
-                    known ? dataframe::query::call_column(*term, values, keys,
-                                                          *type, rows)
+                DFTRACER_UTILS_TRY(
+                    dataframe::Series called_column,
+                    known ? dstd::Result<dataframe::Series>(
+                                dataframe::query::call_column(
+                                    *term, values, keys, *type, rows))
                           : batch_call(*term, values, keys, type, rows));
+                f.names.emplace_back(name);
+                f.columns.push_back(std::move(called_column));
                 return f;
             },
             std::move(next), dstd::fmt<"call {} per batch = {}">(name, text));
@@ -1516,8 +1520,9 @@ Status Applier::join_lookup(const duql::TermRef& t, const duql::Term* term) {
                                                                    matched);
             dataframe::Series out;
             if (in) {
-                out = dataframe::query::in_column(
-                    ptrs, subject, marked->materialize(), negated);
+                DFTRACER_UTILS_TRY(
+                    out, dataframe::query::in_column(
+                             ptrs, subject, marked->materialize(), negated));
             } else {
                 dstd::SharedPtr<const dataframe::DataFrame> none;
                 if (empty) {

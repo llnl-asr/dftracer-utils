@@ -2,9 +2,12 @@
 #include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/kernels/filter.h>
+#include <dftracer/utils/dataframe/kernels/rows.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/types.h>
@@ -130,10 +133,15 @@ bool is_final(const dftu_series& c, const Shape& shape) {
 struct Used {
     const dftu_series* c;
     Shape* into;
-    dstd::Vector<std::uint64_t> words;
+    Scratch<std::uint64_t> words;
     std::int64_t marked = 0;
 };
-using Layers = dstd::Deque<Used>;  // a push moves no entry
+
+struct Layers {
+    dstd::Deque<Used> used;  // a push moves no entry
+    // An error says that the shapes lack rows.
+    dstd::Result<void> made;
+};
 
 constexpr std::int64_t BLOCK_ROWS = 4096;
 
@@ -182,13 +190,19 @@ void scan_layer(const dftu_series& c, Extent rows, Shape& into,
                 Layers& layers) {
     const dftu_series& base = *c.child();
     auto at_layer = std::find_if(
-        layers.rbegin(), layers.rend(),
+        layers.used.rbegin(), layers.used.rend(),
         [&](const Used& u) { return u.c == &c && u.into == &into; });
-    if (at_layer == layers.rend()) {
-        layers.push_back({&c, &into, {}});
-        at_layer = layers.rbegin();
-        at_layer->words.resize(static_cast<std::size_t>(
-            dstd::bits::div_ceil(base.length, WORD_ROWS)));
+    if (at_layer == layers.used.rend()) {
+        auto words = Scratch<std::uint64_t>::try_make(
+            static_cast<std::size_t>(
+                dstd::bits::div_ceil(base.length, WORD_ROWS)),
+            0);
+        if (!words) {
+            layers.made = words.error();
+            return;
+        }
+        layers.used.push_back({&c, &into, std::move(*words)});
+        at_layer = layers.used.rbegin();
     }
     Used& used = *at_layer;
 
@@ -242,7 +256,7 @@ void scan_side(const dftu_series& c, Extent rows, const WordAt& word_at,
 }
 
 void scan(const dftu_series& c, Extent rows, Shape& into, Layers& layers) {
-    if (rows.begin >= rows.end || is_final(c, into)) return;
+    if (!layers.made || rows.begin >= rows.end || is_final(c, into)) return;
     const auto valid = [&](std::int64_t at) { return valid_word(c, at); };
     const auto null = [&](std::int64_t at) { return ~valid_word(c, at); };
     if (!is_nested(c.type)) {
@@ -282,20 +296,15 @@ void scan(const dftu_series& c, Extent rows, Shape& into, Layers& layers) {
 }
 
 // Adds every row of `c` to `into`.
-void scan_all(const dftu_series& c, Shape& into) {
+dstd::Result<void> scan_all(const dftu_series& c, Shape& into) {
     Layers layers;
     scan(c, {0, c.length}, into, layers);
-    while (!layers.empty()) {
-        const Used used = std::move(layers.back());
-        layers.pop_back();
+    while (layers.made && !layers.used.empty()) {
+        const Used used = std::move(layers.used.back());
+        layers.used.pop_back();
         scan_used(used, layers);
     }
-}
-
-Shape shape_of(const dftu_series& c) {
-    Shape out;
-    scan_all(c, out);
-    return out;
+    return std::move(layers.made);
 }
 
 // The rows it takes to hold `shape` in a column of the type of `like`, the
@@ -334,12 +343,14 @@ struct Segment {
 
 // A column of the type of `like` with the shape of each segment and no value
 // of `like`: zeros, empty text and lists of as few items as the shape needs.
-Series stand_in(const dftu_series& like, dstd::Span<const Segment> segments) {
+dstd::Result<Series> stand_in(const dftu_series& like,
+                              dstd::Span<const Segment> segments) {
     static const Shape NO_ITEMS;
     const dftu_series& c = flat_base(like);
     std::int64_t total = 0;
     for (const Segment& s : segments) total += s.rows;
-    Series out = null_column_like(Series{dftu_series_share(&c)}, total);
+    DFTRACER_UTILS_TRY(
+        Series out, try_null_column_like(Series{dftu_series_share(&c)}, total));
     if (!out.valid() || total == 0) return out;
     dftu_series& h = *out.handle();
     dstd::Vector<dstd::Vector<Segment>> kids(h.nested.size());
@@ -380,7 +391,7 @@ Series stand_in(const dftu_series& like, dstd::Span<const Segment> segments) {
         add_rows(s.shape->null, nulls, false);
     }
     for (std::size_t k = 0; k < kids.size(); ++k) {
-        Series kid = stand_in(*c.nested[k].series, kids[k]);
+        DFTRACER_UTILS_TRY(Series kid, stand_in(*c.nested[k].series, kids[k]));
         if (!kid.valid()) return Series{};
         h.nested[k].series = adopt_series(kid.release());
     }
@@ -389,16 +400,19 @@ Series stand_in(const dftu_series& like, dstd::Span<const Segment> segments) {
 }
 
 // Stand-ins for the columns of `like`, each named after its column.
-DataFrame stand_ins(const DataFrame& like, dstd::Span<const Shape> shapes) {
-    DataFrame out = like.head(0);
+dstd::Result<DataFrame> stand_ins(dstd::StringView who, const DataFrame& like,
+                                  dstd::Span<const Shape> shapes) {
+    DFTRACER_UTILS_TRY(DataFrame out, try_slice(who, like, 0, 0));
     std::int64_t rows = 1;
     for (std::size_t i = 0; i < shapes.size(); ++i)
         rows = std::max(rows,
                         height_of(*like.columns[i].handle(), shapes[i]).rows());
     for (std::size_t i = 0; i < shapes.size(); ++i) {
         const Segment all{&shapes[i], rows};
-        out.columns[i] =
-            stand_in(*like.columns[i].handle(), {&all, 1}).rename(out.names[i]);
+        DFTRACER_UTILS_TRY(
+            const Series column,
+            named(who, stand_in(*like.columns[i].handle(), {&all, 1})));
+        out.columns[i] = column.rename(out.names[i]);
     }
     return out;
 }
@@ -414,10 +428,18 @@ Shape full_shape(const dftu_series& like) {
 }
 
 // `rows` null rows of the type of `like`, over a column of no rows.
-Series null_rows(const dftu_series& like, std::int64_t rows) {
-    const dstd::Vector<std::int64_t> none(static_cast<std::size_t>(rows), -1);
-    return select_rows(null_column_like(Series{dftu_series_share(&like)}, 0),
-                       none);
+dstd::Result<Series> null_rows(const dftu_series& like, std::int64_t rows) {
+    DFTRACER_UTILS_TRY(
+        const Series none,
+        try_null_column_like(Series{dftu_series_share(&like)}, 0));
+    DFTRACER_UTILS_TRY(
+        BufferView at,
+        try_make_buffer(static_cast<std::size_t>(rows) * sizeof(std::int64_t)));
+    std::memset(writable(at), 0xFF, at.size());
+    DFTRACER_UTILS_TRY(
+        auto out, try_select_rows({&none, 1}, flat_over(TypeId::Int64,
+                                                        std::move(at), rows)));
+    return std::move(out[0]);
 }
 
 // Sets the top bit of the 64-bit integers of the flat column `c`, which a
@@ -446,33 +468,40 @@ bool has_int_items(const DataType& type) {
 
 // Sets the top bits of the integer items of the lists in `to`, a stand-in for
 // `from`, where an item of `from` has it; all of them with no `from`.
-void set_item_bits(dftu_series& to, const Series* from) {
-    if (!has_int_items(Series{dftu_series_share(&to)}.data_type())) return;
+dstd::Result<void> set_item_bits(dftu_series& to, const Series* from) {
+    if (!has_int_items(Series{dftu_series_share(&to)}.data_type())) return {};
     if (from && from->handle()->is_chunked()) {
         for (const dftu_nested& chunk : from->handle()->nested) {
             const Series part{dftu_series_share(chunk.series.get())};
-            set_item_bits(to, &part);
+            DFTRACER_UTILS_TRY_VOID(set_item_bits(to, &part));
         }
-        return;
+        return {};
     }
     const TypeId type = to.type;
     Series rows;
-    if (from) rows = used_rows(*from);
+    if (from) {
+        DFTRACER_UTILS_TRY(rows, used_rows(*from));
+    }
     for (std::size_t k = 0; k < to.nested.size(); ++k) {
         dftu_series& into = *to.nested[k].series;
         Series items;
-        if (from) {
-            items = type == TypeId::Struct || type == TypeId::FixedSizeList
-                        ? rows.child(static_cast<std::int64_t>(k))
-                        : shown_items(rows);
-            if (type == TypeId::FixedSizeList)
-                items = items.head(rows.length() * rows.handle()->fixed_size());
+        if (from && (type == TypeId::Struct || type == TypeId::FixedSizeList)) {
+            items = rows.child(static_cast<std::int64_t>(k));
+        } else if (from) {
+            DFTRACER_UTILS_TRY(items, shown_items(rows));
+        }
+        if (from && type == TypeId::FixedSizeList) {
+            DFTRACER_UTILS_TRY(
+                items,
+                try_head(items, rows.length() * rows.handle()->fixed_size()));
         }
         if (!is_list(type) || !is_int64(into.type))
-            set_item_bits(into, from ? &items : nullptr);
+            DFTRACER_UTILS_TRY_VOID(
+                set_item_bits(into, from ? &items : nullptr));
         else if (!from || int_top_bit(items))
             set_top_bits(into);
     }
+    return {};
 }
 
 // How many facts `shape` holds, which only grows as rows are added.
@@ -500,15 +529,15 @@ struct StreamTypes::Column {
         return is_spread ? flat_base(*c.handle()).nested[k].series->type
                          : c.type();
     }
-    bool add(const Series& c);
+    dstd::Result<bool> add(const Series& c);
 };
 
-bool StreamTypes::Column::add(const Series& c) {
+dstd::Result<bool> StreamTypes::Column::add(const Series& c) {
     if (is_fixed) {
         if (c.length() == 0) return false;
         return !std::exchange(shape.null.any, true);
     }
-    scan_all(*c.handle(), shape);
+    DFTRACER_UTILS_TRY_VOID(scan_all(*c.handle(), shape));
     const std::size_t now = fact_count(shape);
     bool is_new = std::exchange(facts, now) != now;
     for (std::size_t k = 0; k < has_top_bit.size(); ++k)
@@ -537,14 +566,17 @@ void StreamTypes::reset(dstd::Span<const Series> columns,
     }
 }
 
-bool StreamTypes::add(dstd::Span<const Series> columns) {
+dstd::Result<bool> StreamTypes::add(dstd::Span<const Series> columns) {
     bool is_new = false;
-    for (std::size_t i = 0; i < columns.size(); ++i)
-        is_new = columns_[i].add(columns[i]) || is_new;
+    for (std::size_t i = 0; i < columns.size(); ++i) {
+        DFTRACER_UTILS_TRY(const bool is_told, columns_[i].add(columns[i]));
+        is_new = is_told || is_new;
+    }
     return is_new;
 }
 
-dstd::Vector<Series> StreamTypes::rows(dstd::Span<const Series> like) const {
+dstd::Result<dstd::Vector<Series>> StreamTypes::rows(
+    dstd::Span<const Series> like) const {
     std::int64_t rows = 0;
     for (std::size_t i = 0; i < like.size(); ++i)
         rows = std::max(rows,
@@ -553,11 +585,15 @@ dstd::Vector<Series> StreamTypes::rows(dstd::Span<const Series> like) const {
     for (std::size_t i = 0; i < like.size(); ++i) {
         const Column& column = columns_[i];
         if (column.is_fixed) {
-            out.push_back(null_rows(*like[i].handle(), rows));
+            DFTRACER_UTILS_TRY(Series nulls,
+                               null_rows(*like[i].handle(), rows));
+            out.push_back(std::move(nulls));
             continue;
         }
         const Segment all{&column.shape, rows};
-        out.push_back(stand_in(*like[i].handle(), {&all, 1}));
+        DFTRACER_UTILS_TRY(Series rows_of,
+                           stand_in(*like[i].handle(), {&all, 1}));
+        out.push_back(std::move(rows_of));
         for (std::size_t k = 0; k < column.has_top_bit.size(); ++k) {
             if (!column.has_top_bit[k]) continue;
             dftu_series& made = *out[i].handle();
@@ -567,45 +603,55 @@ dstd::Vector<Series> StreamTypes::rows(dstd::Span<const Series> like) const {
     return out;
 }
 
-DataFrame no_rows_of(const DataFrame& b) {
-    DataFrame out = b.head(0);
-    for (std::size_t i = 0; i < out.columns.size(); ++i)
-        out.columns[i] = null_column_like(b.columns[i], 0).rename(out.names[i]);
-    return out;
-}
-
-DataFrame full_rows(const DataFrame& like) {
-    dstd::Vector<Shape> shapes;
-    for (const Series& c : like.columns)
-        shapes.push_back(full_shape(*c.handle()));
-    DataFrame out = stand_ins(like, shapes);
-    for (Series& c : out.columns) {
-        if (is_int64(c.type())) set_top_bits(*c.handle());
-        set_item_bits(*c.handle(), nullptr);
+dstd::Result<DataFrame> no_rows_of(const DataFrame& b) {
+    DFTRACER_UTILS_TRY(DataFrame out, try_slice({}, b, 0, 0));
+    for (std::size_t i = 0; i < out.columns.size(); ++i) {
+        DFTRACER_UTILS_TRY(const Series none,
+                           try_null_column_like(b.columns[i], 0));
+        out.columns[i] = none.rename(out.names[i]);
     }
     return out;
 }
 
-DataFrame type_rows(const DataFrame& b) {
+dstd::Result<DataFrame> full_rows(const DataFrame& like) {
+    dstd::Vector<Shape> shapes;
+    for (const Series& c : like.columns)
+        shapes.push_back(full_shape(*c.handle()));
+    DFTRACER_UTILS_TRY(DataFrame out, stand_ins("full_rows", like, shapes));
+    for (Series& c : out.columns) {
+        if (is_int64(c.type())) set_top_bits(*c.handle());
+        DFTRACER_UTILS_TRY_VOID(set_item_bits(*c.handle(), nullptr));
+    }
+    return out;
+}
+
+dstd::Result<DataFrame> type_rows(const DataFrame& b) {
     constexpr std::int64_t GRAIN_ROWS = 1 << 17;
     const std::int64_t rows = b.num_rows();
     dstd::Vector<Shape> shapes(b.columns.size());
     dstd::Vector<char> has_top_bit(b.columns.size());
+    TaskRefusals refusals;
     parallel_for(static_cast<std::int64_t>(b.columns.size()),
                  GRAIN_ROWS / std::max<std::int64_t>(rows, 1) + 1,
                  [&](std::int64_t begin, std::int64_t end) {
                      for (auto i = static_cast<std::size_t>(begin);
                           i < static_cast<std::size_t>(end); ++i) {
                          const Series& c = b.columns[i];
-                         shapes[i] = shape_of(*c.handle());
-                         has_top_bit[i] = is_int64(c.type()) && int_top_bit(c);
+                         refusals.run([&] {
+                             refusals.granted(scan_all(*c.handle(), shapes[i]));
+                             has_top_bit[i] =
+                                 is_int64(c.type()) && int_top_bit(c);
+                         });
                      }
                  });
-    DataFrame out = stand_ins(b, shapes);
-    if (rows == 0) return out.head(0);
+    DFTRACER_UTILS_TRY_VOID(named("type_rows", refusals.result()));
+    DFTRACER_UTILS_TRY(DataFrame out, stand_ins("type_rows", b, shapes));
+    if (rows == 0) return try_slice("type_rows", out, 0, 0);
     for (std::size_t i = 0; i < has_top_bit.size(); ++i) {
         if (has_top_bit[i]) set_top_bits(*out.columns[i].handle());
-        set_item_bits(*out.columns[i].handle(), &b.columns[i]);
+        DFTRACER_UTILS_TRY_VOID(
+            named("type_rows",
+                  set_item_bits(*out.columns[i].handle(), &b.columns[i])));
     }
     return out;
 }

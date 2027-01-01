@@ -1666,7 +1666,10 @@ TEST_SUITE("lazy frame ops") {
             {"slice", [](const LazyFrame& f) { return f.slice(1, 1); }},
             {"tail", [](const LazyFrame& f) { return f.tail(1); }},
             {"reverse", [](const LazyFrame& f) { return f.reverse(); }},
-            {"take", [](const LazyFrame& f) { return f.take({1, 0}); }},
+            {"take",
+             [](const LazyFrame& f) {
+                 return f.take(dftu_utils_test::span_of<std::int64_t>({1, 0}));
+             }},
             {"filter",
              [](const LazyFrame& f) {
                  return f.filter(dataframe::col(0) > std::int64_t{1});

@@ -196,14 +196,15 @@ TEST_CASE("partitions merge to the one-pass value for any split") {
     };
     // Left to right, then the two halves merged separately and joined.
     auto a = part(0);
-    for (int i = 1; i < 4; ++i) dataframe::agg_merge(*a, *part(i));
-    check_against(dataframe::agg_finalize(*a, G), ref);
+    for (int i = 1; i < 4; ++i)
+        dftu_utils_test::ok(dataframe::agg_merge(*a, *part(i)));
+    check_against(dftu_utils_test::ok(dataframe::agg_finalize(*a, G)), ref);
 
     auto b = part(3), c = part(0);
-    dataframe::agg_merge(*b, *part(2));
-    dataframe::agg_merge(*c, *part(1));
-    dataframe::agg_merge(*b, *c);
-    check_against(dataframe::agg_finalize(*b, G), ref);
+    dftu_utils_test::ok(dataframe::agg_merge(*b, *part(2)));
+    dftu_utils_test::ok(dataframe::agg_merge(*c, *part(1)));
+    dftu_utils_test::ok(dataframe::agg_merge(*b, *c));
+    check_against(dftu_utils_test::ok(dataframe::agg_finalize(*b, G)), ref);
 }
 
 TEST_CASE("a serialized partial reads back to the same values") {
@@ -214,10 +215,10 @@ TEST_CASE("a serialized partial reads back to the same values") {
     const dstd::Vector<const Series*> vc = {&cols.sy, &cols.sx};
     auto st = dataframe::agg_new(all_specs());
     dftu_utils_test::ok(dataframe::agg_accumulate(*st, kc, vc));
-    auto back = dftu_utils_test::ok(
-        dataframe::agg_deserialize(dataframe::agg_serialize(*st)));
-    DataFrame a = dataframe::agg_finalize(*st, G);
-    DataFrame b = dataframe::agg_finalize(*back, G);
+    auto back = dftu_utils_test::ok(dataframe::agg_deserialize(
+        dftu_utils_test::ok(dataframe::agg_serialize(*st))));
+    DataFrame a = dftu_utils_test::ok(dataframe::agg_finalize(*st, G));
+    DataFrame b = dftu_utils_test::ok(dataframe::agg_finalize(*back, G));
     for (const char* name : {"corr", "covar_pop", "covar_samp", "regr_slope",
                              "regr_intercept", "regr_r2"})
         CHECK(at(a, name) == at(b, name));

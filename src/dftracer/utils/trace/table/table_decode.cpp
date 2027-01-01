@@ -4,6 +4,7 @@
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/decimal_text.h>
 #include <dftracer/utils/dataframe/internal/float16.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/buffer_room.h>
 #include <dftracer/utils/dstd/file.h>
@@ -991,9 +992,12 @@ dstd::Result<Series> string_series(dstd::Span<const StringPart* const> parts,
     const Validity validity = validity_of(flags, n);
     std::int32_t* offsets = nullptr;
     void* data = nullptr;
-    Series out(dftu_series_new_string_uninit(
-        static_cast<dftu_dtype>(TypeId::String), static_cast<std::int64_t>(n),
-        static_cast<std::int64_t>(bytes), validity.data, &offsets, &data));
+    DFTRACER_UTILS_TRY(Series out, dataframe::try_entry(
+                                       dftu_series_new_string_uninit,
+                                       static_cast<dftu_dtype>(TypeId::String),
+                                       static_cast<std::int64_t>(n),
+                                       static_cast<std::int64_t>(bytes),
+                                       validity.data, &offsets, &data));
     room = {};
     if (!out.valid()) return out;
     std::size_t row = 0;

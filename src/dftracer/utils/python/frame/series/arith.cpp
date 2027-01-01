@@ -3,6 +3,7 @@
 #include <dftracer/utils/dataframe/internal/one_tick.h>
 #include <dftracer/utils/dataframe/kernels/kernels.h>
 #include <dftracer/utils/dataframe/kernels/prims.h>
+#include <dftracer/utils/dataframe/kernels/rows.h>
 #include <dftracer/utils/dataframe/kernels/string_ops.h>
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/python/core/errors.h>
@@ -27,12 +28,10 @@ bool is_text(TypeId t) {
 // failure other kernels use - name both dtypes so the caller knows what to
 // cast.
 PyObject* make_arith_series(Series&& col, TypeId a_type, TypeId b_type) {
-    if (!col.valid()) {
-        PyErr_Format(PyExc_TypeError, "unsupported operand dtypes: %s and %s",
-                     dataframe::type_name(a_type),
-                     dataframe::type_name(b_type));
-        return nullptr;
-    }
+    if (!col.valid())
+        return invalid_result(
+            PyExc_TypeError, "unsupported operand dtypes: %s and %s",
+            dataframe::type_name(a_type), dataframe::type_name(b_type));
     return make_series(std::move(col));
 }
 
@@ -41,30 +40,42 @@ PyObject* make_arith_series(Series&& col, TypeId a_type, TypeId b_type) {
 // column's row labels so the two line up.
 PyObject* text_add_str(PyObject* self, PyObject* text, bool text_first) {
     Held held(self);
-    Series* a = held.get();
+    HeldSeries* a = held.get();
     if (!a) return nullptr;
     Py_ssize_t size = 0;
     const char* p = PyUnicode_AsUTF8AndSize(text, &size);
     if (!p) return nullptr;
     const dstd::StringView piece(p, static_cast<std::size_t>(size));
-    Series out =
-        kernel(*a, [&] { return dataframe::str_affix(*a, piece, text_first); });
+    Series out = kernel(*a, [&] {
+        return dataframe::named("add",
+                                dataframe::str_affix(*a, piece, text_first));
+    });
     return make_arith_series(named_like(std::move(out), *a), a->type(),
                              TypeId::String);
 }
 
+struct HeldPair {
+    HeldSeries left;
+    HeldSeries right;
+};
+
 // The operands of a Series-Series op aligned on their row labels as pandas
 // does (see dataframe::align_labels): `a` and `b` are repointed at the aligned
 // pair, kept in `store`. Two positional operands stay as they are. False with
-// a ValueError set when the labels cannot align.
-bool align_operands(Series*& a, Series*& b, dataframe::AlignedSeries& store) {
+// a ValueError set when the labels cannot align, or a MemoryError when a hard
+// limit has no room for the pair.
+bool align_operands(HeldSeries*& a, HeldSeries*& b, HeldPair& store) {
     if (!a->has_index() && !b->has_index()) return true;
-    auto aligned = dataframe::align_labels(*a, *b);
+    auto aligned =
+        without_gil({*a, *b}, [&] { return dataframe::align_labels(*a, *b); });
     if (!aligned) {
-        PyErr_SetString(core::g_dft_value_error, aligned.error().c_str());
+        core::set_py_error_as(
+            core::g_dft_value_error,
+            dataframe::named("align", std::move(aligned)).error());
         return false;
     }
-    store = std::move(*aligned);
+    store.left = HeldSeries(std::move(aligned->left));
+    store.right = HeldSeries(std::move(aligned->right));
     a = &store.left;
     b = &store.right;
     return true;
@@ -173,7 +184,7 @@ PyObject* with_number(PyObject* value, TypeId column, Fn fn) {
 }
 
 template <class T>
-PyObject* scalar_apply(Series* a, ScalarOp op, T v, TypeId out_type) {
+PyObject* scalar_apply(HeldSeries* a, ScalarOp op, T v, TypeId out_type) {
     auto run = [&](auto kernel_fn) {
         return make_arith_series(named_like(kernel(*a, kernel_fn), *a),
                                  a->type(), out_type);
@@ -189,7 +200,7 @@ PyObject* scalar_apply(Series* a, ScalarOp op, T v, TypeId out_type) {
 
 PyObject* scalar_op(PyObject* self, PyObject* value, ScalarOp op) {
     Held held_a(self);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
     return with_number(value, a->type(), [&](auto v, TypeId out_type) {
         return scalar_apply(a, op, v, out_type);
@@ -201,13 +212,13 @@ PyObject* scalar_op(PyObject* self, PyObject* value, ScalarOp op) {
 // casts first, so the negation never wraps at the type's minimum.
 PyObject* reflected_sub(PyObject* self, PyObject* k) {
     Held held(self);
-    Series* s = held.get();
+    HeldSeries* s = held.get();
     if (!s) return nullptr;
     const TypeId t = s->type();
-    Series as_float;
+    HeldSeries as_float;
     if (PyFloat_Check(k) && (is_unsigned_int(t) || is_signed_int(t))) {
-        as_float = named_like(
-            kernel(*s, [&] { return s->cast(TypeId::Float64); }), *s);
+        as_float = HeldSeries(named_like(
+            kernel(*s, [&] { return s->cast(TypeId::Float64); }), *s));
         if (!as_float.valid())
             return make_arith_series(std::move(as_float), t, TypeId::Float64);
         s = &as_float;
@@ -228,15 +239,15 @@ Series add_or_concat(const Series& a, const Series& b) {
 template <class Fn>
 PyObject* binary_op(PyObject* self, PyObject* other, Fn fn) {
     Held held_a(self);
-    Series* a = held_a.get();
-    Held held_b(other);
-    Series* b = held_b.get();
+    HeldSeries* a = held_a.get();
+    Held held_b(other, Held::Required, a && a->is_own());
+    HeldSeries* b = held_b.get();
     if (!a || !b) return nullptr;
-    dataframe::AlignedSeries aligned;
+    HeldPair aligned;
     if (!align_operands(a, b, aligned)) return nullptr;
     return make_arith_series(
-        named_like(kernel(*a, [&] { return fn(*a, *b); }), *a, *b), a->type(),
-        b->type());
+        named_like(kernel({*a, *b}, [&] { return fn(*a, *b); }), *a, *b),
+        a->type(), b->type());
 }
 
 }  // namespace
@@ -263,11 +274,10 @@ bool is_integral_or_bool(TypeId t) {
 
 // True when a signed integer column holds a negative value: one pass for its
 // minimum, no mask column.
-bool has_negative(const Series& s) {
+dstd::Result<bool> has_negative(const Series& s) {
     if (!is_signed_int(s.type())) return false;
-    const dstd::Result<dataframe::Scalar> least = s.min();
-    return least && least->data.kind == DFTU_SCALAR_TAG_I64 &&
-           least->data.value.i < 0;
+    DFTRACER_UTILS_TRY(const dataframe::Scalar least, s.min());
+    return least.data.kind == DFTU_SCALAR_TAG_I64 && least.data.value.i < 0;
 }
 
 bool is_negative_int(PyObject* o) {
@@ -276,10 +286,15 @@ bool is_negative_int(PyObject* o) {
     return overflow < 0 || (overflow == 0 && v < 0);
 }
 
-PyObject* negative_power_error() {
-    PyErr_SetString(core::g_dft_value_error,
-                    "Integers to negative integer powers are not allowed.");
-    return nullptr;
+// Whether the exponents `s` suit an integer base; sets the Python error when
+// one is negative.
+bool powers_allowed(const dstd::Result<bool>& is_negative) {
+    if (!is_negative.has_value())
+        core::set_py_error(is_negative.error());
+    else if (*is_negative)
+        PyErr_SetString(core::g_dft_value_error,
+                        "Integers to negative integer powers are not allowed.");
+    return is_negative.has_value() && !*is_negative;
 }
 
 }  // namespace
@@ -287,11 +302,11 @@ PyObject* negative_power_error() {
 static PyObject* extra_apply(PyObject* self, PyObject* other, ExtraOp op,
                              bool reverse) {
     Held held_a(self);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
-    Held held_b(other, Held::Optional);
-    if (Series* b = held_b.get()) {
-        dataframe::AlignedSeries aligned;
+    Held held_b(other, Held::Optional, a->is_own());
+    if (HeldSeries* b = held_b.get()) {
+        HeldPair aligned;
         if (!align_operands(a, b, aligned)) return nullptr;
         // numpy's Uint64 with a signed column is Float64, which takes any
         // exponent.
@@ -299,9 +314,10 @@ static PyObject* extra_apply(PyObject* self, PyObject* other, ExtraOp op,
             (a->type() == TypeId::Uint64 && is_signed_int(b->type())) ||
             (b->type() == TypeId::Uint64 && is_signed_int(a->type()));
         if (op == ExtraOp::Pow && is_integral_or_bool(a->type()) &&
-            is_integral_or_bool(b->type()) && !float_result && has_negative(*b))
-            return negative_power_error();
-        Series out = kernel(*a, [&] {
+            is_integral_or_bool(b->type()) && !float_result &&
+            !powers_allowed(has_negative(*b)))
+            return nullptr;
+        Series out = kernel({*a, *b}, [&] {
             return op == ExtraOp::FloorDiv ? a->floordiv(*b)
                    : op == ExtraOp::Mod    ? a->mod(*b)
                                            : dataframe::pow(*a, *b);
@@ -314,9 +330,10 @@ static PyObject* extra_apply(PyObject* self, PyObject* other, ExtraOp op,
     // after the int passed the column's range.
     const bool int_pow = op == ExtraOp::Pow && is_integral_or_bool(a->type()) &&
                          PyLong_Check(other);
-    return with_number(other, a->type(), [&](auto v, TypeId out_type) {
-        if (int_pow && (rev ? has_negative(*a) : is_negative_int(other)))
-            return negative_power_error();
+    const auto apply = [&](auto v, TypeId out_type) -> PyObject* {
+        if (int_pow &&
+            !powers_allowed(rev ? has_negative(*a) : is_negative_int(other)))
+            return nullptr;
         Series out = kernel(*a, [&] {
             return op == ExtraOp::FloorDiv
                        ? dataframe::floordiv_scalar(*a, v, rev)
@@ -325,7 +342,8 @@ static PyObject* extra_apply(PyObject* self, PyObject* other, ExtraOp op,
         });
         return make_arith_series(named_like(std::move(out), *a), a->type(),
                                  out_type);
-    });
+    };
+    return with_number(other, a->type(), apply);
 }
 
 namespace {
@@ -350,7 +368,7 @@ static PyObject* extra_op(PyObject* self, PyObject* args, ExtraOp op) {
     if (PyBool_Check(number)) {
         // A Bool column with a bool computes in Int8, as the operators do.
         Held held(self);
-        Series* s = held.get();
+        HeldSeries* s = held.get();
         if (s && s->type() == TypeId::Bool) {
             Py_DECREF(base);
             base = make_series(named_like(
@@ -377,24 +395,23 @@ DFTRACER_UTILS_PY_OP_METHOD(Series_pow, extra_op, ExtraOp::Pow)
 
 PyObject* Series_cast(PyObject* self, PyObject* target) {
     Held held_a(self);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
     long tid = PyLong_AsLong(target);
     if (tid == -1 && PyErr_Occurred()) return nullptr;
     const TypeId to = static_cast<TypeId>(tid);
     Series out =
         named_like(kernel(*a, [&] { return dataframe::cast(*a, to); }), *a);
-    if (!out.valid()) {
-        // The engine refused the pair: say which, not "null column".
-        PyErr_Format(PyExc_TypeError, "astype: cannot cast %s to %s",
-                     dataframe::type_name(a->type()), dataframe::type_name(to));
-        return nullptr;
-    }
+    // The engine refused the pair: say which, not "null column".
+    if (!out.valid())
+        return invalid_result(PyExc_TypeError, "astype: cannot cast %s to %s",
+                              dataframe::type_name(a->type()),
+                              dataframe::type_name(to));
     return make_series(std::move(out));
 }
 
 PyObject* Series_prim(PyObject* self, PyObject* code) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         long op = PyLong_AsLong(code);
         if (op == -1 && PyErr_Occurred()) return nullptr;
         return make_series(
@@ -412,7 +429,7 @@ namespace {
 // Compare column `a` with scalar `s` made from `value`. The engine meets a
 // number in a float column's own type, as numpy meets a Python number. A numpy
 // float64 is a strong scalar, so a number column widens to Float64 first.
-Series compare_scalar(Series* a, dftu_cmp_op op, PyObject* value,
+Series compare_scalar(HeldSeries* a, dftu_cmp_op op, PyObject* value,
                       const dftu_scalar& s) {
     const TypeId t = a->type();
     const bool strong = PyFloat_Check(value) && !PyFloat_CheckExact(value) &&
@@ -432,7 +449,7 @@ Series compare_scalar(Series* a, dftu_cmp_op op, PyObject* value,
 // column.
 PyObject* Series_compare(PyObject* self, PyObject* args) {
     Held held_a(self);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
     int op = 0;
     PyObject* value = nullptr;
@@ -446,18 +463,18 @@ PyObject* Series_compare(PyObject* self, PyObject* args) {
 // Boolean AND/OR of two Bool columns (op is a DFTU_LOGICAL_* code).
 PyObject* Series_logical(PyObject* self, PyObject* args) {
     Held held_a(self);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
     int op = 0;
     PyObject* other = nullptr;
     if (!PyArg_ParseTuple(args, "iO", &op, &other)) return nullptr;
-    Held held_b(other);
-    Series* b = held_b.get();
+    Held held_b(other, Held::Required, a && a->is_own());
+    HeldSeries* b = held_b.get();
     if (!b) return nullptr;
-    dataframe::AlignedSeries aligned;
+    HeldPair aligned;
     if (!align_operands(a, b, aligned)) return nullptr;
     return make_series(
-        named_like(kernel(*a,
+        named_like(kernel({*a, *b},
                           [&] {
                               return Series{dftu_series_logical(
                                   a->handle(), b->handle(),
@@ -535,7 +552,7 @@ bool is_integral(TypeId t) {
 // other column unchanged. Returns a new reference.
 PyObject* widened(PyObject* o) {
     Held held(o);
-    Series* a = held.get();
+    HeldSeries* a = held.get();
     if (!a) return nullptr;
     if (!is_integral(a->type())) {
         Py_INCREF(o);
@@ -557,7 +574,7 @@ PyObject* true_divide(PyObject* self, PyObject* other) {
         // numpy divides two integer columns in Float64; any float side sets
         // the type, which the kernel works out.
         Held held(self);
-        Series* a = held.get();
+        HeldSeries* a = held.get();
         if (!a) return nullptr;
         if (!is_integral(a->type()) || !is_integral(b->type()))
             return Series_div(self, other);
@@ -610,7 +627,7 @@ PyObject* bool_scalar_binary(PyObject* self, bool k, Bin op, bool reflected) {
     PyObject* number = PyLong_FromLong(k ? 1 : 0);
     if (!number) return nullptr;
     Held held(self);
-    Series* s = held.get();
+    HeldSeries* s = held.get();
     PyObject* out = nullptr;
     if (!s) {
         out = nullptr;
@@ -628,7 +645,7 @@ PyObject* bool_scalar_binary(PyObject* self, bool k, Bin op, bool reflected) {
         Py_XDECREF(wide);
         if (r && as == TypeId::Int64) {
             Held held_r(r);
-            Series* rs = held_r.get();
+            HeldSeries* rs = held_r.get();
             PyObject* b =
                 rs ? make_series(named_like(
                          kernel(*rs, [&] { return rs->cast(TypeId::Bool); }),
@@ -669,7 +686,7 @@ PyObject* binary(PyObject* left, PyObject* right, Bin op) {
     }
     if (op == Bin::Add && PyUnicode_Check(other)) {
         Held held(self);
-        Series* s = held.get();
+        HeldSeries* s = held.get();
         if (s && is_text(s->type()))
             return text_add_str(self, other, reflected);
         if (!s) return nullptr;
@@ -761,27 +778,30 @@ PyObject* Series_richcompare(PyObject* self, PyObject* other, int op) {
             Py_RETURN_NOTIMPLEMENTED;
     }
     Held held_a(self);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
-    Held held_b(other, Held::Optional);
-    if (Series* b = held_b.get()) {
-        const bool labelled = a->has_index() || b->has_index();
-        if (labelled && !dataframe::same_labels(*a, *b)) {
-            PyErr_SetString(core::g_dft_value_error,
-                            "Can only compare identically-labeled Series "
-                            "objects");
-            return nullptr;
+    Held held_b(other, Held::Optional, a->is_own());
+    if (HeldSeries* b = held_b.get()) {
+        if (a->has_index() || b->has_index()) {
+            const auto same = without_gil(
+                {*a, *b}, [&] { return dataframe::try_same_labels(*a, *b); });
+            if (!same.has_value())
+                core::set_py_error(
+                    dataframe::named_refusal("compare", same.error()));
+            else if (!*same)
+                PyErr_SetString(core::g_dft_value_error,
+                                "Can only compare identically-labeled Series "
+                                "objects");
+            if (!same.has_value() || !*same) return nullptr;
         }
         if (refuses_two_kinds_of_time(a->type(), b->type())) return nullptr;
-        Series out = kernel(*a, [&] {
+        Series out = kernel({*a, *b}, [&] {
             return Series{
                 dftu_series_compare_series(a->handle(), b->handle(), code)};
         });
-        if (!out.valid()) {
-            PyErr_SetString(PyExc_RuntimeError,
-                            "op 'dftu.series.compare_series' failed");
-            return nullptr;
-        }
+        if (!out.valid())
+            return invalid_result(PyExc_RuntimeError,
+                                  "op 'dftu.series.compare_series' failed");
         if (a->has_index()) out.handle()->labels = a->handle()->labels;
         return make_series(std::move(out));
     }
@@ -789,8 +809,9 @@ PyObject* Series_richcompare(PyObject* self, PyObject* other, int op) {
         // As pandas: no value equals None, so == is all False and != all True.
         if (op != Py_EQ && op != Py_NE) Py_RETURN_NOTIMPLEMENTED;
         Series out = kernel(*a, [&] {
-            Series nulls{dftu_series_null_mask(a->handle())};
-            Series valid{dftu_series_logical_not(nulls.handle())};
+            const Series nulls{dftu_series_null_mask(a->handle())};
+            const Series valid{dftu_series_valid_mask(a->handle())};
+            if (!nulls.valid() || !valid.valid()) return Series{};
             return Series{dftu_series_logical(
                 nulls.handle(), valid.handle(),
                 op == Py_EQ ? DFTU_LOGICAL_AND : DFTU_LOGICAL_OR)};

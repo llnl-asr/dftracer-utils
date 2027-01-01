@@ -123,7 +123,8 @@ enum {
 };
 
 /** Create a FLAT column copying `n` values of `type` from `data`. `validity` is
- * an Arrow-layout bitmap (1 = valid) or NULL for no nulls. */
+ * an Arrow-layout bitmap (1 = valid) or NULL for no nulls. Returns NULL when
+ * the memory is not available. */
 DFTU_EXPORT dftu_series* dftu_series_new_flat(dftu_dtype type, const void* data,
                                               int64_t n,
                                               const uint8_t* validity);
@@ -177,8 +178,8 @@ DFTU_EXPORT dftu_series* dftu_series_new_string_view(
  * data[offsets[i] .. offsets[i+1]], and a reader must not assume
  * offsets[0] == 0.
  * `validity` is an Arrow-layout bitmap (1 = valid) or NULL for no nulls.
- * Returns NULL for another dtype or a negative `offsets[n]` (offsets that
- * wrapped past INT32_MAX). */
+ * Returns NULL for another dtype, a negative `offsets[n]` (offsets that
+ * wrapped past INT32_MAX) or when the memory is not available. */
 DFTU_EXPORT dftu_series* dftu_series_new_string(dftu_dtype type,
                                                 const int32_t* offsets,
                                                 const void* data, int64_t n,
@@ -191,9 +192,9 @@ DFTU_EXPORT dftu_series* dftu_series_new_string(dftu_dtype type,
  * the column. It sets offsets[0] == 0, each offset at or above the one before,
  * and offsets[n] == `data_size`. `validity` is an Arrow-layout bitmap (1 =
  * valid), copied, or NULL for no nulls. Returns NULL, with each non-NULL
- * `offsets` and `data` set to NULL, for another dtype, a negative `n`, an `n`
- * whose offsets do not fit in memory, a `data_size` below 0 or above INT32_MAX,
- * or a NULL `offsets` or `data`. */
+ * `offsets` and `data` set to NULL, for another dtype, a negative `n`, a
+ * `data_size` below 0 or above INT32_MAX, a NULL `offsets` or `data`, or when
+ * the memory is not available. */
 DFTU_EXPORT dftu_series* dftu_series_new_string_uninit(
     dftu_dtype type, int64_t n, int64_t data_size, const uint8_t* validity,
     int32_t** offsets, void** data);
@@ -226,7 +227,8 @@ DFTU_EXPORT dftu_series* dftu_series_new_struct(dftu_series** fields,
                                                 int32_t n_fields);
 
 /** Create a LIST column: `offsets` (n+1 int32 entries) index into `values` (the
- * flattened child column). Takes ownership of `values`. */
+ * flattened child column). Takes ownership of `values`, also when it returns
+ * NULL because the memory is not available. */
 DFTU_EXPORT dftu_series* dftu_series_new_list(const int32_t* offsets, int64_t n,
                                               dftu_series* values);
 
@@ -1144,7 +1146,8 @@ DFTU_EXPORT dftu_scalar dftu_series_mode(const dftu_series* v);
  * flag, in flag order (sum, min, max, count, mean), up to `max_values`; returns
  * the number written. The caller owns every returned column. SUM keeps the
  * value's wide domain type, COUNT is int64, MEAN is float64, MIN/MAX keep the
- * value type. */
+ * value type. 0 with a NULL `*out_keys` when the columns do not group or the
+ * memory is not available. */
 DFTU_EXPORT int32_t dftu_series_group_by(
     const dftu_series* keys, const dftu_series* values, int32_t op_mask,
     dftu_series** out_keys, dftu_series** out_values, int32_t max_values);

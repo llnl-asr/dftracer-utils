@@ -295,7 +295,7 @@ TEST_SUITE("spill") {
         for (std::int64_t i = 0; i < 10; ++i)
             CHECK(part.string_at(i) == values[5000 + i]);
 
-        dstd::String parent_bytes, part_bytes;
+        ByteWriter parent_bytes, part_bytes;
         dftu_utils_test::ok(spill::put_series(parent_bytes, parent));
         dftu_utils_test::ok(spill::put_series(part_bytes, part));
         CHECK(part_bytes.size() < 3000);

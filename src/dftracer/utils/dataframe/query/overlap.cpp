@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/dataframe/query/keyed_rows.h>
 #include <dftracer/utils/dataframe/query/overlap.h>
-#include <dftracer/utils/dataframe/query/vectorize.h>
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/fmt.h>
-#include <dftracer/utils/dstd/hash_map.h>
+#include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <type_traits>
 
 namespace dftracer::utils::dataframe::query {
 
@@ -32,8 +33,8 @@ bool is_number(dataframe::TypeId t) {
 
 template <class T>
 struct Numbers {
-    dstd::Vector<T> value;
-    dstd::Vector<std::uint8_t> ok;
+    dstd::RawBuffer<T> value;
+    dstd::RawBuffer<std::uint8_t> ok;
 };
 
 template <class T, class U>
@@ -54,7 +55,9 @@ dstd::Result<Numbers<T>> read_numbers(const dataframe::Series& s,
             common::ErrorCode::InvalidArgument, what,
             dataframe::type_name(s.type()));
     const auto n = static_cast<std::size_t>(s.length());
-    Numbers<T> out{dstd::Vector<T>(n), dstd::Vector<std::uint8_t>(n)};
+    Numbers<T> out;
+    DFTRACER_UTILS_TRY_VOID(out.value.try_resize(n));
+    DFTRACER_UTILS_TRY_VOID(out.ok.try_resize(n));
     switch (s.type()) {
         case dataframe::TypeId::Int8:
             copy_column<T, std::int8_t>(s, out);
@@ -113,153 +116,170 @@ bool valid_interval(T start, T duration, bool ok) {
 // One frame's intervals as numbers; a row that cannot match has ok == 0.
 template <class T>
 struct Intervals {
-    dstd::Vector<T> start;
-    dstd::Vector<T> duration;
-    dstd::Vector<std::uint8_t> ok;
+    dstd::RawBuffer<T> start;
+    dstd::RawBuffer<T> duration;
+    dstd::RawBuffer<std::uint8_t> ok;
 };
 
 template <class T>
 dstd::Result<Intervals<T>> read_intervals(const OverlapColumns& c) {
-    dstd::Result<Numbers<T>> sr = read_numbers<T>(c.start, "start");
-    if (!sr) return sr.error();
-    dstd::Result<Numbers<T>> dr = read_numbers<T>(c.duration, "duration");
-    if (!dr) return dr.error();
-    Numbers<T>& s = *sr;
-    Numbers<T>& d = *dr;
+    DFTRACER_UTILS_TRY(Numbers<T> s, read_numbers<T>(c.start, "start"));
+    DFTRACER_UTILS_TRY(Numbers<T> d, read_numbers<T>(c.duration, "duration"));
     if (s.value.size() != d.value.size())
         dstd::fatal("overlap: start and duration differ in length");
-    Intervals<T> out;
-    out.ok.resize(s.value.size());
     for (std::size_t i = 0; i < s.value.size(); ++i) {
         if constexpr (std::is_floating_point_v<T>) d.value[i] *= c.scale;
-        out.ok[i] =
-            valid_interval<T>(s.value[i], d.value[i], s.ok[i] && d.ok[i]);
+        s.ok[i] = valid_interval<T>(s.value[i], d.value[i], s.ok[i] && d.ok[i]);
     }
-    out.start = std::move(s.value);
-    out.duration = std::move(d.value);
+    return Intervals<T>{std::move(s.value), std::move(d.value),
+                        std::move(s.ok)};
+}
+
+dstd::Vector<const Series*> pointers(dstd::Span<const Series> columns) {
+    dstd::Vector<const Series*> out;
+    for (const Series& c : columns) out.push_back(&c);
     return out;
 }
 
-bool row_key(dstd::String& out, dstd::Span<const dataframe::Series> keys,
-             std::int64_t r) {
-    out.clear();
-    for (const dataframe::Series& k : keys)
-        if (!append_cell_key(out, k, r)) return false;
-    return true;
-}
+// The side rows of one key, by start, and a max-end tree over them. The left
+// child of a node is the next one, and the right child follows the tree of the
+// left one.
+template <class T>
+struct Item {
+    T start;
+    std::int64_t row;
+};
 
-// The side rows of one key, by start, with a max-end tree over them.
 template <class T>
 class Group {
    public:
-    void add(T start, T end, std::int64_t row) {
-        items_.push_back({start, end, row});
-    }
+    Group(dstd::Span<const Item<T>> items, dstd::Span<const T> tree)
+        : items_(items), tree_(tree) {}
 
-    void seal() {
-        std::sort(
-            items_.begin(), items_.end(), [](const Item& a, const Item& b) {
-                return a.start != b.start ? a.start < b.start : a.row < b.row;
-            });
-        starts_.reserve(items_.size());
-        for (const Item& i : items_) starts_.push_back(i.start);
-        size_ = 1;
-        while (size_ < items_.size()) size_ <<= 1;
-        tree_.assign(2 * size_, std::numeric_limits<T>::lowest());
-        for (std::size_t i = 0; i < items_.size(); ++i)
-            tree_[size_ + i] = items_[i].end;
-        for (std::size_t i = size_; i-- > 1;)
-            tree_[i] = std::max(tree_[2 * i], tree_[2 * i + 1]);
-    }
-
-    // The side rows overlapping `[a, a + d)`, unordered, appended to `out`.
-    void matches(T a, T d, dstd::Vector<std::int64_t>& out) const {
+    // Appends the side rows overlapping `[a, a + d)` to `out`, unordered.
+    dstd::Result<void> matches(T a, T d, RowVector& out) const {
+        const auto from = items_.begin();
+        const auto first_after = std::partition_point(
+            from, items_.end(),
+            [&](const Item<T>& i) { return !(a < i.start); });
+        const auto prefix = d > 0 ? first_after
+                                  : std::partition_point(from, first_after,
+                                                         [&](const Item<T>& i) {
+                                                             return i.start < a;
+                                                         });
+        DFTRACER_UTILS_TRY_VOID(report(0, 0, items_.size(),
+                                       static_cast<std::size_t>(prefix - from),
+                                       a, out));
+        if (!(d > 0)) return {};
         const T stop = add_saturating(a, d);
-        const auto first_after =
-            std::upper_bound(starts_.begin(), starts_.end(), a);
-        const auto prefix = static_cast<std::size_t>(
-            (d > 0 ? first_after
-                   : std::lower_bound(starts_.begin(), starts_.end(), a)) -
-            starts_.begin());
-        report(1, 0, size_, prefix, a, out);
-        if (d > 0) {
-            const auto lo =
-                static_cast<std::size_t>(first_after - starts_.begin());
-            const auto hi = static_cast<std::size_t>(
-                std::lower_bound(starts_.begin(), starts_.end(), stop) -
-                starts_.begin());
-            for (std::size_t i = lo; i < hi; ++i) out.push_back(items_[i].row);
+        const auto last = std::partition_point(
+            first_after, items_.end(),
+            [&](const Item<T>& i) { return i.start < stop; });
+        for (auto i = first_after; i != last; ++i)
+            DFTRACER_UTILS_TRY_VOID(out.try_push_back(i->row));
 #if DFTRACER_UTILS_TEST_PROBES
-            g_overlap_steps.fetch_add(hi - lo, std::memory_order_relaxed);
+        g_overlap_steps.fetch_add(
+            static_cast<std::uint64_t>(last - first_after),
+            std::memory_order_relaxed);
 #endif
-        }
+        return {};
     }
 
    private:
-    struct Item {
-        T start;
-        T end;
-        std::int64_t row;
-    };
-
     // The items of `[lo, hi)` below `prefix` with an end after `a`.
-    void report(std::size_t node, std::size_t lo, std::size_t hi,
-                std::size_t prefix, T a,
-                dstd::Vector<std::int64_t>& out) const {
+    dstd::Result<void> report(std::size_t node, std::size_t lo, std::size_t hi,
+                              std::size_t prefix, T a, RowVector& out) const {
 #if DFTRACER_UTILS_TEST_PROBES
         g_overlap_steps.fetch_add(1, std::memory_order_relaxed);
 #endif
-        if (lo >= prefix || !(tree_[node] > a)) return;
-        if (hi - lo == 1) {
-            out.push_back(items_[lo].row);
-            return;
-        }
+        if (lo >= prefix || !(tree_[node] > a)) return {};
+        if (hi - lo == 1) return out.try_push_back(items_[lo].row);
         const std::size_t mid = lo + (hi - lo) / 2;
-        report(2 * node, lo, mid, prefix, a, out);
-        report(2 * node + 1, mid, hi, prefix, a, out);
+        DFTRACER_UTILS_TRY_VOID(report(node + 1, lo, mid, prefix, a, out));
+        return report(node + 2 * (mid - lo), mid, hi, prefix, a, out);
     }
 
-    dstd::Vector<Item> items_;
-    dstd::Vector<T> starts_;
-    dstd::Vector<T> tree_;
-    std::size_t size_ = 1;
+    dstd::Span<const Item<T>> items_;
+    dstd::Span<const T> tree_;
 };
+
+// Fills the tree of a Group whose items `[lo, hi)` end at `end(i)`. Gives the
+// last of the ends.
+template <class T, class End>
+T build_tree(dstd::Span<T> tree, std::size_t lo, std::size_t hi,
+             const End& end) {
+    T last;
+    if (hi - lo == 1) {
+        last = end(lo);
+    } else {
+        const std::size_t mid = lo + (hi - lo) / 2;
+        last = std::max(build_tree(tree.subspan(1), lo, mid, end),
+                        build_tree(tree.subspan(2 * (mid - lo)), mid, hi, end));
+    }
+    return tree[0] = last;
+}
 
 template <class T>
 dstd::Result<OverlapMatches> run(const OverlapColumns& rows,
                                  const OverlapColumns& side) {
-    const dstd::Result<Intervals<T>> mine_r = read_intervals<T>(rows);
-    if (!mine_r) return mine_r.error();
-    const dstd::Result<Intervals<T>> theirs_r = read_intervals<T>(side);
-    if (!theirs_r) return theirs_r.error();
-    const Intervals<T>& mine = *mine_r;
-    const Intervals<T>& theirs = *theirs_r;
-    dstd::HashMap<dstd::String, Group<T>> groups;
-    dstd::String key;
-    const auto m = static_cast<std::int64_t>(theirs.start.size());
-    for (std::int64_t r = 0; r < m; ++r) {
-        const auto at = static_cast<std::size_t>(r);
-        if (!theirs.ok[at] || !row_key(key, side.keys, r)) continue;
-        groups[key].add(theirs.start[at],
-                        add_saturating(theirs.start[at], theirs.duration[at]),
-                        r);
+    DFTRACER_UTILS_TRY(const Intervals<T> mine, read_intervals<T>(rows));
+    DFTRACER_UTILS_TRY(const Intervals<T> theirs, read_intervals<T>(side));
+    DFTRACER_UTILS_TRY(
+        const KeyedRows by_key,
+        keyed_rows(pointers(side.keys), theirs.start.size(),
+                   [&](std::int64_t r) -> dstd::Result<bool> {
+                       return theirs.ok[static_cast<std::size_t>(r)] != 0;
+                   }));
+    // The group of the rows [b, e) of `by_key` has the items [b, e) and the
+    // tree nodes [2b, 2e).
+    dstd::RawBuffer<Item<T>> items;
+    DFTRACER_UTILS_TRY_VOID(items.try_resize(by_key.rows.size()));
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        const std::int64_t r = by_key.rows[i];
+        items[i] = {theirs.start[static_cast<std::size_t>(r)], r};
     }
-    for (auto& [k, g] : groups) g.seal();
+    dstd::RawBuffer<T> trees;
+    DFTRACER_UTILS_TRY_VOID(trees.try_resize(2 * items.size()));
+    const auto of_group = [&](auto&& all, std::size_t k, std::size_t each) {
+        const auto b = static_cast<std::size_t>(by_key.starts[k]);
+        const auto e = static_cast<std::size_t>(by_key.starts[k + 1]);
+        using Cell = std::remove_pointer_t<decltype(all.data())>;
+        return dstd::Span<Cell>(all).subspan(each * b, each * (e - b));
+    };
+    for (std::size_t k = 0; k + 1 < by_key.starts.size(); ++k) {
+        const auto of_key = of_group(items, k, 1);
+        std::sort(of_key.begin(), of_key.end(),
+                  [](const Item<T>& a, const Item<T>& b) {
+                      return a.start != b.start ? a.start < b.start
+                                                : a.row < b.row;
+                  });
+        build_tree(of_group(trees, k, 2), 0, of_key.size(), [&](std::size_t i) {
+            return add_saturating(
+                of_key[i].start,
+                theirs.duration[static_cast<std::size_t>(of_key[i].row)]);
+        });
+    }
 
     OverlapMatches out;
-    const auto n = static_cast<std::int64_t>(mine.start.size());
-    out.offsets.reserve(static_cast<std::size_t>(n) + 1);
+    const std::size_t n = mine.start.size();
+    DFTRACER_UTILS_TRY_VOID(out.offsets.try_reserve(n + 1));
     out.offsets.push_back(0);
-    dstd::Vector<std::int64_t> found;
-    for (std::int64_t i = 0; i < n; ++i) {
-        const auto at = static_cast<std::size_t>(i);
-        if (mine.ok[at] && row_key(key, rows.keys, i)) {
-            if (const auto g = groups.find(key); g != groups.end()) {
-                found.clear();
-                g->second.matches(mine.start[at], mine.duration[at], found);
-                std::sort(found.begin(), found.end());
-                out.rows.insert(out.rows.end(), found.begin(), found.end());
-            }
+    const dstd::Vector<const Series*> keys = pointers(rows.keys);
+    dstd::String key;
+    for (std::size_t i = 0; i < n; ++i) {
+        bool has_key = mine.ok[i] != 0;
+        if (has_key) {
+            DFTRACER_UTILS_TRY(
+                has_key, set_row_key(key, keys, static_cast<std::int64_t>(i)));
+        }
+        if (const std::int64_t id = has_key ? by_key.id_of(key) : -1; id >= 0) {
+            const auto k = static_cast<std::size_t>(id);
+            const Group<T> group(of_group(std::as_const(items), k, 1),
+                                 of_group(std::as_const(trees), k, 2));
+            const std::size_t from = out.rows.size();
+            DFTRACER_UTILS_TRY_VOID(
+                group.matches(mine.start[i], mine.duration[i], out.rows));
+            std::sort(out.rows.begin() + from, out.rows.end());
         }
         out.offsets.push_back(static_cast<std::int64_t>(out.rows.size()));
     }

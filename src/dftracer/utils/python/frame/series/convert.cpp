@@ -6,9 +6,12 @@
 #include <datetime.h>
 // clang-format on
 #include <dftracer/utils/common/calendar.h>
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/float16.h>
+#include <dftracer/utils/dataframe/internal/text_writer.h>
 #include <dftracer/utils/dataframe/kernels/cast.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/cstring_view.h>
@@ -151,20 +154,23 @@ PyObject* decimal_class() {
     return cls;
 }
 
-Series flat_of(const Series& s) {
-    return s.encoding() == dataframe::Encoding::Flat ? s.share()
-                                                     : s.materialize();
-}
-
-Node build_node(const Series& s) {
+// The columns of `s` made flat for the op `op`; nullopt with the Python error
+// set when a hard limit has no room for one.
+dstd::Optional<Node> build_node(HeldSeries s, dstd::StringView op) {
     Node n;
-    n.col = flat_of(s);
+    n.col = s.is_flat() ? std::move(s) : flat_copy(s, op);
+    if (!n.col.valid()) return dstd::nullopt;
     n.type = n.col.type();
     const dftu_series& h = *n.col.handle();
     n.unit = h.time_unit();
     n.zone = h.timezone();
     n.scale = h.decimal_scale();
     n.width = h.fixed_size();
+    const auto add_child = [&](std::int64_t k) {
+        auto kid = build_node(HeldSeries(n.col.child(k)), op);
+        if (kid) n.kids.push_back(std::move(*kid));
+        return kid.has_value();
+    };
     switch (n.type) {
         case TypeId::Bool:
         case TypeId::Int8:
@@ -196,12 +202,12 @@ Node build_node(const Series& s) {
         case TypeId::LargeList:
         case TypeId::FixedSizeList:
         case TypeId::Map:
-            n.kids.push_back(build_node(n.col.child(0)));
+            if (!add_child(0)) return dstd::nullopt;
             break;
         case TypeId::Struct:
             for (std::int64_t k = 0; k < n.col.num_children(); ++k) {
                 n.fields.push_back(n.col.field_name(k));
-                n.kids.push_back(build_node(n.col.child(k)));
+                if (!add_child(k)) return dstd::nullopt;
             }
             break;
         default:
@@ -437,27 +443,12 @@ PyObject* cell(const Node& n, std::int64_t i) {
     }
 }
 
-using Bits = dftracer::utils::dstd::Vector<std::uint8_t>;
-
-dftracer::utils::dstd::Vector<std::uint8_t> valid_bitmap(std::size_t n) {
-    return dftracer::utils::dstd::Vector<std::uint8_t>((n + 7) / 8, 0xFF);
-}
-
-void clear_bit(dftracer::utils::dstd::Vector<std::uint8_t>& bits,
-               std::size_t i) {
-    bits[i >> 3] &= static_cast<std::uint8_t>(~(1U << (i & 7)));
-}
-
-PyObject* type_error(const char* what) {
-    PyErr_SetString(PyExc_TypeError, what);
-    return nullptr;
-}
-
 }  // namespace
 
 namespace {
 
-PyObject* strings_to_list(const Series& col, PyObject* na);  // below
+// The op named `op` over a text column; null rows give `na`. Below.
+PyObject* strings_to_list(const Series& col, PyObject* na, dstd::StringView op);
 
 // A flat integer, float, bool or string column as a list, one typed loop with
 // the null test only when the column has nulls. Null when the type has no fast
@@ -574,24 +565,23 @@ bool fast_pylist(const Series& col, PyObject** result) {
 }  // namespace
 
 PyObject* Series_to_pylist(PyObject* self, PyObject*) {
-    Series* a = as_native<Series>(self);
+    Held held(self);
+    HeldSeries* a = held.get();
     if (!a || !datetime_ready()) return nullptr;
     if (a->type() == TypeId::String || a->type() == TypeId::LargeString)
-        return strings_to_list(*a, Py_None);
-    {
-        const Series col = a->encoding() == dataframe::Encoding::Flat
-                               ? a->share()
-                               : a->materialize();
-        PyObject* fast = nullptr;
-        if (fast_pylist(col, &fast)) return fast;
-    }
+        return strings_to_list(*a, Py_None, "to_list");
+    HeldSeries col(flat_copy(*a, "to_list"));
+    if (!col.valid()) return nullptr;
+    PyObject* fast = nullptr;
+    if (fast_pylist(col, &fast)) return fast;
     return guard_as(PyExc_TypeError, [&]() -> PyObject* {
-        const Node node = build_node(*a);
-        const std::int64_t n = node.col.length();
+        const auto node = build_node(std::move(col), "to_list");
+        if (!node) return nullptr;
+        const std::int64_t n = node->col.length();
         PyObject* out = PyList_New(static_cast<Py_ssize_t>(n));
         if (!out) return nullptr;
         for (std::int64_t i = 0; i < n; ++i) {
-            PyObject* v = cell(node, i);
+            PyObject* v = cell(*node, i);
             if (!v) {
                 Py_DECREF(out);
                 return nullptr;
@@ -759,25 +749,19 @@ inline std::uint64_t quick_hash(const char* p, std::size_t n) {
 // a new reference; other layouts share one str per repeated text through a
 // small cache keyed by quick_hash. `drop_old` releases what a slot held (a
 // numpy object array starts as None); a fresh list's slots are empty. False
-// with an exception set on failure.
+// with an exception set on failure, a MemoryError that names `op`.
 class StringFiller {
    public:
-    StringFiller(PyObject* na, bool drop_old) : na_(na), drop_old_(drop_old) {}
+    StringFiller(PyObject* na, bool drop_old, dstd::StringView op)
+        : na_(na), drop_old_(drop_old), op_(op) {}
 
     bool fill(const dftu_series* c, PyObject** dst) {
         switch (c->encoding) {
-            case dataframe::Encoding::Chunked: {
-                const auto* starts =
-                    reinterpret_cast<const std::int64_t*>(c->data.data());
-                for (std::size_t k = 0; k < c->nested.size(); ++k)
-                    if (!fill(c->nested[k].series.get(), dst + starts[k]))
-                        return false;
-                return true;
-            }
-            case dataframe::Encoding::Constant: {
-                const Series flat = Series{dftu_series_share(c)}.materialize();
-                return fill(flat.handle(), dst);
-            }
+            case dataframe::Encoding::Chunked:
+                return c->every_chunk(
+                    [&](const dftu_series* chunk, std::int64_t first) {
+                        return fill(chunk, dst + first);
+                    });
             case dataframe::Encoding::Dictionary:
                 if (c->child()) return fill_dictionary(c, dst);
                 [[fallthrough]];
@@ -802,8 +786,10 @@ class StringFiller {
         const dftu_series* dict = c->child().get();
         const auto* codes =
             reinterpret_cast<const std::int32_t*>(c->data.data());
-        dftracer::utils::dstd::Vector<PyObject*> entries(
-            static_cast<std::size_t>(dict->length), nullptr);
+        dstd::RawBuffer<PyObject*> entries;
+        if (refused(op_, entries.try_assign(
+                             static_cast<std::size_t>(dict->length), nullptr)))
+            return false;
         bool ok = true;
         for (std::int64_t i = 0; i < c->length && ok; ++i) {
             PyObject* v;
@@ -831,7 +817,8 @@ class StringFiller {
     }
 
     bool fill_rows(const dftu_series* c, PyObject** dst) {
-        if (cache_.empty()) cache_.resize(SLOTS);
+        if (cache_.empty() && refused(op_, cache_.try_assign(SLOTS, Slot{})))
+            return false;
         const bool flat = c->encoding == dataframe::Encoding::Flat;
         const std::uint8_t* valid =
             flat && c->null_count > 0 && c->validity.block()
@@ -870,19 +857,21 @@ class StringFiller {
 
     PyObject* na_;
     bool drop_old_;
-    dftracer::utils::dstd::Vector<Slot> cache_;
+    dstd::StringView op_;
+    dstd::RawBuffer<Slot> cache_;
 };
 
 bool fill_strings(const Series& col, PyObject* na, PyObject** dst,
-                  bool drop_old) {
-    return StringFiller(na, drop_old).fill(col.handle(), dst);
+                  bool drop_old, dstd::StringView op) {
+    return StringFiller(na, drop_old, op).fill(col.handle(), dst);
 }
 
-PyObject* strings_to_list(const Series& col, PyObject* na) {
+PyObject* strings_to_list(const Series& col, PyObject* na,
+                          dstd::StringView op) {
     const std::int64_t n = col.length();
     PyObject* out = PyList_New(static_cast<Py_ssize_t>(n));
     if (!out) return nullptr;
-    if (!fill_strings(col, na, &PyList_GET_ITEM(out, 0), false)) {
+    if (!fill_strings(col, na, &PyList_GET_ITEM(out, 0), false, op)) {
         Py_DECREF(out);  // slots past the failure are still NULL, which a list
                          // tolerates
         return nullptr;
@@ -891,20 +880,6 @@ PyObject* strings_to_list(const Series& col, PyObject* na) {
 }
 
 }  // namespace
-
-bool admit_import(memory::Reservation& room, std::size_t bytes) {
-    if (memory::explicit_hard_cap() == 0 || bytes == 0) return true;
-    // The page heap rounds a large block up by at most an eighth.
-    const bool rounds =
-        memory::detail::active_backend() == memory::Backend::PageHeap;
-    room = memory::detail::current_pool().try_reserve(rounds ? bytes + bytes / 8
-                                                             : bytes);
-    if (room) return true;
-    core::set_py_error(
-        dstd::Error::from_format<"Series: no memory for {} bytes of values">(
-            dstd::Condition::OutOfMemory, bytes));
-    return false;
-}
 
 // np_parts(nullable, na) -> (values, mask, dtype): the column in one native
 // pass, ready for numpy.frombuffer with no Python object per row (strings
@@ -919,16 +894,16 @@ bool admit_import(memory::Reservation& room, std::size_t bytes) {
 //  - String / LargeString: a list of str, null rows holding `na`; dtype "O";
 //  - any other type: TypeError.
 PyObject* Series_np_parts(PyObject* self, PyObject* args) {
-    Series* a = as_native<Series>(self);
+    Held held(self);
+    HeldSeries* a = held.get();
     if (!a) return nullptr;
     int nullable = 0;
     PyObject* na = Py_None;
     if (!PyArg_ParseTuple(args, "|pO", &nullable, &na)) return nullptr;
     if (a->type() == TypeId::String || a->type() == TypeId::LargeString)
-        return tuple3(strings_to_list(*a, na), nullptr, "O");
-    const Series col = a->encoding() == dataframe::Encoding::Flat
-                           ? a->share()
-                           : a->materialize();
+        return tuple3(strings_to_list(*a, na, "to_numpy"), nullptr, "O");
+    const Series col = flat_copy(*a, "to_numpy");
+    if (!col.valid()) return nullptr;
     const dftu_series* h = col.handle();
     const std::int64_t n = col.length();
     const bool has_nulls = col.null_count() > 0;
@@ -1047,12 +1022,24 @@ PyObject* Series_str_into(PyObject* self, PyObject* args) {
             "str_into needs an object array of the column's length");
         return nullptr;
     }
-    const bool ok =
-        fill_strings(col, na, static_cast<PyObject**>(view.buf), true);
+    const bool ok = fill_strings(col, na, static_cast<PyObject**>(view.buf),
+                                 true, "to_numpy");
     PyBuffer_Release(&view);
     if (!ok) return nullptr;
     Py_RETURN_NONE;
 }
+
+namespace {
+
+// Whether each column of `c` can be read as it is.
+bool is_all_flat(const dftu_series& c) {
+    return c.encoding == dataframe::Encoding::Flat &&
+           std::all_of(
+               c.nested.begin(), c.nested.end(),
+               [](const dftu_nested& n) { return is_all_flat(*n.series); });
+}
+
+}  // namespace
 
 PyObject* Series_item(PyObject* self, PyObject* arg) {
     Series* a = as_native<Series>(self);
@@ -1063,13 +1050,24 @@ PyObject* Series_item(PyObject* self, PyObject* arg) {
         PyErr_SetString(PyExc_IndexError, "Series index out of range");
         return nullptr;
     }
-    return guard_as(PyExc_TypeError, [&] {
-        if (a->encoding() == dataframe::Encoding::Chunked) {
-            std::int64_t local = 0;
-            const dftu_series& chunk = a->handle()->chunk_at(i, local);
-            return cell(build_node(Series{new dftu_series(chunk)}), local);
+    return guard_as(PyExc_TypeError, [&]() -> PyObject* {
+        std::int64_t local = i;
+        const dftu_series* from = a->handle();
+        if (from->is_chunked()) from = &from->chunk_at(i, local);
+        HeldSeries col(Series{new dftu_series(*from)});
+        if (!is_all_flat(*from)) {
+            const std::int64_t row[] = {local};
+            col = HeldSeries(kernel(col, [&] {
+                return dataframe::named(
+                    "item", dataframe::try_take_flat(*col.handle(), row));
+            }));
+            if (!col.valid())
+                return invalid_result(PyExc_TypeError,
+                                      "item: the row cannot be read");
+            local = 0;
         }
-        return cell(build_node(*a), i);
+        const auto node = build_node(std::move(col), "item");
+        return node ? cell(*node, local) : nullptr;
     });
 }
 
@@ -1091,130 +1089,106 @@ PyObject* Series_item_unlabelled(PyObject* self, PyObject* arg) {
 
 namespace {
 
-std::size_t bitmap_bytes(Py_ssize_t n) {
-    return dataframe::buffer_bytes(TypeId::Bool, n);
+Series type_error(const char* what) {
+    PyErr_SetString(PyExc_TypeError, what);
+    return Series{};
 }
 
-std::size_t offset_bytes(Py_ssize_t n) {
-    return (static_cast<std::size_t>(n) + 1) * sizeof(std::int32_t);
+// A value the type cannot hold, as against a type this import does not know.
+Series bad_value(const char* what) {
+    PyErr_SetString(PyExc_ValueError, what);
+    return Series{};
 }
 
-// `values` bytes of `n` rows and their validity, once in the lists that a
-// build fills and once in the column that copies them.
-std::size_t copied_bytes(Py_ssize_t n, std::size_t values) {
-    return 2 * (values + bitmap_bytes(n));
+// Each builder gives a column over the items, null where one is None, or an
+// empty Series with the Python error set.
+constexpr dstd::StringView BUILD = "Series";
+
+// `series` with a null where an item is None.
+Series with_nones(Series series, PyObject** items) {
+    auto made = with_nulls(std::move(series),
+                           [&](std::int64_t i) { return items[i] == Py_None; });
+    if (refused(BUILD, made)) return Series{};
+    return std::move(*made);
 }
 
-// One value per item: a None clears its validity bit, any other item goes
-// through `convert(item, value)`, which returns false with a Python error set.
+// `convert(item, value)` gives the value of an item, or false with a Python
+// error set.
 template <class T, class Convert>
-bool fill_values(PyObject** items, Py_ssize_t n, Bits& bits,
-                 dftracer::utils::dstd::Vector<T>& data, Convert convert) {
-    data.assign(static_cast<std::size_t>(n), T{});
+Series filled(PyObject** items, Py_ssize_t n, TypeId type, Convert convert) {
+    auto made = dataframe::MarkedColumn<T>::try_make(n);
+    if (refused(BUILD, made)) return Series{};
     for (Py_ssize_t i = 0; i < n; ++i) {
-        if (items[i] == Py_None) {
-            clear_bit(bits, static_cast<std::size_t>(i));
-            continue;
+        T value{};
+        if (items[i] != Py_None) {
+            if (!convert(items[i], value)) return Series{};
+            made->mark(i);
         }
-        if (!convert(items[i], data[static_cast<std::size_t>(i)])) return false;
+        (*made)[i] = value;
     }
-    return true;
+    return std::move(*made).finish(type);
 }
 
-PyObject* build_plain(PyObject** items, Py_ssize_t n, Bits& bits, bool any_bool,
-                      bool any_int, bool any_float, bool any_str,
-                      bool any_bytes, bool any_big) {
-    Series out;
-    if (any_bool) {
-        dftracer::utils::dstd::Vector<std::uint8_t> packed(
-            (static_cast<std::size_t>(n) + 7) / 8, 0);
-        for (Py_ssize_t i = 0; i < n; ++i) {
-            if (items[i] == Py_None) {
-                clear_bit(bits, static_cast<std::size_t>(i));
-            } else if (items[i] == Py_True) {
-                packed[static_cast<std::size_t>(i) >> 3] |=
-                    static_cast<std::uint8_t>(1U << (i & 7));
-            }
-        }
-        out = Series::flat(TypeId::Bool, packed.data(), n, bits.data());
-    } else if (any_float) {
-        dftracer::utils::dstd::Vector<double> data;
-        if (!fill_values(items, n, bits, data, [](PyObject* v, double& x) {
-                x = PyFloat_AsDouble(v);
-                return !(x == -1.0 && PyErr_Occurred());
-            }))
-            return nullptr;
-        out = Series::flat(TypeId::Float64, data.data(), n, bits.data());
-    } else if (any_int) {
-        if (any_big) {
-            dftracer::utils::dstd::Vector<std::uint64_t> data;
-            if (!fill_values(items, n, bits, data,
-                             [](PyObject* v, std::uint64_t& x) {
-                                 x = PyLong_AsUnsignedLongLong(v);
-                                 return !PyErr_Occurred();
-                             }))
-                return nullptr;
-            out = Series::flat(TypeId::Uint64, data.data(), n, bits.data());
-        } else {
-            dftracer::utils::dstd::Vector<std::int64_t> data;
-            fill_values(items, n, bits, data, [](PyObject* v, std::int64_t& x) {
-                x = PyLong_AsLongLong(v);
-                return true;
-            });
-            out = Series::flat(TypeId::Int64, data.data(), n, bits.data());
-        }
-    } else if (any_str || any_bytes) {
-        // The text of a str is made once and kept in it, so the second read of
-        // the items only copies.
-        auto text_of = [any_str](PyObject* v, Py_ssize_t& size) -> const char* {
-            if (any_str) return PyUnicode_AsUTF8AndSize(v, &size);
-            size = PyBytes_GET_SIZE(v);
-            return PyBytes_AS_STRING(v);
-        };
-        Py_ssize_t total = 0;
-        for (Py_ssize_t i = 0; i < n; ++i) {
-            if (items[i] == Py_None) {
-                clear_bit(bits, static_cast<std::size_t>(i));
-                continue;
-            }
+Series build_bools(PyObject** items, Py_ssize_t n) {
+    auto made = dataframe::MarkedBits::try_make(n);
+    if (refused(BUILD, made)) return Series{};
+    for (Py_ssize_t i = 0; i < n; ++i)
+        if (items[i] != Py_None) made->set(i, items[i] == Py_True);
+    return made->finish();
+}
+
+Series build_texts(PyObject** items, Py_ssize_t n, TypeId type) {
+    // The text of a str is made once and kept in it, so the second read of
+    // the items only copies.
+    const auto text_of = [type](PyObject* v, Py_ssize_t& size) -> const char* {
+        if (type == TypeId::String) return PyUnicode_AsUTF8AndSize(v, &size);
+        size = PyBytes_GET_SIZE(v);
+        return PyBytes_AS_STRING(v);
+    };
+    Py_ssize_t total = 0;
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        if (items[i] == Py_None) continue;
+        Py_ssize_t size = 0;
+        if (!text_of(items[i], size)) return Series{};
+        total += size;
+        if (total > INT32_MAX) return type_error("string data exceeds 2 GiB");
+    }
+    auto made = dataframe::TextWriter::try_make(
+        type, static_cast<std::size_t>(n), static_cast<std::size_t>(total));
+    if (refused(BUILD, made)) return Series{};
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        if (items[i] != Py_None) {
             Py_ssize_t size = 0;
-            if (!text_of(items[i], size)) return nullptr;
-            total += size;
-            if (total > INT32_MAX)
-                return type_error("string data exceeds 2 GiB");
+            const char* text = text_of(items[i], size);
+            if (!text) return Series{};
+            made->append({text, static_cast<std::size_t>(size)});
         }
-        memory::Reservation room;
-        if (!admit_import(room, static_cast<std::size_t>(total) +
-                                    offset_bytes(n) + bitmap_bytes(n)))
-            return nullptr;
-        std::int32_t* offsets = nullptr;
-        void* data = nullptr;
-        out = Series{dftu_series_new_string_uninit(
-            static_cast<dftu_dtype>(any_str ? TypeId::String : TypeId::Binary),
-            n, total, bits.data(), &offsets, &data)};
-        if (!out.valid()) return type_error("cannot build a text column");
-        auto* bytes = static_cast<char*>(data);
-        std::int32_t at = 0;
-        offsets[0] = 0;
-        for (Py_ssize_t i = 0; i < n; ++i) {
-            if (items[i] != Py_None) {
-                Py_ssize_t size = 0;
-                const char* text = text_of(items[i], size);
-                if (!text) return nullptr;
-                if (size > 0)
-                    std::memcpy(bytes + at, text,
-                                static_cast<std::size_t>(size));
-                at += static_cast<std::int32_t>(size);
-            }
-            offsets[i + 1] = at;
-        }
+        made->end_row();
     }
-    return make_series(std::move(out));
+    return with_nones(std::move(*made).finish(), items);
 }
 
-}  // namespace
+Series build_ints(PyObject** items, Py_ssize_t n, bool any_big) {
+    if (any_big)
+        return filled<std::uint64_t>(items, n, TypeId::Uint64,
+                                     [](PyObject* v, std::uint64_t& x) {
+                                         x = PyLong_AsUnsignedLongLong(v);
+                                         return !PyErr_Occurred();
+                                     });
+    return filled<std::int64_t>(items, n, TypeId::Int64,
+                                [](PyObject* v, std::int64_t& x) {
+                                    x = PyLong_AsLongLong(v);
+                                    return true;
+                                });
+}
 
-namespace {
+Series build_floats(PyObject** items, Py_ssize_t n) {
+    return filled<double>(items, n, TypeId::Float64,
+                          [](PyObject* v, double& x) {
+                              x = PyFloat_AsDouble(v);
+                              return !(x == -1.0 && PyErr_Occurred());
+                          });
+}
 
 enum class Kind {
     List,
@@ -1230,17 +1204,6 @@ enum class Kind {
     Delta,
     Decimal
 };
-
-PyObject* fail(const char* what) {
-    PyErr_SetString(PyExc_TypeError, what);
-    return nullptr;
-}
-
-// A value the type cannot hold, as against a type this import does not know.
-PyObject* bad_value(const char* what) {
-    PyErr_SetString(PyExc_ValueError, what);
-    return nullptr;
-}
 
 dftracer::utils::dstd::Optional<Kind> kind_of(PyObject* v, bool& other) {
     if (PyBool_Check(v)) return Kind::Bool;
@@ -1319,65 +1282,64 @@ dftracer::utils::dstd::String zone_name(PyObject* v, std::int64_t offset_us) {
                                       abs_min % 60);
 }
 
-PyObject* build_datetimes(PyObject** items, Py_ssize_t n, Bits& bits) {
-    dftracer::utils::dstd::Vector<std::int64_t> micros(
-        static_cast<std::size_t>(n), 0);
+// `made`, a column of times just built, whose unit is the microsecond.
+Series in_micros(Series made, dstd::StringView zone = {}) {
+    if (!made.valid()) return made;
+    made.handle()->set_time_unit(dataframe::TimeUnit::Micro);
+    made.handle()->set_timezone(zone);
+    return made;
+}
+
+Series build_datetimes(PyObject** items, Py_ssize_t n) {
     dftracer::utils::dstd::Optional<bool> aware;
     dftracer::utils::dstd::String zone;
     bool mixed_zones = false;
-    for (Py_ssize_t i = 0; i < n; ++i) {
-        PyObject* v = items[i];
-        if (v == Py_None) {
-            clear_bit(bits, static_cast<std::size_t>(i));
-            continue;
-        }
-        bool error = false;
-        const auto off = utc_offset(v, error);
-        if (error) return nullptr;
-        if (aware && *aware != off.has_value())
-            return bad_value("cannot mix naive and timezone-aware datetimes");
-        aware = off.has_value();
-        std::int64_t us = common::days_from_civil(PyDateTime_GET_YEAR(v),
-                                                  PyDateTime_GET_MONTH(v),
-                                                  PyDateTime_GET_DAY(v)) *
-                              US_PER_DAY +
-                          (PyDateTime_DATE_GET_HOUR(v) * 3600LL +
-                           PyDateTime_DATE_GET_MINUTE(v) * 60LL +
-                           PyDateTime_DATE_GET_SECOND(v)) *
-                              1'000'000LL +
-                          PyDateTime_DATE_GET_MICROSECOND(v);
-        if (off) {
-            us -= *off;
-            const dftracer::utils::dstd::String name = zone_name(v, *off);
-            if (zone.empty())
-                zone = name;
-            else if (zone != name)
-                mixed_zones = true;
-        }
-        micros[static_cast<std::size_t>(i)] = us;
-    }
-    if (mixed_zones) zone = "UTC";
-    Series base = Series::flat_i64(micros.data(), n, bits.data());
-    return make_series(retype_series(
-        base, TypeId::Timestamp, dataframe::TimeUnit::Micro, zone, 0, 0, 0));
+    Series made = filled<std::int64_t>(
+        items, n, TypeId::Timestamp, [&](PyObject* v, std::int64_t& us) {
+            bool error = false;
+            const auto off = utc_offset(v, error);
+            if (error) return false;
+            if (aware && *aware != off.has_value()) {
+                bad_value("cannot mix naive and timezone-aware datetimes");
+                return false;
+            }
+            aware = off.has_value();
+            us = common::days_from_civil(PyDateTime_GET_YEAR(v),
+                                         PyDateTime_GET_MONTH(v),
+                                         PyDateTime_GET_DAY(v)) *
+                     US_PER_DAY +
+                 (PyDateTime_DATE_GET_HOUR(v) * 3600LL +
+                  PyDateTime_DATE_GET_MINUTE(v) * 60LL +
+                  PyDateTime_DATE_GET_SECOND(v)) *
+                     1'000'000LL +
+                 PyDateTime_DATE_GET_MICROSECOND(v);
+            if (off) {
+                us -= *off;
+                const dftracer::utils::dstd::String name = zone_name(v, *off);
+                if (zone.empty())
+                    zone = name;
+                else if (zone != name)
+                    mixed_zones = true;
+            }
+            return true;
+        });
+    return in_micros(std::move(made),
+                     mixed_zones ? dstd::StringView("UTC") : zone);
 }
 
-PyObject* build_dates(PyObject** items, Py_ssize_t n, Bits& bits) {
-    dftracer::utils::dstd::Vector<std::int32_t> days;
-    fill_values(items, n, bits, days, [](PyObject* v, std::int32_t& x) {
-        x = static_cast<std::int32_t>(common::days_from_civil(
-            PyDateTime_GET_YEAR(v), PyDateTime_GET_MONTH(v),
-            PyDateTime_GET_DAY(v)));
-        return true;
-    });
-    Series base = Series::flat(TypeId::Int32, days.data(), n, bits.data());
-    return make_series(retype_series(base, TypeId::Date32,
-                                     dataframe::TimeUnit::Micro, "", 0, 0, 0));
+Series build_dates(PyObject** items, Py_ssize_t n) {
+    return filled<std::int32_t>(
+        items, n, TypeId::Date32, [](PyObject* v, std::int32_t& x) {
+            x = static_cast<std::int32_t>(common::days_from_civil(
+                PyDateTime_GET_YEAR(v), PyDateTime_GET_MONTH(v),
+                PyDateTime_GET_DAY(v)));
+            return true;
+        });
 }
 
-PyObject* build_times(PyObject** items, Py_ssize_t n, Bits& bits) {
-    dftracer::utils::dstd::Vector<std::int64_t> micros;
-    if (!fill_values(items, n, bits, micros, [](PyObject* v, std::int64_t& x) {
+Series build_times(PyObject** items, Py_ssize_t n) {
+    return in_micros(filled<std::int64_t>(
+        items, n, TypeId::Time64, [](PyObject* v, std::int64_t& x) {
             if (reinterpret_cast<PyDateTime_Time*>(v)->hastzinfo) {
                 bad_value("timezone-aware times are not supported");
                 return false;
@@ -1388,25 +1350,19 @@ PyObject* build_times(PyObject** items, Py_ssize_t n, Bits& bits) {
                     1'000'000LL +
                 PyDateTime_TIME_GET_MICROSECOND(v);
             return true;
-        }))
-        return nullptr;
-    Series base = Series::flat_i64(micros.data(), n, bits.data());
-    return make_series(retype_series(base, TypeId::Time64,
-                                     dataframe::TimeUnit::Micro, "", 0, 0, 0));
+        }));
 }
 
-PyObject* build_deltas(PyObject** items, Py_ssize_t n, Bits& bits) {
-    dftracer::utils::dstd::Vector<std::int64_t> micros;
-    fill_values(items, n, bits, micros, [](PyObject* v, std::int64_t& x) {
-        x = (static_cast<std::int64_t>(PyDateTime_DELTA_GET_DAYS(v)) * 86400 +
-             PyDateTime_DELTA_GET_SECONDS(v)) *
-                1'000'000LL +
-            PyDateTime_DELTA_GET_MICROSECONDS(v);
-        return true;
-    });
-    Series base = Series::flat_i64(micros.data(), n, bits.data());
-    return make_series(retype_series(base, TypeId::Duration,
-                                     dataframe::TimeUnit::Micro, "", 0, 0, 0));
+Series build_deltas(PyObject** items, Py_ssize_t n) {
+    return in_micros(filled<std::int64_t>(
+        items, n, TypeId::Duration, [](PyObject* v, std::int64_t& x) {
+            x = (static_cast<std::int64_t>(PyDateTime_DELTA_GET_DAYS(v)) *
+                     86400 +
+                 PyDateTime_DELTA_GET_SECONDS(v)) *
+                    1'000'000LL +
+                PyDateTime_DELTA_GET_MICROSECONDS(v);
+            return true;
+        }));
 }
 
 using U128 = ::dftracer::utils::dstd::uint128_t;
@@ -1503,148 +1459,113 @@ bool decimal_parts(PyObject* v, DecimalParts& out) {
     return ok && !PyErr_Occurred();
 }
 
-PyObject* build_decimals(PyObject** items, Py_ssize_t n, Bits& bits) {
-    dftracer::utils::dstd::Vector<DecimalParts> parts(
-        static_cast<std::size_t>(n));
+Series build_decimals(PyObject** items, Py_ssize_t n) {
+    // One for each item that is not None.
+    dstd::RawBuffer<DecimalParts> parts;
+    if (refused(BUILD, parts.try_reserve(static_cast<std::size_t>(n))))
+        return Series{};
     long scale = 0;
     for (Py_ssize_t i = 0; i < n; ++i) {
-        if (items[i] == Py_None) {
-            clear_bit(bits, static_cast<std::size_t>(i));
-            continue;
-        }
-        DecimalParts& p = parts[static_cast<std::size_t>(i)];
-        if (!decimal_parts(items[i], p)) return nullptr;
-        scale = std::max(scale, -p.exponent);
-    }
-    dftracer::utils::dstd::Vector<std::uint8_t> bytes(
-        static_cast<std::size_t>(n) * 16, 0);
-    int precision = 1;
-    for (Py_ssize_t i = 0; i < n; ++i) {
         if (items[i] == Py_None) continue;
-        const DecimalParts& p = parts[static_cast<std::size_t>(i)];
-        const long digits = p.digits + p.exponent + scale;
-        if (digits > MAX_DECIMAL_DIGITS)
-            return bad_value(
-                "decimal values wider than 38 digits are not supported");
-        U128 v = p.value;
-        for (long k = 0; k < p.exponent + scale; ++k) v *= 10;
-        if (p.negative) v = static_cast<U128>(0) - v;
-        std::memcpy(bytes.data() + static_cast<std::size_t>(i) * 16, &v, 16);
-        precision = std::max(precision, static_cast<int>(digits));
+        DecimalParts p;
+        if (!decimal_parts(items[i], p)) return Series{};
+        scale = std::max(scale, -p.exponent);
+        parts.try_push_back(p).discard();
     }
-    Series col = Series::flat(TypeId::Decimal128, bytes.data(), n, bits.data());
-    if (!col.valid()) return fail("cannot build a decimal column");
-    col.handle()->set_decimal(precision, static_cast<std::int32_t>(scale));
-    return make_series(std::move(col));
+    int precision = 1;
+    const DecimalParts* next = parts.data();
+    Series col =
+        filled<U128>(items, n, TypeId::Decimal128, [&](PyObject*, U128& v) {
+            const DecimalParts& p = *next++;
+            const long digits = p.digits + p.exponent + scale;
+            if (digits > MAX_DECIMAL_DIGITS) {
+                bad_value(
+                    "decimal values wider than 38 digits are not supported");
+                return false;
+            }
+            v = p.value;
+            for (long k = 0; k < p.exponent + scale; ++k) v *= 10;
+            if (p.negative) v = static_cast<U128>(0) - v;
+            precision = std::max(precision, static_cast<int>(digits));
+            return true;
+        });
+    if (col.valid())
+        col.handle()->set_decimal(precision, static_cast<std::int32_t>(scale));
+    return col;
 }
 
-PyObject* typed_nulls(TypeId type, Py_ssize_t n) {
-    memory::Reservation room;
-    const bool text = type == TypeId::String || type == TypeId::Binary;
-    if (!admit_import(room,
-                      copied_bytes(n, text ? offset_bytes(n)
-                                           : dataframe::buffer_bytes(type, n))))
-        return nullptr;
-    switch (type) {
-        case TypeId::Date32:
-            return make_series(retype_series(Series::nulls(TypeId::Int32, n),
-                                             type, dataframe::TimeUnit::Micro,
-                                             "", 0, 0, 0));
-        case TypeId::Date64:
-        case TypeId::Time64:
-        case TypeId::Timestamp:
-        case TypeId::Duration:
-            return make_series(retype_series(Series::nulls(TypeId::Int64, n),
-                                             type, dataframe::TimeUnit::Micro,
-                                             "", 0, 0, 0));
-        default: {
-            Series out = Series::nulls(type, n);
-            if (!out.valid())
-                return fail("cannot build a null column of that type");
-            return make_series(std::move(out));
-        }
-    }
+Series typed_nulls(TypeId type, Py_ssize_t n) {
+    TypeId base = type;
+    if (type == TypeId::Date32)
+        base = TypeId::Int32;
+    else if (type == TypeId::Date64 || type == TypeId::Time64 ||
+             type == TypeId::Timestamp || type == TypeId::Duration)
+        base = TypeId::Int64;
+    auto out = dataframe::try_nulls(base, n);
+    if (refused(BUILD, out)) return Series{};
+    if (base != type)
+        return retype_series(HeldSeries(std::move(*out)), type,
+                             dataframe::TimeUnit::Micro, "", 0, 0, 0);
+    if (!out->valid())
+        return type_error("cannot build a null column of that type");
+    return std::move(*out);
 }
 
-PyObject* from_items(PyObject** items, Py_ssize_t n, int want, int empty);
-
-// `series` with `bits` as its validity, when a row is null.
-PyObject* with_validity(Series series, const Bits& bits, Py_ssize_t n) {
-    bool any = false;
-    for (Py_ssize_t i = 0; i < n; ++i)
-        any = any || !((bits[static_cast<std::size_t>(i >> 3)] >> (i & 7)) & 1);
-    if (!any) return make_series(std::move(series));
-    auto* h = new dftu_series(*series.handle());
-    h->validity = dataframe::new_buffer(bits.size());
-    std::memcpy(dataframe::writable(h->validity), bits.data(), bits.size());
-    std::int64_t nulls = 0;
-    for (Py_ssize_t i = 0; i < n; ++i)
-        nulls += !((bits[static_cast<std::size_t>(i >> 3)] >> (i & 7)) & 1);
-    h->null_count = nulls;
-    return make_series(Series{h});
-}
+Series from_items(PyObject** items, Py_ssize_t n, int want, int empty);
 
 // Owned references to the items a build reads, because a dict key's __eq__
 // can run Python that drops an item read before it.
 struct OwnedRefs {
-    dftracer::utils::dstd::Vector<PyObject*> refs;
+    dstd::RawBuffer<PyObject*> refs;
     OwnedRefs() = default;
     OwnedRefs(const OwnedRefs&) = delete;
     OwnedRefs& operator=(const OwnedRefs&) = delete;
     ~OwnedRefs() {
         for (PyObject* o : refs) Py_DECREF(o);
     }
+
+    void add(PyObject* o) {
+        Py_INCREF(o);
+        refs.push_back(o);
+    }
+    // The column of the items, or an empty Series with the Python error set.
+    Series build() {
+        return from_items(refs.data(), static_cast<Py_ssize_t>(refs.size()), 0,
+                          static_cast<int>(TypeId::String));
+    }
 };
 
 // The elements of every list (or tuple) as one child column.
-PyObject* build_lists(PyObject** items, Py_ssize_t n, Bits& bits) {
+Series build_lists(PyObject** items, Py_ssize_t n) {
     std::size_t total = 0;
     for (Py_ssize_t i = 0; i < n; ++i)
         if (items[i] != Py_None)
             total +=
                 static_cast<std::size_t>(PySequence_Fast_GET_SIZE(items[i]));
-    memory::Reservation room;
-    if (!admit_import(room, offset_bytes(n) + total * sizeof(PyObject*)))
-        return nullptr;
     OwnedRefs flat;
-    flat.refs.reserve(total);
-    dftracer::utils::dstd::Vector<std::int32_t> offsets(
-        static_cast<std::size_t>(n) + 1, 0);
-    // Both lists are made, so the heap counts them now.
-    room.release();
+    if (refused(BUILD, flat.refs.try_reserve(total))) return Series{};
+    auto offsets = dataframe::try_make_buffer(
+        (static_cast<std::size_t>(n) + 1) * sizeof(std::int32_t));
+    if (refused(BUILD, offsets)) return Series{};
+    auto* ends = reinterpret_cast<std::int32_t*>(dataframe::writable(*offsets));
+    ends[0] = 0;
     for (Py_ssize_t i = 0; i < n; ++i) {
         PyObject* v = items[i];
-        if (v == Py_None) {
-            clear_bit(bits, static_cast<std::size_t>(i));
-        } else {
-            PyObject** first = PyList_Check(v) ? &PyList_GET_ITEM(v, 0)
-                                               : &PyTuple_GET_ITEM(v, 0);
-            const Py_ssize_t len =
-                PyList_Check(v) ? PyList_GET_SIZE(v) : PyTuple_GET_SIZE(v);
-            for (Py_ssize_t k = 0; k < len; ++k) {
-                Py_INCREF(first[k]);
-                flat.refs.push_back(first[k]);
-            }
+        if (v != Py_None) {
+            PyObject** first = PySequence_Fast_ITEMS(v);
+            const Py_ssize_t len = PySequence_Fast_GET_SIZE(v);
+            for (Py_ssize_t k = 0; k < len; ++k) flat.add(first[k]);
         }
-        offsets[static_cast<std::size_t>(i) + 1] =
-            static_cast<std::int32_t>(flat.refs.size());
+        ends[i + 1] = static_cast<std::int32_t>(flat.refs.size());
     }
-    PyObject* child =
-        from_items(flat.refs.data(), static_cast<Py_ssize_t>(flat.refs.size()),
-                   0, static_cast<int>(TypeId::String));
-    if (!child) return nullptr;
-    if (!admit_import(room, offset_bytes(n) + bitmap_bytes(n))) {
-        Py_DECREF(child);
-        return nullptr;
-    }
-    Series* c = as_native<Series>(child);
-    Series list = Series::list(offsets, c->share());
-    Py_DECREF(child);
-    return with_validity(std::move(list), bits, n);
+    Series child = flat.build();
+    if (!child.valid()) return child;
+    return with_nones(
+        dataframe::list_over(std::move(*offsets), std::move(child), n), items);
 }
 
 // One struct field per key, in first-seen order; a missing key is null.
-PyObject* build_structs(PyObject** items, Py_ssize_t n, Bits& bits) {
+Series build_structs(PyObject** items, Py_ssize_t n) {
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> names;
     for (Py_ssize_t i = 0; i < n; ++i) {
         PyObject* d = items[i];
@@ -1656,55 +1577,40 @@ PyObject* build_structs(PyObject** items, Py_ssize_t n, Bits& bits) {
                 return bad_value("dict keys must be str");
             Py_ssize_t len = 0;
             const char* k = PyUnicode_AsUTF8AndSize(key, &len);
-            if (!k) return nullptr;
-            dftracer::utils::dstd::String name(k,
-                                               static_cast<std::size_t>(len));
+            if (!k) return Series{};
+            const dstd::StringView name(k, static_cast<std::size_t>(len));
             if (std::find(names.begin(), names.end(), name) == names.end())
-                names.push_back(std::move(name));
+                names.emplace_back(name);
         }
     }
     dftracer::utils::dstd::Vector<Series> fields;
     for (const dftracer::utils::dstd::String& name : names) {
+        OwnedRefs column;
+        if (refused(BUILD,
+                    column.refs.try_reserve(static_cast<std::size_t>(n))))
+            return Series{};
         PyObject* key = PyUnicode_FromStringAndSize(
             name.data(), static_cast<Py_ssize_t>(name.size()));
-        if (!key) return nullptr;
-        memory::Reservation room;
-        if (!admit_import(room,
-                          static_cast<std::size_t>(n) * sizeof(PyObject*))) {
-            Py_DECREF(key);
-            return nullptr;
-        }
-        OwnedRefs column;
-        column.refs.reserve(static_cast<std::size_t>(n));
-        room.release();
+        if (!key) return Series{};
         for (Py_ssize_t i = 0; i < n; ++i) {
             PyObject* value = items[i] == Py_None
                                   ? nullptr
                                   : PyDict_GetItemWithError(items[i], key);
             if (!value && PyErr_Occurred()) {
                 Py_DECREF(key);
-                return nullptr;
+                return Series{};
             }
-            if (!value) value = Py_None;
-            Py_INCREF(value);
-            column.refs.push_back(value);
+            column.add(value ? value : Py_None);
         }
         Py_DECREF(key);
-        PyObject* built = from_items(
-            column.refs.data(), static_cast<Py_ssize_t>(column.refs.size()), 0,
-            static_cast<int>(TypeId::String));
-        if (!built) return nullptr;
-        fields.push_back(as_native<Series>(built)->share());
-        Py_DECREF(built);
+        Series built = column.build();
+        if (!built.valid()) return built;
+        fields.push_back(std::move(built));
     }
-    for (Py_ssize_t i = 0; i < n; ++i)
-        if (items[i] == Py_None) clear_bit(bits, static_cast<std::size_t>(i));
     if (fields.empty())
         return bad_value("cannot infer the fields of empty dicts");
-    memory::Reservation room;
-    if (!admit_import(room, bitmap_bytes(n))) return nullptr;
-    return with_validity(Series::structs(std::move(names), std::move(fields)),
-                         bits, n);
+    return with_nones(Series::structs(std::move(names), std::move(fields)),
+                      items);
 }
 
 struct IntRange {
@@ -1786,72 +1692,7 @@ bool ints_fit(PyObject** items, Py_ssize_t n, IntRange range, TypeId want) {
     return true;
 }
 
-// The most bytes that `to_text` of the cast kernel holds at once: a string and
-// a view of each row, and the column.
-std::size_t text_cast_bytes(const Series& from) {
-    // A text past what a string holds inside takes a block of its own.
-    constexpr std::size_t BLOCK = 32;
-    const std::size_t inside = dstd::String().capacity();
-    std::size_t bytes = 0;
-    const auto add = [&](auto* values) {
-        for (std::int64_t i = 0; i < from.length(); ++i) {
-            if (from.is_null(i)) continue;
-            const auto value = values[i];
-            char text[32];
-            auto size = static_cast<std::size_t>(
-                dstd::to_chars(text, text + sizeof text, value).ptr - text);
-            if constexpr (std::is_floating_point_v<decltype(value)>)
-                size += value == std::trunc(value) ? 2 : 0;  // the ".0"
-            bytes += size + (size > inside ? BLOCK : 0);
-        }
-    };
-    const auto rows = static_cast<std::size_t>(from.length());
-    switch (from.type()) {
-        case TypeId::Bool:
-            bytes = rows * dstd::StringView("false").size();
-            break;
-        case TypeId::Int64:
-            add(from.data<std::int64_t>());
-            break;
-        case TypeId::Uint64:
-            add(from.data<std::uint64_t>());
-            break;
-        case TypeId::Float64:
-            add(from.data<double>());
-            break;
-        default:
-            return 0;
-    }
-    return bytes + rows * (sizeof(dstd::String) + sizeof(dstd::StringView)) +
-           offset_bytes(from.length()) + bitmap_bytes(from.length());
-}
-
-// The most bytes that the cast of `from`, a column that `from_items` built,
-// holds at once beside it.
-std::size_t cast_bytes(const Series& from, TypeId to) {
-    const Py_ssize_t n = from.length();
-    const TypeId type = from.type();
-    const bool text = type == TypeId::String;
-    if (text && to == TypeId::Binary) return 0;  // It shares the buffers.
-    if (to == TypeId::Bool || (type == TypeId::Binary && to == TypeId::String))
-        return 2 * bitmap_bytes(n);
-    if (to == TypeId::String) return text_cast_bytes(from);
-    if (dataframe::is_wide_offset_type(to)) return 2 * offset_bytes(n);
-    const std::size_t wide = dataframe::buffer_bytes(TypeId::Int64, n);
-    std::size_t bytes = dataframe::buffer_bytes(to, n);
-    // Bools and text are first read as Int64 or Float64, the bools through a
-    // list, and a Float16 is made from a list of doubles.
-    const bool read = type == TypeId::Bool || text;
-    if (read && (to == TypeId::Int64 || (text && to == TypeId::Float64)))
-        bytes = 0;
-    if (read) bytes += wide;
-    if (type == TypeId::Bool) bytes += wide;
-    if (to == TypeId::Float16) bytes += wide;
-    return bytes + (text ? bitmap_bytes(n) : 0);
-}
-
-PyObject* from_items(PyObject** items, Py_ssize_t n, int want, int empty) {
-    const auto rows = static_cast<std::size_t>(n);
+Series from_items(PyObject** items, Py_ssize_t n, int want, int empty) {
     bool seen[12] = {};
     bool any_other = false, any_negative = false, any_big = false,
          any_value = false;
@@ -1861,9 +1702,7 @@ PyObject* from_items(PyObject** items, Py_ssize_t n, int want, int empty) {
         any_value = true;
         bool other = false;
         const auto k = kind_of(v, other);
-        if (!k && !other) {
-            return nullptr;
-        }
+        if (!k && !other) return Series{};
         if (!k) {
             any_other = true;
             continue;
@@ -1872,9 +1711,7 @@ PyObject* from_items(PyObject** items, Py_ssize_t n, int want, int empty) {
         if (*k == Kind::Int) {
             int overflow = 0;
             const long long x = PyLong_AsLongLongAndOverflow(v, &overflow);
-            if (x == -1 && !overflow && PyErr_Occurred()) {
-                return nullptr;
-            }
+            if (x == -1 && !overflow && PyErr_Occurred()) return Series{};
             if (overflow > 0) any_big = true;
             if (overflow < 0 || (!overflow && x < 0)) any_negative = true;
             if (overflow < 0) any_other = true;
@@ -1890,11 +1727,12 @@ PyObject* from_items(PyObject** items, Py_ssize_t n, int want, int empty) {
         int(has(Kind::Date)) + int(has(Kind::Time)) + int(has(Kind::Delta));
     if (!any_value) {
         if (empty == 0)
-            return fail("cannot infer a type from an empty or all-None list");
+            return type_error(
+                "cannot infer a type from an empty or all-None list");
         return typed_nulls(static_cast<TypeId>(empty), n);
     }
     if (any_other) {
-        return fail(
+        return type_error(
             "list values must be one of bool, int, float, str, bytes, "
             "datetime, date, time, timedelta, Decimal, list or dict, with "
             "None for null");
@@ -1906,65 +1744,43 @@ PyObject* from_items(PyObject** items, Py_ssize_t n, int want, int empty) {
             "beside a negative or float one)");
     }
 
-    // Text, lists and dicts ask for their own values once they are counted.
-    const bool counted = has(Kind::Str) || has(Kind::Bytes) ||
-                         has(Kind::List) || has(Kind::Dict);
-    const TypeId stored = has(Kind::Bool)   ? TypeId::Bool
-                          : has(Kind::Date) ? TypeId::Date32
-                          : decimal         ? TypeId::Decimal128
-                                            : TypeId::Int64;
-    const std::size_t need =
-        counted ? bitmap_bytes(n)
-                : copied_bytes(n, dataframe::buffer_bytes(stored, n)) +
-                      (decimal ? rows * sizeof(DecimalParts) : 0);
-    memory::Reservation room;
-    if (!admit_import(room, need)) return nullptr;
-    auto bits = valid_bitmap(rows);
-    if (counted) room.release();
-    PyObject* built = nullptr;
+    Series built;
     if (has(Kind::List)) {
-        built = build_lists(items, n, bits);
+        built = build_lists(items, n);
     } else if (has(Kind::Dict)) {
-        built = build_structs(items, n, bits);
+        built = build_structs(items, n);
     } else if (has(Kind::Datetime)) {
-        built = build_datetimes(items, n, bits);
+        built = build_datetimes(items, n);
     } else if (has(Kind::Date)) {
-        built = build_dates(items, n, bits);
+        built = build_dates(items, n);
     } else if (has(Kind::Time)) {
-        built = build_times(items, n, bits);
+        built = build_times(items, n);
     } else if (has(Kind::Delta)) {
-        built = build_deltas(items, n, bits);
+        built = build_deltas(items, n);
     } else if (decimal) {
-        built = build_decimals(items, n, bits);
+        built = build_decimals(items, n);
+    } else if (has(Kind::Bool)) {
+        built = build_bools(items, n);
+    } else if (has(Kind::Float)) {
+        built = build_floats(items, n);
+    } else if (has(Kind::Int)) {
+        built = build_ints(items, n, any_big);
     } else {
-        built = build_plain(items, n, bits, has(Kind::Bool), has(Kind::Int),
-                            has(Kind::Float), has(Kind::Str), has(Kind::Bytes),
-                            any_big);
+        built = build_texts(items, n,
+                            has(Kind::Str) ? TypeId::String : TypeId::Binary);
     }
-    // The column is made, so the heap counts it now.
-    room.release();
-    if (!built || want == 0) return built;
-    Series* got = as_native<Series>(built);
-    if (!got || static_cast<int>(got->type()) == want) return built;
-    if (const auto range = int_range(static_cast<TypeId>(want));
-        range && (has(Kind::Int) || has(Kind::Float)) &&
-        !ints_fit(items, n, *range, static_cast<TypeId>(want))) {
-        Py_DECREF(built);
-        return nullptr;
-    }
-    // A pair that no cast knows takes no memory and gives its TypeError below.
+    if (!built.valid() || want == 0 || static_cast<int>(built.type()) == want)
+        return built;
     const TypeId to = static_cast<TypeId>(want);
-    if (memory::explicit_hard_cap() != 0 &&
-        dataframe::cast_supported(got->type(), to) &&
-        !admit_import(room, cast_bytes(*got, to))) {
-        Py_DECREF(built);
-        return nullptr;
-    }
-    Series cast = got->cast(to);
-    Py_DECREF(built);
+    if (const auto range = int_range(to);
+        range && numeric && !ints_fit(items, n, *range, to))
+        return Series{};
+    const HeldSeries from(std::move(built));
+    Series cast = kernel(from, [&] { return from.cast(to); });
     if (!cast.valid())
-        return fail("cannot convert the list to the requested type");
-    return make_series(std::move(cast));
+        invalid_result(PyExc_TypeError,
+                       "cannot convert the list to the requested type");
+    return cast;
 }
 
 }  // namespace
@@ -1977,10 +1793,10 @@ PyObject* vec_from_list(PyObject* /*self*/, PyObject* call_args) {
     // A copy, so a dict key's __eq__ that changes `obj` drops no row we read.
     PyObject* seq = PySequence_List(obj);
     if (!seq) return nullptr;
-    PyObject* out = from_items(PySequence_Fast_ITEMS(seq),
-                               PySequence_Fast_GET_SIZE(seq), want, want);
+    Series out = from_items(PySequence_Fast_ITEMS(seq),
+                            PySequence_Fast_GET_SIZE(seq), want, want);
     Py_DECREF(seq);
-    return out;
+    return make_series(std::move(out));
 }
 
 }  // namespace dftracer::utils::python::frame::series_detail

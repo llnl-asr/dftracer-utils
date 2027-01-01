@@ -9,6 +9,7 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/lazy/common.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
@@ -103,6 +104,11 @@ class StreamBody {
             last_error_.assign(message.data(), message.size());
         return code;
     }
+    /// The same for an error; ENOMEM for one that says no memory is left.
+    int fail(const dstd::Error& error, int code) {
+        return fail(dstd::StringView(error.c_str()),
+                    error.is(dstd::Condition::OutOfMemory) ? ENOMEM : code);
+    }
 
    private:
     dstd::String last_error_;
@@ -128,20 +134,23 @@ class PartsBody final : public StreamBody {
             out->release = nullptr;
             return 0;
         }
+        const Series source = column_of(parts_[index_]);
         Series part;
         if (index_ == 0 && first_.valid()) {
             part = std::move(first_);
             first_ = Series{};
         } else {
-            part = detail::for_export(column_of(parts_[index_]));
+            auto ready = detail::for_export(source);
+            if (!ready) return fail(ready.error(), EIO);
             // Every batch has the schema of the first one; a part of another
             // layout is converted to it, which copies the text it changes.
             dstd::Result<Series> shaped =
-                conform_batch(std::move(part), *schema_.get());
-            if (!shaped) return fail(shaped.error().c_str(), EIO);
+                conform_batch(std::move(*ready), *schema_.get());
+            if (!shaped) return fail(shaped.error(), EIO);
             part = std::move(*shaped);
         }
-        detail::column_array(part, out);
+        const dstd::Result<void> filled = detail::column_array(part, out);
+        if (!filled) return fail(filled.error(), EIO);
         ++index_;
         return 0;
     }
@@ -157,10 +166,10 @@ class PartsBody final : public StreamBody {
         } else {
             // The first part is joined once and kept for its get_next, so its
             // schema and its array come from one object.
-            first_ = detail::for_export(column_of(parts_.front()));
-            dstd::Result<void> named =
-                detail::column_schema(first_, built.get());
-            if (!named) return fail(named.error().c_str(), EINVAL);
+            dstd::Result<Series> first =
+                detail::export_first(column_of(parts_.front()), built.get());
+            if (!first) return fail(first.error(), EINVAL);
+            first_ = std::move(*first);
             if constexpr (std::is_same_v<Part, DataFrame>)
                 detail::set_frame_metadata(parts_.front(), built.get());
         }
@@ -216,7 +225,7 @@ class LazyBody final : public StreamBody {
         DataFrame frame;
         switch (pull(frame)) {
             case Step::Error:
-                return fail(message_, EIO);
+                return fail(*error_, EIO);
             case Step::End:
                 out->release = nullptr;
                 stop();
@@ -226,9 +235,13 @@ class LazyBody final : public StreamBody {
         }
         // The first batch was joined for the schema; later ones join here.
         const bool is_first = joined_first_.valid();
-        Series st = is_first ? std::move(joined_first_)
-                             : detail::for_export(detail::struct_column(frame));
+        const Series source =
+            is_first ? joined_first_.share() : detail::struct_column(frame);
+        auto ready = is_first ? dstd::Result<Series>(std::move(joined_first_))
+                              : detail::for_export(source);
         joined_first_ = Series{};
+        if (!ready) return fail(ready.error(), EIO);
+        Series st = std::move(*ready);
         ArrowSchema batch_schema{};
         ArrowArray batch{};
         // A NUL name is bad input, not a layout the conformance below can fix.
@@ -240,10 +253,10 @@ class LazyBody final : public StreamBody {
             // changes.
             dstd::Result<Series> shaped =
                 conform_batch(std::move(st), *fixed_.get());
-            if (!shaped) return fail(shaped.error().c_str(), EIO);
+            if (!shaped) return fail(shaped.error(), EIO);
             st = std::move(*shaped);
-            detail::column_array(st, out);
-            return 0;
+            const dstd::Result<void> filled = detail::column_array(st, out);
+            return filled ? 0 : fail(filled.error(), EIO);
         }
         if (!is_first) {
             nanoarrow::UniqueSchema locked;
@@ -251,12 +264,16 @@ class LazyBody final : public StreamBody {
                 return fail(reconciler_.last_error(), EIO);
             dstd::Result<Series> shaped =
                 detail::conform_to_schema(st, *locked.get(), true);
-            if (!shaped) return fail(shaped.error().c_str(), EIO);
+            if (!shaped) return fail(shaped.error(), EIO);
             st = std::move(*shaped);
         }
         dstd::Result<void> named = detail::column_schema(st, &batch_schema);
         if (!named) return fail(named.error().c_str(), EINVAL);
-        detail::column_array(st, &batch);
+        const dstd::Result<void> filled = detail::column_array(st, &batch);
+        if (!filled) {
+            batch_schema.release(&batch_schema);
+            return fail(filled.error(), EIO);
+        }
         rc = reconciler_.reconcile(&batch_schema, &batch, out);
         batch_schema.release(&batch_schema);
         batch.release(&batch);
@@ -296,7 +313,8 @@ class LazyBody final : public StreamBody {
     dstd::Optional<DataFrame> pending_;
     /// The first batch as one struct column, joined for the schema.
     Series joined_first_;
-    dstd::String message_;
+    /// Why the query ended early.
+    dstd::Optional<dstd::Error> error_;
     bool prepared_ = false;
     bool finished_ = false;
     bool stopped_ = false;
@@ -333,14 +351,14 @@ int LazyBody::prepare() {
     if (prepared_) return 0;
     DataFrame first;
     const Step step = pull(first);
-    if (step == Step::Error) return fail(message_, EIO);
-    if (declared_error_) return fail(declared_error_->c_str(), EIO);
+    if (step == Step::Error) return fail(*error_, EIO);
+    if (declared_error_) return fail(*declared_error_, EIO);
     if (!open_) {
         if (step == Step::Frame) {
-            joined_first_ = detail::for_export(detail::struct_column(first));
-            dstd::Result<void> named =
-                detail::column_schema(joined_first_, fixed_.get());
-            if (!named) return fail(named.error().c_str(), EINVAL);
+            dstd::Result<Series> ready = detail::export_first(
+                detail::struct_column(first), fixed_.get());
+            if (!ready) return fail(ready.error(), EINVAL);
+            joined_first_ = std::move(*ready);
             // Only the rows tell the type of such a column, and a block of
             // nulls can come before its text, which a scan gives as views.
             for (std::size_t i = 0;
@@ -370,11 +388,11 @@ int LazyBody::prepare() {
         return 0;
     }
     if (step == Step::Frame) {
-        joined_first_ = detail::for_export(detail::struct_column(first));
         ArrowSchema batch_schema{};
-        dstd::Result<void> named =
-            detail::column_schema(joined_first_, &batch_schema);
-        if (!named) return fail(named.error().c_str(), EINVAL);
+        dstd::Result<Series> ready =
+            detail::export_first(detail::struct_column(first), &batch_schema);
+        if (!ready) return fail(ready.error(), EINVAL);
+        joined_first_ = std::move(*ready);
         reconciler_.merge(&batch_schema);
         batch_schema.release(&batch_schema);
         if (!reconciler_.last_error().empty())
@@ -403,11 +421,11 @@ LazyBody::Step LazyBody::pull(DataFrame& frame) {
         finished_ = true;
         const dstd::Result<void> ended = task_->wait();
         if (ended) return Step::End;
-        message_ = ended.error().c_str();
+        error_.emplace(ended.error());
         return Step::Error;
     }
     if (!item->frame) {
-        message_ = item->frame.error().c_str();
+        error_.emplace(item->frame.error());
         finished_ = true;
         return Step::Error;
     }
@@ -439,7 +457,7 @@ coro::CoroTask<void> drain_query(coro::ChannelProducer<QueryBatch> channel,
 
 /// The batches of `frame` as one each: one per chunk when every column is
 /// chunked on the same boundaries, else row slices that share the buffers.
-dstd::Vector<DataFrame> frame_parts(const DataFrame& frame) {
+dstd::Result<dstd::Vector<DataFrame>> frame_parts(const DataFrame& frame) {
     const std::size_t ncolumns = frame.columns.size();
     dstd::Vector<DataFrame> parts;
     const std::int32_t chunks =
@@ -478,8 +496,12 @@ dstd::Vector<DataFrame> frame_parts(const DataFrame& frame) {
     }
     const std::int64_t rows = frame.num_rows();
     const std::int64_t step = common::constants::dataframe::BATCH_SIZE;
-    for (std::int64_t offset = 0; offset < rows; offset += step)
-        parts.push_back(frame.slice(offset, step));
+    parts.reserve(static_cast<std::size_t>(rows / step + 1));
+    for (std::int64_t offset = 0; offset < rows; offset += step) {
+        auto part = dataframe::try_slice("to_arrow", frame, offset, step);
+        if (!part) return part.error();
+        parts.push_back(std::move(*part));
+    }
     if (parts.empty()) parts.push_back(frame.slice(0, 0));
     return parts;
 }
@@ -660,9 +682,12 @@ class StreamCursor final : public dataframe::Cursor {
         for (std::size_t i = 0; i < width; ++i) {
             const std::size_t at =
                 pick_.empty() ? i : static_cast<std::size_t>(pick_[i]);
-            Series& column = frame.columns[at];
-            morsel.columns.push_back(column.is_flat() ? column.share()
-                                                      : column.materialize());
+            auto column = dataframe::named(
+                "from_arrow",
+                dataframe::try_materialize(*frame.columns[at].handle()));
+            if (!column)
+                return fail(dstd::Unexpected(std::move(column.error())));
+            morsel.columns.push_back(std::move(*column));
         }
         return dstd::Optional<Morsel>(std::move(morsel));
     }
@@ -817,9 +842,16 @@ dstd::Result<void> to_arrow_stream(const Series& col, ArrowArrayStream* out) {
     // children still differ (a view next to a plain string) go out as one
     // array, a join that copies the rows.
     if (!uniform())
-        for (Series& chunk : chunks) chunk = chunk.materialize();
+        for (Series& chunk : chunks) {
+            DFTRACER_UTILS_TRY(
+                chunk, dataframe::named("to_arrow", dataframe::try_materialize(
+                                                        *chunk.handle())));
+        }
     if (!uniform()) {
-        Series whole = col.materialize();
+        DFTRACER_UTILS_TRY(
+            Series whole,
+            dataframe::named("to_arrow",
+                             dataframe::try_materialize(*col.handle())));
         if (!whole.valid())
             return common::make_error<
                 "to_arrow_stream: the chunks of a column cannot be joined">(
@@ -838,8 +870,10 @@ dstd::Result<void> to_arrow_stream(const DataFrame& frame,
             return common::make_error<
                 "to_arrow_stream: column '{}' has no buffers">(
                 common::ErrorCode::InvalidArgument, frame.names[i]);
+    auto parts = frame_parts(frame);
+    if (!parts) return parts.error();
     return install(
-        dstd::make_unique<PartsBody<DataFrame>>(frame_parts(frame)).release(),
+        dstd::make_unique<PartsBody<DataFrame>>(std::move(*parts)).release(),
         out);
 }
 
@@ -1006,12 +1040,17 @@ dstd::Result<DataFrame> dataframe_from_arrow_stream(ArrowArrayStream* in,
         if (rechunk && column->encoding() == dataframe::Encoding::Chunked &&
             !dataframe::is_nested(column->type())) {
             if (dictionary) {
-                auto joined = dataframe::join_chunks(*column);
+                auto joined = dataframe::named("from_arrow",
+                                               dataframe::join_chunks(*column));
                 if (!joined)
                     return dstd::Unexpected<dstd::Error>(joined.error());
                 column = std::move(*joined);
             } else {
-                column = column->materialize();
+                column = dataframe::named(
+                    "from_arrow",
+                    dataframe::try_materialize(*column->handle()));
+                if (!column)
+                    return dstd::Unexpected<dstd::Error>(column.error());
                 if (!column->valid())
                     return common::make_error<
                         "dataframe_from_arrow_stream: column {} '{}' could not "

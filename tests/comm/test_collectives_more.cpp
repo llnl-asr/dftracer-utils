@@ -1214,8 +1214,8 @@ TEST_SUITE("CommCollectivesMore") {
             const char* text;
         };
         const Case cases[] = {{"short", "serialized_size named"},
-                              {"huge gather", "cannot allocate"},
-                              {"huge broadcast", "cannot allocate"},
+                              {"huge gather", "no memory for"},
+                              {"huge broadcast", "no memory for"},
                               {"huge sum", "more bytes than fit"},
                               {"huge block", "do not fit one block"},
                               {"short blocks", "serialized_size named"}};

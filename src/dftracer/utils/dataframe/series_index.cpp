@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/label_index.h>
 #include <dftracer/utils/dataframe/internal/numpy_types.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/kernels/cast.h>
 #include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/kernels/nan_rows.h>
+#include <dftracer/utils/dataframe/kernels/rows.h>
 #include <dftracer/utils/dataframe/kernels/sort.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -38,19 +42,14 @@ dstd::String default_level_name(std::int32_t i) {
     return dstd::fmt<"__index_level_{}__">(i);
 }
 
-Series positions(std::int64_t n) {
-    dstd::Vector<std::int64_t> v(static_cast<std::size_t>(n));
-    for (std::int64_t i = 0; i < n; ++i) v[static_cast<std::size_t>(i)] = i;
-    return Series::flat_i64(v.data(), n);
-}
-
 // The labels of `s`; a positional column is 0 .. length-1 under the default
 // name, as the pandas RangeIndex.
-dstd::Vector<Level> levels_of(const Series& s) {
+dstd::Result<dstd::Vector<Level>> levels_of(const Series& s) {
     dstd::Vector<Level> out;
     const std::int32_t n = s.index_count();
     if (n == 0) {
-        out.push_back({default_level_name(0), positions(s.length())});
+        DFTRACER_UTILS_TRY(Series rows, row_numbers(0, s.length()));
+        out.push_back({default_level_name(0), std::move(rows)});
         return out;
     }
     out.reserve(static_cast<std::size_t>(n));
@@ -63,7 +62,7 @@ dstd::Vector<Level> levels_of(const Series& s) {
 // labels as equal, so two columns labelled by one NaN are the same rows. The
 // comparison is null where either side is, so it has as many nulls as each
 // side exactly when they are null in the same rows.
-bool same_values(const Series& a, const Series& b) {
+dstd::Result<bool> same_values(const Series& a, const Series& b) {
     if (a.type() != b.type() || a.length() != b.length()) return false;
     if (a.null_count() != b.null_count()) return false;
     // The columns of one frame share the buffers of its index columns.
@@ -74,18 +73,24 @@ bool same_values(const Series& a, const Series& b) {
         x.offsets.data() == y.offsets.data() &&
         x.validity.data() == y.validity.data())
         return true;
-    const Series eq{
-        dftu_series_compare_series(a.handle(), b.handle(), DFTU_CMP_EQ)};
+    DFTRACER_UTILS_TRY(const Series eq,
+                       try_entry(dftu_series_compare_series, a.handle(),
+                                 b.handle(), DFTU_CMP_EQ));
     if (!eq.valid() || eq.null_count() != a.null_count()) return false;
     if (a.null_count() == 0) return eq.all();
-    const Series settled = eq.fillna(true);
+    DFTRACER_UTILS_TRY(const Series settled,
+                       try_entry([&eq] { return eq.fillna(true).release(); }));
     return settled.valid() && settled.all();
 }
 
-bool same_levels(dstd::Span<const Level> a, dstd::Span<const Level> b) {
+dstd::Result<bool> same_levels(dstd::Span<const Level> a,
+                               dstd::Span<const Level> b) {
     if (a.size() != b.size()) return false;
-    for (std::size_t i = 0; i < a.size(); ++i)
-        if (!same_values(a[i].column, b[i].column)) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        DFTRACER_UTILS_TRY(const bool is_same,
+                           same_values(a[i].column, b[i].column));
+        if (!is_same) return false;
+    }
     return true;
 }
 
@@ -154,8 +159,8 @@ TypeId common_label_type(TypeId a, TypeId b) {
 
 // Casts the label levels of two columns to one numeric type where their types
 // differ. False when a pair of levels cannot meet; `bad` is that level.
-bool promote_levels(dstd::Vector<Level>& a, dstd::Vector<Level>& b,
-                    std::size_t& bad) {
+dstd::Result<bool> promote_levels(dstd::Vector<Level>& a,
+                                  dstd::Vector<Level>& b, std::size_t& bad) {
     for (std::size_t i = 0; i < a.size(); ++i) {
         const TypeId ta = a[i].column.type();
         const TypeId tb = b[i].column.type();
@@ -163,18 +168,18 @@ bool promote_levels(dstd::Vector<Level>& a, dstd::Vector<Level>& b,
         const TypeId common = common_label_type(ta, tb);
         bad = i;
         if (common == TypeId::Unknown) return false;
-        if (ta != common) a[i].column = cast(a[i].column, common);
-        if (tb != common) b[i].column = cast(b[i].column, common);
+        DFTRACER_UTILS_TRY(a[i].column, try_cast(a[i].column, common));
+        DFTRACER_UTILS_TRY(b[i].column, try_cast(b[i].column, common));
         if (!a[i].column.valid() || !b[i].column.valid()) return false;
     }
     return true;
 }
 
 // A Bool column of `n` rows, every row `value`.
-Series bool_column(std::int64_t n, bool value) {
-    const dstd::Vector<std::uint8_t> bytes(
-        static_cast<std::size_t>((n + 7) / 8), value ? 0xFF : 0x00);
-    return Series::flat(TypeId::Bool, bytes.data(), n);
+dstd::Result<Series> bool_column(std::int64_t n, bool value) {
+    DFTRACER_UTILS_TRY(BufferView bits, try_make_bitmap(n));
+    if (value) std::memset(writable(bits), 0xFF, bits.size());
+    return flat_over(TypeId::Bool, std::move(bits), n);
 }
 
 // A repeated label can copy an existing null. Carry a presence bit
@@ -189,24 +194,28 @@ bool needs_presence(const Series& s) {
 // rows only (the pandas logical ops), found by `present`, a column that is
 // non-null on every row `original` had and null elsewhere; a null the column
 // already held stays null.
-Series fill_missing(Series joined, const Series& original,
-                    const Series& present) {
+dstd::Result<Series> fill_missing(Series joined, const Series& original,
+                                  const Series& present) {
     if (!joined.valid() ||
         (present.valid() ? present.null_count() : joined.null_count()) == 0)
         return joined;
-    if (original.type() == TypeId::Bool)
-        return bool_column(joined.length(), false)
-            .where(present.null_mask(), joined);
+    if (original.type() == TypeId::Bool) {
+        DFTRACER_UTILS_TRY(const Series no,
+                           bool_column(joined.length(), false));
+        DFTRACER_UTILS_TRY(const Series gained,
+                           try_entry(dftu_series_null_mask, present.handle()));
+        return try_entry(dftu_series_where, gained.handle(), no.handle(),
+                         joined.handle());
+    }
     if (is_integer_number(original.type()))
-        return cast(joined, TypeId::Float64);
+        return try_cast(joined, TypeId::Float64);
     return joined;
 }
 
 // The values and the labels of a column as one frame, so a frame op moves them
-// together. `op` maps that frame to a Result<DataFrame>; an invalid Series
-// comes back when it fails.
+// together. `op` maps that frame to a Result<DataFrame>.
 template <class Op>
-Series through_frame(const Series& s, Op op) {
+dstd::Result<Series> through_frame(const Series& s, Op op) {
     DataFrame f;
     f.names.emplace_back("v");
     f.columns.push_back(s.without_index());
@@ -215,9 +224,7 @@ Series through_frame(const Series& s, Op op) {
         f.names.emplace_back(dstd::fmt<"l{}">(i));
         f.columns.push_back(s.index_level(i));
     }
-    dstd::Result<DataFrame> r = op(static_cast<const DataFrame&>(f));
-    if (!r) return Series{};
-    DataFrame& out = *r;
+    DFTRACER_UTILS_TRY(DataFrame out, op(static_cast<const DataFrame&>(f)));
     dstd::Vector<dstd::String> names;
     dstd::Vector<dstd::StringView> views;
     dstd::Vector<Series> levels;
@@ -231,6 +238,29 @@ Series through_frame(const Series& s, Op op) {
     return out.columns.front()
         .rename(s.handle()->name)
         .with_index(views, levels);
+}
+
+// The rows that `op` made of `s`, which has no labels.
+dstd::Result<Series> unlabelled(dstd::StringView op, const Series& s,
+                                dstd::Result<Series> made) {
+    if (made && made->valid()) made->handle()->name = s.handle()->name;
+    return named(op, std::move(made));
+}
+
+/// The Series method `op`: `kernel` gives the rows of a column with no labels,
+/// and `frame` those of a frame of the values and the labels.
+template <class Kernel, class Frame>
+dstd::Result<Series> keep_rows(dstd::StringView op, const Series& s,
+                               Kernel kernel, Frame frame) {
+    if (!s.valid()) return Series{};
+    if (!s.has_index()) return unlabelled(op, s, kernel(*s.handle()));
+    return through_frame(s, frame);
+}
+
+dstd::Result<DataFrame> filter_frame(dstd::StringView op, const DataFrame& f,
+                                     const Series& mask) {
+    Series positions;
+    return try_filter(op, f, mask, positions);
 }
 
 }  // namespace
@@ -294,16 +324,19 @@ dstd::Vector<Series> label_levels(const Series& s) {
 
 dstd::Result<Located> Series::locate(dstd::Span<const Series> keys) const {
     const dstd::Vector<Series> levels = label_levels(*this);
-    return locate_labels(handle_->labels ? &handle_->labels->cache : nullptr,
-                         levels, length(), keys);
+    return named(
+        "locate",
+        locate_labels(handle_->labels ? &handle_->labels->cache : nullptr,
+                      levels, length(), keys));
 }
 
 dstd::Result<LabelSpan> Series::locate_range(
     dstd::Span<const Series> start, dstd::Span<const Series> stop) const {
     const dstd::Vector<Series> levels = label_levels(*this);
-    return locate_label_range(
-        handle_->labels ? &handle_->labels->cache : nullptr, levels, length(),
-        start, stop);
+    return named(
+        "locate_range",
+        locate_label_range(handle_->labels ? &handle_->labels->cache : nullptr,
+                           levels, length(), start, stop));
 }
 
 Series Series::derived(dftu_series* result) const {
@@ -333,73 +366,53 @@ Series Series::derived(dftu_series* result, const Series& other) const {
 
 Series Series::sort(bool descending, bool nulls_last) const {
     if (!has_index())
-        return derived(dftu_series_sort_nulls(handle_, descending ? 1 : 0,
-                                              nulls_last ? 1 : 0));
-    return through_frame(*this, [&](const DataFrame& f) {
-        return f.sort_by("v", descending, nulls_last);
+        return derived(entry(dftu_series_sort_nulls, handle_,
+                             descending ? 1 : 0, nulls_last ? 1 : 0));
+    return or_invalid([&] {
+        return through_frame(*this, [&](const DataFrame& f) {
+            return f.sort_by("v", descending, nulls_last);
+        });
     });
 }
 
 Series Series::head(std::int64_t n) const {
-    if (!has_index()) return derived(dftu_series_head(handle_, n));
-    return through_frame(*this, [&](const DataFrame& f) {
-        return dstd::Result<DataFrame>(f.head(n));
-    });
+    return or_end([&] { return try_head(*this, n); });
 }
 
 Series Series::tail(std::int64_t n) const {
-    if (!has_index()) return derived(dftu_series_tail(handle_, n));
-    return through_frame(*this, [&](const DataFrame& f) {
-        return dstd::Result<DataFrame>(f.tail(n));
-    });
+    return or_end([&] { return try_tail(*this, n); });
 }
 
 Series Series::reverse() const {
-    if (!has_index()) return derived(dftu_series_reverse(handle_));
-    return through_frame(*this, [&](const DataFrame& f) {
-        return dstd::Result<DataFrame>(f.reverse());
-    });
+    return or_end([&] { return try_reverse(*this); });
 }
 
 Series Series::top_k(std::int64_t k) const {
-    if (!has_index()) return derived(dftu_series_top_k(handle_, k));
-    return through_frame(
-        *this, [&](const DataFrame& f) { return f.topk("v", k, true); });
+    if (!has_index()) return derived(entry(dftu_series_top_k, handle_, k));
+    return or_invalid([&] {
+        return through_frame(
+            *this, [&](const DataFrame& f) { return f.topk("v", k, true); });
+    });
 }
 
 Series Series::bottom_k(std::int64_t k) const {
-    if (!has_index()) return derived(dftu_series_bottom_k(handle_, k));
-    return through_frame(
-        *this, [&](const DataFrame& f) { return f.topk("v", k, false); });
+    if (!has_index()) return derived(entry(dftu_series_bottom_k, handle_, k));
+    return or_invalid([&] {
+        return through_frame(
+            *this, [&](const DataFrame& f) { return f.topk("v", k, false); });
+    });
 }
 
 Series Series::sample(std::int64_t n, std::uint64_t seed) const {
-    if (!has_index()) return derived(dftu_series_sample(handle_, n, seed));
-    return through_frame(*this, [&](const DataFrame& f) {
-        return dstd::Result<DataFrame>(f.sample(n, seed));
-    });
+    return or_end([&] { return try_sample(*this, n, seed); });
 }
 
 Series Series::take(dstd::Span<const std::int64_t> indices) const {
-    if (!has_index())
-        return derived(
-            dftu_series_take(handle_, indices.data(),
-                             static_cast<std::int64_t>(indices.size())));
-    for (const std::int64_t i : indices)
-        if (i >= length()) return Series{};
-    return through_frame(*this, [&](const DataFrame& f) {
-        return dstd::Result<DataFrame>(f.take(indices));
-    });
+    return or_end([&] { return try_take(*this, indices); });
 }
 
 Series Series::filter(const Series& mask) const {
-    if (!has_index()) return derived(dftu_series_filter(handle_, mask.handle_));
-    if (!mask.valid() || mask.type() != TypeId::Bool ||
-        mask.length() != length())
-        return Series{};
-    return through_frame(*this, [&](const DataFrame& f) {
-        return dstd::Result<DataFrame>(f.filter(mask));
-    });
+    return or_end([&] { return try_filter(*this, mask); });
 }
 
 Series Series::arg_true() const {
@@ -410,45 +423,117 @@ Series Series::arg_true() const {
 
 Series Series::arg_topk(std::int64_t k, bool largest) const {
     if (!valid()) return Series{};
-    if (has_index()) return topk_indices(without_index(), k, largest);
-    return topk_indices(*this, k, largest);
-}
-
-Series Series::drop_nulls() const {
-    if (!has_index()) return derived(dftu_series_drop_nulls(handle_));
-    const Series valid = without_index().valid_mask();
-    return through_frame(*this, [&](const DataFrame& f) {
-        return dstd::Result<DataFrame>(f.filter(valid));
+    return or_invalid([&] {
+        return has_index() ? try_topk_indices(without_index(), k, largest)
+                           : try_topk_indices(*this, k, largest);
     });
 }
 
+Series Series::drop_nulls() const {
+    return or_end([&] { return try_drop_nulls(*this); });
+}
+
 Series Series::drop_nans() const {
-    if (!has_index()) return derived(dftu_series_drop_nans(handle_));
-    const Series bare = without_index();
+    return or_end([&] { return try_drop_nans(*this); });
+}
+
+Series Series::slice(std::int64_t offset, std::int64_t len) const noexcept {
+    if (!valid()) return Series{};
+    return or_end([&] { return dataframe::try_slice(*handle_, offset, len); });
+}
+
+dstd::Result<Series> try_head(const Series& s, std::int64_t n) {
+    return keep_rows(
+        "head", s, [&](const dftu_series& v) { return try_head(v, n); },
+        [&](const DataFrame& f) { return try_slice("head", f, 0, n); });
+}
+
+dstd::Result<Series> try_tail(const Series& s, std::int64_t n) {
+    return keep_rows(
+        "tail", s, [&](const dftu_series& v) { return try_tail(v, n); },
+        [&](const DataFrame& f) { return try_tail("tail", f, n); });
+}
+
+dstd::Result<Series> try_reverse(const Series& s) {
+    return keep_rows(
+        "reverse", s, [](const dftu_series& v) { return try_reverse(v); },
+        [](const DataFrame& f) { return try_reverse("reverse", f); });
+}
+
+dstd::Result<Series> try_sample(const Series& s, std::int64_t n,
+                                std::uint64_t seed) {
+    return keep_rows(
+        "sample", s,
+        [&](const dftu_series& v) { return try_sample(v, n, seed); },
+        [&](const DataFrame& f) { return try_sample("sample", f, n, seed); });
+}
+
+dstd::Result<Series> try_take(const Series& s,
+                              dstd::Span<const std::int64_t> indices) {
+    if (s.valid() && s.has_index())
+        for (const std::int64_t i : indices)
+            if (i >= s.length()) return Series{};
+    return keep_rows(
+        "take", s, [&](const dftu_series& v) { return try_take(v, indices); },
+        [&](const DataFrame& f) { return try_take("take", f, indices); });
+}
+
+dstd::Result<Series> try_filter(const Series& s, const Series& mask) {
+    if (!s.valid() || !mask.valid() || mask.type() != TypeId::Bool ||
+        mask.length() != s.length())
+        return Series{};
+    return keep_rows(
+        "filter", s,
+        [&](const dftu_series& v) { return try_filter(v, *mask.handle()); },
+        [&](const DataFrame& f) { return filter_frame("filter", f, mask); });
+}
+
+dstd::Result<Series> try_drop_nulls(const Series& s) {
+    return keep_rows(
+        "drop_nulls", s, [](const dftu_series& v) { return try_drop_nulls(v); },
+        [&](const DataFrame& f) -> dstd::Result<DataFrame> {
+            DFTRACER_UTILS_TRY(const Series keep,
+                               named("drop_nulls", try_has_value(*s.handle())));
+            return filter_frame("drop_nulls", f, keep);
+        });
+}
+
+dstd::Result<Series> try_drop_nans(const Series& s) {
+    if (!s.valid()) return Series{};
+    if (!s.has_index())
+        return unlabelled("drop_nans", s, try_drop_nans(*s.handle()));
     std::int64_t nans = 0;
-    const Series keep = keep_non_nan(bare, &nans);
+    DFTRACER_UTILS_TRY(
+        const Series keep,
+        named("drop_nans", try_keep_non_nan(s.without_index(), &nans)));
     if (nans < 0) return Series{};
-    if (nans == 0) return share();
-    return through_frame(*this, [&](const DataFrame& f) {
-        return dstd::Result<DataFrame>(f.filter(keep));
+    if (nans == 0) return s.share();
+    return through_frame(s, [&](const DataFrame& f) {
+        return filter_frame("drop_nans", f, keep);
     });
 }
 
 Series Series::unique(bool maintain_order) const {
-    Series out =
-        derived(dftu_series_unique_nulls(handle_, maintain_order ? 1 : 0));
+    Series out = derived(
+        entry(dftu_series_unique_nulls, handle_, maintain_order ? 1 : 0));
     return out.has_index() ? out.without_index() : std::move(out);
 }
 
-bool same_labels(const Series& a, const Series& b) {
+dstd::Result<bool> try_same_labels(const Series& a, const Series& b) {
     if (a.has_index() && b.has_index() &&
         a.handle()->labels == b.handle()->labels)
         return true;
-    dstd::Vector<Level> la = levels_of(a);
-    dstd::Vector<Level> lb = levels_of(b);
+    DFTRACER_UTILS_TRY(dstd::Vector<Level> la, levels_of(a));
+    DFTRACER_UTILS_TRY(dstd::Vector<Level> lb, levels_of(b));
+    if (la.size() != lb.size()) return false;
     std::size_t bad = 0;
-    return la.size() == lb.size() && promote_levels(la, lb, bad) &&
-           same_levels(la, lb);
+    DFTRACER_UTILS_TRY(const bool can_meet, promote_levels(la, lb, bad));
+    if (!can_meet) return false;
+    return same_levels(la, lb);
+}
+
+bool same_labels(const Series& a, const Series& b) {
+    return or_value(false, [&] { return try_same_labels(a, b); });
 }
 
 namespace {
@@ -475,14 +560,15 @@ dstd::Result<AlignedSeries> align_labels(const Series& a, const Series& b) {
     if (a.has_index() && b.has_index() &&
         a.handle()->labels == b.handle()->labels)
         return AlignedSeries{a.share(), b.with_index_of(a)};
-    dstd::Vector<Level> la = levels_of(a);
-    dstd::Vector<Level> lb = levels_of(b);
+    DFTRACER_UTILS_TRY(dstd::Vector<Level> la, levels_of(a));
+    DFTRACER_UTILS_TRY(dstd::Vector<Level> lb, levels_of(b));
     if (la.size() != lb.size())
         return invalid_argument<
             "cannot align a row index of {} levels with one of {}">(la.size(),
                                                                     lb.size());
     std::size_t bad = 0;
-    if (!promote_levels(la, lb, bad))
+    DFTRACER_UTILS_TRY(const bool can_meet, promote_levels(la, lb, bad));
+    if (!can_meet)
         return invalid_argument<
             "cannot align row labels of type {} with labels of type {}">(
             type_name(a.has_index()
@@ -491,7 +577,8 @@ dstd::Result<AlignedSeries> align_labels(const Series& a, const Series& b) {
             type_name(b.has_index()
                           ? b.index_level(static_cast<std::int32_t>(bad)).type()
                           : TypeId::Int64));
-    if (same_levels(la, lb))
+    DFTRACER_UTILS_TRY(const bool is_same, same_levels(la, lb));
+    if (is_same)
         return a.has_index() ? AlignedSeries{a.share(), b.with_index_of(a)}
                              : AlignedSeries{a.share(), b.without_index()};
 
@@ -506,13 +593,15 @@ dstd::Result<AlignedSeries> align_labels(const Series& a, const Series& b) {
     const bool track_b = needs_presence(b);
     if (track_a) {
         left.names.emplace_back("pa");
-        left.columns.push_back(bool_column(a.length(), true));
+        DFTRACER_UTILS_TRY(Series all, bool_column(a.length(), true));
+        left.columns.push_back(std::move(all));
     }
     right.names.emplace_back("vb");
     right.columns.push_back(b.without_index());
     if (track_b) {
         right.names.emplace_back("pb");
-        right.columns.push_back(bool_column(b.length(), true));
+        DFTRACER_UTILS_TRY(Series all, bool_column(b.length(), true));
+        right.columns.push_back(std::move(all));
     }
     auto joined = left.join(right, keys, JoinHow::Outer, "_right", true);
     if (!joined) return joined.error();
@@ -533,8 +622,8 @@ dstd::Result<AlignedSeries> align_labels(const Series& a, const Series& b) {
     const Series pa = track_a ? sorted->columns[next++].share() : Series{};
     Series vb = sorted->columns[next++].share();
     const Series pb = track_b ? sorted->columns[next++].share() : Series{};
-    va = fill_missing(std::move(va), a, pa);
-    vb = fill_missing(std::move(vb), b, pb);
+    DFTRACER_UTILS_TRY(va, fill_missing(std::move(va), a, pa));
+    DFTRACER_UTILS_TRY(vb, fill_missing(std::move(vb), b, pb));
     if (!va.valid() || !vb.valid())
         return invalid_argument<"cannot align: widening to Float64 failed">();
     return AlignedSeries{va.rename(a.handle()->name).with_index(views, levels),
@@ -596,14 +685,14 @@ bool fill_fits(TypeId to, TypeId own, const CellColumn& cell) {
 }
 
 // A Bool column, bit i set where `pos[i]` names a row.
-Series found_mask(dstd::Span<const std::int64_t> pos) {
-    dstd::Vector<std::uint8_t> bytes((pos.size() + 7) / 8, 0);
+dstd::Result<Series> found_mask(dstd::Span<const std::int64_t> pos) {
+    const auto n = static_cast<std::int64_t>(pos.size());
+    DFTRACER_UTILS_TRY(BufferView made, try_make_bitmap(n));
+    std::uint8_t* const bits = writable(made);
     for (std::size_t i = 0; i < pos.size(); ++i)
         if (pos[i] >= 0)
-            bytes[i >> 3] =
-                static_cast<std::uint8_t>(bytes[i >> 3] | (1u << (i & 7)));
-    return Series::flat(TypeId::Bool, bytes.data(),
-                        static_cast<std::int64_t>(pos.size()));
+            bits[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
+    return flat_over(TypeId::Bool, std::move(made), n);
 }
 
 // `taken`, a column gathered at `pos` (-1 is a null row): where `pos` has a -1
@@ -631,7 +720,7 @@ dstd::Result<Series> fill_rows(Series taken, dstd::Span<const std::int64_t> pos,
     }
     if (!cell) {
         if (!is_integer_number(type)) return taken;
-        Series wide = cast(taken, TypeId::Float64);
+        DFTRACER_UTILS_TRY(Series wide, try_cast(taken, TypeId::Float64));
         if (!wide.valid())
             return invalid_argument<"{}: widening to Float64 failed">(what);
         return wide;
@@ -650,9 +739,8 @@ dstd::Result<Series> fill_rows(Series taken, dstd::Span<const std::int64_t> pos,
                 "{}">(what, type_name(fill.type()), type_name(type));
         target = common;
     }
-    Series base = target == type ? std::move(taken) : cast(taken, target);
-    const Series value =
-        fill.type() == target ? fill.share() : cast(fill, target);
+    DFTRACER_UTILS_TRY(const Series base, try_cast(taken, target));
+    DFTRACER_UTILS_TRY(const Series value, try_cast(fill, target));
     if (!base.valid() || !value.valid())
         return invalid_argument<"{}: the fill value cannot be converted">(what);
     // A column with no nulls of its own gained exactly the -1 rows, so
@@ -660,52 +748,59 @@ dstd::Result<Series> fill_rows(Series taken, dstd::Span<const std::int64_t> pos,
     std::int64_t missing = 0;
     for (const std::int64_t p : pos) missing += p < 0 ? 1 : 0;
     if (base.null_count() == missing && base.type() == value.type()) {
-        Series quick;
-        if (base.type() == TypeId::Int64)
-            quick = base.fillna(
-                dftracer::utils::dataframe::cell_i64(value.handle(), 0));
-        else if (base.type() == TypeId::Float64)
-            quick = base.fillna(
-                dftracer::utils::dataframe::cell_f64(value.handle(), 0));
+        DFTRACER_UTILS_TRY(
+            Series quick, try_series([&] {
+                if (base.type() == TypeId::Int64)
+                    return base.fillna(cell_i64(value.handle(), 0));
+                if (base.type() == TypeId::Float64)
+                    return base.fillna(cell_f64(value.handle(), 0));
+                return Series{};
+            }));
         if (quick.valid() && quick.type() == base.type()) return quick;
     }
-    const dstd::Vector<std::int64_t> zeros(pos.size(), 0);
-    const Series spread = take(value, zeros);
-    Series out = base.where(found_mask(pos), spread);
+    dstd::RawBuffer<std::int64_t> zeros;
+    DFTRACER_UTILS_TRY_VOID(zeros.try_resize(pos.size()));
+    std::fill_n(zeros.data(), zeros.size(), std::int64_t{0});
+    DFTRACER_UTILS_TRY(const Series spread, try_take(*value.handle(), zeros));
+    DFTRACER_UTILS_TRY(const Series found, found_mask(pos));
+    DFTRACER_UTILS_TRY(Series out,
+                       try_series([&] { return base.where(found, spread); }));
     if (!out.valid())
         return invalid_argument<"{}: the fill cannot be applied">(what);
     return out;
 }
 
-dstd::Vector<std::int64_t> positions_of(const Series& column) {
-    const Series settled = column.fillna(std::int64_t{-1});
-    dstd::Vector<std::int64_t> out(static_cast<std::size_t>(settled.length()));
-    for (std::int64_t i = 0; i < settled.length(); ++i)
+dstd::Result<dstd::RawBuffer<std::int64_t>> positions_of(const Series& column) {
+    dstd::RawBuffer<std::int64_t> out;
+    DFTRACER_UTILS_TRY_VOID(
+        out.try_resize(static_cast<std::size_t>(column.length())));
+    for (std::int64_t i = 0; i < column.length(); ++i)
         out[static_cast<std::size_t>(i)] =
-            dftracer::utils::dataframe::cell_i64(settled.handle(), i);
+            column.is_null(i) ? -1 : cell_i64(column.handle(), i);
     return out;
 }
 
 struct LabelJoin {
     dstd::Vector<dstd::String> names;
     dstd::Vector<Series> levels;
-    dstd::Vector<std::int64_t> left;   // row of the left side per row, or -1
-    dstd::Vector<std::int64_t> right;  // row of the right side per row, or -1
-    bool same = false;                 // the labels are equal, rows stay put
-    bool left_whole = false;           // `left` is every row in order
+    dstd::RawBuffer<std::int64_t> left;   // row of the left side, or -1
+    dstd::RawBuffer<std::int64_t> right;  // row of the right side, or -1
+    bool same = false;                    // the labels are equal, rows stay put
+    bool left_whole = false;              // `left` is every row in order
 };
 
 // The join of two strictly increasing Int64 label columns without nulls by
 // one walk over both, or no value when either is not such a column. Outer
 // is sorted, Inner and Left keep the order of `a`.
-dstd::Optional<LabelJoin> merge_join_int64(const Level& la, const Level& lb,
-                                           JoinHow how) {
+dstd::Result<dstd::Optional<LabelJoin>> merge_join_int64(const Level& la,
+                                                         const Level& lb,
+                                                         JoinHow how) {
     const Series a = la.column.share();
     const Series b = lb.column.share();
     if (a.type() != TypeId::Int64 || b.type() != TypeId::Int64 ||
         dftracer::utils::dataframe::cell_null_count(*a.handle()) > 0 ||
         dftracer::utils::dataframe::cell_null_count(*b.handle()) > 0)
-        return dstd::nullopt;
+        return dstd::Optional<LabelJoin>{};
     const std::int64_t na = a.length();
     const std::int64_t nb = b.length();
     auto x = [&](std::int64_t i) {
@@ -715,28 +810,35 @@ dstd::Optional<LabelJoin> merge_join_int64(const Level& la, const Level& lb,
         return dftracer::utils::dataframe::cell_i64(b.handle(), j);
     };
     for (std::int64_t i = 1; i < na; ++i)
-        if (x(i - 1) >= x(i)) return dstd::nullopt;
+        if (x(i - 1) >= x(i)) return dstd::Optional<LabelJoin>{};
     for (std::int64_t j = 1; j < nb; ++j)
-        if (y(j - 1) >= y(j)) return dstd::nullopt;
+        if (y(j - 1) >= y(j)) return dstd::Optional<LabelJoin>{};
     LabelJoin out;
-    dstd::Vector<std::int64_t> labels;
+    dstd::RawBuffer<std::int64_t> labels;
     std::int64_t i = 0;
     std::int64_t j = 0;
     if (how == JoinHow::Left) {
         out.left_whole = true;
-        out.left.resize(static_cast<std::size_t>(na));
-        std::iota(out.left.begin(), out.left.end(), std::int64_t{0});
-        out.right.assign(static_cast<std::size_t>(na), -1);
+        DFTRACER_UTILS_TRY(out.left, run_of_rows(0, na));
+        DFTRACER_UTILS_TRY_VOID(
+            out.right.try_resize(static_cast<std::size_t>(na)));
         for (; i < na; ++i) {
             while (j < nb && y(j) < x(i)) ++j;
-            if (j < nb && y(j) == x(i))
-                out.right[static_cast<std::size_t>(i)] = j;
+            out.right[static_cast<std::size_t>(i)] =
+                j < nb && y(j) == x(i) ? j : -1;
         }
         out.levels.push_back(a.share());
-        return out;
+        return dstd::Optional<LabelJoin>(std::move(out));
     }
     const bool outer = how == JoinHow::Outer;
     while (i < na || j < nb) {
+        if (labels.size() == labels.capacity()) {
+            constexpr std::size_t LEAST = 1024;
+            const std::size_t room = std::max(LEAST, 2 * labels.size());
+            DFTRACER_UTILS_TRY_VOID(out.left.try_reserve(room));
+            DFTRACER_UTILS_TRY_VOID(out.right.try_reserve(room));
+            DFTRACER_UTILS_TRY_VOID(labels.try_reserve(room));
+        }
         if (j >= nb || (i < na && x(i) < y(j))) {
             if (outer) {
                 labels.push_back(x(i));
@@ -759,9 +861,12 @@ dstd::Optional<LabelJoin> merge_join_int64(const Level& la, const Level& lb,
             ++j;
         }
     }
-    out.levels.push_back(Series::flat_i64(
-        labels.data(), static_cast<std::int64_t>(labels.size())));
-    return out;
+    DFTRACER_UTILS_TRY(
+        BufferView cells,
+        try_copy_buffer(labels.data(), labels.size() * sizeof(std::int64_t)));
+    out.levels.push_back(flat_over(TypeId::Int64, std::move(cells),
+                                   static_cast<std::int64_t>(labels.size())));
+    return dstd::Optional<LabelJoin>(std::move(out));
 }
 
 // The join of two label sets on their rows: Outer (sorted, nulls last), Inner
@@ -771,18 +876,22 @@ dstd::Result<LabelJoin> join_rows(dstd::Span<const Level> la,
     const std::size_t k = la.size();
     if (k == 1 && (how == JoinHow::Left || how == JoinHow::Inner ||
                    how == JoinHow::Outer)) {
-        if (dstd::Optional<LabelJoin> merged =
-                merge_join_int64(la.front(), lb.front(), how))
-            return std::move(*merged);
+        DFTRACER_UTILS_TRY(auto merged,
+                           merge_join_int64(la.front(), lb.front(), how));
+        if (merged) return std::move(*merged);
     }
     dstd::Vector<dstd::String> keys;
     DataFrame left;
     DataFrame right;
     add_label_keys(la, lb, keys, left, right);
+    DFTRACER_UTILS_TRY(Series rows_a,
+                       row_numbers(0, la.front().column.length()));
+    DFTRACER_UTILS_TRY(Series rows_b,
+                       row_numbers(0, lb.front().column.length()));
     left.names.emplace_back("pa");
-    left.columns.push_back(positions(la.front().column.length()));
+    left.columns.push_back(std::move(rows_a));
     right.names.emplace_back("pb");
-    right.columns.push_back(positions(lb.front().column.length()));
+    right.columns.push_back(std::move(rows_b));
     auto joined = left.join(right, keys, how, "_right", true);
     if (!joined) return joined.error();
     DataFrame result = std::move(*joined);
@@ -794,8 +903,8 @@ dstd::Result<LabelJoin> join_rows(dstd::Span<const Level> la,
     LabelJoin out;
     for (std::size_t i = 0; i < k; ++i)
         out.levels.push_back(result.columns[i].share());
-    out.left = positions_of(result.columns[k]);
-    out.right = positions_of(result.columns[k + 1]);
+    DFTRACER_UTILS_TRY(out.left, positions_of(result.columns[k]));
+    DFTRACER_UTILS_TRY(out.right, positions_of(result.columns[k + 1]));
     if (how == JoinHow::Left && static_cast<std::int64_t>(out.left.size()) ==
                                     la.front().column.length()) {
         out.left_whole = true;
@@ -831,13 +940,15 @@ dstd::Result<LabelJoin> join_labels(dstd::Vector<Level> la,
         for (const Level& l : keep_left ? la : lb)
             kept.push_back(l.column.share());
     std::size_t bad = 0;
-    if (!promote_levels(la, lb, bad))
+    DFTRACER_UTILS_TRY(const bool can_meet, promote_levels(la, lb, bad));
+    if (!can_meet)
         return invalid_argument<
             "cannot align row labels of type {} with labels of type {}">(
             type_name(la[bad].column.type()), type_name(lb[bad].column.type()));
     LabelJoin out;
     for (const Level& l : la) out.names.push_back(l.name);
-    if (same_levels(la, lb)) {
+    DFTRACER_UTILS_TRY(const bool is_same, same_levels(la, lb));
+    if (is_same) {
         out.same = true;
         return out;
     }
@@ -849,12 +960,16 @@ dstd::Result<LabelJoin> join_labels(dstd::Vector<Level> la,
         std::swap(joined->left, joined->right);
         joined->left_whole = false;
     }
-    const dstd::Vector<std::int64_t>& rows =
+    const dstd::RawBuffer<std::int64_t>& rows =
         keep_left ? joined->left : joined->right;
     for (std::size_t i = 0; i < kept.size(); ++i) {
         if (joined->levels[i].type() == kept[i].type()) continue;
-        joined->levels[i] =
-            joined->left_whole ? std::move(kept[i]) : kept[i].take(rows);
+        if (joined->left_whole) {
+            joined->levels[i] = std::move(kept[i]);
+            continue;
+        }
+        DFTRACER_UTILS_TRY(joined->levels[i],
+                           try_take(*kept[i].handle(), rows));
         if (!joined->levels[i].valid())
             return invalid_argument<
                 "cannot align: the labels cannot be gathered">();
@@ -862,11 +977,12 @@ dstd::Result<LabelJoin> join_labels(dstd::Vector<Level> la,
     return joined;
 }
 
-dstd::Vector<Level> frame_levels(const DataFrame& f) {
+dstd::Result<dstd::Vector<Level>> frame_levels(const DataFrame& f) {
     dstd::Vector<Level> out;
     const dstd::Span<const dstd::SharedString> names = f.index_names();
     if (names.empty()) {
-        out.push_back({default_level_name(0), positions(f.num_rows())});
+        DFTRACER_UTILS_TRY(Series rows, row_numbers(0, f.num_rows()));
+        out.push_back({default_level_name(0), std::move(rows)});
         return out;
     }
     for (const dstd::SharedString& n : names)
@@ -905,8 +1021,9 @@ dstd::Result<DataFrame> gathered_frame(const DataFrame& f,
                 "the index column {} is also a column of the frame">(n);
         is_shared = true;
     }
-    const dstd::Vector<Series> taken =
-        take_all(data, pos.data(), static_cast<std::int64_t>(pos.size()));
+    DFTRACER_UTILS_TRY(
+        const dstd::Vector<Series> taken,
+        try_take_all(data, pos.data(), static_cast<std::int64_t>(pos.size())));
     DataFrame out;
     dstd::Vector<dstd::StringView> views;
     const auto add_levels = [&] {
@@ -938,13 +1055,17 @@ dstd::Result<Series> Series::reindex(dstd::Span<const Series> keys,
                                      const ReindexOptions& options,
                                      const Series& fill) const {
     const dstd::Vector<Series> levels = label_levels(*this);
-    auto pos =
+    auto pos = named(
+        "reindex",
         reindex_labels(handle_->labels ? &handle_->labels->cache : nullptr,
-                       levels, length(), keys, options);
-    if (!pos) return dstd::Unexpected<dstd::Error>(pos.error());
-    auto filled = fill_rows(dataframe::take(without_index(), *pos), *pos, fill,
-                            "reindex");
-    if (!filled) return dstd::Unexpected<dstd::Error>(filled.error());
+                       levels, length(), keys, options));
+    if (!pos) return pos.error();
+    DFTRACER_UTILS_TRY(
+        Series taken,
+        named("reindex", try_take(*without_index().handle(), *pos)));
+    DFTRACER_UTILS_TRY(
+        const Series filled,
+        named("reindex", fill_rows(std::move(taken), *pos, fill, "reindex")));
     dstd::Vector<dstd::String> names;
     dstd::Vector<dstd::StringView> views;
     const std::int32_t count = static_cast<std::int32_t>(keys.size());
@@ -952,7 +1073,7 @@ dstd::Result<Series> Series::reindex(dstd::Span<const Series> keys,
         names.push_back(has_index() ? dstd::String(index_name(i))
                                     : default_level_name(i));
     for (const dstd::String& name : names) views.emplace_back(name);
-    Series out = filled->rename(handle_->name).with_index(views, keys);
+    Series out = filled.rename(handle_->name).with_index(views, keys);
     if (!out.valid())
         return invalid_argument<"reindex: the keys cannot be row labels">();
     return out;
@@ -964,20 +1085,24 @@ dstd::Result<DataFrame> DataFrame::reindex(dstd::Span<const Series> keys,
     dstd::Vector<Series> levels;
     for (const dstd::SharedString& n : index_names())
         levels.push_back(column(n));
-    auto pos = reindex_labels(row_index ? row_index->cache.get() : nullptr,
-                              levels, num_rows(), keys, options);
-    if (!pos) return dstd::Unexpected<dstd::Error>(pos.error());
+    auto pos = named(
+        "reindex", reindex_labels(row_index ? row_index->cache.get() : nullptr,
+                                  levels, num_rows(), keys, options));
+    if (!pos) return pos.error();
     dstd::Vector<dstd::String> level_names;
     for (std::size_t i = 0; i < keys.size(); ++i)
         level_names.push_back(
             row_index ? dstd::String(dstd::StringView(row_index->names[i]))
                       : default_level_name(static_cast<std::int32_t>(i)));
-    return gathered_frame(*this, *pos, level_names, keys, fill);
+    return named("reindex",
+                 gathered_frame(*this, *pos, level_names, keys, fill));
 }
 
 dstd::Result<AlignedSeries> align_labels(const Series& a, const Series& b,
                                          JoinHow how) {
-    auto joined = join_labels(levels_of(a), levels_of(b), how);
+    DFTRACER_UTILS_TRY(dstd::Vector<Level> own, levels_of(a));
+    DFTRACER_UTILS_TRY(dstd::Vector<Level> others, levels_of(b));
+    const auto joined = join_labels(std::move(own), std::move(others), how);
     if (!joined) return joined.error();
     if (joined->same) {
         // Equal labels of other types stay as each side has them, as in pandas.
@@ -991,20 +1116,20 @@ dstd::Result<AlignedSeries> align_labels(const Series& a, const Series& b,
     }
     dstd::Vector<dstd::StringView> views;
     for (const dstd::String& name : joined->names) views.emplace_back(name);
-    auto gathered_left = joined->left_whole
-                             ? dstd::Result<Series>(a.without_index())
-                             : fill_rows(take(a.without_index(), joined->left),
-                                         joined->left, {}, "align");
-    if (!gathered_left)
-        return dstd::Unexpected<dstd::Error>(gathered_left.error());
-    auto gathered_right = fill_rows(take(b.without_index(), joined->right),
-                                    joined->right, {}, "align");
-    if (!gathered_right)
-        return dstd::Unexpected<dstd::Error>(gathered_right.error());
-    Series left = gathered_left->rename(a.handle()->name)
-                      .with_index(views, joined->levels);
-    Series right = gathered_right->rename(b.handle()->name)
-                       .with_index(views, joined->levels);
+    const auto gathered =
+        [&](const Series& s,
+            dstd::Span<const std::int64_t> at) -> dstd::Result<Series> {
+        DFTRACER_UTILS_TRY(Series taken,
+                           try_take(*s.without_index().handle(), at));
+        return fill_rows(std::move(taken), at, {}, "align");
+    };
+    Series left = a.without_index();
+    if (!joined->left_whole) {
+        DFTRACER_UTILS_TRY(left, gathered(a, joined->left));
+    }
+    DFTRACER_UTILS_TRY(Series right, gathered(b, joined->right));
+    left = left.rename(a.handle()->name).with_index(views, joined->levels);
+    right = right.rename(b.handle()->name).with_index(views, joined->levels);
     if (!left.valid() || !right.valid())
         return invalid_argument<"cannot align: the rows cannot be gathered">();
     return AlignedSeries{std::move(left), std::move(right)};
@@ -1016,32 +1141,38 @@ namespace {
 // label: the rows of `b` for the labels of `a`, through the cached hash of `b`,
 // with `a` as it is. No value when it does not apply, or when `b` repeats a
 // label (the join meets every row of a repeated label).
-dstd::Optional<AlignedFrames> left_by_reindex(const DataFrame& a,
-                                              const DataFrame& b,
-                                              const Series& fill) {
-    if (a.index_names().empty() || b.index_names().empty())
-        return dstd::nullopt;
-    const dstd::Vector<Level> la = frame_levels(a);
-    const dstd::Vector<Level> lb = frame_levels(b);
-    if (la.size() != lb.size()) return dstd::nullopt;
+dstd::Result<dstd::Optional<AlignedFrames>> left_by_reindex(
+    const DataFrame& a, const DataFrame& b, const Series& fill) {
+    using Found = dstd::Optional<AlignedFrames>;
+    if (a.index_names().empty() || b.index_names().empty()) return Found{};
+    DFTRACER_UTILS_TRY(const dstd::Vector<Level> la, frame_levels(a));
+    DFTRACER_UTILS_TRY(const dstd::Vector<Level> lb, frame_levels(b));
+    if (la.size() != lb.size()) return Found{};
     dstd::Vector<Series> keys;
     dstd::Vector<Series> levels;
     dstd::Vector<dstd::String> names;
     for (std::size_t i = 0; i < la.size(); ++i) {
         if (la[i].column.type() != lb[i].column.type() ||
             la[i].column.null_count() > 0 || lb[i].column.null_count() > 0)
-            return dstd::nullopt;
+            return Found{};
         keys.push_back(la[i].column.share());
         levels.push_back(lb[i].column.share());
         names.push_back(la[i].name);
     }
-    if (same_levels(la, lb)) return AlignedFrames{a.share(), b.share()};
+    DFTRACER_UTILS_TRY(const bool is_same, same_levels(la, lb));
+    if (is_same) return Found{AlignedFrames{a.share(), b.share()}};
+    // The join gives the error of another kind.
+    const auto not_here = [](const dstd::Error& error) -> dstd::Result<Found> {
+        if (error.is(dstd::Condition::OutOfMemory))
+            return dstd::Unexpected(error);
+        return Found{};
+    };
     auto pos = reindex_labels(b.row_index ? b.row_index->cache.get() : nullptr,
                               levels, b.num_rows(), keys, ReindexOptions{});
-    if (!pos) return dstd::nullopt;
+    if (!pos) return not_here(pos.error());
     auto right = gathered_frame(b, *pos, names, keys, fill);
-    if (!right) return dstd::nullopt;
-    return AlignedFrames{a.share(), std::move(*right)};
+    if (!right) return not_here(right.error());
+    return Found{AlignedFrames{a.share(), std::move(*right)}};
 }
 
 }  // namespace
@@ -1049,12 +1180,16 @@ dstd::Optional<AlignedFrames> left_by_reindex(const DataFrame& a,
 dstd::Result<AlignedFrames> align_rows(const DataFrame& a, const DataFrame& b,
                                        JoinHow how, const Series& fill) {
     if (how == JoinHow::Left) {
-        if (auto fast = left_by_reindex(a, b, fill)) return std::move(*fast);
+        DFTRACER_UTILS_TRY(auto fast, left_by_reindex(a, b, fill));
+        if (fast) return std::move(*fast);
     } else if (how == JoinHow::Right) {
-        if (auto fast = left_by_reindex(b, a, fill))
+        DFTRACER_UTILS_TRY(auto fast, left_by_reindex(b, a, fill));
+        if (fast)
             return AlignedFrames{std::move(fast->right), std::move(fast->left)};
     }
-    auto joined = join_labels(frame_levels(a), frame_levels(b), how);
+    DFTRACER_UTILS_TRY(dstd::Vector<Level> own, frame_levels(a));
+    DFTRACER_UTILS_TRY(dstd::Vector<Level> others, frame_levels(b));
+    const auto joined = join_labels(std::move(own), std::move(others), how);
     if (!joined) return joined.error();
     if (joined->same) return AlignedFrames{a.share(), b.share()};
     auto right =

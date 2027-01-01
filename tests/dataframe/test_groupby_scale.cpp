@@ -186,7 +186,7 @@ DataFrame reference(dstd::Span<const Series* const> keys, const Input& in,
                     dstd::Vector<AggSpec> with = specs()) {
     dataframe::AggStatePtr st = dataframe::agg_new(std::move(with));
     dftu_utils_test::ok(dataframe::agg_accumulate(*st, keys, in.values()));
-    return dataframe::agg_finalize(*st, key_names);
+    return dftu_utils_test::ok(dataframe::agg_finalize(*st, key_names));
 }
 
 // Every column equal to the fold (floats to 1e-9 relative, the order of float

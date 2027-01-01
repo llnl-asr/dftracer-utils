@@ -85,7 +85,7 @@ inline AggStatePtr merged_count_state(const Series& k1, const Series& k2,
                                       std::int64_t groups) {
     AggStatePtr st1 = count_state(k1);
     AggStatePtr st2 = count_state(k2);
-    dataframe::agg_merge(*st1, *st2);
+    dftu_utils_test::ok(dataframe::agg_merge(*st1, *st2));
     REQUIRE(dataframe::agg_group_count(*st1) == groups);
     return st1;
 }
@@ -94,7 +94,8 @@ inline AggStatePtr merged_count_state(const Series& k1, const Series& k2,
 /// groups.
 inline AggStatePtr spill_round_trip(const AggState& state,
                                     std::int64_t groups) {
-    const dstd::String blob = dataframe::agg_serialize(state);
+    const dstd::String blob =
+        dftu_utils_test::ok(dataframe::agg_serialize(state));
     AggStatePtr back = dftu_utils_test::ok(dataframe::agg_deserialize(blob));
     REQUIRE(dataframe::agg_group_count(*back) == groups);
     return back;
@@ -102,7 +103,7 @@ inline AggStatePtr spill_round_trip(const AggState& state,
 
 /// The key column `k` and the counts `n` of `state`, finalized.
 inline DataFrame finalized_counts(const AggState& state, std::int64_t groups) {
-    DataFrame out = dataframe::agg_finalize(state, "k");
+    DataFrame out = dftu_utils_test::ok(dataframe::agg_finalize(state, "k"));
     REQUIRE(out.num_rows() == groups);
     return out;
 }

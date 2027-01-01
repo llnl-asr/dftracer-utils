@@ -90,7 +90,7 @@ Series flat_bool() {
 
 Series view_of(const Series& flat) {
     ViewBuilder b;
-    b.append_column(*flat.handle());
+    dftu_utils_test::ok(b.try_append_column(*flat.handle()));
     return b.finish(TypeId::String, false);
 }
 
@@ -306,7 +306,8 @@ TEST_CASE("group distinct counts keep a narrow key's type") {
         REQUIRE(key.type() == t);
         dstd::Vector<Series> keys;
         keys.push_back(key.share());
-        const auto got = group_distinct_counts(keys, value);
+        const auto got =
+            dftu_utils_test::ok(group_distinct_counts(keys, value));
         REQUIRE(got.has_value());
         REQUIRE(got->keys.size() == 1);
         CHECK(got->keys[0].type() == t);

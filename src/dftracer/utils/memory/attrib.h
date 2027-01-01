@@ -2,6 +2,8 @@
 #ifndef DFTRACER_UTILS_MEMORY_ATTRIB_H
 #define DFTRACER_UTILS_MEMORY_ATTRIB_H
 
+#include <dftracer/utils/memory/settings.h>
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -99,6 +101,27 @@ class ScopeOverride {
     AttribCache& cache_;
     std::uint16_t previous_;
 };
+
+/// The block that `allocate()` gives for the pool @p pool, after `take(block)`
+/// moved the old one into it. `attrib()` is the cache of the thread. Null and
+/// no `take` when it or `allocate()` gives null.
+template <class Attrib, class Allocate, class Take>
+[[gnu::always_inline]] inline void* move_block(std::uint16_t pool,
+                                               Attrib attrib, Allocate allocate,
+                                               Take take) {
+    void* moved;
+    {
+        // A cold thread's cache and the moved block meet one limit.
+        const CapSnapshot snapshot;
+        AttribCache* const cache = attrib();
+        if (cache == nullptr) return nullptr;
+        const ScopeOverride scope{*cache, pool};
+        moved = allocate();
+    }
+    if (moved == nullptr) return nullptr;
+    take(moved);
+    return moved;
+}
 
 /// Link a new cache into the list that counter reads walk.
 void attrib_register(AttribCache& cache) noexcept;

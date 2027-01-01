@@ -379,8 +379,9 @@ void debug_drain_held(std::uint16_t pool) noexcept {
 
 // Always a new block: the redzone sits right behind the old size.
 void* debug_reallocate(void* p, std::size_t old_size, std::size_t new_size,
-                       std::size_t align, void* site) {
-    if (p == nullptr) return debug_allocate(new_size, align, site, true);
+                       std::size_t align, void* site, bool may_use_kept) {
+    if (p == nullptr)
+        return debug_allocate(new_size, align, site, may_use_kept);
     Slot* s = lookup(p, false);
     if (s == nullptr ||
         s->state.load(std::memory_order_acquire) != STATE_LIVE) {
@@ -395,9 +396,11 @@ void* debug_reallocate(void* p, std::size_t old_size, std::size_t new_size,
     {
         // A cold thread's heap or cache and the moved block meet one limit.
         const CapSnapshot snapshot;
-        ScopeOverride scope{attrib_local(new_size),
-                            s->pool.load(std::memory_order_relaxed)};
-        moved = debug_allocate(new_size, align, site, true);
+        AttribCache* cache =
+            may_use_kept ? &attrib_local(new_size) : try_attrib_local();
+        if (cache == nullptr) return nullptr;
+        ScopeOverride scope{*cache, s->pool.load(std::memory_order_relaxed)};
+        moved = debug_allocate(new_size, align, site, may_use_kept);
     }
     if (moved == nullptr) return nullptr;
     std::memcpy(moved, p, std::min(old_size, new_size));

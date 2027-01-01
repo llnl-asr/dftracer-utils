@@ -230,6 +230,15 @@ TEST_SUITE("op_registry") {
             dftu_op_find("dftu.series.quantile"), c, qarg, &ok);
         CHECK(q.kind == DFTU_SCALAR_TAG_F64);
 
+        ok = 0;
+        OpArgs lower;
+        lower.f64(1, 0.5).i32(2, DFTU_INTERP_LOWER);
+        q = dftu_op_run_aggregate(dftu_op_find("dftu.series.quantile_interp"),
+                                  c, lower, &ok);
+        CHECK(ok == 1);
+        CHECK(q.kind == DFTU_SCALAR_TAG_F64);
+        CHECK(q.value.d == 2.0);
+
         OpArgs carg;
         carg.scalar(1, i64_scalar(2)).scalar(2, i64_scalar(3));
         dftu_series* clipped =

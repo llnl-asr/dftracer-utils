@@ -30,6 +30,8 @@ using namespace dftracer::utils::trace::views;
 namespace {
 
 constexpr int EVENTS = 6000;
+// Enough for more than one part of rows.
+constexpr int MANY_EVENTS = 10 * EVENTS;
 constexpr int RARE_EVERY = 100;
 constexpr std::size_t FATAL_ROOM = std::size_t{192} << 20;
 constexpr int CHILD_TIMEOUT_MS = 300000;
@@ -43,13 +45,14 @@ dstd::Path trace_path() {
 
 View open_view() { return View::from_file(trace_path(), {}); }
 
-// A trace, with its index unless @p should_index is false, read by
-// @p test_case in a new process.
-void check_in_child(dstd::StringView test_case, bool should_index = true) {
+// A trace of @p events, with its index unless @p should_index is false, read
+// by @p test_case in a new process.
+void check_in_child(dstd::StringView test_case, int events = EVENTS,
+                    bool should_index = true) {
     dftu_utils_test::TestEnvironment env;
     REQUIRE(env.is_valid());
     dstd::String text = "[\n";
-    for (int i = 0; i < EVENTS; ++i)
+    for (int i = 0; i < events; ++i)
         dstd::fmt_append<
             "{\"id\":{},\"name\":\"{}\",\"cat\":\"POSIX\","
             "\"pid\":1,\"tid\":1,\"ph\":\"X\",\"ts\":{},"
@@ -62,7 +65,7 @@ void check_in_child(dstd::StringView test_case, bool should_index = true) {
                                         .duql(R"(name == "rare")")
                                         .collect()
                                         .get())
-                    .num_rows() == EVENTS / RARE_EVERY);
+                    .num_rows() == events / RARE_EVERY);
     ::setenv(TRACE_ENV, trace.c_str(), 1);
     const auto child = fresh_process::run(test_case, CHILD_TIMEOUT_MS);
     ::unsetenv(TRACE_ENV);
@@ -88,10 +91,10 @@ TEST_SUITE("scarce memory") {
         const Scarce scarce;
         const auto rows = dftu_utils_test::ok(
             open_view().duql(R"(name == "rare")").collect().get());
-        CHECK(rows.num_rows() == EVENTS / RARE_EVERY);
+        CHECK(rows.num_rows() == MANY_EVENTS / RARE_EVERY);
     }
     TEST_CASE("a filter keeps the chunks whose counts need the fatal room") {
-        check_in_child("filtered rows with no fallible room");
+        check_in_child("filtered rows with no fallible room", MANY_EVENTS);
     }
 
     TEST_CASE("scanned rows with no fallible room" * doctest::skip()) {
@@ -99,10 +102,10 @@ TEST_SUITE("scarce memory") {
         const Scarce scarce;
         const auto rows = dftu_utils_test::ok(
             open_view().duql("args.ret >= 0").collect().get());
-        CHECK(rows.num_rows() == EVENTS);
+        CHECK(rows.num_rows() == MANY_EVENTS);
     }
     TEST_CASE("a scan reads every line in the fatal room") {
-        check_in_child("scanned rows with no fallible room");
+        check_in_child("scanned rows with no fallible room", MANY_EVENTS);
     }
 
     TEST_CASE("first query with no fallible room" * doctest::skip()) {
@@ -116,7 +119,7 @@ TEST_SUITE("scarce memory") {
                           rows.error().message());
     }
     TEST_CASE("a query that builds its index in no fallible room ends") {
-        check_in_child("first query with no fallible room", false);
+        check_in_child("first query with no fallible room", EVENTS, false);
     }
 
     TEST_CASE("counted events with no fallible room" * doctest::skip()) {

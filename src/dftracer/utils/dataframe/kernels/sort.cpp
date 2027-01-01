@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dataframe/internal/borrowed_inputs.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/decimal.h>
 #include <dftracer/utils/dataframe/internal/float16.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/string_reader.h>
+#include <dftracer/utils/dataframe/internal/value_ids.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/kernels/order.h>
 #include <dftracer/utils/dataframe/kernels/sort.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/algorithm.h>
+#include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/dstd/vector.h>
 #include <hwy/contrib/sort/vqsort.h>
 
 #include <algorithm>
@@ -18,6 +22,7 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <utility>
 
 namespace dftracer::utils::dataframe {
 
@@ -97,29 +102,40 @@ int cmp_row(const Series& v, std::int64_t a, std::int64_t b) {
     }
 }
 
-Series argsort_string(const Series& v, bool descending, bool nulls_last) {
+// The Int64 column of the `n` rows that `write(rows)` puts in order.
+template <class Write>
+dstd::Result<Series> order_column(std::int64_t n, Write&& write) {
+    DFTRACER_UTILS_TRY(
+        BufferView cells,
+        try_make_buffer(static_cast<std::size_t>(n) * sizeof(std::int64_t)));
+    DFTRACER_UTILS_TRY_VOID(
+        write(reinterpret_cast<std::int64_t*>(writable(cells))));
+    return flat_over(TypeId::Int64, std::move(cells), n);
+}
+
+dstd::Result<Series> argsort_string(const Series& v, bool descending,
+                                    bool nulls_last) {
     const dftu_series* h = v.handle();
     const std::int64_t n = v.length();
-    dstd::Vector<std::int64_t> idx(static_cast<std::size_t>(n));
-    dstd::Vector<std::int32_t> ranks;
+    IdVector ranks;
     std::int32_t nranks = 0;
-    if (string_ranks(h, ranks, nranks)) {
-        counting_order(ranks, nranks, descending, idx.data(), nulls_last);
-        return Series::flat_i64(idx.data(), n);
-    }
-    std::iota(idx.begin(), idx.end(), 0);
-    dstd::stable_sort(idx.begin(), idx.end(),
-                      [&](std::int64_t a, std::int64_t b) {
-                          dstd::StringView x, y;
-                          const bool va = str_at(h, a, x);
-                          const bool vb = str_at(h, b, y);
-                          if (!va || !vb) {
-                              if (!va && !vb) return false;
-                              return nulls_last ? va : vb;
-                          }
-                          return descending ? y < x : x < y;
-                      });
-    return Series::flat_i64(idx.data(), n);
+    DFTRACER_UTILS_TRY(const bool is_ranked, string_ranks(h, ranks, nranks));
+    return order_column(n, [&](std::int64_t* rows) {
+        if (is_ranked)
+            return counting_order(ranks, nranks, descending, rows, nulls_last);
+        std::iota(rows, rows + n, std::int64_t{0});
+        return dstd::try_stable_sort(rows, rows + n,
+                                     [&](std::int64_t a, std::int64_t b) {
+                                         dstd::StringView x, y;
+                                         const bool va = str_at(h, a, x);
+                                         const bool vb = str_at(h, b, y);
+                                         if (!va || !vb) {
+                                             if (!va && !vb) return false;
+                                             return nulls_last ? va : vb;
+                                         }
+                                         return descending ? y < x : x < y;
+                                     });
+    });
 }
 
 // The order of a sort: a float is ordered by compare_doubles (NaN greatest and
@@ -141,27 +157,31 @@ int cmp_sort_row(const Series& v, std::int64_t a, std::int64_t b) {
     }
 }
 
-Series argsort_scalar(const Series& v, bool descending, bool nulls_last) {
+dstd::Result<Series> argsort_scalar(const Series& v, bool descending,
+                                    bool nulls_last) {
     if (is_string_column(*v.handle()))
         return argsort_string(v, descending, nulls_last);
     const std::int64_t n = v.length();
-    dstd::Vector<std::int64_t> idx(static_cast<std::size_t>(n));
-    std::iota(idx.begin(), idx.end(), 0);
     const bool has_nulls = v.null_count() > 0;
-    dstd::stable_sort(idx.begin(), idx.end(),
-                      [&](std::int64_t a, std::int64_t b) {
-                          if (has_nulls) {
-                              bool na = v.is_null(a), nb = v.is_null(b);
-                              if (na || nb) {
-                                  if (na && nb) return false;
-                                  return nulls_last ? nb : na;
-                              }
-                          }
-                          int c = cmp_sort_row(v, a, b);
-                          return descending ? c > 0 : c < 0;
-                      });
-    return Series::flat_i64(idx.data(), n);
+    return order_column(n, [&](std::int64_t* rows) {
+        std::iota(rows, rows + n, std::int64_t{0});
+        return dstd::try_stable_sort(
+            rows, rows + n, [&](std::int64_t a, std::int64_t b) {
+                if (has_nulls) {
+                    bool na = v.is_null(a), nb = v.is_null(b);
+                    if (na || nb) {
+                        if (na && nb) return false;
+                        return nulls_last ? nb : na;
+                    }
+                }
+                int c = cmp_sort_row(v, a, b);
+                return descending ? c > 0 : c < 0;
+            });
+    });
 }
+
+// A sort of more rows than this splits the packed words into buckets first.
+constexpr std::int64_t BUCKET_SORT_ROWS = std::int64_t{1} << 20;
 
 // SIMD fast path. Map each value to an order-preserving unsigned key (signed
 // ints flip the sign bit; floats flip the sign bit, or all bits when negative),
@@ -189,8 +209,8 @@ std::uint64_t sortable_f64(double f) {
 }
 
 template <class At>
-Series index_column(std::int64_t n, At at) {
-    return Series{dftu_int64_column(n, at)};
+dstd::Result<Series> index_column(std::int64_t n, At at) {
+    return try_entry([&] { return dftu_int64_column(n, at); });
 }
 
 // The first k of `num` words in sorted order. Both degenerate ends are kept
@@ -212,44 +232,47 @@ void sort_first(P* p, std::size_t num, std::size_t k) {
 // k kept; the survivors are partially sorted once more. Never holds more
 // than the runs in flight plus the survivors.
 template <class P, class PackFn, class IndexFn>
-Series topk_packed(std::int64_t n, std::int64_t k, PackFn pack,
-                   IndexFn index_of) {
+dstd::Result<Series> topk_packed(std::int64_t n, std::int64_t k, PackFn pack,
+                                 IndexFn index_of) {
     constexpr std::int64_t RUN = std::int64_t{1} << 18;
-    const auto nruns = static_cast<std::size_t>((n + RUN - 1) / RUN);
-    dstd::Vector<dstd::Vector<P>> cand(nruns);
-    parallel_for(static_cast<std::int64_t>(nruns), 1,
-                 [&](std::int64_t c0, std::int64_t c1) {
-                     dstd::Vector<P> buf;
-                     for (std::int64_t c = c0; c < c1; ++c) {
-                         const std::int64_t lo = c * RUN;
-                         const std::int64_t hi = std::min(n, lo + RUN);
-                         buf.resize(static_cast<std::size_t>(hi - lo));
-                         for (std::int64_t i = lo; i < hi; ++i)
-                             buf[static_cast<std::size_t>(i - lo)] = pack(i);
-                         const auto take =
-                             static_cast<std::size_t>(std::min(k, hi - lo));
-                         sort_first(buf.data(), buf.size(), take);
-                         cand[static_cast<std::size_t>(c)].assign(
-                             buf.begin(),
-                             buf.begin() + static_cast<std::ptrdiff_t>(take));
-                     }
-                 });
-    dstd::Vector<P> merged;
-    merged.reserve(static_cast<std::size_t>(k) * nruns);
-    for (const dstd::Vector<P>& part : cand)
-        merged.insert(merged.end(), part.begin(), part.end());
-    const std::size_t kk = std::min(static_cast<std::size_t>(k), merged.size());
-    sort_first(merged.data(), merged.size(), kk);
-    return index_column(static_cast<std::int64_t>(kk), [&](std::int64_t i) {
-        return index_of(merged[static_cast<std::size_t>(i)]);
+    const std::int64_t runs = (n + RUN - 1) / RUN;
+    // Every run keeps `each` words but the last, which can be shorter.
+    const std::int64_t each = std::min(k, RUN);
+    const std::int64_t kept =
+        (runs - 1) * each + std::min(k, n - (runs - 1) * RUN);
+    DFTRACER_UTILS_TRY(auto first,
+                       Scratch<P>::try_make(static_cast<std::size_t>(kept)));
+    TaskRefusals refused;
+    parallel_for(runs, 1, [&](std::int64_t c0, std::int64_t c1) {
+        if (refused.is_set()) return;
+        auto made = Scratch<P>::try_make(
+            static_cast<std::size_t>(std::min(RUN, n - c0 * RUN)));
+        if (!made) return refused.keep(made.error());
+        P* const buf = made->data();
+        for (std::int64_t c = c0; c < c1; ++c) {
+            const std::int64_t lo = c * RUN;
+            const std::int64_t rows = std::min(RUN, n - lo);
+            for (std::int64_t i = 0; i < rows; ++i) buf[i] = pack(lo + i);
+            const std::int64_t take = std::min(k, rows);
+            sort_first(buf, static_cast<std::size_t>(rows),
+                       static_cast<std::size_t>(take));
+            std::copy_n(buf, take, first.data() + c * each);
+        }
+    });
+    DFTRACER_UTILS_TRY_VOID(refused.result());
+    const std::int64_t want = std::min(k, kept);
+    sort_first(first.data(), first.size(), static_cast<std::size_t>(want));
+    return index_column(want, [&](std::int64_t i) {
+        return index_of(first[static_cast<std::size_t>(i)]);
     });
 }
 
 // Pack 32-bit keys with the index into uint64 and (partial-)sort. `k < 0` sorts
 // fully; otherwise only the first k indices are produced.
 template <class KeyFn>
-Series argsort_pack32(std::int64_t n, bool descending, std::int64_t k,
-                      const std::int64_t* rows, KeyFn key_of) {
+dstd::Result<Series> argsort_pack32(std::int64_t n, bool descending,
+                                    std::int64_t k, const std::int64_t* rows,
+                                    KeyFn key_of) {
     auto pack = [&](std::int64_t j) {
         const std::int64_t i = rows ? rows[j] : j;
         std::uint32_t key = key_of(i);
@@ -261,7 +284,8 @@ Series argsort_pack32(std::int64_t n, bool descending, std::int64_t k,
         return topk_packed<std::uint64_t>(n, k, pack, [](std::uint64_t p) {
             return static_cast<std::int64_t>(static_cast<std::uint32_t>(p));
         });
-    Scratch<std::uint64_t> packed(static_cast<std::size_t>(n));
+    DFTRACER_UTILS_TRY(auto packed, Scratch<std::uint64_t>::try_make(
+                                        static_cast<std::size_t>(n)));
     parallel_for(n, FILL_GRAIN, [&](std::int64_t b, std::int64_t e) {
         for (std::int64_t i = b; i < e; ++i)
             packed[static_cast<std::size_t>(i)] = pack(i);
@@ -269,7 +293,7 @@ Series argsort_pack32(std::int64_t n, bool descending, std::int64_t k,
     // The key is the high 32 bits.
     Scratch<std::uint64_t> sorted;
     const bool done =
-        n > (std::int64_t{1} << 20) && parallel_backend_installed() &&
+        n > BUCKET_SORT_ROWS && parallel_backend_installed() &&
         bucket_packed_sort(
             packed.data(), static_cast<std::size_t>(n), std::size_t{1} << 10,
             [](std::uint64_t x) { return x >> 32; }, sorted);
@@ -289,8 +313,9 @@ Series argsort_pack32(std::int64_t n, bool descending, std::int64_t k,
 
 // Pack 64-bit keys with the index into uint128 (hi = key, lo = index).
 template <class KeyFn>
-Series argsort_pack64(std::int64_t n, bool descending, std::int64_t k,
-                      const std::int64_t* rows, KeyFn key_of) {
+dstd::Result<Series> argsort_pack64(std::int64_t n, bool descending,
+                                    std::int64_t k, const std::int64_t* rows,
+                                    KeyFn key_of) {
     auto pack = [&](std::int64_t j) {
         const std::int64_t i = rows ? rows[j] : j;
         std::uint64_t key = key_of(i);
@@ -305,7 +330,8 @@ Series argsort_pack64(std::int64_t n, bool descending, std::int64_t k,
             n, k, pack, [](const hwy::uint128_t& p) {
                 return static_cast<std::int64_t>(p.lo);
             });
-    Scratch<hwy::uint128_t> packed(static_cast<std::size_t>(n));
+    DFTRACER_UTILS_TRY(auto packed, Scratch<hwy::uint128_t>::try_make(
+                                        static_cast<std::size_t>(n)));
     parallel_for(n, FILL_GRAIN, [&](std::int64_t b, std::int64_t e) {
         for (std::int64_t i = b; i < e; ++i)
             packed[static_cast<std::size_t>(i)] = pack(i);
@@ -313,7 +339,7 @@ Series argsort_pack64(std::int64_t n, bool descending, std::int64_t k,
     // The key is `hi`.
     Scratch<hwy::uint128_t> sorted;
     const bool done =
-        n > (std::int64_t{1} << 20) && parallel_backend_installed() &&
+        n > BUCKET_SORT_ROWS && parallel_backend_installed() &&
         bucket_packed_sort(
             packed.data(), static_cast<std::size_t>(n), std::size_t{1} << 10,
             [](const hwy::uint128_t& x) { return x.hi; }, sorted);
@@ -337,8 +363,9 @@ Series argsort_pack64(std::int64_t n, bool descending, std::int64_t k,
 // An invalid Series when the type is not eligible (variable-width, nested, or
 // too many rows to pack). `k` is passed through: `k < 0` = full sort, else a
 // partial sort of the first k.
-Series argsort_keys(const Series& v, bool descending, std::int64_t k,
-                    std::int64_t m, const std::int64_t* rows) {
+dstd::Result<Series> argsort_keys(const Series& v, bool descending,
+                                  std::int64_t k, std::int64_t m,
+                                  const std::int64_t* rows) {
     const std::int64_t n = v.length();
     const bool wide_index = n > std::numeric_limits<std::uint32_t>::max();
 
@@ -412,8 +439,8 @@ Series argsort_keys(const Series& v, bool descending, std::int64_t k,
 // eligible. Rows with no value are left out of the sort and put first or last
 // in their own order, as the scalar path orders them (a stable sort). `k` is
 // as for argsort_keys; a partial sort only asks for `nulls_last`.
-Series argsort_simd(const Series& v, bool descending, std::int64_t k,
-                    bool nulls_last) {
+dstd::Result<Series> argsort_simd(const Series& v, bool descending,
+                                  std::int64_t k, bool nulls_last) {
     const std::int64_t n = v.length();
     if (v.null_count() == 0) return argsort_keys(v, descending, k, n, nullptr);
     // Only a flat column of numbers keeps its nulls in a bitmap of its own.
@@ -421,31 +448,32 @@ Series argsort_simd(const Series& v, bool descending, std::int64_t k,
         !v.handle()->validity.block())
         return Series{};
     const std::uint8_t* valid_bits = v.handle()->validity.data();
-    dstd::Vector<std::int64_t> valid;
-    dstd::Vector<std::int64_t> nulls;
-    valid.reserve(static_cast<std::size_t>(n - v.null_count()));
-    nulls.reserve(static_cast<std::size_t>(v.null_count()));
+    RowVector valid;
+    RowVector nulls;
+    DFTRACER_UTILS_TRY_VOID(
+        valid.try_reserve(static_cast<std::size_t>(n - v.null_count())));
+    DFTRACER_UTILS_TRY_VOID(
+        nulls.try_reserve(static_cast<std::size_t>(v.null_count())));
     for (std::int64_t i = 0; i < n; ++i)
         ((valid_bits[i >> 3] >> (i & 7)) & 1 ? valid : nulls).push_back(i);
-    Series part =
+    DFTRACER_UTILS_TRY(
+        Series part,
         argsort_keys(v, descending, k, static_cast<std::int64_t>(valid.size()),
-                     valid.data());
+                     valid.data()));
     if (!part.valid()) return part;
     const std::int64_t want = k < 0 ? n : std::min(k, n);
     const std::int64_t have = part.length();
     const std::int64_t* sorted = part.data<std::int64_t>();
-    dstd::Vector<std::int64_t> out(static_cast<std::size_t>(want));
-    std::int64_t* o = out.data();
     const std::int64_t first_nulls =
         nulls_last ? 0
                    : std::min(want, static_cast<std::int64_t>(nulls.size()));
-    std::copy_n(nulls.data(), first_nulls, o);
-    o += first_nulls;
     const std::int64_t mid = std::min(want - first_nulls, have);
-    std::copy_n(sorted, mid, o);
-    o += mid;
-    std::copy_n(nulls.data(), want - first_nulls - mid, o);
-    return Series::flat_i64(out.data(), want);
+    return order_column(want, [&](std::int64_t* o) {
+        o = std::copy_n(nulls.data(), first_nulls, o);
+        o = std::copy_n(sorted, mid, o);
+        std::copy_n(nulls.data(), want - first_nulls - mid, o);
+        return dstd::Result<void>{};
+    });
 }
 
 // A chunked column, and a selection, view or constant of numbers, is read
@@ -462,44 +490,61 @@ int compare_rows(const Series& v, std::int64_t a, std::int64_t b) {
     return cmp_sort_row(v, a, b);
 }
 
-Series argsort(const Series& v, bool descending, bool nulls_last) {
-    if (needs_flat(v)) return argsort(v.materialize(), descending, nulls_last);
+dstd::Result<Series> try_argsort(const Series& v, bool descending,
+                                 bool nulls_last) {
+    if (needs_flat(v)) {
+        DFTRACER_UTILS_TRY(const Series flat, try_materialize(*v.handle()));
+        if (!flat.valid()) return Series{};
+        return try_argsort(flat, descending, nulls_last);
+    }
     if (refuse_nested_value("argsort", v.type())) return Series{};
-    Series simd = argsort_simd(v, descending, -1, nulls_last);
+    DFTRACER_UTILS_TRY(Series simd,
+                       argsort_simd(v, descending, -1, nulls_last));
     if (simd.valid()) return simd;
     return argsort_scalar(v, descending, nulls_last);
 }
 
-Series topk_indices(const Series& v, std::int64_t k, bool largest) {
-    if (needs_flat(v)) return topk_indices(v.materialize(), k, largest);
+Series argsort(const Series& v, bool descending, bool nulls_last) {
+    return or_end([&] { return try_argsort(v, descending, nulls_last); });
+}
+
+dstd::Result<Series> try_topk_indices(const Series& v, std::int64_t k,
+                                      bool largest) {
+    if (needs_flat(v)) {
+        DFTRACER_UTILS_TRY(const Series flat, try_materialize(*v.handle()));
+        if (!flat.valid()) return Series{};
+        return try_topk_indices(flat, k, largest);
+    }
     if (refuse_nested_value("top_k", v.type())) return Series{};
     const std::int64_t n = v.length();
     k = k < 0 ? 0 : (k > n ? n : k);
     // largest -> descending key order; the first k are the k largest.
-    Series simd = argsort_simd(v, largest, k, true);
+    DFTRACER_UTILS_TRY(Series simd, argsort_simd(v, largest, k, true));
     if (simd.valid()) return simd;
-    Series full = argsort_scalar(v, largest, true);  // strings / nulls / nested
-    const std::int64_t* idx = full.data<std::int64_t>();
-    dstd::Vector<std::int64_t> head(idx, idx + k);
-    return Series::flat_i64(head.data(), k);
+    // strings / nulls / nested
+    DFTRACER_UTILS_TRY(const Series full, argsort_scalar(v, largest, true));
+    DFTRACER_UTILS_TRY(
+        BufferView head,
+        try_copy_buffer(full.data<std::int64_t>(),
+                        static_cast<std::size_t>(k) * sizeof(std::int64_t)));
+    return flat_over(TypeId::Int64, std::move(head), k);
 }
 
 }  // namespace dftracer::utils::dataframe
 
 dftu_series* dftu_series_argsort(const dftu_series* v,
                                  std::int32_t descending) {
+    const dftracer::utils::dataframe::EntryName entry_name("argsort");
     return dftu_series_argsort_nulls(v, descending, 1);
 }
 dftu_series* dftu_series_argsort_nulls(const dftu_series* v,
                                        std::int32_t descending,
                                        std::int32_t nulls_last) {
+    const dftracer::utils::dataframe::EntryName entry_name("argsort");
     if (!v) return nullptr;
     if (!dftracer::utils::dataframe::is_string_column(*v))
         DFTU_FLAT_INPUT(v, dftu_series_argsort_nulls, descending, nulls_last);
-    dftracer::utils::dataframe::Series col{const_cast<dftu_series*>(v)};
-    dftracer::utils::dataframe::Series out =
-        dftracer::utils::dataframe::argsort(col, descending != 0,
-                                            nulls_last != 0);
-    col.release();  // do not free the borrowed input
-    return out.release();
+    return dftracer::utils::dataframe::on_borrowed(
+        v, dftracer::utils::dataframe::try_argsort, descending != 0,
+        nulls_last != 0);
 }

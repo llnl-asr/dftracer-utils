@@ -3,7 +3,9 @@
 #define DFTRACER_UTILS_DATAFRAME_KERNELS_STATS_H
 
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
+#include <dftracer/utils/dstd/string.h>
 
 #include <cstdint>
 
@@ -48,7 +50,7 @@ double quantile(const Series& v, double q, Interpolation interp,
 /// [0, 1]. @p may_have_nan false skips the scan for a NaN: the caller knows
 /// the values came from an integer column. The merged state of the exact
 /// quantile aggregate finishes through this.
-double quantile_of(dstd::Vector<double>& values, double q, Interpolation interp,
+double quantile_of(dstd::Span<double> values, double q, Interpolation interp,
                    bool may_have_nan = true,
                    QuantileForm form = QuantileForm::Numpy);
 
@@ -63,67 +65,76 @@ double median(const Series& v);
 
 /// Number of distinct non-null values.
 std::int64_t nunique(const Series& v);
+/// @ref nunique that gives an OutOfMemory error when there is no room for it.
+dstd::Result<std::int64_t> try_nunique(const Series& v);
 
 /// The distinct values, a null kept once. In first-occurrence order when
 /// `maintain_order`, otherwise ascending with the null first.
 Series unique(const Series& v, bool maintain_order = false);
+/// @ref unique that gives an OutOfMemory error when there is no room for it.
+dstd::Result<Series> try_unique(const Series& v, bool maintain_order = false);
 
 /// Rank of each row (ascending unless `descending`) as a Float64 column; ties
 /// resolve per `method` (see RankMethod in types.h). A null row has a null
 /// rank. With `pct`, each rank is divided by the count of non-null values (by
 /// the number of distinct values for RankMethod::Dense, as pandas does), so the
 /// ranks lie in (0, 1].
-Series rank(const Series& v, RankMethod method = RankMethod::Average,
-            bool descending = false, bool pct = false);
+dstd::Result<Series> rank(const Series& v,
+                          RankMethod method = RankMethod::Average,
+                          bool descending = false, bool pct = false);
 
 /// Rolling reduction over each row's `window` trailing values; the first
 /// window-1 rows are null. `op` selects the reduction (see RollingOp in
 /// types.h). A sum of an integer column is Int64 or Uint64, an invalid Series
 /// when it leaves that type; its min and max keep the column's type. Every
 /// other answer is Float64.
-Series rolling(const Series& v, std::int64_t window, RollingOp op);
+dstd::Result<Series> rolling(const Series& v, std::int64_t window,
+                             RollingOp op);
 
 /// Rolling sample variance / standard deviation over each row's `window`
 /// trailing values, as a Float64 column; the first window-1 rows are null. A
 /// window of fewer than 2 values yields 0.
-Series rolling_var(const Series& v, std::int64_t window);
-Series rolling_std(const Series& v, std::int64_t window);
+dstd::Result<Series> rolling_var(const Series& v, std::int64_t window);
+dstd::Result<Series> rolling_std(const Series& v, std::int64_t window);
 
 /// Rolling median / quantile (`q` in [0, 1], linear interpolation) over each
 /// row's `window` trailing values, as a Float64 column; the first window-1 rows
 /// are null.
-Series rolling_median(const Series& v, std::int64_t window);
-Series rolling_quantile(const Series& v, std::int64_t window, double q);
+dstd::Result<Series> rolling_median(const Series& v, std::int64_t window);
+dstd::Result<Series> rolling_quantile(const Series& v, std::int64_t window,
+                                      double q);
 
 /// Exponentially weighted mean with smoothing `alpha` in (0, 1]
 /// (y[0]=x[0], y[i]=alpha*x[i]+(1-alpha)*y[i-1]), as a Float64 column. A
 /// sequential scan.
-Series ewm_mean(const Series& v, double alpha);
+dstd::Result<Series> ewm_mean(const Series& v, double alpha);
 
 /// Exponentially weighted sample standard deviation with smoothing `alpha` in
 /// (0, 1] (reliability-weight debiased), as a Float64 column; row 0 (variance
 /// undefined) is null. A sequential scan.
-Series ewm_std(const Series& v, double alpha);
+dstd::Result<Series> ewm_std(const Series& v, double alpha);
 
 /// Bin each value into the half-open intervals defined by the ascending numeric
 /// `breaks`: bin index = count of breaks <= x, in 0..breaks.length(). Int32
 /// column; a null input row yields a null bin.
-Series cut(const Series& v, const Series& breaks, std::int32_t flags = 0);
+dstd::Result<Series> cut(const Series& v, const Series& breaks,
+                         std::int32_t flags = 0);
 
 /// Like `cut`, but the edges are the `q`-quantiles of the column (q buckets,
 /// q-1 interior edges), so bins are 0..q-1. Int32 column; a null input row
 /// yields a null bin.
-Series qcut(const Series& v, std::int32_t q);
+dstd::Result<Series> qcut(const Series& v, std::int32_t q);
 
 /// For each element of `values`, the lower-bound insertion index into THIS
 /// (assumed sorted ascending) column that keeps it sorted. Int64 column of
 /// length values.length().
-Series search_sorted(const Series& v, const Series& values, bool right = false);
+dstd::Result<Series> search_sorted(const Series& v, const Series& values,
+                                   bool right = false);
 
 /// Linearly interpolate null interior values between their nearest non-null
 /// neighbors (by row index); leading and trailing nulls stay null. Float64
 /// column.
-Series interpolate(const Series& v);
+dstd::Result<Series> interpolate(const Series& v);
 
 }  // namespace dftracer::utils::dataframe
 

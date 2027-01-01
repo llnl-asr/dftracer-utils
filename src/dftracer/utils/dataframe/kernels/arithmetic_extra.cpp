@@ -5,6 +5,8 @@
 #include <dftracer/utils/dataframe/internal/float16.h>
 #include <dftracer/utils/dataframe/internal/float_divmod.h>
 #include <dftracer/utils/dataframe/internal/numpy_types.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/kernels/kernels.h>
 #include <dftracer/utils/dataframe/kernels/nan_rows.h>
 #include <dftracer/utils/dataframe/parallel.h>
@@ -35,14 +37,10 @@ enum class ExtraOp { FloorDiv, Mod, Pow };
 // arrays give, or numpy's inf or NaN. A float remainder by zero is always null.
 enum class ZeroDivisor { Null, Zero, Ieee };
 
-dftu_series* alloc_flat(TypeId type, std::int64_t n) {
-    auto* out = new dftu_series();
-    out->type = type;
-    out->encoding = Encoding::Flat;
-    out->length = n;
-    out->null_count = 0;
-    out->data = new_buffer(buffer_bytes(type, n));
-    return out;
+dstd::Result<Series> try_alloc_flat(TypeId type, std::int64_t n) {
+    DFTRACER_UTILS_TRY(BufferView cells,
+                       try_make_buffer(buffer_bytes(type, n)));
+    return flat_over(type, std::move(cells), n);
 }
 
 // The Int64 minimum over -1 wraps to itself as numpy's does; C++ leaves it
@@ -94,15 +92,12 @@ TypeId loop_type(TypeId result) {
     return result == TypeId::Float64 ? TypeId::Float64 : TypeId::Float32;
 }
 
-dftu_series* to(const dftu_series* v, TypeId t) {
-    if (v->type == t && v->encoding == Encoding::Flat)
-        return dftu_series_share(v);
-    dftu_series* flat = dftu_series_materialize(v);
-    if (!flat) return nullptr;
-    if (flat->type == t) return flat;
-    dftu_series* out = dftu_series_cast(flat, static_cast<dftu_dtype>(t));
-    dftu_series_free(flat);
-    return out;
+// Invalid when `v` has no cast to `t`.
+dstd::Result<Series> to(const dftu_series& v, TypeId t) {
+    DFTRACER_UTILS_TRY(Series flat, try_materialize(v));
+    if (!flat.valid() || flat.type() == t) return flat;
+    return try_entry(dftu_series_cast, flat.handle(),
+                     static_cast<dftu_dtype>(t));
 }
 
 // `x OP y`, false for a null.
@@ -157,12 +152,13 @@ struct OneValue {
 // (chunks are byte aligned, so no two write one byte) and dropped again when
 // nothing is null. Without MAY_NULL no row may be null.
 template <class T, ExtraOp OP, bool MAY_NULL, class A, class B>
-void run_extra(dftu_series& out, A a, B b, ZeroDivisor zero) {
+dstd::Result<void> run_extra(dftu_series& out, A a, B b, ZeroDivisor zero) {
     const std::int64_t n = out.length;
     auto* po = reinterpret_cast<T*>(writable(out.data));
     std::uint8_t* valid = nullptr;
     if constexpr (MAY_NULL) {
-        out.validity = new_buffer(buffer_bytes(TypeId::Bool, n));
+        DFTRACER_UTILS_TRY(out.validity,
+                           try_make_buffer(buffer_bytes(TypeId::Bool, n)));
         std::memset(writable(out.validity), 0xff, out.validity.size());
         valid = writable(out.validity);
     }
@@ -190,16 +186,15 @@ void run_extra(dftu_series& out, A a, B b, ZeroDivisor zero) {
         [](std::int64_t x, std::int64_t y) { return x + y; });
     out.null_count = nulls;
     if (nulls == 0) out.validity = {};
+    return {};
 }
 
 template <class T, class A, class B>
-void run_extra_op(dftu_series& out, A a, B b, ExtraOp op, ZeroDivisor zero,
-                  bool may_null) {
+dstd::Result<void> run_extra_op(dftu_series& out, A a, B b, ExtraOp op,
+                                ZeroDivisor zero, bool may_null) {
     const auto run = [&]<ExtraOp OP>() {
-        if (may_null)
-            run_extra<T, OP, true>(out, a, b, zero);
-        else
-            run_extra<T, OP, false>(out, a, b, zero);
+        return may_null ? run_extra<T, OP, true>(out, a, b, zero)
+                        : run_extra<T, OP, false>(out, a, b, zero);
     };
     switch (op) {
         case ExtraOp::FloorDiv:
@@ -209,71 +204,61 @@ void run_extra_op(dftu_series& out, A a, B b, ExtraOp op, ZeroDivisor zero,
         case ExtraOp::Pow:
             return run.template operator()<ExtraOp::Pow>();
     }
+    return {};
 }
 
 // `fn(T{})` for the cell type of the loop type `t`.
 template <class Fn>
-void with_loop_type(TypeId t, Fn fn) {
-    if (t == TypeId::Int64)
-        fn(std::int64_t{});
-    else if (t == TypeId::Uint64)
-        fn(std::uint64_t{});
-    else if (t == TypeId::Float64)
-        fn(double{});
-    else
-        fn(float{});
+dstd::Result<void> with_loop_type(TypeId t, Fn fn) {
+    return t == TypeId::Int64     ? fn(std::int64_t{})
+           : t == TypeId::Uint64  ? fn(std::uint64_t{})
+           : t == TypeId::Float64 ? fn(double{})
+                                  : fn(float{});
 }
 
-// `out`, computed in a loop type, as `result`; frees `out`.
-dftu_series* as_result(dftu_series* out, TypeId result) {
-    if (!out || out->type == result) return out;
-    dftu_series* cast = dftu_series_cast(out, static_cast<dftu_dtype>(result));
-    dftu_series_free(out);
-    return cast;
+dstd::Result<Series> as_result(Series out, TypeId result) {
+    if (out.type() == result) return out;
+    return try_entry(dftu_series_cast, out.handle(),
+                     static_cast<dftu_dtype>(result));
 }
 
-dftu_series* extra_binop(const dftu_series* a, const dftu_series* b, ExtraOp op,
-                         ZeroDivisor zero) {
-    if (!a || !b || a->length != b->length) return nullptr;
+dstd::Result<Series> extra_binop(const dftu_series* a, const dftu_series* b,
+                                 ExtraOp op, ZeroDivisor zero) {
+    if (!a || !b || a->length != b->length) return Series{};
     const auto operand = [](TypeId t) {
         return is_arithmetic_type(t) || t == TypeId::Bool;
     };
-    if (!operand(a->type) || !operand(b->type)) return nullptr;
+    if (!operand(a->type) || !operand(b->type)) return Series{};
     TypeId result = numpy_result_type(a->type, b->type);
     if (result == TypeId::Bool) result = TypeId::Int8;
     const TypeId t = loop_type(result);
-    dftu_series* fa = to(a, t);
-    dftu_series* fb = to(b, t);
-    dftu_series* out = nullptr;
-    if (fa && fb) {
-        // Two integers that meet as Float64 are still null by a zero.
-        if (is_float_id(a->type) || is_float_id(b->type))
-            zero = ZeroDivisor::Ieee;
-        out = alloc_flat(t, fa->length);
-        // A divisor column may hold a zero anywhere, so the bitmap is always
-        // needed here (pow over Int64 may overflow too).
-        with_loop_type(t, [&](auto tag) {
-            using T = decltype(tag);
-            run_extra_op<T>(*out, ColumnCells<T>(*fa), ColumnCells<T>(*fb), op,
-                            zero, true);
-        });
-    }
-    if (fa) dftu_series_free(fa);
-    if (fb) dftu_series_free(fb);
-    return as_result(out, result);
+    DFTRACER_UTILS_TRY(const Series fa, to(*a, t));
+    DFTRACER_UTILS_TRY(const Series fb, to(*b, t));
+    if (!fa.valid() || !fb.valid()) return Series{};
+    // Two integers that meet as Float64 are still null by a zero.
+    if (is_float_id(a->type) || is_float_id(b->type)) zero = ZeroDivisor::Ieee;
+    DFTRACER_UTILS_TRY(Series out, try_alloc_flat(t, fa.length()));
+    // A divisor column may hold a zero anywhere, so the bitmap is always needed
+    // here (pow over Int64 may overflow too).
+    DFTRACER_UTILS_TRY_VOID(with_loop_type(t, [&](auto tag) {
+        using T = decltype(tag);
+        return run_extra_op<T>(*out.handle(), ColumnCells<T>(*fa.handle()),
+                               ColumnCells<T>(*fb.handle()), op, zero, true);
+    }));
+    return as_result(std::move(out), result);
 }
 
 // The scalar forms, with numpy's weak-scalar rule: an int keeps the column's
 // type (Int64 for Bool), a float keeps a float column and makes any other
 // Float64. The divisor is a constant, so the loop needs no broadcast column
 // and, with a non-zero divisor over a column without nulls, no bitmap.
-dftu_series* extra_scalar(const dftu_series* a, dftu_scalar s, ExtraOp op,
-                          ZeroDivisor zero, bool reverse) {
+dstd::Result<Series> extra_scalar(const dftu_series* a, dftu_scalar s,
+                                  ExtraOp op, ZeroDivisor zero, bool reverse) {
     if (!a || !(is_arithmetic_type(a->type) || a->type == TypeId::Bool))
-        return nullptr;
+        return Series{};
     if (s.kind != DFTU_SCALAR_TAG_F64 && s.kind != DFTU_SCALAR_TAG_I64 &&
         s.kind != DFTU_SCALAR_TAG_U64)
-        return nullptr;
+        return Series{};
     const TypeId col = numpy_result_type(a->type, a->type);
     const TypeId result = s.kind == DFTU_SCALAR_TAG_F64
                               ? (is_float_id(col) ? col : TypeId::Float64)
@@ -291,12 +276,12 @@ dftu_series* extra_scalar(const dftu_series* a, dftu_scalar s, ExtraOp op,
     const std::int64_t i64 = s.kind == DFTU_SCALAR_TAG_U64
                                  ? static_cast<std::int64_t>(s.value.u)
                                  : s.value.i;
-    dftu_series* fa = to(a, t);
-    if (!fa) return nullptr;
-    dftu_series* out = alloc_flat(t, a->length);
+    DFTRACER_UTILS_TRY(const Series fa, to(*a, t));
+    if (!fa.valid()) return Series{};
+    DFTRACER_UTILS_TRY(Series out, try_alloc_flat(t, a->length));
     if (is_float_id(result)) zero = ZeroDivisor::Ieee;
-    const bool has_nulls = static_cast<bool>(fa->validity.block());
-    with_loop_type(t, [&](auto tag) {
+    const bool has_nulls = static_cast<bool>(fa.handle()->validity.block());
+    DFTRACER_UTILS_TRY_VOID(with_loop_type(t, [&](auto tag) {
         using T = decltype(tag);
         T y{};
         if constexpr (std::is_same_v<T, std::int64_t>)
@@ -305,66 +290,74 @@ dftu_series* extra_scalar(const dftu_series* a, dftu_scalar s, ExtraOp op,
             y = u;
         else
             y = static_cast<T>(d);
-        const ColumnCells<T> column(*fa);
+        const ColumnCells<T> column(*fa.handle());
         if (reverse)
-            return run_extra_op<T>(*out, OneValue<T>{y}, column, op, zero,
-                                   true);
+            return run_extra_op<T>(*out.handle(), OneValue<T>{y}, column, op,
+                                   zero, true);
         const bool may_null =
             has_nulls ||
             (op == ExtraOp::Pow
                  ? std::is_same_v<T, std::int64_t>
                  : y == T{0} && (std::is_integral_v<T> || op == ExtraOp::Mod));
-        run_extra_op<T>(*out, column, OneValue<T>{y}, op, zero, may_null);
-    });
-    dftu_series_free(fa);
-    return as_result(out, result);
+        return run_extra_op<T>(*out.handle(), column, OneValue<T>{y}, op, zero,
+                               may_null);
+    }));
+    return as_result(std::move(out), result);
 }
 
 // The row each position takes its value from under a forward (or backward)
 // fill: itself when it is not null, else the nearest such row before (after)
 // it, itself again when there is none. A NaN is a value.
-dftu_series* fill_along(const dftu_series* in, bool forward) {
-    if (!in) return nullptr;
+dstd::Result<Series> fill_along(const dftu_series* in, bool forward) {
+    if (!in) return Series{};
     const std::int64_t n = in->length;
-    using namespace dftracer::utils::dataframe;
-    if (cell_null_count(*in) == 0) return dftu_series_share(in);
-    dstd::Vector<std::int64_t> idx(static_cast<std::size_t>(n), -1);
+    if (cell_null_count(*in) == 0) return Series{dftu_series_share(in)};
+    DFTRACER_UTILS_TRY(
+        auto idx, Scratch<std::int64_t>::try_make(static_cast<std::size_t>(n)));
     std::int64_t last = -1;
     for (std::int64_t k = 0; k < n; ++k) {
         const std::int64_t i = forward ? k : n - 1 - k;
         if (!cell_is_null(in, i)) last = i;
         idx[static_cast<std::size_t>(i)] = last < 0 ? i : last;
     }
-    return dftu_series_take(in, idx.data(), n);
+    return try_take(*in, {idx.data(), idx.size()});
 }
 
 }  // namespace
 
-Series ffill(const Series& v) { return Series{dftu_series_ffill(v.handle())}; }
-Series bfill(const Series& v) { return Series{dftu_series_bfill(v.handle())}; }
+Series ffill(const Series& v) {
+    return Series{entry(dftu_series_ffill, v.handle())};
+}
+Series bfill(const Series& v) {
+    return Series{entry(dftu_series_bfill, v.handle())};
+}
 
 }  // namespace dftracer::utils::dataframe
 
-#define DFTRACER_UTILS_EXTRA_COLUMN_ENTRY(name, op, zero)            \
-    dftu_series* dftu_series_##name(const dftu_series* a,            \
-                                    const dftu_series* b) {          \
-        DFTU_FLAT_OPERAND(a, flat_a, dftu_series_##name(flat_a, b)); \
-        DFTU_FLAT_OPERAND(b, flat_b, dftu_series_##name(a, flat_b)); \
-        return dftracer::utils::dataframe::extra_binop(              \
-            a, b, dftracer::utils::dataframe::ExtraOp::op,           \
-            dftracer::utils::dataframe::ZeroDivisor::zero);          \
+#define DFTRACER_UTILS_EXTRA_COLUMN_ENTRY(name, op, zero)              \
+    dftu_series* dftu_series_##name(const dftu_series* a,              \
+                                    const dftu_series* b) {            \
+        const dftracer::utils::dataframe::EntryName entry_name(#name); \
+        DFTU_FLAT_OPERAND(a, flat_a, dftu_series_##name(flat_a, b));   \
+        DFTU_FLAT_OPERAND(b, flat_b, dftu_series_##name(a, flat_b));   \
+        return dftracer::utils::dataframe::or_null(                    \
+            dftracer::utils::dataframe::extra_binop(                   \
+                a, b, dftracer::utils::dataframe::ExtraOp::op,         \
+                dftracer::utils::dataframe::ZeroDivisor::zero));       \
     }
-#define DFTRACER_UTILS_EXTRA_SCALAR_ENTRY(name, op, zero)                   \
-    dftu_series* dftu_series_##name##_scalar(                               \
-        const dftu_series* a, dftu_scalar s, std::int32_t reverse) {        \
-        DFTU_PER_CHUNK(a, dftu_series_##name##_scalar, s, reverse);         \
-        DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_##name##_scalar, s,      \
-                                    reverse);                               \
-        DFTU_FLAT_OPERAND(a, flat_a,                                        \
-                          dftu_series_##name##_scalar(flat_a, s, reverse)); \
-        return dftracer::utils::dataframe::extra_scalar(                    \
-            a, s, dftracer::utils::dataframe::ExtraOp::op,                  \
-            dftracer::utils::dataframe::ZeroDivisor::zero, reverse != 0);   \
+#define DFTRACER_UTILS_EXTRA_SCALAR_ENTRY(name, op, zero)                      \
+    dftu_series* dftu_series_##name##_scalar(                                  \
+        const dftu_series* a, dftu_scalar s, std::int32_t reverse) {           \
+        const dftracer::utils::dataframe::EntryName entry_name(#name);         \
+        DFTU_PER_CHUNK(a, dftu_series_##name##_scalar, s, reverse);            \
+        DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_##name##_scalar, s,         \
+                                    reverse);                                  \
+        DFTU_FLAT_OPERAND(a, flat_a,                                           \
+                          dftu_series_##name##_scalar(flat_a, s, reverse));    \
+        return dftracer::utils::dataframe::or_null(                            \
+            dftracer::utils::dataframe::extra_scalar(                          \
+                a, s, dftracer::utils::dataframe::ExtraOp::op,                 \
+                dftracer::utils::dataframe::ZeroDivisor::zero, reverse != 0)); \
     }
 
 DFTRACER_UTILS_EXTRA_COLUMN_ENTRY(floordiv, FloorDiv, Null)
@@ -382,8 +375,12 @@ DFTRACER_UTILS_EXTRA_SCALAR_ENTRY(mod_or_zero, Mod, Zero)
 #undef DFTRACER_UTILS_EXTRA_SCALAR_ENTRY
 
 dftu_series* dftu_series_ffill(const dftu_series* v) {
-    return dftracer::utils::dataframe::fill_along(v, true);
+    const dftracer::utils::dataframe::EntryName entry_name("ffill");
+    return dftracer::utils::dataframe::or_null(
+        dftracer::utils::dataframe::fill_along(v, true));
 }
 dftu_series* dftu_series_bfill(const dftu_series* v) {
-    return dftracer::utils::dataframe::fill_along(v, false);
+    const dftracer::utils::dataframe::EntryName entry_name("bfill");
+    return dftracer::utils::dataframe::or_null(
+        dftracer::utils::dataframe::fill_along(v, false));
 }

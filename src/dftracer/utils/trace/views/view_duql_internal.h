@@ -315,7 +315,7 @@ dstd::Result<dstd::Optional<dataframe::LazyFrame>> name_past_steps(
     const dataframe::LazyFrame& lf, dstd::Span<const dstd::String> asked);
 
 // `f` with the columns `in` names, in order; one its rows lack is null.
-dataframe::DataFrame aligned(
+dstd::Result<dataframe::DataFrame> aligned(
     dataframe::DataFrame f,
     dstd::Span<const dstd::Pair<dstd::String, dataframe::TypeId>> in);
 

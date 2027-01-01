@@ -2,7 +2,9 @@
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/expr.h>
+#include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/lazy_plan.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/query/overlap.h>
 #include <dftracer/utils/dataframe/query/vectorize.h>
@@ -595,8 +597,11 @@ Status Applier::overlap_lookup(
             side.names = (*held)->names;
             for (const auto& c : (*held)->columns)
                 side.columns.push_back(c.share());
-            side = dataframe::query::flat_frame(std::move(side));
-            rows = dataframe::query::flat_frame(aligned(std::move(rows), in));
+            DFTRACER_UTILS_TRY(side,
+                               dataframe::query::flat_frame(std::move(side)));
+            DFTRACER_UTILS_TRY(rows, aligned(std::move(rows), in));
+            DFTRACER_UTILS_TRY(rows,
+                               dataframe::query::flat_frame(std::move(rows)));
             auto find = [](const dataframe::DataFrame& f,
                            dstd::StringView n) -> const dataframe::Series* {
                 for (std::size_t i = 0; i < f.names.size(); ++i)
@@ -647,21 +652,34 @@ Status Applier::overlap_lookup(
             if (!into.empty()) {
                 for (const auto& c : rows.columns)
                     out.columns.push_back(c.share());
-                dstd::Vector<std::int32_t> offsets;
-                for (const auto x : m.offsets)
-                    offsets.push_back(static_cast<std::int32_t>(x));
-                dstd::Vector<dataframe::Series> parts;
-                for (const auto& c : side.columns)
-                    parts.push_back(c.take(m.rows));
+                DFTRACER_UTILS_TRY(
+                    dataframe::BufferView offsets,
+                    dataframe::try_make_buffer(m.offsets.size() *
+                                               sizeof(std::int32_t)));
+                std::transform(m.offsets.begin(), m.offsets.end(),
+                               reinterpret_cast<std::int32_t*>(
+                                   dataframe::writable(offsets)),
+                               [](std::int64_t x) {
+                                   return static_cast<std::int32_t>(x);
+                               });
+                DFTRACER_UTILS_TRY(
+                    dstd::Vector<dataframe::Series> parts,
+                    dataframe::try_take_all(
+                        side.columns, m.rows.data(),
+                        static_cast<std::int64_t>(m.rows.size())));
                 out.names.emplace_back(into);
-                out.columns.push_back(dataframe::Series::list(
-                    offsets,
+                out.columns.push_back(dataframe::list_over(
+                    std::move(offsets),
                     dataframe::Series::structs(dstd::to_strings(side.names),
-                                               std::move(parts))));
+                                               std::move(parts)),
+                    static_cast<std::int64_t>(m.offsets.size()) - 1));
                 return out;
             }
-            dstd::Vector<std::int64_t> from_rows;
-            dstd::Vector<std::int64_t> from_side;
+            dataframe::RowVector from_rows;
+            dataframe::RowVector from_side;
+            const std::size_t most = m.rows.size() + m.offsets.size();
+            DFTRACER_UTILS_TRY_VOID(from_rows.try_reserve(most));
+            DFTRACER_UTILS_TRY_VOID(from_side.try_reserve(most));
             for (std::size_t i = 0; i + 1 < m.offsets.size(); ++i) {
                 if (m.offsets[i] == m.offsets[i + 1]) {
                     from_rows.push_back(static_cast<std::int64_t>(i));
@@ -672,12 +690,17 @@ Status Applier::overlap_lookup(
                     from_side.push_back(m.rows[static_cast<std::size_t>(k)]);
                 }
             }
-            for (const auto& c : rows.columns)
-                out.columns.push_back(c.take(from_rows));
+            DFTRACER_UTILS_TRY(
+                out.columns, dataframe::try_take_all(
+                                 rows.columns, from_rows.data(),
+                                 static_cast<std::int64_t>(from_rows.size())));
             for (std::size_t c = 0; c < value_names.size(); ++c) {
                 if (value_names[c].empty()) continue;
+                DFTRACER_UTILS_TRY(
+                    dataframe::Series column,
+                    dataframe::try_take(*side.columns[c].handle(), from_side));
                 out.names.emplace_back(value_names[c]);
-                out.columns.push_back(side.columns[c].take(from_side));
+                out.columns.push_back(std::move(column));
             }
             return out;
         },
@@ -728,8 +751,7 @@ dstd::Result<dataframe::Series> as_type(const dataframe::Series& c,
         (type.id == dataframe::TypeId::Unknown || c.data_type() == type))
         return c.share();
     if (dataframe::is_nested(c.type()) || dataframe::is_nested(to))
-        return null_cell(type).take(dstd::Vector<std::int64_t>(
-            static_cast<std::size_t>(c.length()), 0));
+        return dataframe::try_null_column_like(null_cell(type), c.length());
     const dataframe::Expr in = dataframe::expr_col(0);
     const dataframe::Series* inputs[] = {&c};
     return dataframe::eval(
@@ -814,12 +836,13 @@ View Applier::align(View v, dstd::Vector<dataframe::query::VectorColumn> cols,
                             ? dataframe::scalar(dataframe::TypeId::Unknown)
                             : typed->second;
                     if (at < 0) {
-                        out.columns.push_back(
+                        DFTRACER_UTILS_TRY(
+                            dataframe::Series none,
                             type.id == dataframe::TypeId::Unknown
-                                ? dataframe::untyped_nulls(n)
-                                : null_cell(type).take(
-                                      dstd::Vector<std::int64_t>(
-                                          static_cast<std::size_t>(n), 0)));
+                                ? dataframe::try_untyped_nulls(n)
+                                : dataframe::try_null_column_like(
+                                      null_cell(type), n));
+                        out.columns.push_back(std::move(none));
                         continue;
                     }
                     auto column =

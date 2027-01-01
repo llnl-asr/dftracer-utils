@@ -3,6 +3,7 @@
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/string_reader.h>
 #include <dftracer/utils/dataframe/internal/validate.h>
 #include <dftracer/utils/dstd/ascii.h>
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <utility>
 
 namespace dftracer::utils::dataframe {
 namespace {
@@ -513,11 +515,58 @@ dstd::Result<void> validate_if_checking(const DataFrame& frame) {
 namespace {
 
 thread_local String t_op_check_error;
+thread_local RefusalScope* t_refusals = nullptr;
+thread_local const EntryName* t_entry = nullptr;
 
 }  // namespace
 
 StringView op_check_error() { return StringView(t_op_check_error); }
 
 void record_op_check_error(StringView why) { t_op_check_error.assign(why); }
+
+RefusalScope::RefusalScope() noexcept
+    : outer_(std::exchange(t_refusals, this)),
+      is_in_entry_(t_entry != nullptr) {}
+
+RefusalScope::~RefusalScope() { t_refusals = outer_; }
+
+dstd::Optional<dstd::Error> RefusalScope::take() {
+    return std::exchange(kept_, dstd::nullopt);
+}
+
+void keep_refusal(const dstd::Error& error) {
+    const bool is_ending =
+        t_refusals == nullptr && memory::detail::EndingScope::is_open();
+    if ((t_refusals == nullptr && !is_ending) ||
+        !error.is(dstd::Condition::OutOfMemory))
+        return;
+    dstd::StringView op;
+    if (t_entry != nullptr && (is_ending || !t_refusals->is_in_entry_))
+        op = t_entry->op_;
+    constexpr StringView PREFIX = "dftu_series_";
+    if (op.starts_with(PREFIX)) op.remove_prefix(PREFIX.size());
+    dstd::Error named = named_refusal(op, error);
+    if (is_ending) memory::detail::out_of_memory(named.message());
+    t_refusals->kept_.emplace(std::move(named));
+}
+
+dstd::Error named_refusal(dstd::StringView op, const dstd::Error& error) {
+    const dstd::StringView text = error.message();
+    if (op.empty() ||
+        (text.starts_with(op) && text.substr(op.size()).starts_with(": ")))
+        return error;
+    return dstd::Error::from_format<"{}: {}">(error.condition(), op, text);
+}
+
+bool has_refusal_scope() noexcept { return t_refusals != nullptr; }
+
+EntryName::EntryName(StringView op) noexcept
+    : op_(op), open_(&t_entry), is_outermost_(*open_ == nullptr) {
+    if (is_outermost_) *open_ = this;
+}
+
+EntryName::~EntryName() {
+    if (is_outermost_) *open_ = nullptr;
+}
 
 }  // namespace dftracer::utils::dataframe

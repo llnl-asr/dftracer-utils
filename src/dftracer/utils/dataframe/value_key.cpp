@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/internal/column_read.h>
+#include <dftracer/utils/dataframe/internal/row_keys.h>
 #include <dftracer/utils/dataframe/internal/value_key.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string_arena.h>
@@ -20,14 +21,17 @@ namespace {
 
 constexpr double TWO_63 = 9223372036854775808.0;
 
-void append_text(dstd::String& key, char tag, dstd::StringView text) {
+template <class Key>
+void append_text(Key& key, char tag, dstd::StringView text) {
     const auto size = static_cast<std::int32_t>(text.size());
     key.push_back(tag);
-    key.append(reinterpret_cast<const char*>(&size), sizeof(size));
+    key.append(
+        dstd::StringView(reinterpret_cast<const char*>(&size), sizeof(size)));
     key.append(text);
 }
 
-void append_bool(dstd::String& key, bool v) {
+template <class Key>
+void append_bool(Key& key, bool v) {
     key.push_back('b');
     key.push_back(v ? '\1' : '\0');
 }
@@ -90,13 +94,16 @@ JsonCell read_json_cell(dstd::StringView cell, dstd::String& scratch) {
 
 namespace {
 
-void append_value_key(dstd::String& key, NumberKey v) {
+template <class Key>
+void append_value_key(Key& key, NumberKey v) {
     key.push_back(static_cast<char>(v.kind));
     if (v.kind != NumberKey::Kind::NaN)
-        key.append(reinterpret_cast<const char*>(&v.bits), sizeof(v.bits));
+        key.append(dstd::StringView(reinterpret_cast<const char*>(&v.bits),
+                                    sizeof(v.bits)));
 }
 
-void append_value_key(dstd::String& key, dstd::StringView cell, bool is_json) {
+template <class Key>
+void append_value_key(Key& key, dstd::StringView cell, bool is_json) {
     if (!is_json) {
         append_text(key, '\1', cell);
         return;
@@ -121,7 +128,8 @@ void append_value_key(dstd::String& key, dstd::StringView cell, bool is_json) {
 
 // The cell of a struct by its fields that are not null, in the order of their
 // names. Their count comes first, so one cell never starts another.
-void append_struct_key(dstd::String& key, const Series& c, std::int64_t i,
+template <class Key>
+void append_struct_key(Key& key, const Series& c, std::int64_t i,
                        KeyRefusal& refusal) {
     dstd::Vector<dstd::Pair<dstd::String, Series>> fields;
     for (std::int64_t f = 0; f < c.num_children(); ++f)
@@ -130,7 +138,8 @@ void append_struct_key(dstd::String& key, const Series& c, std::int64_t i,
     std::ranges::sort(fields, {}, &dstd::Pair<dstd::String, Series>::first);
     const auto count = static_cast<std::uint32_t>(fields.size());
     key.push_back('s');
-    key.append(reinterpret_cast<const char*>(&count), sizeof(count));
+    key.append(
+        dstd::StringView(reinterpret_cast<const char*>(&count), sizeof(count)));
     for (const auto& [name, field] : fields) {
         append_text(key, '\1', name);
         append_value_key(key, field, i, refusal);
@@ -139,7 +148,8 @@ void append_struct_key(dstd::String& key, const Series& c, std::int64_t i,
 
 }  // namespace
 
-void append_value_key(dstd::String& key, const Series& c, std::int64_t i,
+template <class Key>
+void append_value_key(Key& key, const Series& c, std::int64_t i,
                       KeyRefusal& refusal) {
     const TypeId t = c.type();
     if (c.is_null(i)) {
@@ -170,5 +180,10 @@ void append_value_key(dstd::String& key, const Series& c, std::int64_t i,
         append_cell(key, c, i, refusal);
     }
 }
+
+template void append_value_key(dstd::String&, const Series&, std::int64_t,
+                               KeyRefusal&);
+template void append_value_key(PartKey&, const Series&, std::int64_t,
+                               KeyRefusal&);
 
 }  // namespace dftracer::utils::dataframe

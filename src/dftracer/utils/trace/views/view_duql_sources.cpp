@@ -266,7 +266,7 @@ dstd::Result<dstd::Optional<dataframe::LazyFrame>> name_past_steps(
 }
 
 // `f` with the columns `in` names, in order; one its rows lack is null.
-dataframe::DataFrame aligned(
+dstd::Result<dataframe::DataFrame> aligned(
     dataframe::DataFrame f,
     dstd::Span<const dstd::Pair<dstd::String, dataframe::TypeId>> in) {
     bool same = f.names.size() == in.size();
@@ -287,8 +287,10 @@ dataframe::DataFrame aligned(
         const bool scalar = type != dataframe::TypeId::Unknown &&
                             type != dataframe::TypeId::List &&
                             type != dataframe::TypeId::Struct;
-        out.columns.push_back(scalar ? dataframe::Series::nulls(type, n)
-                                     : dataframe::untyped_nulls(n));
+        DFTRACER_UTILS_TRY(dataframe::Series none,
+                           scalar ? dataframe::try_nulls(type, n)
+                                  : dataframe::try_untyped_nulls(n));
+        out.columns.push_back(std::move(none));
     }
     for (std::size_t i = 0; i < f.names.size(); ++i)
         if (std::none_of(in.begin(), in.end(), [&](const auto& c) {
@@ -330,7 +332,9 @@ class FoldSource final : public dataframe::Source {
         auto read = co_await std::move(reading);
         if (!read || !*read) co_return read;
         dataframe::query::GroupFold fold(key_types_, aggs_);
-        auto added = fold.add(aligned(std::move(**read), in_));
+        auto rows = aligned(std::move(**read), in_);
+        if (!rows) co_return rows.error();
+        auto added = fold.add(std::move(*rows));
         if (!added) co_return added.error();
         dstd::Vector<dstd::String> names;
         for (const auto& f : schema_.fields) names.push_back(f.name);
@@ -385,7 +389,9 @@ class FoldSource final : public dataframe::Source {
                     auto batch = co_await batches_.next();
                     if (!batch) break;
                     if (!*batch) co_return batch->error();
-                    auto added = fold_.add(aligned(std::move(**batch), in_));
+                    auto rows = aligned(std::move(**batch), in_);
+                    if (!rows) co_return rows.error();
+                    auto added = fold_.add(std::move(*rows));
                     if (!added) co_return added.error();
                 }
                 auto finished = fold_.finish(std::move(names_));

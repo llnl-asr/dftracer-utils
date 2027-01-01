@@ -129,7 +129,7 @@ Series bool_of(bool nulls) {
 Series view_of(const Rows& rows) {
     Series flat = strings_of(rows, TypeId::String);
     ViewBuilder b;
-    b.append_column(*flat.handle());
+    dftu_utils_test::ok(b.try_append_column(*flat.handle()));
     return b.finish(TypeId::String, false);
 }
 

@@ -28,6 +28,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -386,6 +387,19 @@ PyObject* batch_other_args(PyObject* self, PyObject* args, PyObject* kwds,
     const DataFrame other = to_dataframe(as_native<DataFrameObject>(a.other));
     return run_batch_op(
         b, [&](const DataFrame& frame) { return build(frame, other, a); });
+}
+
+dstd::Result<DataFrame> asked_head(const DataFrame& frame, std::int64_t n) {
+    return dataframe::try_slice("head", frame, 0, n);
+}
+dstd::Result<DataFrame> asked_tail(const DataFrame& frame, std::int64_t n) {
+    return dataframe::try_tail("tail", frame, n);
+}
+dstd::Result<DataFrame> asked_reverse(const DataFrame& frame) {
+    return dataframe::try_reverse("reverse", frame);
+}
+dstd::Result<DataFrame> asked_drop_nulls(const DataFrame& frame) {
+    return dataframe::try_drop_nulls("drop_nulls", frame);
 }
 
 // A method that takes nothing and runs the frame op `Op`.
@@ -768,9 +782,16 @@ PyObject* DataFrame_filter(PyObject* self, PyObject* mask) {
             return nullptr;
         }
         // The frame object and this copy of it each hold every column.
-        return make_dataframe(without_gil(frame.num_rows(), [&] {
-            return dataframe::filter(frame, mask_copy, FRAME_HELD);
-        }));
+        Series positions;
+        auto out = without_gil(frame.num_rows(), [&] {
+            return dataframe::try_filter("filter", frame, mask_copy, positions,
+                                         FRAME_HELD);
+        });
+        if (!out) {
+            dftracer::utils::python::core::set_py_error(out.error());
+            return nullptr;
+        }
+        return make_dataframe(std::move(*out));
     });
 }
 
@@ -795,11 +816,15 @@ PyObject* DataFrame_filter_positions(PyObject* self, PyObject* mask) {
             return nullptr;
         }
         Series positions;
-        DataFrame out = without_gil(frame.num_rows(), [&] {
-            return dataframe::filter_raw(frame, mask_copy, positions,
-                                         FRAME_HELD);
+        auto out = without_gil(frame.num_rows(), [&] {
+            return dataframe::try_filter_raw("filter", frame, mask_copy,
+                                             positions, FRAME_HELD);
         });
-        PyObject* rows = make_dataframe(std::move(out));
+        if (!out) {
+            dftracer::utils::python::core::set_py_error(out.error());
+            return nullptr;
+        }
+        PyObject* rows = make_dataframe(std::move(*out));
         if (!rows) return nullptr;
         PyObject* at = dftracer::utils::python::frame::wrap_vec_column(
             std::move(positions));
@@ -916,7 +941,7 @@ PyObject* DataFrame_select(PyObject* self, PyObject* args) {
 // The ints of a Python sequence, which `values` views.
 struct IntSequence {
     Series holder;
-    dstd::Vector<std::int64_t> parsed;
+    dstd::RawBuffer<std::int64_t> parsed;
     dstd::Span<const std::int64_t> values;
 
     bool read(PyObject* seq, const char* what) {
@@ -1012,8 +1037,9 @@ PyObject* DataFrame_take(PyObject* self, PyObject* seq) {
                         "take: an index is at or past the frame's length");
         return nullptr;
     }
-    return run_batch_op(
-        b, [&](const DataFrame& frame) { return frame.take(idx); });
+    return run_batch_op(b, [&](const DataFrame& frame) {
+        return dataframe::try_take("take", frame, idx);
+    });
 }
 
 // _locate(keys) -> (positions, missing): the rows whose index labels equal the
@@ -1079,8 +1105,10 @@ PyObject* DataFrame_align_rows(PyObject* self, PyObject* args) {
         const DataFrame left = to_dataframe(b);
         const DataFrame right = to_dataframe(o);
         auto r = without_gil(left.num_rows() + right.num_rows(), [&] {
-            return dataframe::align_rows(
-                left, right, static_cast<dataframe::JoinHow>(how), fill);
+            return dataframe::named(
+                "align",
+                dataframe::align_rows(
+                    left, right, static_cast<dataframe::JoinHow>(how), fill));
         });
         if (!r) {
             dftracer::utils::python::core::set_py_error(r.error());
@@ -1102,7 +1130,7 @@ PyObject* DataFrame_fill_null(PyObject* self, PyObject* value) {
     dftu_scalar s{};
     if (!py_to_scalar(value, &s)) return nullptr;
     return run_batch_op(b, [&](const DataFrame& frame) {
-        return dataframe::fill_null(frame, s);
+        return dataframe::try_fill_null("fill_null", frame, s);
     });
 }
 
@@ -1190,8 +1218,9 @@ PyObject* DataFrame_sample(PyObject* self, PyObject* args, PyObject* kwds) {
         self, args, kwds,
         [](const DataFrame& frame,
            dftracer::utils::python::frame::SampleArgs& a) {
-            return dataframe::sample(frame, static_cast<std::int64_t>(a.n),
-                                     static_cast<std::uint64_t>(a.seed));
+            return dataframe::try_sample("sample", frame,
+                                         static_cast<std::int64_t>(a.n),
+                                         static_cast<std::uint64_t>(a.seed));
         });
 }
 
@@ -1205,7 +1234,7 @@ PyObject* DataFrame_with_row_index(PyObject* self, PyObject* arg) {
         return nullptr;
     }
     return run_batch_op(b, [&](const DataFrame& frame) {
-        return dataframe::with_row_index(frame, name);
+        return dataframe::try_with_row_index("with_row_index", frame, name);
     });
 }
 
@@ -1306,7 +1335,7 @@ PyObject* DataFrame_slice(PyObject* self, PyObject* args) {
     long long offset = 0, length = 0;
     if (!PyArg_ParseTuple(args, "LL", &offset, &length)) return nullptr;
     return run_batch_op(b, [&](const DataFrame& frame) {
-        return dataframe::slice(frame, offset, length);
+        return dataframe::try_slice("slice", frame, offset, length);
     });
 }
 
@@ -1402,9 +1431,17 @@ PyObject* DataFrame_type_rows(PyObject* self, PyObject*) {
     if (!b) return nullptr;
     return guard([&]() -> PyObject* {
         using dftracer::utils::python::frame::frame_bytes;
-        const DataFrame rows = dataframe::type_rows(to_dataframe(b));
-        return Py_BuildValue("NN", frame_bytes(rows.head(0)),
-                             frame_bytes(rows));
+        const auto rows = dataframe::type_rows(to_dataframe(b));
+        if (!rows) {
+            dftracer::utils::python::core::set_py_error(rows.error());
+            return nullptr;
+        }
+        const auto none = dataframe::try_slice("type_rows", *rows, 0, 0);
+        if (!none) {
+            dftracer::utils::python::core::set_py_error(none.error());
+            return nullptr;
+        }
+        return Py_BuildValue("NN", frame_bytes(*none), frame_bytes(*rows));
     });
 }
 
@@ -1412,7 +1449,12 @@ PyObject* DataFrame_full_rows(PyObject* self, PyObject*) {
     DataFrameObject* b = as_native<DataFrameObject>(self);
     if (!b) return nullptr;
     return guard([&]() -> PyObject* {
-        return make_dataframe(dataframe::full_rows(to_dataframe(b)));
+        auto rows = dataframe::full_rows(to_dataframe(b));
+        if (!rows) {
+            dftracer::utils::python::core::set_py_error(rows.error());
+            return nullptr;
+        }
+        return make_dataframe(std::move(*rows));
     });
 }
 
@@ -1875,7 +1917,8 @@ PyObject* DataFrame_concat(PyObject* self, PyObject* args, PyObject* kwds) {
     dftracer::utils::dstd::Vector<const DataFrame*> parts;
     parts.reserve(owned.size());
     for (const DataFrame& x : owned) parts.push_back(&x);
-    return run_batch_op(b, [&] { return dataframe::concat(parts, how); });
+    return run_batch_op(
+        b, [&] { return dataframe::try_concat("concat", parts, how); });
 }
 
 // Arrow/pandas/polars conversion and pickling live in the Python wrapper
@@ -1947,15 +1990,9 @@ PyObject* DataFrame_to_bytes(PyObject* self, PyObject*) {
 }
 
 PyObject* dataframe_from_bytes(PyObject* /*self*/, PyObject* obj) {
-    dftracer::utils::dstd::Optional<DataFrame> f;
-    if (!dftracer::utils::python::frame::frame_from_buffer(obj, f))
-        return nullptr;
-    if (!f) {
-        PyErr_SetString(PyExc_ValueError,
-                        "not a DataFrame written by this version");
-        return nullptr;
-    }
-    return make_dataframe(std::move(*f));
+    auto f = dftracer::utils::python::frame::frame_from_buffer(
+        obj, "not a DataFrame written by this version");
+    return f ? make_dataframe(std::move(*f)) : nullptr;
 }
 
 // One column buffer of a frame, read only, that a pickle carries out of band.
@@ -2000,7 +2037,8 @@ PyObject* dataframe_to_buffers(PyObject* /*self*/, PyObject* obj) {
             return dataframe::frame_to_buffers(frame);
         });
         if (!out) {
-            PyErr_SetString(PyExc_TypeError, out.error().c_str());
+            dftracer::utils::python::core::set_py_error_as(PyExc_TypeError,
+                                                           out.error());
             return nullptr;
         }
         PyObject* header = PyBytes_FromStringAndSize(
@@ -2183,13 +2221,13 @@ PyMethodDef DataFrame_methods[] = {
                                                 DataFrame_column_index>)),
      METH_VARARGS | METH_KEYWORDS,
      "column_index(name) -> int index of a column, or -1 if absent."},
-    {"head", batch_count<dataframe::head>, METH_O,
+    {"head", batch_count<asked_head>, METH_O,
      "head(n) -> DataFrame of the first n rows."},
-    {"tail", batch_count<dataframe::tail>, METH_O,
+    {"tail", batch_count<asked_tail>, METH_O,
      "tail(n) -> DataFrame of the last n rows."},
-    {"reverse", batch_noarg<dataframe::reverse>, METH_NOARGS,
+    {"reverse", batch_noarg<asked_reverse>, METH_NOARGS,
      "reverse() -> DataFrame with rows reversed."},
-    {"drop_nulls", batch_noarg<dataframe::drop_nulls>, METH_NOARGS,
+    {"drop_nulls", batch_noarg<asked_drop_nulls>, METH_NOARGS,
      "drop_nulls() -> DataFrame dropping rows null in any column."},
     {"fill_null", DataFrame_fill_null, METH_O,
      "fill_null(value) -> DataFrame with nulls filled in every column."},

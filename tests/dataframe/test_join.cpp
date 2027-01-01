@@ -4,7 +4,9 @@
 // enough that the right-preserving flush runs after several probes.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/cap_guard.h>
 #include <dataframe/frame_values.h>
+#include <dataframe/op_inputs.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
@@ -566,5 +568,25 @@ TEST_SUITE("dataframe join") {
               dstd::Vector<I>{2, 3, 1});
         CHECK(cells<std::int64_t>(left_twice.columns[1].materialize()) ==
               dstd::Vector<I>{200, 300, dstd::nullopt});
+    }
+
+    TEST_CASE("a key in any layout joins the same under a hard cap") {
+        constexpr std::int64_t ROWS = 64;
+        const dstd::Vector<dstd::String> on{"x"};
+        for (const op_inputs::Kind& layout : op_inputs::KINDS) {
+            CAPTURE(layout.name);
+            const DataFrame left = frame({"x"}, layout.make(ROWS));
+            const DataFrame right = frame({"x"}, layout.make(ROWS));
+            const auto join = [&] {
+                return dataframe::join(left, right, on, on, JoinHow::Outer,
+                                       "_r");
+            };
+            const auto want = join();
+            const CapGuard cap(cap_for(memory::detail::backed_total() +
+                                       (std::size_t{256} << 20)));
+            const auto got = join();
+            REQUIRE(got.has_value() == want.has_value());
+            if (want) check_cell_texts(*got, *want);
+        }
     }
 }

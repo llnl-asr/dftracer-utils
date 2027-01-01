@@ -1,0 +1,994 @@
+# For each operation and each layout it takes (tests/dataframe/op_inputs.h), the
+# number of places that ask for memory by the input and end the process when it
+# is refused, and of the steps that end it, at most: few processors can make
+# fewer. A new operation has 0. Lower a number when it gets smaller on a machine
+# with many; never raise one, and never take a layout out.
+dftu.series.add: int=0 few_ints=0 float_nulls=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.sub: int=0 few_ints=0 float_nulls=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.mul: int=0 few_ints=0 float_nulls=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.div: int=0 few_ints=0 float_nulls=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.add_scalar: int=0 few_ints=0 float_nulls=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.sub_scalar: int=0 few_ints=0 float_nulls=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.mul_scalar: int=0 few_ints=0 float_nulls=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.div_scalar: int=0 few_ints=0 float_nulls=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.compare: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.filter_gt: int=0 few_ints=0 float_nulls=0 time=0 view=0 view_of_view=0 chunked=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0
+dftu.series.filter: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.where: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.cast: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.prim: int=0 few_ints=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.reduce: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.count: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.product: int=0 few_ints=0 float_nulls=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.all: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.any: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.arg_min: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.arg_max: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.mode: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.dot: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.nunique: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.abs: int=0 few_ints=0 float_nulls=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.round: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.ceil: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.floor: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.trunc: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.sign: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.negate: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.sqrt: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.exp: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.log: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.cumsum: int=0 few_ints=0 float_nulls=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.cummax: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.cummin: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.cum_prod: int=0 few_ints=0 float_nulls=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.cum_count: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.diff: int=0 few_ints=0 float_nulls=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.pct_change: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.null_mask: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.valid_mask: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.is_nan: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.is_finite: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.is_infinite: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.is_unique: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.is_duplicated: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.drop_nulls: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.reverse: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.interpolate: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.fillna: int=0 few_ints=0 float_nulls=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.shift: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.head: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.tail: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.top_k: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.bottom_k: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.rolling_var: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.rolling_std: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.rolling_median: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.is_in: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.cut: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.skewness: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.kurtosis: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.skewness_unbiased: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.kurtosis_unbiased: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.variance: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.stddev: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.quantile: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.is_sorted: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.qcut: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.rank: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.rolling: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.rolling_quantile: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.ewm_mean: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.ewm_std: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.clip: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.is_between: int=0 few_ints=0 float_nulls=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.slice: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.materialize: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.take: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.sample: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.hex.format64: int=0 few_ints=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.floordiv: int=0 few_ints=0 float_nulls=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.mod: int=0 few_ints=0 float_nulls=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.pow: int=0 few_ints=0 float_nulls=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.floordiv_or_zero: int=0 few_ints=0 float_nulls=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.mod_or_zero: int=0 few_ints=0 float_nulls=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.floordiv_or_zero_scalar: int=0 few_ints=0 float_nulls=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.mod_or_zero_scalar: int=0 few_ints=0 float_nulls=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.floordiv_scalar: int=0 few_ints=0 float_nulls=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.mod_scalar: int=0 few_ints=0 float_nulls=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.pow_scalar: int=0 few_ints=0 float_nulls=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.ffill: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.bfill: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.dt_part: int=0 few_ints=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.dt_round: int=0 few_ints=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.compare_series: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.dt_format: int=0 few_ints=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.duplicated: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.sort: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.argsort: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.unique: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.search_sorted: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.quantile_interp: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
+dftu.series.log1p: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.expm1: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.bitwise_count_ones: int=0 few_ints=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.bitwise_count_zeros: int=0 few_ints=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.bitwise_leading_ones: int=0 few_ints=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.bitwise_leading_zeros: int=0 few_ints=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.bitwise_trailing_ones: int=0 few_ints=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.bitwise_trailing_zeros: int=0 few_ints=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.bitwise_and: int=0 few_ints=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.bitwise_or: int=0 few_ints=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.bitwise_xor: int=0 few_ints=0 bool=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.sin: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.cos: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.tan: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.cot: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.arcsin: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.arccos: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.arctan: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.sinh: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.cosh: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.tanh: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.arcsinh: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.arccosh: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.arctanh: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.cbrt: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.log10: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.erf: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.erfc: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0
+dftu.series.fill_nan: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.drop_nans: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.na_mask: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.notna_mask: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.frame.drop_nulls: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.unique: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.drop_duplicates: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.reverse: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.describe: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.null_count: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.head: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.tail: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.slice: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.fill_null: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.filter: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.with_row_index: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.to_dummies: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.select: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.rename: int=0 few_ints=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 chunked_text_nulls=0 one_long_text=0
+dftu.frame.with_column: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.unpivot: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.topk: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.pivot: int=3 few_ints=3 float_nulls=3 text=3 few_texts=3 long_text=3 bool=3 time=3 view=3 view_of_view=3 text_view=3 chunked=3 chunked_text=3 dictionary=3 list=3 text_list=3 fixed_list=3 struct=3 indexed=3 half=3 chunked_text_nulls=3 wide=3 one_long_text=3
+dftu.frame.value_counts: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.is_duplicated: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.frame.is_unique: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.frame.mask: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.frame.take: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.sample: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.group_by_dynamic: int=1 few_ints=1 float_nulls=1 text=1 few_texts=1 long_text=1 bool=1 time=1 view=1 view_of_view=1 text_view=1 chunked=1 chunked_text=1 dictionary=1 list=1 text_list=1 fixed_list=1 struct=1 indexed=1 half=1 chunked_text_nulls=1 wide=1 one_long_text=1
+dftu.frame.group_by: int=3 few_ints=3 float_nulls=3 text=3 few_texts=3 long_text=3 bool=3 time=3 view=3 view_of_view=3 text_view=3 chunked=3 chunked_text=3 dictionary=3 list=3 text_list=3 fixed_list=3 struct=3 indexed=3 half=3 chunked_text_nulls=3 wide=3 one_long_text=3
+dftu.frame.join: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.concat: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.union: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.compare_agg: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.partition_id: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.frame.unique_by: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.reduce: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=1 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.group_transform: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.column_op: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.window: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.gap_fill: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.asof: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.interval: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.sort_by: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.sort_by_multi: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.sort_by_multi_per_col: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.drop_nans: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu.frame.fill_nan: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 wide=0 one_long_text=0
+dftu_series_new_flat: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu_series_chunk: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu_series_share: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu_series_rename: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu_series_with_index: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu_series_group_by: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu_dataframe_column: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu_dataframe_concat: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu_expr_eval: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.dictionary_encode: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_eq: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_contains: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_starts_with: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_ends_with: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_matches: text=3 few_texts=3 long_text=3 text_view=3 chunked_text=3 dictionary=3 chunked_text_nulls=3 one_long_text=3
+dftu.series.str_search: text=2 few_texts=2 long_text=2 text_view=2 chunked_text=2 dictionary=2 chunked_text_nulls=2 one_long_text=2
+dftu.series.str_like: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_find: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_len_bytes: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 list=0 text_list=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_len_chars: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0 list=0 text_list=0
+dftu.series.to_lowercase: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.to_uppercase: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_strip: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_lstrip: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_rstrip: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_replace: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_replace_all: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_slice: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_slice_stop: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_pad_start: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_pad_end: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_zfill: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_split: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.hash.fnv1a: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.hex.parse64: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_extract: text=2 few_texts=2 long_text=2 text_view=2 chunked_text=2 dictionary=2 chunked_text_nulls=2 one_long_text=2
+dftu.series.str_case: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_is: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_count: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_rfind: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_remove_prefix: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_remove_suffix: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_repeat: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_center: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_cat: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_findall: text=2 few_texts=2 long_text=2 text_view=2 chunked_text=2 dictionary=2 chunked_text_nulls=2 one_long_text=2
+dftu.series.str_partition: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_regex_replace: text=2 few_texts=2 long_text=2 text_view=2 chunked_text=2 dictionary=2 chunked_text_nulls=2 one_long_text=2
+dftu.series.str_normalize: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_wrap: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_translate: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.str_count_matches: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_count_matches: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+public.DataFrame.with_index: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0 list=0
+public.DataFrame.share: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0 list=0
+public.DataFrame.fill_nan: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0 list=0
+public.Series.pad: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0 list=0
+public.Series.ffill: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0 list=0
+public.Series.bfill: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0 list=0
+public.Series.backfill: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0 list=0
+DataFrame._names_repeat: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0 time_indexed=0 list=0 text_list=0 struct=0
+DataFrame._data_places: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0 time_indexed=0 list=0 text_list=0 struct=0
+DataFrame._data_column: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0 time_indexed=0 list=0 text_list=0 struct=0
+DataFrame._index_is_implicit: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0 time_indexed=0 list=0 text_list=0 struct=0
+dftu_series_reindex.each_way: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0 list=0 text_list=0 fixed_list=0 struct=0
+dftu_dataframe_gap_fill.linear: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0 list=0 text_list=0 fixed_list=0 struct=0
+dftu_dataframe_window.each_function: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0 list=0 text_list=0 fixed_list=0 struct=0
+dftu_dataframe_join.each_kind: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0 list=0 text_list=0 fixed_list=0 struct=0
+dftu_series_mark_json: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu_series_str_split_n: text=0 few_texts=0 long_text=0 text_view=0 chunked_text=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.logical: bool=0
+dftu.series.logical_not: bool=0
+dftu.series.with_timezone: time=0
+dftu.series.dt_as_unit: time=0
+dftu.series.dt_date: time=0
+dftu.series.dt_time: time=0
+dftu.series.tz_localize: time=0
+dftu_series_tz_localize: time=0
+dftu_series_dictionary_codes: dictionary=0
+dftu_series_dictionary_values: dictionary=0
+dftu.series.list_len: list=0 text_list=0
+dftu.series.list_get: list=0 text_list=0
+dftu.frame.explode: list=0 text_list=0
+dftu.frame.unnest: list=0 text_list=0
+dftu_series_child: list=0 text_list=0 fixed_list=0 struct=0
+dftu.series.list_join: text_list=0
+dftu_series_index_column: indexed=0
+Series.__len__: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.rename: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.__add__: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.__radd__: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.__sub__: int=0 few_ints=0 float_nulls=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.__rsub__: int=0 few_ints=0 float_nulls=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.__mul__: int=0 few_ints=0 float_nulls=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.__rmul__: int=0 few_ints=0 float_nulls=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.__truediv__: int=0 few_ints=0 float_nulls=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.__floordiv__: int=0 few_ints=0 float_nulls=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.__rfloordiv__: int=0 few_ints=0 float_nulls=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.__mod__: int=0 few_ints=0 float_nulls=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.__rmod__: int=0 few_ints=0 float_nulls=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.__pow__: int=0 few_ints=0 float_nulls=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.__rpow__: int=0 few_ints=0 float_nulls=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.__eq__: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.__ne__: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.__lt__: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.__le__: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.__gt__: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.__ge__: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.forward_fill: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.backward_fill: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.abs: int=0 few_ints=0 float_nulls=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.round: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.cum_sum: int=0 few_ints=0 float_nulls=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.cum_max: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.cum_min: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.cum_prod: int=0 few_ints=0 float_nulls=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.cum_count: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.rolling_var: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.rolling_std: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.rolling_median: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.ceil: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.floor: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.trunc: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.sign: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.negate: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.diff: int=0 few_ints=0 float_nulls=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.pct_change: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.sqrt: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.exp: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.log: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.log1p: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.expm1: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.sin: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.cos: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.tan: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.cot: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.arcsin: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.arccos: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.arctan: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.sinh: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.cosh: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.tanh: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.arcsinh: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.arccosh: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.arctanh: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.cbrt: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.log10: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.erf: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.erfc: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.bitwise_count_ones: int=0 few_ints=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.bitwise_count_zeros: int=0 few_ints=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.bitwise_leading_ones: int=0 few_ints=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.bitwise_leading_zeros: int=0 few_ints=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.bitwise_trailing_ones: int=0 few_ints=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.bitwise_trailing_zeros: int=0 few_ints=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.bitwise_and: int=0 few_ints=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.bitwise_or: int=0 few_ints=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.bitwise_xor: int=0 few_ints=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.is_null: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.is_not_null: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.is_nan: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.is_finite: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.is_infinite: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.is_unique: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.is_duplicated: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.isna: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.notna: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.drop_nulls: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.drop_nans: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.reverse: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.interpolate: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.fill_null: int=0 few_ints=0 float_nulls=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.fill_nan: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.clip: int=0 few_ints=0 float_nulls=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.is_between: int=0 few_ints=0 float_nulls=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.hex64_format: int=0 few_ints=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.count: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.arg_min: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.arg_max: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.n_unique: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.skew: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.kurtosis: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.skew_unbiased: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.kurt_unbiased: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.product: int=0 few_ints=0 float_nulls=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.mode: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.add: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.sub: int=0 few_ints=0 float_nulls=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.mul: int=0 few_ints=0 float_nulls=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.div: int=0 few_ints=0 float_nulls=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.add_scalar: int=0 few_ints=0 float_nulls=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.sub_scalar: int=0 few_ints=0 float_nulls=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.mul_scalar: int=0 few_ints=0 float_nulls=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.div_scalar: int=0 few_ints=0 float_nulls=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.floordiv: int=0 few_ints=0 float_nulls=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.mod: int=0 few_ints=0 float_nulls=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.pow: int=0 few_ints=0 float_nulls=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series._cast: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.prim: int=0 few_ints=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.compare: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.quantile: int=1 few_ints=1 float_nulls=1 bool=1 time=1 view=1 chunked=1 indexed=1 time_indexed=1 half=1
+Series.median: int=1 few_ints=1 float_nulls=1 bool=1 time=1 view=1 chunked=1 indexed=1 time_indexed=1 half=1
+Series.variance: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.stddev: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.value_counts: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.rank: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.rolling: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.rolling_sum: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.rolling_mean: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.rolling_min: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.rolling_max: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.rolling_quantile: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.ewm_mean: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.ewm_std: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.cut: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.qcut: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.duplicated: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.unique: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.search_sorted: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.dot: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.sum: int=0 few_ints=0 float_nulls=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.min: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.max: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.mean: int=0 few_ints=0 float_nulls=0 bool=0 view=0 chunked=0 indexed=0 time_indexed=0 half=0
+Series.all: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.any: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.take: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.where: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.filter: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series._arg_topk: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.argsort: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.arg_sort: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.materialize: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series._to_pylist: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series._values_buffer: int=0 few_ints=0 float_nulls=0 indexed=0 time_indexed=0
+Series._plain_text: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series._joined_dictionary: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series._nulls_like: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series._null_bytes: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.to_bytes: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.item: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series._item_unlabelled: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.share: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.index_names: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.slice: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.is_null_at: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.num_children: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.is_sorted: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.is_in: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.sort: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.head: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.tail: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.shift: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.top_k: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.bottom_k: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.sample: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.dt_part: int=0 few_ints=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.dt_format: int=0 few_ints=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0
+Series.dt_round: int=0 few_ints=0 time=0 view=0 chunked=0 indexed=0 time_indexed=0
+DataFrame.keys: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.share: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.index_names: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.with_index: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.__getitem__: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.__contains__: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.filter: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.select: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame._select_at: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame._with_data_columns: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.rename: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.with_column: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.take: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.column_index: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.head: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.tail: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.reverse: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.drop_nulls: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.fill_null: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.drop_nans: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.fill_nan: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.unique: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.drop_duplicates: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame._unique_rows: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame._filter_positions: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.sort_by_multi: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.sample: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.with_row_index: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.describe: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.null_count: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.reduce: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=1 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame._reduce_specs: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame._group_transform: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=1 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=1 half=1 chunked_text_nulls=0 one_long_text=0
+DataFrame.is_duplicated: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.is_unique: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.slice: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.sort_by: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.topk: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.concat: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.unpivot: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.melt: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.window: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.gap_fill: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.asof: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.interval: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.to_dummies: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.pivot: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.group_by_dynamic: int=1 few_ints=1 float_nulls=1 text=1 few_texts=1 long_text=1 bool=1 time=1 view=1 text_view=1 chunked=1 dictionary=1 list=1 text_list=1 struct=1 indexed=1 time_indexed=1 half=1 chunked_text_nulls=1 one_long_text=1
+DataFrame.query: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.join: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.compare_agg: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.partition_id: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.hash_partition: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame._full_rows: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame._type_rows: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.to_ipc: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+DataFrame.to_bytes: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+public.Series.add: int=0 float_nulls=0 bool=0 indexed=0 time_indexed=0 text=0
+public.Series.add_prefix: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.add_suffix: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.agg: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.aggregate: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.align: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.asof: int=0 float_nulls=0 text=0 bool=0 time=0 list=0
+public.Series.astype: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.autocorr: int=0 float_nulls=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.between: int=0 float_nulls=0 time=0 indexed=0 time_indexed=0
+public.Series.case_when: int=0 float_nulls=0 indexed=0 time_indexed=0
+public.Series.cast: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.clear: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.clip: int=0 float_nulls=0 indexed=0 time_indexed=0
+public.Series.clone: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.combine_first: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.compare: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.compare_series: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.convert_dtypes: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.copy: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.corr: int=0 float_nulls=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.cov: int=0 float_nulls=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.cum_prod: int=0 float_nulls=0 bool=0 indexed=0 time_indexed=0
+public.Series.cum_sum: int=0 float_nulls=0 bool=0 indexed=0 time_indexed=0
+public.Series.cumprod: int=0 float_nulls=0 bool=0 indexed=0 time_indexed=0
+public.Series.cumsum: int=0 float_nulls=0 bool=0 indexed=0 time_indexed=0
+public.Series.cut: int=0 float_nulls=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.degrees: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.describe: int=1 float_nulls=3 bool=1 indexed=1 time_indexed=1
+public.Series.diff: int=0 float_nulls=0 time=0 indexed=0 time_indexed=0
+public.Series.div: int=0 float_nulls=0 bool=0 indexed=0 time_indexed=0
+public.Series.divide: int=0 float_nulls=0 bool=0 indexed=0 time_indexed=0
+public.Series.divmod: int=0 float_nulls=0 bool=0 indexed=0 time_indexed=0
+public.Series.drop: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.drop_duplicates: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.dropna: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.eq: int=0 float_nulls=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.equals: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.factorize: int=0 float_nulls=0 bool=0 time=0 indexed=0 time_indexed=0 text=0
+public.Series.fillna: int=0 float_nulls=0 bool=0 indexed=0 time_indexed=0
+public.Series.first: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.first_valid_index: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.fmax: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.fmin: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.full_like: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.gather: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.ge: int=0 float_nulls=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.get: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.get_level_values: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.gt: int=0 float_nulls=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.has_nulls: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.infer_objects: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.is_empty: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.is_in: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.is_not_nan: int=0 float_nulls=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.isin: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.item: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.keys: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.kurt: int=0 float_nulls=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.kurtosis: int=0 float_nulls=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.last: int=0 float_nulls=0 text=0 bool=0 time=0 list=0
+public.Series.last_valid_index: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.le: int=0 float_nulls=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.len: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.lt: int=0 float_nulls=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.mask: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.memory_usage: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.mode: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.mul: int=0 float_nulls=0 bool=0 indexed=0 time_indexed=0
+public.Series.multiply: int=0 float_nulls=0 bool=0 indexed=0 time_indexed=0
+public.Series.ne: int=0 float_nulls=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.nlargest: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.nsmallest: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.pct_change: int=0 float_nulls=0 indexed=0 time_indexed=0
+public.Series.radd: int=0 float_nulls=0 bool=0 indexed=0 time_indexed=0
+public.Series.radians: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.rank: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.rdiv: int=0 float_nulls=0 bool=0 indexed=0 time_indexed=0
+public.Series.rdivmod: int=0 float_nulls=0 bool=0 indexed=0 time_indexed=0
+public.Series.reindex: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.reindex_like: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.rename_axis: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.repeat: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.replace: int=0 float_nulls=0 text=0 indexed=0 time_indexed=0
+public.Series.reset_index: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.rfloordiv: int=0 float_nulls=0 bool=0 indexed=0 time_indexed=0
+public.Series.rmod: int=0 float_nulls=0 bool=0 indexed=0 time_indexed=0
+public.Series.rmul: int=0 float_nulls=0 bool=0 indexed=0 time_indexed=0
+public.Series.round: int=0 float_nulls=0 indexed=0 time_indexed=0
+public.Series.rpow: int=0 float_nulls=0 bool=0 indexed=0 time_indexed=0
+public.Series.rsub: int=0 float_nulls=0 bool=0 indexed=0 time_indexed=0
+public.Series.rtruediv: int=0 float_nulls=0 bool=0 indexed=0 time_indexed=0
+public.Series.sample: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.sem: int=0 float_nulls=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.set_axis: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.shift: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.skew: int=0 float_nulls=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.sort_index: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.sort_values: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.std: int=0 float_nulls=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.sub: int=0 float_nulls=0 bool=0 indexed=0 time_indexed=0
+public.Series.subtract: int=0 float_nulls=0 bool=0 indexed=0 time_indexed=0
+public.Series.tail: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.take: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.to_frame: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.transform: int=0 float_nulls=0 bool=0 indexed=0 time_indexed=0
+public.Series.truediv: int=0 float_nulls=0 bool=0 indexed=0 time_indexed=0
+public.Series.truncate: int=0 float_nulls=0 text=0 bool=0 time=0 time_indexed=0
+public.Series.update: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.Series.value_counts: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.var: int=0 float_nulls=0 bool=0 time=0 indexed=0 time_indexed=0
+public.Series.where: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.abs: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.add: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.add_prefix: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.add_suffix: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.agg: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.aggregate: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.align: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.all: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.any: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.asof: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.assign: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.astype: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.backfill: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.bfill: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.bottom_k: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.cast: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.clear: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.clip: int=0 float_nulls=0 text=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.clone: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.collect_schema: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.combine_first: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.compare: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.compare_agg: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.concat: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.convert_dtypes: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.copy: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.corr: int=1 float_nulls=1 text=1 bool=1 time=1 list=1 indexed=1 time_indexed=1
+public.DataFrame.corrwith: int=1 float_nulls=1 text=1 bool=1 time=1 list=1 indexed=1 time_indexed=1
+public.DataFrame.count: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.cov: int=1 float_nulls=1 text=1 bool=1 time=1 list=1 indexed=1 time_indexed=1
+public.DataFrame.cummax: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.cummin: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.cumprod: int=0 float_nulls=0 text=0 bool=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.cumsum: int=0 float_nulls=0 text=0 bool=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.describe: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.diff: int=0 float_nulls=0 text=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.div: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.divide: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.dot: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.drop: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.drop_duplicates: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.DataFrame.drop_nans: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.drop_nulls: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.dropna: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.duplicated: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.DataFrame.eq: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.DataFrame.equals: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.eval: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.ffill: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.fill_null: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.fillna: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.filter: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.first_valid_index: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.floordiv: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.gap_fill: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.gather: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.gather_every: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.ge: int=0 float_nulls=0 bool=0 time=0 indexed=0 time_indexed=0
+public.DataFrame.get: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.get_column: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.get_column_index: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.get_columns: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.get_level_values: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.group_by_dynamic: int=1 float_nulls=1 text=1 bool=1 time=1 list=1 indexed=1 time_indexed=1
+public.DataFrame.gt: int=0 float_nulls=0 bool=0 time=0 indexed=0 time_indexed=0
+public.DataFrame.hash_partition: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.head: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.hstack: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.idxmax: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.idxmin: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.index_levels: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.infer_objects: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.info: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.insert: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.interpolate: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.interval: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.is_duplicated: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.DataFrame.is_empty: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.is_sorted: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.is_unique: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.DataFrame.isin: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.DataFrame.isna: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.isnull: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.item: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.join: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.join_asof: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.kurt: int=1 float_nulls=1 text=1 bool=1 time=1 list=1 indexed=1 time_indexed=1
+public.DataFrame.kurtosis: int=1 float_nulls=1 text=1 bool=1 time=1 list=1 indexed=1 time_indexed=1
+public.DataFrame.last_valid_index: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.le: int=0 float_nulls=0 bool=0 time=0 indexed=0 time_indexed=0
+public.DataFrame.limit: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.lt: int=0 float_nulls=0 bool=0 time=0 indexed=0 time_indexed=0
+public.DataFrame.mask: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.max: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.max_horizontal: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.mean: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.mean_horizontal: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.median: int=1 float_nulls=3 text=1 bool=2 time=1 list=1 indexed=1 time_indexed=1
+public.DataFrame.melt: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.memory_usage: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.merge: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.min: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.min_horizontal: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.mod: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.mode: int=1 float_nulls=1 text=1 bool=1 time=1 list=1 indexed=1 time_indexed=1
+public.DataFrame.mul: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.multiply: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.n_unique: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.DataFrame.ne: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.DataFrame.nlargest: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.notna: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.notnull: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.nsmallest: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.null_count: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.nunique: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.pad: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.partition_by: int=1 float_nulls=1 text=1 bool=1 time=1 list=1 indexed=1 time_indexed=1
+public.DataFrame.pct_change: int=0 float_nulls=0 text=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.pivot: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.pivot_table: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.pow: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.prod: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.product: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.quantile: int=1 float_nulls=3 text=1 bool=2 time=1 list=1 indexed=1 time_indexed=1
+public.DataFrame.query: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.radd: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.rank: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.rdiv: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.reduce: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.reindex: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.reindex_like: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.remove: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.rename: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.rename_axis: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.replace: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.reset_index: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.reverse: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.rfloordiv: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.rmod: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.rmul: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.round: int=0 float_nulls=0 text=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.row: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.rpow: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.rsub: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.rtruediv: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.sample: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.select: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.select_dtypes: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.select_seq: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.sem: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.set_axis: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.set_index: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.shift: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.skew: int=1 float_nulls=1 text=1 bool=1 time=1 list=1 indexed=1 time_indexed=1
+public.DataFrame.slice: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.sort: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.sort_by: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.DataFrame.sort_by_multi: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.DataFrame.sort_index: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.sort_values: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.std: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.sub: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.subtract: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.sum: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.sum_horizontal: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.tail: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.take: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.to_dummies: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.to_series: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.top_k: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.topk: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.DataFrame.transform: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.truediv: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.truncate: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.union: int=1 float_nulls=1 text=1 bool=0 time=1 indexed=1 time_indexed=1
+public.DataFrame.unique: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
+public.DataFrame.unpivot: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.update: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.value_counts: int=5 float_nulls=2 text=8 bool=2 time=2 indexed=5 time_indexed=5
+public.DataFrame.var: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.vstack: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.where: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.with_column: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.with_columns: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.with_columns_seq: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.with_row_index: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
+public.DataFrame.xs: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0
+Series.str_strip: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_lstrip: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_rstrip: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.to_lowercase: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.to_uppercase: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_len_bytes: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 list=0 text_list=0 chunked_text_nulls=0 one_long_text=0
+Series.str_len_chars: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0 list=0 text_list=0
+Series.fnv1a: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.hex64_parse: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.dictionary_encode: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_eq: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_contains: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_starts_with: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_ends_with: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_matches: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_search: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_like: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_find: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_replace: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_replace_all: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_slice: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_slice_stop: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_pad_start: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_pad_end: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_zfill: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_split: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_extract: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_regex_replace: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_case: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_is: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_count: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_rfind: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_remove_prefix: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_remove_suffix: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_repeat: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_center: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_cat: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_findall: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_partition: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_normalize: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_translate: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.str_wrap: text=0 few_texts=0 long_text=0 text_view=0 dictionary=0 chunked_text_nulls=0 one_long_text=0
+Series.logical_not: bool=0
+Series.logical: bool=0
+Series._arg_true: bool=0
+public.Series.not_: bool=0
+Series.dt_date: time=0
+Series.dt_time: time=0
+Series._physical: time=0 half=0
+Series.dt_as_unit: time=0
+Series.with_timezone: time=0
+Series.dt_tz_localize: time=0
+Series._dictionary_parts: dictionary=0
+Series.list_len: list=0 text_list=0
+Series.child: list=0 text_list=0 struct=0
+Series.list_get: list=0 text_list=0
+DataFrame.explode: list=0 text_list=0
+DataFrame.unnest: list=0 text_list=0
+public.Series.explode: list=0
+public.DataFrame.explode: list=0
+public.DataFrame.unnest: list=0
+Series.list_join: text_list=0
+public.Series.xs: indexed=0
+public.Series.asfreq: time_indexed=0
+public.Series.at_time: time_indexed=0
+public.Series.between_time: time_indexed=0
+public.Series.tz_localize: time_indexed=0
+public.DataFrame.asfreq: time_indexed=0
+public.DataFrame.at_time: time_indexed=0
+public.DataFrame.between_time: time_indexed=0
+public.DataFrame.first: time_indexed=0
+public.DataFrame.last: time_indexed=0
+public.DataFrame.tz_localize: time_indexed=0
+python.series_from_list: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+python.series_from_numpy: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+python.is_in_list: int=0 few_ints=0 text=0 few_texts=0 long_text=0 bool=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 one_long_text=0 time=0
+python.lazy_take: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+python.frame_from_bytes: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.plan.scan: plan_floats=0 plan_texts=0
+dftu.plan.scan.spilled: plan_floats=0 plan_texts=0
+dftu.plan.filter: plan_floats=0 plan_texts=0
+dftu.plan.filter.spilled: plan_floats=0 plan_texts=0
+dftu.plan.drop_nulls: plan_floats=0 plan_texts=0
+dftu.plan.drop_nulls.spilled: plan_floats=0 plan_texts=0
+dftu.plan.slice: plan_floats=0 plan_texts=0
+dftu.plan.slice.spilled: plan_floats=0 plan_texts=0
+dftu.plan.tail: plan_floats=0 plan_texts=0
+dftu.plan.tail.spilled: plan_floats=0 plan_texts=0
+dftu.plan.reverse: plan_floats=0 plan_texts=0
+dftu.plan.reverse.spilled: plan_floats=0 plan_texts=0
+dftu.plan.take: plan_floats=1 plan_texts=1
+dftu.plan.take.spilled: plan_floats=1 plan_texts=1
+dftu.plan.sample: plan_floats=0 plan_texts=0
+dftu.plan.sample.spilled: plan_floats=0 plan_texts=0
+dftu.plan.sort: plan_floats=0 plan_texts=0
+dftu.plan.sort.spilled: plan_floats=0 plan_texts=0
+dftu.plan.sort_x: plan_floats=0 plan_texts=0
+dftu.plan.sort_x.spilled: plan_floats=0 plan_texts=0
+dftu.plan.sort_multi: plan_floats=0 plan_texts=0
+dftu.plan.sort_multi.spilled: plan_floats=0 plan_texts=0
+dftu.plan.topk: plan_floats=0 plan_texts=0
+dftu.plan.topk.spilled: plan_floats=0 plan_texts=0
+dftu.plan.unique: plan_floats=0 plan_texts=0
+dftu.plan.unique.spilled: plan_floats=0 plan_texts=0
+dftu.plan.head_by: plan_floats=0 plan_texts=0
+dftu.plan.head_by.spilled: plan_floats=0 plan_texts=0
+dftu.plan.is_unique: plan_floats=0 plan_texts=0
+dftu.plan.is_unique.spilled: plan_floats=0 plan_texts=0
+dftu.plan.unpivot: plan_floats=0 plan_texts=0
+dftu.plan.unpivot.spilled: plan_floats=0 plan_texts=0
+dftu.plan.concat: plan_floats=0 plan_texts=0
+dftu.plan.concat.spilled: plan_floats=0 plan_texts=0
+dftu.plan.to_dummies: plan_floats=0 plan_texts=0
+dftu.plan.to_dummies.spilled: plan_floats=0 plan_texts=0
+dftu.plan.inner_join: plan_floats=0 plan_texts=0
+dftu.plan.inner_join.spilled: plan_floats=0 plan_texts=0
+dftu.plan.left_join: plan_floats=0 plan_texts=0
+dftu.plan.left_join.spilled: plan_floats=0 plan_texts=0
+dftu.plan.right_join: plan_floats=0 plan_texts=0
+dftu.plan.right_join.spilled: plan_floats=0 plan_texts=0
+dftu.plan.outer_join: plan_floats=0 plan_texts=0
+dftu.plan.outer_join.spilled: plan_floats=0 plan_texts=0
+dftu.plan.semi_join: plan_floats=0 plan_texts=0
+dftu.plan.semi_join.spilled: plan_floats=0 plan_texts=0
+dftu.plan.cross_join: plan_floats=0 plan_texts=0
+dftu.plan.cross_join.spilled: plan_floats=0 plan_texts=0
+dftu.plan.lookup_join: plan_floats=0 plan_texts=0
+dftu.plan.lookup_join.spilled: plan_floats=0 plan_texts=0
+dftu.plan.nest_join: plan_floats=0 plan_texts=0
+dftu.plan.nest_join.spilled: plan_floats=0 plan_texts=0
+dftu.plan.compare_agg: plan_floats=0 plan_texts=0
+dftu.plan.compare_agg.spilled: plan_floats=0 plan_texts=0
+dftu.plan.asof: plan_floats=0 plan_texts=0
+dftu.plan.asof.spilled: plan_floats=0 plan_texts=0
+dftu.plan.asof_by: plan_floats=0 plan_texts=0
+dftu.plan.asof_by.spilled: plan_floats=0 plan_texts=0
+dftu.plan.interval: plan_floats=0 plan_texts=0
+dftu.plan.interval.spilled: plan_floats=0 plan_texts=0
+dftu.plan.cumsum: plan_floats=0 plan_texts=0
+dftu.plan.cumsum.spilled: plan_floats=0 plan_texts=0
+dftu.plan.shift: plan_floats=0 plan_texts=0
+dftu.plan.shift.spilled: plan_floats=0 plan_texts=0
+dftu.plan.with_column: plan_floats=0 plan_texts=0
+dftu.plan.with_column.spilled: plan_floats=0 plan_texts=0
+dftu.plan.window_row_number: plan_floats=0 plan_texts=0
+dftu.plan.window_row_number.spilled: plan_floats=0 plan_texts=0
+dftu.plan.window_lag: plan_floats=0 plan_texts=0
+dftu.plan.window_lag.spilled: plan_floats=0 plan_texts=0
+dftu.plan.window_lead: plan_floats=0 plan_texts=0
+dftu.plan.window_lead.spilled: plan_floats=0 plan_texts=0
+dftu.plan.window_running_sum: plan_floats=0 plan_texts=0
+dftu.plan.window_running_sum.spilled: plan_floats=0 plan_texts=0
+dftu.plan.window_frame_sum: plan_floats=0 plan_texts=0
+dftu.plan.window_frame_sum.spilled: plan_floats=0 plan_texts=0
+dftu.plan.window_frame_min: plan_floats=0 plan_texts=0
+dftu.plan.window_frame_min.spilled: plan_floats=0 plan_texts=0
+dftu.plan.window_frame_quantile: plan_floats=0 plan_texts=0
+dftu.plan.window_frame_quantile.spilled: plan_floats=0 plan_texts=0
+dftu.plan.window_frame_collect: plan_floats=0 plan_texts=0
+dftu.plan.window_frame_collect.spilled: plan_floats=0 plan_texts=0
+dftu.plan.window_first_value: plan_floats=0 plan_texts=0
+dftu.plan.window_first_value.spilled: plan_floats=0 plan_texts=0
+dftu.plan.window_nth_value: plan_floats=0 plan_texts=0
+dftu.plan.window_nth_value.spilled: plan_floats=0 plan_texts=0
+dftu.plan.window_fill_forward: plan_floats=0 plan_texts=0
+dftu.plan.window_fill_forward.spilled: plan_floats=0 plan_texts=0
+dftu.plan.window_ntile: plan_floats=0 plan_texts=0
+dftu.plan.window_ntile.spilled: plan_floats=0 plan_texts=0
+dftu.plan.window_cume_dist: plan_floats=0 plan_texts=0
+dftu.plan.window_cume_dist.spilled: plan_floats=0 plan_texts=0
+dftu.plan.window_sessionize: plan_floats=0 plan_texts=0
+dftu.plan.window_sessionize.spilled: plan_floats=0 plan_texts=0
+dftu.plan.window_lag_by: plan_floats=0 plan_texts=0
+dftu.plan.window_lag_by.spilled: plan_floats=0 plan_texts=0
+dftu.plan.window_lead_by: plan_floats=0 plan_texts=0
+dftu.plan.window_lead_by.spilled: plan_floats=0 plan_texts=0
+dftu.plan.window_running_max_by: plan_floats=0 plan_texts=0
+dftu.plan.window_running_max_by.spilled: plan_floats=0 plan_texts=0
+dftu.plan.window_frame_mean_by: plan_floats=0 plan_texts=0
+dftu.plan.window_frame_mean_by.spilled: plan_floats=0 plan_texts=0
+dftu.plan.window_frame_max_by: plan_floats=0 plan_texts=0
+dftu.plan.window_frame_max_by.spilled: plan_floats=0 plan_texts=0
+dftu.plan.window_rank_by: plan_floats=0 plan_texts=0
+dftu.plan.window_rank_by.spilled: plan_floats=0 plan_texts=0
+dftu.plan.window_last_value_by: plan_floats=0 plan_texts=0
+dftu.plan.window_last_value_by.spilled: plan_floats=0 plan_texts=0
+dftu.plan.window_fill_forward_by: plan_floats=0 plan_texts=0
+dftu.plan.window_fill_forward_by.spilled: plan_floats=0 plan_texts=0
+dftu.plan.window_ntile_by: plan_floats=0 plan_texts=0
+dftu.plan.window_ntile_by.spilled: plan_floats=0 plan_texts=0
+dftu.plan.window_sessionize_by: plan_floats=0 plan_texts=0
+dftu.plan.window_sessionize_by.spilled: plan_floats=0 plan_texts=0

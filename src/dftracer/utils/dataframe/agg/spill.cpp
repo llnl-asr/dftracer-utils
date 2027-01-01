@@ -76,7 +76,8 @@ class RunSource : public GroupSource {
 };
 
 // The still-live state, read in key order without mutating (and so without
-// copying) it: the groups are visited through a sorted index.
+// copying) it: the groups are visited through a sorted index. advance() reads
+// the first one.
 class LiveSource : public GroupSource {
    public:
     explicit LiveSource(const AggState& live) : live_(&live) {
@@ -86,25 +87,18 @@ class LiveSource : public GroupSource {
                   [&](std::int64_t a, std::int64_t b) {
                       return agg_key_cmp(live, a, live, b) < 0;
                   });
-        step();
     }
     bool valid() const override { return valid_; }
     const AggState& state() const override { return *cur_; }
     dstd::Result<void> advance() override {
-        step();
+        valid_ = at_ < order_.size();
+        if (!valid_) return {};
+        DFTRACER_UTILS_TRY(cur_, agg_extract_group(*live_, order_[at_]));
+        ++at_;
         return {};
     }
 
    private:
-    void step() {
-        if (at_ >= order_.size()) {
-            valid_ = false;
-            return;
-        }
-        cur_ = agg_extract_group(*live_, order_[at_++]);
-        valid_ = true;
-    }
-
     const AggState* live_;
     dstd::Vector<std::int64_t> order_;
     std::size_t at_ = 0;
@@ -195,11 +189,9 @@ dstd::Result<DataFrame> AggSpiller::drain(
     const AggState& live, dstd::Span<const dstd::String> key_names) const {
     const std::size_t run_count = runs();
     if (run_count == 0) {
-        DataFrame whole = agg_finalize(live, key_names);
-        if (dstd::Result<void> checked = agg_check(live); !checked)
-            return checked.error();
-        return whole;
+        return agg_finalize(live, key_names);
     }
+    DFTRACER_UTILS_TRY_VOID(agg_check(live));
     PartForms forms = impl_->forms;
     forms.add(live);
     if (auto met = forms.check_types(live); !met) return met.error();
@@ -246,7 +238,9 @@ dstd::Result<DataFrame> AggSpiller::drain(
         }
     }
     room.release();
-    sources.push_back(dstd::make_unique<LiveSource>(live));
+    auto live_source = dstd::make_unique<LiveSource>(live);
+    DFTRACER_UTILS_TRY_VOID(live_source->advance());
+    sources.push_back(std::move(live_source));
 
     dstd::Vector<DataFrame> parts;
     AggStatePtr merged = agg_new(specs);
@@ -268,20 +262,22 @@ dstd::Result<DataFrame> AggSpiller::drain(
                 return meet.error();
             if (dstd::Result<void> met = forms.meet(*merged); !met)
                 return met.error();
-            parts.push_back(agg_finalize(*merged, key_names));
-            if (dstd::Result<void> checked = agg_check(*merged); !checked)
-                return checked.error();
+            DFTRACER_UTILS_TRY(DataFrame part,
+                               agg_finalize(*merged, key_names));
+            parts.push_back(std::move(part));
             merged = agg_new(specs);
             in_chunk = 0;
         }
         // Snapshot the winning key: advancing its own source mid-loop would
         // otherwise mutate the state the remaining comparisons read.
-        const AggStatePtr win = agg_extract_group(
-            sources[static_cast<std::size_t>(best)]->state(), 0);
+        DFTRACER_UTILS_TRY(
+            const AggStatePtr win,
+            agg_extract_group(sources[static_cast<std::size_t>(best)]->state(),
+                              0));
         for (auto& src : sources) {
             if (!src->valid()) continue;
             if (agg_key_cmp(src->state(), 0, *win, 0) != 0) continue;
-            agg_merge(*merged, src->state());
+            DFTRACER_UTILS_TRY_VOID(agg_merge(*merged, src->state()));
             auto advanced = src->advance();
             if (!advanced) return advanced.error();
         }
@@ -290,9 +286,8 @@ dstd::Result<DataFrame> AggSpiller::drain(
     if (in_chunk > 0 || parts.empty()) {
         if (dstd::Result<void> met = forms.meet(*merged); !met)
             return met.error();
-        parts.push_back(agg_finalize(*merged, key_names));
-        if (dstd::Result<void> checked = agg_check(*merged); !checked)
-            return checked.error();
+        DFTRACER_UTILS_TRY(DataFrame part, agg_finalize(*merged, key_names));
+        parts.push_back(std::move(part));
     }
     if (parts.size() == 1) return std::move(parts.front());
 

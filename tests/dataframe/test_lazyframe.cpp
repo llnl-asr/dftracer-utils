@@ -3169,9 +3169,12 @@ TEST_SUITE("lazyframe") {
 
     TEST_CASE("take reports an index past the end") {
         DataFrame df = make_df();
-        CHECK_FALSE(
-            run_result(df.lazy().memory_budget(1).take({1, 99}).collect(2))
-                .has_value());
+        CHECK_FALSE(run_result(df.lazy()
+                                   .memory_budget(1)
+                                   .take(dftu_utils_test::span_of<std::int64_t>(
+                                       {1, 99}))
+                                   .collect(2))
+                        .has_value());
     }
 
     TEST_CASE("lazy filter_mask matches the eager DataFrame::filter(mask)") {

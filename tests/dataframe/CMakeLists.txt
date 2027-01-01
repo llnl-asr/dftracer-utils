@@ -62,16 +62,28 @@ set(DATAFRAME_TEST_SOURCES test_mask.cpp test_series.cpp test_series_math_bitwis
                            test_validate.cpp test_reader_probe.cpp
                            test_plugin_frame.cpp test_udf_adapter.cpp
                            test_timestamp_histogram.cpp test_tz.cpp
-                           test_tz_kernels.cpp)
+                           test_tz_kernels.cpp test_step_room.cpp test_fallible_storage.cpp)
 # They read counters that exist only when DFTRACER_UTILS_TEST_PROBES is ON.
 if(DFTRACER_UTILS_TEST_PROBES)
   list(APPEND DATAFRAME_TEST_SOURCES test_group_windows.cpp test_group_op.cpp
                                      test_group_memory.cpp
+                                     test_group_refused.cpp
+                                     test_rows_refused.cpp test_first_error.cpp
                                      test_group_dynamic.cpp
                                      test_spill_full_disk.cpp
                                      test_spool_gather.cpp
                                      test_eager_budget.cpp
                                      test_query_run.cpp)
+endif()
+# Under a sanitizer or in WebAssembly it takes half an hour, and its counts say
+# nothing new.
+set(has_plain_blocks ${DFTRACER_UTILS_TEST_PROBES})
+if(DFTRACER_UTILS_ENABLE_TSAN OR DFTRACER_UTILS_ENABLE_ASAN
+   OR DFTRACER_UTILS_ENABLE_UBSAN OR EMSCRIPTEN)
+  set(has_plain_blocks OFF)
+endif()
+if(has_plain_blocks)
+  list(APPEND DATAFRAME_TEST_SOURCES test_plain_blocks.cpp)
 endif()
 
 foreach(test_file ${DATAFRAME_TEST_SOURCES})
@@ -156,20 +168,32 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
                    "an unpivot of uneven text*" "the dummies of*long*")
   endif()
   # Too slow under a sanitizer for one time limit.
-  set(split_spill OFF)
+  set(part_ends)
   if(bin_exec STREQUAL "test_spill"
      AND (DFTRACER_UTILS_ENABLE_TSAN OR DFTRACER_UTILS_ENABLE_ASAN
           OR DFTRACER_UTILS_ENABLE_UBSAN))
-    set(split_spill ON)
+    set(part_ends 14 15 17)
+  elseif(bin_exec STREQUAL "test_rows_refused"
+         AND (DFTRACER_UTILS_ENABLE_TSAN OR DFTRACER_UTILS_ENABLE_ASAN
+              OR DFTRACER_UTILS_ENABLE_UBSAN))
+    set(part_ends 3 4 21 22 23 24)
+  elseif(bin_exec STREQUAL "test_group_refused"
+         AND (DFTRACER_UTILS_ENABLE_TSAN OR DFTRACER_UTILS_ENABLE_ASAN
+              OR DFTRACER_UTILS_ENABLE_UBSAN))
+    set(part_ends 7 9 10 13 15)
+  elseif(bin_exec STREQUAL "test_plain_blocks")
+    set(part_ends 7 13 22 23 24)
   endif()
-  if(NOT bin_exec IN_LIST cap_sweeps)
+  # test_rows_refused runs on each heap, below.
+  if(NOT bin_exec IN_LIST cap_sweeps AND NOT bin_exec STREQUAL
+                                         "test_rows_refused")
     set(not_here ${slow_cases} ${peak_cases})
     list(JOIN not_here "," not_here)
     if(not_here)
       set(not_here "--test-case-exclude=${not_here}")
     endif()
-    if(split_spill)
-      add_test_parts(dataframe/${bin_exec} ${target_name} "14;15;17"
+    if(part_ends)
+      add_test_parts(dataframe/${bin_exec} ${target_name} "${part_ends}"
                      FILTER "${not_here}")
     else()
       add_test(NAME dataframe/${bin_exec} COMMAND ${target_name} ${not_here})
@@ -211,6 +235,24 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
     target_compile_definitions(
       ${target_name} PRIVATE
       DFTRACER_UTILS_TZ_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data/tz")
+  endif()
+  if(bin_exec STREQUAL "test_fallible_storage")
+    add_heap_tests(dataframe/${bin_exec} ${target_name})
+  elseif(bin_exec STREQUAL "test_rows_refused")
+    # The calls of a part on a debug heap cost their square, as is_slow() in the
+    # test says.
+    add_heap_tests(
+      dataframe/${bin_exec} ${target_name}
+      PART_ENDS ${part_ends}
+      DEBUG_PART_ENDS 3 4 21 22 23 24
+      SLOW_ON_DEBUG
+      "*of four threads*,*plan with*files*,*of a group transform*")
+  endif()
+  if(bin_exec STREQUAL "test_plain_blocks" OR bin_exec STREQUAL
+                                              "test_rows_refused")
+    target_compile_definitions(
+      ${target_name}
+      PRIVATE PLAIN_BLOCKS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/data/plain_blocks.txt")
   endif()
   # 1.2M rows folded per case on every thread count, which is slower still
   # under coverage.
@@ -364,3 +406,17 @@ target_link_libraries(dataframe_test_scalar_macros_c PRIVATE dftracer_utils)
 target_set_warnings(dataframe_test_scalar_macros_c)
 set_target_properties(dataframe_test_scalar_macros_c PROPERTIES OUTPUT_NAME test_scalar_macros_c)
 add_test(NAME dataframe/test_scalar_macros_c COMMAND dataframe_test_scalar_macros_c)
+
+# The same check for the methods of the extension of this build, the only one
+# that has the probes.
+if(has_plain_blocks AND TARGET dftracer_utils_ext)
+  find_package(Python COMPONENTS Interpreter REQUIRED)
+  foreach(part RANGE 3)
+    add_test(
+      NAME dataframe/plain_blocks_python_part${part}
+      COMMAND
+        ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/plain_blocks.py
+        $<TARGET_FILE:dftracer_utils_ext>
+        ${CMAKE_CURRENT_SOURCE_DIR}/data/plain_blocks.txt ${part}/4)
+  endforeach()
+endif()

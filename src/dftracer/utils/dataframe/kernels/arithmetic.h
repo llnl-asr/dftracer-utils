@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_DATAFRAME_KERNELS_ARITHMETIC_H
 
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/scalar.h>
 
 #include <cstdint>
@@ -15,13 +16,13 @@ namespace dftracer::utils::dataframe {
 /// refused); an integer overflow wraps. Invalid (empty) when the types or the
 /// lengths do not fit.
 inline Series add(const Series& a, const Series& b) {
-    return Series{dftu_series_add(a.handle(), b.handle())};
+    return Series{entry(dftu_series_add, a.handle(), b.handle())};
 }
 inline Series sub(const Series& a, const Series& b) {
-    return Series{dftu_series_sub(a.handle(), b.handle())};
+    return Series{entry(dftu_series_sub, a.handle(), b.handle())};
 }
 inline Series mul(const Series& a, const Series& b) {
-    return Series{dftu_series_mul(a.handle(), b.handle())};
+    return Series{entry(dftu_series_mul, a.handle(), b.handle())};
 }
 
 /// How many add, sub or mul calls have read two SELECTION columns through
@@ -34,7 +35,7 @@ void count_row_list_runs() noexcept;
 /// integers use a scalar loop where a zero divisor gives 0 and the minimum over
 /// -1 wraps. Python's true division widens integers to Float64 first.
 inline Series div(const Series& a, const Series& b) {
-    return Series{dftu_series_div(a.handle(), b.handle())};
+    return Series{entry(dftu_series_div, a.handle(), b.handle())};
 }
 
 /// Elementwise arithmetic against a broadcast scalar: a + value / a - value /
@@ -43,19 +44,19 @@ inline Series div(const Series& a, const Series& b) {
 /// Carries validity; the caller checks that an int fits the column.
 template <class T>
 inline Series add_scalar(const Series& a, T value) {
-    return Series{dftu_series_add_scalar(a.handle(), to_scalar(value))};
+    return Series{entry(dftu_series_add_scalar, a.handle(), to_scalar(value))};
 }
 template <class T>
 inline Series sub_scalar(const Series& a, T value) {
-    return Series{dftu_series_sub_scalar(a.handle(), to_scalar(value))};
+    return Series{entry(dftu_series_sub_scalar, a.handle(), to_scalar(value))};
 }
 template <class T>
 inline Series mul_scalar(const Series& a, T value) {
-    return Series{dftu_series_mul_scalar(a.handle(), to_scalar(value))};
+    return Series{entry(dftu_series_mul_scalar, a.handle(), to_scalar(value))};
 }
 template <class T>
 inline Series div_scalar(const Series& a, T value) {
-    return Series{dftu_series_div_scalar(a.handle(), to_scalar(value))};
+    return Series{entry(dftu_series_div_scalar, a.handle(), to_scalar(value))};
 }
 
 /// Python-semantics floor division, remainder and power (kernels/
@@ -63,22 +64,22 @@ inline Series div_scalar(const Series& a, T value) {
 /// the weak-scalar rule of @ref add_scalar for a scalar; an integer result
 /// wraps. A zero integer divisor and a negative integer exponent are null.
 inline Series pow(const Series& a, const Series& b) {
-    return Series{dftu_series_pow(a.handle(), b.handle())};
+    return Series{entry(dftu_series_pow, a.handle(), b.handle())};
 }
 template <class T>
 inline Series floordiv_scalar(const Series& a, T value, bool reverse = false) {
-    return Series{
-        dftu_series_floordiv_scalar(a.handle(), to_scalar(value), reverse)};
+    return Series{entry(dftu_series_floordiv_scalar, a.handle(),
+                        to_scalar(value), reverse)};
 }
 template <class T>
 inline Series mod_scalar(const Series& a, T value, bool reverse = false) {
     return Series{
-        dftu_series_mod_scalar(a.handle(), to_scalar(value), reverse)};
+        entry(dftu_series_mod_scalar, a.handle(), to_scalar(value), reverse)};
 }
 template <class T>
 inline Series pow_scalar(const Series& a, T value, bool reverse = false) {
     return Series{
-        dftu_series_pow_scalar(a.handle(), to_scalar(value), reverse)};
+        entry(dftu_series_pow_scalar, a.handle(), to_scalar(value), reverse)};
 }
 
 /// Nulls filled from the nearest present value before (ffill) or after

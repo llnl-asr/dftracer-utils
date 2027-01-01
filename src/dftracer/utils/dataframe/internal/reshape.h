@@ -37,7 +37,7 @@ struct GroupDistinct {
 /// of their first rows. Nullopt for a key a group-by by ids does not take, a
 /// value of a float type (a NaN is missing too) or one with no per-row value.
 /// Defined in agg/group.cpp, next to the group-by key rules it shares.
-dstd::Optional<GroupDistinct> group_distinct_counts(
+dstd::Result<dstd::Optional<GroupDistinct>> group_distinct_counts(
     dstd::Span<const Series> keys, const Series& value);
 
 /// For an unstack: the row that fills each cell of the result, column by

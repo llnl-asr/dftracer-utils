@@ -20,9 +20,11 @@
 #include <dftracer/utils/dataframe/internal/frame_index.h>
 #include <dftracer/utils/dataframe/internal/nested_view.h>
 #include <dftracer/utils/dataframe/internal/numeric_dispatch.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/radix_dedup.h>  // parallel dedup
 #include <dftracer/utils/dataframe/internal/reshape.h>      // dictionary_of
 #include <dftracer/utils/dataframe/internal/rest_column.h>  // struct_of_length
+#include <dftracer/utils/dataframe/internal/row_keys.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/internal/string_reader.h>
 #include <dftracer/utils/dataframe/internal/temporal_arith.h>
@@ -32,11 +34,13 @@
 #include <dftracer/utils/dataframe/internal/view_builder.h>
 #include <dftracer/utils/dataframe/internal/wrapping.h>
 #include <dftracer/utils/dataframe/join.h>  // gathered_bytes
+#include <dftracer/utils/dataframe/kernels/cast.h>
 #include <dftracer/utils/dataframe/kernels/dictionary.h>
 #include <dftracer/utils/dataframe/kernels/field_stat.h>
 #include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/kernels/group_by.h>
 #include <dftracer/utils/dataframe/kernels/nan_rows.h>
+#include <dftracer/utils/dataframe/kernels/rows.h>
 #include <dftracer/utils/dataframe/kernels/sort.h>
 #include <dftracer/utils/dataframe/lazy/common.h>
 #include <dftracer/utils/dataframe/parallel.h>
@@ -54,6 +58,7 @@
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
+#include <dftracer/utils/dstd/try_reserve.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/json/fmt.h>
 #include <dftracer/utils/json/json_escape.h>
@@ -86,9 +91,8 @@ dftu_series* dftu_chunk_results(
     dftracer::utils::dstd::Vector<dftracer::utils::dataframe::Series> owned;
     owned.reserve(parts.size());
     for (dftu_series* p : parts) owned.emplace_back(p);
-    dftracer::utils::dstd::Result<dftracer::utils::dataframe::Series> column =
-        dftracer::utils::dataframe::chunked_column(std::move(owned));
-    return column ? column->release() : nullptr;
+    return dftracer::utils::dataframe::or_null(
+        dftracer::utils::dataframe::chunked_column(std::move(owned)));
 }
 
 namespace dftracer::utils::dataframe {
@@ -178,7 +182,7 @@ dstd::Result<Series> chunked_column(dstd::Vector<Series> parts) {
         if (!is_nested(p.type()) || flat_or_flat_chunks(*p.handle())) continue;
         // A SELECTION or DICTIONARY over a nested column is made FLAT first (a
         // copy of its rows), so its real nested type is compared and chunked.
-        Series flat = p.materialize();
+        DFTRACER_UTILS_TRY(Series flat, try_materialize(*p.handle()));
         if (!flat.valid())
             return invalid_argument<
                 "chunked_column: a nested part cannot be made flat">();
@@ -229,55 +233,76 @@ const dftu_series& flat_base(const dftu_series& c) {
     return *base;
 }
 
-Series null_column_like(const Series& like, std::int64_t n) {
+dstd::Result<Series> try_nulls(TypeId type, std::int64_t n) {
+    // A type with parameters of its own needs a column to take them from.
+    const TypeId narrow = narrow_varwidth_type(type);
+    if (!byte_width(type) && narrow != TypeId::String &&
+        narrow != TypeId::Binary)
+        return Series{};
+    Series like{new dftu_series()};
+    like.handle()->type = type;
+    return try_null_column_like(like, n);
+}
+
+// `bytes` zero bytes.
+static dstd::Result<BufferView> try_zeros(std::size_t bytes) {
+    DFTRACER_UTILS_TRY(BufferView zeros, try_make_buffer(bytes));
+    if (bytes != 0) std::memset(writable(zeros), 0, bytes);
+    return zeros;
+}
+
+dstd::Result<Series> try_null_column_like(const Series& like, std::int64_t n) {
     const dftu_series& h = flat_base(*like.handle());
     const TypeId t = h.type;
-    auto with_null_rows = [n](dftu_series* out) {
-        out->encoding = Encoding::Flat;
-        out->length = n;
-        if (n == 0) return out;
-        out->validity = zero_buffer(static_cast<std::size_t>((n + 7) / 8));
-        out->null_count = n;
-        return out;
-    };
-    if (t == TypeId::FixedSizeBinary) {
-        auto* out = new dftu_series();
-        adopt_type_from(*out, h);
-        out->data = zero_buffer(static_cast<std::size_t>(n) *
-                                static_cast<std::size_t>(h.fixed_size()));
-        return Series{with_null_rows(out)};
+    n = std::max<std::int64_t>(n, 0);
+    Series made{new dftu_series()};
+    dftu_series& out = *made.handle();
+    adopt_type_from(out, h);
+    out.encoding = Encoding::Flat;
+    out.length = n;
+    if (n != 0) {
+        DFTRACER_UTILS_TRY(out.validity, try_make_bitmap(n));
+        out.null_count = n;
+    }
+    if (t == TypeId::Struct) {
+        for (const dftu_nested& f : h.nested) {
+            DFTRACER_UTILS_TRY(
+                Series field,
+                try_null_column_like(Series{dftu_series_share(f.series.get())},
+                                     n));
+            if (!field.valid()) return Series{};
+            out.nested.push_back({adopt_series(field.release()), f.name});
+        }
+        return made;
     }
     if (t == TypeId::List || t == TypeId::LargeList || t == TypeId::Map ||
         t == TypeId::FixedSizeList) {
         if (!h.child()) return Series{};
-        const Series child_like{dftu_series_share(h.child().get())};
         const bool fixed = t == TypeId::FixedSizeList;
-        Series child =
-            null_column_like(child_like, fixed ? n * h.fixed_size() : 0);
+        DFTRACER_UTILS_TRY(
+            Series child,
+            try_null_column_like(Series{dftu_series_share(h.child().get())},
+                                 fixed ? n * h.fixed_size() : 0));
         if (!child.valid()) return Series{};
-        auto* out = new dftu_series();
-        adopt_type_from(*out, h);
-        if (!fixed) out->offsets = zero_buffer(offsets_bytes(t, n));
-        out->set_child(adopt_series(child.release()));
-        return Series{with_null_rows(out)};
-    }
-    if (t == TypeId::Struct) {
-        auto* out = new dftu_series();
-        adopt_type_from(*out, h);
-        for (const dftu_nested& f : h.nested) {
-            Series field =
-                null_column_like(Series{dftu_series_share(f.series.get())}, n);
-            if (!field.valid()) {
-                dftu_series_free(out);
-                return Series{};
-            }
-            out->nested.push_back({adopt_series(field.release()), f.name});
+        if (!fixed) {
+            DFTRACER_UTILS_TRY(out.offsets, try_zeros(offsets_bytes(t, n)));
         }
-        return Series{with_null_rows(out)};
+        out.set_child(adopt_series(child.release()));
+        return made;
     }
-    Series flat = Series::nulls(t, n);
-    if (flat.valid()) adopt_type_from(*flat.handle(), h);
-    return flat;
+    if (narrow_varwidth_type(t) == TypeId::String ||
+        narrow_varwidth_type(t) == TypeId::Binary) {
+        DFTRACER_UTILS_TRY(out.offsets, try_zeros(offsets_bytes(t, n)));
+        DFTRACER_UTILS_TRY(out.data, try_zeros(0));
+        return made;
+    }
+    if (!byte_width(t, h.fixed_size())) return Series{};
+    DFTRACER_UTILS_TRY(
+        out.data, try_zeros(t == TypeId::FixedSizeBinary
+                                ? static_cast<std::size_t>(n) *
+                                      static_cast<std::size_t>(h.fixed_size())
+                                : buffer_bytes(t, n)));
+    return made;
 }
 
 dstd::Result<Series> join_chunks(const Series& c) {
@@ -288,9 +313,12 @@ dstd::Result<Series> join_chunks(const Series& c) {
     parts.reserve(c.handle()->nested.size());
     for (const dftu_nested& n : c.handle()->nested) {
         // The text join reads no CONSTANT layer, so such a chunk is expanded.
-        owned.emplace_back(has_constant_layer(*n.series)
-                               ? dftu_series_materialize(n.series.get())
-                               : dftu_series_share(n.series.get()));
+        if (has_constant_layer(*n.series)) {
+            DFTRACER_UTILS_TRY(Series flat, try_materialize(*n.series));
+            owned.push_back(std::move(flat));
+        } else {
+            owned.emplace_back(dftu_series_share(n.series.get()));
+        }
         if (!owned.back().valid())
             return invalid_argument<"concat: a chunk cannot be expanded">();
         parts.push_back(&owned.back());
@@ -301,23 +329,19 @@ dstd::Result<Series> join_chunks(const Series& c) {
 // One gather per column, each fanning out over its rows. The result is
 // FLAT, so a frame that is filtered once and read many times pays the gather
 // once; a run of rising indices is a slice of each column instead.
-static DataFrame take_raw(const DataFrame& b,
-                          dstd::Span<const std::int64_t> indices) {
+static dstd::Result<DataFrame> take_raw(
+    const DataFrame& b, dstd::Span<const std::int64_t> indices) {
     DataFrame out;
     out.names = b.names;
-    out.columns = take_all(b.columns, indices.data(),
-                           static_cast<std::int64_t>(indices.size()));
+    DFTRACER_UTILS_TRY(out.columns,
+                       try_take_all(b.columns, indices.data(),
+                                    static_cast<std::int64_t>(indices.size())));
     return out;
 }
 
-// The same by an Int64 index column (an argsort's output), read in place.
-static DataFrame take_raw(const DataFrame& b, const Series& indices) {
-    const Series flat =
-        indices.is_flat() ? indices.share() : indices.materialize();
-    DataFrame out;
-    out.names = b.names;
-    out.columns = take_all(b.columns, flat.data<std::int64_t>(), flat.length());
-    return out;
+// The rows an argsort gives, an Int64 column of its own.
+static dstd::Span<const std::int64_t> index_span(const Series& rows) {
+    return {rows.data<std::int64_t>(), static_cast<std::size_t>(rows.length())};
 }
 
 // A filter keeping at least a quarter of a frame of this many rows or more
@@ -396,15 +420,14 @@ constexpr std::int64_t VIEW_HELD_SHARE = 16;
 constexpr double HELD_TIMES = static_cast<double>(VIEW_HELD_SHARE);
 
 // The rows of `columns` at the ascending positions `idx`, gathered.
-static dstd::Vector<Series> gather_rows(dstd::Span<const Series> columns,
-                                        const dftu_series& m, std::int64_t n,
-                                        const std::int64_t* idx,
-                                        std::int64_t count) {
+static dstd::Result<dstd::Vector<Series>> gather_rows(
+    dstd::Span<const Series> columns, const dftu_series& m, std::int64_t n,
+    const std::int64_t* idx, std::int64_t count) {
     // A FLAT Bool mask of the frame's length with no nulls is its own bitmap.
     if (!m.is_chunked() && m.encoding == Encoding::Flat &&
         m.type == TypeId::Bool && m.length == n && !m.validity.block())
-        return filter_all(columns, m.data.data(), m.length, idx, count);
-    return take_all_ascending(columns, idx, count);
+        return try_filter_all(columns, m.data.data(), m.length, idx, count);
+    return try_take_all_ascending(columns, idx, count);
 }
 
 // Which columns of `b` a filter keeping `count` rows by `m` hands out as
@@ -448,9 +471,26 @@ static dstd::Vector<bool> view_columns(const DataFrame& b, const dftu_series& m,
     return is_flat;
 }
 
-DataFrame filter_raw(const DataFrame& b, const Series& mask, Series& positions,
-                     std::uint32_t held) {
-    positions = mask_index_column(mask);
+// The rows `mask` keeps, or all of them when it has nulls or another layout.
+static std::int64_t kept_rows(const Series& mask) {
+    const dftu_series& m = *mask.handle();
+    const std::int64_t n = mask.length();
+    if (n <= 0 || m.is_chunked() || m.encoding != Encoding::Flat ||
+        m.type != TypeId::Bool || m.validity.block() || !m.data.block())
+        return n;
+    const std::uint8_t* bits = m.data.data();
+    std::int64_t count = 0;
+    const std::int64_t whole = n / 8;
+    for (std::int64_t i = 0; i < whole; ++i) count += std::popcount(bits[i]);
+    for (std::int64_t r = whole * 8; r < n; ++r)
+        count += (bits[r >> 3] >> (r & 7)) & 1;
+    return count;
+}
+
+// The rows of `b` that `mask` keeps, with no index rule applied.
+static dstd::Result<DataFrame> kept_raw(const DataFrame& b, const Series& mask,
+                                        Series& positions, std::uint32_t held) {
+    DFTRACER_UTILS_TRY(positions, try_mask_index_column(mask));
     const auto* idx = positions.data<std::int64_t>();
     const std::int64_t count = positions.length();
     const dftu_series& m = *mask.handle();
@@ -458,22 +498,33 @@ DataFrame filter_raw(const DataFrame& b, const Series& mask, Series& positions,
     DataFrame out;
     out.names = b.names;
     const dstd::Vector<bool> is_flat = view_columns(b, m, count, held);
-    if (is_flat.empty()) {
-        out.columns = gather_rows(b.columns, m, rows, idx, count);
-        return out;
-    }
     dstd::Vector<Series> flat;
     dstd::Vector<Series> rest;
-    for (std::size_t i = 0; i < b.columns.size(); ++i)
-        (is_flat[i] ? flat : rest).push_back(b.columns[i].share());
-    dstd::Vector<Series> views = select_rows(flat, positions);
-    dstd::Vector<Series> copies = gather_rows(rest, m, rows, idx, count);
+    if (!is_flat.empty())
+        for (std::size_t i = 0; i < b.columns.size(); ++i)
+            (is_flat[i] ? flat : rest).push_back(b.columns[i].share());
+    const dstd::Span<const Series> gathered =
+        is_flat.empty() ? dstd::Span<const Series>(b.columns) : rest;
+    DFTRACER_UTILS_TRY(dstd::Vector<Series> copies,
+                       gather_rows(gathered, m, rows, idx, count));
+    if (is_flat.empty()) {
+        out.columns = std::move(copies);
+        return out;
+    }
+    DFTRACER_UTILS_TRY(dstd::Vector<Series> views,
+                       try_select_rows(flat, positions));
     out.columns.reserve(b.columns.size());
     std::size_t v = 0;
     std::size_t c = 0;
     for (std::size_t i = 0; i < b.columns.size(); ++i)
         out.columns.push_back(std::move(is_flat[i] ? views[v++] : copies[c++]));
     return out;
+}
+
+dstd::Result<DataFrame> try_filter_raw(dstd::StringView who, const DataFrame& b,
+                                       const Series& mask, Series& positions,
+                                       std::uint32_t held) {
+    return named(who, kept_raw(b, mask, positions, held));
 }
 
 // The bytes of every buffer under `h`, a gather's bound for any column.
@@ -495,17 +546,7 @@ std::size_t filter_bytes(const DataFrame& b, const Series& mask,
     const dftu_series& m = *mask.handle();
     const std::int64_t n = mask.length();
     if (n <= 0) return 0;
-    std::int64_t count = n;
-    if (!m.is_chunked() && m.encoding == Encoding::Flat &&
-        m.type == TypeId::Bool && !m.validity.block() && m.data.block()) {
-        const std::uint8_t* bits = m.data.data();
-        count = 0;
-        const std::int64_t whole = n / 8;
-        for (std::int64_t i = 0; i < whole; ++i)
-            count += std::popcount(bits[i]);
-        for (std::int64_t r = whole * 8; r < n; ++r)
-            count += (bits[r >> 3] >> (r & 7)) & 1;
-    }
+    const std::int64_t count = kept_rows(mask);
     const dstd::Vector<bool> is_flat = view_columns(b, m, count, held);
     // A fixed-width column gathers its share of rows. Text can keep most of
     // its bytes in a few rows, so it counts whole.
@@ -525,15 +566,9 @@ std::size_t filter_bytes(const DataFrame& b, const Series& mask,
                                     static_cast<double>(n));
 }
 
-DataFrame filter(const DataFrame& b, const Series& mask, std::uint32_t held) {
-    Series positions;
-    DataFrame out = filter_raw(b, mask, positions, held);
-    index_keep<"take">(b, out);
-    return out;
-}
-
-static DataFrame slice_raw(const DataFrame& b, std::int64_t offset,
-                           std::int64_t len) {
+static dstd::Result<DataFrame> slice_raw(const DataFrame& b,
+                                         std::int64_t offset,
+                                         std::int64_t len) {
     const std::int64_t nrows = b.num_rows();
     offset = std::clamp<std::int64_t>(offset, 0, nrows);
     len = std::clamp<std::int64_t>(len, 0, nrows - offset);
@@ -547,16 +582,11 @@ static DataFrame slice_raw(const DataFrame& b, std::int64_t offset,
     DataFrame out;
     out.names = b.names;
     out.columns.reserve(b.columns.size());
-    dstd::Vector<std::int64_t> indices;
+    dstd::RawBuffer<std::int64_t> indices;
     for (const Series& c : b.columns) {
-        if (dftu_series* v = dftu_series_slice(c.handle(), offset, len)) {
-            out.columns.emplace_back(v);
-            continue;
-        }
-        if (indices.empty())
-            for (std::int64_t i = 0; i < len; ++i)
-                indices.push_back(offset + i);
-        out.columns.push_back(c.take(indices));
+        DFTRACER_UTILS_TRY(Series rows,
+                           try_run(*c.handle(), offset, len, indices));
+        out.columns.push_back(std::move(rows));
     }
     return out;
 }
@@ -675,16 +705,22 @@ dstd::Result<Series> dictionary_key(const Series& column, const Series& codes) {
     const dftu_series& h = *column.handle();
     Series values{dftu_series_dictionary_values(&h)};
     if (!is_string_column(h)) return dictionary_of(codes, values);
-    if (h.length >= values.length())
-        return dictionary_of(codes, values.rank(RankMethod::Dense));
-    dstd::Vector<std::int32_t> ranks;
+    if (h.length >= values.length()) {
+        DFTRACER_UTILS_TRY(const Series ranked, try_series([&] {
+                               return values.rank(RankMethod::Dense);
+                           }));
+        return dictionary_of(codes, ranked);
+    }
+    IdVector ranks;
     std::int32_t rank_count = 0;
-    dictionary_ranks(&h, ranks, rank_count);
-    dstd::Vector<std::uint8_t> valid(buffer_bytes(TypeId::Bool, h.length), 0);
-    for (std::size_t i = 0; i < ranks.size(); ++i)
-        if (ranks[i] >= 0)
-            valid[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
-    return Series::flat(TypeId::Int32, ranks.data(), h.length, valid.data());
+    DFTRACER_UTILS_TRY_VOID(dictionary_ranks(&h, ranks, rank_count));
+    DFTRACER_UTILS_TRY(auto out,
+                       MarkedColumn<std::int32_t>::try_make(h.length));
+    for (std::int64_t i = 0; i < h.length; ++i) {
+        out[i] = ranks[static_cast<std::size_t>(i)];
+        if (out[i] >= 0) out.mark(i);
+    }
+    return std::move(out).finish(TypeId::Int32);
 }
 
 std::uint64_t sort_spill_budget(const DataFrame& frame, std::size_t key_count) {
@@ -693,10 +729,10 @@ std::uint64_t sort_spill_budget(const DataFrame& frame, std::size_t key_count) {
     using dstd::bits::mul_sat;
     const auto rows = static_cast<std::size_t>(frame.num_rows());
     const auto order = mul_sat(rows, sizeof(std::int64_t));
-    // Two packed keys per row during a merge, plus the key passes. The
-    // output gather keeps the permutation after the scratch is gone.
+    // The output gather keeps the permutation after the scratch is gone.
+    // Two packed keys per row during a merge, plus the key passes.
     constexpr std::size_t PACKED_WORDS = 4;
-    const auto scratch = mul_sat(order, add_sat(PACKED_WORDS, key_count));
+    const auto scratch = mul_sat(order, PACKED_WORDS + key_count);
     std::size_t bytes = 0;
     for (const Series& column : frame.columns)
         bytes = add_sat(bytes, gathered_bytes(column));
@@ -765,8 +801,8 @@ dstd::Vector<Series> chunks_of(const Series& c) {
 }
 
 template <class Off>
-void trim_list_child(Series& column, Series& child,
-                     dstd::Span<const Off> offsets);
+dstd::Result<void> trim_list_child(Series& column, Series& child,
+                                   dstd::Span<const Off> offsets);
 
 // Whether the rows of `list` show every row of its child. True for a column
 // that is no list.
@@ -844,7 +880,8 @@ dstd::Result<Series> share_dictionaries(dstd::Vector<Series>& parts) {
             std::int64_t at = 0;
             for (Series& part : parts) {
                 const std::int64_t rows = part.length();
-                part = joined->slice(at, rows);
+                DFTRACER_UTILS_TRY(part,
+                                   try_slice(*joined->handle(), at, rows));
                 at += rows;
             }
         }
@@ -882,11 +919,14 @@ dstd::Result<Series> share_dictionaries(dstd::Vector<Series>& parts) {
             Series child{
                 dftu_series_share(part.handle()->nested[i].series.get())};
             if (is_joined && can_slice(part)) {
-                if (part.type() == TypeId::LargeList)
-                    trim_list_child(part, child, part.offsets64_span());
-                else if (part.type() == TypeId::List ||
-                         part.type() == TypeId::Map)
-                    trim_list_child(part, child, part.offsets_span());
+                if (part.type() == TypeId::LargeList) {
+                    DFTRACER_UTILS_TRY_VOID(
+                        trim_list_child(part, child, part.offsets64_span()));
+                } else if (part.type() == TypeId::List ||
+                           part.type() == TypeId::Map) {
+                    DFTRACER_UTILS_TRY_VOID(
+                        trim_list_child(part, child, part.offsets_span()));
+                }
             }
             children.push_back(std::move(child));
         }
@@ -1011,23 +1051,35 @@ static dstd::Result<DataFrame> sort_by_raw(const DataFrame& b,
             const Series* keys[] = {&b.columns[at]};
             return spill_sort(b, keys, {descending}, {nulls_last}, budget);
         }
-    return sort_in_memory(b, at, descending, nulls_last);
+    return sort_in_memory(b, at, descending, nulls_last, nullptr, "sort");
 }
 
 dstd::Result<DataFrame> sort_in_memory(const DataFrame& b, std::size_t at,
                                        bool descending, bool nulls_last,
-                                       dstd::Vector<std::int64_t>* rows) {
+                                       RowVector* rows, dstd::StringView who) {
     const Series& key = b.columns[at];
-    Series order = argsort(key, descending, nulls_last);
+    DFTRACER_UTILS_TRY(const Series order,
+                       named(who, try_argsort(key, descending, nulls_last)));
     if (!order.valid())
         return invalid_argument<
             "sort_by: column {} has no order (nested type)">(
             b.names[at].view());
     if (rows) {
         const auto picked = order.values<std::int64_t>();
-        rows->assign(picked.begin(), picked.end());
+        DFTRACER_UTILS_TRY_VOID(named(who, rows->try_resize(picked.size())));
+        std::copy(picked.begin(), picked.end(), rows->begin());
     }
-    return take(b, order);
+    dstd::Result<DataFrame> taken = take_raw(b, index_span(order));
+    if (taken || !taken.error().is(dstd::Condition::OutOfMemory)) return taken;
+    // With no room for a copy, the rows are a view of `b` in this order, unless
+    // a caller may still write the memory of `b`.
+    for (const Series& c : b.columns)
+        if (has_lent(*c.handle())) return named(who, std::move(taken));
+    DataFrame out;
+    out.names = b.names;
+    DFTRACER_UTILS_TRY(out.columns,
+                       named(who, try_select_rows(b.columns, order)));
+    return out;
 }
 
 static dstd::Result<DataFrame> topk_raw(const DataFrame& b,
@@ -1035,12 +1087,14 @@ static dstd::Result<DataFrame> topk_raw(const DataFrame& b,
                                         bool largest) {
     const dstd::Result<std::int64_t> j = require_index(b, name, "topk");
     if (!j) return j.error();
-    Series ind =
-        topk_indices(b.columns[static_cast<std::size_t>(*j)], k, largest);
+    DFTRACER_UTILS_TRY(
+        const Series ind,
+        named("topk", try_topk_indices(b.columns[static_cast<std::size_t>(*j)],
+                                       k, largest)));
     if (!ind.valid())
         return invalid_argument<"topk: column {} has no order (nested type)">(
             name);
-    return take(b, ind);
+    return named("topk", take_raw(b, index_span(ind)));
 }
 
 namespace {
@@ -1176,7 +1230,8 @@ dstd::Optional<DataType> concat_type(DataType a, const DataType& b) {
 
 namespace {
 
-Series child_rows(const Series& child, std::int64_t first, std::int64_t count);
+dstd::Result<Series> child_rows(const Series& child, std::int64_t first,
+                                std::int64_t count);
 
 // The type that parts of one family meet in: times of the finest unit, decimals
 // of the largest scale. The first part with values gives the time zone.
@@ -1214,11 +1269,10 @@ bool concat_types_differ(const dftu_series& a, const dftu_series& b) {
 
 dstd::Result<void> mask_concat_nulls(Series& column) {
     if (!column.null_count()) return {};
-    dstd::Vector<std::int64_t> rows;
-    rows.reserve(static_cast<std::size_t>(column.length()));
-    for (std::int64_t i = 0; i < column.length(); ++i)
-        rows.push_back(column.is_null(i) ? -1 : i);
-    column = column.take(rows);
+    DFTRACER_UTILS_TRY(auto rows, run_of_rows(0, column.length()));
+    for (std::int64_t& row : rows)
+        if (column.is_null(row)) row = -1;
+    DFTRACER_UTILS_TRY(column, try_take(*column.handle(), rows));
     if (!column.valid())
         return invalid_argument<"concat: cannot gather nested rows">();
     return {};
@@ -1226,15 +1280,14 @@ dstd::Result<void> mask_concat_nulls(Series& column) {
 
 // `part`, the values below a nested column, with a null in each row that
 // `hidden` marks. Every other value keeps its type and place.
-Series hide_rows(const Series& part, dstd::Span<const std::uint8_t> hidden) {
+dstd::Result<Series> hide_rows(const Series& part,
+                               const Scratch<std::uint8_t>& hidden) {
     if (!part.valid()) return Series{};
-    Series out = part.is_flat() ? part.share() : part.materialize();
+    DFTRACER_UTILS_TRY(Series out, try_materialize(*part.handle()));
     if (!out.valid()) return out;
     const std::int64_t rows = out.length();
-    const auto bytes = static_cast<std::size_t>((rows + 7) / 8);
-    BufferView validity = new_buffer(bytes);
+    DFTRACER_UTILS_TRY(BufferView validity, try_make_bitmap(rows));
     std::uint8_t* bits = writable(validity);
-    std::memset(bits, 0, bytes);
     std::int64_t nulls = 0;
     for (std::int64_t i = 0; i < rows; ++i) {
         if (hidden[static_cast<std::size_t>(i)] || out.is_null(i))
@@ -1257,17 +1310,19 @@ bool can_hide_rows(const dstd::Result<Series>& joined,
 }
 
 template <class Off>
-void trim_list_child(Series& column, Series& child,
-                     dstd::Span<const Off> offsets) {
+dstd::Result<void> trim_list_child(Series& column, Series& child,
+                                   dstd::Span<const Off> offsets) {
     const Off first = offsets.empty() ? 0 : offsets.front();
     const Off last = offsets.empty() ? 0 : offsets.back();
-    if (first == 0 && last == child.length()) return;
-    child = child_rows(child, first, last - first);
-    if (first == 0) return;
-    auto rebased = new_buffer(offsets.size_bytes());
+    if (first == 0 && last == child.length()) return {};
+    DFTRACER_UTILS_TRY(child, child_rows(child, first, last - first));
+    if (first == 0) return {};
+    DFTRACER_UTILS_TRY(BufferView rebased,
+                       try_make_buffer(offsets.size_bytes()));
     auto* out = reinterpret_cast<Off*>(writable(rebased));
     for (Off offset : offsets) *out++ = offset - first;
     column.handle()->offsets = std::move(rebased);
+    return {};
 }
 
 }  // namespace
@@ -1282,11 +1337,13 @@ dstd::Result<void> cast_concat(Series& column, const DataType& target) {
             "concat: value does not fit the finer unit or scale">();
     };
     if (target.id == TypeId::Timestamp || target.id == TypeId::Duration) {
-        column = column.dt_as_unit(target.time_unit());
+        DFTRACER_UTILS_TRY(column, try_series([&] {
+                               return column.dt_as_unit(target.time_unit());
+                           }));
         if (!column.valid()) return overflow();
         return {};
     }
-    if (!column.is_flat()) column = column.materialize();
+    DFTRACER_UTILS_TRY(column, try_materialize(*column.handle()));
     if (!column.valid())
         return invalid_argument<"concat: cannot materialize column">();
     if (is_nested(target.id)) {
@@ -1295,9 +1352,11 @@ dstd::Result<void> cast_concat(Series& column, const DataType& target) {
             auto& field = column.handle()->nested[i];
             Series child{dftu_series_share(field.series.get())};
             if (target.id == TypeId::LargeList)
-                trim_list_child(column, child, column.offsets64_span());
+                DFTRACER_UTILS_TRY_VOID(
+                    trim_list_child(column, child, column.offsets64_span()));
             else if (target.id == TypeId::List || target.id == TypeId::Map)
-                trim_list_child(column, child, column.offsets_span());
+                DFTRACER_UTILS_TRY_VOID(
+                    trim_list_child(column, child, column.offsets_span()));
             if (!child.valid())
                 return invalid_argument<"concat: cannot slice list child">();
             DFTRACER_UTILS_TRY_VOID(cast_concat(child, target.fields[i].type));
@@ -1311,8 +1370,11 @@ dstd::Result<void> cast_concat(Series& column, const DataType& target) {
         column.handle()->params = target.params;
         return {};
     }
-    Series out{new_flat_like(*column.handle(), target.id,
-                             buffer_bytes(target.id, column.length()))};
+    DFTRACER_UTILS_TRY(Series out, try_entry([&] {
+                           return new_flat_like(
+                               *column.handle(), target.id,
+                               buffer_bytes(target.id, column.length()));
+                       }));
     out.handle()->params = target.params;
     const auto width = byte_width(target.id).value();
     auto* data = writable(out.handle()->data);
@@ -1418,13 +1480,13 @@ dstd::Optional<ColumnKind> promote_type(ColumnKind a, ColumnKind b) {
 // The rows `[first, first + count)` of `child`: the child itself when they
 // are all of it, a slice that shares its buffers where the type has one, else
 // a gather. An invalid Series for a type that has neither.
-Series child_rows(const Series& child, std::int64_t first, std::int64_t count) {
+dstd::Result<Series> child_rows(const Series& child, std::int64_t first,
+                                std::int64_t count) {
     if (first == 0 && count == child.length()) return child.share();
-    if (dftu_series* v = dftu_series_slice(child.handle(), first, count))
-        return Series{v};
-    dstd::Vector<std::int64_t> rows(static_cast<std::size_t>(count));
-    std::iota(rows.begin(), rows.end(), first);
-    return child.take(rows);
+    DFTRACER_UTILS_TRY(Series part, try_slice(*child.handle(), first, count));
+    if (part.valid()) return part;
+    DFTRACER_UTILS_TRY(const auto rows, run_of_rows(first, count));
+    return try_take(*child.handle(), rows);
 }
 
 bool has_item_join(TypeId t) {
@@ -1452,12 +1514,11 @@ dstd::Result<bool> drop_hidden_items(Series& lists) {
 
 // A List, LargeList, Map or FixedSizeList concat: offsets rebased (none for
 // FixedSizeList, whose parts must share one size) and children concatenated;
-// `validity` (null: every row present) is the joined bitmap. The joined
+// `validity` (empty: every row present) is the joined bitmap. The joined
 // offsets must fit `Off`.
 template <class Off>
 dstd::Result<Series> concat_list_family(dstd::Span<const Series> mats,
-                                        std::int64_t total,
-                                        const std::uint8_t* validity,
+                                        std::int64_t total, BufferView validity,
                                         std::int64_t null_count,
                                         JoinLabels labels) {
     const TypeId t = mats.front().type();
@@ -1492,8 +1553,15 @@ dstd::Result<Series> concat_list_family(dstd::Span<const Series> mats,
                     "its type holds">();
         }
     }
-    dstd::Vector<Off> offs{0};
-    if (!fixed) offs.reserve(static_cast<std::size_t>(total) + 1);
+    BufferView offsets;
+    Off* off = nullptr;
+    if (!fixed) {
+        DFTRACER_UTILS_TRY(
+            offsets,
+            try_make_buffer(static_cast<std::size_t>(total + 1) * sizeof(Off)));
+        off = reinterpret_cast<Off*>(writable(offsets));
+        *off = 0;
+    }
     dstd::Vector<Series> kids;
     kids.reserve(mats.size());
     for (const Series& m : mats) {
@@ -1506,19 +1574,24 @@ dstd::Result<Series> concat_list_family(dstd::Span<const Series> mats,
                 return invalid_argument<
                     "concat: fixed_size_list parts of sizes {} and {}">(
                     size, h->fixed_size());
-            kids.push_back(child_rows(child, 0, m.length() * size));
+            DFTRACER_UTILS_TRY(Series part,
+                               child_rows(child, 0, m.length() * size));
+            kids.push_back(std::move(part));
             continue;
         }
         if (m.length() == 0) {
-            kids.push_back(child_rows(child, 0, 0));
+            DFTRACER_UTILS_TRY(Series part, child_rows(child, 0, 0));
+            kids.push_back(std::move(part));
             continue;
         }
         const auto* o = reinterpret_cast<const Off*>(h->offsets.data());
-        for (std::int64_t i = 0; i < m.length(); ++i)
-            offs.push_back(offs.back() + (o[i + 1] - o[i]));
-        kids.push_back(
+        for (std::int64_t i = 0; i < m.length(); ++i, ++off)
+            off[1] = off[0] + (o[i + 1] - o[i]);
+        DFTRACER_UTILS_TRY(
+            Series part,
             child_rows(child, static_cast<std::int64_t>(o[0]),
                        static_cast<std::int64_t>(o[m.length()] - o[0])));
+        kids.push_back(std::move(part));
     }
     dstd::Vector<const Series*> ptrs;
     // The item type of null lists has no say beside that of an empty one.
@@ -1536,14 +1609,14 @@ dstd::Result<Series> concat_list_family(dstd::Span<const Series> mats,
             if (m.null_count() == 0 || !kids[p].valid()) continue;
             const auto* o =
                 reinterpret_cast<const Off*>(m.handle()->offsets.data());
-            dstd::Vector<std::uint8_t> hidden;
-            hidden.reserve(static_cast<std::size_t>(kids[p].length()));
+            DFTRACER_UTILS_TRY(auto hidden,
+                               Scratch<std::uint8_t>::try_make(
+                                   static_cast<std::size_t>(kids[p].length())));
+            std::uint8_t* to = hidden.data();
             for (std::int64_t i = 0; i < m.length(); ++i)
-                hidden.insert(
-                    hidden.end(),
-                    static_cast<std::size_t>(fixed ? size : o[i + 1] - o[i]),
-                    m.is_null(i) ? 1 : 0);
-            kids[p] = hide_rows(kids[p], hidden);
+                to = std::fill_n(to, fixed ? size : o[i + 1] - o[i],
+                                 m.is_null(i) ? 1 : 0);
+            DFTRACER_UTILS_TRY(kids[p], hide_rows(kids[p], hidden));
         }
         child = concat_parts(ptrs, true, labels);
     }
@@ -1555,14 +1628,10 @@ dstd::Result<Series> concat_list_family(dstd::Span<const Series> mats,
     if (fixed) {
         col->set_fixed_size(size);
     } else {
-        const std::size_t bytes = offs.size() * sizeof(Off);
-        col->offsets = new_buffer(bytes);
-        std::memcpy(writable(col->offsets), offs.data(), bytes);
+        col->offsets = std::move(offsets);
     }
-    if (validity != nullptr) {
-        const std::size_t bytes = static_cast<std::size_t>((total + 7) / 8);
-        col->validity = new_buffer(bytes);
-        std::memcpy(writable(col->validity), validity, bytes);
+    if (validity.block()) {
+        col->validity = std::move(validity);
         col->null_count = null_count;
     }
     col->set_child(adopt_series(child->release()));
@@ -1581,13 +1650,12 @@ dstd::Result<Series> concat_struct(dstd::Span<const Series> mats,
     if (!fields) return fields.error();
     Series out = std::move(*fields);
     if (!any_null) return out;
-    dstd::Vector<std::int64_t> idx;
-    idx.reserve(static_cast<std::size_t>(total));
+    DFTRACER_UTILS_TRY(auto rows, run_of_rows(0, total));
+    std::int64_t* row = rows.data();
     for (const Series& m : mats)
-        for (std::int64_t i = 0; i < m.length(); ++i)
-            idx.push_back(m.is_null(i) ? -1
-                                       : static_cast<std::int64_t>(idx.size()));
-    return out.take(idx);
+        for (std::int64_t i = 0; i < m.length(); ++i, ++row)
+            if (m.is_null(i)) *row = -1;
+    return try_take(*out.handle(), rows);
 }
 
 }  // namespace
@@ -1696,9 +1764,9 @@ dstd::Result<Series> join_dictionaries(dstd::Span<const Series* const> parts,
                                        std::int64_t total, bool child,
                                        JoinLabels labels = JoinLabels::Always) {
     constexpr std::int32_t NULL_ENTRY = -1;
-    dstd::HashMap<dstd::StringView, std::int32_t> seen;
-    dstd::Vector<dstd::StringView> merged;
-    dstd::Vector<dstd::Vector<std::int32_t>> remaps(parts.size());
+    // The new codes of each dictionary, at the first part over it.
+    dstd::Vector<Scratch<std::int32_t>> remaps(parts.size());
+    dstd::Vector<std::size_t> remap_of(parts.size());
     const bool wide = std::any_of(
         parts.begin(), parts.end(),
         [](const Series* p) { return p->type() == TypeId::LargeString; });
@@ -1723,15 +1791,16 @@ dstd::Result<Series> join_dictionaries(dstd::Span<const Series* const> parts,
             if (entries > most) return Series{};
         }
     }
+    KeyTable<dstd::StringView> seen;
+    std::int32_t merged = 0;
     std::size_t merged_bytes = 0;
-    ViewBuilder builder;
     for (std::size_t i = 0; !shared && i < parts.size(); ++i) {
         const dftu_series* ch = parts[i]->handle()->child().get();
-        for (std::size_t j = 0; j < i; ++j)
-            if (parts[j]->handle()->child() == parts[i]->handle()->child())
-                remaps[i] = remaps[j];
-        if (!remaps[i].empty() || ch->length == 0) continue;
-        remaps[i].resize(static_cast<std::size_t>(ch->length));
+        while (parts[remap_of[i]]->handle()->child().get() != ch) ++remap_of[i];
+        if (remap_of[i] != i) continue;
+        const auto entries = static_cast<std::size_t>(ch->length);
+        DFTRACER_UTILS_TRY(remaps[i], Scratch<std::int32_t>::try_make(entries));
+        if (i == 0) DFTRACER_UTILS_TRY_VOID(seen.try_reserve(entries));
         for (std::int64_t k = 0; k < ch->length; ++k) {
             std::int32_t& to = remaps[i][static_cast<std::size_t>(k)];
             if (dftu_series_is_null(ch, k)) {
@@ -1741,18 +1810,13 @@ dstd::Result<Series> join_dictionaries(dstd::Span<const Series* const> parts,
             std::int64_t n = 0;
             const char* d = dftu_series_string_at(ch, k, &n);
             const dstd::StringView v(d, static_cast<std::size_t>(n));
-            auto [it, fresh] =
-                seen.try_emplace(v, static_cast<std::int32_t>(merged.size()));
-            if (fresh) {
-                if (merged.size() >=
-                    static_cast<std::size_t>(
-                        std::numeric_limits<std::int32_t>::max()))
-                    return Series{};
-                merged_bytes += v.size();
-                merged.push_back(v);
-                if (as_view) builder.append_row(*ch, k);
-            }
-            to = it->second;
+            to = seen.try_find_or_add(v, merged);
+            if (to == seen.REFUSED) return seen.refusal();
+            if (to != seen.NEW) continue;
+            if (merged == std::numeric_limits<std::int32_t>::max())
+                return Series{};
+            to = merged++;
+            merged_bytes += v.size();
         }
     }
     if (!wide && merged_bytes > static_cast<std::size_t>(
@@ -1760,18 +1824,17 @@ dstd::Result<Series> join_dictionaries(dstd::Span<const Series* const> parts,
         return Series{};
     // A code under a null row may hold any value, so only valid rows are
     // remapped.
-    dstd::Vector<std::int32_t> codes(static_cast<std::size_t>(total), 0);
-    dstd::Vector<std::uint8_t> validity(
-        static_cast<std::size_t>((total + 7) / 8), 0xFF);
-    bool any_null = false;
-    std::int64_t row0 = 0;
+    DFTRACER_UTILS_TRY(auto codes, MarkedColumn<std::int32_t>::try_make(total));
+    std::int64_t at = 0;
+    // The marks of up to eight rows, as a store for each row waits for the
+    // last.
+    unsigned marks = 0;
     for (std::size_t i = 0; i < parts.size(); ++i) {
         const dftu_series* h = parts[i]->handle();
         const auto* src = reinterpret_cast<const std::int32_t*>(h->data.data());
-        const auto size =
-            shared ? one->length : static_cast<std::int64_t>(remaps[i].size());
+        const std::int64_t size = h->child()->length;
+        const std::int32_t* const remap = remaps[remap_of[i]].data();
         for (std::int64_t r = 0; r < h->length; ++r) {
-            const std::int64_t at = row0 + r;
             const bool row_null =
                 h->validity.block() &&
                 !((h->validity.data()[r >> 3] >> (r & 7)) & 1);
@@ -1780,31 +1843,54 @@ dstd::Result<Series> join_dictionaries(dstd::Span<const Series* const> parts,
                 if (src[r] < 0 || src[r] >= size)
                     return invalid_argument<
                         "concat: a dictionary part has a code out of range">();
-                code = shared ? src[r]
-                              : remaps[i][static_cast<std::size_t>(src[r])];
+                code = shared ? src[r] : remap[src[r]];
             }
-            if (code == NULL_ENTRY) {
-                any_null = true;
-                validity[static_cast<std::size_t>(at >> 3)] &=
-                    static_cast<std::uint8_t>(~(1u << (at & 7)));
-            } else {
-                codes[static_cast<std::size_t>(at)] = code;
-            }
+            const bool has_value = code != NULL_ENTRY;
+            codes[at] = has_value ? code : 0;
+            marks |= static_cast<unsigned>(has_value) << (at & 7);
+            if ((++at & 7) != 0) continue;
+            codes.bits()[(at >> 3) - 1] = static_cast<std::uint8_t>(marks);
+            marks = 0;
         }
-        row0 += h->length;
     }
-    const std::uint8_t* row_validity = any_null ? validity.data() : nullptr;
+    if ((at & 7) != 0) codes.bits()[at >> 3] = static_cast<std::uint8_t>(marks);
+    Series code_column = std::move(codes).finish(TypeId::Int32);
     if (shared)
-        return dictionary_of(
-            Series::flat(TypeId::Int32, codes.data(), total, row_validity),
-            Series{dftu_series_share(one)});
-    if (as_view && !merged.empty())
-        return dictionary_from_codes(
-            codes, builder.finish(TypeId::String, false), row_validity);
-    Series values = wide ? large_strings(merged) : Series::strings(merged);
-    const Series code_column =
-        Series::flat(TypeId::Int32, codes.data(), total, row_validity);
-    return dictionary_of(code_column, values);
+        return dictionary_of(code_column, Series{dftu_series_share(one)});
+    // The entries in the order of their codes: each stands where its code
+    // came first.
+    const auto each_entry = [&](auto&& add) {
+        std::int32_t next = 0;
+        for (std::size_t i = 0; i < parts.size(); ++i)
+            for (std::size_t k = 0; k < remaps[i].size(); ++k)
+                if (remaps[i][k] == next) {
+                    add(*parts[i]->handle()->child(),
+                        static_cast<std::int64_t>(k));
+                    ++next;
+                }
+    };
+    if (as_view && merged > 0) {
+        ViewBuilder builder;
+        DFTRACER_UTILS_TRY_VOID(builder.try_reserve(merged));
+        bool has_room = true;
+        each_entry([&](const dftu_series& from, std::int64_t k) {
+            has_room = has_room && builder.append_row(from, k);
+        });
+        if (!has_room) return builder.refusal();
+        return dictionary_from_codes(std::move(code_column),
+                                     builder.finish(TypeId::String, false));
+    }
+    DFTRACER_UTILS_TRY(
+        TextWriter values,
+        TextWriter::try_make(wide ? TypeId::LargeString : TypeId::String,
+                             static_cast<std::size_t>(merged), merged_bytes));
+    each_entry([&](const dftu_series& from, std::int64_t k) {
+        std::int64_t n = 0;
+        const char* d = dftu_series_string_at(&from, k, &n);
+        values.append(dstd::StringView(d, static_cast<std::size_t>(n)));
+        values.end_row();
+    });
+    return dictionary_of(code_column, std::move(values).finish());
 }
 
 // Text parts (String/LargeString, or Binary/LargeBinary) concatenate into a
@@ -1839,8 +1925,9 @@ dstd::Result<Series> concat_text_views(dstd::Span<const Series* const> parts,
         if (!joined || joined->valid()) return joined;
     }
     ViewBuilder builder;
-    builder.reserve(total);
-    for (const Series* p : parts) builder.append_column(*p->handle());
+    DFTRACER_UTILS_TRY_VOID(builder.try_reserve(total));
+    for (const Series* p : parts)
+        DFTRACER_UTILS_TRY_VOID(builder.try_append_column(*p->handle()));
     Series out = builder.finish(type, json);
     // Imported text joined with imported or flat plain text exports as plain
     // text too.
@@ -1861,8 +1948,8 @@ dstd::Result<Series> concat_text_views(dstd::Span<const Series* const> parts,
 
 }  // namespace
 
-Series untyped_nulls(std::int64_t rows, TypeId type) {
-    Series out = Series::nulls(type, rows);
+dstd::Result<Series> try_untyped_nulls(std::int64_t rows, TypeId type) {
+    DFTRACER_UTILS_TRY(Series out, try_nulls(type, rows));
     out.handle()->params.set_untyped(type, true);
     return out;
 }
@@ -1912,7 +1999,7 @@ dstd::Result<Series> join_parts(dstd::Span<const Series* const> parts) {
         }))
         return out;
     JoinedColumn joined;
-    for (const Series* p : parts) joined.add(*p);
+    for (const Series* p : parts) DFTRACER_UTILS_TRY_VOID(joined.add(*p));
     dstd::Vector<Series> cells;
     cells.reserve(parts.size());
     for (const Series* p : parts) {
@@ -1982,13 +2069,11 @@ std::size_t offset_bytes(std::int64_t rows) {
 
 // The text column `s` as JSON, written once into `data`, a new buffer of its
 // json_text_bytes, and `offsets`, one of its offset_bytes.
-Series json_text(const Series& s, BufferView data, BufferView offsets) {
+dstd::Result<Series> json_text(const Series& s, BufferView data,
+                               BufferView offsets) {
     const std::int64_t n = s.length();
-    auto* col = new dftu_series();
-    col->type = TypeId::String;
-    col->encoding = Encoding::Flat;
-    col->length = n;
-    col->data = std::move(data);
+    Series made = flat_over(TypeId::String, std::move(data), n);
+    dftu_series* const col = made.handle();
     col->offsets = std::move(offsets);
     char* const begin = reinterpret_cast<char*>(writable(col->data));
     auto* off = reinterpret_cast<std::int32_t*>(writable(col->offsets));
@@ -2003,16 +2088,14 @@ Series json_text(const Series& s, BufferView data, BufferView offsets) {
         off[i + 1] = static_cast<std::int32_t>(at - begin);
     }
     if (const std::int64_t nulls = s.null_count(); nulls > 0) {
-        const std::size_t bytes = static_cast<std::size_t>((n + 7) / 8);
-        col->validity = new_buffer(bytes);
+        DFTRACER_UTILS_TRY(col->validity, try_make_bitmap(n));
         col->null_count = nulls;
         std::uint8_t* bits = writable(col->validity);
-        std::memset(bits, 0, bytes);
         for (std::int64_t i = 0; i < n; ++i)
             if (!s.is_null(i))
                 bits[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
     }
-    return Series{col}.as_json();
+    return std::move(made).as_json();
 }
 
 dstd::Unexpected<dstd::Error> no_room_for_json(std::size_t bytes) {
@@ -2075,10 +2158,8 @@ static dstd::Result<Series> concat_cells(dstd::Span<const Series* const> parts,
     for (const Series* p : parts) {
         dstd::Result<Series> m = json ? to_json_series(*p) : p->share();
         if (!m) return m.error();
-        if (m->encoding() == Encoding::Flat)
-            mats.push_back(std::move(*m));
-        else
-            mats.emplace_back(dftu_series_materialize(m->handle()));
+        DFTRACER_UTILS_TRY(Series flat, try_materialize(*m->handle()));
+        mats.push_back(std::move(flat));
     }
     if (auto ok = all_converted(mats); !ok) return ok.error();
 
@@ -2115,8 +2196,10 @@ static dstd::Result<Series> concat_cells(dstd::Span<const Series* const> parts,
             for (const Series& m : mats) cells.push_back(&m);
             const TypeId wide = meet_number_types(cells);
             dstd::Vector<Series> widened;
-            for (const Series& m : mats)
-                widened.push_back(m.type() == wide ? m.share() : m.cast(wide));
+            for (const Series& m : mats) {
+                DFTRACER_UTILS_TRY(Series one, try_cast(m, wide));
+                widened.push_back(std::move(one));
+            }
             dstd::Vector<const Series*> ptrs;
             for (const Series& w : widened) ptrs.push_back(&w);
             return concat_columns(ptrs, labels);
@@ -2132,7 +2215,7 @@ static dstd::Result<Series> concat_cells(dstd::Span<const Series* const> parts,
         for (Series& m : mats)
             if (m.type() != t && all_null(m) && !(nested && child) &&
                 !wide_type_of({m.type(), m.is_json()}, {t, false})) {
-                m = null_column_like(like, m.length());
+                DFTRACER_UTILS_TRY(m, try_null_column_like(like, m.length()));
                 if (!m.valid())
                     return invalid_argument<
                         "concat: column type '{}' is unsupported">(
@@ -2212,9 +2295,12 @@ static dstd::Result<Series> concat_cells(dstd::Span<const Series* const> parts,
         }
     };
 
-    dstd::Vector<std::uint8_t> validity;
+    BufferView validity;
     if (any_null) {
-        validity.assign(static_cast<std::size_t>((total + 7) / 8), 0xFF);
+        DFTRACER_UTILS_TRY(
+            validity,
+            try_make_buffer(static_cast<std::size_t>((total + 7) / 8)));
+        std::memset(writable(validity), 0xFF, validity.size());
         // Serial: two unaligned neighbours share a byte at their seam, so
         // the parts cannot write concurrently; a bitmap is small anyway.
         for (std::size_t i = 0; i < mats.size(); ++i) {
@@ -2222,21 +2308,20 @@ static dstd::Result<Series> concat_cells(dstd::Span<const Series* const> parts,
             // No bitmap: every row present; an unaligned part leaves the
             // 0xFF fill as is.
             if (!h->validity.block()) continue;
-            copy_bits(validity.data(), i, h->validity.data(), true);
+            copy_bits(writable(validity), i, h->validity.data(), true);
         }
     }
+    std::int64_t nulls = 0;
+    for (const Series& m : mats) nulls += m.null_count();
     if (nested) {
-        std::int64_t nulls = 0;
-        for (const Series& m : mats) nulls += m.null_count();
-        const std::uint8_t* bits = any_null ? validity.data() : nullptr;
         if (t == TypeId::Struct)
             return concat_struct(mats, total, any_null, labels);
-        return t == TypeId::LargeList ? concat_list_family<std::int64_t>(
-                                            mats, total, bits, nulls, labels)
-                                      : concat_list_family<std::int32_t>(
-                                            mats, total, bits, nulls, labels);
+        return t == TypeId::LargeList
+                   ? concat_list_family<std::int64_t>(
+                         mats, total, std::move(validity), nulls, labels)
+                   : concat_list_family<std::int32_t>(
+                         mats, total, std::move(validity), nulls, labels);
     }
-    const std::uint8_t* vptr = any_null ? validity.data() : nullptr;
 
     if (varwidth) {
         // Each part's raw buffers; a text or binary part is Flat here
@@ -2291,11 +2376,12 @@ static dstd::Result<Series> concat_cells(dstd::Span<const Series* const> parts,
         const std::size_t offset_size =
             (static_cast<std::size_t>(total) + 1) *
             (wide ? sizeof(std::int64_t) : sizeof(std::int32_t));
-        // Text made JSON can be many times its size, so that asks first.
-        BufferView offsets =
-            json ? try_new_buffer(offset_size) : new_buffer(offset_size);
-        BufferView values = json ? try_new_buffer(bytes) : new_buffer(bytes);
-        if (!offsets.block() || !values.block()) return no_room_for_json(bytes);
+        BufferView offsets = try_new_buffer(offset_size);
+        BufferView values = try_new_buffer(bytes);
+        if (!offsets.block() || !values.block()) {
+            if (json) return no_room_for_json(bytes);
+            return dstd::no_memory(offset_size + bytes);
+        }
         auto* w = new dftu_series();
         w->type = text ? (wide ? TypeId::LargeString : TypeId::String)
                        : (wide ? TypeId::LargeBinary : TypeId::Binary);
@@ -2336,13 +2422,8 @@ static dstd::Result<Series> concat_cells(dstd::Span<const Series* const> parts,
                     }
                 }
             });
-        if (vptr) {
-            w->validity = new_buffer(validity.size());
-            std::memcpy(writable(w->validity), vptr, validity.size());
-            std::int64_t nulls = 0;
-            for (const Series& m : mats) nulls += m.null_count();
-            w->null_count = nulls;
-        }
+        w->validity = std::move(validity);
+        w->null_count = nulls;
         Series out{w};
         if (json) return out.as_json();
         return out;
@@ -2350,32 +2431,28 @@ static dstd::Result<Series> concat_cells(dstd::Span<const Series* const> parts,
 
     // The value buffer is built in place, by ranges of output rows, and adopted
     // by the result rather than copied into it a second time.
-    auto* out = new dftu_series();
+    Series made{new dftu_series()};
+    dftu_series* const out = made.handle();
     dftracer::utils::dataframe::adopt_type_from(*out, *mats.front().handle());
     out->encoding = Encoding::Flat;
     out->length = total;
-    if (vptr) {
-        out->validity = new_buffer(validity.size());
-        std::memcpy(writable(out->validity), vptr, validity.size());
-        std::int64_t nulls = 0;
-        for (const Series& m : mats) nulls += m.null_count();
-        out->null_count = nulls;
-    }
+    out->validity = std::move(validity);
+    out->null_count = nulls;
 
     if (t == TypeId::Bool) {
-        out->data = new_buffer(buffer_bytes(TypeId::Bool, total));
-        std::memset(writable(out->data), 0, out->data.size());
+        DFTRACER_UTILS_TRY(out->data, try_make_bitmap(total));
         std::uint8_t* bits = writable(out->data);
         for (std::size_t i = 0; i < mats.size(); ++i)
             copy_bits(bits, i, mats[i].data<std::uint8_t>(), true);
-        return Series{out};
+        return made;
     }
 
     const std::size_t w =
         fixed_binary
             ? static_cast<std::size_t>(mats.front().handle()->fixed_size())
             : byte_width(t).value_or(0);
-    out->data = new_buffer(static_cast<std::size_t>(total) * w);
+    DFTRACER_UTILS_TRY(out->data, try_make_buffer(dstd::bits::mul_sat(
+                                      static_cast<std::size_t>(total), w)));
     std::uint8_t* buf = writable(out->data);
     // Ranges of output rows, so one long part copies on many threads.
     parallel_for(
@@ -2393,7 +2470,7 @@ static dstd::Result<Series> concat_cells(dstd::Span<const Series* const> parts,
                 r = part_end;
             }
         });
-    return Series{out};
+    return made;
 }
 
 dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
@@ -2538,11 +2615,9 @@ bool folds_data(TypeId t) {
            is_numeric_dispatchable(physical_type(t));
 }
 
-}  // namespace
-
-dstd::Result<Series> partition_id(const DataFrame& b,
-                                  dstd::Span<const dstd::String> keys,
-                                  std::int64_t n_parts) {
+dstd::Result<Series> part_of_each_row(const DataFrame& b,
+                                      dstd::Span<const dstd::String> keys,
+                                      std::int64_t n_parts) {
     if (keys.empty()) return invalid_argument<"partition_id: no keys">();
     if (n_parts < 1) return invalid_argument<"partition_id: n_parts < 1">();
     const std::int64_t n = b.num_rows();
@@ -2564,7 +2639,8 @@ dstd::Result<Series> partition_id(const DataFrame& b,
                                            (layout == Encoding::Chunked &&
                                             c.type() != TypeId::String));
         if (needs_flat) {
-            joined.push_back(c.materialize());
+            DFTRACER_UTILS_TRY(Series flat, try_materialize(*c.handle()));
+            joined.push_back(std::move(flat));
             key_cols.push_back(&joined.back());
         } else {
             key_cols.push_back(&c);
@@ -2575,7 +2651,10 @@ dstd::Result<Series> partition_id(const DataFrame& b,
     // through parallel_for; the scatter into per-bucket index lists then runs
     // as one pass per thread over private buckets, merged at the end (rows
     // within a bucket need not keep their original order - only co-location).
-    dstd::Vector<std::int32_t> bucket_of(static_cast<std::size_t>(n));
+    DFTRACER_UTILS_TRY(
+        BufferView cells,
+        try_make_buffer(static_cast<std::size_t>(n) * sizeof(std::int32_t)));
+    auto* const bucket_of = reinterpret_cast<std::int32_t*>(writable(cells));
     constexpr std::int64_t GRAIN = 1 << 15;
     auto compute_bucket = [&](std::int64_t b0, std::int64_t e0) {
         std::array<std::uint64_t, 1024> hashes;
@@ -2588,7 +2667,7 @@ dstd::Result<Series> partition_id(const DataFrame& b,
                       dstd::hash::FNV1A_OFFSET_BASIS_LEGACY);
             for (const Series* c : key_cols) fold_column(*c, at, rows);
             for (std::size_t j = 0; j < rows.size(); ++j)
-                bucket_of[static_cast<std::size_t>(at) + j] =
+                bucket_of[at + static_cast<std::int64_t>(j)] =
                     static_cast<std::int32_t>(
                         rows[j] % static_cast<std::uint64_t>(n_parts));
         }
@@ -2598,25 +2677,42 @@ dstd::Result<Series> partition_id(const DataFrame& b,
     } else {
         compute_bucket(0, n);
     }
-    return Series::flat(TypeId::Int32, bucket_of.data(), n);
+    return flat_over(TypeId::Int32, std::move(cells), n);
+}
+
+}  // namespace
+
+dstd::Result<Series> partition_id(const DataFrame& b,
+                                  dstd::Span<const dstd::String> keys,
+                                  std::int64_t n_parts) {
+    return named("partition_id", part_of_each_row(b, keys, n_parts));
 }
 
 dstd::Result<dstd::Vector<DataFrame>> hash_partition(
     const DataFrame& b, dstd::Span<const dstd::String> keys,
     std::int64_t n_parts) {
-    dstd::Result<Series> ids = partition_id(b, keys, n_parts);
-    if (!ids) return ids.error();
     const std::int64_t n = b.num_rows();
+    dstd::Result<Series> ids =
+        named("hash_partition", part_of_each_row(b, keys, n_parts));
+    if (!ids) return ids.error();
     const std::int32_t* bucket_of = ids->data<std::int32_t>();
 
-    dstd::Vector<dstd::Vector<std::int64_t>> buckets(
-        static_cast<std::size_t>(n_parts));
+    dstd::Vector<std::size_t> sizes(static_cast<std::size_t>(n_parts), 0);
+    for (std::int64_t i = 0; i < n; ++i)
+        ++sizes[static_cast<std::size_t>(bucket_of[i])];
+    dstd::Vector<RowVector> buckets(sizes.size());
+    for (std::size_t p = 0; p < sizes.size(); ++p)
+        DFTRACER_UTILS_TRY_VOID(
+            named("hash_partition", buckets[p].try_reserve(sizes[p])));
     for (std::int64_t i = 0; i < n; ++i)
         buckets[static_cast<std::size_t>(bucket_of[i])].push_back(i);
 
     dstd::Vector<DataFrame> parts;
-    parts.reserve(static_cast<std::size_t>(n_parts));
-    for (auto& idx : buckets) parts.push_back(take(b, idx));
+    parts.reserve(buckets.size());
+    for (const auto& rows : buckets) {
+        DFTRACER_UTILS_TRY(DataFrame part, try_take("hash_partition", b, rows));
+        parts.push_back(std::move(part));
+    }
     return parts;
 }
 
@@ -2695,25 +2791,22 @@ dstd::Result<void> fits_one_column(std::size_t text_bytes) {
 // returns false for a null row.
 template <class Fill>
 dstd::Result<Series> build_string_series(std::int64_t n, Fill&& fill) {
-    dstd::Vector<dstd::String> owned(static_cast<std::size_t>(n));
-    dstd::Vector<dstd::StringView> vals(static_cast<std::size_t>(n));
-    dstd::Vector<std::uint8_t> vbits(static_cast<std::size_t>((n + 7) / 8), 0);
-    bool any_null = false;
+    const auto rows = static_cast<std::size_t>(n);
     std::size_t bytes = 0;
-    for (std::int64_t i = 0; i < n; ++i) {
-        dstd::String& cell = owned[static_cast<std::size_t>(i)];
-        if (!fill(i, cell)) {
-            any_null = true;
-            continue;
-        }
-        bytes += cell.size();
-        vals[static_cast<std::size_t>(i)] = cell;
-        vbits[static_cast<std::size_t>(i >> 3)] |=
-            static_cast<std::uint8_t>(1u << (i & 7));
-    }
+    DFTRACER_UTILS_TRY(Series made, try_entry([&] {
+                           GrowingText out(rows, rows * sizeof(std::int64_t));
+                           dstd::String cell;
+                           for (std::int64_t i = 0; i < n; ++i) {
+                               cell.clear();
+                               const bool has_text = fill(i, cell);
+                               if (has_text) bytes += cell.size();
+                               if (!(has_text ? out.add(cell) : out.add_null()))
+                                   break;
+                           }
+                           return std::move(out).finish().release();
+                       }));
     if (auto ok = fits_one_column(bytes); !ok) return ok.error();
-    return Series::strings(dstd::Span<const dstd::StringView>(vals),
-                           any_null ? vbits.data() : nullptr);
+    return made;
 }
 
 // Render a scalar/bool column as a String column, preserving per-row validity.
@@ -2722,9 +2815,7 @@ dstd::Result<Series> build_string_series(std::int64_t n, Fill&& fill) {
 // parts are stringified here (numbers as text) to unify the column on String.
 dstd::Result<Series> to_string_series(const Series& s) {
     // The cells are read through the data pointer of a FLAT column.
-    const Series flat = s.encoding() == Encoding::Flat
-                            ? s.share()
-                            : Series{dftu_series_materialize(s.handle())};
+    DFTRACER_UTILS_TRY(const Series flat, try_materialize(*s.handle()));
     return build_string_series(flat.length(),
                                [&](std::int64_t i, dstd::String& cell) {
                                    if (flat.is_null(i)) return false;
@@ -2735,29 +2826,6 @@ dstd::Result<Series> to_string_series(const Series& s) {
 
 }  // namespace
 
-Series large_strings(dstd::Span<const dstd::StringView> values) {
-    std::size_t bytes = 0;
-    for (const dstd::StringView& v : values) bytes += v.size();
-    auto* out = new dftu_series();
-    out->type = TypeId::LargeString;
-    out->encoding = Encoding::Flat;
-    out->length = static_cast<std::int64_t>(values.size());
-    out->offsets = new_buffer((values.size() + 1) * sizeof(std::int64_t));
-    auto* off = reinterpret_cast<std::int64_t*>(writable(out->offsets));
-    off[0] = 0;
-    if (bytes != 0) out->data = new_buffer(bytes);
-    char* at =
-        bytes != 0 ? reinterpret_cast<char*>(writable(out->data)) : nullptr;
-    std::int64_t end = 0;
-    for (std::size_t i = 0; i < values.size(); ++i) {
-        if (!values[i].empty())
-            std::memcpy(at + end, values[i].data(), values[i].size());
-        end += static_cast<std::int64_t>(values[i].size());
-        off[i + 1] = end;
-    }
-    return Series{out};
-}
-
 bool has_json_text(TypeId t) {
     return has_json_form(t) || t == TypeId::Float16;
 }
@@ -2766,8 +2834,11 @@ dstd::Result<Series> to_json_series(const Series& s) {
     if (s.is_json()) return s.share();
     if (!has_json_text(s.type())) {
         // A part with no values takes the type of the others.
-        if (s.null_count() == s.length())
-            return Series::nulls(TypeId::String, s.length()).as_json();
+        if (s.null_count() == s.length()) {
+            DFTRACER_UTILS_TRY(const Series nulls,
+                               try_nulls(TypeId::String, s.length()));
+            return nulls.as_json();
+        }
         return invalid_argument<
             "a column of type '{}' has no JSON form, cast it to text first">(
             type_name(s.type()));
@@ -2784,11 +2855,11 @@ dstd::Result<Series> to_json_series(const Series& s) {
         return json_text(s, std::move(data), std::move(offsets));
     }
     // As a double, so that a value has one text in both widths.
-    if (s.type() == TypeId::Float32)
-        return to_json_series(s.cast(TypeId::Float64));
-    const Series flat = s.encoding() == Encoding::Flat
-                            ? s.share()
-                            : Series{dftu_series_materialize(s.handle())};
+    if (s.type() == TypeId::Float32) {
+        DFTRACER_UTILS_TRY(const Series wide, try_cast(s, TypeId::Float64));
+        return to_json_series(wide);
+    }
+    DFTRACER_UTILS_TRY(const Series flat, try_materialize(*s.handle()));
     const TypeId t = flat.type();
     const std::int64_t n = flat.length();
     dstd::Result<Series> text =
@@ -2807,12 +2878,15 @@ dstd::Result<Series> to_json_series(const Series& s) {
     return text->as_json();
 }
 
-Series to_plain_text(const Series& s) {
+dstd::Result<Series> to_plain_text(const Series& s) {
     std::size_t total = 0;
     for (std::int64_t i = 0; i < s.length(); ++i)
         if (!s.is_null(i)) total += s.string_at(i).size();
     // The text of a JSON string is shorter than the string.
-    TextWriter out(s.type(), static_cast<std::size_t>(s.length()), total);
+    DFTRACER_UTILS_TRY(
+        TextWriter out,
+        TextWriter::try_make(s.type(), static_cast<std::size_t>(s.length()),
+                             total));
     for (std::int64_t i = 0; i < s.length(); ++i) {
         if (!s.is_null(i)) {
             const dstd::StringView cell = json::trim_space(s.string_at(i));
@@ -2950,9 +3024,11 @@ dstd::Result<DiagonalSchema> diagonal_schema(
 
 // `n` rows of nulls in a column of the type `target`. `like`, when there is
 // one, gives the type its parameters and fields.
-Series nulls_in(TypeId target, bool json, const Series* like, std::int64_t n) {
-    if (json) return Series::nulls(target, n).as_json();
-    return like ? null_column_like(*like, n) : Series::nulls(target, n);
+dstd::Result<Series> nulls_in(TypeId target, bool json, const Series* like,
+                              std::int64_t n) {
+    if (like && !json) return try_null_column_like(*like, n);
+    DFTRACER_UTILS_TRY(Series nulls, try_nulls(target, n));
+    return json ? nulls.as_json() : std::move(nulls);
 }
 
 // The cells of the part `src` in a column of the type `target`. A narrow text,
@@ -2967,7 +3043,7 @@ dstd::Result<Series> part_in(const Series& src, TypeId target, bool json,
         wide_type_of({src.type(), src.is_json()}, {target, false}))
         return src.share();
     if (target == TypeId::String) return to_string_series(src);
-    return src.cast(target);
+    return try_cast(src, target);
 }
 
 dstd::Result<dstd::Vector<Series>> diagonal_parts(
@@ -2992,8 +3068,10 @@ dstd::Result<dstd::Vector<Series>> diagonal_parts(
                 break;
             }
         if (at < 0) {
-            owned.push_back(nulls_in(target, json, like,
-                                     rows ? (*rows)[pi] : p->num_rows()));
+            DFTRACER_UTILS_TRY(Series nulls,
+                               nulls_in(target, json, like,
+                                        rows ? (*rows)[pi] : p->num_rows()));
+            owned.push_back(std::move(nulls));
             continue;
         }
         dstd::Result<Series> part =
@@ -3058,11 +3136,13 @@ dstd::Result<Series> concat_struct_by_name(dstd::Span<const Series> mats,
         if (can_hide_rows(field, mats)) {
             for (std::size_t i = 0; i < mats.size(); ++i) {
                 if (mats[i].null_count() == 0) continue;
-                dstd::Vector<std::uint8_t> hidden;
-                hidden.reserve(static_cast<std::size_t>(rows[i]));
+                DFTRACER_UTILS_TRY(auto hidden,
+                                   Scratch<std::uint8_t>::try_make(
+                                       static_cast<std::size_t>(rows[i])));
                 for (std::int64_t r = 0; r < rows[i]; ++r)
-                    hidden.push_back(mats[i].is_null(r) ? 1 : 0);
-                (*owned)[i] = hide_rows((*owned)[i], hidden);
+                    hidden[static_cast<std::size_t>(r)] =
+                        mats[i].is_null(r) ? 1 : 0;
+                DFTRACER_UTILS_TRY((*owned)[i], hide_rows((*owned)[i], hidden));
             }
             field = concat_fields(*owned, labels);
         }
@@ -3143,32 +3223,36 @@ Series on_items(const Series& lists, Series items) {
 }
 
 // The items of `lists`, a flat column whose offsets then start at zero.
-Series trim_items(Series& lists) {
+dstd::Result<Series> trim_items(Series& lists) {
     Series items = lists.child(0);
-    if (lists.type() == TypeId::LargeList)
-        trim_list_child(lists, items, lists.offsets64_span());
-    else
-        trim_list_child(lists, items, lists.offsets_span());
+    DFTRACER_UTILS_TRY_VOID(
+        lists.type() == TypeId::LargeList
+            ? trim_list_child(lists, items, lists.offsets64_span())
+            : trim_list_child(lists, items, lists.offsets_span()));
     return items;
 }
 
 }  // namespace
 
-Series flat_rows(const Series& c) {
+dstd::Result<Series> flat_rows(const Series& c) {
     if (c.is_flat()) return c.share();
     const dftu_series& h = *c.handle();
     if (h.encoding != Encoding::Selection && h.encoding != Encoding::Dictionary)
-        return c.materialize();
+        return try_materialize(h);
+    DFTRACER_UTILS_TRY(const Series base,
+                       flat_rows(Series{dftu_series_share(h.child().get())}));
+    if (!base.valid()) return Series{};
     const BaseRows base_row(h);
-    dstd::Vector<std::int64_t> at(static_cast<std::size_t>(h.length));
+    DFTRACER_UTILS_TRY(auto at, Scratch<std::int64_t>::try_make(
+                                    static_cast<std::size_t>(h.length)));
     for (std::int64_t i = 0; i < h.length; ++i)
         at[static_cast<std::size_t>(i)] = base_row(i);
-    return flat_rows(Series{dftu_series_share(h.child().get())}).take(at);
+    return try_take(*base.handle(), {at.data(), at.size()});
 }
 
-Series used_rows(const Series& c) {
+dstd::Result<Series> used_rows(const Series& c) {
     Series base = c.share();
-    dstd::Vector<std::int64_t> rows;
+    RowVector rows;
     bool is_whole = true;
     for (;;) {
         const dftu_series& h = *base.handle();
@@ -3177,27 +3261,36 @@ Series used_rows(const Series& c) {
             break;
         const BaseRows base_row(h);
         Series below{dftu_series_share(h.child().get())};
-        dstd::Vector<bool> is_used(static_cast<std::size_t>(below.length()));
+        DFTRACER_UTILS_TRY(auto is_used,
+                           Scratch<std::uint8_t>::try_make(
+                               static_cast<std::size_t>(below.length()), 0));
         const std::int64_t n = is_whole ? h.length : std::ssize(rows);
         for (std::int64_t i = 0; i < n; ++i) {
             const std::int64_t at =
                 base_row(is_whole ? i : rows[static_cast<std::size_t>(i)]);
-            if (at >= 0) is_used[static_cast<std::size_t>(at)] = true;
+            if (at >= 0) is_used[static_cast<std::size_t>(at)] = 1;
         }
+        const auto used = static_cast<std::size_t>(
+            std::count(is_used.data(), is_used.data() + is_used.size(), 1));
         rows.clear();
+        DFTRACER_UTILS_TRY_VOID(rows.try_reserve(used));
         for (std::size_t i = 0; i < is_used.size(); ++i)
             if (is_used[i]) rows.push_back(static_cast<std::int64_t>(i));
-        is_whole = rows.size() == is_used.size();
+        is_whole = used == is_used.size();
         base = std::move(below);
     }
-    base = flat_rows(base);
-    return is_whole ? std::move(base) : base.take(rows);
+    DFTRACER_UTILS_TRY(base, flat_rows(base));
+    if (is_whole || !base.valid()) return base;
+    return try_take(*base.handle(), rows);
 }
 
-Series shown_items(const Series& lists) {
-    Series rows = used_rows(lists);
+dstd::Result<Series> shown_items(const Series& lists) {
+    DFTRACER_UTILS_TRY(Series rows, used_rows(lists));
     // Rows that cannot be gathered keep the items below their nulls.
-    (void)drop_hidden_items(rows);
+    if (const auto dropped = drop_hidden_items(rows);
+        !dropped.has_value() &&
+        dropped.error().is(dstd::Condition::OutOfMemory))
+        return dropped.error();
     return trim_items(rows);
 }
 
@@ -3211,7 +3304,7 @@ struct ListJoin {
     bool is_clash = false;
     dstd::UniquePtr<ColumnJoin> items;
 
-    void add(const Series& part, Say say);
+    dstd::Result<void> add(const Series& part, Say say);
 
    private:
     // What decides the type of the items: empty lists only where no list has
@@ -3219,7 +3312,7 @@ struct ListJoin {
     enum class Holds : std::uint8_t { Nothing, Untyped, Empty, Items };
     Holds holds_ = Holds::Nothing;
 
-    void add_items(const Series& part);
+    dstd::Result<void> add_items(const Series& part);
 };
 
 // The place in `joins` for what `add` takes next.
@@ -3257,61 +3350,68 @@ struct ColumnJoin {
     // No rows of the first struct part and of the joined column.
     Series first_struct, like;
 
-    Change add(const Series& part, bool is_field);
+    dstd::Result<Change> add(const Series& part, bool is_field);
     // Whether no type holds all parts.
     bool is_clash() const;
     dstd::Result<Series> cells(const Series& part) const;
 
    private:
-    Change add_fields(const Series& part);
+    dstd::Result<Change> add_fields(const Series& part);
     const ParamJoin* params_of(TypeId type) const;
     const ListJoin* lists_of(TypeId type) const;
-    bool retype(ColumnKind kind);
+    dstd::Result<bool> retype(ColumnKind kind);
     dstd::Result<Series> struct_cells(const Series& part) const;
 };
 
 namespace {
 
-void ListJoin::add(const Series& part, Say say) {
+dstd::Result<void> ListJoin::add(const Series& part, Say say) {
     const bool has_join = has_item_join(part.type());
     // Items under a null map or list of fixed size have a say too.
     if (!has_join && is_nulls(say) && has_items(part)) say = Say::Values;
     const bool is_louder = say > loudest;
     loudest = std::max(loudest, say);
     if (has_join) {
-        if (is_louder && !items) like = null_column_like(part, 0);
+        if (is_louder && !items) {
+            DFTRACER_UTILS_TRY(like, try_null_column_like(part, 0));
+        }
         if (say >= Say::WeakLists || is_nested(like.child(0).type()))
-            add_items(part);
-        return;
+            return add_items(part);
+        return {};
     }
     if (is_louder) {
         is_clash = false;
-        like = null_column_like(part, 0);
+        DFTRACER_UTILS_TRY(like, try_null_column_like(part, 0));
     } else if (say == loudest) {
         is_clash |= like.data_type() != part.data_type();
     }
+    return {};
 }
 
-void ListJoin::add_items(const Series& part) {
+dstd::Result<void> ListJoin::add_items(const Series& part) {
     if (part.handle()->is_chunked()) {
         for (const dftu_nested& chunk : part.handle()->nested)
-            add_items(Series{dftu_series_share(chunk.series.get())});
-        return;
+            DFTRACER_UTILS_TRY_VOID(
+                add_items(Series{dftu_series_share(chunk.series.get())}));
+        return {};
     }
-    const Series own = shown_items(part);
+    DFTRACER_UTILS_TRY(const Series own, shown_items(part));
     const DataType type = own.data_type();
     const Holds holds = own.length() > 0    ? Holds::Items
                         : type.is_untyped() ? Holds::Untyped
                                             : Holds::Empty;
     const bool decides = holds > holds_ || holds == Holds::Items;
     const bool is_met = items && items->like.data_type() == type;
-    if (!decides && (holds < holds_ || is_met)) return;
+    if (!decides && (holds < holds_ || is_met)) return {};
     Series met;
     if (!decides) {
         // With no item in any list the known types meet as in a concat.
         const Series* const both[] = {&items->like, &own};
         auto joined = concat_parts(both, true);
-        if (!joined || joined->data_type() == items->like.data_type()) return;
+        if (!joined && joined.error().is(dstd::Condition::OutOfMemory))
+            return joined.error();
+        if (!joined || joined->data_type() == items->like.data_type())
+            return {};
         met = std::move(*joined);
         items = dstd::make_unique<ColumnJoin>();
     }
@@ -3319,10 +3419,11 @@ void ListJoin::add_items(const Series& part) {
                             items->like.type() == type.id))
         items = dstd::make_unique<ColumnJoin>();
     holds_ = std::max(holds_, holds);
-    items->add(met.valid() ? met : own, false);
+    DFTRACER_UTILS_TRY_VOID(items->add(met.valid() ? met : own, false));
     is_clash = items->is_clash();
     if (like.child(0).data_type() != items->like.data_type())
         like = on_items(like, items->like.share());
+    return {};
 }
 
 // The type with parameters that `t` joins to; Unknown when it has none.
@@ -3335,12 +3436,11 @@ TypeId param_family(TypeId t) {
     return has_params ? t : TypeId::Unknown;
 }
 
-Series no_rows(TypeId type, const TypeParams& params) {
-    Series out = type == TypeId::FixedSizeBinary ? Series{new dftu_series()}
-                                                 : Series::nulls(type, 0);
-    out.handle()->type = type;
-    out.handle()->params = params;
-    return out;
+dstd::Result<Series> no_rows(TypeId type, const TypeParams& params) {
+    Series like{new dftu_series()};
+    like.handle()->type = type;
+    like.handle()->params = params;
+    return try_null_column_like(like, 0);
 }
 
 dstd::Unexpected<dstd::Error> types_differ() {
@@ -3376,7 +3476,8 @@ bool ColumnJoin::is_clash() const {
             std::ranges::any_of(fields, &ColumnJoin::is_clash));
 }
 
-ColumnJoin::Change ColumnJoin::add(const Series& part, bool is_field) {
+dstd::Result<ColumnJoin::Change> ColumnJoin::add(const Series& part,
+                                                 bool is_field) {
     const TypeId type = part.type();
     const Say say = say_of(part);
     const bool had_values = kinds.loudest() >= Say::WeakLists;
@@ -3385,19 +3486,25 @@ ColumnJoin::Change ColumnJoin::add(const Series& part, bool is_field) {
     if (param_family(type) != TypeId::Unknown)
         place_in(params, params_of(type))
             .add(part.data_type(), has_values(part));
-    if (is_list(type)) place_in(lists, lists_of(type)).add(part, say);
+    if (is_list(type))
+        DFTRACER_UTILS_TRY_VOID(place_in(lists, lists_of(type)).add(part, say));
     Change change;
     if (type == TypeId::Struct) {
-        if (!first_struct.valid()) first_struct = null_column_like(part, 0);
-        change = add_fields(part);
+        if (!first_struct.valid()) {
+            DFTRACER_UTILS_TRY(first_struct, try_null_column_like(part, 0));
+        }
+        DFTRACER_UTILS_TRY(change, add_fields(part));
     } else if (is_nulls(say) && first_struct.valid()) {
         // A concat gives these nulls the fields of the first struct.
-        change = add_fields(null_column_like(first_struct, 1));
+        DFTRACER_UTILS_TRY(const Series nulls,
+                           try_null_column_like(first_struct, 1));
+        DFTRACER_UTILS_TRY(change, add_fields(nulls));
     }
     ColumnKind kind = kinds.kind();
     if (!is_field && kind.type == TypeId::Float64) kind.type = numbers.type();
     if (kind.type != TypeId::Struct) change = {};
-    if (retype(kind) || change.is_new_type) {
+    DFTRACER_UTILS_TRY(const bool is_retyped, retype(kind));
+    if (is_retyped || change.is_new_type) {
         change.is_new_type = true;
         if (kind.type == TypeId::Struct) {
             dstd::Vector<Series> columns;
@@ -3412,7 +3519,7 @@ ColumnJoin::Change ColumnJoin::add(const Series& part, bool is_field) {
 }
 
 // Gives `like` the type `kind` and its parameters. Whether it had another.
-bool ColumnJoin::retype(ColumnKind kind) {
+dstd::Result<bool> ColumnJoin::retype(ColumnKind kind) {
     const ParamJoin* own = params_of(kind.type);
     const bool has_kind =
         like.valid() && like.type() == kind.type && like.is_json() == kind.json;
@@ -3426,12 +3533,13 @@ bool ColumnJoin::retype(ColumnKind kind) {
         (!own || own->type.params.same(kind.type, like.handle()->params)))
         return false;
     if (kind.type == TypeId::Struct) return true;
-    like = no_rows(kind.type, own ? own->type.params : TypeParams{});
+    DFTRACER_UTILS_TRY(
+        like, no_rows(kind.type, own ? own->type.params : TypeParams{}));
     if (kind.json) like = like.as_json();
     return true;
 }
 
-ColumnJoin::Change ColumnJoin::add_fields(const Series& part) {
+dstd::Result<ColumnJoin::Change> ColumnJoin::add_fields(const Series& part) {
     Change change;
     dstd::Vector<bool> has(fields.size(), false);
     for (std::int64_t f = 0; f < part.num_children(); ++f) {
@@ -3443,18 +3551,24 @@ ColumnJoin::Change ColumnJoin::add_fields(const Series& part) {
             has.push_back(false);
         }
         has[it->second] = true;
-        change.merge(fields[it->second].add(
-            field_rows(*part.handle(), static_cast<std::size_t>(f)), true));
+        DFTRACER_UTILS_TRY(
+            const Change own,
+            fields[it->second].add(
+                field_rows(*part.handle(), static_cast<std::size_t>(f)), true));
+        change.merge(own);
     }
-    for (std::size_t f = 0; f < fields.size(); ++f)
-        if (!has[f] && fields[f].first_struct.valid())
-            change.merge(fields[f].add_fields(
-                null_column_like(fields[f].first_struct, 1)));
+    for (std::size_t f = 0; f < fields.size(); ++f) {
+        if (has[f] || !fields[f].first_struct.valid()) continue;
+        DFTRACER_UTILS_TRY(const Series nulls,
+                           try_null_column_like(fields[f].first_struct, 1));
+        DFTRACER_UTILS_TRY(const Change own, fields[f].add_fields(nulls));
+        change.merge(own);
+    }
     return change;
 }
 
 dstd::Result<Series> ColumnJoin::struct_cells(const Series& part) const {
-    const Series rows = flat_rows(part);
+    DFTRACER_UTILS_TRY(const Series rows, flat_rows(part));
     if (!rows.valid()) return code_out_of_range();
     dstd::Vector<Series> columns(fields.size());
     for (std::int64_t f = 0; f < rows.num_children(); ++f) {
@@ -3464,11 +3578,14 @@ dstd::Result<Series> ColumnJoin::struct_cells(const Series& part) const {
             return types_differ();
         auto field = fields[at->second].cells(rows.child(f));
         if (!field) return field.error();
-        columns[at->second] = field->materialize();
+        DFTRACER_UTILS_TRY(columns[at->second],
+                           try_materialize(*field->handle()));
     }
     for (std::size_t f = 0; f < fields.size(); ++f)
-        if (!columns[f].valid())
-            columns[f] = null_column_like(fields[f].like, rows.length());
+        if (!columns[f].valid()) {
+            DFTRACER_UTILS_TRY(columns[f], try_null_column_like(fields[f].like,
+                                                                rows.length()));
+        }
     Series out = struct_of_length(names, std::move(columns), rows.length());
     if (rows.null_count() > 0) {
         out.handle()->validity = rows.handle()->validity;
@@ -3483,17 +3600,18 @@ dstd::Result<Series> ColumnJoin::cells(const Series& part) const {
     const TypeId type = like.type();
     if (is_clash()) return types_differ();
     if (!has_values(part) || (is_weak_list(part) && type != part.type()))
-        return null_column_like(like, part.length());
+        return try_null_column_like(like, part.length());
     if (type == TypeId::Struct) return struct_cells(part);
     if (const ListJoin* join = lists_of(type);
         join && join->items && part.type() == type) {
-        Series rows = flat_rows(part);
+        DFTRACER_UTILS_TRY(Series rows, flat_rows(part));
         if (!rows.valid()) return code_out_of_range();
         if (auto shown = drop_hidden_items(rows); !shown.has_value())
             return shown.error();
-        auto items = join->items->cells(trim_items(rows));
-        if (!items) return items.error();
-        return on_items(rows, items->materialize());
+        DFTRACER_UTILS_TRY(const Series own, trim_items(rows));
+        DFTRACER_UTILS_TRY(const Series items, join->items->cells(own));
+        DFTRACER_UTILS_TRY(Series flat, try_materialize(*items.handle()));
+        return on_items(rows, std::move(flat));
     }
     auto own = part_in(part, type, like.is_json(), &like, false);
     if (!own || own->data_type() == like.data_type()) return own;
@@ -3502,14 +3620,14 @@ dstd::Result<Series> ColumnJoin::cells(const Series& part) const {
     return concat_parts(both, false);
 }
 
-bool JoinedColumn::add(const Series& part) {
+dstd::Result<bool> JoinedColumn::add(const Series& part) {
     if (part.length() == 0) return false;
     DataType type = part.data_type();
     const bool is_first = !join_;
     if (is_first) {
+        DFTRACER_UTILS_TRY(like_, try_null_column_like(part, 0));
         join_ = dstd::make_shared<ColumnJoin>();
         first_ = type;
-        like_ = null_column_like(part, 0);
     }
     const bool is_first_other = !varies_ && type != first_;
     varies_ |= is_first_other;
@@ -3527,7 +3645,8 @@ bool JoinedColumn::add(const Series& part) {
         else
             valued_vary_ |= type != valued_;
     }
-    const ColumnJoin::Change change = join_->add(part, false);
+    DFTRACER_UTILS_TRY(const ColumnJoin::Change change,
+                       join_->add(part, false));
     if (is_first_other || (varies_ && change.is_new_type))
         like_ = join_->like.share();
     if (has_untyped_ && is_typed())
@@ -3629,7 +3748,8 @@ dstd::Result<dstd::Vector<Series>> ConcatPlan::chunks(std::size_t c) const {
 }
 
 static dstd::Result<DataFrame> concat_raw(
-    dstd::Span<const DataFrame* const> parts, ConcatHow how) {
+    dstd::StringView who, dstd::Span<const DataFrame* const> parts,
+    ConcatHow how) {
     DataFrame out;
     if (parts.empty()) return out;
     // Parts of one index may store its columns at other places.
@@ -3654,7 +3774,7 @@ static dstd::Result<DataFrame> concat_raw(
     out.names = plan->names();
     out.columns.reserve(out.names.size());
     for (std::size_t c = 0; c < out.names.size(); ++c) {
-        dstd::Result<Series> column = plan->column(c);
+        dstd::Result<Series> column = named(who, plan->column(c));
         if (!column) return column.error();
         out.columns.push_back(std::move(*column));
     }
@@ -3663,52 +3783,32 @@ static dstd::Result<DataFrame> concat_raw(
 
 namespace {
 
-// A FLAT copy of every column (sharing already-FLAT ones), so cell accessors
-// below can read the value buffers directly.
-dstd::Vector<Series> materialized_columns(const DataFrame& b) {
-    dstd::Vector<Series> cols;
-    cols.reserve(b.columns.size());
-    for (const Series& c : b.columns) {
-        if (c.encoding() == Encoding::Flat)
-            cols.push_back(c.share());
-        else
-            cols.emplace_back(dftu_series_materialize(c.handle()));
-    }
-    return cols;
-}
-
-// Composite dedupe key per row over `cols` (already FLAT), built in parallel
-// (each row's key is independent scalar string work). A column with no per-row
-// key is an error, noted once by the first chunk that meets it.
-dstd::Result<dstd::Vector<dstd::String>> row_keys(dstd::Span<const Series> cols,
-                                                  std::int64_t n) {
-    constexpr int NONE = -1;
-    std::atomic<int> refused{NONE};
-    dstd::Vector<dstd::String> keys(static_cast<std::size_t>(n));
-    parallel_for(n, std::int64_t{1} << 13, [&](std::int64_t b, std::int64_t e) {
-        TypeId bad = TypeId::Unknown;
-        for (std::int64_t i = b; i < e; ++i)
-            if (!try_row_key(cols, i, keys[static_cast<std::size_t>(i)], bad)) {
-                int expected = NONE;
-                refused.compare_exchange_strong(expected,
-                                                static_cast<int>(bad));
-                return;
-            }
-    });
-    if (refused.load() != NONE)
-        return cell_key_error(static_cast<TypeId>(refused.load()));
-    return keys;
+dstd::StringView row_mask_name(bool want_unique) {
+    return want_unique ? "is_unique" : "is_duplicated";
 }
 
 dstd::Result<Series> row_mask(const DataFrame& b, bool want_unique) {
     const std::int64_t n = b.num_rows();
-    dstd::Vector<Series> cols = materialized_columns(b);
-    dstd::Result<dstd::Vector<dstd::String>> found = row_keys(cols, n);
-    if (!found) return found.error();
-    dstd::Vector<dstd::String> keys = std::move(*found);
-    dstd::Vector<std::int64_t> counts = radix_key_counts(keys, n);
+    // FLAT, so the cell accessors below can read the value buffers.
+    dstd::Vector<Series> cols;
+    cols.reserve(b.columns.size());
+    for (const Series& c : b.columns) {
+        DFTRACER_UTILS_TRY(Series flat, try_materialize(*c.handle()));
+        cols.push_back(std::move(flat));
+    }
+    DFTRACER_UTILS_TRY(
+        const RowKeyTexts found,
+        row_keys(n, [&](std::int64_t i, PartKey& key, KeyRefusal& refusal) {
+            TypeId refused = TypeId::Unknown;
+            if (!try_row_key(cols, i, key, refused)) refusal.set(refused);
+        }));
+    const dstd::StringView* const keys = found.keys.data();
+    DFTRACER_UTILS_TRY(const auto counts,
+                       radix_counts_by<dstd::StringView>(
+                           n, [&](std::int64_t j) { return keys[j]; }));
     const std::int64_t nbytes = (n + 7) / 8;
-    dstd::Vector<std::uint8_t> bits(static_cast<std::size_t>(nbytes), 0);
+    DFTRACER_UTILS_TRY(BufferView made, try_make_bitmap(n));
+    std::uint8_t* const bits = writable(made);
     parallel_for(
         nbytes, std::int64_t{1} << 10, [&](std::int64_t bb, std::int64_t be) {
             for (std::int64_t byte = bb; byte < be; ++byte) {
@@ -3723,65 +3823,71 @@ dstd::Result<Series> row_mask(const DataFrame& b, bool want_unique) {
                 bits[static_cast<std::size_t>(byte)] = v;
             }
         });
-    return Series{dftu_series_new_flat(static_cast<dftu_dtype>(TypeId::Bool),
-                                       bits.data(), n, nullptr)};
+    return flat_over(TypeId::Bool, std::move(made), n);
 }
 
 }  // namespace
 
-static DataFrame drop_nulls_raw(const DataFrame& b) {
+static dstd::Result<DataFrame> drop_nulls_raw(const DataFrame& b) {
     const std::int64_t n = b.num_rows();
-    dstd::Vector<std::int64_t> idx;
-    for (std::int64_t i = 0; i < n; ++i) {
-        bool keep = true;
-        for (const Series& c : b.columns)
-            if (c.is_null(i)) {
-                keep = false;
-                break;
-            }
-        if (keep) idx.push_back(i);
-    }
-    return take(b, idx);
+    dstd::RawBuffer<std::int64_t> rows;
+    DFTRACER_UTILS_TRY_VOID(rows.try_resize(static_cast<std::size_t>(n)));
+    std::size_t k = 0;
+    for (std::int64_t i = 0; i < n; ++i)
+        if (std::none_of(b.columns.begin(), b.columns.end(),
+                         [i](const Series& c) { return c.is_null(i); }))
+            rows[k++] = i;
+    rows.resize(k);
+    return take_raw(b, rows);
 }
 
 // `b` with each column replaced by `fill(column)`, or shared when `fill`
 // leaves it invalid.
 template <class Fill>
-static DataFrame fill_columns(const DataFrame& b, Fill fill) {
+static dstd::Result<DataFrame> fill_columns(const DataFrame& b, Fill fill) {
     DataFrame out;
     out.names = b.names;
     out.columns.reserve(b.columns.size());
     for (const Series& c : b.columns) {
-        Series f = fill(c);
+        DFTRACER_UTILS_TRY(Series f,
+                           try_entry([&] { return fill(c).release(); }));
         out.columns.push_back(f.valid() ? std::move(f) : c.share());
     }
     return out;
 }
 
-static DataFrame fill_null_raw(const DataFrame& b, dftu_scalar value) {
+static dstd::Result<DataFrame> fill_null_raw(const DataFrame& b,
+                                             dftu_scalar value) {
     return fill_columns(b, [&](const Series& c) { return c.fillna(value); });
-}
-
-static bool is_float_column(const Series& c) {
-    return c.type() == TypeId::Float32 || c.type() == TypeId::Float64;
 }
 
 static dstd::Result<DataFrame> drop_nans_raw(const DataFrame& b) {
     Series keep;
     for (const Series& c : b.columns) {
-        if (!is_float_column(c)) continue;
+        if (!is_float_id(c.type())) continue;
         std::int64_t nans = 0;
-        Series ok = keep_non_nan(c, &nans);
+        DFTRACER_UTILS_TRY(Series ok, try_keep_non_nan(c, &nans));
         if (nans < 0)
             return invalid_argument<
                 "drop_nans: a float column cannot be read">();
         if (nans == 0) continue;
-        keep = keep.valid() ? keep.logical_and(ok) : std::move(ok);
+        if (!keep.valid()) {
+            keep = std::move(ok);
+            continue;
+        }
+        // Both masks are made here, FLAT with no nulls.
+        std::uint8_t* const kept = writable(keep.handle()->data);
+        const std::uint8_t* const more = ok.handle()->data.data();
+        for (std::size_t i = 0; i < keep.handle()->data.size(); ++i)
+            kept[i] &= more[i];
     }
-    return keep.valid() ? b.filter(keep) : b.share();
+    if (!keep.valid()) return b.share();
+    Series positions;
+    return kept_raw(b, keep, positions, 0);
 }
 
-static DataFrame fill_nan_raw(const DataFrame& b, dftu_scalar value) {
+static dstd::Result<DataFrame> fill_nan_raw(const DataFrame& b,
+                                            dftu_scalar value) {
     return fill_columns(b, [&](const Series& c) { return c.fill_nan(value); });
 }
 
@@ -3791,7 +3897,7 @@ static DataFrame fill_nan_raw(const DataFrame& b, dftu_scalar value) {
 // columns whose value ranges multiply to a small table, ascending: each of a
 // fixed count of row chunks marks the first row of each key it meets, and the
 // chunks merge in row order. Nullopt for any other shape.
-static dstd::Optional<dstd::Vector<std::int64_t>> dense_first_rows(
+static dstd::Optional<RowVector> dense_first_rows(
     dstd::Span<const Series* const> cols, std::int64_t n) {
     constexpr std::size_t MAX_KEYS = 4;
     constexpr std::int64_t MAX_CELLS = std::int64_t{1} << 14;
@@ -3848,8 +3954,13 @@ static dstd::Optional<dstd::Vector<std::int64_t>> dense_first_rows(
     const std::int64_t chunks =
         std::min(MAX_CHUNKS, (n + MIN_CHUNK_ROWS - 1) / MIN_CHUNK_ROWS);
     const std::int64_t per = (n + chunks - 1) / chunks;
-    dstd::Vector<std::int64_t> first(static_cast<std::size_t>(chunks * cells),
-                                     INT64_MAX);
+    const auto places = static_cast<std::size_t>(chunks * cells);
+    // With no room for the table the caller takes the ids of the keys.
+    auto made = Scratch<std::int64_t>::try_make(places, INT64_MAX);
+    RowVector out;
+    if (!made || !out.try_reserve(static_cast<std::size_t>(cells)))
+        return dstd::nullopt;
+    Scratch<std::int64_t>& first = *made;
     parallel_for(chunks, 1, [&](std::int64_t c0, std::int64_t c1) {
         for (std::int64_t c = c0; c < c1; ++c) {
             std::int64_t* row = first.data() + c * cells;
@@ -3863,7 +3974,6 @@ static dstd::Optional<dstd::Vector<std::int64_t>> dense_first_rows(
             }
         }
     });
-    dstd::Vector<std::int64_t> out;
     for (std::int64_t code = 0; code < cells; ++code)
         for (std::int64_t c = 0; c < chunks; ++c)
             if (const std::int64_t at =
@@ -3876,7 +3986,7 @@ static dstd::Optional<dstd::Vector<std::int64_t>> dense_first_rows(
     return out;
 }
 
-static dstd::Result<dstd::Vector<std::int64_t>> unique_positions(
+static dstd::Result<RowVector> unique_positions(
     const DataFrame& b, dstd::Span<const dstd::String> subset) {
     const std::int64_t n = b.num_rows();
     dstd::Vector<const Series*> cols;
@@ -3890,46 +4000,55 @@ static dstd::Result<dstd::Vector<std::int64_t>> unique_positions(
                 if (b.names[i] == s) cols.push_back(&b.columns[i]);
         }
     }
-    dstd::Vector<std::int64_t> idx;
-    if (n > 0 && cols.empty()) idx.push_back(0);
+    RowVector idx;
+    if (n > 0 && cols.empty()) DFTRACER_UTILS_TRY_VOID(idx.try_push_back(0));
     for (const Series* col : cols)
         if (value_domain(col->type()) == ValueDomain::None)
             return cell_key_error(col->type());
+    if (dstd::Optional<RowVector> few = dense_first_rows(cols, n))
+        return std::move(*few);
+    dstd::Vector<const dftu_series*> handles;
+    for (const Series* col : cols) handles.push_back(col->handle());
     // Row numbers past int32 take the column-by-column ids.
     if (n > std::numeric_limits<std::int32_t>::max()) {
         IdVector comb;
-        for (std::size_t c = 0; c < cols.size(); ++c)
-            if (add_value_ids_column(*cols[c]->handle(), c, n, comb, idx))
-                break;
+        for (std::size_t c = 0; c < cols.size(); ++c) {
+            DFTRACER_UTILS_TRY(
+                const bool is_each_row,
+                add_value_ids_column(*cols[c]->handle(), c, n, comb, idx));
+            if (is_each_row) break;
+        }
         return idx;
     }
-    if (dstd::Optional<dstd::Vector<std::int64_t>> few =
-            dense_first_rows(cols, n))
-        return std::move(*few);
     if (n > 0 && !cols.empty()) {
-        dstd::Vector<const dftu_series*> handles;
-        for (const Series* col : cols) handles.push_back(col->handle());
         IdVector gid;
         std::size_t groups = 0;
-        key_group_ids(handles, n, gid, groups, &idx);
-        if (idx.empty()) idx = first_rows_of_ids(gid, groups);
+        DFTRACER_UTILS_TRY_VOID(key_group_ids(handles, n, gid, groups, &idx));
+        if (idx.empty()) {
+            DFTRACER_UTILS_TRY(idx, first_rows_of_ids(gid, groups));
+        }
     }
     return idx;
 }
 
 static dstd::Result<DataFrame> unique_raw(
     const DataFrame& b, dstd::Span<const dstd::String> subset) {
-    dstd::Result<dstd::Vector<std::int64_t>> idx = unique_positions(b, subset);
-    if (!idx) return idx.error();
-    return take(b, *idx);
+    DFTRACER_UTILS_TRY(const RowVector idx,
+                       named("unique", unique_positions(b, subset)));
+    return named("unique", take_raw(b, idx));
 }
 
 dstd::Result<Series> unique_rows(const DataFrame& b,
                                  dstd::Span<const dstd::String> subset) {
-    dstd::Result<dstd::Vector<std::int64_t>> idx = unique_positions(b, subset);
-    if (!idx) return idx.error();
-    return Series::flat_i64(idx->data(),
-                            static_cast<std::int64_t>(idx->size()));
+    DFTRACER_UTILS_TRY(const RowVector idx,
+                       named("unique", unique_positions(b, subset)));
+    return named("unique", try_entry([&] {
+                     return dftu_int64_column(
+                         static_cast<std::int64_t>(idx.size()),
+                         [&](std::int64_t i) {
+                             return idx[static_cast<std::size_t>(i)];
+                         });
+                 }));
 }
 
 namespace {
@@ -3940,23 +4059,27 @@ namespace {
 // Falls back to one std::stable_sort when no backend is installed or `n` is
 // small.
 template <class Less>
-void parallel_stable_sort_indices(dstd::Vector<std::int64_t>& order,
-                                  Less less) {
+dstd::Result<void> parallel_stable_sort_indices(dstd::Span<std::int64_t> order,
+                                                Less less) {
     const std::int64_t n = static_cast<std::int64_t>(order.size());
     constexpr std::int64_t RUN = 1 << 16;
-    if (!parallel_backend_installed() || n <= RUN) {
-        dstd::stable_sort(order.begin(), order.end(), less);
-        return;
-    }
+    if (!parallel_backend_installed() || n <= RUN)
+        return dstd::try_stable_sort(order.begin(), order.end(), less);
     const std::int64_t nruns = (n + RUN - 1) / RUN;
+    TaskRefusals refused;
     parallel_for(nruns, 1, [&](std::int64_t c0, std::int64_t c1) {
         for (std::int64_t c = c0; c < c1; ++c) {
             const std::int64_t lo = c * RUN;
             const std::int64_t hi = std::min(n, lo + RUN);
-            dstd::stable_sort(order.begin() + lo, order.begin() + hi, less);
+            if (refused.is_set() ||
+                !refused.granted(dstd::try_stable_sort(
+                    order.data() + lo, order.data() + hi, less)))
+                return;
         }
     });
-    dstd::Vector<std::int64_t> scratch(static_cast<std::size_t>(n));
+    DFTRACER_UTILS_TRY_VOID(refused.result());
+    DFTRACER_UTILS_TRY(auto scratch, Scratch<std::int64_t>::try_make(
+                                         static_cast<std::size_t>(n)));
     std::int64_t* src = order.data();
     std::int64_t* dst = scratch.data();
     for (std::int64_t width = RUN; width < n; width *= 2) {
@@ -3974,10 +4097,12 @@ void parallel_stable_sort_indices(dstd::Vector<std::int64_t>& order,
         std::swap(src, dst);
     }
     if (src != order.data()) std::copy(src, src + n, order.data());
+    return {};
 }
 
-bool permutation_order(const Series& c, bool descending, std::int64_t n,
-                       dstd::Vector<std::int64_t>& order) {
+dstd::Result<bool> permutation_order(const Series& c, bool descending,
+                                     std::int64_t n,
+                                     dstd::Span<std::int64_t> order) {
     if (!c.is_flat() || c.null_count() != 0) return false;
     bool sign = false;
     switch (c.type()) {
@@ -3995,7 +4120,8 @@ bool permutation_order(const Series& c, bool descending, std::int64_t n,
         default:
             return false;
     }
-    dstd::Vector<bool> seen(static_cast<std::size_t>(n), false);
+    DFTRACER_UTILS_TRY(BufferView bits, try_make_bitmap(n));
+    std::uint8_t* const seen = writable(bits);
     for (std::int64_t i = 0; i < n; ++i) {
         std::uint64_t v;
         if (sign) {
@@ -4005,8 +4131,10 @@ bool permutation_order(const Series& c, bool descending, std::int64_t n,
         } else {
             v = read_u64(c, i);
         }
-        if (v >= static_cast<std::uint64_t>(n) || seen[v]) return false;
-        seen[v] = true;
+        if (v >= static_cast<std::uint64_t>(n)) return false;
+        const auto bit = static_cast<std::uint8_t>(1u << (v & 7));
+        if (seen[v >> 3] & bit) return false;
+        seen[v >> 3] |= bit;
     }
     for (std::int64_t i = 0; i < n; ++i) {
         const auto v =
@@ -4045,7 +4173,7 @@ bool with_int_data(const Series& c, F&& f) {
 // when none were computed, and `tried` with null `ranks` when the key has too
 // many distinct values to rank.
 struct KeyRanks {
-    const dstd::Vector<std::int32_t>* ranks = nullptr;
+    const IdVector* ranks = nullptr;
     bool tried = false;
 };
 
@@ -4053,13 +4181,15 @@ struct KeyRanks {
 // together in 64 bits: each key becomes its offset from the end it sorts from
 // (a null one step past the end it goes to), the offsets pack first key
 // highest, and one stable argsort of the packed codes is the order.
-bool packed_order(dstd::Span<const Series* const> keys,
-                  dstd::Span<const std::uint8_t> desc,
-                  dstd::Span<const std::uint8_t> nulls_last, std::int64_t n,
-                  dstd::Vector<std::int64_t>& order,
-                  dstd::Span<const KeyRanks> text) {
+dstd::Result<bool> packed_order(dstd::Span<const Series* const> keys,
+                                dstd::Span<const std::uint8_t> desc,
+                                dstd::Span<const std::uint8_t> nulls_last,
+                                std::int64_t n, RowVector& order,
+                                dstd::Span<const KeyRanks> text) {
     if (keys.size() < 2 || n == 0) return false;
-    dstd::Vector<std::uint64_t> codes(static_cast<std::size_t>(n), 0);
+    const auto code_bytes = static_cast<std::size_t>(n) * sizeof(std::uint64_t);
+    DFTRACER_UTILS_TRY(BufferView codes, try_zeros(code_bytes));
+    auto* const cells = reinterpret_cast<std::uint64_t*>(writable(codes));
     unsigned used = 0;
     for (std::size_t k = 0; k < keys.size(); ++k) {
         const Series& c = *keys[k];
@@ -4104,7 +4234,7 @@ bool packed_order(dstd::Span<const Series* const> keys,
                                  : v - static_cast<std::uint64_t>(lo)) +
                            shift_values;
                 }
-                std::uint64_t& out = codes[static_cast<std::size_t>(i)];
+                std::uint64_t& out = cells[i];
                 out = width == 64 ? code : (out << width) | code;
             }
             return true;
@@ -4113,8 +4243,8 @@ bool packed_order(dstd::Span<const Series* const> keys,
             ranked ? pack(ranked->ranks->data()) : with_int_data(c, pack);
         if (!ok) return false;
     }
-    const Series packed = Series::flat(TypeId::Uint64, codes.data(), n);
-    const Series perm = packed.argsort(false, true);
+    const Series packed = flat_over(TypeId::Uint64, std::move(codes), n);
+    DFTRACER_UTILS_TRY(const Series perm, try_argsort(packed, false));
     const std::int64_t* p = perm.data<std::int64_t>();
     std::copy(p, p + n, order.begin());
     return true;
@@ -4126,33 +4256,44 @@ bool packed_order(dstd::Span<const Series* const> keys,
 // the radix/SIMD kernel for numbers. Integer, Bool and dictionary-ranked text
 // keys qualify, floats too (NaN is one value above infinity and -0.0 equals
 // +0.0); false means a key does not, and `order` is then unusable.
-bool radix_order(dstd::Span<const Series* const> keys,
-                 dstd::Span<const std::uint8_t> desc,
-                 dstd::Span<const std::uint8_t> nulls_last, std::int64_t n,
-                 dstd::Vector<std::int64_t>& order,
-                 dstd::Span<const KeyRanks> text) {
+dstd::Result<bool> radix_order(dstd::Span<const Series* const> keys,
+                               dstd::Span<const std::uint8_t> desc,
+                               dstd::Span<const std::uint8_t> nulls_last,
+                               std::int64_t n, RowVector& order,
+                               dstd::Span<const KeyRanks> text) {
     for (std::size_t i = 0; i < keys.size(); ++i)
         if (i < text.size() && text[i].tried && !text[i].ranks) return false;
-    if (packed_order(keys, desc, nulls_last, n, order, text)) return true;
+    DFTRACER_UTILS_TRY(const bool is_packed,
+                       packed_order(keys, desc, nulls_last, n, order, text));
+    if (is_packed) return true;
     dstd::Vector<Series> passes(keys.size());
     for (std::size_t i = 0; i < keys.size(); ++i) {
         const Series& c = *keys[i];
         if (is_string_column(*c.handle())) {
-            dstd::Vector<std::int32_t> ranks;
+            IdVector own;
             std::int32_t nranks = 0;
-            if (i < text.size() && text[i].ranks)
-                ranks = *text[i].ranks;
-            else if (!string_ranks(c.handle(), ranks, nranks))
-                return false;
+            const bool is_known = i < text.size() && text[i].ranks;
+            if (!is_known) {
+                DFTRACER_UTILS_TRY(const bool is_ranked,
+                                   string_ranks(c.handle(), own, nranks));
+                if (!is_ranked) return false;
+            }
+            const IdVector& ranks = is_known ? *text[i].ranks : own;
             // A descending pass negates the rank, so the extreme that ends
             // last ascending ends first descending.
             const bool high = (nulls_last[i] != 0) != (desc[i] != 0);
             const std::int32_t null_rank =
                 high ? std::numeric_limits<std::int32_t>::max()
                      : std::numeric_limits<std::int32_t>::min();
-            for (std::int32_t& r : ranks)
-                if (r < 0) r = null_rank;
-            passes[i] = Series::flat(TypeId::Int32, ranks.data(), n);
+            DFTRACER_UTILS_TRY(
+                passes[i], try_entry([&] {
+                    return dftu_fixed_column<std::int32_t>(
+                        TypeId::Int32, n, [&](std::int64_t row) {
+                            const std::int32_t r =
+                                ranks[static_cast<std::size_t>(row)];
+                            return r < 0 ? null_rank : r;
+                        });
+                }));
             continue;
         }
         switch (physical_type(c.type())) {
@@ -4174,15 +4315,19 @@ bool radix_order(dstd::Span<const Series* const> keys,
         passes[i] = c.share();
     }
     std::iota(order.begin(), order.end(), std::int64_t{0});
-    dstd::Vector<std::int64_t> next(order.size());
+    RowVector next;
+    DFTRACER_UTILS_TRY_VOID(next.try_resize(order.size()));
     for (std::size_t i = keys.size(); i-- > 0;) {
-        const Series gathered = passes[i].take(order);
-        const Series perm = gathered.argsort(desc[i] != 0, nulls_last[i] != 0);
+        DFTRACER_UTILS_TRY(const Series gathered,
+                           try_take(*passes[i].handle(), order));
+        DFTRACER_UTILS_TRY(
+            const Series perm,
+            try_argsort(gathered, desc[i] != 0, nulls_last[i] != 0));
         const std::int64_t* p = perm.data<std::int64_t>();
         for (std::int64_t j = 0; j < n; ++j)
             next[static_cast<std::size_t>(j)] =
                 order[static_cast<std::size_t>(p[j])];
-        order.swap(next);
+        std::swap(order, next);
     }
     return true;
 }
@@ -4219,14 +4364,15 @@ static dstd::Result<DataFrame> sort_by_multi_raw(
                 dstd::Vector<bool>(descending.begin(), descending.end()),
                 dstd::Vector<bool>(nulls_last.begin(), nulls_last.end()),
                 budget);
-    return sort_in_memory(b, std::move(keys), descending, nulls_last);
+    return sort_in_memory(b, std::move(keys), descending, nulls_last, nullptr,
+                          "sort");
 }
 
 dstd::Result<DataFrame> sort_in_memory(
     const DataFrame& b, dstd::Vector<const Series*> keys,
     dstd::Span<const std::uint8_t> descending,
-    dstd::Span<const std::uint8_t> nulls_last,
-    dstd::Vector<std::int64_t>* rows) {
+    dstd::Span<const std::uint8_t> nulls_last, RowVector* rows,
+    dstd::StringView who) {
     const auto name = [&](std::size_t i) {
         return b.names[static_cast<std::size_t>(keys[i] - b.columns.data())]
             .view();
@@ -4252,14 +4398,14 @@ dstd::Result<DataFrame> sort_in_memory(
     for (std::size_t i = 0; i < keys.size(); ++i) {
         const Series& key = *keys[i];
         if (key.encoding() == Encoding::Chunked) {
-            dstd::Result<Series> one = join_chunks(key);
-            if (!one) return one.error();
-            joined.push_back(std::move(*one));
+            DFTRACER_UTILS_TRY(Series one, named(who, join_chunks(key)));
+            joined.push_back(std::move(one));
             keys[i] = &joined.back();
         } else if (key.encoding() != Encoding::Flat &&
                    !is_string_column(*key.handle())) {
             // The row compare below reads a number key's data pointer.
-            Series flat = key.materialize();
+            DFTRACER_UTILS_TRY(Series flat,
+                               named(who, try_materialize(*key.handle())));
             if (!flat.valid())
                 return invalid_argument<
                     "sort_by_multi: cannot read key column '{}'">(name(i));
@@ -4268,20 +4414,26 @@ dstd::Result<DataFrame> sort_in_memory(
         }
     }
     const std::int64_t n = b.num_rows();
-    dstd::Vector<std::int64_t> order(static_cast<std::size_t>(n));
+    RowVector order;
+    DFTRACER_UTILS_TRY_VOID(
+        named(who, order.try_resize(static_cast<std::size_t>(n))));
     const auto give = [&] {
-        DataFrame sorted = take(b, order);
+        dstd::Result<DataFrame> sorted = named(who, take_raw(b, order));
         if (rows) *rows = std::move(order);
         return sorted;
     };
-    if (keys.size() == 1 && permutation_order(*keys[0], desc_of(0), n, order))
-        return give();
+    if (keys.size() == 1) {
+        DFTRACER_UTILS_TRY(
+            const bool is_placed,
+            named(who, permutation_order(*keys[0], desc_of(0), n, order)));
+        if (is_placed) return give();
+    }
     struct KeyRead {
         const dftu_series* h;
         bool desc;
         bool nulls_last;
         bool text;
-        dstd::Vector<std::int32_t> ranks;
+        IdVector ranks;
         std::int32_t nranks = 0;
     };
     dstd::Vector<KeyRead> reads(keys.size());
@@ -4291,11 +4443,14 @@ dstd::Result<DataFrame> sort_in_memory(
         kr.desc = desc_of(i);
         kr.nulls_last = last_of(i);
         kr.text = is_string_column(*kr.h);
-        if (kr.text) string_ranks(kr.h, kr.ranks, kr.nranks);
+        if (kr.text)
+            DFTRACER_UTILS_TRY_VOID(
+                named(who, string_ranks(kr.h, kr.ranks, kr.nranks)));
     }
     if (reads.size() == 1 && !reads[0].ranks.empty()) {
-        counting_order(reads[0].ranks, reads[0].nranks, reads[0].desc,
-                       order.data(), reads[0].nulls_last);
+        DFTRACER_UTILS_TRY_VOID(named(
+            who, counting_order(reads[0].ranks, reads[0].nranks, reads[0].desc,
+                                order.data(), reads[0].nulls_last)));
         return give();
     }
     {
@@ -4310,10 +4465,13 @@ dstd::Result<DataFrame> sort_in_memory(
             text[i].tried = reads[i].text;
             if (!reads[i].ranks.empty()) text[i].ranks = &reads[i].ranks;
         }
-        if (radix_order(keys, desc, last, n, order, text)) return give();
+        DFTRACER_UTILS_TRY(
+            const bool is_ordered,
+            named(who, radix_order(keys, desc, last, n, order, text)));
+        if (is_ordered) return give();
     }
     for (std::int64_t i = 0; i < n; ++i) order[static_cast<std::size_t>(i)] = i;
-    parallel_stable_sort_indices(order, [&](std::int64_t a, std::int64_t bb) {
+    const auto is_before = [&](std::int64_t a, std::int64_t bb) {
         for (std::size_t i = 0; i < keys.size(); ++i) {
             const KeyRead& kr = reads[i];
             int r;
@@ -4349,7 +4507,9 @@ dstd::Result<DataFrame> sort_in_memory(
             if (r != 0) return r < 0;
         }
         return false;
-    });
+    };
+    DFTRACER_UTILS_TRY_VOID(
+        named(who, parallel_stable_sort_indices(order, is_before)));
     return give();
 }
 
@@ -4362,48 +4522,31 @@ dstd::Result<DataFrame> sort_by_multi(const DataFrame& b,
                          dstd::Span<const std::uint8_t>(&last, 1));
 }
 
-static DataFrame tail_raw(const DataFrame& b, std::int64_t n) {
+static dstd::Result<DataFrame> tail_raw(const DataFrame& b, std::int64_t n) {
     const std::int64_t len = b.num_rows();
     n = std::clamp<std::int64_t>(n, 0, len);
-    return slice(b, len - n, n);
+    return slice_raw(b, len - n, n);
 }
 
-static DataFrame reverse_raw(const DataFrame& b) {
-    const std::int64_t n = b.num_rows();
-    dstd::Vector<std::int64_t> idx(static_cast<std::size_t>(n));
-    for (std::int64_t i = 0; i < n; ++i)
-        idx[static_cast<std::size_t>(i)] = n - 1 - i;
-    return take(b, idx);
+static dstd::Result<DataFrame> reverse_raw(const DataFrame& b) {
+    DFTRACER_UTILS_TRY(const auto rows, reversed_rows(b.num_rows()));
+    return take_raw(b, rows);
 }
 
-static DataFrame sample_raw(const DataFrame& b, std::int64_t n,
-                            std::uint64_t seed) {
-    const std::int64_t len = b.num_rows();
-    n = std::clamp<std::int64_t>(n, 0, len);
-    dstd::Vector<std::int64_t> order(static_cast<std::size_t>(len));
-    for (std::int64_t i = 0; i < len; ++i)
-        order[static_cast<std::size_t>(i)] = i;
-    auto key = [seed](std::int64_t i) {
-        return splitmix64(static_cast<std::uint64_t>(i) + seed);
-    };
-    if (n < len)
-        std::nth_element(
-            order.begin(), order.begin() + n, order.end(),
-            [&](std::int64_t a, std::int64_t c) { return key(a) < key(c); });
-    order.resize(static_cast<std::size_t>(n));
-    std::sort(order.begin(), order.end());
-    return take(b, order);
+static dstd::Result<DataFrame> sample_raw(const DataFrame& b, std::int64_t n,
+                                          std::uint64_t seed) {
+    DFTRACER_UTILS_TRY(const auto rows, sampled_rows(b.num_rows(), n, seed));
+    return take_raw(b, rows);
 }
 
-static DataFrame with_row_index_raw(const DataFrame& b, dstd::StringView name) {
-    const std::int64_t n = b.num_rows();
-    dstd::Vector<std::int64_t> ids(static_cast<std::size_t>(n));
-    for (std::int64_t i = 0; i < n; ++i) ids[static_cast<std::size_t>(i)] = i;
+static dstd::Result<DataFrame> with_row_index_raw(const DataFrame& b,
+                                                  dstd::StringView name) {
+    DFTRACER_UTILS_TRY(Series ids, row_numbers(0, b.num_rows()));
     DataFrame out;
     out.names.reserve(b.names.size() + 1);
     out.columns.reserve(b.columns.size() + 1);
     out.names.push_back(dstd::SharedString{name});
-    out.columns.push_back(Series::flat_i64(ids.data(), n));
+    out.columns.push_back(std::move(ids));
     for (std::size_t i = 0; i < b.columns.size(); ++i) {
         out.names.push_back(b.names[i]);
         out.columns.push_back(b.columns[i].share());
@@ -4577,42 +4720,50 @@ dstd::Result<DataFrame> reduce(const DataFrame& b, Agg agg) {
 }
 
 dstd::Result<Series> is_duplicated(const DataFrame& b) {
-    return row_mask(b, false);
+    return named(row_mask_name(false), row_mask(b, false));
 }
-dstd::Result<Series> is_unique(const DataFrame& b) { return row_mask(b, true); }
+dstd::Result<Series> is_unique(const DataFrame& b) {
+    return named(row_mask_name(true), row_mask(b, true));
+}
 
-dstd::Result<DataFrame> value_counts(const Series& v) {
+static dstd::Result<DataFrame> value_counts_raw(const Series& v) {
     if (!is_orderable_type(v.type()))
         return invalid_argument<
             "value_counts: type '{}' has no per-row value to count">(
             type_name(v.type()));
     ValueIds ids;
-    value_ids(*v.handle(), ids);
-    dstd::Vector<std::int64_t> counts(ids.first.size(), 0);
+    DFTRACER_UTILS_TRY_VOID(need_value_ids(*v.handle(), ids));
+    RowVector& first_index = ids.first;
+    DFTRACER_UTILS_TRY(auto counts,
+                       Scratch<std::int64_t>::try_make(first_index.size(), 0));
     for (std::int32_t id : ids.ids) ++counts[static_cast<std::size_t>(id)];
-    dstd::Vector<std::int64_t> first_index;
-    dstd::Vector<std::int64_t> kept;
-    for (std::size_t id = 0; id < ids.first.size(); ++id)
+    // The null is no value: the ones after it move up.
+    std::size_t distinct = 0;
+    for (std::size_t id = 0; id < counts.size(); ++id)
         if (static_cast<std::int32_t>(id) != ids.null_id) {
-            first_index.push_back(ids.first[id]);
-            kept.push_back(counts[id]);
+            first_index[distinct] = first_index[id];
+            counts[distinct++] = counts[id];
         }
-    counts = std::move(kept);
     // Most frequent first, ties by first appearance: a stable counting sort
     // of the distinct values by count, descending. The counts from `top` up
     // share one bucket, so the buckets follow the distinct values, not the
     // rows.
-    const std::size_t distinct = counts.size();
+    const dstd::Span<const std::int64_t> kept(counts.data(), distinct);
     std::int64_t most = 0;
-    for (std::int64_t c : counts) most = c > most ? c : most;
+    for (std::int64_t c : kept) most = c > most ? c : most;
     const std::int64_t top =
         std::min(most, 4 * static_cast<std::int64_t>(distinct));
-    dstd::Vector<std::int64_t> start(static_cast<std::size_t>(top) + 2, 0);
-    for (std::int64_t c : counts)
+    DFTRACER_UTILS_TRY(auto start, Scratch<std::int64_t>::try_make(
+                                       static_cast<std::size_t>(top) + 2, 0));
+    for (std::int64_t c : kept)
         ++start[static_cast<std::size_t>(top - std::min(c, top)) + 1];
     for (std::size_t c = 1; c < start.size(); ++c) start[c] += start[c - 1];
-    dstd::Vector<std::int64_t> ordered_first(distinct);
-    dstd::Vector<std::int64_t> ordered_counts(distinct);
+    RowVector ordered_first;
+    DFTRACER_UTILS_TRY_VOID(ordered_first.try_resize(distinct));
+    DFTRACER_UTILS_TRY(BufferView count_values,
+                       try_make_buffer(distinct * sizeof(std::int64_t)));
+    auto* const ordered_counts =
+        reinterpret_cast<std::int64_t*>(writable(count_values));
     for (std::size_t j = 0; j < distinct; ++j) {
         const auto at = static_cast<std::size_t>(
             start[static_cast<std::size_t>(top - std::min(counts[j], top))]++);
@@ -4622,14 +4773,19 @@ dstd::Result<DataFrame> value_counts(const Series& v) {
     if (most > top) {
         // start[0] is now the end of the shared bucket, which holds at most
         // rows / top values.
-        dstd::Vector<dstd::Pair<std::int64_t, std::int64_t>> head(
-            static_cast<std::size_t>(start[0]));
+        struct Counted {
+            std::int64_t first, second;
+        };
+        DFTRACER_UTILS_TRY(auto head, Scratch<Counted>::try_make(
+                                          static_cast<std::size_t>(start[0])));
         for (std::size_t j = 0; j < head.size(); ++j)
             head[j] = {ordered_counts[j], ordered_first[j]};
         // The first row breaks a tie, so no sort that needs a buffer.
-        dstd::sort(head.begin(), head.end(), [](const auto& a, const auto& b) {
-            return a.first != b.first ? a.first > b.first : a.second < b.second;
-        });
+        dstd::sort(head.data(), head.data() + head.size(),
+                   [](const Counted& a, const Counted& b) {
+                       return a.first != b.first ? a.first > b.first
+                                                 : a.second < b.second;
+                   });
         for (std::size_t j = 0; j < head.size(); ++j) {
             ordered_counts[j] = head[j].first;
             ordered_first[j] = head[j].second;
@@ -4638,24 +4794,19 @@ dstd::Result<DataFrame> value_counts(const Series& v) {
     DataFrame df;
     df.names.push_back(dstd::SharedString{"value"});
     df.names.push_back(dstd::SharedString{"count"});
-    Series values = v.take(ordered_first);
-    df.columns.push_back(values.encoding() == Encoding::Flat
-                             ? std::move(values)
-                             : values.materialize());
-    df.columns.push_back(Series::flat_i64(ordered_counts.data(),
-                                          static_cast<std::int64_t>(distinct)));
+    DFTRACER_UTILS_TRY(Series values,
+                       try_take_flat(*v.handle(), ordered_first));
+    df.columns.push_back(std::move(values));
+    df.columns.push_back(flat_over(TypeId::Int64, std::move(count_values),
+                                   static_cast<std::int64_t>(distinct)));
     return df;
 }
 
-namespace {
-
-// A FLAT copy of `c` (sharing an already-FLAT column), so offset/value buffers
-// can be read directly.
-Series flat_copy(const Series& c) {
-    return c.encoding() == Encoding::Flat
-               ? c.share()
-               : Series{dftu_series_materialize(c.handle())};
+dstd::Result<DataFrame> value_counts(const Series& v) {
+    return named("value_counts", value_counts_raw(v));
 }
+
+namespace {
 
 // The most the rows of `columns` take made FLAT.
 std::size_t flat_total(dstd::Span<const Series> columns) {
@@ -4694,12 +4845,14 @@ static dstd::Result<DataFrame> unpivot_raw(
         cells.push_back(b.columns[static_cast<std::size_t>(at)].share());
     // A column of nulls takes the type of the others.
     const auto typed = std::ranges::find_if_not(cells, is_as_nulls);
-    const Series like = typed == cells.end() ? cells.front().share()
-                                             : null_column_like(*typed, 0);
+    DFTRACER_UTILS_TRY(
+        const Series like,
+        try_null_column_like(typed == cells.end() ? cells.front() : *typed, 0));
     bool all_same = true, any_float = false, all_numeric = true;
     for (Series& c : cells) {
-        if (is_as_nulls(c) && c.type() != like.type())
-            c = null_column_like(like, c.length());
+        if (is_as_nulls(c) && c.type() != like.type()) {
+            DFTRACER_UTILS_TRY(c, try_null_column_like(like, c.length()));
+        }
         all_same = all_same && c.type() == like.type();
         any_float = any_float || is_float_type(c.type());
         all_numeric = all_numeric && is_numeric(c.type());
@@ -4709,7 +4862,9 @@ static dstd::Result<DataFrame> unpivot_raw(
         common = TypeId::Float64;
     } else if (!all_same && all_numeric) {
         for (Series& c : cells)
-            if (c.type() != TypeId::Uint64) c = c.cast(TypeId::Int64);
+            if (c.type() != TypeId::Uint64) {
+                DFTRACER_UTILS_TRY(c, try_cast(c, TypeId::Int64));
+            }
         common = meet_number_types(lazy_internal::column_ptrs(cells));
     } else if (!all_same) {
         return invalid_argument<
@@ -4723,17 +4878,31 @@ static dstd::Result<DataFrame> unpivot_raw(
     // The rows [from, from + rows) of value column `j`.
     auto block = [&](std::size_t j, std::int64_t from,
                      std::int64_t rows) -> dstd::Result<DataFrame> {
-        const dstd::Vector<dstd::String> varnames(
-            static_cast<std::size_t>(rows), value_vars[j]);
-        dstd::Result<DataFrame> with_variable = with_column(
-            id_df.slice(from, rows), "variable", Series::strings(varnames));
+        const dstd::StringView name = value_vars[j];
+        DFTRACER_UTILS_TRY(
+            TextWriter names,
+            TextWriter::try_make(
+                TypeId::String, static_cast<std::size_t>(rows),
+                dstd::bits::mul_sat(static_cast<std::size_t>(rows),
+                                    name.size())));
+        for (std::int64_t i = 0; i < rows; ++i) {
+            names.append(name);
+            names.end_row();
+        }
+        DFTRACER_UTILS_TRY(const DataFrame ids,
+                           try_slice({}, id_df, from, rows));
+        dstd::Result<DataFrame> with_variable =
+            with_column(ids, "variable", std::move(names).finish());
         if (!with_variable) return with_variable.error();
         // The slice of a frame also cuts a nested or a constant column.
         DataFrame one;
         one.names.emplace_back("value");
         one.columns.push_back(cells[j].share());
-        Series values = flat_copy(one.slice(from, rows).columns.front());
-        if (values.type() != common) values = values.cast(common);
+        DFTRACER_UTILS_TRY(const DataFrame part,
+                           try_slice({}, one, from, rows));
+        DFTRACER_UTILS_TRY(Series values,
+                           try_materialize(*part.columns.front().handle()));
+        DFTRACER_UTILS_TRY(values, try_cast(values, common));
         return with_column(*with_variable, "value", values);
     };
 
@@ -4761,7 +4930,6 @@ static dstd::Result<DataFrame> unpivot_raw(
     if (bytes > budget) {
         const std::uint64_t share = lazy_internal::output_share(budget);
         exec::PartHolder parts(budget);
-        dstd::Vector<std::int64_t> at;
         for (std::size_t j = 0; j < value_vars.size(); ++j) {
             // The columns whose rows differ in size.
             dstd::Vector<Series> uneven;
@@ -4774,12 +4942,12 @@ static dstd::Result<DataFrame> unpivot_raw(
             const std::int64_t most = lazy_internal::rows_within(
                 share, sizes[j] / static_cast<std::size_t>(n), n);
             auto added = exec::add_slices(
-                parts, n, most,
+                parts, n, most, {},
                 [&](std::int64_t from, std::int64_t rows)
                     -> dstd::Result<dstd::Optional<DataFrame>> {
                     if (rows > 1 && !uneven.empty()) {
-                        at.resize(static_cast<std::size_t>(rows));
-                        std::iota(at.begin(), at.end(), from);
+                        DFTRACER_UTILS_TRY(const auto at,
+                                           run_of_rows(from, rows));
                         // Twice the share, as short text counts more here than
                         // in the mean.
                         if (gathered_bytes(uneven, at) / 2 > share)
@@ -4791,7 +4959,7 @@ static dstd::Result<DataFrame> unpivot_raw(
                 });
             if (!added) return added.error();
         }
-        return exec::join_held(std::move(parts));
+        return exec::join_held(std::move(parts), {});
     }
 
     dstd::Vector<DataFrame> blocks;
@@ -4819,12 +4987,11 @@ dstd::Result<DataFrame> explode_impl(const DataFrame& b,
     const Series& lists = b.columns[static_cast<std::size_t>(ci)];
     if (lists.type() != TypeId::List && lists.type() != TypeId::LargeList)
         return invalid_argument<"{}: {} is not a List column">(who, column);
-
     // The output rows that read row rep_idx[i] of the other columns and value
     // child_idx[i] of `child`.
     const auto gathered =
-        [&](const Series& child, dstd::Vector<std::int64_t>& rep_idx,
-            dstd::Vector<std::int64_t>& child_idx) -> dstd::Result<DataFrame> {
+        [&](const Series& child, dstd::Span<const std::int64_t> rep_idx,
+            dstd::Span<std::int64_t> child_idx) -> dstd::Result<DataFrame> {
         const bool flatten = flatten_struct && child.type() == TypeId::Struct;
         // A null struct has no fields, whatever its columns hold under it.
         if (flatten && child.null_count() > 0)
@@ -4836,11 +5003,14 @@ dstd::Result<DataFrame> explode_impl(const DataFrame& b,
         for (std::size_t k = 0; k < b.columns.size(); ++k) {
             if (static_cast<std::int64_t>(k) != ci) {
                 out.names.push_back(b.names[k]);
-                out.columns.push_back(b.columns[k].take(rep_idx));
+                DFTRACER_UTILS_TRY(Series repeated,
+                                   try_take(*b.columns[k].handle(), rep_idx));
+                out.columns.push_back(std::move(repeated));
             } else if (flatten) {
                 // The structs first: an encoded child is made FLAT to read a
                 // field.
-                const Series picked = child.take(child_idx).materialize();
+                DFTRACER_UTILS_TRY(const Series picked,
+                                   try_take_flat(*child.handle(), child_idx));
                 const std::int64_t nf = picked.num_children();
                 for (std::int64_t f = 0; f < nf; ++f) {
                     dstd::String name = picked.field_name(f);
@@ -4855,7 +5025,9 @@ dstd::Result<DataFrame> explode_impl(const DataFrame& b,
                 }
             } else {
                 out.names.push_back(b.names[k]);
-                out.columns.push_back(child.take(child_idx));
+                DFTRACER_UTILS_TRY(Series values,
+                                   try_take(*child.handle(), child_idx));
+                out.columns.push_back(std::move(values));
             }
         }
         return out;
@@ -4866,21 +5038,21 @@ dstd::Result<DataFrame> explode_impl(const DataFrame& b,
         // A null row of an encoded list has no child, which leaves the type.
         const Series child{new dftu_series(
             cell.child ? *cell.child : *type_source(lists.handle())->child())};
-        const auto count = static_cast<std::size_t>(part->last - part->first);
-        dstd::Vector<std::int64_t> rep_idx(count, part->row);
-        dstd::Vector<std::int64_t> child_idx(count);
-        std::iota(child_idx.begin(), child_idx.end(),
-                  cell.values.lo + part->first);
-        if (keep_empty && cell.values.lo == cell.values.hi) {
-            rep_idx.push_back(part->row);
-            child_idx.push_back(-1);
-        }
+        const bool is_empty = cell.values.lo == cell.values.hi;
+        // An empty list that is kept reads no value: row -1.
+        DFTRACER_UTILS_TRY(auto child_idx,
+                           is_empty ? run_of_rows(-1, keep_empty ? 1 : 0)
+                                    : run_of_rows(cell.values.lo + part->first,
+                                                  part->last - part->first));
+        RowVector rep_idx;
+        DFTRACER_UTILS_TRY_VOID(
+            rep_idx.try_assign(child_idx.size(), part->row));
         return gathered(child, rep_idx, child_idx);
     }
 
-    Series lst = flat_copy(lists);
+    DFTRACER_UTILS_TRY(Series lst, try_materialize(*lists.handle()));
     if (lst.type() == TypeId::LargeList) {
-        lst = Series{narrow_large_list(lst.handle())};
+        DFTRACER_UTILS_TRY(lst, try_entry(narrow_large_list, lst.handle()));
         if (!lst.valid())
             return invalid_argument<"{}: {} has more than 2^31 list items">(
                 who, column);
@@ -4914,21 +5086,22 @@ dstd::Result<DataFrame> explode_impl(const DataFrame& b,
         const bool cuts = share != memory::NO_SPILL_BUDGET && rows > 1;
         if (cuts && made * PLACE_BYTES > share)
             return dstd::Optional<DataFrame>{};
-        dstd::Vector<std::int64_t> rep_idx;
-        dstd::Vector<std::int64_t> child_idx;
-        rep_idx.reserve(made);
-        child_idx.reserve(made);
+        RowVector rep_idx;
+        RowVector child_idx;
+        DFTRACER_UTILS_TRY_VOID(rep_idx.try_resize(made));
+        DFTRACER_UTILS_TRY_VOID(child_idx.try_resize(made));
+        std::size_t at = 0;
         for (std::int64_t i = from; i < from + rows; ++i) {
             std::int32_t s = offs[i];
             std::int32_t e = offs[i + 1];
             if (e == s || (has_nulls && lst.is_null(i))) {
                 if (!keep_empty) continue;
-                rep_idx.push_back(i);
-                child_idx.push_back(-1);
+                rep_idx[at] = i;
+                child_idx[at++] = -1;
             } else {
                 for (std::int32_t j = s; j < e; ++j) {
-                    rep_idx.push_back(i);
-                    child_idx.push_back(j);
+                    rep_idx[at] = i;
+                    child_idx[at++] = j;
                 }
             }
         }
@@ -4970,11 +5143,11 @@ dstd::Result<DataFrame> explode_impl(const DataFrame& b,
                     add_sat(mul_sat(each / rows, made / rows + 1),
                             items / rows),
                     n),
-                [&](std::int64_t from, std::int64_t count) {
+                {}, [&](std::int64_t from, std::int64_t count) {
                     return piece(from, count, share);
                 });
             if (!added) return added.error();
-            return exec::join_held(std::move(parts));
+            return exec::join_held(std::move(parts), {});
         }
     }
     auto whole = piece(0, n, memory::NO_SPILL_BUDGET);
@@ -4998,48 +5171,35 @@ static dstd::Result<DataFrame> unnest_raw(const DataFrame& b,
     return explode_impl(b, column, keep_empty, true, "unnest", budget, part);
 }
 
-// For each row of `values` the place of its value in `uniq`, the distinct
-// values, or -1 for a null: one hash lookup a row, not a comparison with each
-// distinct value.
-static dstd::Result<dstd::Vector<std::int32_t>> value_numbers(
-    const Series& values, const Series& uniq) {
-    TypeId refused = TypeId::Unknown;
-    dstd::String text;
-    dstd::HashMap<dstd::String, std::int32_t> number_of;
-    number_of.reserve(static_cast<std::size_t>(uniq.length()));
-    for (std::int64_t u = 0; u < uniq.length(); ++u) {
-        text.clear();
-        if (!try_append_cell(text, uniq, u, refused))
-            return cell_key_error(refused);
-        number_of.emplace(text, static_cast<std::int32_t>(u));
+// The distinct values of `values`, a FLAT column, ascending and with no null.
+// `places` gets the place of each row's value in them, or -1 for a null.
+static dstd::Result<Series> numbered_values(const Series& values,
+                                            IdVector& places) {
+    ValueIds found;
+    DFTRACER_UTILS_TRY_VOID(need_value_ids(*values.handle(), found));
+    // The rows that give the values, and the id of each: a null is no value.
+    RowVector& firsts = found.first;
+    const std::size_t ids = firsts.size();
+    std::size_t distinct = 0;
+    for (std::size_t id = 0; id < ids; ++id)
+        if (static_cast<std::int32_t>(id) != found.null_id)
+            firsts[distinct++] = firsts[id];
+    firsts.resize(distinct);
+    DFTRACER_UTILS_TRY(const Series present,
+                       try_take_flat(*values.handle(), firsts));
+    DFTRACER_UTILS_TRY(const Series order, try_argsort(present, false));
+    const dstd::Span<const std::int64_t> sorted(order.data<std::int64_t>(),
+                                                distinct);
+    DFTRACER_UTILS_TRY(auto place_of, Scratch<std::int32_t>::try_make(ids, -1));
+    for (std::size_t p = 0; p < distinct; ++p) {
+        const auto at = static_cast<std::size_t>(sorted[p]);
+        const bool is_past_null =
+            found.null_id >= 0 && sorted[p] >= found.null_id;
+        place_of[at + (is_past_null ? 1 : 0)] = static_cast<std::int32_t>(p);
     }
-    const std::int64_t n = values.length();
-    dstd::Vector<std::int32_t> out;
-    out.reserve(static_cast<std::size_t>(n));
-    // The keys of some rows at once: a lookup right after the write of its key
-    // waits for that write.
-    constexpr std::int64_t KEY_ROWS = 1024;
-    constexpr std::size_t KEY_BYTES = std::size_t{1} << 16;
-    dstd::Vector<std::size_t> ends;
-    for (std::int64_t i = 0; i < n;) {
-        text.clear();
-        ends.clear();
-        const std::int64_t from = i;
-        for (; i < std::min(n, from + KEY_ROWS) && text.size() < KEY_BYTES;
-             ++i) {
-            if (!try_append_cell(text, values, i, refused))
-                return cell_key_error(refused);
-            ends.push_back(text.size());
-        }
-        std::size_t begin = 0;
-        for (std::int64_t j = from; j < i; ++j) {
-            const std::size_t end = ends[static_cast<std::size_t>(j - from)];
-            const auto key = dstd::StringView(text).substr(begin, end - begin);
-            out.push_back(values.is_null(j) ? -1 : number_of.find(key)->second);
-            begin = end;
-        }
-    }
-    return out;
+    places = std::move(found.ids);
+    for (std::int32_t& id : places) id = place_of[static_cast<std::size_t>(id)];
+    return try_take_flat(*present.handle(), sorted);
 }
 
 static dstd::Result<DataFrame> to_dummies_raw(const DataFrame& b,
@@ -5050,38 +5210,34 @@ static dstd::Result<DataFrame> to_dummies_raw(const DataFrame& b,
     const std::int64_t ci = *col;
     const std::int64_t n = b.num_rows();
     // Distinct non-null values, ascending, for a deterministic column order.
-    Series uniq;
-    dstd::Vector<std::int32_t> bucket;
-    {
-        const Series mat = flat_copy(b.columns[static_cast<std::size_t>(ci)]);
-        if (!is_orderable_type(mat.type()))
-            return invalid_argument<
-                "to_dummies: column '{}' has type '{}' with no per-row value "
-                "to key on">(column, type_name(mat.type()));
-        uniq = flat_copy(mat.drop_nulls().unique());
-        auto numbers = value_numbers(mat, uniq);
-        if (!numbers) return numbers.error();
-        bucket = std::move(*numbers);
-    }
+    IdVector places;
+    DFTRACER_UTILS_TRY(
+        const Series mat,
+        try_materialize(*b.columns[static_cast<std::size_t>(ci)].handle()));
+    if (!is_orderable_type(mat.type()))
+        return invalid_argument<
+            "to_dummies: column '{}' has type '{}' with no per-row value to "
+            "key on">(column, type_name(mat.type()));
+    DFTRACER_UTILS_TRY(const Series uniq, numbered_values(mat, places));
     const std::int64_t d = uniq.length();
 
-    // The rows of each value, one value after the other.
-    dstd::Vector<std::int64_t> ends(static_cast<std::size_t>(d) + 1, 0);
-    for (const std::int32_t at : bucket)
-        if (at >= 0) ++ends[static_cast<std::size_t>(at) + 1];
-    std::partial_sum(ends.begin(), ends.end(), ends.begin());
-    dstd::Vector<std::int64_t> rows_of(static_cast<std::size_t>(ends.back()));
-    {
-        dstd::Vector<std::int64_t> next(ends.begin(), ends.end());
-        for (std::int64_t i = 0; i < n; ++i)
-            if (const std::int32_t at = bucket[static_cast<std::size_t>(i)];
-                at >= 0)
-                rows_of[static_cast<std::size_t>(
-                    next[static_cast<std::size_t>(at)]++)] = i;
-    }
-
-    // An assignment of {} would keep the room.
-    dstd::Vector<std::int32_t>().swap(bucket);
+    // The rows of each value, one value after the other: those of value `u` are
+    // [starts[u], starts[u + 1]) once each row is in its place.
+    DFTRACER_UTILS_TRY(auto starts, Scratch<std::int64_t>::try_make(
+                                        static_cast<std::size_t>(d) + 2, 0));
+    for (const std::int32_t at : places)
+        if (at >= 0) ++starts[static_cast<std::size_t>(at) + 2];
+    std::partial_sum(starts.data(), starts.data() + starts.size(),
+                     starts.data());
+    DFTRACER_UTILS_TRY(auto rows_of,
+                       Scratch<std::int64_t>::try_make(static_cast<std::size_t>(
+                           starts[static_cast<std::size_t>(d) + 1])));
+    for (std::int64_t i = 0; i < n; ++i)
+        if (const std::int32_t at = places[static_cast<std::size_t>(i)];
+            at >= 0)
+            rows_of[static_cast<std::size_t>(
+                starts[static_cast<std::size_t>(at) + 1]++)] = i;
+    places.release();
 
     // Whole columns go to the holder, some at once.
     const auto found_budget = lazy_internal::eager_budget(0);
@@ -5091,21 +5247,20 @@ static dstd::Result<DataFrame> to_dummies_raw(const DataFrame& b,
         lazy_internal::rows_within(lazy_internal::output_share(budget),
                                    static_cast<std::uint64_t>(n), d + 1);
     exec::PartHolder parts(budget);
-    dstd::Vector<std::int8_t> flags(static_cast<std::size_t>(n), 0);
     for (std::int64_t from = 0; from < d; from += most) {
         DataFrame some;
         for (std::int64_t u = from; u < std::min(d, from + most); ++u) {
-            const auto mine = dstd::Span<const std::int64_t>(rows_of).subspan(
-                static_cast<std::size_t>(ends[static_cast<std::size_t>(u)]),
-                static_cast<std::size_t>(ends[static_cast<std::size_t>(u) + 1] -
-                                         ends[static_cast<std::size_t>(u)]));
-            for (const std::int64_t i : mine)
-                flags[static_cast<std::size_t>(i)] = 1;
+            DFTRACER_UTILS_TRY(BufferView flags,
+                               try_make_buffer(static_cast<std::size_t>(n)));
+            std::uint8_t* const cells = writable(flags);
+            std::memset(cells, 0, flags.size());
+            for (std::int64_t k = starts[static_cast<std::size_t>(u)];
+                 k < starts[static_cast<std::size_t>(u) + 1]; ++k)
+                cells[rows_of[static_cast<std::size_t>(k)]] = 1;
             some.names.push_back(dstd::SharedString{
                 dstd::fmt<"{}_{}">(column, cell_to_string(uniq, u))});
-            some.columns.push_back(Series::flat(TypeId::Int8, flags.data(), n));
-            for (const std::int64_t i : mine)
-                flags[static_cast<std::size_t>(i)] = 0;
+            some.columns.push_back(
+                flat_over(TypeId::Int8, std::move(flags), n));
         }
         auto added = parts.add(std::move(some));
         if (!added) return added.error();
@@ -5169,9 +5324,13 @@ static dstd::Result<DataFrame> pivot_raw(const DataFrame& b,
     if (!found_mode) return found_mode.error();
     const PivotMode mode = *found_mode;
 
-    Series idx_col = flat_copy(b.columns[static_cast<std::size_t>(ii)]);
-    Series col_col = flat_copy(b.columns[static_cast<std::size_t>(ci)]);
-    Series val_col = flat_copy(b.columns[static_cast<std::size_t>(vi)]);
+    const auto flat_column = [&](std::int64_t i) {
+        return try_materialize(
+            *b.columns[static_cast<std::size_t>(i)].handle());
+    };
+    DFTRACER_UTILS_TRY(Series idx_col, flat_column(ii));
+    DFTRACER_UTILS_TRY(Series col_col, flat_column(ci));
+    DFTRACER_UTILS_TRY(Series val_col, flat_column(vi));
     if (!is_orderable_type(idx_col.type()))
         return invalid_argument<
             "pivot: index column '{}' has type '{}' with no per-row value to "
@@ -5184,50 +5343,39 @@ static dstd::Result<DataFrame> pivot_raw(const DataFrame& b,
 
     // Output rows = distinct index values (sorted asc, non-null); output value
     // columns = distinct column values (sorted asc, non-null).
-    Series uniq_idx = flat_copy(idx_col.drop_nulls().unique());
-    Series uniq_col = flat_copy(col_col.drop_nulls().unique());
+    IdVector row_of;
+    IdVector col_of;
+    DFTRACER_UTILS_TRY(const Series uniq_idx, numbered_values(idx_col, row_of));
+    DFTRACER_UTILS_TRY(const Series uniq_col, numbered_values(col_col, col_of));
     const std::int64_t R = uniq_idx.length();
     const std::int64_t C = uniq_col.length();
-
-    dstd::HashMap<dstd::String, std::int64_t> row_of, col_of;
-    row_of.reserve(static_cast<std::size_t>(R));
-    col_of.reserve(static_cast<std::size_t>(C));
-    TypeId refused = TypeId::Unknown;
-    for (std::int64_t r = 0; r < R; ++r) {
-        dstd::String k;
-        if (!try_append_cell(k, uniq_idx, r, refused))
-            return cell_key_error(refused);
-        row_of.emplace(std::move(k), r);
-    }
-    for (std::int64_t c = 0; c < C; ++c) {
-        dstd::String k;
-        if (!try_append_cell(k, uniq_col, c, refused))
-            return cell_key_error(refused);
-        col_of.emplace(std::move(k), c);
-    }
+    // The output cell of row `i`, or -1 for a row with a null key.
+    const auto cell_of = [&](std::int64_t i) {
+        const std::int64_t r = row_of[static_cast<std::size_t>(i)];
+        const std::int64_t c = col_of[static_cast<std::size_t>(i)];
+        return r < 0 || c < 0 ? -1 : r * C + c;
+    };
 
     // For each output cell (r, c), the source row into `source` (or -1 = absent
     // -> null). first/last take a present row of `val_col`; the numeric modes
     // aggregate via group_agg, then take a row of the aggregate result. Both
     // reduce to a type-generic gather.
     Series source;
-    dstd::Vector<std::int64_t> cell_src(static_cast<std::size_t>(R * C), -1);
+    DFTRACER_UTILS_TRY(auto cell_src, Scratch<std::int64_t>::try_make(
+                                          static_cast<std::size_t>(R * C), -1));
 
     if (mode == PivotMode::Reduce) {
         // Key each valid row by its flattened cell id; invalid (null-key) rows
         // go to a sentinel bucket that is dropped after aggregation.
         const std::int64_t sentinel = R * C;
-        dstd::Vector<std::int64_t> keyv(static_cast<std::size_t>(n), sentinel);
-        for (std::int64_t i = 0; i < n; ++i) {
-            if (idx_col.is_null(i) || col_col.is_null(i)) continue;
-            dstd::String rk, ck;
-            if (!try_append_cell(rk, idx_col, i, refused) ||
-                !try_append_cell(ck, col_col, i, refused))
-                return cell_key_error(refused);
-            keyv[static_cast<std::size_t>(i)] =
-                row_of.at(rk) * C + col_of.at(ck);
-        }
-        Series keyc = Series::flat_i64(keyv.data(), n);
+        DFTRACER_UTILS_TRY(const Series keyc, try_entry([&] {
+                               return dftu_int64_column(n, [&](std::int64_t i) {
+                                   const std::int64_t cell = cell_of(i);
+                                   return cell < 0 ? sentinel : cell;
+                               });
+                           }));
+        row_of.release();
+        col_of.release();
         dstd::Vector<const Series*> values{&val_col};
         dstd::Vector<AggSpec> specs;
         specs.push_back(AggSpec{reduce_op, 0, "v"});
@@ -5247,13 +5395,8 @@ static dstd::Result<DataFrame> pivot_raw(const DataFrame& b,
     } else {
         source = val_col.share();
         for (std::int64_t i = 0; i < n; ++i) {
-            if (idx_col.is_null(i) || col_col.is_null(i) || val_col.is_null(i))
-                continue;
-            dstd::String rk, ck;
-            if (!try_append_cell(rk, idx_col, i, refused) ||
-                !try_append_cell(ck, col_col, i, refused))
-                return cell_key_error(refused);
-            std::int64_t cell = row_of.at(rk) * C + col_of.at(ck);
+            const std::int64_t cell = cell_of(i);
+            if (cell < 0 || val_col.is_null(i)) continue;
             std::int64_t& slot = cell_src[static_cast<std::size_t>(cell)];
             if (mode == PivotMode::First) {
                 if (slot < 0) slot = i;
@@ -5269,8 +5412,9 @@ static dstd::Result<DataFrame> pivot_raw(const DataFrame& b,
     out.names.push_back(dstd::SharedString{index_name});
     out.columns.push_back(uniq_idx.share());
     dstd::HashSet<dstd::String> seen;
+    DFTRACER_UTILS_TRY(auto take_idx, Scratch<std::int64_t>::try_make(
+                                          static_cast<std::size_t>(R)));
     for (std::int64_t c = 0; c < C; ++c) {
-        dstd::Vector<std::int64_t> take_idx(static_cast<std::size_t>(R));
         for (std::int64_t r = 0; r < R; ++r)
             take_idx[static_cast<std::size_t>(r)] =
                 cell_src[static_cast<std::size_t>(r * C + c)];
@@ -5284,7 +5428,11 @@ static dstd::Result<DataFrame> pivot_raw(const DataFrame& b,
                 "pivot: two values of column '{}' give the same column name "
                 "'{}'">(columns_name, label);
         out.names.push_back(dstd::SharedString{std::move(label)});
-        out.columns.push_back(source.take(take_idx));
+        DFTRACER_UTILS_TRY(
+            Series taken,
+            try_take(*source.handle(), dstd::Span<const std::int64_t>(
+                                           take_idx.data(), take_idx.size())));
+        out.columns.push_back(std::move(taken));
     }
     return out;
 }
@@ -5312,7 +5460,10 @@ static dstd::Result<DataFrame> group_by_dynamic_raw(
     const dstd::Result<std::int64_t> time_index =
         require_index(b, time_col, "group_by_dynamic");
     if (!time_index) return time_index.error();
-    Series tcol = flat_copy(b.columns[static_cast<std::size_t>(*time_index)]);
+    DFTRACER_UTILS_TRY(
+        Series tcol,
+        try_materialize(
+            *b.columns[static_cast<std::size_t>(*time_index)].handle()));
     if (tcol.type() != TypeId::Int64)
         return invalid_argument<"group_by_dynamic: {} must be an Int64 column">(
             time_col);
@@ -5378,9 +5529,12 @@ static dstd::Result<DataFrame> group_by_dynamic_raw(
         tcol.null_count() == 0) {
         // The window number, dense from 0, folds in fixed lanes by value;
         // the window starts are put back on the few output rows.
-        Series keyc{dftu_int64_column(n, [&](std::int64_t i) {
+        const auto window = [&](std::int64_t i) {
             return static_cast<std::int64_t>(grid.number_of(t[i]));
-        })};
+        };
+        DFTRACER_UTILS_TRY(const Series keyc, try_entry([&] {
+                               return dftu_int64_column(n, window);
+                           }));
         dstd::Vector<const Series*> values;
         auto specs = lower_group_aggs_with(
             aggs, [&](dstd::StringView name) -> dstd::Result<std::int32_t> {
@@ -5398,15 +5552,16 @@ static dstd::Result<DataFrame> group_by_dynamic_raw(
             require_index(*res, time_col, "group_by_dynamic");
         if (!out_index) return out_index.error();
         Series& wcol = res->columns[static_cast<std::size_t>(*out_index)];
-        const Series wflat = flat_copy(wcol);
+        DFTRACER_UTILS_TRY(const Series wflat, try_materialize(*wcol.handle()));
         assert(wflat.type() == TypeId::Int64);
         const std::int64_t windows = wflat.length();
         const std::int64_t* w = wflat.data<std::int64_t>();
-        dstd::Vector<std::int64_t> starts(static_cast<std::size_t>(windows));
-        for (std::int64_t i = 0; i < windows; ++i)
-            starts[static_cast<std::size_t>(i)] =
-                grid.start_of(static_cast<std::uint64_t>(w[i]));
-        wcol = Series::flat_i64(starts.data(), windows);
+        DFTRACER_UTILS_TRY(
+            wcol, try_entry([&] {
+                return dftu_int64_column(windows, [&](std::int64_t i) {
+                    return grid.start_of(static_cast<std::uint64_t>(w[i]));
+                });
+            }));
         return sort_by(*res, time_col, false);
     }
 
@@ -5484,22 +5639,52 @@ static dstd::Result<DataFrame> group_by_dynamic_raw(
 // The row-index rules (frame_op_index_rules.def) apply in these wrappers: each
 // public frame op runs its `_raw` body, then sets the result's index.
 
-DataFrame take(const DataFrame& b, dstd::Span<const std::int64_t> indices) {
-    DataFrame out = take_raw(b, indices);
-    index_keep<"take">(b, out);
+// `out` of the op with the row labels that it keeps of `in`.
+template <dstd::FixedString OP>
+static dstd::Result<DataFrame> index_kept(const DataFrame& in,
+                                          dstd::Result<DataFrame> out) {
+    if (out) index_keep<OP>(in, *out);
     return out;
+}
+
+DataFrame take(const DataFrame& b, dstd::Span<const std::int64_t> indices) {
+    return or_end([&] { return try_take({}, b, indices); });
 }
 
 DataFrame take(const DataFrame& b, const Series& indices) {
-    DataFrame out = take_raw(b, indices);
-    index_keep<"take">(b, out);
-    return out;
+    return or_end([&]() -> dstd::Result<DataFrame> {
+        DFTRACER_UTILS_TRY(const Series flat,
+                           try_materialize(*indices.handle()));
+        return try_take({}, b, index_span(flat));
+    });
+}
+
+dstd::Result<DataFrame> try_take(dstd::StringView who, const DataFrame& b,
+                                 dstd::Span<const std::int64_t> indices) {
+    return named(who, index_kept<"take">(b, take_raw(b, indices)));
+}
+
+DataFrame filter(const DataFrame& b, const Series& mask, std::uint32_t held) {
+    return or_end([&] {
+        Series positions;
+        return try_filter({}, b, mask, positions, held);
+    });
+}
+
+dstd::Result<DataFrame> try_filter(dstd::StringView who, const DataFrame& b,
+                                   const Series& mask, Series& positions,
+                                   std::uint32_t held) {
+    return named(who,
+                 index_kept<"take">(b, kept_raw(b, mask, positions, held)));
 }
 
 DataFrame slice(const DataFrame& b, std::int64_t offset, std::int64_t len) {
-    DataFrame out = slice_raw(b, offset, len);
-    index_keep<"slice">(b, out);
-    return out;
+    return or_end([&] { return try_slice({}, b, offset, len); });
+}
+
+dstd::Result<DataFrame> try_slice(dstd::StringView who, const DataFrame& b,
+                                  std::int64_t offset, std::int64_t len) {
+    return named(who, index_kept<"slice">(b, slice_raw(b, offset, len)));
 }
 
 dstd::Result<DataFrame> select(const DataFrame& b,
@@ -5579,35 +5764,43 @@ dstd::Result<DataFrame> group_by_in_memory(const DataFrame& b,
 
 dstd::Result<DataFrame> concat(dstd::Span<const DataFrame* const> parts,
                                ConcatHow how) {
-    dstd::Result<DataFrame> out = concat_raw(parts, how);
+    return try_concat({}, parts, how);
+}
+
+dstd::Result<DataFrame> try_concat(dstd::StringView who,
+                                   dstd::Span<const DataFrame* const> parts,
+                                   ConcatHow how) {
+    dstd::Result<DataFrame> out = concat_raw(who, parts, how);
     if (out) index_concat<"concat">(parts, *out);
     return out;
 }
 
 DataFrame drop_nulls(const DataFrame& b) {
-    DataFrame out = drop_nulls_raw(b);
-    index_keep<"drop_nulls">(b, out);
-    return out;
+    return or_end([&] { return try_drop_nulls({}, b); });
+}
+
+dstd::Result<DataFrame> try_drop_nulls(dstd::StringView who,
+                                       const DataFrame& b) {
+    return named(who, index_kept<"drop_nulls">(b, drop_nulls_raw(b)));
 }
 
 DataFrame fill_null(const DataFrame& b, dftu_scalar value) {
-    DataFrame out = fill_null_raw(b, value);
-    index_keep<"fill_null">(b, out);
-    return out;
+    return or_end([&] { return try_fill_null({}, b, value); });
+}
+
+dstd::Result<DataFrame> try_fill_null(dstd::StringView who, const DataFrame& b,
+                                      dftu_scalar value) {
+    return named(who, index_kept<"fill_null">(b, fill_null_raw(b, value)));
 }
 
 dstd::Result<DataFrame> drop_nans(const DataFrame& b) {
-    dstd::Result<DataFrame> out = drop_nans_raw(b);
-    if (out) index_keep<"drop_nans">(b, *out);
-    return out;
+    return named("drop_nans", index_kept<"drop_nans">(b, drop_nans_raw(b)));
 }
 
 dstd::Result<DataFrame> fill_nan(const DataFrame& b, dftu_scalar value) {
     if (value.kind == DFTU_SCALAR_TAG_STR || value.kind == DFTU_SCALAR_TAG_ERR)
         return invalid_argument<"fill_nan: a NaN takes a number or null">();
-    DataFrame out = fill_nan_raw(b, value);
-    index_keep<"fill_nan">(b, out);
-    return out;
+    return named("fill_nan", index_kept<"fill_nan">(b, fill_nan_raw(b, value)));
 }
 
 dstd::Result<DataFrame> unique(const DataFrame& b,
@@ -5628,25 +5821,39 @@ dstd::Result<DataFrame> sort_by_multi(
 }
 
 DataFrame tail(const DataFrame& b, std::int64_t n) {
-    DataFrame out = tail_raw(b, n);
-    index_keep<"tail">(b, out);
-    return out;
+    return or_end([&] { return try_tail({}, b, n); });
+}
+
+dstd::Result<DataFrame> try_tail(dstd::StringView who, const DataFrame& b,
+                                 std::int64_t n) {
+    return named(who, index_kept<"tail">(b, tail_raw(b, n)));
 }
 
 DataFrame reverse(const DataFrame& b) {
-    DataFrame out = reverse_raw(b);
-    index_keep<"reverse">(b, out);
-    return out;
+    return or_end([&] { return try_reverse({}, b); });
+}
+
+dstd::Result<DataFrame> try_reverse(dstd::StringView who, const DataFrame& b) {
+    return named(who, index_kept<"reverse">(b, reverse_raw(b)));
 }
 
 DataFrame sample(const DataFrame& b, std::int64_t n, std::uint64_t seed) {
-    DataFrame out = sample_raw(b, n, seed);
-    index_keep<"sample">(b, out);
-    return out;
+    return or_end([&] { return try_sample({}, b, n, seed); });
+}
+
+dstd::Result<DataFrame> try_sample(dstd::StringView who, const DataFrame& b,
+                                   std::int64_t n, std::uint64_t seed) {
+    return named(who, index_kept<"sample">(b, sample_raw(b, n, seed)));
 }
 
 DataFrame with_row_index(const DataFrame& b, dstd::StringView name) {
-    DataFrame out = with_row_index_raw(b, name);
+    return or_end([&] { return try_with_row_index({}, b, name); });
+}
+
+dstd::Result<DataFrame> try_with_row_index(dstd::StringView who,
+                                           const DataFrame& b,
+                                           dstd::StringView name) {
+    DFTRACER_UTILS_TRY(DataFrame out, named(who, with_row_index_raw(b, name)));
     index_drop<"with_row_index">(b, out);
     return out;
 }
@@ -5674,7 +5881,8 @@ dstd::Result<DataFrame> unpivot(const DataFrame& b,
                                 dstd::Span<const dstd::String> id_vars,
                                 dstd::Span<const dstd::String> value_vars,
                                 std::uint64_t budget) {
-    dstd::Result<DataFrame> out = unpivot_raw(b, id_vars, value_vars, budget);
+    dstd::Result<DataFrame> out =
+        named("unpivot", unpivot_raw(b, id_vars, value_vars, budget));
     if (out) index_drop<"unpivot">(*out);
     return out;
 }
@@ -5682,7 +5890,8 @@ dstd::Result<DataFrame> unpivot(const DataFrame& b,
 dstd::Result<DataFrame> explode(const DataFrame& b, dstd::StringView column,
                                 std::uint64_t budget,
                                 dstd::Optional<ListPart> part) {
-    dstd::Result<DataFrame> out = explode_raw(b, column, budget, part);
+    dstd::Result<DataFrame> out =
+        named("explode", explode_raw(b, column, budget, part));
     if (out) index_keep<"explode">(b, *out);
     return out;
 }
@@ -5691,14 +5900,15 @@ dstd::Result<DataFrame> unnest(const DataFrame& b, dstd::StringView column,
                                bool keep_empty, std::uint64_t budget,
                                dstd::Optional<ListPart> part) {
     dstd::Result<DataFrame> out =
-        unnest_raw(b, column, keep_empty, budget, part);
+        named("unnest", unnest_raw(b, column, keep_empty, budget, part));
     if (out) index_keep<"unnest">(b, *out);
     return out;
 }
 
 dstd::Result<DataFrame> to_dummies(const DataFrame& b,
                                    dstd::StringView column) {
-    dstd::Result<DataFrame> out = to_dummies_raw(b, column);
+    dstd::Result<DataFrame> out =
+        named("to_dummies", to_dummies_raw(b, column));
     if (out) index_keep<"to_dummies">(b, *out);
     return out;
 }
@@ -5707,8 +5917,8 @@ dstd::Result<DataFrame> pivot(const DataFrame& b, dstd::StringView index_name,
                               dstd::StringView columns_name,
                               dstd::StringView values_name,
                               dstd::StringView agg) {
-    dstd::Result<DataFrame> out =
-        pivot_raw(b, index_name, columns_name, values_name, agg);
+    dstd::Result<DataFrame> out = named(
+        "pivot", pivot_raw(b, index_name, columns_name, values_name, agg));
     if (out) {
         const dstd::String key(index_name);
         index_keys<"pivot">(b, dstd::Span<const dstd::String>(&key, 1), *out);

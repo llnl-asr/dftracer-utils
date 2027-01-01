@@ -4,7 +4,9 @@
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/dataframe_handle.h>
 #include <dftracer/utils/dataframe/internal/op_dispatch.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/validate.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/kernels/reduce.h>
 #include <dftracer/utils/dataframe/kernels/stats.h>
 #include <dftracer/utils/dataframe/op.h>
@@ -267,6 +269,8 @@ class PluginJoin {
     }
 
     bool changed() const { return changed_; }
+    /// Whether an operand could not be joined, which then is null.
+    bool failed() const { return failed_; }
 
     const dftu_series* series(const dftu_series* s) {
         if (!s ||
@@ -274,7 +278,7 @@ class PluginJoin {
              s->encoding != dftracer::utils::dataframe::Encoding::Selection))
             return s;
         changed_ = true;
-        owned_.emplace_back(dftu_series_materialize(s));
+        owned_.push_back(joined(*s));
         return owned_.back().handle();
     }
 
@@ -294,7 +298,7 @@ class PluginJoin {
         changed_ = true;
         DataFrame j = d.share();
         for (auto& c : j.columns)
-            if (joins(c)) c = c.materialize();
+            if (joins(c)) c = joined(*c.handle());
         frames_.push_back(
             dftracer::utils::dataframe::dataframe_handle_wrap(std::move(j)));
         return frames_.back();
@@ -314,9 +318,17 @@ class PluginJoin {
     }
 
    private:
+    dftracer::utils::dataframe::Series joined(const dftu_series& s) {
+        auto flat = dftracer::utils::dataframe::or_empty(
+            dftracer::utils::dataframe::try_materialize(s));
+        failed_ |= !flat.valid();
+        return flat;
+    }
+
     dftracer::utils::dstd::Vector<dftracer::utils::dataframe::Series> owned_;
     dftracer::utils::dstd::Vector<dftu_dataframe*> frames_;
     bool changed_ = false;
+    bool failed_ = false;
 };
 
 }  // namespace
@@ -522,6 +534,7 @@ dftu_series* run_series(const dftu_op_desc* op, const dftu_series* const* in,
         for (auto& s : joined) s = j.series(s);
         dftu_op_arg ja{};
         if (a) ja = j.args(op->sig, *a);
+        if (j.failed()) return nullptr;
         if (j.changed())
             return run_series(op, joined.data(), n, a ? &ja : nullptr);
     }
@@ -594,8 +607,10 @@ dftu_series* dftu_op_run(const dftu_op_desc* op, const dftu_series* const* in,
         &dftu_series_free);
 }
 
-dftu_scalar dftu_op_run_aggregate(const dftu_op_desc* op, const dftu_series* v,
-                                  const dftu_op_arg* a, int* ok) {
+namespace {
+
+dftu_scalar run_aggregate(const dftu_op_desc* op, const dftu_series* v,
+                          const dftu_op_arg* a, int* ok) {
     dftu_scalar z;
     z.kind = DFTU_SCALAR_TAG_I64;
     z.value.i = 0;
@@ -612,8 +627,11 @@ dftu_scalar dftu_op_run_aggregate(const dftu_op_desc* op, const dftu_series* v,
         const dftu_series* jv = j.series(v);
         dftu_op_arg ja{};
         if (a) ja = j.args(op->sig, *a);
-        if (j.changed())
-            return dftu_op_run_aggregate(op, jv, a ? &ja : nullptr, ok);
+        if (j.failed()) {
+            if (ok) *ok = 0;
+            return z;
+        }
+        if (j.changed()) return run_aggregate(op, jv, a ? &ja : nullptr, ok);
     }
     if (ok) *ok = 1;
     // A statistic that returns a plain double cannot say that it refuses `v`.
@@ -667,10 +685,27 @@ dftu_scalar dftu_op_run_aggregate(const dftu_op_desc* op, const dftu_series* v,
             z.value.d =
                 as_op<DFTU_OP_SIG(F64, SERIES, F64, NONE)>(op->fn)(v, g[1].f64);
             return z;
+        case DFTU_OP_SIG(F64, SERIES, F64, I32):
+            z.kind = DFTU_SCALAR_TAG_F64;
+            z.value.d = as_op<DFTU_OP_SIG(F64, SERIES, F64, I32)>(op->fn)(
+                v, g[1].f64, g[2].i32);
+            return z;
         default:
             if (ok) *ok = 0;
             return z;
     }
+}
+
+}  // namespace
+
+dftu_scalar dftu_op_run_aggregate(const dftu_op_desc* op, const dftu_series* v,
+                                  const dftu_op_arg* a, int* ok) {
+    dftracer::utils::dataframe::RefusalScope refusals;
+    const dftu_scalar made = run_aggregate(op, v, a, ok);
+    const auto refused = refusals.take();
+    if (!refused) return made;
+    if (ok) *ok = 1;
+    return dftracer::utils::dataframe::refused_reduction(*refused);
 }
 
 namespace {
@@ -688,6 +723,7 @@ dftu_dataframe* run_frame(const dftu_op_desc* op,
         for (auto& f : joined) f = j.frame(f);
         dftu_op_arg ja{};
         if (a) ja = j.args(op->sig, *a);
+        if (j.failed()) return nullptr;
         if (j.changed())
             return run_frame(op, joined.data(), n, a ? &ja : nullptr);
     }

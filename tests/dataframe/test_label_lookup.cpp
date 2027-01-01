@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
+#include <span_list.h>
 
 #include <atomic>
 #include <cmath>
@@ -20,6 +21,7 @@
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
 using namespace dftracer::utils::dataframe::test_types;
+using dftu_utils_test::listed;
 
 namespace {
 
@@ -45,21 +47,26 @@ Series over(Series level) {
                     std::move(levels));
 }
 
-Located find(const Series& s, Series key) {
+struct Found {
+    Ints positions;
+    Ints missing;
+};
+
+Found find(const Series& s, Series key) {
     Series keys[] = {std::move(key)};
-    auto r = s.locate(keys);
+    const auto r = s.locate(keys);
     REQUIRE(r.has_value());
-    return std::move(*r);
+    return {listed(r->positions), listed(r->missing)};
 }
 
 }  // namespace
 
 TEST_CASE("an integer label finds its rows, duplicates in row order") {
     const Series s = over(i64s({30, 10, 20, 10, 40}));
-    const Located one = find(s, i64s({10}));
+    const Found one = find(s, i64s({10}));
     CHECK(one.positions == Ints{1, 3});
     CHECK(one.missing.empty());
-    const Located list = find(s, i64s({40, 10, 40, 99, 30}));
+    const Found list = find(s, i64s({40, 10, 40, 99, 30}));
     CHECK(list.positions == Ints{4, 1, 3, 4, 0});
     CHECK(list.missing == Ints{3});
 }
@@ -111,12 +118,12 @@ TEST_CASE("a MultiIndex takes a full key or a leading part of one") {
     Series full[] = {strs({"a", "b", "z"}), i64s({1, 2, 1})};
     auto r = s.locate(full);
     REQUIRE(r.has_value());
-    CHECK(r->positions == Ints{0, 4, 3});
-    CHECK(r->missing == Ints{2});
+    CHECK(listed(r->positions) == Ints{0, 4, 3});
+    CHECK(listed(r->missing) == Ints{2});
     Series partial[] = {strs({"b", "a"})};
     auto p = s.locate(partial);
     REQUIRE(p.has_value());
-    CHECK(p->positions == Ints{2, 3, 0, 1, 4});
+    CHECK(listed(p->positions) == Ints{2, 3, 0, 1, 4});
     Series too_many[] = {strs({"a"}), i64s({1}), i64s({1})};
     CHECK_FALSE(s.locate(too_many).has_value());
     Series uneven[] = {strs({"a", "b"}), i64s({1})};
@@ -242,26 +249,26 @@ TEST_CASE("a frame is looked up by its index columns") {
     Series key[] = {i64s({3, 9})};
     auto unindexed = df.locate(key);
     REQUIRE(unindexed.has_value());
-    CHECK(unindexed->positions == Ints{3});
-    CHECK(unindexed->missing == Ints{1});
+    CHECK(listed(unindexed->positions) == Ints{3});
+    CHECK(listed(unindexed->missing) == Ints{1});
     const dstd::StringView index[] = {"k"};
     auto indexed = df.with_index(index);
     REQUIRE(indexed.has_value());
     auto r = indexed->locate(key);
     REQUIRE(r.has_value());
-    CHECK(r->positions == Ints{0, 2});
-    CHECK(r->missing == Ints{1});
+    CHECK(listed(r->positions) == Ints{0, 2});
+    CHECK(listed(r->missing) == Ints{1});
 }
 
 TEST_CASE("the hash is built once for a column, its copies and every thread") {
     const Series s = over(i64s({5, 4, 3, 2, 1}));
     const std::uint64_t before = label_index_builds();
     Series key[] = {i64s({3})};
-    CHECK(s.locate(key)->positions == Ints{2});
+    CHECK(listed(s.locate(key)->positions) == Ints{2});
     const Series copy = s.share();
-    CHECK(copy.locate(key)->positions == Ints{2});
+    CHECK(listed(copy.locate(key)->positions) == Ints{2});
     Series other[] = {i64s({1})};
-    CHECK(s.locate(other)->positions == Ints{4});
+    CHECK(listed(s.locate(other)->positions) == Ints{4});
     CHECK(label_index_builds() == before + 1);
 
     const Series fresh = over(i64s({9, 8, 7, 6, 5}));
@@ -293,8 +300,8 @@ TEST_CASE("a frame and its share copy build the hash once") {
     const DataFrame copy = indexed->share();
     const std::uint64_t before = label_index_builds();
     Series key[] = {i64s({3})};
-    CHECK(indexed->locate(key)->positions == Ints{0, 2});
-    CHECK(copy.locate(key)->positions == Ints{0, 2});
+    CHECK(listed(indexed->locate(key)->positions) == Ints{0, 2});
+    CHECK(listed(copy.locate(key)->positions) == Ints{0, 2});
     CHECK(label_index_builds() == before + 1);
 }
 

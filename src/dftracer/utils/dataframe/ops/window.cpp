@@ -6,7 +6,11 @@
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/frame_index.h>
 #include <dftracer/utils/dataframe/internal/numpy_types.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/quantile_lerp.h>
+#include <dftracer/utils/dataframe/internal/text_writer.h>
+#include <dftracer/utils/dataframe/internal/value_ids.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/kernels/order.h>
 #include <dftracer/utils/dataframe/kernels/running.h>
 #include <dftracer/utils/dataframe/ops/ops_common.h>
@@ -17,6 +21,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -34,11 +39,17 @@ namespace {
 
 using Kind = ColumnReader::Kind;
 
+// The sorted positions [begin, end) of one partition.
+struct Part {
+    std::int64_t begin;
+    std::int64_t end;
+};
+
 // The rows in (partition, order) sorted order and the partitions in it.
 struct Layout {
     std::int64_t n = 0;
-    dstd::Vector<std::int64_t> idx;
-    dstd::Vector<dstd::Pair<std::int64_t, std::int64_t>> parts;
+    RowVector idx;
+    dstd::RawBuffer<Part> parts;
     const dstd::Vector<ColumnReader>* order_keys = nullptr;
 
     // Whether the rows at sorted positions `a` and `b` tie on the order keys.
@@ -60,32 +71,6 @@ struct Layout {
     }
 };
 
-// A nullable output column built by position.
-template <class T>
-struct Column {
-    dstd::Vector<T> value;
-    dstd::Vector<std::uint8_t> valid;
-
-    explicit Column(std::int64_t n)
-        : value(static_cast<std::size_t>(n)),
-          valid(ops::valid_bits(static_cast<std::size_t>(n))) {}
-
-    void set(std::int64_t at, T v) { value[static_cast<std::size_t>(at)] = v; }
-    void null(std::int64_t at) {
-        ops::set_null(valid, static_cast<std::size_t>(at));
-    }
-    Series series(TypeId type) const {
-        return Series::flat(type, value.data(),
-                            static_cast<std::int64_t>(value.size()),
-                            valid.data());
-    }
-};
-
-Series pass_through(const Series& column,
-                    dstd::Span<const std::int64_t> source) {
-    return column.take(source);
-}
-
 dstd::Result<void> numeric(const ColumnReader& v, dstd::StringView what) {
     if (v.is_bytes())
         return invalid_argument<"window: {} over a non-numeric column">(what);
@@ -98,6 +83,14 @@ dstd::Result<ColumnReader> view_of(const Series& column,
         return invalid_argument<"window: {} over an unsupported column type">(
             what);
     return ColumnReader(column);
+}
+
+// The view of a column that must hold numbers.
+dstd::Result<ColumnReader> numeric_view(const Series& column,
+                                        dstd::StringView what) {
+    DFTRACER_UTILS_TRY(ColumnReader v, view_of(column, what));
+    DFTRACER_UTILS_TRY_VOID(numeric(v, what));
+    return v;
 }
 
 dstd::Result<const Series*> value_column(const DataFrame& df,
@@ -128,9 +121,9 @@ bool better(const ColumnReader& v, std::int64_t candidate, std::int64_t current,
     return smallest ? c < 0 : c > 0;
 }
 
-Series ranking(const Layout& lay, WindowFunc func) {
+dstd::Result<Series> ranking(const Layout& lay, WindowFunc func) {
     if (func == WindowFunc::PercentRank || func == WindowFunc::CumeDist) {
-        Column<double> out(lay.n);
+        DFTRACER_UTILS_TRY(auto out, MarkedColumn<double>::try_make(lay.n, 0));
         for (const auto& [p, q] : lay.parts) {
             const std::int64_t sz = q - p;
             std::int64_t rank = 0;
@@ -153,9 +146,10 @@ Series ranking(const Layout& lay, WindowFunc func) {
                 }
             }
         }
-        return out.series(TypeId::Float64);
+        return std::move(out).finish(TypeId::Float64);
     }
-    Column<std::int64_t> out(lay.n);
+    DFTRACER_UTILS_TRY(auto out,
+                       MarkedColumn<std::int64_t>::try_make(lay.n, 0));
     for (const auto& [p, q] : lay.parts) {
         std::int64_t rank = 0;
         for (std::int64_t r = p; r < q; ++r) {
@@ -178,18 +172,16 @@ Series ranking(const Layout& lay, WindowFunc func) {
             }
         }
     }
-    return out.series(TypeId::Int64);
+    return std::move(out).finish(TypeId::Int64);
 }
 
-Series ntile(const Layout& lay, std::int64_t buckets) {
-    Column<std::int64_t> out(lay.n);
+dstd::Result<Series> ntile(const Layout& lay, std::int64_t buckets) {
+    DFTRACER_UTILS_TRY(auto out,
+                       MarkedColumn<std::int64_t>::try_make(lay.n, 0));
     for (const auto& [p, q] : lay.parts) {
         const std::int64_t sz = q - p;
         for (std::int64_t r = p; r < q; ++r) {
-            if (buckets <= 0) {
-                out.null(r);
-                continue;
-            }
+            if (buckets <= 0) continue;
             const std::int64_t local = r - p;
             const std::int64_t base = sz / buckets;
             const std::int64_t rem = sz % buckets;
@@ -198,17 +190,28 @@ Series ntile(const Layout& lay, std::int64_t buckets) {
                                    : rem + (local - big) / base + 1);
         }
     }
-    return out.series(TypeId::Int64);
+    return std::move(out).finish(TypeId::Int64);
 }
 
 // Lag, Lead, FirstValue, LastValue, NthValue and FillForward: the value of
 // another row of the partition, so the output is a gather of the column.
-Series positional(const Layout& lay, const Series& column,
-                  const WindowColumn& w) {
-    dstd::Vector<std::int64_t> source(static_cast<std::size_t>(lay.n), -1);
+dstd::Result<Series> positional(const Layout& lay, const Series& column,
+                                const WindowColumn& w) {
+    RowVector source;
+    DFTRACER_UTILS_TRY_VOID(
+        source.try_assign(static_cast<std::size_t>(lay.n), -1));
+    std::int64_t longest = 0;
+    for (const auto& [p, q] : lay.parts) longest = std::max(longest, q - p);
+    Scratch<std::int64_t> ring;
+    if (w.func == WindowFunc::Lag && w.params.offset >= 0 &&
+        w.params.offset < longest) {
+        DFTRACER_UTILS_TRY(ring,
+                           Scratch<std::int64_t>::try_make(
+                               static_cast<std::size_t>(w.params.offset)));
+    }
     for (const auto& [p, q] : lay.parts) {
         steps::FillForward<std::int64_t> fill;
-        steps::Lag<std::int64_t> lag;
+        steps::Lag<std::int64_t> lag{ring.data()};
         for (std::int64_t r = p; r < q; ++r) {
             const std::int64_t local = r - p;
             std::int64_t from = -1;
@@ -251,25 +254,24 @@ Series positional(const Layout& lay, const Series& column,
             source[static_cast<std::size_t>(r)] = from;
         }
     }
-    return pass_through(column, source);
+    return try_take(*column.handle(), source);
 }
 
 // One pass per partition with a fresh `Step`: `feed(step, g)` takes the value
 // of each non-null source row `g`, and what the step has so far is written for
-// every row, a null before the first value.
+// every row; it is null before the first value.
 template <class Step, class T, class Feed>
-void running_pass(const Layout& lay, const ColumnReader& v, Column<T>& out,
-                  Feed&& feed) {
+void running_pass(const Layout& lay, const ColumnReader& v,
+                  MarkedColumn<T>& out, Feed&& feed) {
     for (const auto& [p, q] : lay.parts) {
         Step step;
         std::int64_t r = p;
-        for (; r < q && v.is_null(lay.row(r)); ++r) out.null(r);
+        while (r < q && v.is_null(lay.row(r))) ++r;
         for (; r < q; ++r) {
             const std::int64_t g = lay.row(r);
             if (!v.is_null(g)) feed(step, g);
-            out.set(r, static_cast<T>(steps::value_of(step)));
-            if (!steps::has_value_of(step)) [[unlikely]]
-                out.null(r);
+            if (steps::has_value_of(step)) [[likely]]
+                out.set(r, static_cast<T>(steps::value_of(step)));
         }
     }
 }
@@ -278,25 +280,25 @@ void running_pass(const Layout& lay, const ColumnReader& v, Column<T>& out,
 // in float32 (Step32), as pandas groupby does, so a row after an overflow
 // stays infinite.
 template <class Step64, class Step32, class Feed>
-Series float_running(const Layout& lay, const Series& column,
-                     const ColumnReader& v, Feed&& feed) {
+dstd::Result<Series> float_running(const Layout& lay, const Series& column,
+                                   const ColumnReader& v, Feed&& feed) {
     if (column.type() == TypeId::Float32) {
-        Column<float> out(lay.n);
+        DFTRACER_UTILS_TRY(auto out, MarkedColumn<float>::try_make(lay.n, 0));
         running_pass<Step32>(lay, v, out, feed);
-        return out.series(TypeId::Float32);
+        return std::move(out).finish(TypeId::Float32);
     }
-    Column<double> out(lay.n);
+    DFTRACER_UTILS_TRY(auto out, MarkedColumn<double>::try_make(lay.n, 0));
     running_pass<Step64>(lay, v, out, feed);
-    return out.series(TypeId::Float64);
+    return std::move(out).finish(TypeId::Float64);
 }
 
 // The rows of the layout differenced into a column of `T`: the difference of
 // two 64-bit cells is exact in 128 bits and rounded once here. An Int64 one
 // (a temporal column's ticks) sets `overflowed` where it leaves Int64.
 template <class T>
-Series delta_column(const Layout& lay, const ColumnReader& v, TypeId out,
-                    bool& overflowed) {
-    Column<T> res(lay.n);
+dstd::Result<Series> delta_column(const Layout& lay, const ColumnReader& v,
+                                  TypeId out, bool& overflowed) {
+    DFTRACER_UTILS_TRY(auto res, MarkedColumn<T>::try_make(lay.n, 0));
     const auto put = [&](std::int64_t r, steps::Wide d) {
         if constexpr (std::is_same_v<T, std::int64_t>)
             overflowed |= !steps::fits_int64(d);
@@ -306,10 +308,7 @@ Series delta_column(const Layout& lay, const ColumnReader& v, TypeId out,
     const bool uns = v.kind() == Kind::Unsigned;
     lay.for_each_with_prev(
         [&](std::int64_t r, std::int64_t g, std::int64_t prev) {
-            if (prev < 0 || v.is_null(g) || v.is_null(prev)) {
-                res.null(r);
-                return;
-            }
+            if (prev < 0 || v.is_null(g) || v.is_null(prev)) return;
             if (floating)
                 res.set(r, static_cast<T>(steps::delta_f64(
                                v.get_double(g), v.get_double(prev))));
@@ -318,7 +317,34 @@ Series delta_column(const Layout& lay, const ColumnReader& v, TypeId out,
             else
                 put(r, steps::delta_exact(v.get_int(g), v.get_int(prev)));
         });
-    return res.series(out);
+    return std::move(res).finish(out);
+}
+
+// The running sum or product of a column of numbers: a float keeps its width,
+// an unsigned integer gives Uint64 and a signed one `signed_type`.
+// `add(step, value)` takes one value in.
+template <class F64, class F32, class U64, class I64, class Add>
+dstd::Result<Series> running_total(const Layout& lay, const Series& column,
+                                   const ColumnReader& v, TypeId signed_type,
+                                   Add add) {
+    DFTRACER_UTILS_TRY_VOID(numeric(v, "running aggregate"));
+    if (v.kind() == Kind::Float)
+        return float_running<F64, F32>(
+            lay, column, v,
+            [&](auto& s, std::int64_t g) { add(s, v.get_double(g)); });
+    if (v.kind() == Kind::Unsigned) {
+        DFTRACER_UTILS_TRY(auto out,
+                           MarkedColumn<std::uint64_t>::try_make(lay.n, 0));
+        running_pass<U64>(lay, v, out, [&](U64& s, std::int64_t g) {
+            add(s, v.get_uint(g));
+        });
+        return std::move(out).finish(TypeId::Uint64);
+    }
+    DFTRACER_UTILS_TRY(auto out,
+                       MarkedColumn<std::int64_t>::try_make(lay.n, 0));
+    running_pass<I64>(lay, v, out,
+                      [&](I64& s, std::int64_t g) { add(s, v.get_int(g)); });
+    return std::move(out).finish(signed_type);
 }
 
 dstd::Result<Series> running(const Layout& lay, const Series& column,
@@ -329,56 +355,27 @@ dstd::Result<Series> running(const Layout& lay, const Series& column,
     const ColumnReader& v = *view;
     switch (w.func) {
         case WindowFunc::RunningSum: {
-            if (auto ok = numeric(v, "running aggregate"); !ok)
-                return ok.error();
-            if (v.kind() == Kind::Float)
-                return float_running<steps::SumF64, steps::SumF32>(
-                    lay, column, v,
-                    [&](auto& s, std::int64_t g) { s.add(v.get_double(g)); });
-            if (v.kind() == Kind::Unsigned) {
-                Column<std::uint64_t> out(lay.n);
-                running_pass<steps::SumU64>(
-                    lay, v, out, [&](steps::SumU64& s, std::int64_t g) {
-                        s.add(v.get_uint(g));
-                    });
-                return out.series(TypeId::Uint64);
-            }
-            Column<std::int64_t> out(lay.n);
-            running_pass<steps::SumI64>(
-                lay, v, out,
-                [&](steps::SumI64& s, std::int64_t g) { s.add(v.get_int(g)); });
-            if (column.type() != TypeId::Duration)
-                return out.series(TypeId::Int64);
             // A Duration sums its ticks and stays a Duration of its unit.
-            Series sum = out.series(TypeId::Duration);
-            sum.handle()->set_time_unit(column.handle()->time_unit());
+            const bool is_duration = column.type() == TypeId::Duration;
+            DFTRACER_UTILS_TRY(
+                Series sum, (running_total<steps::SumF64, steps::SumF32,
+                                           steps::SumU64, steps::SumI64>(
+                                lay, column, v,
+                                is_duration ? TypeId::Duration : TypeId::Int64,
+                                [](auto& s, auto x) { s.add(x); })));
+            if (is_duration)
+                sum.handle()->set_time_unit(column.handle()->time_unit());
             return sum;
         }
-        case WindowFunc::RunningProd: {
-            if (auto ok = numeric(v, "running aggregate"); !ok)
-                return ok.error();
-            if (v.kind() == Kind::Float)
-                return float_running<steps::Prod, steps::ProdF32>(
-                    lay, column, v,
-                    [&](auto& s, std::int64_t g) { s.mul(v.get_double(g)); });
-            if (v.kind() == Kind::Unsigned) {
-                Column<std::uint64_t> out(lay.n);
-                running_pass<steps::ProdU64>(
-                    lay, v, out, [&](steps::ProdU64& s, std::int64_t g) {
-                        s.mul(v.get_uint(g));
-                    });
-                return out.series(TypeId::Uint64);
-            }
-            Column<std::int64_t> out(lay.n);
-            running_pass<steps::ProdI64>(
-                lay, v, out, [&](steps::ProdI64& s, std::int64_t g) {
-                    s.mul(v.get_int(g));
-                });
-            return out.series(TypeId::Int64);
-        }
+        case WindowFunc::RunningProd:
+            return running_total<steps::Prod, steps::ProdF32, steps::ProdU64,
+                                 steps::ProdI64>(
+                lay, column, v, TypeId::Int64,
+                [](auto& s, auto x) { s.mul(x); });
         default: {  // RunningMin, RunningMax
-            dstd::Vector<std::int64_t> source(static_cast<std::size_t>(lay.n),
-                                              -1);
+            RowVector source;
+            DFTRACER_UTILS_TRY_VOID(
+                source.try_assign(static_cast<std::size_t>(lay.n), -1));
             const bool smallest = w.func == WindowFunc::RunningMin;
             // The kind of the column is chosen once; each row is then one call.
             const auto scan = [&](auto&& offer) {
@@ -415,16 +412,14 @@ dstd::Result<Series> running(const Layout& lay, const Series& column,
                     });
                     break;
             }
-            return pass_through(column, source);
+            return try_take(*column.handle(), source);
         }
     }
 }
 
 dstd::Result<Series> delta(const Layout& lay, const Series& column) {
-    const dstd::Result<ColumnReader> view = view_of(column, "DELTA/RATE");
-    if (!view) return view.error();
-    const ColumnReader& v = *view;
-    if (auto ok = numeric(v, "DELTA/RATE"); !ok) return ok.error();
+    DFTRACER_UTILS_TRY(const ColumnReader v,
+                       numeric_view(column, "DELTA/RATE"));
     // A difference is the column's difference type: Float32 for int8 and int16,
     // Float64 for every other integer, a float its own width and a temporal
     // column's ticks as Int64. A number is exact in 128 bits and rounded once
@@ -435,7 +430,8 @@ dstd::Result<Series> delta(const Layout& lay, const Series& column) {
         return delta_column<float>(lay, v, out, overflowed);
     if (out == TypeId::Float64)
         return delta_column<double>(lay, v, out, overflowed);
-    Series ticks = delta_column<std::int64_t>(lay, v, out, overflowed);
+    DFTRACER_UTILS_TRY(Series ticks,
+                       delta_column<std::int64_t>(lay, v, out, overflowed));
     if (overflowed) return invalid_argument<"window: DELTA overflows int64">();
     return ticks;
 }
@@ -450,32 +446,25 @@ dstd::Result<ColumnReader> time_reader(const Series& time) {
 
 dstd::Result<Series> rate(const Layout& lay, const Series& column,
                           const Series& time, bool counter) {
-    const dstd::Result<ColumnReader> value_view = view_of(column, "DELTA/RATE");
-    if (!value_view) return value_view.error();
-    const ColumnReader& v = *value_view;
-    if (auto ok = numeric(v, "DELTA/RATE"); !ok) return ok.error();
+    DFTRACER_UTILS_TRY(const ColumnReader v,
+                       numeric_view(column, "DELTA/RATE"));
     const dstd::Result<ColumnReader> time_view = time_reader(time);
     if (!time_view) return time_view.error();
     const ColumnReader& t = *time_view;
-    Column<double> out(lay.n);
+    DFTRACER_UTILS_TRY(auto out, MarkedColumn<double>::try_make(lay.n, 0));
     lay.for_each_with_prev(
         [&](std::int64_t r, std::int64_t g, std::int64_t prev) {
             if (prev < 0 || v.is_null(g) || v.is_null(prev) || t.is_null(g) ||
-                t.is_null(prev)) {
-                out.null(r);
+                t.is_null(prev))
                 return;
-            }
             const double dt = t.get_double(g) - t.get_double(prev);
-            if (dt == 0.0) {
-                out.null(r);
-                return;
-            }
+            if (dt == 0.0) return;
             const double cur = v.get_double(g);
             const double pv = v.get_double(prev);
             const double dv = (counter && cur < pv) ? cur : cur - pv;
             out.set(r, dv / dt);
         });
-    return out.series(TypeId::Float64);
+    return std::move(out).finish(TypeId::Float64);
 }
 
 dstd::Result<Series> sessionize(const Layout& lay, const Series& time,
@@ -497,17 +486,15 @@ dstd::Result<Series> sessionize(const Layout& lay, const Series& time,
             return invalid_argument<
                 "window: SESSIONIZE over a non-numeric end column">();
     }
-    Column<std::int64_t> out(lay.n);
+    DFTRACER_UTILS_TRY(auto out,
+                       MarkedColumn<std::int64_t>::try_make(lay.n, 0));
     for (const auto& [p, q] : lay.parts) {
         std::int64_t id = 0;
         double first = 0.0;
         double session_end = 0.0;
         for (std::int64_t r = p; r < q; ++r) {
             const std::int64_t g = lay.row(r);
-            if (t.is_null(g)) {
-                out.null(r);
-                continue;
-            }
+            if (t.is_null(g)) continue;
             const double at = t.get_double(g);
             double end = at;
             if (e && !e->is_null(g)) end = std::max(at, e->get_double(g));
@@ -522,7 +509,7 @@ dstd::Result<Series> sessionize(const Layout& lay, const Series& time,
             out.set(r, id);
         }
     }
-    return out.series(TypeId::Int64);
+    return std::move(out).finish(TypeId::Int64);
 }
 
 struct FrameCtx {
@@ -604,6 +591,35 @@ void walk_frame(const FrameCtx& c, std::int64_t p, std::int64_t q,
     }
 }
 
+// The rows of a numeric result as Float64, Uint64 or Int64. Only the column of
+// that type has them; a row that is not set is null.
+struct NumberRows {
+    TypeId type = TypeId::Int64;
+    MarkedColumn<double> doubles;
+    MarkedColumn<std::uint64_t> uints;
+    MarkedColumn<std::int64_t> ints;
+
+    dstd::Result<void> make(std::int64_t n, bool is_double, bool is_unsigned) {
+        if (is_double) {
+            type = TypeId::Float64;
+            DFTRACER_UTILS_TRY(doubles, MarkedColumn<double>::try_make(n, 0));
+        } else if (is_unsigned) {
+            type = TypeId::Uint64;
+            DFTRACER_UTILS_TRY(uints,
+                               MarkedColumn<std::uint64_t>::try_make(n, 0));
+        } else {
+            DFTRACER_UTILS_TRY(ints,
+                               MarkedColumn<std::int64_t>::try_make(n, 0));
+        }
+        return {};
+    }
+    Series finish() && {
+        if (type == TypeId::Float64) return std::move(doubles).finish(type);
+        if (type == TypeId::Uint64) return std::move(uints).finish(type);
+        return std::move(ints).finish(type);
+    }
+};
+
 dstd::Result<Series> frame(const Layout& lay, const Series& column,
                            const WindowColumn& w) {
     const dstd::Result<FrameCtx> ctx = frame_context(lay, w);
@@ -634,21 +650,27 @@ dstd::Result<Series> frame(const Layout& lay, const Series& column,
         return counting ? !column.is_null(g) : !vv->is_null(g);
     };
 
-    Column<std::int64_t> ints(lay.n);
-    Column<double> doubles(lay.n);
-    dstd::Vector<std::int64_t> source(
-        min_max ? static_cast<std::size_t>(lay.n) : 0, -1);
     const bool as_double = w.func == WindowFunc::FrameMean || sum_double;
     const bool unsigned_sum =
         w.func == WindowFunc::FrameSum && vv->kind() == Kind::Unsigned;
-    Column<std::uint64_t> uints(unsigned_sum ? lay.n : 0);
+    // The one of these that the function fills has the rows.
+    RowVector source;
+    NumberRows numbers;
+    if (min_max) {
+        DFTRACER_UTILS_TRY_VOID(
+            source.try_assign(static_cast<std::size_t>(lay.n), -1));
+    } else {
+        DFTRACER_UTILS_TRY_VOID(numbers.make(lay.n, as_double, unsigned_sum));
+    }
     steps::FrameFold<steps::FrameSum> sum_d(f.preceding == WINDOW_UNBOUNDED);
 
+    steps::SlidingExtreme dq;
+    TaskRefusals refused;
     for (const auto& [p, q] : lay.parts) {
         std::int64_t count = 0;
         steps::FrameSumInt sum_i;
         sum_d.clear();
-        steps::SlidingExtreme dq;
+        dq.clear();
         const auto position_row = [&](std::int64_t pos) {
             return lay.row(p + pos);
         };
@@ -658,7 +680,7 @@ dstd::Result<Series> frame(const Layout& lay, const Series& column,
             ++count;
             if (counting) return;
             if (min_max) {
-                dq.enter(pos, [&](std::int64_t back) {
+                dq.enter(pos, refused, [&](std::int64_t back) {
                     return !steps::beats(*vv, position_row(back), *vv, g,
                                          smallest);
                 });
@@ -688,10 +710,10 @@ dstd::Result<Series> frame(const Layout& lay, const Series& column,
                    [&](std::int64_t r, std::int64_t lo, std::int64_t hi) {
                        dq.drop_before(lo);
                        steps::FrameSum sum;
-                       if (fold) sum = sum_d.move(lo, hi, read);
+                       if (fold) sum = sum_d.move(lo, hi, refused, read);
 
                        if (counting) {
-                           ints.set(r, count);
+                           numbers.ints.set(r, count);
                        } else if (min_max) {
                            if (dq.empty() || count < f.min_count)
                                source[static_cast<std::size_t>(r)] = -1;
@@ -699,55 +721,54 @@ dstd::Result<Series> frame(const Layout& lay, const Series& column,
                                source[static_cast<std::size_t>(r)] =
                                    position_row(dq.best());
                        } else if (count == 0 || count < f.min_count) {
-                           if (as_double)
-                               doubles.null(r);
-                           else if (unsigned_sum)
-                               uints.null(r);
-                           else
-                               ints.null(r);
+                           return;
                        } else if (w.func == WindowFunc::FrameMean) {
-                           doubles.set(
+                           numbers.doubles.set(
                                r, floating
                                       ? sum.mean(count)
                                       : rounded_mean(
                                             sum_i.sum,
                                             static_cast<std::uint64_t>(count)));
                        } else if (sum_double) {
-                           doubles.set(r, sum.total());
+                           numbers.doubles.set(r, sum.total());
                        } else if (unsigned_sum) {
-                           uints.set(r, sum_i.u64());
-                           if (!sum_i.fits_u64()) uints.null(r);
+                           if (sum_i.fits_u64())
+                               numbers.uints.set(r, sum_i.u64());
                        } else {
-                           ints.set(r, sum_i.i64());
-                           if (!sum_i.fits_i64()) ints.null(r);
+                           if (sum_i.fits_i64())
+                               numbers.ints.set(r, sum_i.i64());
                        }
                    });
     }
-    if (min_max) return pass_through(column, source);
-    if (unsigned_sum) return uints.series(TypeId::Uint64);
-    return as_double ? doubles.series(TypeId::Float64)
-                     : ints.series(TypeId::Int64);
+    DFTRACER_UTILS_TRY_VOID(refused.result());
+    if (min_max) return try_take(*column.handle(), source);
+    return std::move(numbers).finish();
 }
 
 constexpr std::int64_t WINDOW_COLLECT_MAX_ELEMENTS = std::int64_t{1} << 27;
 
 // Dense ranks of a partition's present values: equal values share a rank.
 struct Ranks {
-    dstd::Vector<std::int32_t> of;
-    dstd::Vector<std::int32_t> scratch;
-    dstd::Vector<double> value;
+    IdVector of;
+    IdVector scratch;
+    dstd::RawBuffer<double> value;
     std::int32_t count = 0;
 
-    void build(const Layout& lay, const ColumnReader& v, std::int64_t p,
-               std::int64_t q, bool keep_values) {
+    dstd::Result<void> build(const Layout& lay, const ColumnReader& v,
+                             std::int64_t p, std::int64_t q, bool keep_values) {
         const std::int64_t sz = q - p;
-        of.assign(static_cast<std::size_t>(sz), -1);
+        DFTRACER_UTILS_TRY_VOID(
+            of.try_assign(static_cast<std::size_t>(sz), -1));
+        DFTRACER_UTILS_TRY_VOID(
+            scratch.try_reserve(static_cast<std::size_t>(sz)));
         scratch.clear();
         value.clear();
         count = 0;
         for (std::int64_t i = 0; i < sz; ++i)
             if (!v.is_null(lay.row(p + i)))
                 scratch.push_back(static_cast<std::int32_t>(i));
+        if (keep_values)
+            DFTRACER_UTILS_TRY_VOID(value.try_reserve(scratch.size()));
         std::sort(scratch.begin(), scratch.end(),
                   [&](std::int32_t a, std::int32_t b) {
                       return v.compare(lay.row(p + a), lay.row(p + b)) < 0;
@@ -760,6 +781,7 @@ struct Ranks {
             }
             of[static_cast<std::size_t>(scratch[i])] = count - 1;
         }
+        return {};
     }
 
     // Zeros of both signs are one value, and so are all NaN. The sort leaves
@@ -772,8 +794,8 @@ struct Ranks {
             [](double a, double b) { return compare_doubles(a, b) < 0; });
         if (zero != value.end() && *zero == 0.0)
             *zero = first_of(lay, v, p, zero - value.begin());
-        if (std::isnan(value.back()))
-            value.back() = first_of(lay, v, p, count - 1);
+        double& last = value[value.size() - 1];
+        if (std::isnan(last)) last = first_of(lay, v, p, count - 1);
     }
 
     // The value of the first row of rank `k`.
@@ -801,12 +823,12 @@ struct Ranks {
 };
 
 struct Fenwick {
-    dstd::Vector<std::int32_t> tree;
+    IdVector tree;
     std::int32_t n = 0;
 
-    void reset(std::int32_t size) {
+    dstd::Result<void> reset(std::int32_t size) {
         n = size;
-        tree.assign(static_cast<std::size_t>(size) + 1, 0);
+        return tree.try_assign(static_cast<std::size_t>(size) + 1, 0);
     }
     void add(std::int32_t at, std::int32_t delta) {
         for (std::int32_t i = at + 1; i <= n; i += i & -i)
@@ -830,31 +852,27 @@ struct Fenwick {
 
 dstd::Result<Series> frame_variance(const FrameCtx& c, const Series& column,
                                     bool root, std::int64_t min_count) {
-    const dstd::Result<ColumnReader> view =
-        view_of(column, "FRAME_VAR/FRAME_STD");
-    if (!view) return view.error();
-    const ColumnReader& v = *view;
-    if (auto ok = numeric(v, "FRAME_VAR/FRAME_STD"); !ok) return ok.error();
-    Column<double> out(c.lay.n);
+    DFTRACER_UTILS_TRY(const ColumnReader v,
+                       numeric_view(column, "FRAME_VAR/FRAME_STD"));
+    DFTRACER_UTILS_TRY(auto out, MarkedColumn<double>::try_make(c.lay.n, 0));
     steps::FrameFold<steps::Spread> fold(c.f.preceding == WINDOW_UNBOUNDED);
+    TaskRefusals refused;
     for (const auto& [p, q] : c.lay.parts) {
         fold.clear();
         walk_frame(
             c, p, q, [](std::int64_t) {}, [](std::int64_t) {},
             [&](std::int64_t r, std::int64_t lo, std::int64_t hi) {
-                const steps::Spread s =
-                    fold.move(lo, hi, [&](steps::Spread& to, std::int64_t pos) {
+                const steps::Spread s = fold.move(
+                    lo, hi, refused, [&](steps::Spread& to, std::int64_t pos) {
                         const std::int64_t g = c.lay.row(p + pos);
                         if (!v.is_null(g)) to.add(v.get_double(g));
                     });
-                if (s.n < 2 || s.n < min_count) {
-                    out.null(r);
-                    return;
-                }
+                if (s.n < 2 || s.n < min_count) return;
                 out.set(r, root ? std::sqrt(s.variance()) : s.variance());
             });
     }
-    return out.series(TypeId::Float64);
+    DFTRACER_UTILS_TRY_VOID(refused.result());
+    return std::move(out).finish(TypeId::Float64);
 }
 
 dstd::Result<Series> frame_quantile(const FrameCtx& c, const Series& column,
@@ -862,17 +880,15 @@ dstd::Result<Series> frame_quantile(const FrameCtx& c, const Series& column,
     if (!(level >= 0.0 && level <= 1.0))
         return invalid_argument<
             "window: FRAME_QUANTILE level must be in [0, 1]">();
-    const dstd::Result<ColumnReader> view = view_of(column, "FRAME_QUANTILE");
-    if (!view) return view.error();
-    const ColumnReader& v = *view;
-    if (auto ok = numeric(v, "FRAME_QUANTILE"); !ok) return ok.error();
-    Column<double> out(c.lay.n);
+    DFTRACER_UTILS_TRY(const ColumnReader v,
+                       numeric_view(column, "FRAME_QUANTILE"));
+    DFTRACER_UTILS_TRY(auto out, MarkedColumn<double>::try_make(c.lay.n, 0));
     Ranks ranks;
     Fenwick fen;
     for (const auto& [p, q] : c.lay.parts) {
-        ranks.build(c.lay, v, p, q, true);
+        DFTRACER_UTILS_TRY_VOID(ranks.build(c.lay, v, p, q, true));
         ranks.first_row_bits(c.lay, v, p);
-        fen.reset(ranks.count);
+        DFTRACER_UTILS_TRY_VOID(fen.reset(ranks.count));
         std::int32_t n = 0;
         const auto at = [&](std::int32_t k) {
             return ranks.value[static_cast<std::size_t>(fen.kth(k))];
@@ -892,10 +908,7 @@ dstd::Result<Series> frame_quantile(const FrameCtx& c, const Series& column,
                 fen.add(k, -1);
             },
             [&](std::int64_t r, std::int64_t, std::int64_t) {
-                if (n == 0 || n < min_count) {
-                    out.null(r);
-                    return;
-                }
+                if (n == 0 || n < min_count) return;
                 if (level <= 0.0) {
                     out.set(r, at(1));
                 } else if (level >= 1.0) {
@@ -910,7 +923,7 @@ dstd::Result<Series> frame_quantile(const FrameCtx& c, const Series& column,
                 }
             });
     }
-    return out.series(TypeId::Float64);
+    return std::move(out).finish(TypeId::Float64);
 }
 
 dstd::Result<Series> frame_count_distinct(const FrameCtx& c,
@@ -919,12 +932,14 @@ dstd::Result<Series> frame_count_distinct(const FrameCtx& c,
         view_of(column, "FRAME_COUNT_DISTINCT");
     if (!view) return view.error();
     const ColumnReader& v = *view;
-    Column<std::int64_t> out(c.lay.n);
+    DFTRACER_UTILS_TRY(auto out,
+                       MarkedColumn<std::int64_t>::try_make(c.lay.n, 0));
     Ranks ranks;
-    dstd::Vector<std::int32_t> freq;
+    IdVector freq;
     for (const auto& [p, q] : c.lay.parts) {
-        ranks.build(c.lay, v, p, q, false);
-        freq.assign(static_cast<std::size_t>(ranks.count), 0);
+        DFTRACER_UTILS_TRY_VOID(ranks.build(c.lay, v, p, q, false));
+        DFTRACER_UTILS_TRY_VOID(
+            freq.try_assign(static_cast<std::size_t>(ranks.count), 0));
         std::int64_t distinct = 0;
         walk_frame(
             c, p, q,
@@ -942,7 +957,7 @@ dstd::Result<Series> frame_count_distinct(const FrameCtx& c,
                 out.set(r, distinct);
             });
     }
-    return out.series(TypeId::Int64);
+    return std::move(out).finish(TypeId::Int64);
 }
 
 dstd::Result<Series> frame_arg(const FrameCtx& c, const Series& column,
@@ -952,10 +967,13 @@ dstd::Result<Series> frame_arg(const FrameCtx& c, const Series& column,
         view_of(by, "FRAME_ARG_MAX/FRAME_ARG_MIN");
     if (!by_view) return by_view.error();
     const ColumnReader& b = *by_view;
-    dstd::Vector<std::int64_t> source(static_cast<std::size_t>(c.lay.n), -1);
+    RowVector source;
+    DFTRACER_UTILS_TRY_VOID(
+        source.try_assign(static_cast<std::size_t>(c.lay.n), -1));
     steps::SlidingExtreme dq;
+    TaskRefusals refused;
     for (const auto& [p, q] : c.lay.parts) {
-        dq.candidates.clear();
+        dq.clear();
         std::int64_t n = 0;
         walk_frame(
             c, p, q,
@@ -963,7 +981,7 @@ dstd::Result<Series> frame_arg(const FrameCtx& c, const Series& column,
                 const std::int64_t g = c.lay.row(p + pos);
                 if (b.is_null(g)) return;
                 ++n;
-                dq.enter(pos, [&](std::int64_t back) {
+                dq.enter(pos, refused, [&](std::int64_t back) {
                     const int cmp = b.compare(g, c.lay.row(p + back));
                     return smallest ? cmp < 0 : cmp > 0;
                 });
@@ -978,12 +996,15 @@ dstd::Result<Series> frame_arg(const FrameCtx& c, const Series& column,
                         c.lay.row(p + dq.best());
             });
     }
-    return pass_through(column, source);
+    DFTRACER_UTILS_TRY_VOID(refused.result());
+    return try_take(*column.handle(), source);
 }
 
 dstd::Result<Series> frame_collect(const FrameCtx& c, const Series& column) {
     const std::size_t n = static_cast<std::size_t>(c.lay.n);
-    dstd::Vector<std::int64_t> lows(n), highs(n);
+    RowVector lows, highs;
+    DFTRACER_UTILS_TRY_VOID(lows.try_resize(n));
+    DFTRACER_UTILS_TRY_VOID(highs.try_resize(n));
     std::int64_t total = 0;
     bool too_many = false;
     for (const auto& [p, q] : c.lay.parts) {
@@ -1007,9 +1028,13 @@ dstd::Result<Series> frame_collect(const FrameCtx& c, const Series& column) {
         return common::make_error<
             "window: FRAME_COLLECT frames hold more than 2^27 values in all">(
             common::ErrorCode::InvalidArgument);
-    dstd::Vector<std::int32_t> offsets(n + 1, 0);
-    dstd::Vector<std::int64_t> source;
-    source.reserve(static_cast<std::size_t>(total));
+    DFTRACER_UTILS_TRY(BufferView ends,
+                       try_make_buffer((n + 1) * sizeof(std::int32_t)));
+    auto* const offsets = reinterpret_cast<std::int32_t*>(writable(ends));
+    offsets[0] = 0;
+    RowVector source;
+    DFTRACER_UTILS_TRY_VOID(
+        source.try_reserve(static_cast<std::size_t>(total)));
     for (std::size_t r = 0; r < n; ++r) {
         for (std::int64_t pos = lows[r]; pos <= highs[r]; ++pos) {
             const std::int64_t g = c.lay.row(pos);
@@ -1017,7 +1042,8 @@ dstd::Result<Series> frame_collect(const FrameCtx& c, const Series& column) {
         }
         offsets[r + 1] = static_cast<std::int32_t>(source.size());
     }
-    return Series::list(offsets, pass_through(column, source));
+    DFTRACER_UTILS_TRY(Series values, try_take(*column.handle(), source));
+    return list_over(std::move(ends), std::move(values), c.lay.n);
 }
 
 dstd::Result<Series> frame_stats(const Layout& lay, const Series& column,
@@ -1053,7 +1079,7 @@ struct UdafWindow {
     dstd::SharedPtr<const UdafBinding> binding;
     dstd::Vector<const Series*> original;
     dstd::Vector<Series> sorted;
-    dstd::Vector<std::uint8_t> present;
+    dstd::RawBuffer<std::uint8_t> present;
 };
 
 dstd::Result<UdafWindow> udaf_window(const Layout& lay, const DataFrame& df,
@@ -1077,9 +1103,11 @@ dstd::Result<UdafWindow> udaf_window(const Layout& lay, const DataFrame& df,
     if (!bound) return dstd::Unexpected(std::move(bound.error()));
     u.binding = dstd::make_shared<const UdafBinding>(std::move(*bound));
     const bool null_aware = u.binding->udaf().is_null_aware();
-    u.present.assign(static_cast<std::size_t>(lay.n), 1);
+    DFTRACER_UTILS_TRY_VOID(
+        u.present.try_assign(static_cast<std::size_t>(lay.n), 1));
     for (const Series* col : u.original) {
-        u.sorted.push_back(col->take(lay.idx));
+        DFTRACER_UTILS_TRY(Series sorted, try_take(*col->handle(), lay.idx));
+        u.sorted.push_back(std::move(sorted));
         if (null_aware || col->null_count() == 0) continue;
         for (std::int64_t r = 0; r < lay.n; ++r)
             if (col->is_null(lay.row(r)))
@@ -1091,13 +1119,15 @@ dstd::Result<UdafWindow> udaf_window(const Layout& lay, const DataFrame& df,
 // The frame of every row as [lo, hi] in sorted positions; hi < lo is an empty
 // frame. Both bounds never decrease inside a partition.
 struct UdafFrames {
-    dstd::Vector<std::int64_t> lo;
-    dstd::Vector<std::int64_t> hi;
+    RowVector lo;
+    RowVector hi;
 };
 
-UdafFrames udaf_frames(const FrameCtx& c) {
+dstd::Result<UdafFrames> udaf_frames(const FrameCtx& c) {
     const std::size_t n = static_cast<std::size_t>(c.lay.n);
-    UdafFrames b{dstd::Vector<std::int64_t>(n), dstd::Vector<std::int64_t>(n)};
+    UdafFrames b;
+    DFTRACER_UTILS_TRY_VOID(b.lo.try_resize(n));
+    DFTRACER_UTILS_TRY_VOID(b.hi.try_resize(n));
     for (const auto& [p, q] : c.lay.parts)
         walk_frame(
             c, p, q, [](std::int64_t) {}, [](std::int64_t) {},
@@ -1109,8 +1139,10 @@ UdafFrames udaf_frames(const FrameCtx& c) {
 }
 
 // Present rows of every prefix of the sorted rows.
-dstd::Vector<std::int64_t> present_prefix(const UdafWindow& u) {
-    dstd::Vector<std::int64_t> prefix(u.present.size() + 1, 0);
+dstd::Result<RowVector> present_prefix(const UdafWindow& u) {
+    RowVector prefix;
+    DFTRACER_UTILS_TRY_VOID(prefix.try_resize(u.present.size() + 1));
+    prefix[0] = 0;
     for (std::size_t r = 0; r < u.present.size(); ++r)
         prefix[r + 1] = prefix[r] + u.present[r];
     return prefix;
@@ -1136,22 +1168,45 @@ constexpr std::int64_t SEGMENT_MIN_ROWS = 1024;
 // Cuts each partition where the next frame is no longer than the rows since the
 // last cut, so a running frame stays one segment while a short frame gives a
 // segment per SEGMENT_MIN_ROWS rows or more.
-dstd::Vector<Segment> frame_segments(const Layout& lay,
-                                     const UdafFrames& bounds) {
-    dstd::Vector<Segment> segments;
+dstd::Result<dstd::RawBuffer<Segment>> frame_segments(
+    const Layout& lay, const UdafFrames& bounds) {
+    dstd::RawBuffer<Segment> segments;
     for (const auto& [p, q] : lay.parts) {
         std::int64_t last = p;
         for (std::int64_t r = p + SEGMENT_MIN_ROWS; r < q; ++r) {
             if (r - last < SEGMENT_MIN_ROWS) continue;
             const std::size_t at = static_cast<std::size_t>(r);
             if (bounds.hi[at] - bounds.lo[at] + 1 > r - last) continue;
-            segments.push_back({last, r});
+            DFTRACER_UTILS_TRY_VOID(segments.try_push_back({last, r}));
             last = r;
         }
-        segments.push_back({last, q});
+        DFTRACER_UTILS_TRY_VOID(segments.try_push_back({last, q}));
     }
     return segments;
 }
+
+// The columns `args` of a UDAF at `rows`.
+dstd::Result<dstd::Vector<Series>> rows_of(dstd::Span<const Series* const> args,
+                                           const RowVector& rows) {
+    dstd::Vector<Series> out;
+    for (const Series* col : args) {
+        DFTRACER_UTILS_TRY(Series part, try_take(*col->handle(), rows));
+        out.push_back(std::move(part));
+    }
+    return out;
+}
+
+dstd::Vector<const Series*> pointers_to(dstd::Span<const Series> columns) {
+    dstd::Vector<const Series*> out;
+    for (const Series& col : columns) out.push_back(&col);
+    return out;
+}
+
+// The bytes of a text result in the list of all of them.
+struct TextAt {
+    std::size_t first;
+    std::size_t size;
+};
 
 // One state per segment. Every step moves each segment that has a row left by
 // one row, so rows that join the frames are updated in and rows that leave
@@ -1166,46 +1221,37 @@ dstd::Result<Series> frame_udaf_slide(const FrameCtx& c, const UdafWindow& u,
     const bool unsigned_int = id == TypeId::Uint8 || id == TypeId::Uint16 ||
                               id == TypeId::Uint32 || id == TypeId::Uint64;
     const std::size_t n = static_cast<std::size_t>(lay.n);
-    const UdafFrames bounds = udaf_frames(c);
-    const dstd::Vector<std::int64_t> prefix = present_prefix(u);
-    const dstd::Vector<Segment> segments = frame_segments(lay, bounds);
+    DFTRACER_UTILS_TRY(const UdafFrames bounds, udaf_frames(c));
+    DFTRACER_UTILS_TRY(const RowVector prefix, present_prefix(u));
+    DFTRACER_UTILS_TRY(const dstd::RawBuffer<Segment> segments,
+                       frame_segments(lay, bounds));
     UdafStates states(u.binding);
     dstd::Result<void> status =
         states.grow(static_cast<std::int64_t>(segments.size()));
     if (!status) return dstd::Unexpected(std::move(status.error()));
 
-    Column<std::int64_t> ints(lay.n);
-    Column<std::uint64_t> uints(lay.n);
-    Column<double> doubles(lay.n);
-    dstd::Vector<dstd::String> texts(text ? n : 0);
-    dstd::Vector<std::uint8_t> text_valid = ops::valid_bits(n);
-    const auto set_null = [&](std::int64_t r) {
-        if (text)
-            ops::set_null(text_valid, static_cast<std::size_t>(r));
-        else if (floating)
-            doubles.null(r);
-        else if (unsigned_int)
-            uints.null(r);
-        else
-            ints.null(r);
-    };
+    // One of these has the rows. A row that is not set is null.
+    NumberRows numbers;
+    MarkedColumn<TextAt> texts;
+    dstd::RawBuffer<char> text_bytes;
+    if (text) {
+        DFTRACER_UTILS_TRY(texts, MarkedColumn<TextAt>::try_make(lay.n, {}));
+    } else {
+        DFTRACER_UTILS_TRY_VOID(numbers.make(lay.n, floating, unsigned_int));
+    }
 
-    dstd::Vector<std::int64_t> enter_gids, enter_rows, leave_gids, leave_rows;
-    dstd::Vector<Series> batch;
-    dstd::Vector<const Series*> args;
-    const auto feed = [&](dstd::Vector<std::int64_t>& gids,
-                          dstd::Vector<std::int64_t>& rows, bool take_out) {
-        if (gids.empty()) return dstd::Result<void>{};
-        batch.clear();
-        for (const Series& col : u.sorted)
-            batch.push_back(col.take(
-                dstd::Span<const std::int64_t>(rows.data(), rows.size())));
-        args.clear();
-        for (const Series& col : batch) args.push_back(&col);
-        const dstd::Span<const std::int64_t> g(gids.data(), gids.size());
-        const dstd::Span<const Series* const> a(args.data(), args.size());
+    TaskRefusals refused;
+    RowVector enter_gids, enter_rows, leave_gids, leave_rows;
+    const dstd::Vector<const Series*> sorted = pointers_to(u.sorted);
+    const auto feed = [&](RowVector& gids, RowVector& rows,
+                          bool take_out) -> dstd::Result<void> {
+        DFTRACER_UTILS_TRY_VOID(refused.result());
+        if (gids.empty()) return {};
+        DFTRACER_UTILS_TRY(const dstd::Vector<Series> batch,
+                           rows_of(sorted, rows));
+        const dstd::Vector<const Series*> args = pointers_to(batch);
         dstd::Result<void> fed =
-            take_out ? states.retract(g, a) : states.update(g, a);
+            take_out ? states.retract(gids, args) : states.update(gids, args);
         gids.clear();
         rows.clear();
         return fed;
@@ -1214,14 +1260,18 @@ dstd::Result<Series> frame_udaf_slide(const FrameCtx& c, const UdafWindow& u,
     const auto store = [&](std::int64_t r, const dftu_scalar& sc) {
         const bool is_int =
             sc.kind == DFTU_SCALAR_TAG_I64 || sc.kind == DFTU_SCALAR_TAG_U64;
-        const std::size_t at = static_cast<std::size_t>(r);
         if (text && sc.kind == DFTU_SCALAR_TAG_STR) {
-            texts[at].assign(sc.value.s, sc.len);
+            const std::size_t first = text_bytes.size();
+            const std::size_t size = sc.len;
+            if (!refused.granted(text_bytes.try_resize(first + size)))
+                return true;
+            std::copy_n(sc.value.s, size, text_bytes.data() + first);
+            texts.set(r, {first, size});
         } else if (floating && (is_int || sc.kind == DFTU_SCALAR_TAG_F64)) {
-            doubles.set(r, sc.kind == DFTU_SCALAR_TAG_F64 ? sc.value.d
-                           : sc.kind == DFTU_SCALAR_TAG_I64
-                               ? static_cast<double>(sc.value.i)
-                               : static_cast<double>(sc.value.u));
+            numbers.doubles.set(r, sc.kind == DFTU_SCALAR_TAG_F64 ? sc.value.d
+                                   : sc.kind == DFTU_SCALAR_TAG_I64
+                                       ? static_cast<double>(sc.value.i)
+                                       : static_cast<double>(sc.value.u));
         } else if (!text && !floating && is_int) {
             const bool negative =
                 sc.kind == DFTU_SCALAR_TAG_I64 && sc.value.i < 0;
@@ -1231,9 +1281,9 @@ dstd::Result<Series> frame_udaf_slide(const FrameCtx& c, const UdafWindow& u,
                                  std::numeric_limits<std::int64_t>::max());
             if (unsigned_int ? negative : too_big) return false;
             if (unsigned_int)
-                uints.set(r, sc.value.u);
+                numbers.uints.set(r, sc.value.u);
             else
-                ints.set(r, sc.value.i);
+                numbers.ints.set(r, sc.value.i);
         } else {
             if (sc.kind == DFTU_SCALAR_TAG_ERR && sc.value.err &&
                 sc.value.err->message)
@@ -1243,28 +1293,26 @@ dstd::Result<Series> frame_udaf_slide(const FrameCtx& c, const UdafWindow& u,
         return true;
     };
 
-    const auto put = [](dstd::Vector<std::int64_t>& gids,
-                        dstd::Vector<std::int64_t>& rows, std::int64_t gid,
-                        std::int64_t from, std::int64_t to) {
-        for (std::int64_t pos = from; pos <= to; ++pos) {
-            gids.push_back(gid);
-            rows.push_back(pos);
-        }
+    const auto put = [&](RowVector& gids, RowVector& rows, std::int64_t gid,
+                         std::int64_t from, std::int64_t to) {
+        for (std::int64_t pos = from; pos <= to; ++pos)
+            if (!refused.push(gids, gid) || !refused.push(rows, pos)) return;
     };
     for (std::size_t s = 0; s < segments.size() && status; ++s) {
         const std::size_t at = static_cast<std::size_t>(segments[s].first);
         for (std::int64_t pos = bounds.lo[at]; pos <= bounds.hi[at] && status;
              ++pos) {
-            enter_gids.push_back(static_cast<std::int64_t>(s));
-            enter_rows.push_back(pos);
-            if (static_cast<std::int64_t>(enter_gids.size()) >= UDAF_FEED_CHUNK)
+            put(enter_gids, enter_rows, static_cast<std::int64_t>(s), pos, pos);
+            if (refused.is_set() ||
+                static_cast<std::int64_t>(enter_gids.size()) >= UDAF_FEED_CHUNK)
                 status = feed(enter_gids, enter_rows, false);
         }
     }
     if (status) status = feed(enter_gids, enter_rows, false);
 
     bool bad_scalar = false;
-    dstd::Vector<std::size_t> active(segments.size());
+    dstd::RawBuffer<std::size_t> active;
+    DFTRACER_UTILS_TRY_VOID(active.try_resize(segments.size()));
     for (std::size_t s = 0; s < active.size(); ++s) active[s] = s;
     for (std::int64_t step = 0; status && !bad_scalar && !active.empty();
          ++step) {
@@ -1274,9 +1322,7 @@ dstd::Result<Series> frame_udaf_slide(const FrameCtx& c, const UdafWindow& u,
             const std::size_t at = static_cast<std::size_t>(r);
             const std::int64_t count =
                 present_in(prefix, bounds.lo[at], bounds.hi[at]);
-            if (count == 0 || count < min_count) {
-                set_null(r);
-            } else {
+            if (count != 0 && count >= min_count) {
                 dftu_scalar sc{};
                 status = states.value(static_cast<std::int64_t>(s), sc);
                 if (!status) break;
@@ -1298,6 +1344,7 @@ dstd::Result<Series> frame_udaf_slide(const FrameCtx& c, const UdafWindow& u,
         if (status) status = feed(leave_gids, leave_rows, true);
     }
     if (!status) return dstd::Unexpected(std::move(status.error()));
+    DFTRACER_UTILS_TRY_VOID(refused.result());
     if (bad_scalar) {
         if (!bad_text.empty())
             return invalid_argument<"window: udaf '{}' value failed: {}">(
@@ -1307,20 +1354,23 @@ dstd::Result<Series> frame_udaf_slide(const FrameCtx& c, const UdafWindow& u,
             "result type {}">(u.binding->udaf().name(), type_name(id));
     }
     if (text) {
-        dstd::Vector<dstd::StringView> views;
-        views.reserve(n);
-        for (const dstd::String& s : texts)
-            views.push_back(dstd::StringView(s.data(), s.size()));
-        return Series::strings(
-            dstd::Span<const dstd::StringView>(views.data(), views.size()),
-            text_valid.data());
+        dstd::RawBuffer<dstd::StringView> views;
+        DFTRACER_UTILS_TRY_VOID(views.try_reserve(n));
+        for (std::int64_t r = 0; r < lay.n; ++r)
+            views.push_back(
+                {text_bytes.data() + texts[r].first, texts[r].size});
+        return try_text_column<dstd::StringView>(TypeId::String, views,
+                                                 texts.bits());
     }
-    const auto as = [&](Series out, TypeId base) {
-        return id == base ? std::move(out) : out.cast(id);
-    };
-    if (floating) return as(doubles.series(TypeId::Float64), TypeId::Float64);
-    if (unsigned_int) return as(uints.series(TypeId::Uint64), TypeId::Uint64);
-    return as(ints.series(TypeId::Int64), TypeId::Int64);
+    const TypeId made = numbers.type;
+    Series out = std::move(numbers).finish();
+    if (id == made) return out;
+    return try_series([&] { return out.cast(id); });
+}
+
+// A callback gives no column when a request of its own was refused.
+dstd::Result<Series> finalized(UdafStates& states) {
+    return try_series([&] { return states.finalize(); });
 }
 
 // Without retract, each output row gets a state of its own, fed the rows of
@@ -1335,53 +1385,45 @@ dstd::Result<Series> frame_udaf_recompute(const FrameCtx& c,
     dstd::Result<void> status = states.grow(lay.n);
     if (!status) return dstd::Unexpected(std::move(status.error()));
 
-    dstd::Vector<std::int64_t> source(n, -1);
-    dstd::Vector<std::int64_t> gids, rows;
-    dstd::Vector<Series> batch;
-    dstd::Vector<const Series*> args;
-    const auto flush = [&]() {
-        if (gids.empty()) return dstd::Result<void>{};
-        batch.clear();
-        for (const Series* col : u.original)
-            batch.push_back(col->take(
-                dstd::Span<const std::int64_t>(rows.data(), rows.size())));
-        args.clear();
-        for (const Series& col : batch) args.push_back(&col);
-        dstd::Result<void> fed = states.update(
-            dstd::Span<const std::int64_t>(gids.data(), gids.size()),
-            dstd::Span<const Series* const>(args.data(), args.size()));
+    RowVector source;
+    DFTRACER_UTILS_TRY_VOID(source.try_assign(n, -1));
+    TaskRefusals refused;
+    RowVector gids, rows;
+    const auto flush = [&]() -> dstd::Result<void> {
+        DFTRACER_UTILS_TRY_VOID(refused.result());
+        if (gids.empty()) return {};
+        DFTRACER_UTILS_TRY(const dstd::Vector<Series> batch,
+                           rows_of(u.original, rows));
+        dstd::Result<void> fed = states.update(gids, pointers_to(batch));
         gids.clear();
         rows.clear();
         return fed;
     };
 
-    dstd::Vector<std::int64_t> prefix(n + 1, 0);
-    for (std::size_t r = 0; r < n; ++r)
-        prefix[r + 1] = prefix[r] + u.present[r];
+    DFTRACER_UTILS_TRY(const RowVector prefix, present_prefix(u));
     for (const auto& [p, q] : lay.parts) {
         walk_frame(
             c, p, q, [](std::int64_t) {}, [](std::int64_t) {},
             [&](std::int64_t r, std::int64_t lo, std::int64_t hi) {
                 if (!status) return;
-                const std::int64_t present =
-                    prefix[static_cast<std::size_t>(p + hi + 1)] -
-                    prefix[static_cast<std::size_t>(p + lo)];
+                const std::int64_t present = present_in(prefix, p + lo, p + hi);
                 if (present == 0 || present < min_count) return;
                 source[static_cast<std::size_t>(r)] = r;
                 for (std::int64_t pos = lo; pos <= hi; ++pos) {
-                    gids.push_back(r);
-                    rows.push_back(lay.row(p + pos));
+                    refused.push(gids, r);
+                    refused.push(rows, lay.row(p + pos));
                 }
-                if (static_cast<std::int64_t>(gids.size()) >= UDAF_FEED_CHUNK)
+                if (refused.is_set() ||
+                    static_cast<std::int64_t>(gids.size()) >= UDAF_FEED_CHUNK)
                     status = flush();
             });
         if (!status) break;
     }
     if (status) status = flush();
     if (!status) return dstd::Unexpected(std::move(status.error()));
-    dstd::Result<Series> out = states.finalize();
+    dstd::Result<Series> out = finalized(states);
     if (!out) return out.error();
-    return out->take(source);
+    return try_take(*out->handle(), source);
 }
 
 // Frames of at most this many rows are recomputed: its feed is cheaper than
@@ -1413,8 +1455,8 @@ struct FrameTree {
         return offset[static_cast<std::size_t>(level)] + index;
     }
     // Appends the nodes that tile the local positions [lo, hi] to `out`.
-    void cover(std::int64_t lo, std::int64_t hi,
-               dstd::Vector<std::int64_t>& out) const {
+    dstd::Result<void> cover(std::int64_t lo, std::int64_t hi,
+                             RowVector& out) const {
         const std::int64_t end = hi + 1;
         for (std::int64_t x = lo; x < end;) {
             const int fit =
@@ -1423,9 +1465,10 @@ struct FrameTree {
                 x == 0 ? fit
                        : dstd::bits::ctz_u64(static_cast<std::uint64_t>(x));
             const int level = std::min(fit, aligned);
-            out.push_back(node(level, x >> level));
+            DFTRACER_UTILS_TRY_VOID(out.try_push_back(node(level, x >> level)));
             x += std::int64_t{1} << level;
         }
+        return {};
     }
 };
 
@@ -1439,25 +1482,27 @@ dstd::Result<void> build_tree(const UdafWindow& u, const FrameTree& tree,
                               std::int64_t size) {
     dstd::Result<void> status = states.grow(tree.total);
     if (!status) return status;
-    dstd::Vector<std::int64_t> gids;
+    RowVector gids;
     dstd::Vector<Series> batch;
-    dstd::Vector<const Series*> args;
     for (std::int64_t first = 0; first < size; first += UDAF_FEED_CHUNK) {
         const std::int64_t len = std::min(UDAF_FEED_CHUNK, size - first);
-        gids.resize(static_cast<std::size_t>(len));
+        DFTRACER_UTILS_TRY_VOID(gids.try_resize(static_cast<std::size_t>(len)));
         for (std::int64_t i = 0; i < len; ++i)
             gids[static_cast<std::size_t>(i)] = tree.node(0, first + i);
         batch.clear();
-        for (const Series& col : u.sorted)
-            batch.push_back(col.slice(p + first, len));
-        args.clear();
-        for (const Series& col : batch) args.push_back(&col);
-        status = states.update(
-            dstd::Span<const std::int64_t>(gids.data(), gids.size()),
-            dstd::Span<const Series* const>(args.data(), args.size()));
+        for (const Series& col : u.sorted) {
+            DFTRACER_UTILS_TRY(Series part,
+                               try_slice(*col.handle(), p + first, len));
+            batch.push_back(std::move(part));
+        }
+        status = states.update(gids, pointers_to(batch));
         if (!status) return status;
     }
-    dstd::Vector<std::int64_t> into, from;
+    const auto merges =
+        static_cast<std::size_t>(std::min(TREE_COMBINE_CHUNK, size / 2));
+    RowVector into, from;
+    DFTRACER_UTILS_TRY_VOID(into.try_reserve(merges));
+    DFTRACER_UTILS_TRY_VOID(from.try_reserve(merges));
     for (std::size_t level = 1; level < tree.offset.size(); ++level) {
         const std::int64_t level_size = size >> level;
         for (std::int64_t half = 0; half < 2; ++half) {
@@ -1473,9 +1518,7 @@ dstd::Result<void> build_tree(const UdafWindow& u, const FrameTree& tree,
                     from.push_back(tree.node(
                         static_cast<std::int64_t>(level) - 1, 2 * j + half));
                 }
-                status = states.combine_within(
-                    dstd::Span<const std::int64_t>(into.data(), into.size()),
-                    dstd::Span<const std::int64_t>(from.data(), from.size()));
+                status = states.combine_within(into, from);
                 if (!status) return status;
             }
         }
@@ -1492,10 +1535,11 @@ dstd::Result<Series> frame_udaf_tree(const FrameCtx& c, const UdafWindow& u,
                                      std::int64_t min_count) {
     const Layout& lay = c.lay;
     const std::size_t n = static_cast<std::size_t>(lay.n);
-    const UdafFrames bounds = udaf_frames(c);
-    const dstd::Vector<std::int64_t> prefix = present_prefix(u);
+    DFTRACER_UTILS_TRY(const UdafFrames bounds, udaf_frames(c));
+    DFTRACER_UTILS_TRY(const RowVector prefix, present_prefix(u));
     const bool pod = u.binding->udaf().is_pod();
-    dstd::Vector<std::int64_t> source(n, -1);
+    RowVector source;
+    DFTRACER_UTILS_TRY_VOID(source.try_assign(n, -1));
     dstd::Vector<Series> parts;
     std::int64_t emitted = 0;
 
@@ -1510,8 +1554,8 @@ dstd::Result<Series> frame_udaf_tree(const FrameCtx& c, const UdafWindow& u,
         bool built = false;
         std::int64_t r = p;
         while (r < q) {
-            dstd::Vector<std::int64_t> rows;
-            dstd::Vector<std::int64_t> cover, starts{0};
+            RowVector rows, cover, starts;
+            DFTRACER_UTILS_TRY_VOID(starts.try_push_back(0));
             std::int64_t weight = 0;
             for (; r < q; ++r) {
                 const std::size_t at = static_cast<std::size_t>(r);
@@ -1522,10 +1566,12 @@ dstd::Result<Series> frame_udaf_tree(const FrameCtx& c, const UdafWindow& u,
                                                 rows.size()) >= UDAF_FEED_CHUNK
                                           : weight >= UDAF_FEED_CHUNK))
                     break;
-                rows.push_back(r);
+                DFTRACER_UTILS_TRY_VOID(rows.try_push_back(r));
                 weight += bounds.hi[at] - bounds.lo[at] + 1;
-                tree.cover(bounds.lo[at] - p, bounds.hi[at] - p, cover);
-                starts.push_back(static_cast<std::int64_t>(cover.size()));
+                DFTRACER_UTILS_TRY_VOID(
+                    tree.cover(bounds.lo[at] - p, bounds.hi[at] - p, cover));
+                DFTRACER_UTILS_TRY_VOID(starts.try_push_back(
+                    static_cast<std::int64_t>(cover.size())));
             }
             if (rows.empty()) break;
             if (!built) {
@@ -1538,7 +1584,9 @@ dstd::Result<Series> frame_udaf_tree(const FrameCtx& c, const UdafWindow& u,
             dstd::Result<void> status =
                 acc.grow(static_cast<std::int64_t>(rows.size()));
             if (!status) return dstd::Unexpected(std::move(status.error()));
-            dstd::Vector<std::int64_t> into, from;
+            RowVector into, from;
+            DFTRACER_UTILS_TRY_VOID(into.try_reserve(rows.size()));
+            DFTRACER_UTILS_TRY_VOID(from.try_reserve(rows.size()));
             for (std::size_t round = 0;; ++round) {
                 into.clear();
                 from.clear();
@@ -1551,13 +1599,10 @@ dstd::Result<Series> frame_udaf_tree(const FrameCtx& c, const UdafWindow& u,
                         cover[static_cast<std::size_t>(starts[i]) + round]);
                 }
                 if (into.empty()) break;
-                status = acc.combine_pairs(
-                    nodes,
-                    dstd::Span<const std::int64_t>(into.data(), into.size()),
-                    dstd::Span<const std::int64_t>(from.data(), from.size()));
+                status = acc.combine_pairs(nodes, into, from);
                 if (!status) return dstd::Unexpected(std::move(status.error()));
             }
-            dstd::Result<Series> out = acc.finalize();
+            dstd::Result<Series> out = finalized(acc);
             if (!out) return out.error();
             parts.push_back(std::move(*out));
             for (const std::int64_t row : rows)
@@ -1566,15 +1611,15 @@ dstd::Result<Series> frame_udaf_tree(const FrameCtx& c, const UdafWindow& u,
     }
     if (parts.empty()) {
         UdafStates none(u.binding);
-        dstd::Result<Series> out = none.finalize();
+        dstd::Result<Series> out = finalized(none);
         if (!out) return out.error();
-        return out->take(source);
+        return try_take(*out->handle(), source);
     }
     dstd::Result<Series> chunked = chunked_column(std::move(parts));
     if (!chunked) return chunked.error();
     dstd::Result<Series> joined = join_chunks(*chunked);
     if (!joined) return joined.error();
-    return joined->take(source);
+    return try_take(*joined->handle(), source);
 }
 
 dstd::Result<Series> frame_udaf(const Layout& lay, const DataFrame& df,
@@ -1646,19 +1691,23 @@ static dstd::Result<DataFrame> window_raw(
 
     Layout lay;
     lay.n = df.num_rows();
-    lay.idx = order_rows(keys, lay.n);
+    DFTRACER_UTILS_TRY(lay.idx, named("window", order_rows(keys, lay.n)));
     lay.order_keys = &order;
     for (std::int64_t p = 0; p < lay.n;) {
         const std::int64_t q =
             parts.empty() ? lay.n : run_end(parts, lay.idx, p);
-        lay.parts.emplace_back(p, q);
+        DFTRACER_UTILS_TRY_VOID(
+            named("window", lay.parts.try_push_back({p, q})));
         p = q;
     }
 
     DataFrame out;
     for (std::size_t c = 0; c < df.columns.size(); ++c) {
         out.names.push_back(df.names[c]);
-        out.columns.push_back(df.columns[c].take(lay.idx));
+        DFTRACER_UTILS_TRY(
+            Series column,
+            named("window", try_take(*df.columns[c].handle(), lay.idx)));
+        out.columns.push_back(std::move(column));
     }
     for (const WindowColumn& w : specs) {
         dstd::Result<Series> column = Series{};
@@ -1758,6 +1807,7 @@ static dstd::Result<DataFrame> window_raw(
                 break;
             }
         }
+        column = named("window", std::move(column));
         if (!column) return column.error();
         out.names.push_back(dstd::SharedString{w.out});
         out.columns.push_back(std::move(*column));

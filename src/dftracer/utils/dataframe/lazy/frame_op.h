@@ -199,6 +199,13 @@ class OwnedFrameOpArgs {
     // The column of operand `i` (a SERIES operand).
     const Series& series_at(std::size_t i) const { return slots_[i].series; }
 
+    // `f(window)` for each window of operand `i` (a WINLIST operand).
+    template <class F>
+    void for_each_window(std::size_t i, F f) const {
+        dstd::Vector<const char*> args;
+        each_window(slots_[i], args, f);
+    }
+
     // The same operands over other frame plans; `frames` must match the
     // frame operand count.
     dstd::SharedPtr<const OwnedFrameOpArgs> with_frames(
@@ -294,44 +301,13 @@ class OwnedFrameOpArgs {
                     v.agglist.items = aggs[i].data();
                     v.agglist.n = static_cast<std::int32_t>(aggs[i].size());
                     break;
-                case DFTU_TOK_WINLIST: {
-                    std::size_t udaf_at = 0;
-                    cstrs[i].reserve(s.udafs.size());
-                    for (std::size_t k = 0; k < s.wins.size(); ++k) {
-                        dftu_window_spec w = s.wins[k];
-                        w.value =
-                            s.has_value[k] ? s.strings[4 * k].c_str() : nullptr;
-                        const char* time = s.has_time[k]
-                                               ? s.strings[4 * k + 1].c_str()
-                                               : nullptr;
-                        w.out = s.strings[4 * k + 2].c_str();
-                        if (w.func == DFTU_WINDOW_FRAME_ARG_MAX ||
-                            w.func == DFTU_WINDOW_FRAME_ARG_MIN) {
-                            w.param.frame.by =
-                                s.has_end[k] ? s.strings[4 * k + 3].c_str()
-                                             : nullptr;
-                        } else if (w.func == DFTU_WINDOW_RATE) {
-                            w.param.rate.time = time;
-                        } else if (w.func == DFTU_WINDOW_SESSIONIZE) {
-                            w.param.session.time = time;
-                            w.param.session.end =
-                                s.has_end[k] ? s.strings[4 * k + 3].c_str()
-                                             : nullptr;
-                        }
-                        if (w.func == DFTU_WINDOW_FRAME_UDAF) {
-                            w.param.udaf.name = s.udafs[udaf_at++].c_str();
-                            const std::size_t first = cstrs[i].size();
-                            for (std::int32_t a = 0; a < w.param.udaf.arg_count;
-                                 ++a)
-                                cstrs[i].push_back(s.udafs[udaf_at++].c_str());
-                            w.param.udaf.args = cstrs[i].data() + first;
-                        }
+                case DFTU_TOK_WINLIST:
+                    each_window(s, cstrs[i], [&](const dftu_window_spec& w) {
                         wins[i].push_back(w);
-                    }
+                    });
                     v.winlist.items = wins[i].data();
                     v.winlist.n = static_cast<std::int32_t>(wins[i].size());
                     break;
-                }
             }
         }
         return out;
@@ -353,6 +329,41 @@ class OwnedFrameOpArgs {
         dstd::Vector<dstd::String> udafs;
         std::size_t frame_index = 0;
     };
+
+    // `f` of each window of `s`, bound to its names; `args` holds the operands
+    // of the aggregates of the user.
+    template <class F>
+    static void each_window(const Slot& s, dstd::Vector<const char*>& args,
+                            F f) {
+        std::size_t udaf_at = 0;
+        args.reserve(s.udafs.size());
+        for (std::size_t k = 0; k < s.wins.size(); ++k) {
+            dftu_window_spec w = s.wins[k];
+            w.value = s.has_value[k] ? s.strings[4 * k].c_str() : nullptr;
+            const char* const time =
+                s.has_time[k] ? s.strings[4 * k + 1].c_str() : nullptr;
+            w.out = s.strings[4 * k + 2].c_str();
+            const char* const end =
+                s.has_end[k] ? s.strings[4 * k + 3].c_str() : nullptr;
+            if (w.func == DFTU_WINDOW_FRAME_ARG_MAX ||
+                w.func == DFTU_WINDOW_FRAME_ARG_MIN) {
+                w.param.frame.by = end;
+            } else if (w.func == DFTU_WINDOW_RATE) {
+                w.param.rate.time = time;
+            } else if (w.func == DFTU_WINDOW_SESSIONIZE) {
+                w.param.session.time = time;
+                w.param.session.end = end;
+            } else if (w.func == DFTU_WINDOW_FRAME_UDAF) {
+                w.param.udaf.name = s.udafs[udaf_at++].c_str();
+                const std::size_t first = args.size();
+                for (std::int32_t a = 0; a < w.param.udaf.arg_count; ++a)
+                    args.push_back(s.udafs[udaf_at++].c_str());
+                w.param.udaf.args = args.data() + first;
+            }
+            f(w);
+        }
+    }
+
     dstd::Vector<Slot> slots_;
     dstd::Vector<LazyFrame> frames_;
 };
@@ -556,11 +567,12 @@ inline coro::CoroTask<dstd::Result<DataFrame>> run_frame_op(
         out = std::move(*compared);
     } else {
         tz::clear_failure();
+        dataframe::RefusalScope refusals;
         dftu_dataframe* result = dftu_op_run_frame(
             op, frames.data(), static_cast<std::uint32_t>(frames.size()), &bag);
         if (!result) {
-            // The op ran on this thread with no suspension since, so its time
-            // zone failure is still the thread's last one.
+            if (auto refusal = refusals.take())
+                co_return dstd::Unexpected(std::move(*refusal));
             dstd::String tz_text;
             if (tz::take_failure(&tz_text) != tz::Failure::None)
                 co_return common::make_error<"{}">(

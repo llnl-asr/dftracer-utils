@@ -57,7 +57,7 @@ Series as_pandas(const Series& a, Roll kind) {
 PyObject* rolling_of(PyObject* series, Roll kind, std::int64_t window,
                      double q = 0.0) {
     Held held_a(series);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
     Series out = kernel(*a, [&] { return roll(*a, kind, window, q); });
     return make_series(named_like(std::move(out), *a));
@@ -66,10 +66,11 @@ PyObject* rolling_of(PyObject* series, Roll kind, std::int64_t window,
 PyObject* pandas_rolling(PyObject* series, Roll kind, std::int64_t window,
                          double q = 0.0) {
     Held held_a(series);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
     const auto reduce = [&] {
-        return roll(as_pandas(*a, kind), kind, window, q);
+        const Series read = as_pandas(*a, kind);
+        return read.valid() ? roll(read, kind, window, q) : Series{};
     };
     return make_series(named_like(kernel(*a, reduce), *a));
 }
@@ -78,7 +79,7 @@ enum class Ewma { Mean, Std };
 
 PyObject* ewm_of(PyObject* series, Ewma kind, double alpha) {
     Held held_a(series);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
     return make_series(named_like(
         kernel(*a,
@@ -311,15 +312,15 @@ PyObject* Series_ewm(PyObject* self, PyObject* args, PyObject* kwds) {
 }
 
 PyObject* Series_cut(PyObject* self, PyObject* args) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         PyObject* other = nullptr;
         int flags = 0;
         if (!PyArg_ParseTuple(args, "O|i", &other, &flags)) return nullptr;
-        Held held_breaks(other);
-        Series* breaks = held_breaks.get();
+        Held held_breaks(other, Held::Required, a.is_own());
+        HeldSeries* breaks = held_breaks.get();
         if (!breaks) return nullptr;
         return make_series(
-            named_like(kernel(a,
+            named_like(kernel({a, *breaks},
                               [&] {
                                   return Series{dftu_series_cut(
                                       a.handle(), breaks->handle(), flags)};
@@ -328,7 +329,7 @@ PyObject* Series_cut(PyObject* self, PyObject* args) {
     });
 }
 PyObject* Series_qcut(PyObject* self, PyObject* arg) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         long q = PyLong_AsLong(arg);
         if (q == -1 && PyErr_Occurred()) return nullptr;
         return make_series(named_like(

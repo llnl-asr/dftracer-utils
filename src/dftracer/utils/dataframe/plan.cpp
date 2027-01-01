@@ -10,7 +10,8 @@ dstd::Result<DataFrame> execute(const QueryPlan& plan, const DataFrame& input) {
     if (plan.where) {
         const dstd::Result<Series> mask = evaluate_mask(*plan.where, input);
         if (!mask) return mask.error();
-        cur = filter(input, *mask);
+        Series positions;
+        DFTRACER_UTILS_TRY(cur, try_filter("filter", input, *mask, positions));
     } else {
         cur = input.share();
     }
@@ -31,7 +32,9 @@ dstd::Result<DataFrame> execute(const QueryPlan& plan, const DataFrame& input) {
         if (!sorted) return sorted.error();
         cur = std::move(*sorted);
     }
-    if (plan.limit >= 0) cur = head(cur, plan.limit);
+    if (plan.limit >= 0) {
+        DFTRACER_UTILS_TRY(cur, try_slice("head", cur, 0, plan.limit));
+    }
     return cur;
 }
 

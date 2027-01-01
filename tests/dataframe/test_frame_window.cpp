@@ -54,6 +54,7 @@ using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
 using dftracer::utils::dataframe::test_types::bits_of;
 using dftracer::utils::dataframe::test_types::str_list;
+using dftracer::utils::dataframe::test_types::untyped_nulls;
 using dftu_utils_test::span_of;
 
 namespace {

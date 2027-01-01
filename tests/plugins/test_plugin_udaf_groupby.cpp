@@ -28,6 +28,7 @@
 #include <plugins/nullable_ints.h>
 #include <plugins/plugin_load.h>
 #include <span_list.h>
+#include <task_result.h>
 
 #include <cstdint>
 
@@ -260,11 +261,12 @@ TEST_CASE("two states fed apart and merged equal one state fed everything") {
     auto whole = fed(0, 600);
     auto head = fed(0, 250);
     auto tail = fed(250, 600);
-    dataframe::agg_merge(*head, *tail);
-    REQUIRE(dataframe::agg_check(*head).has_value());
+    dftu_utils_test::ok(dataframe::agg_merge(*head, *tail));
     CHECK(dataframe::agg_group_count(*head) == 9);
-    const DataFrame merged = dataframe::agg_finalize(*head, "k");
-    const DataFrame single = dataframe::agg_finalize(*whole, "k");
+    const DataFrame merged =
+        dftu_utils_test::ok(dataframe::agg_finalize(*head, "k"));
+    const DataFrame single =
+        dftu_utils_test::ok(dataframe::agg_finalize(*whole, "k"));
     same(by_key(merged, "usum"), by_key(single, "usum"));
     same(by_key(merged, "udistinct"), by_key(single, "udistinct"));
     CHECK(by_key(merged, "usum").size() == 9);
@@ -287,7 +289,8 @@ TEST_CASE("two states fed apart and merged equal one state fed everything") {
             dftu_utils_test::span_of<const dftracer::utils::dataframe::Series*>(
                 {&v_tail}))
             .has_value());
-    same(by_key(dataframe::agg_finalize(*twice, "k"), "usum"),
+    same(by_key(dftu_utils_test::ok(dataframe::agg_finalize(*twice, "k")),
+                "usum"),
          by_key(single, "usum"));
 }
 
@@ -304,12 +307,14 @@ TEST_CASE("a serialized state brings its UDAF states back") {
                 {&v}))
             .has_value());
     for (const bool compact : {false, true}) {
-        const dstd::String blob = dataframe::agg_serialize(*st, compact);
-        REQUIRE(dataframe::agg_check(*st).has_value());
+        const dstd::String blob =
+            dftu_utils_test::ok(dataframe::agg_serialize(*st, compact));
         auto back = dataframe::agg_deserialize(blob, compact);
         REQUIRE(back.has_value());
-        const DataFrame again = dataframe::agg_finalize(**back, "k");
-        const DataFrame first = dataframe::agg_finalize(*st, "k");
+        const DataFrame again =
+            dftu_utils_test::ok(dataframe::agg_finalize(**back, "k"));
+        const DataFrame first =
+            dftu_utils_test::ok(dataframe::agg_finalize(*st, "k"));
         same(by_key(again, "udistinct"), by_key(first, "udistinct"));
         same(by_key(again, "usum"), by_key(first, "usum"));
         ByKey want_sum, want_distinct;
@@ -573,9 +578,7 @@ TEST_CASE("a failing UDAF callback reaches the caller with its message") {
                 {&v}),
             20, 40)
             .has_value());
-    REQUIRE(dataframe::agg_check(*a).has_value());
-    dataframe::agg_merge(*a, *b);
-    auto merged = dataframe::agg_check(*a);
+    auto merged = dataframe::agg_merge(*a, *b);
     check_refused(merged, "ufailcombine", "refused merge");
 }
 

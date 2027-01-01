@@ -5,6 +5,7 @@
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/native_transform.h>
 #include <dftracer/utils/dataframe/internal/numpy_types.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/op.h>
 #include <dftracer/utils/dstd/cstring_view.h>
@@ -983,7 +984,9 @@ dstd::Result<DataFrame> GroupBy::transform(GroupwiseOp kind, std::int64_t n,
         LazyGroupBy(frame_.lazy(), keys_)
             .transform(kind, n, method, ascending, nan);
     if (!plan) return plan.error();
-    return dftracer::utils::default_runtime().submit(plan->collect()).get();
+    return named(
+        "group_transform",
+        dftracer::utils::default_runtime().submit(plan->collect()).get());
 }
 
 }  // namespace dftracer::utils::dataframe

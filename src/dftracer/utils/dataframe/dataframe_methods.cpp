@@ -64,8 +64,12 @@ coro::AsyncGenerator<DataFrame> DataFrame::stream(
         batch_size > 0 ? batch_size : DEFAULT_BATCH_SIZE;
     const std::int64_t nrows = num_rows();
     for (std::int64_t offset = 0; offset < nrows; offset += eff_rows) {
-        DataFrame chunk = dataframe::slice(*this, offset, eff_rows);
-        co_yield std::move(chunk);
+        auto chunk = dataframe::try_slice("stream", *this, offset, eff_rows);
+        if (!chunk) {
+            auto failure = coro::fail_with(std::move(chunk.error()));
+            co_await failure;
+        }
+        co_yield std::move(*chunk);
     }
 }
 DataFrame DataFrame::reverse() const { return dataframe::reverse(*this); }

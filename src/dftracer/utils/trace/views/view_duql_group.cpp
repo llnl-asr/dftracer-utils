@@ -819,7 +819,7 @@ void Applier::finish_empty(const duql::PipelineGroup& g) {
         [counts,
          cols](dataframe::DataFrame f) -> dstd::Result<dataframe::DataFrame> {
             if (f.num_rows() > 0) return f;
-            f = aligned(std::move(f), cols);
+            DFTRACER_UTILS_TRY(f, aligned(std::move(f), cols));
             dataframe::DataFrame row;
             const std::int64_t zero = 0;
             for (std::size_t c = 0; c < cols.size(); ++c) {

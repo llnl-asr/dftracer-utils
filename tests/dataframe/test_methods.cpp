@@ -333,18 +333,18 @@ TEST_CASE("group_agg pct partials serialize / merge round-trip") {
     dftu_utils_test::ok(dataframe::agg_accumulate(*st2, key, vals, 1000, 2000));
 
     // Round-trip the second partial through serialize before merging.
-    dstd::String blob = dataframe::agg_serialize(*st2);
+    dstd::String blob = dftu_utils_test::ok(dataframe::agg_serialize(*st2));
     auto st2b = dftu_utils_test::ok(dataframe::agg_deserialize(blob));
-    dataframe::agg_merge(*st, *st2b);
+    dftu_utils_test::ok(dataframe::agg_merge(*st, *st2b));
 
     DataFrame direct;
     {
         auto full = dataframe::agg_new(
             {dataframe::AggSpec{dataframe::AggOp::Pct, 0, "p90", 0.9}});
         dftu_utils_test::ok(dataframe::agg_accumulate(*full, key, vals));
-        direct = dataframe::agg_finalize(*full, "k");
+        direct = dftu_utils_test::ok(dataframe::agg_finalize(*full, "k"));
     }
-    DataFrame merged = dataframe::agg_finalize(*st, "k");
+    DataFrame merged = dftu_utils_test::ok(dataframe::agg_finalize(*st, "k"));
     REQUIRE(merged.num_rows() == direct.num_rows());
     for (std::int64_t r = 0; r < merged.num_rows(); ++r)
         CHECK(merged.column("p90").data<double>()[r] ==

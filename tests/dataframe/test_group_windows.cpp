@@ -27,6 +27,7 @@
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
 #include <instrumentation.h>
+#include <span_list.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 
@@ -275,21 +276,21 @@ Views flat_copy(const Views& in) {
 
 // Every byte of every output column.
 dstd::String bytes_of(const DataFrame& df) {
-    dstd::String out;
+    ByteWriter out;
     for (const Series& c : df.columns)
         REQUIRE(spill::put_series(out, c).has_value());
-    return out;
+    return dftu_utils_test::text_of(out);
 }
 
 void check_same(const DataFrame& got, const DataFrame& want) {
     REQUIRE(got.columns.size() == want.columns.size());
     REQUIRE(got.num_rows() == want.num_rows());
     for (std::size_t c = 0; c < want.columns.size(); ++c) {
-        dstd::String a, b;
+        ByteWriter a, b;
         REQUIRE(spill::put_series(a, got.columns[c]).has_value());
         REQUIRE(spill::put_series(b, want.columns[c]).has_value());
         INFO("column " << dstd::StringView(want.names[c]).data());
-        CHECK(a == b);
+        CHECK(dftu_utils_test::text_of(a) == dftu_utils_test::text_of(b));
     }
 }
 

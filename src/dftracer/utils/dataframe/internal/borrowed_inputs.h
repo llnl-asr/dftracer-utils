@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_DATAFRAME_INTERNAL_BORROWED_INPUTS_H
 
 #include <dftracer/utils/dataframe/c_api.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/vector.h>
 
@@ -42,6 +43,23 @@ auto with_borrowed(const dftu_series* v, Fn&& fn) {
         ~Borrowed() { series.release(); }
     } b{Series{const_cast<dftu_series*>(v)}};
     return fn(b.series);
+}
+
+/// The handle that `fn(series, args...)`, a Result, gives for the column behind
+/// `v`, which the call borrows: NULL for an error or an invalid Series.
+template <class Fn, class... Args>
+dftu_series* on_borrowed(const dftu_series* v, Fn fn, Args... args) {
+    return with_borrowed(
+        v, [&](const Series& c) { return or_null(fn(c, args...)); });
+}
+
+/// @ref on_borrowed as the whole C entry named `op`, NULL for no column.
+template <class Fn, class... Args>
+dftu_series* series_entry(dstd::StringView op, const dftu_series* v, Fn fn,
+                          Args... args) {
+    const EntryName entry_name(op);
+    if (!v) return nullptr;
+    return on_borrowed(v, fn, args...);
 }
 
 }  // namespace dftracer::utils::dataframe

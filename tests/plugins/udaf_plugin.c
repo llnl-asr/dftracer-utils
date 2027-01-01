@@ -14,6 +14,8 @@
  *   uretfail(x)   usumr whose retract fails with a message
  *   uwneg(x)      usumr with a UInt64 result whose value() gives -1
  *   uwbig(x)      usumr with an Int64 result whose value() gives UINT64_MAX
+ *   utext(x)      usumr with a String result: "even" for an even sum. For an
+ *                 odd one its value() gives an integer
  *   uhash(x)      order-sensitive POD state without retract: h = h * 31 + x
  *                 over the rows in row order, merged as left then right
  *   userial(x)    usum with a non-POD state and without
@@ -231,6 +233,7 @@ DFTRACER_UTILS_TEST_REFUSE_ROWS(ufail_update, "ufail: refused on purpose")
 
 DFTRACER_UTILS_TEST_BIND_ONE(uwneg_bind, DFTU_TYPE_UINT64, 1, 0)
 DFTRACER_UTILS_TEST_BIND_ONE(uwbig_bind, DFTU_TYPE_INT64, 1, 0)
+DFTRACER_UTILS_TEST_BIND_ONE(utext_bind, DFTU_TYPE_STRING, 1, 0)
 DFTRACER_UTILS_TEST_BIND_ONE(i64_only_bind, DFTU_TYPE_INT64, 0, 1)
 DFTRACER_UTILS_TEST_BIND_ONE(ucountall_bind, DFTU_TYPE_INT64, 0, 0)
 
@@ -264,6 +267,18 @@ static dftu_status uwrong_value(dftu_ctx* ctx, void* bound, const void* state,
         out->kind = DFTU_SCALAR_TAG_U64;
         out->value.u = UINT64_MAX;
     }
+    return DFTU_OK;
+}
+
+static dftu_status utext_value(dftu_ctx* ctx, void* bound, const void* state,
+                               dftu_scalar* out) {
+    static const char EVEN[] = "even";
+    if (((const Sum*)state)->i % 2 != 0)
+        return usumr_value(ctx, bound, state, out);
+    memset(out, 0, sizeof(*out));
+    out->kind = DFTU_SCALAR_TAG_STR;
+    out->value.s = EVEN;
+    out->len = sizeof(EVEN) - 1;
     return DFTU_OK;
 }
 
@@ -722,6 +737,8 @@ static const dftu_udaf_desc UDAFS[] = {
                                        uwrong_value),
     DFTRACER_UTILS_TEST_RETRACT_FIELDS("uwbig", 0, uwbig_bind, usumr_retract,
                                        uwrong_value),
+    DFTRACER_UTILS_TEST_RETRACT_FIELDS("utext", 0, utext_bind, usumr_retract,
+                                       utext_value),
     POD_FIELDS("uhash", DFTU_AGG_STATE_POD | DFTU_AGG_PARALLEL_SAFE,
                sizeof(Hash), 8, i64_only_bind, uhash_update, uhash_combine,
                uhash_finalize),

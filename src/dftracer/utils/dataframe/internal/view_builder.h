@@ -6,6 +6,8 @@
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/dstd/hash_map.h>
+#include <dftracer/utils/dstd/raw_buffer.h>
+#include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
@@ -26,7 +28,10 @@ namespace dftracer::utils::dataframe {
 /// into a buffer owned by the builder.
 class ViewBuilder {
    public:
+    /// Room for `rows` more rows.
     void reserve(std::int64_t rows);
+    /// The same, or OutOfMemory with the builder as it was.
+    [[nodiscard]] dstd::Result<void> try_reserve(std::int64_t rows);
 
     /// The buffer's index; a buffer already added (same data pointer) returns
     /// its index and keeps the larger size of the two.
@@ -42,32 +47,42 @@ class ViewBuilder {
 
     /// Row `row` of a String, Binary, LargeString or LargeBinary column in any
     /// encoding (flat, view, dictionary, selection), resolved to its value.
-    void append_row(const dftu_series& col, std::int64_t row);
+    /// False, with no row added and the error in @ref refusal, when there is no
+    /// memory for the copy of a value.
+    [[nodiscard]] bool append_row(const dftu_series& col, std::int64_t row);
+    /// The error of the @ref append_row that gave false.
+    dstd::Error refusal() const { return dstd::no_memory(refused_bytes_); }
 
-    /// Every row of `col`; a view column is copied as 16-byte views with its
-    /// buffer indexes remapped.
-    void append_column(const dftu_series& col);
+    /// Every row of `col`, or OutOfMemory; a view column is copied as 16-byte
+    /// views with its buffer indexes remapped.
+    [[nodiscard]] dstd::Result<void> try_append_column(const dftu_series& col);
 
     std::int64_t length() const noexcept {
         return static_cast<std::int64_t>(views_.size() / 16);
     }
 
-    /// The column; the builder is empty afterwards. `type` is String, Binary
+    /// The column, which takes over the memory of the builder; the builder is
+    /// empty afterwards. `type` is String, Binary
     /// or the Large type of either.
     Series finish(TypeId type, bool json);
 
    private:
     std::uint8_t* new_view();
+    /// Rows are marked in ascending order.
+    void mark_null(std::int64_t row);
     std::int32_t cached_buffer(const BufferView& buffer);
-    void append_flat(const dftu_series& col, std::int64_t row);
+    bool append_flat(const dftu_series& col, std::int64_t row);
     void append_view_row(const dftu_series& col, std::int64_t row);
 
-    dstd::Vector<std::uint8_t> views_;
+    dstd::RawBuffer<std::uint8_t> views_;
     dstd::Vector<BufferView> buffers_;
     dstd::HashMap<const std::uint8_t*, std::int32_t> index_of_;
-    dstd::Vector<std::int64_t> null_rows_;
+    /// The validity bitmap up to the last null row, empty when there is none.
+    dstd::RawBuffer<std::uint8_t> valid_;
+    std::int64_t null_count_ = 0;
     const std::uint8_t* last_data_ = nullptr;
     std::size_t last_size_ = 0;
+    std::size_t refused_bytes_ = 0;
     std::int32_t last_index_ = 0;
 };
 

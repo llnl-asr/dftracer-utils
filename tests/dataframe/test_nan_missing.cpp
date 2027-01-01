@@ -647,7 +647,7 @@ TEST_CASE(
     REQUIRE(df.columns[1].encoding() == Encoding::Selection);
     for (const Series& c : df.columns) {
         std::int64_t nans = -1;
-        CHECK_FALSE(keep_non_nan(c, &nans).valid());
+        CHECK_FALSE(dftu_utils_test::ok(try_keep_non_nan(c, &nans)).valid());
         CHECK(nans == 0);
     }
     const DataFrame r = dftu_utils_test::ok(df.drop_nans());
@@ -699,20 +699,20 @@ TEST_CASE("fill_nan on a column refuses an error scalar") {
     CHECK_FALSE(out.valid());
 }
 
-TEST_CASE("keep_non_nan of no column keeps nothing and counts no NaN") {
+TEST_CASE("try_keep_non_nan of no column keeps nothing and counts no NaN") {
     std::int64_t nans = -1;
-    CHECK_FALSE(keep_non_nan(Series{}, &nans).valid());
+    CHECK_FALSE(dftu_utils_test::ok(try_keep_non_nan(Series{}, &nans)).valid());
     CHECK(nans == 0);
 }
 
-TEST_CASE("keep_non_nan reports a column it cannot read") {
+TEST_CASE("try_keep_non_nan reports a column it cannot read") {
     dftu_series broken;
     broken.type = TypeId::Float64;
     broken.encoding = Encoding::Selection;
     broken.length = 2;
     std::int64_t nans = 0;
     Series s{new dftu_series(broken)};
-    const Series keep = keep_non_nan(s, &nans);
+    const Series keep = dftu_utils_test::ok(try_keep_non_nan(s, &nans));
     CHECK_FALSE(keep.valid());
     CHECK(nans == -1);
 

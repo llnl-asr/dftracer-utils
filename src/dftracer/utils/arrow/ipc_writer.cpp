@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: MIT
-#include <dftracer/utils/arrow/array_view.h>
+// ZSTD_initStaticCCtx takes a buffer that can be refused.
+#define ZSTD_STATIC_LINKING_ONLY
 #include <dftracer/utils/arrow/internal.h>
 #include <dftracer/utils/arrow/ipc.h>
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -20,8 +24,11 @@
 #include <nanoarrow/nanoarrow_ipc.h>
 #include <zstd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <nanoarrow/nanoarrow.hpp>
+#include <nanoarrow/nanoarrow_ipc.hpp>
 #include <utility>
 
 #define ns(x) FLATBUFFERS_WRAP_NAMESPACE(org_apache_arrow_flatbuf, x)
@@ -33,17 +40,17 @@ namespace {
 using dataframe::DataFrame;
 using dataframe::Series;
 
-/// A flat string or binary column whose offsets start above 0 (a slice) is
-/// written with offsets that start at 0 and only its own bytes, also when it
-/// is a child of a Struct, List or Map. `h` is a private copy of the handle,
-/// so its buffers may be replaced; true when one was.
+/// Makes the offsets of the text column `h` start at 0, with only its own
+/// bytes.
 template <class Off>
-void rebase_text(dftu_series& h) {
+dstd::Result<void> rebase_text(dftu_series& h) {
     const Off* src = reinterpret_cast<const Off*>(h.offsets.data());
     const std::int64_t n = h.length;
     const Off base = src[0];
-    auto offsets =
-        dataframe::new_buffer(static_cast<std::size_t>(n + 1) * sizeof(Off));
+    if (base == 0) return {};
+    DFTRACER_UTILS_TRY(auto offsets,
+                       dataframe::try_make_buffer(
+                           static_cast<std::size_t>(n + 1) * sizeof(Off)));
     Off* dst = reinterpret_cast<Off*>(dataframe::writable(offsets));
     for (std::int64_t i = 0; i <= n; ++i) dst[i] = src[i] - base;
     h.data = h.data.block()
@@ -51,60 +58,37 @@ void rebase_text(dftu_series& h) {
                                 static_cast<std::size_t>(src[n] - base))
                  : dataframe::BufferView{};
     h.offsets = std::move(offsets);
+    return {};
 }
 
-bool normalize_text(dftu_series& h) {
-    bool changed = false;
-    for (auto& n : h.nested) {
-        const bool flat = n.series->encoding == dataframe::Encoding::Flat;
-        auto* kid = flat ? new dftu_series(*n.series)
-                         : dftu_series_materialize(n.series.get());
-        if (kid == nullptr) continue;
-        if (normalize_text(*kid) || !flat) {
-            n.series = adopt_series(kid);
-            changed = true;
-        } else {
-            delete kid;
-        }
+/// `col` as it is written: FLAT, as an IPC schema has no form for the other
+/// encodings, and text with offsets from 0. The same for its children.
+dstd::Result<Series> as_written(const dftu_series& col) {
+    // A new handle, so its buffers and children may be replaced.
+    DFTRACER_UTILS_TRY(Series flat, dataframe::try_materialize(col));
+    dftu_series& h = *flat.handle();
+    for (dftu_nested& n : h.nested) {
+        DFTRACER_UTILS_TRY(Series child, as_written(*n.series));
+        n.series = adopt_series(child.release());
     }
-    const dataframe::TypeId t = h.type;
-    if (h.length == 0 || h.encoding != dataframe::Encoding::Flat ||
-        !h.offsets.block() ||
-        (t != dataframe::TypeId::String && t != dataframe::TypeId::Binary &&
-         t != dataframe::TypeId::LargeString &&
-         t != dataframe::TypeId::LargeBinary))
-        return changed;
-    if (h.wide_offsets()) {
-        if (*reinterpret_cast<const std::int64_t*>(h.offsets.data()) == 0)
-            return changed;
-        rebase_text<std::int64_t>(h);
-    } else {
-        if (*reinterpret_cast<const std::int32_t*>(h.offsets.data()) == 0)
-            return changed;
-        rebase_text<std::int32_t>(h);
-    }
-    return true;
+    if (dataframe::is_nested(h.type) || h.length == 0 || !h.offsets.block())
+        return flat;
+    DFTRACER_UTILS_TRY_VOID(h.wide_offsets() ? rebase_text<std::int64_t>(h)
+                                             : rebase_text<std::int32_t>(h));
+    return flat;
 }
 
-Series normalized_text(Series col) {
-    auto* copy = new dftu_series(*col.handle());
-    if (normalize_text(*copy)) return Series(copy);
-    delete copy;
-    return col;
-}
-
-/// nanoarrow's IPC encoder has no schema form for the view and dictionary
-/// encodings, so a frame with one is written as its plain values.
-DataFrame as_written(const DataFrame& frame) {
+dstd::Result<DataFrame> as_written(const DataFrame& frame) {
     DataFrame out;
     out.names = frame.names;
     if (frame.row_index)
         out.row_index =
             dstd::make_unique<dataframe::RowIndex>(*frame.row_index);
     out.columns.reserve(frame.columns.size());
-    for (const Series& col : frame.columns)
-        out.columns.push_back(
-            normalized_text(col.is_flat() ? col.share() : col.materialize()));
+    for (const Series& col : frame.columns) {
+        DFTRACER_UTILS_TRY(Series plain, as_written(*col.handle()));
+        out.columns.push_back(std::move(plain));
+    }
     return out;
 }
 
@@ -114,6 +98,10 @@ constexpr std::uint8_t FILE_HEADER_MAGIC[8] = {'A', 'R', 'R', 'O',
                                                'W', '1', 0,   0};
 /// The 6-byte magic a file ends with, right after the footer length.
 constexpr std::uint8_t FILE_FOOTER_MAGIC[6] = {'A', 'R', 'R', 'O', 'W', '1'};
+
+/// The end of the stream: a continuation mark and a message of no bytes.
+constexpr std::uint8_t END_MARK[8] = {0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0};
+constexpr std::size_t END_MARK_BYTES = sizeof(END_MARK);
 
 struct BufferInfo {
     std::int64_t offset;
@@ -146,47 +134,94 @@ void collect_nodes(const ArrowArrayView* view,
         collect_nodes(view->children[i], nodes, false);
 }
 
+constexpr dstd::StringView WRITE_OP = "arrow ipc write";
+
+dstd::Unexpected<dstd::Error> encode_error() {
+    return common::make_error<"{}: record batch encode failed">(
+        common::ErrorCode::Internal, WRITE_OP);
+}
+
+/// The continuation mark in front of the size of each message.
+constexpr std::int32_t CONTINUATION = -1;
+constexpr std::uint8_t PADDING[8] = {};
+
+constexpr std::size_t padding_of(std::size_t bytes) {
+    return (8 - bytes % 8) % 8;
+}
+
+/// A record batch, whole in memory before its first byte goes out. The body is
+/// views of the buffers of the array, or of `packed` when it is compressed.
+struct Encoded {
+    dstd::Vector<std::uint8_t> header;
+    dstd::Vector<dstd::ByteView> body;
+    std::size_t body_size = 0;
+    dstd::RawBuffer<std::uint8_t> packed;
+};
+
 /// The compressed body: each non-empty buffer as an int64 uncompressed size
 /// followed by zstd data, padded to 8 bytes.
-bool build_compressed_body(ArrowArrayView* view,
-                           dstd::Vector<std::uint8_t>& body,
-                           dstd::Vector<BufferInfo>& info) {
-    dstd::Vector<ArrowBufferView> flat;
-    collect_flat_buffers(view, flat, true);
-    body.clear();
-    info.clear();
-    std::int64_t offset = 0;
-    for (const auto& buf : flat) {
-        const std::int64_t size = buf.size_bytes;
-        if (size == 0 || buf.data.data == nullptr) {
-            info.push_back({offset, 0});
+dstd::Result<void> compress_body(dstd::Span<const ArrowBufferView> buffers,
+                                 Encoded& out, dstd::Vector<BufferInfo>& info) {
+    constexpr int LEVEL = 3;
+    constexpr std::size_t SIZE_BYTES = 8;
+    const std::size_t state_bytes = ZSTD_estimateCCtxSize(LEVEL);
+    DFTRACER_UTILS_TRY(dataframe::BufferView state,
+                       dataframe::try_make_buffer(state_bytes));
+    ZSTD_CCtx* const context =
+        ZSTD_initStaticCCtx(dataframe::writable(state), state_bytes);
+    dstd::RawBuffer<std::uint8_t>& packed = out.packed;
+    for (const ArrowBufferView& buffer : buffers) {
+        const std::size_t at = packed.size();
+        const std::int64_t size = buffer.size_bytes;
+        if (size == 0 || buffer.data.data == nullptr) {
+            info.push_back({static_cast<std::int64_t>(at), 0});
             continue;
         }
         const std::size_t bound =
             ZSTD_compressBound(static_cast<std::size_t>(size));
-        const std::size_t at = body.size();
-        body.resize(at + 8 + bound);
-        const std::size_t written =
-            ZSTD_compress(body.data() + at + 8, bound, buf.data.data,
-                          static_cast<std::size_t>(size), 3);
-        if (ZSTD_isError(written)) return false;
-        const std::int64_t total = 8 + static_cast<std::int64_t>(written);
-        body.resize(at + static_cast<std::size_t>(total));
-        std::memcpy(body.data() + at, &size, 8);
-        info.push_back({offset, total});
-        offset += total;
-        const std::int64_t padded = (offset + 7) & ~std::int64_t{7};
-        body.resize(static_cast<std::size_t>(padded), 0);
-        offset = padded;
+        // The size of the body is known only once every buffer is compressed.
+        DFTRACER_UTILS_TRY_VOID(
+            packed.try_resize(at + SIZE_BYTES + bound + sizeof(PADDING)));
+        const std::size_t written = ZSTD_compressCCtx(
+            context, packed.data() + at + SIZE_BYTES, bound, buffer.data.data,
+            static_cast<std::size_t>(size), LEVEL);
+        if (ZSTD_isError(written)) return encode_error();
+        std::memcpy(packed.data() + at, &size, SIZE_BYTES);
+        const std::size_t total = SIZE_BYTES + written;
+        const std::size_t padding = padding_of(total);
+        std::memset(packed.data() + at + total, 0, padding);
+        packed.try_resize(at + total + padding).discard();
+        info.push_back(
+            {static_cast<std::int64_t>(at), static_cast<std::int64_t>(total)});
     }
-    return true;
+    out.body.emplace_back(packed.data(), packed.size());
+    out.body_size = packed.size();
+    return {};
+}
+
+/// The body as it is: each buffer, padded to 8 bytes.
+void plain_body(dstd::Span<const ArrowBufferView> buffers, Encoded& out,
+                dstd::Vector<BufferInfo>& info) {
+    out.body.reserve(2 * buffers.size());
+    for (const ArrowBufferView& buffer : buffers) {
+        const auto size = buffer.data.data == nullptr
+                              ? std::size_t{0}
+                              : static_cast<std::size_t>(buffer.size_bytes);
+        info.push_back({static_cast<std::int64_t>(out.body_size),
+                        static_cast<std::int64_t>(size)});
+        if (size == 0) continue;
+        out.body.emplace_back(buffer.data.as_uint8, size);
+        const std::size_t padding = padding_of(size);
+        if (padding != 0) out.body.emplace_back(PADDING, padding);
+        out.body_size += size + padding;
+    }
 }
 
 /// A record batch message header: the encapsulated prefix, the flatbuffer and
 /// its padding, so the whole thing is a multiple of 8 bytes.
-bool build_message_header(ArrowArrayView* view,
+bool build_message_header(const ArrowArrayView* view,
                           dstd::Span<const BufferInfo> info,
-                          std::int64_t body_length,
+                          std::int64_t body_length, Compression compression,
                           dstd::Vector<std::uint8_t>& header) {
     dstd::Vector<ns(FieldNode_t)> nodes;
     collect_nodes(view, nodes, true);
@@ -204,8 +239,10 @@ bool build_message_header(ArrowArrayView* view,
         buffers.push_back(entry);
     }
 
-    ns(BodyCompression_ref_t) compression = ns(BodyCompression_create(
-        &builder, ns(CompressionType_ZSTD), ns(BodyCompressionMethod_BUFFER)));
+    ns(BodyCompression_ref_t) zstd = 0;
+    if (compression == Compression::Zstd)
+        zstd = ns(BodyCompression_create(&builder, ns(CompressionType_ZSTD),
+                                         ns(BodyCompressionMethod_BUFFER)));
 
     ns(Message_start_as_root(&builder));
     ns(Message_version_add(&builder, ns(MetadataVersion_V5)));
@@ -215,7 +252,8 @@ bool build_message_header(ArrowArrayView* view,
         &builder, reinterpret_cast<ns(FieldNode_t)*>(nodes.data()),
         nodes.size()));
     ns(RecordBatch_buffers_create(&builder, buffers.data(), buffers.size()));
-    ns(RecordBatch_compression_add(&builder, compression));
+    if (compression == Compression::Zstd)
+        ns(RecordBatch_compression_add(&builder, zstd));
     ns(Message_header_RecordBatch_end(&builder));
     ns(Message_bodyLength_add(&builder, body_length));
     ns(Message_end_as_root(&builder));
@@ -233,12 +271,10 @@ bool build_message_header(ArrowArrayView* view,
         return false;
     }
 
-    const std::int32_t continuation = -1;
-    const auto size32 = static_cast<std::int32_t>(message_size);
-    const std::size_t padding = (8 - (message_size % 8)) % 8;
-    header.clear();
-    header.resize(8 + message_size + padding);
-    std::memcpy(header.data(), &continuation, 4);
+    const auto size32 =
+        static_cast<std::int32_t>(message_size + padding_of(message_size));
+    header.resize(8 + static_cast<std::size_t>(size32));
+    std::memcpy(header.data(), &CONTINUATION, 4);
     std::memcpy(header.data() + 4, &size32, 4);
     std::memcpy(header.data() + 8, message, message_size);
 
@@ -247,64 +283,33 @@ bool build_message_header(ArrowArrayView* view,
     return true;
 }
 
-/// An uncompressed record batch, as nanoarrow encodes it.
-bool encode_batch_uncompressed(const ArrowSchema* schema,
-                               const ArrowArray* array,
-                               dstd::Vector<std::uint8_t>& header,
-                               dstd::Vector<std::uint8_t>& body) {
-    ArrowArrayView view;
+/// One record batch: its header message and its body, whose views last as long
+/// as `batch`.
+dstd::Result<Encoded> encode_batch(const Batch& batch,
+                                   Compression compression) {
+    nanoarrow::UniqueArrayView view;
     ArrowError error;
-    if (ArrowArrayViewInitFromSchema(&view, schema, &error) != NANOARROW_OK) {
-        DFTRACER_UTILS_LOG_ERROR("arrow ipc write: schema view: {}",
-                                 error.message);
-        return false;
+    if (ArrowArrayViewInitFromSchema(view.get(), batch.schema(), &error) !=
+            NANOARROW_OK ||
+        ArrowArrayViewSetArray(view.get(), batch.array(), &error) !=
+            NANOARROW_OK) {
+        DFTRACER_UTILS_LOG_ERROR("{}: array view: {}", WRITE_OP, error.message);
+        return encode_error();
     }
-    if (ArrowArrayViewSetArray(&view, array, &error) != NANOARROW_OK) {
-        DFTRACER_UTILS_LOG_ERROR("arrow ipc write: array view: {}",
-                                 error.message);
-        ArrowArrayViewReset(&view);
-        return false;
-    }
-
-    ArrowIpcEncoder encoder;
-    ArrowIpcEncoderInit(&encoder);
-    ArrowBuffer body_buf;
-    ArrowBufferInit(&body_buf);
-    int rc = ArrowIpcEncoderEncodeSimpleRecordBatch(&encoder, &view, &body_buf,
-                                                    &error);
-    ArrowBuffer header_buf;
-    ArrowBufferInit(&header_buf);
-    if (rc == NANOARROW_OK)
-        rc = ArrowIpcEncoderFinalizeBuffer(&encoder, 1, &header_buf);
-    if (rc == NANOARROW_OK) {
-        header.assign(header_buf.data, header_buf.data + header_buf.size_bytes);
-        body.assign(body_buf.data, body_buf.data + body_buf.size_bytes);
-    }
-    ArrowBufferReset(&body_buf);
-    ArrowBufferReset(&header_buf);
-    ArrowIpcEncoderReset(&encoder);
-    ArrowArrayViewReset(&view);
-    return rc == NANOARROW_OK;
-}
-
-/// One record batch: its header message and its body.
-bool encode_batch(const ArrowSchema* schema, const ArrowArray* array,
-                  Compression compression, dstd::Vector<std::uint8_t>& header,
-                  dstd::Vector<std::uint8_t>& body) {
-    if (compression == Compression::None)
-        return encode_batch_uncompressed(schema, array, header, body);
-
-    ArrowArrayView view;
-    if (arrow::init_array_view(view, const_cast<ArrowSchema*>(schema),
-                               const_cast<ArrowArray*>(array)) != NANOARROW_OK)
-        return false;
+    dstd::Vector<ArrowBufferView> buffers;
+    collect_flat_buffers(view.get(), buffers, true);
+    Encoded out;
     dstd::Vector<BufferInfo> info;
-    const bool ok =
-        build_compressed_body(&view, body, info) &&
-        build_message_header(&view, info,
-                             static_cast<std::int64_t>(body.size()), header);
-    ArrowArrayViewReset(&view);
-    return ok;
+    info.reserve(buffers.size());
+    if (compression == Compression::Zstd)
+        DFTRACER_UTILS_TRY_VOID(compress_body(buffers, out, info));
+    else
+        plain_body(buffers, out, info);
+    if (!build_message_header(view.get(), info,
+                              static_cast<std::int64_t>(out.body_size),
+                              compression, out.header))
+        return encode_error();
+    return out;
 }
 
 }  // namespace
@@ -319,28 +324,20 @@ void fail_next_ipc_write_for_test() {
 
 struct Writer::Impl {
     dstd::File file;
-    dstd::Vector<std::uint8_t> bytes;
+    dstd::RawBuffer<std::uint8_t> bytes;
     std::int64_t offset = 0;
     bool is_file = false;
     Compression compression = Compression::None;
     bool schema_written = false;
     bool finished = false;
-    ArrowSchema footer_schema{};
-    dstd::Vector<ArrowIpcFileBlock> blocks;
+    nanoarrow::UniqueSchema footer_schema;
+    dstd::RawBuffer<ArrowIpcFileBlock> blocks;
     dstd::Vector<dstd::String> names;
     /// The first frame's column types, which every later frame must match.
     dstd::Vector<dataframe::DataType> types;
     bool failed = false;
     common::ErrorCode failure_code = common::ErrorCode::Internal;
     dstd::String failure;
-
-    Impl() = default;
-    Impl(const Impl&) = delete;
-    Impl& operator=(const Impl&) = delete;
-    ~Impl() {
-        if (footer_schema.release != nullptr)
-            footer_schema.release(&footer_schema);
-    }
 
     dstd::Result<void> fail(common::ErrorCode code, dstd::StringView what) {
         DFTRACER_UTILS_LOG_ERROR("arrow ipc write: {}", what);
@@ -356,91 +353,128 @@ struct Writer::Impl {
             failure_code, "arrow ipc write", failure);
     }
 
-    /// Appends `data` to the sink, then `data2` when it is not empty.
-    dstd::Result<void> emit(dstd::ByteView data) {
-        if (!is_file) {
-            bytes.insert(bytes.end(), data.as<std::uint8_t>(),
-                         data.as<std::uint8_t>() + data.size());
-            offset = static_cast<std::int64_t>(bytes.size());
-            return {};
+    /// Room in an output buffer for `size` more bytes and the end mark.
+    dstd::Result<void> make_room(std::size_t size) {
+        if (is_file) return {};
+        const std::size_t need = bytes.size() + size + END_MARK_BYTES;
+        if (need <= bytes.capacity()) return {};
+        return bytes.try_reserve(std::max(need, 2 * bytes.capacity()));
+    }
+
+    /// Appends `parts` to the sink; make_room() was called for them.
+    dstd::Result<void> emit(dstd::Span<const dstd::ByteView> parts) {
+        std::size_t size = 0;
+        for (const dstd::ByteView part : parts) size += part.size();
+        if (is_file) {
+            auto written = file.write_all_vectored_at(
+                static_cast<std::uint64_t>(offset), parts);
+            if (!written)
+                return fail(common::ErrorCode::Io, written.error().message());
+        } else {
+            std::size_t at = bytes.size();
+            DFTRACER_UTILS_TRY_VOID(bytes.try_resize(at + size));
+            for (const dstd::ByteView part : parts) {
+                if (part.size() == 0) continue;
+                std::memcpy(bytes.data() + at, part.data(), part.size());
+                at += part.size();
+            }
         }
-        auto written =
-            file.write_all_at(static_cast<std::uint64_t>(offset), data);
-        if (!written)
-            return fail(common::ErrorCode::Io, written.error().message());
-        offset += static_cast<std::int64_t>(data.size());
+        offset += static_cast<std::int64_t>(size);
+        return {};
+    }
+    dstd::Result<void> emit(dstd::ByteView data) {
+        return emit(dstd::Span<const dstd::ByteView>(&data, 1));
+    }
+
+    /// The schema message, with a copy of `schema` kept for the footer.
+    dstd::Result<void> encode_schema(const ArrowSchema* schema,
+                                     ArrowBuffer* message) {
+        // One that an earlier refused batch left goes first.
+        footer_schema.reset();
+        if (ArrowSchemaDeepCopy(schema, footer_schema.get()) != NANOARROW_OK)
+            return fail(common::ErrorCode::Internal, "schema copy failed");
+        nanoarrow::ipc::UniqueEncoder encoder;
+        ArrowError error{};
+        int rc = ArrowIpcEncoderInit(encoder.get());
+        if (rc == NANOARROW_OK)
+            rc = ArrowIpcEncoderEncodeSchema(encoder.get(), schema, &error);
+        if (rc == NANOARROW_OK)
+            rc = ArrowIpcEncoderFinalizeBuffer(encoder.get(), 1, message);
+        if (rc != NANOARROW_OK)
+            return fail(common::ErrorCode::Internal, error.message);
         return {};
     }
 
-    dstd::Result<void> write_schema(const ArrowSchema* schema) {
-        if (ArrowSchemaDeepCopy(schema, &footer_schema) != NANOARROW_OK)
-            return fail(common::ErrorCode::Internal,
-                        "arrow ipc write: schema copy failed");
-        ArrowIpcEncoder encoder;
-        ArrowIpcEncoderInit(&encoder);
-        ArrowError error;
-        int rc = ArrowIpcEncoderEncodeSchema(&encoder, schema, &error);
-        ArrowBuffer message;
-        ArrowBufferInit(&message);
-        if (rc == NANOARROW_OK)
-            rc = ArrowIpcEncoderFinalizeBuffer(&encoder, 1, &message);
-        ArrowIpcEncoderReset(&encoder);
-        if (rc != NANOARROW_OK) {
-            ArrowBufferReset(&message);
-            return fail(common::ErrorCode::Internal, error.message);
+    /// One record batch. Everything that can find no room comes before the
+    /// first byte goes out.
+    dstd::Result<void> write_batch(const DataFrame& written,
+                                   const Batch& batch) {
+        nanoarrow::UniqueBuffer message;
+        if (!schema_written)
+            DFTRACER_UTILS_TRY_VOID(
+                encode_schema(batch.schema(), message.get()));
+        auto encoded = encode_batch(batch, compression);
+        if (!encoded) {
+            if (encoded.error().is(dstd::Condition::OutOfMemory))
+                return encoded.error();
+            return fail(common::ErrorCode::Internal, encoded.error().c_str());
         }
-        auto out = emit(dstd::ByteView(message.data, message.size_bytes));
-        ArrowBufferReset(&message);
-        if (!out) return out;
+        const auto message_size = static_cast<std::size_t>(message->size_bytes);
+        DFTRACER_UTILS_TRY_VOID(make_room(
+            message_size + encoded->header.size() + encoded->body_size));
+        ArrowIpcFileBlock block{};
+        block.offset = offset + message->size_bytes;
+        block.metadata_length =
+            static_cast<std::int32_t>(encoded->header.size());
+        block.body_length = static_cast<std::int64_t>(encoded->body_size);
+        // Only a file has a footer.
+        if (is_file) DFTRACER_UTILS_TRY_VOID(blocks.try_push_back(block));
+
+        dstd::Vector<dstd::ByteView> parts;
+        parts.reserve(2 + encoded->body.size());
+        parts.emplace_back(message->data, message_size);
+        parts.emplace_back(encoded->header);
+        parts.insert(parts.end(), encoded->body.begin(), encoded->body.end());
+        DFTRACER_UTILS_TRY_VOID(emit(parts));
+        if (schema_written) return {};
         schema_written = true;
+        names = dstd::to_strings(written.names);
+        types.reserve(written.columns.size());
+        for (const Series& col : written.columns)
+            types.push_back(col.data_type());
         return {};
     }
 
     dstd::Result<void> write_footer() {
-        ArrowIpcFooter footer;
-        ArrowIpcFooterInit(&footer);
-        ArrowSchemaMove(&footer_schema, &footer.schema);
-        for (const auto& block : blocks) {
-            if (ArrowBufferAppend(&footer.record_batch_blocks, &block,
-                                  sizeof(block)) != NANOARROW_OK) {
-                ArrowIpcFooterReset(&footer);
-                return fail(common::ErrorCode::Internal,
-                            "arrow ipc write: footer block append failed");
-            }
-        }
-        ArrowIpcEncoder encoder;
-        ArrowIpcEncoderInit(&encoder);
-        ArrowError error;
-        int rc = ArrowIpcEncoderEncodeFooter(&encoder, &footer, &error);
-        ArrowBuffer buffer;
-        ArrowBufferInit(&buffer);
+        nanoarrow::ipc::UniqueFooter footer;
+        if (ArrowBufferAppend(
+                &footer->record_batch_blocks, blocks.data(),
+                static_cast<std::int64_t>(blocks.size() * sizeof(blocks[0]))) !=
+            NANOARROW_OK)
+            return fail(common::ErrorCode::Internal,
+                        "footer block append failed");
+        ArrowSchemaMove(footer_schema.get(), &footer->schema);
+        nanoarrow::ipc::UniqueEncoder encoder;
+        ArrowError error{};
+        nanoarrow::UniqueBuffer buffer;
+        int rc = ArrowIpcEncoderInit(encoder.get());
         if (rc == NANOARROW_OK)
-            rc = ArrowIpcEncoderFinalizeBuffer(&encoder, 0, &buffer);
-        ArrowIpcEncoderReset(&encoder);
-        ArrowIpcFooterReset(&footer);
-        if (rc != NANOARROW_OK) {
-            ArrowBufferReset(&buffer);
+            rc = ArrowIpcEncoderEncodeFooter(encoder.get(), footer.get(),
+                                             &error);
+        if (rc == NANOARROW_OK)
+            rc = ArrowIpcEncoderFinalizeBuffer(encoder.get(), 0, buffer.get());
+        if (rc != NANOARROW_OK)
             return fail(common::ErrorCode::Internal, error.message);
-        }
 
-        // End of stream, footer, its size, and the magic.
-        dstd::Vector<std::uint8_t> data(8 + buffer.size_bytes + 4 + 6, 0);
-        const std::int32_t continuation = -1;
-        const std::int32_t end_of_stream = 0;
-        std::memcpy(data.data(), &continuation, 4);
-        std::memcpy(data.data() + 4, &end_of_stream, 4);
-        std::memcpy(data.data() + 8, buffer.data, buffer.size_bytes);
-        const auto footer_size = static_cast<std::int32_t>(buffer.size_bytes);
-        std::memcpy(data.data() + 8 + buffer.size_bytes, &footer_size, 4);
-        std::memcpy(data.data() + 8 + buffer.size_bytes + 4, FILE_FOOTER_MAGIC,
-                    6);
-        ArrowBufferReset(&buffer);
-
-        auto out = emit(dstd::ByteView(data));
-        if (!out) return out;
+        const auto footer_size = static_cast<std::int32_t>(buffer->size_bytes);
+        const dstd::ByteView parts[] = {
+            {END_MARK, sizeof(END_MARK)},
+            {buffer->data, static_cast<std::size_t>(buffer->size_bytes)},
+            {reinterpret_cast<const char*>(&footer_size), sizeof(footer_size)},
+            {FILE_FOOTER_MAGIC, sizeof(FILE_FOOTER_MAGIC)}};
+        DFTRACER_UTILS_TRY_VOID(emit(parts));
         return file.close() ? dstd::Result<void>{}
-                            : fail(common::ErrorCode::Io,
-                                   "arrow ipc write: close failed");
+                            : fail(common::ErrorCode::Io, "close failed");
     }
 };
 
@@ -478,7 +512,8 @@ dstd::Result<void> Writer::write(const DataFrame& frame) {
     if (self.finished)
         return self.fail(common::ErrorCode::InvalidArgument,
                          "arrow ipc write: the writer is finished");
-    const DataFrame written = as_written(frame);
+    DFTRACER_UTILS_TRY(const DataFrame written,
+                       dataframe::named(WRITE_OP, as_written(frame)));
     if (self.schema_written) {
         if (self.names.size() != written.names.size() ||
             self.types.size() != written.columns.size())
@@ -502,62 +537,25 @@ dstd::Result<void> Writer::write(const DataFrame& frame) {
             common::ErrorCode::Internal);
     auto batch = to_arrow(written);
     if (!batch) return batch.error();
-    ArrowSchema schema;
-    ArrowArray array;
-    batch->release_into(&schema, &array);
-
-    dstd::Result<void> out{};
-    if (!self.schema_written) {
-        out = self.write_schema(&schema);
-        // Set only once the schema is out, so a failed call leaves them unset.
-        if (out) {
-            self.names = dstd::to_strings(written.names);
-            self.types.reserve(written.columns.size());
-            for (const Series& col : written.columns)
-                self.types.push_back(col.data_type());
-        }
-    }
-    if (out) {
-        dstd::Vector<std::uint8_t> header;
-        dstd::Vector<std::uint8_t> body;
-        if (!encode_batch(&schema, &array, self.compression, header, body)) {
-            out = self.fail(common::ErrorCode::Internal,
-                            "arrow ipc write: record batch encode failed");
-        } else {
-            ArrowIpcFileBlock block{};
-            block.offset = self.offset;
-            block.metadata_length = static_cast<std::int32_t>(header.size());
-            block.body_length = static_cast<std::int64_t>(body.size());
-            out = self.emit(dstd::ByteView(header));
-            if (out) out = self.emit(dstd::ByteView(body));
-            if (out) self.blocks.push_back(block);
-        }
-    }
-    if (schema.release != nullptr) schema.release(&schema);
-    if (array.release != nullptr) array.release(&array);
-    return out;
+    return dataframe::named(WRITE_OP, self.write_batch(written, *batch));
 }
 
 dstd::Result<void> Writer::finish() {
     Impl& self = *impl_;
     DFTRACER_UTILS_TRY_VOID(self.not_failed());
     if (self.finished) return {};
+    if (self.is_file && !self.schema_written)
+        return self.fail(common::ErrorCode::InvalidArgument,
+                         "arrow ipc finish: no frame was written");
+    DFTRACER_UTILS_TRY_VOID(dataframe::named(
+        WRITE_OP, self.is_file
+                      ? self.write_footer()
+                      : self.emit(dstd::ByteView(END_MARK, END_MARK_BYTES))));
     self.finished = true;
-    if (self.is_file) {
-        if (!self.schema_written)
-            return self.fail(common::ErrorCode::InvalidArgument,
-                             "arrow ipc finish: no frame was written");
-        return self.write_footer();
-    }
-    const std::int32_t continuation = -1;
-    const std::int32_t end_of_stream = 0;
-    std::uint8_t eos[8];
-    std::memcpy(eos, &continuation, 4);
-    std::memcpy(eos + 4, &end_of_stream, 4);
-    return self.emit(dstd::ByteView(eos, 8));
+    return {};
 }
 
-dstd::Vector<std::uint8_t> Writer::take_bytes() {
+dstd::RawBuffer<std::uint8_t> Writer::take_bytes() {
     if (impl_ == nullptr) return {};
     return std::move(impl_->bytes);
 }

@@ -2,6 +2,8 @@
 #include <dftracer/utils/common/calendar.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
+#include <dftracer/utils/dataframe/internal/text_writer.h>
 #include <dftracer/utils/dataframe/internal/tz.h>
 #include <dftracer/utils/dataframe/internal/tz_cursor.h>
 #include <dftracer/utils/dataframe/internal/wrapping.h>
@@ -68,14 +70,41 @@ std::int64_t value_at(const dftu_series& v, std::int64_t i, bool days) {
     return reinterpret_cast<const std::int64_t*>(v.data.data())[i];
 }
 
-dftu_series* alloc_i64_like(const dftu_series* v) {
-    return new_flat_like(*v, TypeId::Int64,
-                         buffer_bytes(TypeId::Int64, v->length));
-}
-
 bool valid_row(const dftu_series& v, std::int64_t i) {
     return !v.validity.block() || ((v.validity.data()[i >> 3] >> (i & 7)) & 1);
 }
+
+// The wall times of the valid rows of a column, and what each is in UTC.
+struct WallTimes {
+    static dstd::Result<WallTimes> try_make(std::int64_t rows) {
+        const auto n = static_cast<std::size_t>(rows);
+        WallTimes out;
+        DFTRACER_UTILS_TRY(out.row, Scratch<std::int64_t>::try_make(n));
+        DFTRACER_UTILS_TRY(out.wall, Scratch<std::int64_t>::try_make(n));
+        DFTRACER_UTILS_TRY(out.utc, Scratch<std::int64_t>::try_make(n));
+        DFTRACER_UTILS_TRY(out.ok, Scratch<std::uint8_t>::try_make(n));
+        return out;
+    }
+    void add(std::int64_t at, std::int64_t time) {
+        row[count] = at;
+        wall[count++] = time;
+    }
+    // False with the reason recorded when a wall time has no answer.
+    bool resolve(const tz::Zone& zone, TimeUnit unit,
+                 const tz::ToUtcOptions& options) {
+        const auto done = zone.to_utc({wall.data(), count}, unit, options,
+                                      {utc.data(), count}, {ok.data(), count});
+        if (!done) tz::record_failure(done.error());
+        return done.has_value();
+    }
+
+    std::size_t count = 0;
+    Scratch<std::int64_t> row;
+    Scratch<std::int64_t> wall;
+    Scratch<std::int64_t> utc;
+    // Whether `utc` holds a value.
+    Scratch<std::uint8_t> ok;
+};
 
 // Sets po[i] for every row of `v`: 0 for a null row, else what `row(i, po[i])`
 // gives. False when `row` refuses a row.
@@ -330,7 +359,7 @@ std::int64_t part_of(std::int64_t t, std::int64_t per_second,
 
 // Appends the text of row `i` of a Timestamp column in a zone; false when the
 // wall time does not fit Int64.
-[[gnu::noinline]] bool format_zoned(dstd::String& text, const dftu_series& v,
+[[gnu::noinline]] bool format_zoned(GrowingText& text, const dftu_series& v,
                                     std::int64_t i, const tz::Zone& zone,
                                     tz::OffsetCursor& cursor,
                                     std::int64_t ns_per_unit,
@@ -350,130 +379,95 @@ std::int64_t part_of(std::int64_t t, std::int64_t per_second,
 }  // namespace
 }  // namespace dftracer::utils::dataframe
 
-dftu_series* dftu_series_dt_part(const dftu_series* in, std::int32_t part,
+dftu_series* dftu_series_dt_part(const dftu_series* v, std::int32_t part,
                                  std::int32_t unit) {
-    DFTU_FLAT_OPERAND(in, flat_in, dftu_series_dt_part(flat_in, part, unit));
+    const dftracer::utils::dataframe::EntryName entry_name("dt_part");
+    DFTU_FLAT_OPERAND(v, flat_v, dftu_series_dt_part(flat_v, part, unit));
 
     using namespace dftracer::utils;
     using namespace dftracer::utils::dataframe;
-    if (!in || part < DFTU_DT_YEAR || part > DFTU_DT_EPOCH_DAYS) return nullptr;
+    if (!v || part < DFTU_DT_YEAR || part > DFTU_DT_EPOCH_DAYS) return nullptr;
     if (unit < DFTU_TIME_UNIT_SECOND || unit > DFTU_TIME_UNIT_NANO)
         return nullptr;
-    dftu_series* v = dftu_series_materialize(in);
-    if (!v) return nullptr;
     TimeUnit u = TimeUnit::Micro;
     bool days = false;
-    if (!resolve_unit(v, static_cast<TimeUnit>(unit), &u, &days)) {
-        dftu_series_free(v);
+    if (!resolve_unit(v, static_cast<TimeUnit>(unit), &u, &days))
         return nullptr;
-    }
     const std::int64_t per_second = unit_per_second(u);
     const tz::Zone* zone = nullptr;
-    if (!tz::column_zone(*v, &zone)) {
-        dftu_series_free(v);
-        return nullptr;
-    }
-    dftu_series* out = alloc_i64_like(v);
-    auto* po = reinterpret_cast<std::int64_t*>(writable(out->data));
+    if (!tz::column_zone(*v, &zone)) return nullptr;
+    Series out{new_flat_like(*v, TypeId::Int64,
+                             buffer_bytes(TypeId::Int64, v->length))};
+    if (!out.valid()) return nullptr;
+    auto* po = reinterpret_cast<std::int64_t*>(writable(out.handle()->data));
     const auto p = static_cast<dftu_dt_part>(part);
-    if (zone) {
-        if (!zoned_parts(*v, *zone, per_second, p, po)) {
-            dftu_series_free(v);
-            dftu_series_free(out);
-            return nullptr;
-        }
-        dftu_series_free(v);
-        return out;
-    }
-    fill_parts(*v, per_second, days, p, po);
-    dftu_series_free(v);
-    return out;
+    if (!zone)
+        fill_parts(*v, per_second, days, p, po);
+    else if (!zoned_parts(*v, *zone, per_second, p, po))
+        return nullptr;
+    return out.release();
 }
 
-dftu_series* dftu_series_dt_format(const dftu_series* in, const char* fmt,
+dftu_series* dftu_series_dt_format(const dftu_series* v, const char* fmt,
                                    std::int32_t fmt_size, std::int32_t unit) {
-    DFTU_FLAT_OPERAND(in, flat_in,
-                      dftu_series_dt_format(flat_in, fmt, fmt_size, unit));
+    const dftracer::utils::dataframe::EntryName entry_name("dt_format");
+    DFTU_FLAT_OPERAND(v, flat_v,
+                      dftu_series_dt_format(flat_v, fmt, fmt_size, unit));
 
     using namespace dftracer::utils;
     using namespace dftracer::utils::dataframe;
-    if (!in || fmt_size < 0 || (fmt_size > 0 && !fmt)) return nullptr;
+    if (!v || fmt_size < 0 || (fmt_size > 0 && !fmt)) return nullptr;
     if (unit < DFTU_TIME_UNIT_SECOND || unit > DFTU_TIME_UNIT_NANO)
         return nullptr;
     const dftracer::utils::dstd::StringView f(
         fmt ? fmt : "", static_cast<std::size_t>(fmt_size));
     if (!common::invalid_time_format(f).empty()) return nullptr;
-    dftu_series* v = dftu_series_materialize(in);
-    if (!v) return nullptr;
     TimeUnit u = TimeUnit::Micro;
     bool days = false;
-    if (!resolve_unit(v, static_cast<TimeUnit>(unit), &u, &days)) {
-        dftu_series_free(v);
+    if (!resolve_unit(v, static_cast<TimeUnit>(unit), &u, &days))
         return nullptr;
-    }
     const std::int64_t ns_per_unit =
         days ? common::NS_PER_DAY : common::NS_PER_SECOND / unit_per_second(u);
     const tz::Zone* zone = nullptr;
-    if (!tz::column_zone(*v, &zone)) {
-        dftu_series_free(v);
-        return nullptr;
-    }
-    dstd::Vector<std::int32_t> offsets;
-    offsets.reserve(static_cast<std::size_t>(v->length) + 1);
-    offsets.push_back(0);
-    dstd::String text;
+    if (!tz::column_zone(*v, &zone)) return nullptr;
+    constexpr std::size_t TYPICAL_BYTES = 20;
+    const auto rows = static_cast<std::size_t>(v->length);
+    GrowingText out(rows, rows * TYPICAL_BYTES);
     dstd::Optional<tz::OffsetCursor> cursor;
     if (zone) cursor.emplace(*zone, unit_per_second(u));
     for (std::int64_t i = 0; i < v->length; ++i) {
         const bool valid = !v->validity.block() ||
                            ((v->validity.data()[i >> 3] >> (i & 7)) & 1);
         if (valid && zone) {
-            if (!format_zoned(text, *v, i, *zone, *cursor, ns_per_unit, f)) {
-                dftu_series_free(v);
+            if (!format_zoned(out, *v, i, *zone, *cursor, ns_per_unit, f))
                 return nullptr;
-            }
         } else if (valid) {
             common::format_time(
-                text, common::civil_time(value_at(*v, i, days), ns_per_unit),
-                f);
+                out, common::civil_time(value_at(*v, i, days), ns_per_unit), f);
         }
-        if (text.size() > static_cast<std::size_t>(
-                              std::numeric_limits<std::int32_t>::max())) {
-            dftu_series_free(v);
-            return nullptr;
-        }
-        offsets.push_back(static_cast<std::int32_t>(text.size()));
+        if (!(valid ? out.end_row() : out.add_null())) return nullptr;
     }
-    dftu_series* out = dftu_series_new_string(
-        DFTU_TYPE_STRING, offsets.data(), text.data(), v->length,
-        v->validity.block() ? v->validity.data() : nullptr);
-    dftu_series_free(v);
-    return out;
+    return std::move(out).finish().release();
 }
 
-dftu_series* dftu_series_dt_round(const dftu_series* in, std::int64_t every,
+dftu_series* dftu_series_dt_round(const dftu_series* v, std::int64_t every,
                                   std::int32_t mode) {
-    DFTU_FLAT_OPERAND(in, flat_in, dftu_series_dt_round(flat_in, every, mode));
+    const dftracer::utils::dataframe::EntryName entry_name("dt_round");
+    DFTU_FLAT_OPERAND(v, flat_v, dftu_series_dt_round(flat_v, every, mode));
 
     using namespace dftracer::utils;
     using namespace dftracer::utils::dataframe;
-    if (!in || every <= 0 || mode < DFTU_DT_FLOOR || mode > DFTU_DT_ROUND)
+    if (!v || every <= 0 || mode < DFTU_DT_FLOOR || mode > DFTU_DT_ROUND)
         return nullptr;
-    dftu_series* v = dftu_series_materialize(in);
-    if (!v) return nullptr;
     TimeUnit u = TimeUnit::Micro;
     bool days = false;
-    if (!resolve_unit(v, TimeUnit::Micro, &u, &days) || days) {
-        dftu_series_free(v);
-        return nullptr;
-    }
+    if (!resolve_unit(v, TimeUnit::Micro, &u, &days) || days) return nullptr;
     const tz::Zone* zone = nullptr;
-    if (!tz::column_zone(*v, &zone)) {
-        dftu_series_free(v);
-        return nullptr;
-    }
-    auto* out =
-        new_flat_like(*v, v->type, buffer_bytes(TypeId::Int64, v->length));
+    if (!tz::column_zone(*v, &zone)) return nullptr;
+    Series made{
+        new_flat_like(*v, v->type, buffer_bytes(TypeId::Int64, v->length))};
+    if (!made.valid()) return nullptr;
+    dftu_series* const out = made.handle();
     adopt_type_from(*out, *v);
     const auto* pi = reinterpret_cast<const std::int64_t*>(v->data.data());
     auto* po = reinterpret_cast<std::int64_t*>(writable(out->data));
@@ -494,15 +488,12 @@ dftu_series* dftu_series_dt_round(const dftu_series* in, std::int64_t every,
     };
     if (!zone) {
         for (std::int64_t i = 0; i < v->length; ++i) po[i] = round_tick(pi[i]);
-        dftu_series_free(v);
-        return out;
+        return made.release();
     }
     // A zone: round the wall times, then map them back to UTC. A wall time
     // that happens twice or never is an error, as pandas.
-    dstd::Vector<std::int64_t> wall;
-    dstd::Vector<std::int64_t> rows;
-    wall.reserve(static_cast<std::size_t>(v->length));
-    rows.reserve(static_cast<std::size_t>(v->length));
+    auto times = or_empty(WallTimes::try_make(v->length));
+    if (times.row.data() == nullptr) return nullptr;
     tz::OffsetCursor cursor(*zone, unit_per_second(u));
     for (std::int64_t i = 0; i < v->length; ++i) {
         po[i] = 0;
@@ -510,51 +501,37 @@ dftu_series* dftu_series_dt_round(const dftu_series* in, std::int64_t every,
         std::int64_t local = 0;
         if (!cursor.local(pi[i], &local)) {
             out_of_range();
-            dftu_series_free(v);
-            dftu_series_free(out);
             return nullptr;
         }
-        wall.push_back(round_tick(local));
-        rows.push_back(i);
+        times.add(i, round_tick(local));
     }
-    dstd::Vector<std::int64_t> utc(wall.size());
-    dstd::Vector<std::uint8_t> ok(wall.size());
-    const auto done =
-        zone->to_utc(dstd::Span<const std::int64_t>(wall.data(), wall.size()),
-                     u, {}, dstd::Span<std::int64_t>(utc.data(), utc.size()),
-                     dstd::Span<std::uint8_t>(ok.data(), ok.size()));
-    if (!done) {
-        tz::record_failure(done.error());
-        dftu_series_free(v);
-        dftu_series_free(out);
-        return nullptr;
-    }
-    for (std::size_t k = 0; k < rows.size(); ++k) po[rows[k]] = utc[k];
-    dftu_series_free(v);
-    return out;
+    if (!times.resolve(*zone, u, {})) return nullptr;
+    for (std::size_t k = 0; k < times.count; ++k)
+        po[times.row[k]] = times.utc[k];
+    return made.release();
 }
 
-dftu_series* dftu_series_dt_as_unit(const dftu_series* in, std::int32_t unit,
+dftu_series* dftu_series_dt_as_unit(const dftu_series* v, std::int32_t unit,
                                     std::int32_t mode) {
-    DFTU_FLAT_OPERAND(in, flat_in, dftu_series_dt_as_unit(flat_in, unit, mode));
+    const dftracer::utils::dataframe::EntryName entry_name("dt_as_unit");
+    DFTU_FLAT_OPERAND(v, flat_v, dftu_series_dt_as_unit(flat_v, unit, mode));
 
     using namespace dftracer::utils;
     using namespace dftracer::utils::dataframe;
-    if (!in ||
-        (in->type != TypeId::Timestamp && in->type != TypeId::Duration) ||
+    if (!v || (v->type != TypeId::Timestamp && v->type != TypeId::Duration) ||
         unit < DFTU_TIME_UNIT_SECOND || unit > DFTU_TIME_UNIT_NANO ||
         mode < DFTU_DT_UNIT_FLOOR || mode > DFTU_DT_UNIT_POLARS)
         return nullptr;
-    dftu_series* v = dftu_series_materialize(in);
-    if (!v) return nullptr;
     const bool truncate =
         mode == DFTU_DT_UNIT_POLARS && v->type == TypeId::Duration;
     const TimeUnit from = v->time_unit();
     const TimeUnit to = static_cast<TimeUnit>(unit);
     const std::int64_t per_from = unit_per_second(from);
     const std::int64_t per_to = unit_per_second(to);
-    auto* out =
-        new_flat_like(*v, v->type, buffer_bytes(TypeId::Int64, v->length));
+    Series made{
+        new_flat_like(*v, v->type, buffer_bytes(TypeId::Int64, v->length))};
+    if (!made.valid()) return nullptr;
+    dftu_series* const out = made.handle();
     adopt_type_from(*out, *v);
     out->set_time_unit(to);
     const auto* pi = reinterpret_cast<const std::int64_t*>(v->data.data());
@@ -573,37 +550,30 @@ dftu_series* dftu_series_dt_as_unit(const dftu_series* in, std::int32_t unit,
         r = pi[i] * ratio;
         return true;
     });
-    if (!filled) {
-        dftu_series_free(v);
-        dftu_series_free(out);
-        return nullptr;
-    }
-    dftu_series_free(v);
-    return out;
+    if (!filled) return nullptr;
+    return made.release();
 }
 
-dftu_series* dftu_series_dt_date(const dftu_series* in) {
-    DFTU_FLAT_OPERAND(in, flat_in, dftu_series_dt_date(flat_in));
+dftu_series* dftu_series_dt_date(const dftu_series* v) {
+    const dftracer::utils::dataframe::EntryName entry_name("dt_date");
+    DFTU_FLAT_OPERAND(v, flat_v, dftu_series_dt_date(flat_v));
 
     using namespace dftracer::utils;
     using namespace dftracer::utils::dataframe;
-    if (!in || (in->type != TypeId::Timestamp && in->type != TypeId::Date64))
+    if (!v || (v->type != TypeId::Timestamp && v->type != TypeId::Date64))
         return nullptr;
-    dftu_series* v = dftu_series_materialize(in);
-    if (!v) return nullptr;
     const tz::Zone* zone = nullptr;
-    if (!tz::column_zone(*v, &zone)) {
-        dftu_series_free(v);
-        return nullptr;
-    }
+    if (!tz::column_zone(*v, &zone)) return nullptr;
     const std::int64_t per_day =
         unit_per_second(v->type == TypeId::Date64 ? TimeUnit::Milli
                                                   : v->time_unit()) *
         86400;
     dstd::Optional<tz::OffsetCursor> cursor;
     if (zone) cursor.emplace(*zone, per_day / 86400);
-    auto* out = new_flat_like(*v, TypeId::Date32,
-                              buffer_bytes(TypeId::Date32, v->length));
+    Series made{new_flat_like(*v, TypeId::Date32,
+                              buffer_bytes(TypeId::Date32, v->length))};
+    if (!made.valid()) return nullptr;
+    dftu_series* const out = made.handle();
     const auto* pi = reinterpret_cast<const std::int64_t*>(v->data.data());
     auto* po = reinterpret_cast<std::int32_t*>(writable(out->data));
     const bool filled = fill_rows(*v, po, [&](std::int64_t i, std::int32_t& r) {
@@ -620,28 +590,19 @@ dftu_series* dftu_series_dt_date(const dftu_series* in) {
         r = static_cast<std::int32_t>(day);
         return true;
     });
-    if (!filled) {
-        dftu_series_free(v);
-        dftu_series_free(out);
-        return nullptr;
-    }
-    dftu_series_free(v);
-    return out;
+    if (!filled) return nullptr;
+    return made.release();
 }
 
-dftu_series* dftu_series_dt_time(const dftu_series* in) {
-    DFTU_FLAT_OPERAND(in, flat_in, dftu_series_dt_time(flat_in));
+dftu_series* dftu_series_dt_time(const dftu_series* v) {
+    const dftracer::utils::dataframe::EntryName entry_name("dt_time");
+    DFTU_FLAT_OPERAND(v, flat_v, dftu_series_dt_time(flat_v));
 
     using namespace dftracer::utils;
     using namespace dftracer::utils::dataframe;
-    if (!in || in->type != TypeId::Timestamp) return nullptr;
-    dftu_series* v = dftu_series_materialize(in);
-    if (!v) return nullptr;
+    if (!v || v->type != TypeId::Timestamp) return nullptr;
     const tz::Zone* zone = nullptr;
-    if (!tz::column_zone(*v, &zone)) {
-        dftu_series_free(v);
-        return nullptr;
-    }
+    if (!tz::column_zone(*v, &zone)) return nullptr;
     const TimeUnit unit = v->time_unit();
     const std::int64_t per_day = unit_per_second(unit) * 86400;
     dstd::Optional<tz::OffsetCursor> cursor;
@@ -656,7 +617,9 @@ dftu_series* dftu_series_dt_time(const dftu_series* in) {
     };
     const bool narrow = unit == TimeUnit::Second || unit == TimeUnit::Milli;
     const TypeId type = narrow ? TypeId::Time32 : TypeId::Time64;
-    auto* out = new_flat_like(*v, type, buffer_bytes(type, v->length));
+    Series made{new_flat_like(*v, type, buffer_bytes(type, v->length))};
+    if (!made.valid()) return nullptr;
+    dftu_series* const out = made.handle();
     out->set_time_unit(unit);
     const auto* pi = reinterpret_cast<const std::int64_t*>(v->data.data());
     const bool has_nulls = static_cast<bool>(v->validity.block());
@@ -672,17 +635,16 @@ dftu_series* dftu_series_dt_time(const dftu_series* in) {
         for (std::int64_t i = 0; i < v->length; ++i)
             po[i] = valid_at(i) ? of_day(pi[i]) : 0;
     }
-    dftu_series_free(v);
     if (overflow) {
         out_of_range();
-        dftu_series_free(out);
         return nullptr;
     }
-    return out;
+    return made.release();
 }
 
 dftu_series* dftu_series_with_timezone(const dftu_series* v, const char* name,
                                        std::int32_t name_size) {
+    const dftracer::utils::dataframe::EntryName entry_name("with_timezone");
     DFTU_FLAT_OPERAND(v, flat_v,
                       dftu_series_with_timezone(flat_v, name, name_size));
 
@@ -710,6 +672,7 @@ dftu_series* dftu_series_tz_localize(const dftu_series* v, const char* name,
                                      std::int32_t ambiguous,
                                      std::int32_t nonexistent,
                                      std::int64_t shift) {
+    const dftracer::utils::dataframe::EntryName entry_name("tz_localize");
     DFTU_FLAT_OPERAND(v, flat_v,
                       dftu_series_tz_localize(flat_v, name, name_size,
                                               ambiguous, nonexistent, shift));
@@ -738,10 +701,12 @@ dftu_series* dftu_series_tz_localize(const dftu_series* v, const char* name,
                                "already has a timezone");
             return nullptr;
         }
-        auto* out = new dftu_series(*v);
+        Series made{new dftu_series(*v)};
+        dftu_series* const out = made.handle();
         out->set_timezone(dstd::StringView());
-        if (!from) return out;
-        out->data = new_buffer(buffer_bytes(TypeId::Int64, n));
+        if (!from) return made.release();
+        out->data = or_empty(try_make_buffer(buffer_bytes(TypeId::Int64, n)));
+        if (!out->data.block()) return nullptr;
         auto* po = reinterpret_cast<std::int64_t*>(writable(out->data));
         tz::OffsetCursor cursor(*from, unit_per_second(unit));
         for (std::int64_t i = 0; i < n; ++i) {
@@ -749,11 +714,10 @@ dftu_series* dftu_series_tz_localize(const dftu_series* v, const char* name,
             if (!valid_row(*v, i)) continue;
             if (!cursor.local(pi[i], &po[i])) {
                 out_of_range();
-                dftu_series_free(out);
                 return nullptr;
             }
         }
-        return out;
+        return made.release();
     }
     if (zone_name.empty()) return new dftu_series(*v);
     auto found = tz::zone(zone_name);
@@ -774,59 +738,48 @@ dftu_series* dftu_series_tz_localize(const dftu_series* v, const char* name,
     options.nonexistent = static_cast<tz::Nonexistent>(nonexistent);
     options.shift = shift;
 
-    dstd::Vector<std::int64_t> wall;
-    dstd::Vector<std::int64_t> rows;
-    wall.reserve(static_cast<std::size_t>(n));
-    rows.reserve(static_cast<std::size_t>(n));
-    for (std::int64_t i = 0; i < n; ++i) {
-        if (!valid_row(*v, i)) continue;
-        wall.push_back(pi[i]);
-        rows.push_back(i);
-    }
-    dstd::Vector<std::int64_t> utc(wall.size());
-    dstd::Vector<std::uint8_t> ok(wall.size());
-    const auto done = zone->to_utc(
-        dstd::Span<const std::int64_t>(wall.data(), wall.size()), unit, options,
-        dstd::Span<std::int64_t>(utc.data(), utc.size()),
-        dstd::Span<std::uint8_t>(ok.data(), ok.size()));
-    if (!done) {
-        tz::record_failure(done.error());
-        return nullptr;
-    }
-    auto* out = new dftu_series(*v);
+    auto times = or_empty(WallTimes::try_make(n));
+    if (times.row.data() == nullptr) return nullptr;
+    for (std::int64_t i = 0; i < n; ++i)
+        if (valid_row(*v, i)) times.add(i, pi[i]);
+    if (!times.resolve(*zone, unit, options)) return nullptr;
+    Series made{new dftu_series(*v)};
+    dftu_series* const out = made.handle();
     out->set_timezone(zone_name);
-    out->data = new_buffer(buffer_bytes(TypeId::Int64, n));
+    out->data = or_empty(try_make_buffer(buffer_bytes(TypeId::Int64, n)));
+    if (!out->data.block()) return nullptr;
     auto* po = reinterpret_cast<std::int64_t*>(writable(out->data));
     std::memset(po, 0, static_cast<std::size_t>(n) * sizeof(std::int64_t));
-    std::int64_t nulls = v->null_count;
     bool new_nulls = false;
-    for (std::size_t k = 0; k < rows.size(); ++k) {
-        po[rows[k]] = utc[k];
-        if (!ok[k]) new_nulls = true;
+    for (std::size_t k = 0; k < times.count; ++k) {
+        po[times.row[k]] = times.utc[k];
+        if (!times.ok[k]) new_nulls = true;
     }
     if (new_nulls) {
-        out->validity = new_buffer(buffer_bytes(TypeId::Bool, n));
+        out->validity =
+            or_empty(try_make_buffer(buffer_bytes(TypeId::Bool, n)));
+        if (!out->validity.block()) return nullptr;
         if (v->validity.block())
             std::memcpy(writable(out->validity), v->validity.data(),
                         out->validity.size());
         else
             std::memset(writable(out->validity), 0xff, out->validity.size());
         std::uint8_t* bits = writable(out->validity);
-        for (std::size_t k = 0; k < rows.size(); ++k) {
-            if (ok[k]) continue;
-            bits[rows[k] >> 3] &=
-                static_cast<std::uint8_t>(~(1u << (rows[k] & 7)));
-            ++nulls;
+        for (std::size_t k = 0; k < times.count; ++k) {
+            if (times.ok[k]) continue;
+            const std::int64_t i = times.row[k];
+            bits[i >> 3] &= static_cast<std::uint8_t>(~(1u << (i & 7)));
+            ++out->null_count;
         }
-        out->null_count = nulls;
     }
-    return out;
+    return made.release();
 }
 
 dftu_series* dftu_series_tz_localize_opts(const dftu_series* v,
                                           const char* name,
                                           std::int32_t name_size,
                                           std::int64_t options) {
+    const dftracer::utils::dataframe::EntryName entry_name("tz_localize_opts");
     DFTU_FLAT_OPERAND(
         v, flat_v,
         dftu_series_tz_localize_opts(flat_v, name, name_size, options));

@@ -84,7 +84,7 @@ struct Fed {
         return {};
     }
     dstd::Result<void> give(const DataFrame& rows) {
-        if (op->take(lazy_internal::morsel_of(rows.share()))) return {};
+        if (op->take(flat_morsel(rows.share()))) return {};
         return fold();
     }
     // All rows of `in`, `morsel` at a time.
@@ -474,7 +474,7 @@ TEST_CASE("windows ascend across the slices of a result") {
     for (const bool on_disk : {false, true}) {
         CAPTURE(on_disk);
         auto op = group_op(in, sums(), 16 * MIB, ops::KeyRange{1, 1});
-        const Morsel m = lazy_internal::morsel_of(in.share());
+        const Morsel m = flat_morsel(in.share());
         const std::int64_t at = 0;
         ok(fold_rows(*op, {&m, 1}, {&at, 1}));
         if (on_disk) static_cast<void>(ok(op->spill()));
@@ -818,7 +818,7 @@ TEST_CASE("rows of windows that are there cost no new window") {
     auto op = group_op(in, sums(), MIB / 2, ops::KeyRange{1, 1});
     const Counts before;
     for (std::int64_t at = 0; at < ROWS; at += ROWS / 8) {
-        const Morsel m = lazy_internal::morsel_of(in.slice(at, ROWS / 8));
+        const Morsel m = flat_morsel(in.slice(at, ROWS / 8));
         ok(fold_rows(*op, {&m, 1}, {&at, 1}));
     }
     CHECK(before.since().folds == 8);
@@ -838,7 +838,7 @@ TEST_CASE("few windows far apart ask for the table that finds them") {
         test_types::frame({"k", "v"}, Series::flat_i64(k.data(), ROWS),
                           Series::flat_i64(k.data(), ROWS));
     auto op = group_op(in, sums(), 64 * MIB, ops::KeyRange{STEP, STEP});
-    const Morsel m = lazy_internal::morsel_of(in.share());
+    const Morsel m = flat_morsel(in.share());
     const std::size_t need = op->need({&m, 1});
     const std::int64_t at = 0;
     ok(fold_rows(*op, {&m, 1}, {&at, 1}));
@@ -858,8 +858,8 @@ TEST_CASE("the price of rows that are cut reads their own keys") {
         test_types::frame({"k", "v"}, Series::flat_i64(k.data(), 2 * HALF),
                           Series::flat_i64(k.data(), 2 * HALF));
     const auto op = group_op(in, sums(), 64 * MIB, ops::KeyRange{1, 1});
-    const Morsel part = lazy_internal::morsel_of(in.slice(HALF / 2, HALF / 2));
-    Morsel whole = lazy_internal::morsel_of(in.share());
+    const Morsel part = flat_morsel(in.slice(HALF / 2, HALF / 2));
+    Morsel whole = flat_morsel(in.share());
     whole.rows = HALF / 2;
     const std::size_t one = op->need({&part, 1});
     CHECK(op->need({&part, 1}, HALF / 2) == one);
@@ -880,7 +880,7 @@ TEST_CASE("windows of rows that are cut find their own keys") {
     const SpillDir dir;
     auto op = group_op(in, aggs, MIB / 2, ops::KeyRange{1, 1});
     const Counts before;
-    const Morsel m = lazy_internal::morsel_of(in.share());
+    const Morsel m = flat_morsel(in.share());
     const std::int64_t at = 0;
     ok(fold_rows(*op, {&m, 1}, {&at, 1}));
     CHECK(before.since().splits > 0);
@@ -1039,7 +1039,7 @@ TEST_CASE("the rows in hand of a filter are the ones it keeps") {
     CHECK(run.op->take(std::move(kept)));
     CHECK(run.op->row_bytes() < 4096);
     // Its own rows count whole.
-    static_cast<void>(run.op->take(lazy_internal::morsel_of(all.share())));
+    static_cast<void>(run.op->take(flat_morsel(all.share())));
     CHECK(run.op->row_bytes() > static_cast<std::uint64_t>(ROWS) * 16);
 }
 
@@ -1109,7 +1109,7 @@ TEST_CASE("another query that asks first finds a write with a short promise") {
     const Counts before;
     static_cast<void>(other.ask(56 * MIB, 56 * MIB));
     // The request ends the batch.
-    CHECK_FALSE(run.op->take(lazy_internal::morsel_of(in.slice(0, 1))));
+    CHECK_FALSE(run.op->take(flat_morsel(in.slice(0, 1))));
     ok(run.fold());
     CHECK(before.since().written == 1);
     CHECK(run.op->held_bytes() < held / 4);
@@ -2598,7 +2598,7 @@ void check_batch_price(ops::GroupByOp& op, dstd::Span<const DataFrame> parts,
     dstd::Vector<Morsel> batch;
     dstd::Vector<std::int64_t> row_base;
     for (const DataFrame& part : parts) {
-        batch.push_back(lazy_internal::morsel_of(part.share()));
+        batch.push_back(flat_morsel(part.share()));
         row_base.push_back(0);
     }
     const std::uint64_t before = op.held_bytes();

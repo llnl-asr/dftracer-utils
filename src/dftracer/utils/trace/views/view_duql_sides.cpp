@@ -6,7 +6,9 @@
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/frame_native.h>
 #include <dftracer/utils/dataframe/internal/lazy_plan.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/lazy/common.h>
+#include <dftracer/utils/dataframe/query/keyed_rows.h>
 #include <dftracer/utils/dstd/algorithm.h>
 #include <dftracer/utils/dstd/hash/splitmix64.h>
 #include <dftracer/utils/dstd/string_intern.h>
@@ -88,10 +90,12 @@ dstd::Optional<dataframe::DataFrame> cached_rows(const CacheKey& key) {
     if (!bytes || !*bytes) return dstd::nullopt;
     auto cached = dataframe::frame_from_native(**bytes);
     if (!cached) return dstd::nullopt;
-    return dataframe::query::flat_frame(std::move(*cached));
+    auto flat = dataframe::query::flat_frame(std::move(*cached));
+    if (!flat) return dstd::nullopt;
+    return std::move(*flat);
 }
 
-dstd::Result<dstd::String> native_bytes(
+dstd::Result<dstd::RawBuffer<char>> native_bytes(
     dstd::Span<const dataframe::DataFrame> parts) {
     if (parts.size() == 1) return dataframe::frame_to_native(parts.front());
     dstd::Vector<const dataframe::DataFrame*> ptrs;
@@ -110,7 +114,9 @@ void persist(const CacheKey& key,
     if (!db) return;
     const auto bytes = native_bytes(parts);
     if (!bytes) return;
-    trace::index::cache::persist_lookup(*db, key.sig, *bytes).discard();
+    trace::index::cache::persist_lookup(*db, key.sig,
+                                        {bytes->data(), bytes->size()})
+        .discard();
 }
 
 // The frame in `slot`, computed once under `mu`.
@@ -195,6 +201,26 @@ dstd::Result<Pushdown> Sides::prepare(const duql::Pipeline& p) {
     return key_sets(p);
 }
 
+// The rows of the FLAT frame `f` whose key over all columns is not in `seen`,
+// which gets it.
+static dstd::Result<dataframe::RowVector> unseen_rows(
+    const dataframe::DataFrame& f, dataframe::lazy_internal::HashArena& seen) {
+    dstd::Vector<const dataframe::Series*> columns;
+    for (const dataframe::Series& c : f.columns) columns.push_back(&c);
+    dataframe::RowVector out;
+    dstd::String key;
+    for (std::int64_t r = 0; r < f.num_rows(); ++r) {
+        DFTRACER_UTILS_TRY(const bool has_key,
+                           dataframe::query::set_row_key(key, columns, r));
+        if (!has_key) continue;
+        const std::int32_t id =
+            seen.insert(dftracer::utils::dstd::hash::xxh3_64(key), key);
+        if (id == seen.REFUSED) return dstd::no_memory(key.size());
+        if (id == seen.NEW) DFTRACER_UTILS_TRY_VOID(out.try_push_back(r));
+    }
+    return out;
+}
+
 dstd::Result<dstd::SharedPtr<const dataframe::DataFrame>> Sides::distinct(
     std::size_t i) {
     const dstd::String& name = dstd::String(program.sides[i].name);
@@ -208,7 +234,7 @@ dstd::Result<dstd::SharedPtr<const dataframe::DataFrame>> Sides::distinct(
     }
     const std::uint64_t budget = dftracer::utils::memory::resolve_spill_budget(
         views[i]->memory_budget_bytes());
-    dftracer::utils::dstd::StringViewSet seen;
+    dataframe::lazy_internal::HashArena seen;
     dstd::Vector<dataframe::DataFrame> parts;
     std::uint64_t bytes = 0;
     const dataframe::LazyFrame plan = views[i]->lazy();
@@ -216,31 +242,25 @@ dstd::Result<dstd::SharedPtr<const dataframe::DataFrame>> Sides::distinct(
         coro::named("duql_key_set", [&]() -> coro::CoroTask<Status> {
             auto gen =
                 dataframe::lazy_internal::stream_unordered(plan, 0, false);
-            dstd::String row_key;
             for (;;) {
                 auto f = co_await gen.next();
                 if (!f) break;
                 if (!*f) co_return f->error();
-                dataframe::DataFrame part =
-                    dataframe::query::flat_frame(std::move(**f));
-                dstd::Vector<std::int64_t> take;
-                for (std::int64_t r = 0; r < part.num_rows(); ++r) {
-                    row_key.clear();
-                    bool keyed = true;
-                    for (const auto& c : part.columns)
-                        keyed = keyed && dataframe::query::append_cell_key(
-                                             row_key, c, r);
-                    if (!keyed || !seen.insert(row_key).second) continue;
-                    take.push_back(r);
-                    bytes += row_key.size() + sizeof(dstd::String);
-                }
-                if (take.empty()) continue;
+                auto flat = dataframe::query::flat_frame(std::move(**f));
+                if (!flat) co_return flat.error();
+                const dataframe::DataFrame& part = *flat;
+                const auto take = unseen_rows(part, seen);
+                if (!take) co_return take.error();
+                if (take->empty()) continue;
+                auto taken = dataframe::try_take_all(
+                    part.columns, take->data(),
+                    static_cast<std::int64_t>(take->size()));
+                if (!taken) co_return taken.error();
                 dataframe::DataFrame kept;
                 kept.names = part.names;
-                for (const auto& c : part.columns)
-                    kept.columns.push_back(c.take(take));
+                kept.columns = std::move(*taken);
                 bytes += dataframe::query::frame_bytes(kept);
-                if (bytes > budget)
+                if (bytes + seen.bytes() > budget)
                     co_return refuse<
                         "'{}' holds more distinct rows than the memory "
                         "budget ({} bytes); a top-level 'in' reads them into "
@@ -266,7 +286,8 @@ dstd::Result<dstd::SharedPtr<const dataframe::DataFrame>> Sides::distinct(
     if (key) persist(*key, parts);
     dstd::Vector<const dataframe::DataFrame*> ptrs;
     for (const auto& part : parts) ptrs.push_back(&part);
-    auto all = dataframe::concat(ptrs, dataframe::ConcatHow::Diagonal);
+    auto all =
+        dataframe::try_concat("lookup", ptrs, dataframe::ConcatHow::Diagonal);
     if (!all) return all.error();
     return dstd::make_shared<const dataframe::DataFrame>(std::move(*all));
 }
@@ -283,8 +304,8 @@ dstd::Result<dstd::SharedPtr<const dataframe::DataFrame>> Sides::run(
                     name, static_cast<std::uint64_t>(f->num_rows()));
                 !ok)
                 return ok.error();
-            dataframe::DataFrame flat =
-                dataframe::query::flat_frame(std::move(*f));
+            DFTRACER_UTILS_TRY(dataframe::DataFrame flat,
+                               dataframe::query::flat_frame(std::move(*f)));
             if (auto ok =
                     caps.check_bytes(name, dataframe::query::frame_bytes(flat));
                 !ok)
@@ -305,7 +326,7 @@ dstd::Result<dstd::SharedPtr<const dataframe::DataFrame>> Sides::run(
             caps.check_rows(name, static_cast<std::uint64_t>(f.num_rows()));
         !ok)
         return ok.error();
-    f = dataframe::query::flat_frame(std::move(f));
+    DFTRACER_UTILS_TRY(f, dataframe::query::flat_frame(std::move(f)));
     if (auto ok = caps.check_bytes(name, dataframe::query::frame_bytes(f)); !ok)
         return ok.error();
     if (keys[i]) {
@@ -459,7 +480,8 @@ dstd::SharedPtr<const dataframe::detail::Tap> side_tap(
             dataframe::DataFrame part;
             part.names = f.names;
             for (const auto& c : f.columns) part.columns.push_back(c.share());
-            part = dataframe::query::flat_frame(std::move(part));
+            DFTRACER_UTILS_TRY(part,
+                               dataframe::query::flat_frame(std::move(part)));
             state->bytes += dataframe::query::frame_bytes(part);
             if (caps.over(state->rows, state->bytes)) {
                 state->over = true;

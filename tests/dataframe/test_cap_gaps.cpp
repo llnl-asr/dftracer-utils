@@ -588,7 +588,7 @@ TEST_CASE("a fold reads a dictionary of decimals as their values") {
     const dstd::Vector<const Series*> keys{&k};
     const dstd::Vector<const Series*> values{&dict};
     REQUIRE(agg_accumulate(*st, keys, values).has_value());
-    const DataFrame out = agg_finalize(*st, "k");
+    const DataFrame out = dftu_utils_test::ok(agg_finalize(*st, "k"));
     REQUIRE(out.num_rows() == 10);
     const Series key = out.column("k").materialize();
     const Series sum = out.column("s").materialize();
@@ -628,7 +628,7 @@ TEST_CASE("a chunk fold of a decimal value admits its float copy") {
                           {"k"}, {GroupAgg{Agg::Sum, "d", "s"}}, {}, {}, N))
                       .get();
         if (!st) return st.error();
-        return agg_finalize(**st, "k");
+        return dftu_utils_test::ok(agg_finalize(**st, "k"));
     };
     const auto [refused, folded] =
         sweep(fold, std::size_t{2} << 20, std::size_t{2} << 20,
@@ -1170,7 +1170,7 @@ TEST_CASE("a lazy take that repeats a long list row asks room for each copy") {
     auto run = [&] {
         dstd::Vector<std::int64_t> idx(static_cast<std::size_t>(REPEATS), 0);
         idx.push_back(1);
-        const LazyFrame plan = frame.lazy().take(std::move(idx));
+        const LazyFrame plan = frame.lazy().take(idx);
         auto out = default_runtime().submit(plan.collect(N)).get();
         if (out) {
             ++results;
@@ -1233,7 +1233,7 @@ TEST_CASE("a lazy take of a list over a constant chunk asks room for it") {
         dstd::Vector<std::int64_t> idx(static_cast<std::size_t>(REPEATS));
         for (std::size_t i = 0; i < idx.size(); ++i)
             idx[i] = i % 2 == 0 ? 0 : N - 1;
-        const LazyFrame plan = frame.lazy().take(std::move(idx));
+        const LazyFrame plan = frame.lazy().take(idx);
         auto out = default_runtime().submit(plan.collect(REPEATS)).get();
         if (out) {
             ++results;
@@ -1365,15 +1365,15 @@ TEST_CASE("a slice asks room for the bitmaps it copies") {
     bools.rows = N;
     bools.columns.push_back(
         Series::flat(TypeId::Bool, bits.data(), N, nullptr));
-    CHECK(lazy_internal::slice_copy_bytes(bools, LEN) == BITMAP);
+    CHECK(*lazy_internal::slice_copy_bytes(bools, LEN) == BITMAP);
     Morsel nulls;
     nulls.rows = N;
     nulls.columns.push_back(Series::flat_i64(v.data(), N, bits.data()));
-    CHECK(lazy_internal::slice_copy_bytes(nulls, LEN) == BITMAP);
+    CHECK(*lazy_internal::slice_copy_bytes(nulls, LEN) == BITMAP);
     Morsel plain;
     plain.rows = N;
     plain.columns.push_back(Series::flat_i64(v.data(), N));
-    CHECK(lazy_internal::slice_copy_bytes(plain, LEN) == 0);
+    CHECK(*lazy_internal::slice_copy_bytes(plain, LEN) == 0);
     // A text view stays shared, but its null bitmap is copied too.
     const dstd::String word = "word";
     dstd::Vector<std::uint8_t> views(static_cast<std::size_t>(N) * 16);
@@ -1387,7 +1387,7 @@ TEST_CASE("a slice asks room for the bitmaps it copies") {
         static_cast<dftu_dtype>(TypeId::String), views.data(), N, bits.data(),
         bufs, sizes, 1, nullptr, nullptr)});
     REQUIRE(text.columns[0].encoding() == Encoding::View);
-    CHECK(lazy_internal::slice_copy_bytes(text, LEN) == BITMAP);
+    CHECK(*lazy_internal::slice_copy_bytes(text, LEN) == BITMAP);
 }
 
 TEST_CASE("an in-memory slice counts each chunk and label level it repacks") {
@@ -1572,7 +1572,8 @@ TEST_CASE("a join of lists of text views and of flat text keeps the text") {
 
 TEST_CASE(
     "a spill writer admits the child indexes of every constant list row") {
-    constexpr std::int64_t ROWS = 4096;
+    // An index of 8 bytes for each child value is all of the room.
+    constexpr std::int64_t ROWS = 8192;
     constexpr std::int32_t WIDTH = 256;
     const dstd::Vector<std::uint8_t> bits(WIDTH / 8, 0x55);
     const dstd::Vector<std::int32_t> offsets{0, WIDTH};
@@ -1876,7 +1877,10 @@ TEST_CASE("a spill writer writes plain bytes when the default cap is full") {
     CHECK(writer->bytes() - before > writer->max_raw_bytes());
 }
 
-TEST_CASE("a compressed read goes on when the default cap is full") {
+#if DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("a compressed read goes on with no room for the decompressor") {
+    // Each heap asks the limit for a block this large. A smaller one can take
+    // room that its thread has already.
     constexpr std::int64_t ROWS = 8192;
     const dstd::Vector<std::int64_t> ones(static_cast<std::size_t>(ROWS), 1);
     dstd::Vector<Series> columns;
@@ -1887,22 +1891,48 @@ TEST_CASE("a compressed read goes on when the default cap is full") {
         return spill::Writer::create();
     }();
     REQUIRE(writer);
-    for (int k = 0; k < 2; ++k) REQUIRE(writer->write(columns, ROWS));
+    for (int k = 0; k < 3; ++k) REQUIRE(writer->write(columns, ROWS));
     REQUIRE(writer->max_compressed_bytes() > 0);
     REQUIRE(writer->close());
     auto reader = spill::Reader::open(writer->file());
     REQUIRE(reader);
-    REQUIRE(dftu_utils_test::run_here((*reader)->next(0)));
-    {
-        // The raw buffer is there. Only the room that the heap keeps back for
-        // requests it cannot refuse is left.
-        const DefaultCapGuard cap(cap_for(heap_base()));
+    const auto read_next = [&] {
         const auto read = dftu_utils_test::run_here((*reader)->next(0));
         REQUIRE(read);
         REQUIRE(*read);
         CHECK((**read).rows == ROWS);
+    };
+    // The buffers of the reader are there after the first morsel.
+    read_next();
+    {
+        // The work space of the decompressor is larger than the column.
+        static std::size_t work;
+        static std::atomic<int> refused;
+        work = spill::decompress_bytes(0);
+        refused = 0;
+        REQUIRE(work > static_cast<std::size_t>(ROWS) * sizeof(std::int64_t));
+        memory::detail::set_request_probe(
+            [](std::size_t bytes, bool is_fallible) noexcept {
+                if (!is_fallible || bytes < work) return true;
+                ++refused;
+                return false;
+            });
+        read_next();
+        memory::detail::set_request_probe(nullptr);
+        CHECK(refused > 0);
     }
+    {
+        // Not even room for the column.
+        const DefaultCapGuard cap(cap_for(heap_base()));
+        dftu_utils_test::expect_condition(
+            dftu_utils_test::run_here((*reader)->next(0)),
+            dstd::Condition::OutOfMemory);
+    }
+    // The refused morsel is still the next one.
+    read_next();
+    CHECK_FALSE(*dftu_utils_test::run_here((*reader)->next(0)));
 }
+#endif
 
 TEST_CASE("a spill writer with no room for its compressor writes plain bytes") {
     // The pool grants whole MiB. What `held` leaves of its one takes the
@@ -2160,9 +2190,9 @@ TEST_CASE("a blob of dyn stat cells read back fits the dyn growth") {
                 .has_value());
     // A regroup keeps a whole stat a cell, which a blob reads back as one.
     const std::int32_t keep = 0;
-    AggStatePtr full =
-        agg_regroup(*state, dstd::Span<const std::int32_t>(&keep, 1));
-    const dstd::String blob = agg_serialize(*full, true);
+    AggStatePtr full = dftu_utils_test::ok(
+        agg_regroup(*state, dstd::Span<const std::int32_t>(&keep, 1)));
+    const dstd::String blob = dftu_utils_test::ok(agg_serialize(*full, true));
     auto back = agg_deserialize(blob, true);
     REQUIRE(back.has_value());
     const std::size_t fixed =

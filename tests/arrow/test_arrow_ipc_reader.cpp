@@ -20,10 +20,13 @@
 #include <doctest/doctest.h>
 #include <nanoarrow/nanoarrow.h>
 #include <nanoarrow/nanoarrow_ipc.h>
+#include <task_result.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <utility>
 
 using namespace dftracer::utils;
@@ -339,6 +342,45 @@ TEST_CASE("ipc: a batch that claims more body than is left is a parse error") {
     auto second = reader->next();
     REQUIRE(!second.has_value());
     CHECK(second.error().is(dstd::Condition::Parse));
+}
+
+TEST_CASE("ipc: a reader does not go past a batch that it could not read") {
+    Writer writer = Writer::to_buffer({Compression::Zstd});
+    REQUIRE(writer.write(sample_frame(1000)));
+    REQUIRE(writer.write(sample_frame(500)));
+    REQUIRE(writer.finish());
+    auto bytes = writer.take_bytes();
+    constexpr std::uint8_t ZSTD_MAGIC[] = {0x28, 0xB5, 0x2F, 0xFD};
+    const auto body = std::search(bytes.data(), bytes.data() + bytes.size(),
+                                  std::begin(ZSTD_MAGIC), std::end(ZSTD_MAGIC));
+    REQUIRE(body != bytes.data() + bytes.size());
+    *body = 0;
+    const dstd::Path path = temp_path("bad_first_batch.arrow");
+    {
+        Writer file =
+            dftu_utils_test::ok(Writer::open(path, {Compression::Zstd}));
+        REQUIRE(file.write(sample_frame(1000)));
+        REQUIRE(file.write(sample_frame(500)));
+        REQUIRE(file.finish());
+        std::FILE* const raw = std::fopen(path.c_str(), "r+b");
+        REQUIRE(raw != nullptr);
+        dstd::Vector<std::uint8_t> all(1 << 20);
+        all.resize(std::fread(all.data(), 1, all.size(), raw));
+        const auto at =
+            std::search(all.begin(), all.end(), std::begin(ZSTD_MAGIC),
+                        std::end(ZSTD_MAGIC));
+        REQUIRE(at != all.end());
+        REQUIRE(std::fseek(raw, static_cast<long>(at - all.begin()),
+                           SEEK_SET) == 0);
+        REQUIRE(std::fputc(0, raw) == 0);
+        std::fclose(raw);
+    }
+    for (const bool is_file : {false, true}) {
+        CAPTURE(is_file);
+        Reader reader = dftu_utils_test::ok(
+            is_file ? Reader::open(path) : Reader::from_bytes(bytes));
+        for (int i = 0; i < 3; ++i) CHECK_FALSE(reader.next());
+    }
 }
 
 TEST_CASE("ipc: a footer block outside the file is a parse error") {

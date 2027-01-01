@@ -156,7 +156,7 @@ inline ArrowArray* mutable_array(arrow::Batch& batch) {
 }
 
 /// The IPC stream bytes of `frame`, as a Python consumer would write them.
-inline dstd::Vector<std::uint8_t> export_ipc(
+inline dstd::RawBuffer<std::uint8_t> export_ipc(
     const DataFrame& frame, arrow::WriterOptions options = {}) {
     arrow::Writer writer = arrow::Writer::to_buffer(options);
     REQUIRE(writer.write(frame));

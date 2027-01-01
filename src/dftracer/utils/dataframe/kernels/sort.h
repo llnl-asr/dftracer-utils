@@ -7,11 +7,13 @@
 #include <dftracer/utils/dataframe/internal/radix_dedup.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/hash/splitmix64.h>
+#include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <hwy/contrib/sort/vqsort.h>
 
 #include <algorithm>
 #include <cstddef>
+#include <utility>
 
 namespace dftracer::utils::dataframe {
 
@@ -25,15 +27,16 @@ int compare_rows(const Series& v, std::int64_t a, std::int64_t b);
 /// descending when `descending`. Null rows sort last in both directions, or
 /// first when `nulls_last` is false; ties and nulls keep input order in every
 /// mode. An invalid Series for a nested column, which has no order.
+dstd::Result<Series> try_argsort(const Series& v, bool descending,
+                                 bool nulls_last = true);
+/// @ref try_argsort for a caller that has no way to give the error: the process
+/// ends when there is no memory.
 Series argsort(const Series& v, bool descending, bool nulls_last = true);
 
 /// An Int64 column of the k row indices of the k largest (or smallest) values,
 /// ordered best-first (partial sort). k is clamped to [0, length].
-Series topk_indices(const Series& v, std::int64_t k, bool largest);
-
-/// The values of an Int64 index column (the result of argsort or
-/// topk_indices) as a vector, whatever the column's layout.
-dstd::Vector<std::int64_t> to_index_vector(const Series& idx);
+dstd::Result<Series> try_topk_indices(const Series& v, std::int64_t k,
+                                      bool largest);
 
 // highway's vqsort with the empty array ruled out: where vqsort is disabled
 // (every SVE target, since HWY_HAVE_SCALABLE) it falls back to a heap sort
@@ -48,7 +51,8 @@ void vqsort(T* data, std::size_t n) {
 /// Parallel full sort of `n` values in place: SIMD-sort (VQSort) runs per chunk
 /// in parallel, then a bottom-up parallel merge. Falls back to a single VQSort
 /// when no backend is installed (the merge would be pure overhead) or `n` is
-/// small. `less` must match VQSort's ascending order so the merge is
+/// small, or when there is no memory for the second copy that the merge writes.
+/// `less` must match VQSort's ascending order so the merge is
 /// consistent, and `T` must be a type VQSort supports (built-in numeric types,
 /// or a packed key/index type such as hwy::uint128_t).
 /// Sample sort: bucket each value by its key against sorted splitters drawn
@@ -62,20 +66,22 @@ void vqsort(T* data, std::size_t n) {
 /// b sorts before one in b+1, so the buckets concatenate in order, and each
 /// bucket's VQSort by the full word keeps ties stable. Falls back (returns
 /// false) when the keys still crowd one bucket (many equal keys), since a
-/// single huge bucket would be one serial sort.
+/// single huge bucket would be one serial sort, or when there is no memory for
+/// the buckets.
 template <class T, class KeyOf>
 bool bucket_packed_sort(T* data, std::size_t n, std::size_t buckets,
                         KeyOf key_of, Scratch<T>& sorted) {
     constexpr std::size_t GRAIN = std::size_t{1} << 16;
     constexpr std::size_t OVERSAMPLE = 16;
-    dstd::Vector<std::uint64_t> sample;
-    sample.reserve(buckets * OVERSAMPLE);
+    dstd::RawBuffer<std::uint64_t> sample;
+    dstd::RawBuffer<std::uint64_t> splitters;  // buckets - 1 of them, ascending
+    if (!sample.try_reserve(buckets * OVERSAMPLE) ||
+        !splitters.try_reserve(buckets - 1))
+        return false;
     for (std::size_t i = 0; i < buckets * OVERSAMPLE; ++i)
         sample.push_back(
             key_of(data[dftracer::utils::dstd::hash::splitmix64(i) % n]));
     std::sort(sample.begin(), sample.end());
-    dstd::Vector<std::uint64_t> splitters;  // buckets - 1 of them, ascending
-    splitters.reserve(buckets - 1);
     for (std::size_t k = 1; k < buckets; ++k)
         splitters.push_back(sample[k * OVERSAMPLE]);
     auto bucket_of = [&](const T& v) {
@@ -86,8 +92,12 @@ bool bucket_packed_sort(T* data, std::size_t n, std::size_t buckets,
     };
 
     const std::size_t chunks = (n + GRAIN - 1) / GRAIN;
-    dstd::Vector<std::size_t> hist(chunks * buckets, 0);
-    Scratch<std::uint16_t> which(n);  // each value's bucket, found once
+    auto counts = Scratch<std::size_t>::try_make(chunks * buckets, 0);
+    // Each value's bucket, found once.
+    auto found = Scratch<std::uint16_t>::try_make(n);
+    if (!counts || !found) return false;
+    Scratch<std::size_t>& hist = *counts;
+    Scratch<std::uint16_t>& which = *found;
     parallel_for(static_cast<std::int64_t>(n), static_cast<std::int64_t>(GRAIN),
                  [&](std::int64_t b, std::int64_t e) {
                      std::size_t* h =
@@ -101,15 +111,17 @@ bool bucket_packed_sort(T* data, std::size_t n, std::size_t buckets,
                      }
                  });
     const dstd::Vector<std::size_t> start =
-        bucket_starts(hist, chunks, buckets);
+        bucket_starts({hist.data(), hist.size()}, chunks, buckets);
     std::size_t largest = 0;
     for (std::size_t k = 0; k < buckets; ++k)
         largest = std::max(largest, start[k + 1] - start[k]);
     if (largest > n / 4) return false;
     // The sorted order lands in `sorted`, which the caller reads; copying
     // it back over `data` would be one more pass over everything.
+    auto made = Scratch<T>::try_make(n);
+    if (!made) return false;
+    sorted = std::move(*made);
     Scratch<T>& scratch = sorted;
-    scratch.resize(n);
     parallel_for(static_cast<std::int64_t>(n), static_cast<std::int64_t>(GRAIN),
                  [&](std::int64_t b, std::int64_t e) {
                      std::size_t* cur =
@@ -131,10 +143,18 @@ bool bucket_packed_sort(T* data, std::size_t n, std::size_t buckets,
     return true;
 }
 
+/// More packed words than this are sorted in runs and merged.
+inline constexpr std::size_t PACKED_SORT_RUN = std::size_t{1} << 18;
+
 template <class T, class Less>
 void parallel_packed_sort(T* data, std::size_t n, Less less) {
-    constexpr std::size_t RUN = std::size_t{1} << 18;
+    constexpr std::size_t RUN = PACKED_SORT_RUN;
     if (!parallel_backend_installed() || n <= RUN) {
+        vqsort(data, n);
+        return;
+    }
+    auto scratch = Scratch<T>::try_make(n);
+    if (!scratch) {
         vqsort(data, n);
         return;
     }
@@ -148,9 +168,8 @@ void parallel_packed_sort(T* data, std::size_t n, Less less) {
                          vqsort(data + lo, hi - lo);
                      }
                  });
-    dstd::Vector<T> scratch(n);
     T* src = data;
-    T* dst = scratch.data();
+    T* dst = scratch->data();
     for (std::size_t width = RUN; width < n; width *= 2) {
         const std::size_t step = width * 2;
         const std::size_t npairs = (n + step - 1) / step;

@@ -83,7 +83,8 @@ extern std::atomic<std::uint64_t> g_grace_disk_part_count;
 /// morsel, start(), then next() until it gives nothing. Not thread-safe.
 /// Not for a cross join, which has no key. add_right() gives an
 /// @ref ErrorCode::InvalidArgument error for a morsel whose column names
-/// differ from the first right morsel's.
+/// differ from the first right morsel's. After an error of an add each later
+/// call gives that error, as rows are missing.
 class GraceJoin {
    public:
     /// Gives an @ref ErrorCode::InvalidArgument error for an uneven or empty
@@ -116,6 +117,7 @@ class GraceJoin {
     }
     /// Writes them. After start() the first reader of a part does it.
     dstd::Result<void> write_waiting() {
+        if (failure_) return *failure_;
         if (top_.empty()) return {};
         return top_.front()->files->write_waiting();
     }
@@ -124,6 +126,7 @@ class GraceJoin {
     /// for the unmatched right rows of a right or outer join.
     void start(dstd::Vector<Series> left_templates);
 
+    /// After an error each later call gives that error, as rows are missing.
     coro::CoroTask<FrameResult> next(std::int64_t max_rows);
 
    private:
@@ -197,8 +200,9 @@ class GraceJoin {
         std::uint64_t out_row_bytes = 0;      // bytes per output row seen
         // Block by block only.
         bool blocks = false;
-        dstd::UniquePtr<Cursor> right;       // the right spool, read in blocks
-        dstd::Vector<std::uint8_t> matched;  // per left row: a block matched
+        dstd::UniquePtr<Cursor> right;  // the right spool, read in blocks
+        // Per left row: a block matched.
+        dstd::RawBuffer<std::uint8_t> matched;
         // Nest only: the right rows left to join, the last ones next, and the
         // run whose groups are joined now.
         dstd::Vector<NestRun> runs;
@@ -211,6 +215,8 @@ class GraceJoin {
     using Parts = dstd::Vector<dstd::UniquePtr<Part>>;
 
     Parts make_parts(std::size_t n) const;
+    dstd::Result<void> add(const DataFrame& rows, bool right_side);
+    dstd::Result<void> prepare_right(const DataFrame& right);
     dstd::Result<void> split(const DataFrame& rows, bool right_side, int level,
                              Parts& into);
     coro::CoroTask<dstd::Result<void>> split_part(Work work,
@@ -220,8 +226,8 @@ class GraceJoin {
     DataFrame empty_right() const;
     coro::CoroTask<FrameResult> right_block(std::int64_t max_rows);
     bool reads_heads() const;
-    coro::CoroTask<dstd::Result<DataFrame>> lookup_heads(
-        dstd::Vector<std::int64_t>& conflicts, std::int64_t max_rows);
+    coro::CoroTask<dstd::Result<DataFrame>> lookup_heads(RowVector& conflicts,
+                                                         std::int64_t max_rows);
     dstd::Result<dstd::UniquePtr<Cursor>> open_run() const;
     coro::CoroTask<dstd::Result<void>> assign_groups(std::int64_t max_rows);
     coro::CoroTask<dstd::Result<void>> write_groups(std::int64_t max_rows);
@@ -232,6 +238,7 @@ class GraceJoin {
     dstd::Result<void> start_join(DataFrame right,
                                   dstd::Optional<JoinIndex> index = {});
     dstd::Result<void> start_deferred();
+    coro::CoroTask<FrameResult> next_rows(std::int64_t max_rows);
     coro::CoroTask<FrameResult> probe_left(std::int64_t max_rows);
     coro::CoroTask<FrameResult> deferred_left(std::int64_t max_rows);
 
@@ -249,6 +256,7 @@ class GraceJoin {
     Parts top_;
     dstd::Deque<Work> queue_;
     dstd::Optional<Current> cur_;
+    dstd::Optional<dstd::Error> failure_;
     dstd::Optional<DataFrame> right_template_;
     dstd::Vector<Series> left_templates_;
     dstd::Vector<Field> left_fields_;

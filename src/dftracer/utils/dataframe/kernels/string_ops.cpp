@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/string_reader.h>
 #include <dftracer/utils/dataframe/internal/string_simd.h>
+#include <dftracer/utils/dataframe/internal/text_writer.h>
 #include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/kernels/limited_rows.h>
 #include <dftracer/utils/dataframe/kernels/string_match.h>
 #include <dftracer/utils/dataframe/kernels/string_ops.h>
@@ -17,6 +20,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/utf8.h>
@@ -46,17 +50,14 @@ using duql::detail::substr_find;
 namespace dftracer::utils::dataframe {
 
 Series str_eq(const Series& v, dftracer::utils::dstd::StringView rhs) {
-    return Series{dftu_series_str_eq(v.handle(), rhs.data(),
-                                     static_cast<std::int32_t>(rhs.size()))};
+    return Series{text_entry(dftu_series_str_eq, v.handle(), rhs)};
 }
 Series str_contains(const Series& v, dftracer::utils::dstd::StringView needle) {
-    return Series{dftu_series_str_contains(
-        v.handle(), needle.data(), static_cast<std::int32_t>(needle.size()))};
+    return Series{text_entry(dftu_series_str_contains, v.handle(), needle)};
 }
 Series str_starts_with(const Series& v,
                        dftracer::utils::dstd::StringView prefix) {
-    return Series{dftu_series_str_starts_with(
-        v.handle(), prefix.data(), static_cast<std::int32_t>(prefix.size()))};
+    return Series{text_entry(dftu_series_str_starts_with, v.handle(), prefix)};
 }
 
 }  // namespace dftracer::utils::dataframe
@@ -65,14 +66,25 @@ namespace {
 using dftracer::utils::dataframe::buffer_bytes;
 using dftracer::utils::dataframe::BufferView;
 using dftracer::utils::dataframe::Encoding;
+using dftracer::utils::dataframe::flat_over;
+using dftracer::utils::dataframe::GrowingText;
 using dftracer::utils::dataframe::is_wide_offset_type;
 using dftracer::utils::dataframe::narrow_varwidth_type;
-using dftracer::utils::dataframe::new_buffer;
+using dftracer::utils::dataframe::new_bool_series;
+using dftracer::utils::dataframe::new_flat;
+using dftracer::utils::dataframe::new_flat_like;
 using dftracer::utils::dataframe::offsets_of;
+using dftracer::utils::dataframe::or_empty;
+using dftracer::utils::dataframe::or_null;
 using dftracer::utils::dataframe::parallel_backend_installed;
 using dftracer::utils::dataframe::parallel_for;
+using dftracer::utils::dataframe::Scratch;
+using dftracer::utils::dataframe::Series;
 using dftracer::utils::dataframe::string_int64;
 using dftracer::utils::dataframe::string_mask;
+using dftracer::utils::dataframe::TaskRefusals;
+using dftracer::utils::dataframe::try_make_bitmap;
+using dftracer::utils::dataframe::try_make_buffer;
 using dftracer::utils::dataframe::TypeId;
 using dftracer::utils::dataframe::writable;
 
@@ -117,122 +129,68 @@ dftu_series* keep_binary(dftu_series* out, const dftu_series* v) {
     return out;
 }
 
-// Int64 output column with the same length/validity as `v` (nulls preserved).
-dftu_series* make_i64(const dftu_series* v,
-                      dftracer::utils::dstd::Span<const std::int64_t> vals) {
-    auto* out = new dftu_series();
-    out->type = TypeId::Int64;
-    out->encoding = Encoding::Flat;
-    out->length = v->length;
-    out->null_count = v->null_count;
-    out->validity = v->validity;
-    std::size_t bytes = buffer_bytes(TypeId::Int64, v->length);
-    out->data = new_buffer(bytes);
-    if (bytes != 0) std::memcpy(writable(out->data), vals.data(), bytes);
+template <class T>
+T* writable_as(dftu_series& column) {
+    return reinterpret_cast<T*>(writable(column.data));
+}
+
+// An unwritten Int64 column with the rows and nulls of `v`; nullptr when the
+// memory is not available.
+dftu_series* new_int64_like(const dftu_series& v) {
+    return new_flat_like(v, TypeId::Int64,
+                         buffer_bytes(TypeId::Int64, v.length));
+}
+
+// The List column of the text in `child` with the rows and nulls of `v`, a
+// text column whose kind the text keeps.
+dftu_series* list_like(const dftu_series& v, BufferView offsets, Series child) {
+    keep_binary(child.handle(), &v);
+    dftu_series* const out =
+        list_over(std::move(offsets), std::move(child), v.length).release();
+    out->null_count = v.null_count;
+    out->validity = v.validity;
     return out;
 }
 
-// UInt64 output column with the same length as `v`. `validity` is a fresh
-// Arrow-layout bitmap the caller owns, or NULL to share `v`'s nulls.
-dftu_series* make_u64(const dftu_series* v,
-                      dftracer::utils::dstd::Span<const std::uint64_t> vals,
-                      const std::uint8_t* validity) {
-    auto* out = new dftu_series();
-    out->type = TypeId::Uint64;
-    out->encoding = Encoding::Flat;
-    out->length = v->length;
-    std::size_t bytes = buffer_bytes(TypeId::Uint64, v->length);
-    out->data = new_buffer(bytes);
-    if (bytes != 0) std::memcpy(writable(out->data), vals.data(), bytes);
-    if (validity) {
-        std::size_t vb = static_cast<std::size_t>((v->length + 7) / 8);
-        out->validity = new_buffer(vb);
-        if (vb != 0) std::memcpy(writable(out->validity), validity, vb);
-    } else {
-        out->null_count = v->null_count;
-        out->validity = v->validity;
-    }
-    return out;
-}
+// The bytes the rows of the FLAT text column `v` span, at offset width `Off`.
+struct TextSpan {
+    std::int64_t lo = 0;
+    std::size_t size = 0;
+};
 
-// Flat String output column from one string per row, with no nulls. Always
-// narrow (int32 offsets): a derived per-row transform's total size is its own
-// fresh sizing question, not a width the source column forces on it. nullptr
-// when the bytes pass INT32_MAX.
-dftu_series* make_string(
-    dftracer::utils::dstd::Span<const dftracer::utils::dstd::String> parts) {
-    std::size_t total = 0;
-    for (const dftracer::utils::dstd::String& p : parts) total += p.size();
-    if (!fits_int32_offsets(total)) return nullptr;
-    auto* out = new dftu_series();
-    out->type = TypeId::String;
-    out->encoding = Encoding::Flat;
-    out->length = static_cast<std::int64_t>(parts.size());
-    out->offsets = new_buffer((parts.size() + 1) * sizeof(std::int32_t));
-    out->data = new_buffer(total);
-    std::int32_t* od = reinterpret_cast<std::int32_t*>(writable(out->offsets));
-    char* bd =
-        total != 0 ? reinterpret_cast<char*>(writable(out->data)) : nullptr;
-    std::int32_t pos = 0;
-    od[0] = 0;
-    for (std::size_t i = 0; i < parts.size(); ++i) {
-        const dftracer::utils::dstd::String& p = parts[i];
-        if (!p.empty()) std::memcpy(bd + pos, p.data(), p.size());
-        pos += static_cast<std::int32_t>(p.size());
-        od[i + 1] = pos;
-    }
-    return out;
-}
-
-// As above, with the nulls of `v`, which has one row per part. The bytes of a
-// null row are ignored.
-dftu_series* make_string(
-    const dftu_series* v,
-    dftracer::utils::dstd::Span<const dftracer::utils::dstd::String> parts) {
-    dftu_series* out = keep_binary(make_string(parts), v);
-    if (!out) return nullptr;
-    out->null_count = v->null_count;
-    out->validity = v->validity;
-    return out;
-}
-
-// Gives `out` the offsets of the rows of `v` for a data buffer that holds
-// only the bytes [lo, hi) of v's own: shared when lo is 0, rebased otherwise.
 template <class Off>
-void window_offsets(const dftu_series& v, dftu_series& out, std::int64_t lo) {
-    if (lo == 0) {
-        offsets_of<Off>(out) = offsets_of<Off>(v);
-        return;
-    }
-    const Off* src = reinterpret_cast<const Off*>(offsets_of<Off>(v).data());
-    auto buf = new_buffer(static_cast<std::size_t>(v.length + 1) * sizeof(Off));
-    Off* dst = reinterpret_cast<Off*>(writable(buf));
-    for (std::int64_t i = 0; i <= v.length; ++i)
-        dst[i] = static_cast<Off>(src[i] - lo);
-    offsets_of<Off>(out) = std::move(buf);
+TextSpan text_span(const dftu_series& v) {
+    if (v.length == 0) return {};
+    const Off* const off =
+        reinterpret_cast<const Off*>(offsets_of<Off>(v).data());
+    const auto lo = static_cast<std::int64_t>(off[0]);
+    return {lo,
+            v.data.block() ? static_cast<std::size_t>(off[v.length] - lo) : 0};
 }
 
-// Per-row string transform (scalar) at offset width `Off`; null rows pass
-// through as null. Output is always narrow (see make_string).
-template <class Off, class Fn>
-dftu_series* string_transform_w(const dftu_series* v, Fn fn) {
-    RowReader r(v);
-    if (!r.ok()) return nullptr;
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> parts(
-        static_cast<std::size_t>(v->length));
-    dftracer::utils::dstd::StringView sv;
-    for (std::int64_t i = 0; i < v->length; ++i) {
-        if (!r.at(i, sv)) continue;
-        parts[static_cast<std::size_t>(i)] = fn(sv);
+// A FLAT column with the type, the rows and the nulls of the text column `v`
+// and `span.size` unwritten bytes. The offsets are those of `v`: shared when
+// its rows start at 0, rebased otherwise.
+template <class Off>
+dstd::Result<Series> text_like(const dftu_series& v, const TextSpan& span) {
+    DFTRACER_UTILS_TRY(BufferView data, try_make_buffer(span.size));
+    BufferView offsets = offsets_of<Off>(v);
+    if (span.lo != 0) {
+        const Off* const src = reinterpret_cast<const Off*>(offsets.data());
+        DFTRACER_UTILS_TRY(
+            BufferView moved,
+            try_make_buffer(static_cast<std::size_t>(v.length + 1) *
+                            sizeof(Off)));
+        Off* const dst = reinterpret_cast<Off*>(writable(moved));
+        for (std::int64_t i = 0; i <= v.length; ++i)
+            dst[i] = static_cast<Off>(src[i] - span.lo);
+        offsets = std::move(moved);
     }
-    return make_string(v, parts);
-}
-
-template <class Fn>
-dftu_series* string_transform(const dftu_series* v, Fn fn) {
-    return is_wide_offset_type(v->type)
-               ? string_transform_w<std::int64_t>(v, fn)
-               : string_transform_w<std::int32_t>(v, fn);
+    Series made = flat_over(v.type, std::move(data), v.length);
+    offsets_of<Off>(*made.handle()) = std::move(offsets);
+    made.handle()->null_count = v.null_count;
+    made.handle()->validity = v.validity;
+    return made;
 }
 
 // A byte that does not start a UTF-8 sequence starts no character.
@@ -252,24 +210,22 @@ std::int64_t chars_before(const std::uint8_t* row, std::int64_t at) {
     return is_ascii(row, at) ? at : char_count(row, at);
 }
 
-dftracer::utils::dstd::String replace_literal(
-    dftracer::utils::dstd::StringView s, dftracer::utils::dstd::StringView pat,
-    dftracer::utils::dstd::StringView repl, bool all) {
+// Appends `s` with the first `pat`, or `all` of them, replaced.
+bool replace_literal(dstd::StringView s, dstd::StringView pat,
+                     dstd::StringView repl, bool all, GrowingText& out) {
     // An empty pattern has no well-defined occurrence; leave the row unchanged
     // (also avoids a zero-advance loop in the all-occurrences case).
-    if (pat.empty()) return dftracer::utils::dstd::String(s);
-    dftracer::utils::dstd::String out;
+    if (pat.empty()) return out.append(s);
     std::size_t pos = 0;
     while (true) {
-        std::size_t hit = s.find(pat, pos);
-        if (hit == dftracer::utils::dstd::StringView::npos) break;
-        out.append(s.substr(pos, hit - pos));
-        out.append(repl);
+        const std::size_t hit = s.find(pat, pos);
+        if (hit == dstd::StringView::npos) break;
+        if (!out.append(s.substr(pos, hit - pos)) || !out.append(repl))
+            return false;
         pos = hit + pat.size();
         if (!all) break;
     }
-    out.append(s.substr(pos));
-    return out;
+    return out.append(s.substr(pos));
 }
 
 }  // namespace
@@ -295,55 +251,40 @@ dftu_series* pattern_mask(const dftu_series* v,
 namespace dftracer::utils::dataframe {
 
 Series str_pattern(const Series& v, const duql::CompiledPattern& p) {
-    return Series{pattern_mask(v.handle(), &p)};
+    return Series{entry([&] { return pattern_mask(v.handle(), &p); })};
 }
 
 }  // namespace dftracer::utils::dataframe
 
 namespace {
 
-// A narrow String (or Binary) column of `v`'s rows: `fn(row, data)` appends the
-// result of one non-null row to `data` and returns false to make the row null.
-// A null input row stays null; nullptr when the bytes outgrow int32 offsets.
+// A narrow String (or Binary) column of the rows of `v`: `fn(row, out)` appends
+// the text of one that is not null, or returns false to make it null.
+// A null input row stays null; nullptr when the bytes outgrow int32 offsets or
+// the memory is not available.
 template <class Fn>
-dftu_series* build_string_rows(const dftu_series* v, Fn&& fn) {
+dftu_series* map_rows(const dftu_series* v, Fn&& fn) {
     RowReader r(v);
     if (!r.ok()) return nullptr;
-    const std::size_t n = static_cast<std::size_t>(v->length);
-    dftracer::utils::dstd::Vector<std::int32_t> offsets(n + 1, 0);
-    dftracer::utils::dstd::String data;
-    dftracer::utils::dstd::Vector<std::uint8_t> valid((n + 7) / 8, 0);
-    bool any_null = false;
-    for (std::size_t i = 0; i < n; ++i) {
-        bool hit = false;
-        dftracer::utils::dstd::StringView s;
-        if (r.at(static_cast<std::int64_t>(i), s) && fn(s, data)) {
-            hit = true;
-            if (!fits_int32_offsets(data.size())) return nullptr;
-        }
-        if (hit)
-            valid[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
-        else
-            any_null = true;
-        offsets[i + 1] = static_cast<std::int32_t>(data.size());
+    const TextSpan span = v->encoding != Encoding::Flat ? TextSpan{}
+                          : v->wide_offsets() ? text_span<std::int64_t>(*v)
+                                              : text_span<std::int32_t>(*v);
+    GrowingText out(static_cast<std::size_t>(v->length), span.size);
+    for (std::int64_t i = 0; i < v->length; ++i) {
+        dstd::StringView s;
+        if (!(r.at(i, s) && fn(s, out) ? out.end_row() : out.add_null()))
+            return nullptr;
     }
-    return keep_binary(
-        dftu_series_new_string(DFTU_TYPE_STRING, offsets.data(), data.data(),
-                               static_cast<std::int64_t>(n),
-                               any_null ? valid.data() : nullptr),
-        v);
+    return keep_binary(std::move(out).finish().release(), v);
 }
 
 dftu_series* regex_replace_flat(const dftu_series* v,
                                 const duql::CompiledPattern& re,
                                 const duql::Substitution& sub) {
-    dftracer::utils::dstd::String buf;
-    return build_string_rows(v, [&](dftracer::utils::dstd::StringView s,
-                                    dftracer::utils::dstd::String& data) {
-        if (duql::regex_replace(re, sub, s, buf) == duql::MatchResult::Limit)
-            return false;
-        data.append(buf);
-        return true;
+    return map_rows(v, [&](dstd::StringView s, GrowingText& out) {
+        return duql::regex_replace(re, sub, s, [&](dstd::StringView piece) {
+                   out.append(piece);
+               }) != duql::MatchResult::Limit;
     });
 }
 
@@ -351,13 +292,15 @@ dftu_series* regex_replace_flat(const dftu_series* v,
 
 namespace dftracer::utils::dataframe {
 
-Series str_regex_replace(const Series& v, const duql::CompiledPattern& p,
-                         const duql::Substitution& sub) {
-    if (!v.valid()) return {};
+dstd::Result<Series> str_regex_replace(const Series& v,
+                                       const duql::CompiledPattern& p,
+                                       const duql::Substitution& sub) {
+    if (!v.valid()) return Series{};
     const auto* re = pattern_for(v.handle(), &p);
-    if (!re) return {};
-    const Series flat = v.materialize();
-    return Series{regex_replace_flat(flat.handle(), *re, sub)};
+    if (!re) return Series{};
+    DFTRACER_UTILS_TRY(const Series flat, try_materialize(*v.handle()));
+    return try_entry(
+        [&] { return regex_replace_flat(flat.handle(), *re, sub); });
 }
 
 }  // namespace dftracer::utils::dataframe
@@ -400,37 +343,50 @@ bool str_extract_accepts(TypeId type, dstd::StringView pattern,
 
 }  // namespace dftracer::utils::dataframe
 
+namespace {
+
+// The C entry `name` of the string-match kernel `kernel`.
+dftu_series* match_entry(
+    dstd::StringView name, const dftu_series* v, dstd::StringView text,
+    dftu_series* (*dataframe::kernels::StringMatch::*kernel)(
+        const dftu_series*, dstd::StringView)) {
+    const dataframe::EntryName entry_name(name);
+    return (dataframe::kernels::string_match().*kernel)(v, text);
+}
+
+}  // namespace
+
 dftu_series* dftu_series_str_eq(const dftu_series* v, const char* rhs,
                                 std::int32_t rhs_size) {
-    return dataframe::kernels::string_match().eq(
-        v, dftracer::utils::dstd::StringView(
-               rhs, static_cast<std::size_t>(rhs_size)));
+    return match_entry("str_eq", v, {rhs, static_cast<std::size_t>(rhs_size)},
+                       &dataframe::kernels::StringMatch::eq);
 }
 
 dftu_series* dftu_series_str_contains(const dftu_series* v, const char* needle,
                                       std::int32_t needle_size) {
-    return dataframe::kernels::string_match().contains(
-        v, dftracer::utils::dstd::StringView(
-               needle, static_cast<std::size_t>(needle_size)));
+    return match_entry("str_contains", v,
+                       {needle, static_cast<std::size_t>(needle_size)},
+                       &dataframe::kernels::StringMatch::contains);
 }
 
 dftu_series* dftu_series_str_starts_with(const dftu_series* v,
                                          const char* prefix,
                                          std::int32_t prefix_size) {
-    return dataframe::kernels::string_match().starts_with(
-        v, dftracer::utils::dstd::StringView(
-               prefix, static_cast<std::size_t>(prefix_size)));
+    return match_entry("str_starts_with", v,
+                       {prefix, static_cast<std::size_t>(prefix_size)},
+                       &dataframe::kernels::StringMatch::starts_with);
 }
 
 dftu_series* dftu_series_str_ends_with(const dftu_series* v, const char* suffix,
                                        std::int32_t suffix_size) {
-    return dataframe::kernels::string_match().ends_with(
-        v, dftracer::utils::dstd::StringView(
-               suffix, static_cast<std::size_t>(suffix_size)));
+    return match_entry("str_ends_with", v,
+                       {suffix, static_cast<std::size_t>(suffix_size)},
+                       &dataframe::kernels::StringMatch::ends_with);
 }
 
 dftu_series* dftu_series_str_matches(const dftu_series* v, const char* pattern,
                                      std::int32_t pattern_size) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_matches");
     const auto p = compiled(duql::compile_regex(
         dftracer::utils::dstd::StringView(
             pattern, static_cast<std::size_t>(pattern_size)),
@@ -445,13 +401,10 @@ namespace {
 dftu_series* str_extract_flat(const dftu_series* v,
                               const duql::CompiledPattern& re,
                               std::size_t group) {
-    return build_string_rows(v, [&](dftracer::utils::dstd::StringView s,
-                                    dftracer::utils::dstd::String& data) {
-        dftracer::utils::dstd::StringView m;
-        if (duql::extract(re, s, group, m) != duql::MatchResult::Yes)
-            return false;
-        data.append(m);
-        return true;
+    return map_rows(v, [&](dstd::StringView s, GrowingText& out) {
+        dstd::StringView m;
+        return duql::extract(re, s, group, m) == duql::MatchResult::Yes &&
+               out.append(m);
     });
 }
 
@@ -460,6 +413,7 @@ dftu_series* str_extract_flat(const dftu_series* v,
 dftu_series* dftu_series_str_extract(const dftu_series* v, const char* pattern,
                                      std::int32_t pattern_size,
                                      std::int64_t group) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_extract");
     if (!v || !pattern || group < 0) return nullptr;
     DFTU_DICTIONARY_ELEMENTWISE(v, dftu_series_str_extract, pattern,
                                 pattern_size, group);
@@ -480,6 +434,7 @@ dftu_series* dftu_series_str_regex_replace(const dftu_series* v,
                                            std::int32_t pattern_size,
                                            const char* to,
                                            std::int32_t to_size) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_regex_replace");
     if (!v || !pattern || !to) return nullptr;
     DFTU_DICTIONARY_ELEMENTWISE(v, dftu_series_str_regex_replace, pattern,
                                 pattern_size, to, to_size);
@@ -501,6 +456,7 @@ dftu_series* dftu_series_str_regex_replace(const dftu_series* v,
 
 dftu_series* dftu_series_str_search(const dftu_series* v, const char* pattern,
                                     std::int32_t pattern_size) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_search");
     const auto p = compiled(duql::compile_regex(
         dftracer::utils::dstd::StringView(
             pattern, static_cast<std::size_t>(pattern_size)),
@@ -510,6 +466,7 @@ dftu_series* dftu_series_str_search(const dftu_series* v, const char* pattern,
 
 dftu_series* dftu_series_str_like(const dftu_series* v, const char* pattern,
                                   std::int32_t pattern_size) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_like");
     const auto p = compiled(
         duql::compile_like(dftracer::utils::dstd::StringView(
                                pattern, static_cast<std::size_t>(pattern_size)),
@@ -519,20 +476,20 @@ dftu_series* dftu_series_str_like(const dftu_series* v, const char* pattern,
 }
 
 dftu_series* dftu_series_str_len_bytes(const dftu_series* v) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_len_bytes");
     // FLAT, narrow offsets: adjacent int32 offset difference, vectorized.
     // Every other case (DICTIONARY, or a wide-offset FLAT column) is scalar;
     // a Large* column's row count is bounded by int32 either way, only its
     // byte offsets are not, so the SIMD int32 path stays narrow-only.
     if (v->encoding == Encoding::Flat && v->offsets.block() &&
         !v->wide_offsets()) {
-        dftracer::utils::dstd::Vector<std::int64_t> vals(
-            static_cast<std::size_t>(v->length), 0);
-        if (v->length > 0)
+        dftu_series* const out = new_int64_like(*v);
+        if (out && v->length > 0)
             dataframe::strsimd::len_bytes(
                 reinterpret_cast<const std::int32_t*>(v->offsets.data()),
-                vals.data(), static_cast<std::size_t>(v->length));
-        // Null rows keep 0 length regardless; validity marks them null.
-        return make_i64(v, vals);
+                writable_as<std::int64_t>(*out),
+                static_cast<std::size_t>(v->length));
+        return out;
     }
     return string_int64(v, [](dftracer::utils::dstd::StringView s) {
         return static_cast<std::int64_t>(s.size());
@@ -540,6 +497,7 @@ dftu_series* dftu_series_str_len_bytes(const dftu_series* v) {
 }
 
 dftu_series* dftu_series_str_len_chars(const dftu_series* v) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_len_chars");
     if (!is_text(v)) return dftu_series_str_len_bytes(v);
     // FLAT, narrow offsets: count non-continuation bytes per row with the
     // vectorized scan. DICTIONARY and wide-offset columns take the scalar
@@ -549,10 +507,11 @@ dftu_series* dftu_series_str_len_chars(const dftu_series* v) {
         const std::int32_t* off =
             reinterpret_cast<const std::int32_t*>(v->offsets.data());
         const std::uint8_t* data = v->data.data();
-        dftracer::utils::dstd::Vector<std::int64_t> vals(
-            static_cast<std::size_t>(v->length), 0);
-        dataframe::strsimd::char_counts(data, off, v->length, vals.data());
-        return make_i64(v, vals);
+        dftu_series* const out = new_int64_like(*v);
+        if (out)
+            dataframe::strsimd::char_counts(data, off, v->length,
+                                            writable_as<std::int64_t>(*out));
+        return out;
     }
     return string_int64(v, [](dftracer::utils::dstd::StringView s) {
         std::int64_t count = 0;
@@ -562,68 +521,54 @@ dftu_series* dftu_series_str_len_chars(const dftu_series* v) {
     });
 }
 
-namespace {
-template <class Off>
-dftu_series* fnv1a_w(const dftu_series* v) {
-    RowReader r(v);
-    if (!r.ok()) return nullptr;
-    dftracer::utils::dstd::Vector<std::uint64_t> vals(
-        static_cast<std::size_t>(v->length), 0);
-    dftracer::utils::dstd::StringView sv;
-    for (std::int64_t i = 0; i < v->length; ++i) {
-        if (!r.at(i, sv)) continue;
-        vals[static_cast<std::size_t>(i)] =
-            dftracer::utils::dstd::hash::fnv1a_hash(sv);
-    }
-    return make_u64(v, vals, nullptr);
-}
-}  // namespace
-
 dftu_series* dftu_series_fnv1a(const dftu_series* v) {
+    const dftracer::utils::dataframe::EntryName entry_name("fnv1a");
     DFTU_DICTIONARY_ELEMENTWISE(v, dftu_series_fnv1a);
     DFTU_FLAT_OPERAND(v, flat_v, dftu_series_fnv1a(flat_v));
 
-    return is_wide_offset_type(v->type) ? fnv1a_w<std::int64_t>(v)
-                                        : fnv1a_w<std::int32_t>(v);
-}
-
-namespace {
-template <class Off>
-dftu_series* hex64_parse_w(const dftu_series* v) {
-    RowReader r(v);
+    const RowReader r(v);
     if (!r.ok()) return nullptr;
-    dftracer::utils::dstd::Vector<std::uint64_t> vals(
-        static_cast<std::size_t>(v->length), 0);
-    std::size_t bitmap_bytes = static_cast<std::size_t>((v->length + 7) / 8);
-    dftracer::utils::dstd::Vector<std::uint8_t> valid(bitmap_bytes, 0);
-    std::int64_t nulls = 0;
-    for (std::int64_t i = 0; i < v->length; ++i) {
-        dftracer::utils::dstd::Optional<std::uint64_t> parsed;
-        dftracer::utils::dstd::StringView sv;
-        if (r.at(i, sv)) parsed = dftracer::utils::dstd::hash::parse_hex64(sv);
-        if (!parsed) {
-            ++nulls;
-            continue;
-        }
-        vals[static_cast<std::size_t>(i)] = *parsed;
-        valid[static_cast<std::size_t>(i >> 3)] |=
-            static_cast<std::uint8_t>(1u << (i & 7));
-    }
-    dftu_series* out = make_u64(v, vals, valid.data());
-    out->null_count = nulls;
+    dftu_series* const out = new_flat_like(
+        *v, TypeId::Uint64, buffer_bytes(TypeId::Uint64, v->length));
+    if (!out) return nullptr;
+    auto* const vals = writable_as<std::uint64_t>(*out);
+    dstd::StringView sv;
+    for (std::int64_t i = 0; i < v->length; ++i)
+        vals[i] = r.at(i, sv) ? dstd::hash::fnv1a_hash(sv) : 0;
     return out;
 }
-}  // namespace
 
 dftu_series* dftu_series_hex64_parse(const dftu_series* v) {
+    const dftracer::utils::dataframe::EntryName entry_name("hex64_parse");
     DFTU_DICTIONARY_ELEMENTWISE(v, dftu_series_hex64_parse);
     DFTU_FLAT_OPERAND(v, flat_v, dftu_series_hex64_parse(flat_v));
 
-    return is_wide_offset_type(v->type) ? hex64_parse_w<std::int64_t>(v)
-                                        : hex64_parse_w<std::int32_t>(v);
+    const RowReader r(v);
+    if (!r.ok()) return nullptr;
+    Series out{new_flat(TypeId::Uint64, v->length,
+                        buffer_bytes(TypeId::Uint64, v->length))};
+    BufferView valid = or_empty(try_make_bitmap(v->length));
+    if (!out.valid() || !valid.block()) return nullptr;
+    auto* const vals = writable_as<std::uint64_t>(*out.handle());
+    std::uint8_t* const bits = writable(valid);
+    std::int64_t nulls = 0;
+    for (std::int64_t i = 0; i < v->length; ++i) {
+        dstd::Optional<std::uint64_t> parsed;
+        dstd::StringView sv;
+        if (r.at(i, sv)) parsed = dstd::hash::parse_hex64(sv);
+        vals[i] = parsed.value_or(0);
+        if (parsed)
+            bits[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
+        else
+            ++nulls;
+    }
+    out.handle()->validity = std::move(valid);
+    out.handle()->null_count = nulls;
+    return out.release();
 }
 
 dftu_series* dftu_series_hex64_format(const dftu_series* v) {
+    const dftracer::utils::dataframe::EntryName entry_name("hex64_format");
     DFTU_FLAT_OPERAND(v, flat_v, dftu_series_hex64_format(flat_v));
 
     using dftracer::utils::dstd::hash::format_hex64;
@@ -641,14 +586,12 @@ dftu_series* dftu_series_hex64_format(const dftu_series* v) {
 
     const std::uint64_t* src =
         reinterpret_cast<const std::uint64_t*>(v->data.data());
-    auto* out = new dftu_series();
-    out->type = TypeId::String;
-    out->encoding = Encoding::Flat;
-    out->length = v->length;
-    out->null_count = v->null_count;
-    out->validity = v->validity;
-    out->offsets = new_buffer((n + 1) * sizeof(std::int32_t));
-    out->data = new_buffer(total);
+    BufferView offsets =
+        or_empty(try_make_buffer((n + 1) * sizeof(std::int32_t)));
+    if (!offsets.block()) return nullptr;
+    dftu_series* const out = new_flat_like(*v, TypeId::String, total);
+    if (!out) return nullptr;
+    out->offsets = std::move(offsets);
     std::int32_t* od = reinterpret_cast<std::int32_t*>(writable(out->offsets));
     char* bd =
         total != 0 ? reinterpret_cast<char*>(writable(out->data)) : nullptr;
@@ -676,8 +619,8 @@ dftu_series* replace_entry(const dftu_series* v,
     };
     DFTU_DICTIONARY_ELEMENTWISE(v, again);
     DFTU_FLAT_OPERAND(v, flat_v, again(flat_v));
-    return string_transform(v, [from, to](dftracer::utils::dstd::StringView s) {
-        return replace_literal(s, from, to, All);
+    return map_rows(v, [from, to](dstd::StringView s, GrowingText& out) {
+        return replace_literal(s, from, to, All, out);
     });
 }
 
@@ -686,6 +629,7 @@ dftu_series* replace_entry(const dftu_series* v,
 dftu_series* dftu_series_str_replace(const dftu_series* v, const char* pat,
                                      std::int32_t pat_size, const char* repl,
                                      std::int32_t repl_size) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_replace");
     return replace_entry<dftu_series_str_replace, false>(
         v, {pat, static_cast<std::size_t>(pat_size)},
         {repl, static_cast<std::size_t>(repl_size)});
@@ -694,60 +638,43 @@ dftu_series* dftu_series_str_replace_all(const dftu_series* v, const char* pat,
                                          std::int32_t pat_size,
                                          const char* repl,
                                          std::int32_t repl_size) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_replace_all");
     return replace_entry<dftu_series_str_replace_all, true>(
         v, {pat, static_cast<std::size_t>(pat_size)},
         {repl, static_cast<std::size_t>(repl_size)});
 }
 
 namespace {
-// Splits every row of `v` on `s_sep`, producing a List<String> (always
-// narrow, both levels: the per-row part count and total byte count are the
-// source column's own data, already known to fit an int32 row count).
-// A List<String> column (List<Binary> for a Binary `v`) over `v`'s rows, always
-// narrow, both levels: row i holds the parts `fn(row)` yields, a null input row
-// a null list.
-template <class Off, class Fn>
-dftu_series* list_transform_w(const dftu_series* v, Fn fn) {
-    RowReader r(v);
-    if (!r.ok()) return nullptr;
-
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> all_parts;
-    dftracer::utils::dstd::Vector<std::int32_t> list_off(
-        static_cast<std::size_t>(v->length + 1), 0);
-    dftracer::utils::dstd::StringView sv;
-    for (std::int64_t i = 0; i < v->length; ++i) {
-        if (r.at(i, sv)) fn(sv, all_parts);
-        if (!fits_int32_offsets(all_parts.size())) return nullptr;
-        list_off[static_cast<std::size_t>(i + 1)] =
-            static_cast<std::int32_t>(all_parts.size());
-    }
-    dftu_series* child = keep_binary(make_string(all_parts), v);
-    if (!child) return nullptr;
-
-    auto* out = new dftu_series();
-    out->type = TypeId::List;
-    out->encoding = Encoding::Flat;
-    out->length = v->length;
-    out->null_count = v->null_count;
-    out->validity = v->validity;  // a null input row stays a null list
-    std::size_t loff_bytes =
-        static_cast<std::size_t>(v->length + 1) * sizeof(std::int32_t);
-    out->offsets = new_buffer(loff_bytes);
-    std::memcpy(writable(out->offsets), list_off.data(), loff_bytes);
-    out->set_child(adopt_series(child));
-    return out;
-}
-
+// A List<String> column (List<Binary> for a Binary `v`) over the rows of `v`,
+// always narrow at both levels: `fn(row, parts)` adds the parts of a row; a
+// null input row is a null list.
 template <class Fn>
 dftu_series* list_transform(const dftu_series* v, Fn fn) {
-    if (!v || !is_string_kind(v->type)) return nullptr;
-    return is_wide_offset_type(v->type) ? list_transform_w<std::int64_t>(v, fn)
-                                        : list_transform_w<std::int32_t>(v, fn);
+    if (!v) return nullptr;
+    RowReader r(v);
+    if (!r.ok()) return nullptr;
+    const auto n = static_cast<std::size_t>(v->length);
+    BufferView offsets =
+        or_empty(try_make_buffer((n + 1) * sizeof(std::int32_t)));
+    if (!offsets.block()) return nullptr;
+    auto* const list_off = reinterpret_cast<std::int32_t*>(writable(offsets));
+    list_off[0] = 0;
+    GrowingText parts(n, 0);
+    dstd::StringView sv;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (r.at(static_cast<std::int64_t>(i), sv)) fn(sv, parts);
+        if (!fits_int32_offsets(parts.size())) return nullptr;
+        list_off[i + 1] = static_cast<std::int32_t>(parts.size());
+    }
+    Series child = std::move(parts).finish();
+    if (!child.valid()) return nullptr;
+    return list_like(*v, std::move(offsets), std::move(child));
 }
 
 }  // namespace
 
 dftu_series* dftu_series_list_len(const dftu_series* v) {
+    const dftracer::utils::dataframe::EntryName entry_name("list_len");
     DFTU_FLAT_OPERAND(v, flat_v, dftu_series_list_len(flat_v));
     DFTU_LIST_OPERAND(v, narrow, dftu_series_list_len(narrow));
 
@@ -756,21 +683,15 @@ dftu_series* dftu_series_list_len(const dftu_series* v) {
     const std::int32_t* off = dftu_series_offsets(v);
     if (!off) return nullptr;
     const std::size_t n = static_cast<std::size_t>(v->length);
-    dftracer::utils::dstd::Vector<std::int64_t> len(n);
+    dftu_series* const out = new_int64_like(*v);
+    if (!out) return nullptr;
+    auto* const len = writable_as<std::int64_t>(*out);
     for (std::size_t i = 0; i < n; ++i) len[i] = off[i + 1] - off[i];
-    auto* out = new dftu_series();
-    out->type = TypeId::Int64;
-    out->encoding = Encoding::Flat;
-    out->length = v->length;
-    out->null_count = v->null_count;
-    out->validity = v->validity;
-    out->data = new_buffer(n * sizeof(std::int64_t));
-    if (n != 0)
-        std::memcpy(writable(out->data), len.data(), n * sizeof(std::int64_t));
     return out;
 }
 
 dftu_series* dftu_series_list_get(const dftu_series* v, std::int64_t index) {
+    const dftracer::utils::dataframe::EntryName entry_name("list_get");
     DFTU_FLAT_OPERAND(v, flat_v, dftu_series_list_get(flat_v, index));
     DFTU_LIST_OPERAND(v, narrow, dftu_series_list_get(narrow, index));
 
@@ -781,7 +702,9 @@ dftu_series* dftu_series_list_get(const dftu_series* v, std::int64_t index) {
     const std::size_t n = static_cast<std::size_t>(v->length);
     // A gather of the element at `index` (from the end when negative) per
     // row; -1 marks a null row or one whose list is too short.
-    dftracer::utils::dstd::Vector<std::int64_t> idx(n, -1);
+    Scratch<std::int64_t> idx =
+        or_empty(Scratch<std::int64_t>::try_make(n, -1));
+    if (!idx.data()) return nullptr;
     for (std::size_t i = 0; i < n; ++i) {
         if (v->validity.block() &&
             !((v->validity.data()[i >> 3] >> (i & 7)) & 1))
@@ -790,12 +713,10 @@ dftu_series* dftu_series_list_get(const dftu_series* v, std::int64_t index) {
         const std::int64_t k = index < 0 ? len + index : index;
         if (k >= 0 && k < len) idx[i] = off[i] + k;
     }
-    dftu_series* child = dftu_series_child(v, 0);
+    const dftu_series* child = v->child().get();
     if (!child) return nullptr;
-    dftu_series* out =
-        dftu_series_take(child, idx.data(), static_cast<std::int64_t>(n));
-    dftu_series_free(child);
-    return out;
+    return or_null(dftracer::utils::dataframe::try_take(
+        *child, dstd::Span<const std::int64_t>(idx.data(), n)));
 }
 
 // The pandas `.str` batch. Every op below works on the column's buffers
@@ -885,12 +806,15 @@ struct NothingFilled {
 // A String column (LargeString for 64-bit `Off`) of `n` rows: `fill_of(i, dst)`
 // writes the `len_of(i)` bytes of row i, a null row is empty and never asked,
 // and `filled(b, e)` follows the rows [b, e). A large column fills across the
-// pool. nullptr when the bytes pass what an `Off` reaches.
+// pool. nullptr when the bytes pass what an `Off` reaches or the memory is not
+// available.
 template <class Off = std::int32_t, class IsNull, class LenFn, class FillFn,
           class Filled = NothingFilled>
 dftu_series* build_flat_string(std::int64_t n, IsNull is_null, LenFn len_of,
                                FillFn fill_of, Filled filled = {}) {
-    auto offb = new_buffer(static_cast<std::size_t>(n + 1) * sizeof(Off));
+    BufferView offb = or_empty(
+        try_make_buffer(static_cast<std::size_t>(n + 1) * sizeof(Off)));
+    if (!offb.block()) return nullptr;
     auto* od = reinterpret_cast<Off*>(writable(offb));
     std::int64_t total = 0;
     od[0] = 0;
@@ -903,7 +827,9 @@ dftu_series* build_flat_string(std::int64_t n, IsNull is_null, LenFn len_of,
         }
         od[i + 1] = static_cast<Off>(total);
     }
-    auto datab = new_buffer(static_cast<std::size_t>(total));
+    BufferView datab =
+        or_empty(try_make_buffer(static_cast<std::size_t>(total)));
+    if (!datab.block()) return nullptr;
     std::uint8_t* d = writable(datab);
     auto body = [&](std::int64_t b, std::int64_t e) {
         for (std::int64_t from = b; from < e; from += FILL_BLOCK) {
@@ -1009,19 +935,24 @@ RowBytes row_bytes(const F& f) {
 
 // The bit arrays of one kind over p[0, n), across the pool for a large buffer.
 struct Bits {
-    dftracer::utils::dstd::Vector<std::uint64_t> bad;
-    dftracer::utils::dstd::Vector<std::uint64_t> aux;
+    Scratch<std::uint64_t> bad;
+    Scratch<std::uint64_t> aux;
 };
 
-// `wide`, when given, becomes true for a byte outside ASCII; the check reads
-// each chunk while it is still in the cache.
-Bits compute_bits(dataframe::strsimd::BitKind kind, const std::uint8_t* p,
-                  std::size_t n, std::uint8_t eq, bool want_aux,
-                  std::atomic<bool>* wide = nullptr) {
+// False when the memory is not available. `wide`, when given, becomes true for
+// a byte outside ASCII; the check reads each chunk while it is still in the
+// cache.
+[[nodiscard]] bool compute_bits(dataframe::strsimd::BitKind kind,
+                                const std::uint8_t* p, std::size_t n,
+                                std::uint8_t eq, bool want_aux, Bits& b,
+                                std::atomic<bool>* wide = nullptr) {
     const std::size_t words = (n + 63) / 64;
-    Bits b;
-    b.bad.assign(words + 1, 0);
-    if (want_aux) b.aux.assign(words + 1, 0);
+    b.bad = or_empty(Scratch<std::uint64_t>::try_make(words + 1, 0));
+    if (!b.bad.data()) return false;
+    if (want_aux) {
+        b.aux = or_empty(Scratch<std::uint64_t>::try_make(words + 1, 0));
+        if (!b.aux.data()) return false;
+    }
     std::uint64_t* bp = b.bad.data();
     std::uint64_t* ap = want_aux ? b.aux.data() : nullptr;
     constexpr std::int64_t CHUNK = 1 << 14;  // words: 1 MiB of bytes
@@ -1041,33 +972,7 @@ Bits compute_bits(dataframe::strsimd::BitKind kind, const std::uint8_t* p,
         for (std::int64_t w = 0; w < total; w += CHUNK)
             scan(w, std::min(w + CHUNK, total));
     }
-    return b;
-}
-
-// A narrow List<String> (List<Binary> for a Binary `v`): row i of the list
-// holds `list_off[i + 1] - list_off[i]` strings.
-dftu_series* make_str_list(
-    const dftu_series* v,
-    dftracer::utils::dstd::Span<const std::int32_t> list_off,
-    std::int64_t parts, BufferView coff, BufferView cdata) {
-    auto* child = new dftu_series();
-    child->type = TypeId::String;
-    child->encoding = Encoding::Flat;
-    child->length = parts;
-    child->offsets = std::move(coff);
-    child->data = std::move(cdata);
-    keep_binary(child, v);
-    auto* out = new dftu_series();
-    out->type = TypeId::List;
-    out->encoding = Encoding::Flat;
-    out->length = v->length;
-    out->null_count = v->null_count;
-    out->validity = v->validity;  // a null input row stays a null list
-    const std::size_t loff_bytes = list_off.size() * sizeof(std::int32_t);
-    out->offsets = new_buffer(loff_bytes);
-    std::memcpy(writable(out->offsets), list_off.data(), loff_bytes);
-    out->set_child(adopt_series(child));
-    return out;
+    return true;
 }
 
 // The first (last, when `from_right`) place in row [s, e) of p where `sep`
@@ -1130,20 +1035,13 @@ template <class Off>
 dftu_series* case_column_w(const dftu_series* v, CaseMap map, bool ascii_only) {
     const FlatStr<Off> f(v);
     if (!f.ok) return nullptr;
-    auto* out = new dftu_series();
-    out->type = v->type;
-    out->encoding = Encoding::Flat;
-    out->length = v->length;
-    share_nulls(out, v);
-    const std::int64_t base = f.lo();
-    const std::size_t data_size =
-        f.data != nullptr ? static_cast<std::size_t>(f.hi() - base) : 0;
-    window_offsets<Off>(*v, *out, base);
-    out->data = new_buffer(data_size);
-    if (data_size == 0) return out;
+    const TextSpan span = text_span<Off>(*v);
+    Series made = or_empty(text_like<Off>(*v, span));
+    if (!made.valid() || span.size == 0) return made.release();
+    const std::int64_t base = span.lo;
     const std::uint8_t* in = f.data + base;
-    std::uint8_t* o = writable(out->data);
-    const bool ascii = map_ascii(map, in, o, data_size);
+    std::uint8_t* o = writable(made.handle()->data);
+    const bool ascii = map_ascii(map, in, o, span.size);
     if (map == CaseMap::Capitalize || map == CaseMap::Title) {
         // A row's first byte has no previous byte: it is upper-cased when
         // lower, whatever sat before it in the buffer.
@@ -1157,8 +1055,7 @@ dftu_series* case_column_w(const dftu_series* v, CaseMap map, bool ascii_only) {
                 dstd::to_ascii_upper(static_cast<char>(in[s])));
         }
     }
-    if (ascii || ascii_only || !is_text(v)) return out;
-    const auto ascii_form = adopt_series(out);
+    if (ascii || ascii_only || !is_text(v)) return made.release();
     dftu_series* full = build_flat_string<Off>(
         f.n, [&](std::int64_t i) { return f.is_null(i); },
         [&](std::int64_t i) {
@@ -1186,15 +1083,18 @@ dftu_series* case_column(const dftu_series* v, CaseMap map,
 }
 
 // The class of a row that holds a byte of strsimd::is_aside. Such a byte of a
-// Binary row has no class and no case.
+// Binary row has no class and no case; `plain` is scratch for that row.
 bool in_class_aside(dataframe::strsimd::BitKind kind, std::int32_t cls,
-                    dftracer::utils::dstd::StringView row, bool text) {
+                    dstd::StringView row, bool text,
+                    dstd::RawBuffer<char>& plain, TaskRefusals& refused) {
     if (text) return dataframe::text::in_class(cls, row);
-    dftracer::utils::dstd::String plain(row);
-    for (char& c : plain)
-        if (dataframe::strsimd::is_aside(kind, static_cast<std::uint8_t>(c)))
-            c = '?';
-    return dataframe::text::in_class(cls, plain);
+    if (!refused.granted(plain.try_resize(row.size()))) return false;
+    std::transform(row.begin(), row.end(), plain.begin(), [kind](char c) {
+        return dataframe::strsimd::is_aside(kind, static_cast<std::uint8_t>(c))
+                   ? '?'
+                   : c;
+    });
+    return dataframe::text::in_class(cls, {plain.data(), plain.size()});
 }
 
 dftu_series* is_impl(const dftu_series* v, int cls) {
@@ -1245,28 +1145,29 @@ dftu_series* is_impl(const dftu_series* v, int cls) {
                              (strat == dataframe::strsimd::PredStrategy::Auto &&
                               avg >= dataframe::strsimd::PRED_ROWS_MIN_AVG);
         Bits bits;
-        if (!by_rows) bits = compute_bits(kind, p, nbytes, 0, want_aux);
+        if (!by_rows && !compute_bits(kind, p, nbytes, 0, want_aux, bits))
+            return nullptr;
         const std::uint64_t* bad = bits.bad.data();
         const std::uint64_t* aux =
             want_aux && !by_rows ? bits.aux.data() : nullptr;
 
-        auto* out = new dftu_series();
-        out->type = TypeId::Bool;
-        out->encoding = Encoding::Flat;
-        out->length = f.n;
-        out->null_count = v->null_count;
-        out->validity = v->validity;
-        const std::size_t bytes = buffer_bytes(TypeId::Bool, f.n);
-        out->data = new_buffer(bytes);
-        std::memset(writable(out->data), 0, bytes);
-        std::uint8_t* res = writable(out->data);
-        dftracer::utils::dstd::Vector<std::uint8_t> aside(by_rows ? bytes : 0,
-                                                          0);
-        const auto set_aside_row = [&](std::int64_t i) {
-            if (in_class_aside(kind, cls, f.text(i), text))
-                res[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
-        };
+        Series made{new_bool_series(f.n)};
+        if (!made.valid()) return nullptr;
+        share_nulls(made.handle(), v);
+        std::uint8_t* res = writable(made.handle()->data);
+        Scratch<std::uint8_t> aside;
+        if (by_rows) {
+            aside = or_empty(Scratch<std::uint8_t>::try_make(
+                buffer_bytes(TypeId::Bool, f.n), 0));
+            if (!aside.data()) return nullptr;
+        }
+        TaskRefusals refused;
         auto rows = [&](std::int64_t b, std::int64_t e) {
+            dstd::RawBuffer<char> plain;
+            const auto set_aside_row = [&](std::int64_t i) {
+                if (in_class_aside(kind, cls, f.text(i), text, plain, refused))
+                    res[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
+            };
             if (by_rows) {
                 dataframe::strsimd::class_rows(kind, f.data, f.off, lo, b, e,
                                                res, aside.data());
@@ -1306,7 +1207,7 @@ dftu_series* is_impl(const dftu_series* v, int cls) {
             parallel_for(f.n, ROW_GRAIN, rows);
         else
             rows(0, f.n);
-        return out;
+        return refused.settle() ? made.release() : nullptr;
     });
 }
 
@@ -1525,19 +1426,20 @@ dftu_series* cat_impl(const dftu_series* a, const dftu_series* b) {
     FlatStr<OffA> fa(a);
     FlatStr<OffB> fb(b);
     if (!fa.ok || !fb.ok) return nullptr;
-    dftu_series* out = build_flat_string(
+    Series made{build_flat_string(
         fa.n, [&](std::int64_t i) { return fa.is_null(i) || fb.is_null(i); },
         [&](std::int64_t i) { return fa.len(i) + fb.len(i); },
         [&](std::int64_t i, std::uint8_t* dst) {
             copy_bytes(dst, fa.row(i), fa.len(i));
             copy_bytes(dst + fa.len(i), fb.row(i), fb.len(i));
-        });
-    keep_binary(keep_binary(out, a), b);
-    if (!out) return nullptr;
-    if (fa.validity == nullptr && fb.validity == nullptr) return out;
+        })};
+    keep_binary(keep_binary(made.handle(), a), b);
+    if (!made.valid() || (fa.validity == nullptr && fb.validity == nullptr))
+        return made.release();
     // A null on either side is null: the validity is the two ANDed.
     const std::size_t vbytes = buffer_bytes(TypeId::Bool, fa.n);
-    auto valid = new_buffer(vbytes);
+    BufferView valid = or_empty(try_make_buffer(vbytes));
+    if (!valid.block()) return nullptr;
     std::int64_t valid_rows = 0;
     for (std::size_t k = 0; k < vbytes; ++k) {
         std::uint8_t w =
@@ -1550,9 +1452,9 @@ dftu_series* cat_impl(const dftu_series* a, const dftu_series* b) {
         writable(valid)[k] = w;
         valid_rows += dstd::bits::popcount_u64(w);
     }
-    out->null_count = fa.n - valid_rows;
-    out->validity = out->null_count != 0 ? std::move(valid) : BufferView{};
-    return out;
+    made.handle()->null_count = fa.n - valid_rows;
+    if (valid_rows != fa.n) made.handle()->validity = std::move(valid);
+    return made.release();
 }
 
 template <class ChildOff>
@@ -1599,39 +1501,59 @@ dftu_series* join_impl(const dftu_series* v, const dftu_series& child,
 
 // Pass 1 of a string-to-list split over the rows of `f`: `row(i, s, e, parts,
 // bytes)` adds the parts and bytes of non-null row i, whose bytes are
-// [s, e) of the column. `list_off` gets the part count up to each row. False
-// when the parts or bytes outgrow int32 offsets.
+// [s, e) of the column, or gives false when the memory is not available. The
+// result is the part count up to each row: no block when `row` gave false or
+// the parts or bytes outgrow int32 offsets.
 template <class F, class Row>
-bool list_pass1(const F& f, std::int64_t lo,
-                dftracer::utils::dstd::Vector<std::int32_t>& list_off,
-                std::int64_t& parts, std::int64_t& bytes, Row&& row) {
+BufferView list_pass1(const F& f, std::int64_t lo, std::int64_t& parts,
+                      std::int64_t& bytes, Row&& row) {
+    BufferView offsets = or_empty(try_make_buffer(
+        static_cast<std::size_t>(f.n + 1) * sizeof(std::int32_t)));
+    if (!offsets.block()) return {};
+    auto* const list_off = reinterpret_cast<std::int32_t*>(writable(offsets));
+    list_off[0] = 0;
     for (std::int64_t i = 0; i < f.n; ++i) {
         if (!f.is_null(i)) {
             const std::size_t s = static_cast<std::size_t>(f.off[i] - lo);
             const std::size_t e = static_cast<std::size_t>(f.off[i + 1] - lo);
-            row(i, s, e, parts, bytes);
-            if (parts > std::numeric_limits<std::int32_t>::max()) return false;
+            if (!row(i, s, e, parts, bytes) ||
+                parts > std::numeric_limits<std::int32_t>::max())
+                return {};
         }
-        list_off[static_cast<std::size_t>(i + 1)] =
-            static_cast<std::int32_t>(parts);
+        list_off[i + 1] = static_cast<std::int32_t>(parts);
     }
-    return bytes <= std::numeric_limits<std::int32_t>::max();
+    if (bytes > std::numeric_limits<std::int32_t>::max()) return {};
+    return offsets;
 }
 
-// The part offsets (starting at 0) and the part bytes that pass 2 writes.
-struct ListBuffers {
-    BufferView coff;
-    BufferView cdata;
-    std::int32_t* co;
-    std::uint8_t* cd;
+// The parts that pass 2 writes: a String column of `parts` rows and `bytes`
+// bytes. Invalid when the memory is not available.
+Series new_parts(std::int64_t parts, std::int64_t bytes) {
+    BufferView offsets = or_empty(try_make_buffer(
+        static_cast<std::size_t>(parts + 1) * sizeof(std::int32_t)));
+    if (!offsets.block()) return {};
+    reinterpret_cast<std::int32_t*>(writable(offsets))[0] = 0;
+    Series made{
+        new_flat(TypeId::String, parts, static_cast<std::size_t>(bytes))};
+    if (made.valid()) made.handle()->offsets = std::move(offsets);
+    return made;
+}
 
-    ListBuffers(std::int64_t parts, std::int64_t bytes)
-        : coff(new_buffer(static_cast<std::size_t>(parts + 1) *
-                          sizeof(std::int32_t))),
-          cdata(new_buffer(static_cast<std::size_t>(bytes))),
-          co(reinterpret_cast<std::int32_t*>(writable(coff))),
-          cd(writable(cdata)) {
-        co[0] = 0;
+// Writes the parts one after the other into a column of new_parts.
+struct PartWriter {
+    std::int32_t* offsets;
+    std::uint8_t* bytes;
+    std::int64_t at = 0;
+
+    explicit PartWriter(const Series& out)
+        : offsets(
+              reinterpret_cast<std::int32_t*>(writable(out.handle()->offsets))),
+          bytes(writable(out.handle()->data)) {}
+
+    void put(const std::uint8_t* src, std::int64_t size) {
+        copy_bytes(bytes + at, src, size);
+        at += size;
+        *++offsets = static_cast<std::int32_t>(at);
     }
 };
 
@@ -1643,72 +1565,68 @@ dftu_series* split_impl(const dftu_series* v, const F& f,
     const auto [lo, nbytes, p] = row_bytes(f);
     const std::size_t sl = sep.size();
     Bits cand;
-    if (sl != 0)
-        cand = compute_bits(dataframe::strsimd::BitKind::Eq, p, nbytes,
-                            static_cast<std::uint8_t>(sep[0]), false);
+    if (sl != 0 &&
+        !compute_bits(dataframe::strsimd::BitKind::Eq, p, nbytes,
+                      static_cast<std::uint8_t>(sep[0]), false, cand))
+        return nullptr;
 
     // Pass 1: where the separator occurs in each row, the part counts and
     // the bytes the parts hold.
-    dftracer::utils::dstd::Vector<std::size_t> hits;
-    dftracer::utils::dstd::Vector<std::int32_t> list_off(
-        static_cast<std::size_t>(n + 1), 0);
+    dstd::RawBuffer<std::size_t> hits;
+    TaskRefusals refused;
     std::int64_t parts = 0, bytes = 0;
-    if (!list_pass1(
-            f, lo, list_off, parts, bytes,
-            [&](std::int64_t, std::size_t s, std::size_t e,
-                std::int64_t& n_parts, std::int64_t& n_bytes) {
-                const std::size_t before = hits.size();
-                const auto room = [&] {
-                    return max_splits <= 0 ||
-                           static_cast<std::int64_t>(hits.size() - before) <
-                               max_splits;
-                };
-                if (!from_right) {
-                    std::size_t pos = s;
-                    while (sl != 0 && pos < e && room()) {
-                        const std::size_t q =
-                            find_sep(cand.bad.data(), p, pos, e, sep, false);
-                        if (q == dataframe::strsimd::NPOS) break;
-                        hits.push_back(q);
-                        pos = q + sl;
-                    }
-                } else {
-                    // As Python's rsplit: scan from the end, so an
-                    // overlapping separator splits at its last place.
-                    std::size_t end = e;
-                    while (sl != 0 && end > s && room()) {
-                        const std::size_t q =
-                            find_sep(cand.bad.data(), p, s, end, sep, true);
-                        if (q == dataframe::strsimd::NPOS) break;
-                        hits.push_back(q);
-                        end = q;
-                    }
-                    std::reverse(
-                        hits.begin() + static_cast<std::ptrdiff_t>(before),
-                        hits.end());
+    BufferView list_off = list_pass1(
+        f, lo, parts, bytes,
+        [&](std::int64_t, std::size_t s, std::size_t e, std::int64_t& n_parts,
+            std::int64_t& n_bytes) {
+            const std::size_t before = hits.size();
+            const auto room = [&] {
+                return max_splits <= 0 ||
+                       static_cast<std::int64_t>(hits.size() - before) <
+                           max_splits;
+            };
+            if (!from_right) {
+                std::size_t pos = s;
+                while (sl != 0 && pos < e && room()) {
+                    const std::size_t q =
+                        find_sep(cand.bad.data(), p, pos, e, sep, false);
+                    if (q == dataframe::strsimd::NPOS) break;
+                    if (!refused.push(hits, q)) return false;
+                    pos = q + sl;
                 }
-                const std::int64_t h =
-                    static_cast<std::int64_t>(hits.size() - before);
-                n_parts += h + 1;
-                n_bytes += static_cast<std::int64_t>(e - s) -
-                           h * static_cast<std::int64_t>(sl);
-            }))
-        return nullptr;
+            } else {
+                // As Python's rsplit: scan from the end, so an
+                // overlapping separator splits at its last place.
+                std::size_t end = e;
+                while (sl != 0 && end > s && room()) {
+                    const std::size_t q =
+                        find_sep(cand.bad.data(), p, s, end, sep, true);
+                    if (q == dataframe::strsimd::NPOS) break;
+                    if (!refused.push(hits, q)) return false;
+                    end = q;
+                }
+                std::reverse(hits.begin() + before, hits.end());
+            }
+            const std::int64_t h =
+                static_cast<std::int64_t>(hits.size() - before);
+            n_parts += h + 1;
+            n_bytes += static_cast<std::int64_t>(e - s) -
+                       h * static_cast<std::int64_t>(sl);
+            return true;
+        });
+    if (!refused.settle() || !list_off.block()) return nullptr;
 
     // Pass 2: copy the parts.
-    ListBuffers out(parts, bytes);
-    std::int32_t* const co = out.co;
-    std::uint8_t* const cd = out.cd;
-    std::int64_t at = 0, k = 0;
+    Series out = new_parts(parts, bytes);
+    if (!out.valid()) return nullptr;
+    PartWriter writer(out);
     std::size_t h = 0;
     for (std::int64_t i = 0; i < n; ++i) {
         if (f.is_null(i)) continue;
         const std::size_t e = static_cast<std::size_t>(f.off[i + 1] - lo);
         std::size_t start = static_cast<std::size_t>(f.off[i] - lo);
         auto emit = [&](std::size_t from, std::size_t to) {
-            copy_bytes(cd + at, p + from, static_cast<std::int64_t>(to - from));
-            at += static_cast<std::int64_t>(to - from);
-            co[++k] = static_cast<std::int32_t>(at);
+            writer.put(p + from, static_cast<std::int64_t>(to - from));
         };
         while (h < hits.size() && hits[h] < e) {
             emit(start, hits[h]);
@@ -1717,8 +1635,7 @@ dftu_series* split_impl(const dftu_series* v, const F& f,
         }
         emit(start, e);
     }
-    return make_str_list(v, list_off, parts, std::move(out.coff),
-                         std::move(out.cdata));
+    return list_like(*v, std::move(list_off), std::move(out));
 }
 
 template <class F>
@@ -1727,31 +1644,28 @@ dftu_series* partition_impl(const dftu_series* v, const F& f,
     const std::int64_t n = f.n;
     const auto [lo, nbytes, p] = row_bytes(f);
     const std::size_t sl = sep.size();
-    const Bits cand = compute_bits(dataframe::strsimd::BitKind::Eq, p, nbytes,
-                                   static_cast<std::uint8_t>(sep[0]), false);
-    dftracer::utils::dstd::Vector<std::size_t> at(static_cast<std::size_t>(n),
-                                                  dataframe::strsimd::NPOS);
-    dftracer::utils::dstd::Vector<std::int32_t> list_off(
-        static_cast<std::size_t>(n + 1), 0);
-    std::int64_t parts = 0, bytes = 0;
-    if (!list_pass1(f, lo, list_off, parts, bytes,
-                    [&](std::int64_t i, std::size_t s, std::size_t e,
-                        std::int64_t& n_parts, std::int64_t& n_bytes) {
-                        at[static_cast<std::size_t>(i)] =
-                            find_sep(cand.bad.data(), p, s, e, sep, right);
-                        n_parts += 3;
-                        n_bytes += static_cast<std::int64_t>(e - s);
-                    }))
+    Bits cand;
+    if (!compute_bits(dataframe::strsimd::BitKind::Eq, p, nbytes,
+                      static_cast<std::uint8_t>(sep[0]), false, cand))
         return nullptr;
-    ListBuffers out(parts, bytes);
-    std::int32_t* const co = out.co;
-    std::uint8_t* const cd = out.cd;
-    std::int64_t w = 0, k = 0;
-    auto put = [&](const std::uint8_t* src, std::int64_t len) {
-        copy_bytes(cd + w, src, len);
-        w += len;
-        co[++k] = static_cast<std::int32_t>(w);
-    };
+    Scratch<std::size_t> at = or_empty(Scratch<std::size_t>::try_make(
+        static_cast<std::size_t>(n), dataframe::strsimd::NPOS));
+    if (!at.data()) return nullptr;
+    std::int64_t parts = 0, bytes = 0;
+    BufferView list_off =
+        list_pass1(f, lo, parts, bytes,
+                   [&](std::int64_t i, std::size_t s, std::size_t e,
+                       std::int64_t& n_parts, std::int64_t& n_bytes) {
+                       at[static_cast<std::size_t>(i)] =
+                           find_sep(cand.bad.data(), p, s, e, sep, right);
+                       n_parts += 3;
+                       n_bytes += static_cast<std::int64_t>(e - s);
+                       return true;
+                   });
+    if (!list_off.block()) return nullptr;
+    Series out = new_parts(parts, bytes);
+    if (!out.valid()) return nullptr;
+    PartWriter writer(out);
     for (std::int64_t i = 0; i < n; ++i) {
         if (f.is_null(i)) continue;
         const std::size_t s = static_cast<std::size_t>(f.off[i] - lo);
@@ -1761,22 +1675,21 @@ dftu_series* partition_impl(const dftu_series* v, const F& f,
             // Python: (row, "", "") for partition, ("", "", row) for
             // rpartition.
             if (!right) {
-                put(p + s, static_cast<std::int64_t>(e - s));
-                put(p, 0);
-                put(p, 0);
+                writer.put(p + s, static_cast<std::int64_t>(e - s));
+                writer.put(p, 0);
+                writer.put(p, 0);
             } else {
-                put(p, 0);
-                put(p, 0);
-                put(p + s, static_cast<std::int64_t>(e - s));
+                writer.put(p, 0);
+                writer.put(p, 0);
+                writer.put(p + s, static_cast<std::int64_t>(e - s));
             }
             continue;
         }
-        put(p + s, static_cast<std::int64_t>(q - s));
-        put(p + q, static_cast<std::int64_t>(sl));
-        put(p + q + sl, static_cast<std::int64_t>(e - q - sl));
+        writer.put(p + s, static_cast<std::int64_t>(q - s));
+        writer.put(p + q, static_cast<std::int64_t>(sl));
+        writer.put(p + q + sl, static_cast<std::int64_t>(e - q - sl));
     }
-    return make_str_list(v, list_off, parts, std::move(out.coff),
-                         std::move(out.cdata));
+    return list_like(*v, std::move(list_off), std::move(out));
 }
 
 // Whether `v` is a flat text column with no byte outside ASCII.
@@ -1797,22 +1710,18 @@ dftu_series* rfind_impl(const dftu_series* v, const F& f,
     const auto [lo, nbytes, p] = row_bytes(f);
     Bits cand;
     std::atomic<bool> wide{needle.empty()};
-    if (!needle.empty())
-        cand = compute_bits(dataframe::strsimd::BitKind::Eq, p, nbytes,
-                            static_cast<std::uint8_t>(needle[0]), false, &wide);
+    if (!needle.empty() &&
+        !compute_bits(dataframe::strsimd::BitKind::Eq, p, nbytes,
+                      static_cast<std::uint8_t>(needle[0]), false, cand, &wide))
+        return nullptr;
     const bool bytes = !is_text(v) || !wide.load(std::memory_order_relaxed);
     const auto index = [bytes, text = p](std::size_t row, std::size_t hit) {
         const auto at = static_cast<std::int64_t>(hit - row);
         return bytes ? at : chars_before(text + row, at);
     };
-    auto* out = new dftu_series();
-    out->type = TypeId::Int64;
-    out->encoding = Encoding::Flat;
-    out->length = f.n;
-    out->null_count = v->null_count;
-    out->validity = v->validity;
-    out->data = new_buffer(buffer_bytes(TypeId::Int64, f.n));
-    auto* r = reinterpret_cast<std::int64_t*>(writable(out->data));
+    dftu_series* const out = new_int64_like(*v);
+    if (!out) return nullptr;
+    auto* const r = writable_as<std::int64_t>(*out);
     for (std::int64_t i = 0; i < f.n; ++i) {
         if (f.is_null(i)) {
             r[i] = 0;
@@ -1875,11 +1784,13 @@ dftu_series* affix_entry(const dftu_series* v,
 
 dftu_series* dftu_series_str_slice(const dftu_series* v, std::int64_t start,
                                    std::int64_t length) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_slice");
     return slice_entry<dftu_series_str_slice, slice_impl>(v, start, length);
 }
 
 dftu_series* dftu_series_str_slice_stop(const dftu_series* v,
                                         std::int64_t start, std::int64_t stop) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_slice_stop");
     return slice_entry<dftu_series_str_slice_stop, slice_stop_impl>(v, start,
                                                                     stop);
 }
@@ -1887,6 +1798,7 @@ dftu_series* dftu_series_str_slice_stop(const dftu_series* v,
 dftu_series* dftu_series_str_pad(const dftu_series* v, std::int64_t width,
                                  std::int32_t side, const char* fill,
                                  std::int32_t fill_size) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_pad");
     if (!v || !is_string_kind(v->type) || !fill || fill_size < 1 ||
         side < DFTU_STR_SIDE_START || side > DFTU_STR_SIDE_BOTH)
         return nullptr;
@@ -1897,19 +1809,28 @@ dftu_series* dftu_series_str_pad(const dftu_series* v, std::int64_t width,
     return pad_impl(v, width, side,
                     {fill, static_cast<std::size_t>(fill_size)});
 }
+
+// The C entry `name` of a pad by one char.
+static dftu_series* pad_entry(dstd::StringView name, const dftu_series* v,
+                              std::int64_t width, dftu_str_side side,
+                              char fill) {
+    const dataframe::EntryName entry_name(name);
+    return dftu_series_str_pad(v, width, side, &fill, 1);
+}
 dftu_series* dftu_series_str_pad_start(const dftu_series* v, std::int64_t width,
                                        char fill) {
-    return dftu_series_str_pad(v, width, DFTU_STR_SIDE_START, &fill, 1);
+    return pad_entry("str_pad_start", v, width, DFTU_STR_SIDE_START, fill);
 }
 dftu_series* dftu_series_str_pad_end(const dftu_series* v, std::int64_t width,
                                      char fill) {
-    return dftu_series_str_pad(v, width, DFTU_STR_SIDE_END, &fill, 1);
+    return pad_entry("str_pad_end", v, width, DFTU_STR_SIDE_END, fill);
 }
 dftu_series* dftu_series_str_center(const dftu_series* v, std::int64_t width,
                                     char fill) {
-    return dftu_series_str_pad(v, width, DFTU_STR_SIDE_BOTH, &fill, 1);
+    return pad_entry("str_center", v, width, DFTU_STR_SIDE_BOTH, fill);
 }
 dftu_series* dftu_series_str_zfill(const dftu_series* v, std::int64_t width) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_zfill");
     if (!v || !is_string_kind(v->type)) return nullptr;
     DFTU_DICTIONARY_ELEMENTWISE(v, dftu_series_str_zfill, width);
     DFTU_FLAT_OPERAND(v, flat_v, dftu_series_str_zfill(flat_v, width));
@@ -1918,6 +1839,7 @@ dftu_series* dftu_series_str_zfill(const dftu_series* v, std::int64_t width) {
 
 dftu_series* dftu_series_str_split(const dftu_series* v, const char* sep,
                                    std::int32_t sep_size) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_split");
     return dftu_series_str_split_n(v, sep, sep_size, 0, 0);
 }
 
@@ -1925,6 +1847,7 @@ dftu_series* dftu_series_str_split_n(const dftu_series* v, const char* sep,
                                      std::int32_t sep_size,
                                      std::int64_t max_splits,
                                      std::int32_t from_right) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_split_n");
     if (!v || !is_string_kind(v->type)) return nullptr;
     DFTU_FLAT_OPERAND(
         v, flat_v,
@@ -1940,6 +1863,7 @@ dftu_series* dftu_series_str_split_n(const dftu_series* v, const char* sep,
 dftu_series* dftu_series_str_partition(const dftu_series* v, const char* sep,
                                        std::int32_t sep_size,
                                        std::int32_t from_right) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_partition");
     if (!v || !is_string_kind(v->type) || sep_size <= 0) return nullptr;
     DFTU_FLAT_OPERAND(
         v, flat_v,
@@ -1953,6 +1877,7 @@ dftu_series* dftu_series_str_partition(const dftu_series* v, const char* sep,
 
 dftu_series* dftu_series_str_find(const dftu_series* v, const char* needle,
                                   std::int32_t needle_size) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_find");
     const dftracer::utils::dstd::StringView n(
         needle, static_cast<std::size_t>(needle_size));
     if (v && (!is_text(v) || is_flat_ascii(v)))
@@ -1969,6 +1894,7 @@ dftu_series* dftu_series_str_find(const dftu_series* v, const char* needle,
 
 dftu_series* dftu_series_str_rfind(const dftu_series* v, const char* needle,
                                    std::int32_t needle_size) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_rfind");
     if (!v || !is_string_kind(v->type)) return nullptr;
     DFTU_FLAT_OPERAND(v, flat_v,
                       dftu_series_str_rfind(flat_v, needle, needle_size));
@@ -1978,34 +1904,40 @@ dftu_series* dftu_series_str_rfind(const dftu_series* v, const char* needle,
 }
 
 dftu_series* dftu_series_str_strip(const dftu_series* v) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_strip");
     DFTU_DICTIONARY_ELEMENTWISE(v, dftu_series_str_strip);
     DFTU_FLAT_OPERAND(v, flat_v, dftu_series_str_strip(flat_v));
     return strip_impl(v, false, true, true);
 }
 dftu_series* dftu_series_str_lstrip(const dftu_series* v) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_lstrip");
     DFTU_DICTIONARY_ELEMENTWISE(v, dftu_series_str_lstrip);
     DFTU_FLAT_OPERAND(v, flat_v, dftu_series_str_lstrip(flat_v));
     return strip_impl(v, false, true, false);
 }
 dftu_series* dftu_series_str_rstrip(const dftu_series* v) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_rstrip");
     DFTU_DICTIONARY_ELEMENTWISE(v, dftu_series_str_rstrip);
     DFTU_FLAT_OPERAND(v, flat_v, dftu_series_str_rstrip(flat_v));
     return strip_impl(v, false, false, true);
 }
 
 dftu_series* dftu_series_to_lowercase(const dftu_series* v) {
+    const dftracer::utils::dataframe::EntryName entry_name("to_lowercase");
     DFTU_DICTIONARY_ELEMENTWISE(v, dftu_series_to_lowercase);
     DFTU_FLAT_OPERAND(v, flat_v, dftu_series_to_lowercase(flat_v));
     return case_column(v, CaseMap::Lower);
 }
 
 dftu_series* dftu_series_to_uppercase(const dftu_series* v) {
+    const dftracer::utils::dataframe::EntryName entry_name("to_uppercase");
     DFTU_DICTIONARY_ELEMENTWISE(v, dftu_series_to_uppercase);
     DFTU_FLAT_OPERAND(v, flat_v, dftu_series_to_uppercase(flat_v));
     return case_column(v, CaseMap::Upper);
 }
 
 dftu_series* dftu_series_str_case(const dftu_series* v, std::int32_t op) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_case");
     if (!v || !is_string_kind(v->type)) return nullptr;
     DFTU_DICTIONARY_ELEMENTWISE(v, dftu_series_str_case, op);
     DFTU_FLAT_OPERAND(v, flat_v, dftu_series_str_case(flat_v, op));
@@ -2023,6 +1955,7 @@ dftu_series* dftu_series_str_case(const dftu_series* v, std::int32_t op) {
 }
 
 dftu_series* dftu_series_str_is(const dftu_series* v, std::int32_t cls) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_is");
     if (!v) return nullptr;
     DFTU_FLAT_OPERAND(v, flat_v, dftu_series_str_is(flat_v, cls));
     return is_impl(v, cls);
@@ -2030,6 +1963,7 @@ dftu_series* dftu_series_str_is(const dftu_series* v, std::int32_t cls) {
 
 dftu_series* dftu_series_str_count(const dftu_series* v, const char* pat,
                                    std::int32_t pat_size) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_count");
     if (!v || !is_string_kind(v->type)) return nullptr;
     dftracer::utils::dstd::StringView p(pat,
                                         static_cast<std::size_t>(pat_size));
@@ -2048,6 +1982,7 @@ dftu_series* dftu_series_str_count(const dftu_series* v, const char* pat,
 dftu_series* dftu_series_str_count_matches(const dftu_series* v,
                                            const char* pattern,
                                            std::int32_t pattern_size) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_count_matches");
     if (!v || !pattern || !is_string_kind(v->type)) return nullptr;
     const dftracer::utils::dstd::StringView text(
         pattern, static_cast<std::size_t>(pattern_size));
@@ -2072,6 +2007,7 @@ dftu_series* dftu_series_str_count_matches(const dftu_series* v,
 dftu_series* dftu_series_str_remove_prefix(const dftu_series* v,
                                            const char* prefix,
                                            std::int32_t len) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_remove_prefix");
     return affix_entry<dftu_series_str_remove_prefix, true>(
         v, {prefix, static_cast<std::size_t>(len)});
 }
@@ -2079,11 +2015,13 @@ dftu_series* dftu_series_str_remove_prefix(const dftu_series* v,
 dftu_series* dftu_series_str_remove_suffix(const dftu_series* v,
                                            const char* suffix,
                                            std::int32_t len) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_remove_suffix");
     return affix_entry<dftu_series_str_remove_suffix, false>(
         v, {suffix, static_cast<std::size_t>(len)});
 }
 
 dftu_series* dftu_series_str_repeat(const dftu_series* v, std::int64_t n) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_repeat");
     if (!v || !is_string_kind(v->type) || n < 0) return nullptr;
     DFTU_DICTIONARY_ELEMENTWISE(v, dftu_series_str_repeat, n);
     DFTU_FLAT_OPERAND(v, flat_v, dftu_series_str_repeat(flat_v, n));
@@ -2091,6 +2029,7 @@ dftu_series* dftu_series_str_repeat(const dftu_series* v, std::int64_t n) {
 }
 
 dftu_series* dftu_series_str_cat(const dftu_series* a, const dftu_series* b) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_cat");
     if (!a || !b) return nullptr;
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_str_cat(flat_a, b));
     DFTU_FLAT_OPERAND(b, flat_b, dftu_series_str_cat(a, flat_b));
@@ -2116,28 +2055,33 @@ dftu_series* str_ascii_map(const dftu_series* v, StrMapOp op) {
         v, op == StrMapOp::AsciiLower ? CaseMap::Lower : CaseMap::Upper, true);
 }
 
-Series str_affix(const Series& v, dstd::StringView piece, bool before) {
-    const Series flat = v.is_flat() ? v.share() : v.materialize();
+dstd::Result<Series> str_affix(const Series& v, dstd::StringView piece,
+                               bool before) {
+    DFTRACER_UTILS_TRY(const Series flat, try_materialize(*v.handle()));
     const auto size = static_cast<std::int64_t>(piece.size());
     const auto* bytes = reinterpret_cast<const std::uint8_t*>(piece.data());
-    return Series{map_strings(
-        flat.handle(),
-        [size](const auto& f, std::int64_t i) { return f.len(i) + size; },
-        [&](const auto& f, std::int64_t i, std::uint8_t* dst) {
-            if (before) {
-                copy_bytes(dst, bytes, size);
-                copy_bytes(dst + size, f.row(i), f.len(i));
-            } else {
-                copy_bytes(dst, f.row(i), f.len(i));
-                copy_bytes(dst + f.len(i), bytes, size);
-            }
-        })};
+    const auto fill = [&](const auto& f, std::int64_t i, std::uint8_t* dst) {
+        if (before) {
+            copy_bytes(dst, bytes, size);
+            copy_bytes(dst + size, f.row(i), f.len(i));
+        } else {
+            copy_bytes(dst, f.row(i), f.len(i));
+            copy_bytes(dst + f.len(i), bytes, size);
+        }
+    };
+    return try_entry([&] {
+        return map_strings(
+            flat.handle(),
+            [size](const auto& f, std::int64_t i) { return f.len(i) + size; },
+            fill);
+    });
 }
 
 }  // namespace dftracer::utils::dataframe
 
 dftu_series* dftu_series_list_join(const dftu_series* v, const char* sep,
                                    std::int32_t sep_size) {
+    const dftracer::utils::dataframe::EntryName entry_name("list_join");
     DFTU_FLAT_OPERAND(v, flat_v, dftu_series_list_join(flat_v, sep, sep_size));
     DFTU_LIST_OPERAND(v, narrow, dftu_series_list_join(narrow, sep, sep_size));
     if (!v || v->type != TypeId::List || v->encoding != Encoding::Flat)
@@ -2163,6 +2107,7 @@ dftu_series* dftu_series_list_join(const dftu_series* v, const char* sep,
 
 dftu_series* dftu_series_str_findall(const dftu_series* v, const char* pattern,
                                      std::int32_t pattern_size) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_findall");
     return dftu_series_str_findall_group(v, pattern, pattern_size, 0);
 }
 
@@ -2170,6 +2115,7 @@ dftu_series* dftu_series_str_findall_group(const dftu_series* v,
                                            const char* pattern,
                                            std::int32_t pattern_size,
                                            std::int64_t group) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_findall_group");
     if (!v || !pattern || !is_string_kind(v->type)) return nullptr;
     DFTU_FLAT_OPERAND(
         v, flat_v,
@@ -2181,15 +2127,11 @@ dftu_series* dftu_series_str_findall_group(const dftu_series* v,
     const auto* re = pattern_for(v, compiled_re.get());
     if (!re) return nullptr;
     dataframe::kernels::LimitedRows limited;
-    dftu_series* out = list_transform(
-        v, [&](dftracer::utils::dstd::StringView row,
-               dftracer::utils::dstd::Vector<dftracer::utils::dstd::String>&
-                   parts) {
+    dftu_series* out =
+        list_transform(v, [&](dstd::StringView row, GrowingText& parts) {
             const auto r =
                 duql::findall(*re, row, static_cast<std::size_t>(group),
-                              [&](dftracer::utils::dstd::StringView m) {
-                                  parts.emplace_back(m);
-                              });
+                              [&](dstd::StringView m) { parts.add(m); });
             if (r == duql::MatchResult::Limit) limited.add(row);
         });
     return limited.apply(out, v);
@@ -2214,36 +2156,31 @@ std::size_t utf8_next(const std::uint8_t* p, const std::uint8_t* end,
     return size;
 }
 
-bool decode_utf8(dftracer::utils::dstd::StringView s,
-                 dftracer::utils::dstd::Vector<std::uint32_t>& out) {
-    out.clear();
+// The codepoints of `s` in `out`, which has room for one a byte, and how many
+// there are; nullopt when `s` is not valid UTF-8.
+dstd::Optional<std::size_t> decode_utf8(dstd::StringView s,
+                                        std::uint32_t* out) {
     const auto* p = reinterpret_cast<const std::uint8_t*>(s.data());
     const auto* end = p + s.size();
+    std::size_t count = 0;
     while (p < end) {
-        std::uint32_t cp;
-        const std::size_t n = utf8_next(p, end, cp);
-        if (n == 0) return false;
-        out.push_back(cp);
+        const std::size_t n = utf8_next(p, end, out[count]);
+        if (n == 0) return dstd::nullopt;
+        ++count;
         p += n;
     }
-    return true;
+    return count;
 }
 
-void encode_utf8(std::uint32_t c, dftracer::utils::dstd::String& out) {
-    dftracer::utils::dstd::utf8_encode(c, [&](char b) { out.push_back(b); });
-}
-
-// A narrow String column whose row i is what `fn(row, buf)` leaves in `buf`;
-// `fn` returns false to make the row null. A null input row stays null.
-template <class Fn>
-dftu_series* transform_rows(const dftu_series* v, Fn fn) {
-    dftracer::utils::dstd::String buf;
-    return build_string_rows(v, [&](dftracer::utils::dstd::StringView s,
-                                    dftracer::utils::dstd::String& data) {
-        if (!fn(s, buf)) return false;
-        data.append(buf);
-        return true;
-    });
+void append_utf8(dstd::Span<const std::uint32_t> text, GrowingText& out) {
+    std::size_t bytes = 0;
+    for (const std::uint32_t c : text)
+        bytes += 1 + (c >= 0x80) + (c >= 0x800) + (c >= 0x10000);
+    std::uint8_t* at = out.extend(bytes);
+    if (!at) return;
+    for (const std::uint32_t c : text)
+        dstd::utf8_encode(
+            c, [&](char b) { *at++ = static_cast<std::uint8_t>(b); });
 }
 
 bool is_utf8_string(const dftu_series* v) {
@@ -2304,9 +2241,12 @@ bool build_translate_table(const dftu_series* from, const dftu_series* to,
     if (!read_rows(from, keys) || !read_rows(to, vals)) return false;
     dftracer::utils::dstd::Vector<std::uint32_t> key, val;
     for (std::size_t i = 0; i < keys.rows.size(); ++i) {
-        if (keys.nulls[i] || !decode_utf8(keys.rows[i], key) || key.size() != 1)
+        key.resize(keys.rows[i].size());
+        val.resize(vals.rows[i].size());
+        if (keys.nulls[i] || decode_utf8(keys.rows[i], key.data()) != 1U)
             return false;
-        if (!vals.nulls[i] && !decode_utf8(vals.rows[i], val)) return false;
+        if (!vals.nulls[i] && !decode_utf8(vals.rows[i], val.data()))
+            return false;
         const auto rep = static_cast<std::int32_t>(t.reps.size());
         t.reps.push_back(vals.nulls[i] ? dftracer::utils::dstd::String()
                                        : vals.rows[i]);
@@ -2366,37 +2306,52 @@ class Wrapper {
           break_long_((flags & DFTU_WRAP_BREAK_LONG_WORDS) != 0),
           break_hyphens_((flags & DFTU_WRAP_BREAK_ON_HYPHENS) != 0) {}
 
-    // The lines of `src` joined by "\n" in `out`.
-    void run(dftracer::utils::dstd::Span<const std::uint32_t> src,
-             dftracer::utils::dstd::String& out) {
-        munge(src);
+    // Adds the lines of `src` joined by "\n" to `out`, which keeps a refusal.
+    void run(dstd::Span<const std::uint32_t> src, GrowingText& out) {
+        out_ = &out;
+        if (!munge(src)) return;
         if (break_hyphens_)
             split_hyphens();
         else
             split_spaces();
-        wrap(out);
+        wrap();
     }
 
    private:
-    void munge(dftracer::utils::dstd::Span<const std::uint32_t> src) {
-        t_.clear();
-        t_.reserve(src.size());
+    bool munge(dstd::Span<const std::uint32_t> src) {
+        constexpr std::uint32_t TAB = 8;
+        const auto tabs = static_cast<std::size_t>(
+            expand_tabs_ ? std::count(src.begin(), src.end(), '\t') : 0);
+        if (!out_->granted(t_.try_resize(src.size() + tabs * (TAB - 1))))
+            return false;
+        std::uint32_t* const text = t_.data();
+        std::size_t n = 0;
         std::uint32_t col = 0;
         for (const std::uint32_t c : src) {
             if (c == '\t' && expand_tabs_) {
-                const std::uint32_t k = 8 - col % 8;
-                t_.resize(t_.size() + k, std::uint32_t{' '});
+                const std::uint32_t k = TAB - col % TAB;
+                std::fill_n(text + n, k, std::uint32_t{' '});
+                n += k;
                 col += k;
                 continue;
             }
             col = (c == '\n' || c == '\r') ? 0 : col + 1;
-            t_.push_back(replace_ws_ && wrap_is_ws(c) ? std::uint32_t{' '} : c);
+            text[n++] = replace_ws_ && wrap_is_ws(c) ? std::uint32_t{' '} : c;
         }
+        t_.resize(n);
+        return true;
     }
 
+    // Adds `chunk` to `to`, or nothing once the memory was refused.
+    void keep(dstd::RawBuffer<WrapChunk>& to, WrapChunk chunk) {
+        if (to.size() < to.capacity() ||
+            (out_->is_whole() && out_->granted(to.try_reserve(
+                                     std::max(MIN_CHUNKS, 2 * to.size())))))
+            to.push_back(chunk);
+    }
     void emit(std::size_t s, std::size_t e) {
-        chunks_.push_back(
-            {static_cast<std::uint32_t>(s), static_cast<std::uint32_t>(e)});
+        keep(chunks_,
+             {static_cast<std::uint32_t>(s), static_cast<std::uint32_t>(e)});
     }
 
     void split_spaces() {
@@ -2425,7 +2380,7 @@ class Wrapper {
     // em-dash.
     void split_hyphens() {
         chunks_.clear();
-        const dftracer::utils::dstd::Vector<std::uint32_t>& t = t_;
+        const dstd::RawBuffer<std::uint32_t>& t = t_;
         const std::size_t n = t.size();
         std::size_t i = 0;
         while (i < n) {
@@ -2465,7 +2420,7 @@ class Wrapper {
     // The '-' at t_[j] ends a chunk: two letters, or a letter, '-' and a
     // letter, before it, and a letter, an optional '-' and a letter after it.
     bool hyphen_break(std::size_t j) const {
-        const dftracer::utils::dstd::Vector<std::uint32_t>& t = t_;
+        const dstd::RawBuffer<std::uint32_t>& t = t_;
         const std::size_t n = t.size();
         const bool before =
             (j >= 2 && wrap_is_letter(t[j - 2]) && wrap_is_letter(t[j - 1])) ||
@@ -2501,27 +2456,26 @@ class Wrapper {
                 if (hyphen > 0 && other) end = hyphen + 1;
             }
             const auto cut = chunk.s + static_cast<std::uint32_t>(end);
-            line_.push_back({chunk.s, cut});
+            keep(line_, {chunk.s, cut});
             chunk.s = cut;
         } else if (line_.empty()) {
-            line_.push_back(chunks_[pos]);
+            keep(line_, chunks_[pos]);
             taken_ = true;
         }
     }
 
-    void wrap(dftracer::utils::dstd::String& out) {
-        out.clear();
+    void wrap() {
         std::size_t pos = 0;
         const std::size_t total = chunks_.size();
         bool any_line = false;
-        while (pos < total) {
+        while (pos < total && out_->is_whole()) {
             line_.clear();
             std::int64_t cur_size = 0;
             if (drop_ws_ && any_line && space_chunk(chunks_[pos])) ++pos;
             while (pos < total) {
                 const std::int64_t l = chunks_[pos].len();
                 if (cur_size + l > width_) break;
-                line_.push_back(chunks_[pos++]);
+                keep(line_, chunks_[pos++]);
                 cur_size += l;
             }
             if (pos < total && chunks_[pos].len() > width_) {
@@ -2531,30 +2485,21 @@ class Wrapper {
                 cur_size = 0;
                 for (const WrapChunk& c : line_) cur_size += c.len();
             }
-            if (drop_ws_ && !line_.empty() && space_chunk(line_.back()))
-                line_.pop_back();
+            if (drop_ws_ && !line_.empty() &&
+                space_chunk(line_[line_.size() - 1]))
+                line_.resize(line_.size() - 1);
             if (line_.empty()) continue;
-            if (any_line) out.push_back('\n');
+            if (any_line) out_->append("\n");
             any_line = true;
-            for (const WrapChunk& c : line_) put(c, out);
+            // The chunks of a line follow one another in the text.
+            append_utf8(dstd::Span<const std::uint32_t>(
+                            t_.data() + line_[0].s,
+                            line_[line_.size() - 1].e - line_[0].s),
+                        *out_);
         }
     }
 
-    // Appends the text of `c`, a run of ASCII at a time.
-    void put(const WrapChunk& c, dftracer::utils::dstd::String& out) const {
-        std::uint32_t k = c.s;
-        while (k < c.e) {
-            std::uint32_t e = k;
-            while (e < c.e && t_[e] < 0x80) ++e;
-            if (e > k) {
-                const std::size_t at = out.size();
-                out.resize(at + (e - k));
-                char* dst = out.data() + at;
-                for (; k < e; ++k) *dst++ = static_cast<char>(t_[k]);
-            }
-            if (k < c.e) encode_utf8(t_[k++], out);
-        }
-    }
+    static constexpr std::size_t MIN_CHUNKS = 64;
 
     std::int64_t width_;
     bool expand_tabs_;
@@ -2563,15 +2508,17 @@ class Wrapper {
     bool break_long_;
     bool break_hyphens_;
     bool taken_ = false;
-    dftracer::utils::dstd::Vector<std::uint32_t> t_;
-    dftracer::utils::dstd::Vector<WrapChunk> chunks_;
-    dftracer::utils::dstd::Vector<WrapChunk> line_;
+    GrowingText* out_ = nullptr;
+    dstd::RawBuffer<std::uint32_t> t_;
+    dstd::RawBuffer<WrapChunk> chunks_;
+    dstd::RawBuffer<WrapChunk> line_;
 };
 
 }  // namespace
 
 dftu_series* dftu_series_str_normalize(const dftu_series* v,
                                        std::int32_t form) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_normalize");
     if (!is_utf8_string(v)) return nullptr;
     int options = UTF8PROC_STABLE;
     switch (form) {
@@ -2593,30 +2540,28 @@ dftu_series* dftu_series_str_normalize(const dftu_series* v,
     DFTU_DICTIONARY_ELEMENTWISE(v, dftu_series_str_normalize, form);
     DFTU_FLAT_OPERAND(v, flat_v, dftu_series_str_normalize(flat_v, form));
     const auto opts = static_cast<utf8proc_option_t>(options);
-    dftracer::utils::dstd::Vector<utf8proc_int32_t> cps;
-    return transform_rows(v, [&](dftracer::utils::dstd::StringView row,
-                                 dftracer::utils::dstd::String& out) {
-        out.clear();
+    dstd::RawBuffer<std::uint32_t> text;
+    return map_rows(v, [&](dstd::StringView row, GrowingText& out) {
         if (is_ascii_block(reinterpret_cast<const std::uint8_t*>(row.data()),
-                           static_cast<std::int64_t>(row.size()))) {
-            out.assign(row);
-            return true;
-        }
+                           static_cast<std::int64_t>(row.size())))
+            return out.append(row);
         const auto* src = reinterpret_cast<const utf8proc_uint8_t*>(row.data());
         const auto len = static_cast<utf8proc_ssize_t>(row.size());
-        if (cps.size() < row.size()) cps.resize(row.size());
-        auto n =
-            utf8proc_decompose(src, len, cps.data(),
-                               static_cast<utf8proc_ssize_t>(cps.size()), opts);
-        if (n > static_cast<utf8proc_ssize_t>(cps.size())) {
-            cps.resize(static_cast<std::size_t>(n));
-            n = utf8proc_decompose(src, len, cps.data(), n, opts);
+        if (!out.granted(text.try_reserve(row.size()))) return false;
+        const auto room = static_cast<utf8proc_ssize_t>(text.capacity());
+        const auto cps = [&] {
+            return reinterpret_cast<utf8proc_int32_t*>(text.data());
+        };
+        auto n = utf8proc_decompose(src, len, cps(), room, opts);
+        if (n > room) {
+            if (!out.granted(text.try_reserve(static_cast<std::size_t>(n))))
+                return false;
+            n = utf8proc_decompose(src, len, cps(), n, opts);
         }
         if (n < 0) return false;
-        n = utf8proc_normalize_utf32(cps.data(), n, opts);
+        n = utf8proc_normalize_utf32(cps(), n, opts);
         if (n < 0) return false;
-        for (utf8proc_ssize_t i = 0; i < n; ++i)
-            encode_utf8(static_cast<std::uint32_t>(cps[i]), out);
+        append_utf8({text.data(), static_cast<std::size_t>(n)}, out);
         return true;
     });
 }
@@ -2624,14 +2569,13 @@ dftu_series* dftu_series_str_normalize(const dftu_series* v,
 dftu_series* dftu_series_str_translate(const dftu_series* v,
                                        const dftu_series* from,
                                        const dftu_series* to) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_translate");
     if (!is_utf8_string(v) || !from || !to) return nullptr;
     DFTU_DICTIONARY_ELEMENTWISE(v, dftu_series_str_translate, from, to);
     DFTU_FLAT_OPERAND(v, flat_v, dftu_series_str_translate(flat_v, from, to));
     TranslateTable table;
     if (!build_translate_table(from, to, table)) return nullptr;
-    return transform_rows(v, [&](dftracer::utils::dstd::StringView row,
-                                 dftracer::utils::dstd::String& out) {
-        out.clear();
+    return map_rows(v, [&](dstd::StringView row, GrowingText& out) {
         const auto* begin = reinterpret_cast<const std::uint8_t*>(row.data());
         const auto* end = begin + row.size();
         const auto* run = begin;
@@ -2641,21 +2585,21 @@ dftu_series* dftu_series_str_translate(const dftu_series* v,
             if (n == 0) return false;
             const std::int32_t rep = table.find(cp);
             if (rep >= 0) {
-                out.append(reinterpret_cast<const char*>(run),
-                           static_cast<std::size_t>(p - run));
+                out.append({reinterpret_cast<const char*>(run),
+                            static_cast<std::size_t>(p - run)});
                 out.append(table.reps[static_cast<std::size_t>(rep)]);
                 run = p + n;
             }
             p += n;
         }
-        out.append(reinterpret_cast<const char*>(run),
-                   static_cast<std::size_t>(end - run));
-        return true;
+        return out.append({reinterpret_cast<const char*>(run),
+                           static_cast<std::size_t>(end - run)});
     });
 }
 
 dftu_series* dftu_series_str_wrap(const dftu_series* v, std::int64_t width,
                                   std::int32_t flags) {
+    const dftracer::utils::dataframe::EntryName entry_name("str_wrap");
     constexpr std::int32_t ALL_FLAGS =
         DFTU_WRAP_EXPAND_TABS | DFTU_WRAP_REPLACE_WHITESPACE |
         DFTU_WRAP_DROP_WHITESPACE | DFTU_WRAP_BREAK_LONG_WORDS |
@@ -2665,11 +2609,12 @@ dftu_series* dftu_series_str_wrap(const dftu_series* v, std::int64_t width,
     DFTU_DICTIONARY_ELEMENTWISE(v, dftu_series_str_wrap, width, flags);
     DFTU_FLAT_OPERAND(v, flat_v, dftu_series_str_wrap(flat_v, width, flags));
     Wrapper wrapper(width, flags);
-    dftracer::utils::dstd::Vector<std::uint32_t> cps;
-    return transform_rows(v, [&](dftracer::utils::dstd::StringView row,
-                                 dftracer::utils::dstd::String& out) {
-        if (!decode_utf8(row, cps)) return false;
-        wrapper.run(cps, out);
+    dstd::RawBuffer<std::uint32_t> text;
+    return map_rows(v, [&](dstd::StringView row, GrowingText& out) {
+        if (!out.granted(text.try_resize(row.size()))) return false;
+        const auto count = decode_utf8(row, text.data());
+        if (!count) return false;
+        wrapper.run({text.data(), *count}, out);
         return true;
     });
 }

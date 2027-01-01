@@ -101,10 +101,16 @@ std::size_t page_lent_heaps() noexcept;
 /// when the memory is not available.
 void* page_grow_huge(void* p, std::size_t size, std::size_t align);
 
-/// Resize a block from page_allocate as reallocate() describes. Ends the
-/// process when the memory is not available.
+/// Resize a block from page_allocate as reallocate() describes. When the
+/// memory is not available, ends the process if @p Fatal, else returns null
+/// with @p p unchanged.
+template <bool Fatal = true>
 void* page_reallocate(void* p, std::size_t old_size, std::size_t new_size,
                       std::size_t align);
+inline void* page_try_reallocate(void* p, std::size_t old_size,
+                                 std::size_t new_size, std::size_t align) {
+    return page_reallocate<false>(p, old_size, new_size, align);
+}
 
 PageStats page_stats() noexcept;
 /// The reserved field of page_stats() alone, without walking the pools.

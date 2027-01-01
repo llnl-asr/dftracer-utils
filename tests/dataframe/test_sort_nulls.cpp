@@ -102,7 +102,8 @@ TEST_CASE("argsort and topk_indices with nulls match a stable sort") {
         for (const bool largest : {false, true}) {
             dstd::Vector<std::int64_t> want = order(largest, true);
             want.resize(static_cast<std::size_t>(k));
-            CHECK(values_of(dataframe::topk_indices(s, k, largest)) == want);
+            CHECK(values_of(*dataframe::try_topk_indices(s, k, largest)) ==
+                  want);
         }
 }
 
@@ -111,15 +112,13 @@ TEST_CASE("a column of only nulls sorts in input order") {
     using I = dstd::Vector<std::int64_t>;
     CHECK(values_of(dataframe::argsort(s, false, true)) == I{0, 1, 2});
     CHECK(values_of(dataframe::argsort(s, true, false)) == I{0, 1, 2});
-    CHECK(values_of(dataframe::topk_indices(s, 2, true)) == I{0, 1});
+    CHECK(values_of(*dataframe::try_topk_indices(s, 2, true)) == I{0, 1});
 }
 
-TEST_CASE("an index column that is a selection is read through its values") {
+TEST_CASE("a selection is sorted through its values") {
     const dataframe::Series base = ints({10, 20, 30, 40, 50});
     const dataframe::Series picked = base.filter(base > 15);
     REQUIRE(picked.encoding() == dataframe::Encoding::Selection);
-    CHECK(dataframe::to_index_vector(picked) ==
-          dstd::Vector<std::int64_t>{20, 30, 40, 50});
     using I = dstd::Vector<std::int64_t>;
     CHECK(values_of(picked.sort(true)) == I{50, 40, 30, 20});
     CHECK(values_of(picked.top_k(2)) == I{50, 40});
@@ -310,11 +309,13 @@ TEST_CASE("the unbiased moments survive a serialized partial and a merge") {
     auto whole = part(0, x.size());
     auto left = part(0, 3);
     auto right = dftu_utils_test::ok(dataframe::agg_deserialize(
-        dataframe::agg_serialize(*part(3, x.size()))));
-    dataframe::agg_merge(*left, *right);
+        dftu_utils_test::ok(dataframe::agg_serialize(*part(3, x.size())))));
+    dftu_utils_test::ok(dataframe::agg_merge(*left, *right));
     const dstd::Vector<dstd::String> names{"g"};
-    const dataframe::DataFrame a = dataframe::agg_finalize(*whole, names);
-    const dataframe::DataFrame b = dataframe::agg_finalize(*left, names);
+    const dataframe::DataFrame a =
+        dftu_utils_test::ok(dataframe::agg_finalize(*whole, names));
+    const dataframe::DataFrame b =
+        dftu_utils_test::ok(dataframe::agg_finalize(*left, names));
     for (const char* name : {"s", "k"})
         CHECK(b.column(name).data<double>()[0] ==
               doctest::Approx(a.column(name).data<double>()[0]));
@@ -398,7 +399,8 @@ TEST_CASE("argsort and topk_indices read a selection like the flat column") {
     using I = dstd::Vector<std::int64_t>;
     CHECK(values_of(dataframe::argsort(selected, false, true)) ==
           I{1, 4, 0, 2, 3});
-    CHECK(values_of(dataframe::topk_indices(selected, 2, true)) == I{0, 2});
+    CHECK(values_of(*dataframe::try_topk_indices(selected, 2, true)) ==
+          I{0, 2});
 }
 
 TEST_CASE("a null text stays last beside a key of a type with no radix pass") {

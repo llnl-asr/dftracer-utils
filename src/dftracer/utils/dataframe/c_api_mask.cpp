@@ -2,6 +2,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/mask.h>
 #include <dftracer/utils/duql/c_api.h>
 #include <dftracer/utils/duql/errc.h>
@@ -19,6 +20,8 @@ namespace dftracer::utils::dataframe {
 dstd::Result<Series> DataFrame::mask(const duql::Query& q) const {
     dstd::Result<Series> out =
         evaluate_mask(duql::detail::QueryAccess::root(q), *this);
+    if (!out && out.error().is(dstd::Condition::OutOfMemory))
+        return named("mask", std::move(out));
     if (!out)
         return common::make_error(
             duql::DuqlErrc::Unsupported,

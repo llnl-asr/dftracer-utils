@@ -4,6 +4,8 @@
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/expr_handle.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
+#include <dftracer/utils/dataframe/kernels/rows.h>
 #include <dftracer/utils/dataframe/query/vectorize.h>
 #include <dftracer/utils/dstd/algorithm.h>
 #include <dftracer/utils/dstd/fatal.h>
@@ -26,7 +28,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
-#include <numeric>
 #include <optional>
 #include <utility>
 #include <variant>
@@ -1154,12 +1155,16 @@ dstd::Result<dstd::Vector<dataframe::Series>> key_columns(
         const V v = vz(*k);
         if (vz.failed()) return unsupported(vz.error());
         if (v.k == K::Nul || v.k == K::Other || v.k == K::List) {
-            out.push_back(dataframe::Series::nulls(TypeId::Bool, rows));
+            DFTRACER_UTILS_TRY(dataframe::Series none,
+                               try_nulls(TypeId::Bool, rows));
+            out.push_back(std::move(none));
             continue;
         }
-        dstd::Result<dataframe::Series> key = dataframe::eval(v.e, inputs);
-        if (!key) return key.error();
-        out.push_back(key->materialize());
+        DFTRACER_UTILS_TRY(const dataframe::Series key,
+                           dataframe::eval(v.e, inputs));
+        DFTRACER_UTILS_TRY(dataframe::Series flat,
+                           try_materialize(*key.handle()));
+        out.push_back(std::move(flat));
     }
     return out;
 }
@@ -1191,12 +1196,12 @@ dstd::Result<dataframe::Series> quantify(
     const duql::TQuant& q, dstd::Span<const dataframe::Series* const> inputs,
     dstd::Span<const VectorColumn> columns, bool args_fallback) {
     const std::int64_t rows = inputs.empty() ? 0 : inputs.front()->length();
-    const dataframe::Series unknown =
-        dataframe::Series::nulls(TypeId::Bool, rows);
     // Each row's elements are values[starts[r], starts[r + 1]).
     dataframe::Series values;
-    dstd::Vector<std::int64_t> starts;
-    dstd::Vector<std::uint8_t> present(static_cast<std::size_t>(rows), 0);
+    RowVector starts;
+    dstd::RawBuffer<std::uint8_t> present;
+    DFTRACER_UTILS_TRY_VOID(
+        present.try_assign(static_cast<std::size_t>(rows), 0));
     if (const auto* l = std::get_if<duql::TLookup>(&q.subject->node);
         l && l->all) {
         const dstd::Result<const duql::LookupTable*> bound_table = bound(*l);
@@ -1207,10 +1212,12 @@ dstd::Result<dataframe::Series> quantify(
         if (!keys) return keys.error();
         dstd::Vector<const dataframe::Series*> ptrs;
         for (const auto& k : *keys) ptrs.push_back(&k);
-        Matches m = match(t, ptrs, rows);
+        DFTRACER_UTILS_TRY(Matches m, match(t, ptrs, rows));
         const auto n = static_cast<std::int64_t>(m.rows.size());
-        values = t.value ? t.frame->columns[*t.value].take(m.rows)
-                         : dataframe::Series::nulls(TypeId::String, n);
+        DFTRACER_UTILS_TRY(
+            values, t.value
+                        ? try_take(*t.frame->columns[*t.value].handle(), m.rows)
+                        : try_nulls(TypeId::String, n));
         starts = std::move(m.offsets);
         for (std::int64_t r = 0; r < rows; ++r)
             present[static_cast<std::size_t>(r)] =
@@ -1220,29 +1227,32 @@ dstd::Result<dataframe::Series> quantify(
         Vectorizer subject_vz(columns, args_fallback);
         const V subject = subject_vz(*q.subject);
         if (subject_vz.failed()) return unsupported(subject_vz.error());
-        if (subject.k != K::List) return unknown.share();
+        if (subject.k != K::List) return try_nulls(TypeId::Bool, rows);
         dstd::Result<dataframe::Series> evaluated =
             dataframe::eval(subject.e, inputs);
         if (!evaluated) return evaluated.error();
-        dataframe::Series list = evaluated->materialize();
+        DFTRACER_UTILS_TRY(const dataframe::Series list,
+                           try_materialize(*evaluated->handle()));
         const std::int32_t* off = list.offsets();
-        if (!off) return unknown.share();
+        if (!off) return try_nulls(TypeId::Bool, rows);
         const dataframe::Series child = list.child(0);
         const auto n = static_cast<std::int64_t>(off[rows] - off[0]);
         if (off[0] == 0 && child.length() == n) {
             values = child.share();
         } else {
-            dstd::Vector<std::int64_t> at(static_cast<std::size_t>(n));
-            std::iota(at.begin(), at.end(), std::int64_t{off[0]});
-            values = child.take(at);
+            DFTRACER_UTILS_TRY(const RowVector at, run_of_rows(off[0], n));
+            DFTRACER_UTILS_TRY(values, try_take(*child.handle(), at));
         }
+        DFTRACER_UTILS_TRY_VOID(
+            starts.try_resize(static_cast<std::size_t>(rows) + 1));
         for (std::int64_t r = 0; r <= rows; ++r)
-            starts.push_back(off[r] - off[0]);
+            starts[static_cast<std::size_t>(r)] = off[r] - off[0];
         for (std::int64_t r = 0; r < rows; ++r)
             present[static_cast<std::size_t>(r)] = !list.is_null(r);
     }
-    dstd::Vector<std::int64_t> parent;
-    parent.reserve(static_cast<std::size_t>(starts.back()));
+    RowVector parent;
+    DFTRACER_UTILS_TRY_VOID(parent.try_reserve(
+        static_cast<std::size_t>(starts[static_cast<std::size_t>(rows)])));
     for (std::int64_t r = 0; r < rows; ++r)
         for (std::int64_t e = starts[static_cast<std::size_t>(r)];
              e < starts[static_cast<std::size_t>(r) + 1]; ++e)
@@ -1284,49 +1294,43 @@ dstd::Result<dataframe::Series> quantify(
     };
     for (std::size_t i = 0; i < columns.size(); ++i) {
         cols.push_back(columns[i]);
-        owned.push_back(reads(columns[i]) ? inputs[i]->take(parent)
-                                          : inputs[i]->share());
+        if (!reads(columns[i])) {
+            owned.push_back(inputs[i]->share());
+            continue;
+        }
+        DFTRACER_UTILS_TRY(dataframe::Series of_parent,
+                           try_take(*inputs[i]->handle(), parent));
+        owned.push_back(std::move(of_parent));
     }
     dstd::Vector<const dataframe::Series*> frame;
     for (const auto& c : owned) frame.push_back(&c);
     Vectorizer cond_vz(cols, args_fallback);
     const V cond = cond_vz(*q.cond);
     if (cond_vz.failed()) return unsupported(cond_vz.error());
-    dstd::Vector<std::uint8_t> yes(static_cast<std::size_t>(n), 0);
-    dstd::Vector<std::uint8_t> known(static_cast<std::size_t>(n), 0);
+    // The truth of each element; invalid when it is unknown for all.
+    dataframe::Series truth;
     if (cond.k == K::Bool && n > 0) {
-        dstd::Result<dataframe::Series> truth = dataframe::eval(cond.e, frame);
-        if (!truth) return truth.error();
-        const dataframe::Series t = truth->materialize();
-        const auto* bits = t.data<std::uint8_t>();
-        for (std::int64_t e = 0; e < n; ++e) {
-            if (t.is_null(e)) continue;
-            known[static_cast<std::size_t>(e)] = 1;
-            yes[static_cast<std::size_t>(e)] = (bits[e >> 3] >> (e & 7)) & 1;
-        }
+        DFTRACER_UTILS_TRY(const dataframe::Series made,
+                           dataframe::eval(cond.e, frame));
+        DFTRACER_UTILS_TRY(truth, try_materialize(*made.handle()));
     }
-    dstd::Vector<std::uint8_t> out((static_cast<std::size_t>(rows) + 7) / 8, 0);
-    dstd::Vector<std::uint8_t> valid((static_cast<std::size_t>(rows) + 7) / 8,
-                                     0);
+    const auto* const yes =
+        truth.valid() ? truth.data<std::uint8_t>() : nullptr;
+    DFTRACER_UTILS_TRY(MarkedBits out, MarkedBits::try_make(rows));
     for (std::int64_t r = 0; r < rows; ++r) {
         if (!present[static_cast<std::size_t>(r)]) continue;
         bool hit = false;
         bool unsure = false;
         for (std::int64_t e = starts[static_cast<std::size_t>(r)];
              e < starts[static_cast<std::size_t>(r) + 1]; ++e) {
-            const auto at = static_cast<std::size_t>(e);
-            if (!known[at])
+            if (!yes || truth.is_null(e))
                 unsure = true;
-            else if ((yes[at] != 0) != q.all)
+            else if ((((yes[e >> 3] >> (e & 7)) & 1) != 0) != q.all)
                 hit = true;
         }
-        if (!hit && unsure) continue;
-        const auto bit = static_cast<std::uint8_t>(1u << (r & 7));
-        if (hit != q.all) out[static_cast<std::size_t>(r) >> 3] |= bit;
-        valid[static_cast<std::size_t>(r) >> 3] |= bit;
+        if (hit || !unsure) out.set(r, hit != q.all);
     }
-    return dataframe::Series::flat(TypeId::Bool, out.data(), rows,
-                                   valid.data());
+    return out.finish();
 }
 
 dstd::Result<dataframe::Series> join_parts(

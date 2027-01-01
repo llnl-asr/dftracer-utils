@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/refuse_steps.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/query/vectorize.h>
@@ -445,3 +446,80 @@ TEST_CASE("a range sub-query reads the rows between the enclosing bounds") {
     const dstd::String error(conflict.error().message());
     CHECK(error.find("rows in the range") != dstd::String::npos);
 }
+
+#if DFTRACER_UTILS_TEST_PROBES
+namespace {
+
+// `n` rows of the range sub-queries, each with a key of its own.
+dataframe::DataFrame many_rows(std::int64_t n) {
+    dstd::Vector<dstd::String> keys;
+    dstd::Vector<dstd::String> texts;
+    for (std::int64_t i = 0; i < n; ++i) {
+        keys.push_back(dstd::fmt<"a key that has a block of its own {}">(i));
+        texts.push_back(dstd::fmt<"\"a text that has a block too {}\"">(i));
+    }
+    dataframe::DataFrame out;
+    out.names = dstd::make_shared_strings(
+        {"[duql]value", "[duql]key_0", "[duql]range"});
+    const dataframe::Series json = dataframe::Series::strings(texts).as_json();
+    out.columns.push_back(json.share());
+    out.columns.push_back(dataframe::Series::strings(keys));
+    out.columns.push_back(json.share());
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("a lookup asks for no block that it cannot be refused") {
+    for (const dstd::StringView text :
+         {dstd::StringView("let runs = where run > 0; derive v = run -> "
+                           "runs.app"),
+          dstd::StringView(
+              "derive v = (from data | where pid == ^.pid and ts between ^.lo "
+              "and ^.hi | agg { v = max(dur) })")}) {
+        CAPTURE(text);
+        auto p = compile_program(text, {}, nullptr);
+        REQUIRE_MESSAGE(p.has_value(),
+                        (p ? dstd::String() : p.error().format()));
+        const auto found = lookups(p->main);
+        REQUIRE(found.size() == 1);
+        const TLookup& l = *found.front();
+        const auto run =
+            [&](const dstd::SharedPtr<const dataframe::DataFrame>& side)
+            -> dstd::Result<dataframe::Series> {
+            DFTRACER_UTILS_TRY(l.slot->table,
+                               dataframe::query::make_lookup_table(l, side));
+            const dataframe::Series* const keys[] = {
+                &side->columns[1], &side->columns[2], &side->columns[2]};
+            const std::size_t of_range = l.range == RangeRead::None ? 1 : 3;
+            return dataframe::query::lookup_column(
+                l, dstd::Span<const dataframe::Series* const>(keys, of_range),
+                side->num_rows());
+        };
+        const auto side = [&](std::int64_t n) {
+            auto f = dstd::make_shared<dataframe::DataFrame>(many_rows(n));
+            if (l.range == RangeRead::None)
+                f->names = dstd::make_shared_strings({"app", "run", "other"});
+            return dstd::SharedPtr<const dataframe::DataFrame>(std::move(f));
+        };
+        const auto plain_bytes = [&](std::int64_t n) {
+            const auto rows = side(n);
+            memory::detail::PlainBlocks blocks;
+            auto out = run(rows);
+            blocks.stop();
+            dstd::String got;
+            dstd::String want;
+            dataframe::op_inputs::append_rows(
+                got, dftu_utils_test::ok(std::move(out)));
+            dataframe::op_inputs::append_rows(want, rows->columns[0]);
+            CHECK(got == want);
+            return blocks.total();
+        };
+        plain_bytes(100);
+        CHECK(plain_bytes(40'000) < plain_bytes(2000) + 10'000);
+        const auto few = side(200);
+        CHECK(dataframe::op_inputs::refuse_steps([&] { return run(few); }) >
+              10);
+    }
+}
+#endif

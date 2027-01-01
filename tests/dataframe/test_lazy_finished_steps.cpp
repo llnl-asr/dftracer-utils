@@ -309,7 +309,7 @@ dstd::Vector<Step> steps() {
         dstd::Vector<std::int64_t> rows;
         for (std::int64_t i = MORSELS * ROWS - 1; i >= 0; i -= 2)
             rows.push_back(i);
-        return lf.take(std::move(rows));
+        return lf.take(rows);
     });
     one("tail", ROOMY,
         [](LazyFrame lf) { return lf.tail(MORSELS * ROWS / 2 + 1); });

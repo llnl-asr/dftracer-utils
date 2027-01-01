@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_DATAFRAME_KERNELS_STRING_OPS_H
 
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 
 namespace dftracer::utils::duql {
@@ -25,8 +26,9 @@ Series str_pattern(const Series& v, const duql::CompiledPattern& p);
 
 /// String column of `s` with every match of `p` replaced per `sub`; null rows
 /// and rows whose match reaches the work limit are null.
-Series str_regex_replace(const Series& v, const duql::CompiledPattern& p,
-                         const duql::Substitution& sub);
+dstd::Result<Series> str_regex_replace(const Series& v,
+                                       const duql::CompiledPattern& p,
+                                       const duql::Substitution& sub);
 
 /// Whether `pattern` is a regex for a column of type @p type with at least
 /// `group` capture groups, as dftu_series_str_extract needs; the op returns no
@@ -45,7 +47,8 @@ dftu_series* str_ascii_map(const dftu_series* v, StrMapOp op);
 /// Each row of a String column with @p piece before it (@p before) or after
 /// it; a null row stays null, and a Binary column stays Binary. Invalid for a
 /// column that is not a string.
-Series str_affix(const Series& v, dstd::StringView piece, bool before);
+dstd::Result<Series> str_affix(const Series& v, dstd::StringView piece,
+                               bool before);
 
 }  // namespace dftracer::utils::dataframe
 

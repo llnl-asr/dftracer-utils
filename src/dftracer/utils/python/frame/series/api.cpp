@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dataframe/kernels/rows.h>
 #include <dftracer/utils/python/core/api_methods.h>
 #include <dftracer/utils/python/core/errors.h>
 #include <dftracer/utils/python/core/scalar_helpers.h>
@@ -12,7 +13,9 @@ namespace dftracer::utils::python::core::api {
 namespace {
 
 using dataframe::Series;
+using frame::series_detail::counted;
 using frame::series_detail::Held;
+using frame::series_detail::HeldSeries;
 using frame::series_detail::kernel;
 using frame::series_detail::make_series;
 using frame::series_detail::named_like;
@@ -145,10 +148,9 @@ namespace {
 PyObject* finish(const Row& row, Series&& out, const Series& source) {
     if (!out.valid() && frame::series_detail::raise_tz_failure())
         return nullptr;
-    if (!out.valid() && row.err[0] != '\0') {
-        PyErr_SetString(core::g_dft_value_error, row.err);
-        return nullptr;
-    }
+    if (!out.valid() && row.err[0] != '\0')
+        return frame::series_detail::invalid_result(core::g_dft_value_error,
+                                                    "%s", row.err);
     return make_series(named_like(std::move(out), source));
 }
 
@@ -171,20 +173,44 @@ struct StrArg {
     }
 };
 
+// An element of a Bool column is a bool, as it is a bool in `to_list`.
+PyObject* element_to_py(const dftu_scalar& v, const Series& source) {
+    if (v.kind == DFTU_SCALAR_TAG_I64 &&
+        source.type() == dataframe::TypeId::Bool)
+        return PyBool_FromLong(v.value.i != 0);
+    return scalar_to_py(v);
+}
+
 }  // namespace
 
 PyObject* run_value_noargs(std::size_t id, PyObject* self) {
     Held held_a(self);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
+    if (dstd::StringView(ROWS[id].name) == "n_unique") {
+        const auto count = without_gil(*a, [&] {
+            return dataframe::named("n_unique", dataframe::try_nunique(*a));
+        });
+        if (count) return PyLong_FromLongLong(*count);
+        core::set_py_error(count.error());
+        return nullptr;
+    }
+    if (dstd::StringView(ROWS[id].name) == "mode") {
+        const auto top = without_gil(*a, [&] {
+            return dataframe::named("mode", dataframe::try_mode(*a->handle()));
+        });
+        if (top) return element_to_py(*top, *a);
+        core::set_py_error(top.error());
+        return nullptr;
+    }
     dftu_op_generic_fn op = bound_fn(id);
     if (!op) return nullptr;
     switch (ROWS[id].result) {
         case Result::I64: {
             auto fn =
                 reinterpret_cast<std::int64_t (*)(const dftu_series*)>(op);
-            return PyLong_FromLongLong(
-                without_gil(a->length(), [&] { return fn(a->handle()); }));
+            const auto out = counted(*a, [&] { return fn(a->handle()); });
+            return out ? PyLong_FromLongLong(*out) : nullptr;
         }
         case Result::F64: {
             if (!dataframe::has_numbers(a->type())) {
@@ -193,37 +219,35 @@ PyObject* run_value_noargs(std::size_t id, PyObject* self) {
                     name.substr(0, name.find('_')), a->type()));
             }
             auto fn = reinterpret_cast<double (*)(const dftu_series*)>(op);
-            return PyFloat_FromDouble(
-                without_gil(a->length(), [&] { return fn(a->handle()); }));
+            const auto out = counted(*a, [&] { return fn(a->handle()); });
+            return out ? PyFloat_FromDouble(*out) : nullptr;
         }
         default: {
             auto fn = reinterpret_cast<dftu_scalar (*)(const dftu_series*)>(op);
             const dftu_scalar v =
-                without_gil(a->length(), [&] { return fn(a->handle()); });
-            // An element of a Bool column is a bool, as it is a bool in
-            // `to_list`.
-            if (ROWS[id].result == Result::Element &&
-                v.kind == DFTU_SCALAR_TAG_I64 &&
-                a->type() == dataframe::TypeId::Bool)
-                return PyBool_FromLong(v.value.i != 0);
-            return scalar_to_py(v);
+                without_gil(*a, [&] { return fn(a->handle()); });
+            return ROWS[id].result == Result::Element ? element_to_py(v, *a)
+                                                      : scalar_to_py(v);
         }
     }
 }
 
 PyObject* run_op_noargs(std::size_t id, PyObject* self) {
     Held held_a(self);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
     // The row-selecting ops move the labels with the rows.
     if (a->has_index()) {
         const dstd::StringView name = ROWS[id].name;
         if (name == "drop_nulls")
-            return make_series(kernel(*a, [&] { return a->drop_nulls(); }));
+            return make_series(
+                kernel(*a, [&] { return dataframe::try_drop_nulls(*a); }));
         if (name == "drop_nans")
-            return make_series(kernel(*a, [&] { return a->drop_nans(); }));
+            return make_series(
+                kernel(*a, [&] { return dataframe::try_drop_nans(*a); }));
         if (name == "reverse")
-            return make_series(kernel(*a, [&] { return a->reverse(); }));
+            return make_series(
+                kernel(*a, [&] { return dataframe::try_reverse(*a); }));
     }
     dftu_op_generic_fn op = bound_fn(id);
     if (!op) return nullptr;
@@ -235,7 +259,7 @@ PyObject* run_op_noargs(std::size_t id, PyObject* self) {
 PyObject* run_op(std::size_t id, PyObject* self, PyObject* args, PyObject* kw) {
     const Row& row = ROWS[id];
     Held held_a(self);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
     dftu_op_generic_fn op = bound_fn(id);
     if (!op) return nullptr;

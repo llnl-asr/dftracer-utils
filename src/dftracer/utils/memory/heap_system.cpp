@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -139,7 +140,7 @@ bool charge_block(SystemCache& c, std::size_t bytes, bool fallible,
         c.credit.store(have - bytes, std::memory_order_relaxed);
         return true;
     }
-    const Limit limit = limit_for(fallible);
+    const Limit limit = block_limit(fallible);
     if (small) {
         const CreditMove move(c);
         BackCharge chunk;
@@ -382,8 +383,12 @@ void* system_allocate_in(std::size_t size, std::size_t align) {
     }
     std::size_t offset =
         align > SYSTEM_HEADER_SIZE ? align : SYSTEM_HEADER_SIZE;
-    if (offset > std::numeric_limits<std::uint32_t>::max() ||
-        size > std::numeric_limits<std::size_t>::max() - offset) {
+    // No object is larger, and the posix_memalign of Emscripten does not check.
+    constexpr auto MOST =
+        static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max());
+    constexpr auto MOST_OFFSET =
+        std::min<std::size_t>(MOST, std::numeric_limits<std::uint32_t>::max());
+    if (offset > MOST_OFFSET || size > MOST - offset) {
         if constexpr (Fatal) size_overflow();
         note_refused(Refused::Size);
         return nullptr;
@@ -470,12 +475,13 @@ void system_deallocate(void* p, std::size_t size) noexcept {
 
 // A C library block has no size class to grow into, and a block resized in
 // place would hide an overrun past the new size from ASan.
+template <bool Fatal>
 void* system_reallocate(void* p, std::size_t old_size, std::size_t new_size,
                         std::size_t align) {
     if (align == 0 || (align & (align - 1)) != 0) {
         abort_with("dftracer-utils memory: alignment is not a power of two\n");
     }
-    if (p == nullptr) return system_allocate(new_size, align);
+    if (p == nullptr) return system_allocate_in<Fatal>(new_size, align);
     SystemHeader* header = system_header(p);
 #ifdef DFTRACER_UTILS_MEMORY_CHECKS
     if (header->size != old_size) {
@@ -488,16 +494,19 @@ void* system_reallocate(void* p, std::size_t old_size, std::size_t new_size,
         (reinterpret_cast<std::uintptr_t>(p) & (align - 1)) == 0) {
         return p;
     }
-    void* moved;
-    {
-        // A cold thread's cache and the moved block meet one limit.
-        const CapSnapshot snapshot;
-        ScopeOverride scope{system_attrib(new_size), header->pool_id};
-        moved = system_allocate(new_size, align);
-    }
-    std::memcpy(moved, p, std::min(old_size, new_size));
-    system_deallocate(p);
-    return moved;
+    return move_block(
+        header->pool_id,
+        [&] { return Fatal ? &system_attrib(new_size) : system_try_attrib(); },
+        [&] { return system_allocate_in<Fatal>(new_size, align); },
+        [&](void* moved) {
+            std::memcpy(moved, p, std::min(old_size, new_size));
+            system_deallocate(p);
+        });
 }
+
+template void* system_reallocate<true>(void*, std::size_t, std::size_t,
+                                       std::size_t);
+template void* system_reallocate<false>(void*, std::size_t, std::size_t,
+                                        std::size_t);
 
 }  // namespace dftracer::utils::memory::detail

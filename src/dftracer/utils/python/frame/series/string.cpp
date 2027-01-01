@@ -17,12 +17,12 @@ namespace {
 template <Series (Series::*Method)(std::int64_t, std::int64_t) const>
 PyObject* str_slice_with(PyObject* self, PyObject* args, const char* format,
                          long long second) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         long long first = 0;
         if (!PyArg_ParseTuple(args, format, &first, &second)) return nullptr;
         return make_series(kernel(a, [&] {
-            return (a.*Method)(static_cast<std::int64_t>(first),
-                               static_cast<std::int64_t>(second));
+            return call_method<Method>(a, static_cast<std::int64_t>(first),
+                                       static_cast<std::int64_t>(second));
         }));
     });
 }
@@ -43,7 +43,8 @@ bool raise_pattern_failure(const Series& a, dstd::StringView pattern) {
 
 PyObject* regex_result(Series&& out, const Series& a, dstd::StringView pattern,
                        const char* message) {
-    if (!out.valid() && raise_pattern_failure(a, pattern)) return nullptr;
+    if (!out.valid() && !PyErr_Occurred() && raise_pattern_failure(a, pattern))
+        return nullptr;
     return series_or_error(std::move(out), message);
 }
 
@@ -54,7 +55,7 @@ PyObject* Series_str_slice_stop(PyObject* self, PyObject* args) {
     return str_slice_with<&Series::str_slice_stop>(self, args, "LL", 0);
 }
 PyObject* Series_str_zfill(PyObject* self, PyObject* arg) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         long long width = PyLong_AsLongLong(arg);
         if (width == -1 && PyErr_Occurred()) return nullptr;
         return make_series(kernel(
@@ -62,7 +63,7 @@ PyObject* Series_str_zfill(PyObject* self, PyObject* arg) {
     });
 }
 PyObject* Series_str_extract(PyObject* self, PyObject* args) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         PyObject* pat = nullptr;
         long long group = 1;
         if (!PyArg_ParseTuple(args, "O|L", &pat, &group)) return nullptr;
@@ -85,7 +86,7 @@ PyObject* Series_str_extract(PyObject* self, PyObject* args) {
     });
 }
 PyObject* Series_str_findall(PyObject* self, PyObject* args, PyObject* kwds) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         PyObject* pat = nullptr;
         long long group = 0;
         if (!parse_kw<"O|L">(args, kwds, {"pattern", "group"}, &pat, &group))
@@ -104,7 +105,7 @@ PyObject* Series_str_findall(PyObject* self, PyObject* args, PyObject* kwds) {
     });
 }
 PyObject* Series_str_regex_replace(PyObject* self, PyObject* args) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         PyObject *pat = nullptr, *to = nullptr;
         if (!PyArg_ParseTuple(args, "OO", &pat, &to)) return nullptr;
         dstd::StringView pattern, repl;
@@ -122,7 +123,7 @@ PyObject* Series_str_regex_replace(PyObject* self, PyObject* args) {
 template <class Call>
 PyObject* int_kernel(PyObject* self, PyObject* arg, const char* refusal,
                      Call call) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         const long long value = PyLong_AsLongLong(arg);
         if (value == -1 && PyErr_Occurred()) return nullptr;
         return series_or_error(kernel(a, [&] { return call(a, value); }),
@@ -141,7 +142,7 @@ PyObject* Series_list_get(PyObject* self, PyObject* arg) {
 template <class Call>
 PyObject* code_kernel(PyObject* self, PyObject* arg, long first, long last,
                       const char* range_error, const char* refusal, Call call) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         const long code = PyLong_AsLong(arg);
         if (code == -1 && PyErr_Occurred()) return nullptr;
         if (code < first || code > last) {
@@ -179,7 +180,7 @@ PyObject* Series_str_normalize(PyObject* self, PyObject* arg) {
                        });
 }
 PyObject* Series_str_repeat(PyObject* self, PyObject* arg) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         const long long n = PyLong_AsLongLong(arg);
         if (n == -1 && PyErr_Occurred()) return nullptr;
         if (n < 0) {
@@ -193,18 +194,18 @@ PyObject* Series_str_repeat(PyObject* self, PyObject* arg) {
     });
 }
 PyObject* Series_str_cat(PyObject* self, PyObject* other) {
-    return with_held(self, [&](Series& a) -> PyObject* {
-        Held held_b(other);
-        Series* b = held_b.get();
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
+        Held held_b(other, Held::Required, a.is_own());
+        HeldSeries* b = held_b.get();
         if (!b) return nullptr;
         return series_or_error(
-            kernel(a, [&] { return a.str_cat(*b); }),
+            kernel({a, *b}, [&] { return a.str_cat(*b); }),
             "str_cat: both must be String columns of one length "
             "with the same row labels");
     });
 }
 PyObject* Series_str_split(PyObject* self, PyObject* args, PyObject* kwds) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         PyObject* sep_obj = nullptr;
         long long n = 0;
         int from_right = 0;
@@ -223,7 +224,7 @@ PyObject* Series_str_split(PyObject* self, PyObject* args, PyObject* kwds) {
     });
 }
 PyObject* Series_str_partition(PyObject* self, PyObject* args, PyObject* kwds) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         PyObject* sep_obj = nullptr;
         int from_right = 0;
         if (!parse_kw<"O|p">(args, kwds, {"sep", "from_right"}, &sep_obj,
@@ -241,24 +242,25 @@ PyObject* Series_str_partition(PyObject* self, PyObject* args, PyObject* kwds) {
     });
 }
 PyObject* Series_str_translate(PyObject* self, PyObject* args) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         PyObject* from_obj = nullptr;
         PyObject* to_obj = nullptr;
         if (!PyArg_ParseTuple(args, "OO", &from_obj, &to_obj)) return nullptr;
-        Held held_from(from_obj);
-        Series* from = held_from.get();
+        Held held_from(from_obj, Held::Required, a.is_own());
+        HeldSeries* from = held_from.get();
         if (!from) return nullptr;
-        Held held_to(to_obj);
-        Series* to = held_to.get();
+        Held held_to(to_obj, Held::Required, a.is_own());
+        HeldSeries* to = held_to.get();
         if (!to) return nullptr;
         return series_or_error(
-            kernel(a, [&] { return a.str_translate(*from, *to); }),
+            kernel({a, *from, *to},
+                   [&] { return a.str_translate(*from, *to); }),
             "str_translate: not a String column, or the table is "
             "not one distinct codepoint per key");
     });
 }
 PyObject* Series_str_wrap(PyObject* self, PyObject* args) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         long long width = 0;
         int flags = 0;
         if (!PyArg_ParseTuple(args, "Li", &width, &flags)) return nullptr;
@@ -308,7 +310,7 @@ bool is_time_unit(int unit) {
 }  // namespace
 
 PyObject* Series_dt_part(PyObject* self, PyObject* args) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         int part = 0;
         int unit = DFTU_TIME_UNIT_MICRO;
         if (!PyArg_ParseTuple(args, "i|i", &part, &unit)) return nullptr;
@@ -326,7 +328,7 @@ PyObject* Series_dt_part(PyObject* self, PyObject* args) {
     });
 }
 PyObject* Series_dt_format(PyObject* self, PyObject* args) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         PyObject* fmt_obj = nullptr;
         int unit = DFTU_TIME_UNIT_MICRO;
         if (!PyArg_ParseTuple(args, "O|i", &fmt_obj, &unit)) return nullptr;
@@ -339,7 +341,7 @@ PyObject* Series_dt_format(PyObject* self, PyObject* args) {
         Series out = kernel(a, [&] {
             return a.dt_format(fmt, static_cast<dataframe::TimeUnit>(unit));
         });
-        if (!out.valid() && !raise_tz_failure()) {
+        if (!out.valid() && !PyErr_Occurred() && !raise_tz_failure()) {
             dstd::String msg = "dt_format: invalid format '";
             msg.append(fmt);
             msg.append("' or not a Timestamp, Date or Int64 column");
@@ -349,7 +351,7 @@ PyObject* Series_dt_format(PyObject* self, PyObject* args) {
     });
 }
 PyObject* Series_dt_round(PyObject* self, PyObject* args) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         long long every = 0;
         int mode = 0;
         if (!PyArg_ParseTuple(args, "Li", &every, &mode)) return nullptr;
@@ -375,7 +377,7 @@ PyObject* Series_dt_round(PyObject* self, PyObject* args) {
 }
 
 PyObject* Series_dt_as_unit(PyObject* self, PyObject* args) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         int unit = 0;
         int mode = DFTU_DT_UNIT_FLOOR;
         if (!PyArg_ParseTuple(args, "i|i", &unit, &mode)) return nullptr;
@@ -406,7 +408,7 @@ PyObject* Series_dt_as_unit(PyObject* self, PyObject* args) {
 }
 
 PyObject* Series_with_timezone(PyObject* self, PyObject* arg) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         dstd::StringView tz;
         if (!as_str_view(arg, &tz)) return nullptr;
         return time_series_or_error(
@@ -416,7 +418,7 @@ PyObject* Series_with_timezone(PyObject* self, PyObject* arg) {
 }
 
 PyObject* Series_tz_localize(PyObject* self, PyObject* args, PyObject* kwds) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         PyObject* tz_obj = nullptr;
         int ambiguous = DFTU_TZ_AMBIGUOUS_RAISE;
         int nonexistent = DFTU_TZ_NONEXISTENT_RAISE;

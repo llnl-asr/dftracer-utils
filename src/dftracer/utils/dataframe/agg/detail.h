@@ -6,6 +6,7 @@
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg/lower.h>
 #include <dftracer/utils/dataframe/field_stat.h>
+#include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/float_key.h>
 #include <dftracer/utils/dataframe/internal/lost_digits.h>
 #include <dftracer/utils/dataframe/internal/numpy_types.h>
@@ -24,10 +25,12 @@
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>
+#include <dftracer/utils/dstd/try_reserve.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/heap_page.h>
 #include <dftracer/utils/memory/pool.h>
+#include <dftracer/utils/memory/settings.h>
 
 #include <algorithm>
 #include <array>
@@ -128,8 +131,19 @@ bool int_top_bit(const Series& c);
 /// floats do.
 dstd::Optional<TypeId> meet_int_types(bool has_negative, bool is_past_i64);
 
-/// Reorder the groups of `st` so group i becomes old group perm[i].
-void agg_permute_groups(AggState& st, dstd::Span<const std::int64_t> perm);
+/// 0 to `n` - 1.
+dstd::Result<Scratch<std::int64_t>> iota_to(std::size_t n);
+/// The numbers of the groups of `st`, in order.
+dstd::Result<Scratch<std::int64_t>> groups_of(const AggState& st);
+/// The error of a change of `st` that did not reach its end, or of partials
+/// with a row position that were not merged in row order. The groups of such a
+/// state can lack rows or cells, so each call that reads or changes them gives
+/// this error first. To free the state is always fine.
+dstd::Result<void> agg_check(const AggState& state);
+/// Reorder the groups of `st` so group i becomes old group perm[i]. Nothing
+/// changes when the room for it is refused.
+dstd::Result<void> agg_permute_groups(AggState& st,
+                                      dstd::Span<const std::int64_t> perm);
 /// The most bytes that @ref agg_sort_groups takes beside `st`. `loose` is what
 /// the UDAF states of `st` allocated.
 std::size_t agg_permute_bytes(const AggState& st, std::size_t loose);
@@ -137,12 +151,12 @@ std::size_t agg_permute_bytes(const AggState& st, std::size_t loose);
 /// `st` with its groups in first-row order (the order they were first
 /// seen in a frame accumulated in parallel); untouched when they already
 /// are, or their first rows are not known.
-AggStatePtr agg_in_first_seen_order(AggStatePtr st);
+dstd::Result<AggStatePtr> agg_in_first_seen_order(AggStatePtr st);
 
 /// The aggregate columns of `st` alone, with no key columns: the same columns
 /// agg_finalize writes after its keys, for a caller that writes the keys
 /// itself.
-DataFrame agg_finalize_values(const AggState& st);
+dstd::Result<DataFrame> agg_finalize_values(const AggState& st);
 
 /// A state of the specs of `st` that has seen no row and shares the bindings of
 /// its UDAFs, so that these are not bound again.
@@ -152,7 +166,8 @@ AggStatePtr agg_new_like(const AggState& st);
 /// for a finalize or a serialize and not for a fold. The other groups stay
 /// where they are and are numbered from 0 in the order they had; no cell of
 /// them is copied but a UDAF state, which can only be combined into a new one.
-AggStatePtr agg_take_front(AggState& st, std::size_t n);
+/// After an error `st` is for @ref agg_check alone.
+dstd::Result<AggStatePtr> agg_take_front(AggState& st, std::size_t n);
 /// What @ref agg_take_front takes for some, but not all, of the groups.
 struct FrontBytes {
     /// The arrays of the state that leaves.
@@ -169,16 +184,17 @@ FrontBytes agg_front_bytes(const AggState& st, std::size_t n,
 /// With `rest` it also holds all the group has but its kept values, of any
 /// slot. Pieces that cover the values of every slot, one of them with `rest`,
 /// merge in any order to the content of @ref agg_extract_group.
-AggStatePtr agg_extract_slice(const AggState& st, std::int64_t g,
-                              std::size_t slot, std::size_t begin,
-                              std::size_t end, bool rest);
+dstd::Result<AggStatePtr> agg_extract_slice(const AggState& st, std::int64_t g,
+                                            std::size_t slot, std::size_t begin,
+                                            std::size_t end, bool rest);
 
 /// The compact blob of `piece`, as @ref agg_serialize makes it. `held` is the
 /// room that the caller has for the piece, its blob and `in_use` bytes more,
 /// such as those that the UDAF states of the piece allocated. Only what that
 /// lacks is asked.
-dstd::String agg_serialize_piece(const AggState& piece, std::size_t held,
-                                 std::size_t in_use);
+dstd::Result<dstd::String> agg_serialize_piece(const AggState& piece,
+                                               std::size_t held,
+                                               std::size_t in_use);
 
 /// The bytes of the blob of `st`, without the states of its UDAFs.
 std::size_t agg_blob_bytes(const AggState& st, bool compact);
@@ -199,7 +215,8 @@ dstd::Result<void> agg_finalize_sorted(const AggState& st, std::size_t slot,
 
 // Give the leading key columns of `out` their input `types` back where the
 // fold keyed a narrow number by its 64-bit form.
-void narrow_group_keys(dstd::Span<const TypeId> types, DataFrame& out);
+dstd::Result<void> narrow_group_keys(dstd::Span<const TypeId> types,
+                                     DataFrame& out);
 
 /// The bytes one more group takes in the per-group arrays that
 /// AggState::grow_group extends for a state of `specs`, before it holds any
@@ -700,15 +717,17 @@ bool agg_pack(const AggState& st, dstd::Span<const Series* const> keys,
               dstd::FunctionRef<void(std::size_t)> full);
 
 /// Accumulate packed rows into `st`.
-void agg_accumulate_packed(AggState& st, dstd::Span<const Series* const> keys,
-                           dstd::Span<const Series* const> values,
-                           const AggPacked& shape, const AggPages& rows);
+dstd::Result<void> agg_accumulate_packed(AggState& st,
+                                         dstd::Span<const Series* const> keys,
+                                         dstd::Span<const Series* const> values,
+                                         const AggPacked& shape,
+                                         const AggPages& rows);
 
 /// Merge the partials into one state: the widest partial is the base and the
 /// others follow in order, each one's groups merging in parallel (the groups it
 /// adds are appended first). Empty partials are skipped; null when there is
-/// none. Each partial is released once merged.
-AggStatePtr agg_merge_many(dstd::Vector<AggStatePtr>& partials);
+/// none. Each partial is released once merged, and all of them after an error.
+dstd::Result<AggStatePtr> agg_merge_many(dstd::Vector<AggStatePtr> partials);
 
 /// Whether the drivers and the accumulator read `c` as it is: FLAT, or text
 /// held by reference (a dictionary or a view).
@@ -719,7 +738,7 @@ bool read_in_place(const dftu_series& c);
 
 /// The rows of `in` as a FLAT column, shared when it is one. A `key` held by
 /// reference stays as it is.
-Series flat_or_ref(const Series& in, bool key);
+dstd::Result<Series> flat_or_ref(const Series& in, bool key);
 
 /// The N-key @ref group_agg that gives its OutOfMemory error under a hard cap
 /// and writes no file.
@@ -748,7 +767,7 @@ class PartForms {
 
     void add(const AggState& st);
     /// The cells of `c`, a part of key column `k`.
-    void add(std::size_t k, const Series& c);
+    dstd::Result<void> add(std::size_t k, const Series& c);
     void add(const PartForms& other);
     /// The error for the first key column with equal keys that the parts could
     /// miss, named from `names`; `op` is the operation in its text.
@@ -777,6 +796,7 @@ class PartForms {
                          std::size_t at, const DataType& type);
     template <class Slot>
     static Held ints_held(const AggState& st, Slot slot);
+    dstd::Result<void> change(AggState& st) const;
     // Calls `on_key` and `on_field` for each key and field of `st` that one
     // state holds in another form, and `on_raw` for each value column.
     template <class OnKey, class OnField, class OnRaw>
@@ -1437,6 +1457,7 @@ class AggState : public dstd::HeapObject {
             light_off[f] = static_cast<std::uint32_t>(light_stride);
             light_stride += light_words(light_mask[f]);
         }
+        group_room = 0;
         light.clear();
     }
     // Net wraps of an integer light sum by `light` index (FieldStat::ecarry),
@@ -1522,7 +1543,7 @@ class AggState : public dstd::HeapObject {
     // position among the group's rows. States merge in row order: the rank of
     // the other side's winner is shifted by the rows this side holds, and a
     // tie keeps this side's winner. `apos_unordered` marks a merge whose other
-    // side starts before this one (agg_check reports it).
+    // side starts before this one (agg_check gives it).
     bool has_apos = false;
     std::size_t n_apos = 0;
     dstd::Vector<int> spec_apos;            // spec -> slot, or -1
@@ -1676,9 +1697,9 @@ class AggState : public dstd::HeapObject {
     dstd::Vector<int> spec_udaf;  // spec -> udaf slot, or -1
     // Mutable: a const reader (finalize, serialize) makes a table and grows it.
     mutable dstd::Vector<UdafSlot> udafs;
-    // The first error of a UDAF call that cannot return one (finalize,
-    // serialize, merge, reorder); agg_check reports it.
-    mutable dstd::Optional<dstd::Error> udaf_error;
+    // The first error of a change that did not reach its end, so that the
+    // groups are not whole (agg_check gives it).
+    dstd::Optional<dstd::Error> failed;
 
     void init_udaf_layout();
     /// Binds each slot on its first batch and checks the later ones against
@@ -1694,24 +1715,37 @@ class AggState : public dstd::HeapObject {
     /// Makes every table hold ngroups() groups.
     dstd::Result<void> udaf_sync() const;
     /// Merges group from[i] of `other` into group into[i] of this state, each
-    /// slot, `other` unchanged. Failures go to udaf_error.
-    void udaf_combine(const AggState& other,
-                      dstd::Span<const std::int64_t> into,
-                      dstd::Span<const std::int64_t> from);
-    /// Puts each table's groups in perm order (group i becomes old group
-    /// perm[i]).
-    void udaf_permute(dstd::Span<const std::int64_t> perm);
+    /// slot, `other` unchanged. An error leaves some of them merged.
+    dstd::Result<void> udaf_combine(const AggState& other,
+                                    dstd::Span<const std::int64_t> into,
+                                    dstd::Span<const std::int64_t> from);
+    using UdafTables = dstd::Vector<dstd::UniquePtr<UdafStates>>;
+    /// The table of each slot with its groups in perm order (group i is group
+    /// perm[i] here), null for a slot with no binding. This state is unchanged.
+    dstd::Result<UdafTables> udaf_permuted(
+        dstd::Span<const std::int64_t> perm) const;
+    void udaf_take(UdafTables tables);
     /// Copies slot bindings and argument types of `other`, which hold no
     /// states here.
     void udaf_adopt(const AggState& other);
     std::size_t udaf_bytes() const;
-    /// The result column of spec `spec`, one row per group; all null, with
-    /// udaf_error set, when the UDAF fails.
-    Series udaf_column(std::size_t spec) const;
+    /// The result column of spec `spec`, one row per group.
+    dstd::Result<Series> udaf_column(std::size_t spec) const;
     /// The argument columns of a Udaf spec: `value_col`, then `args`.
     static dstd::Vector<std::int32_t> udaf_arg_cols(const AggSpec& sp);
-    void udaf_note(dstd::Error error) const {
-        if (!udaf_error) udaf_error = std::move(error);
+    /// Why find_or_add_group() gave -1.
+    dstd::Optional<dstd::Error> no_group;
+    dstd::Unexpected<dstd::Error> group_refused() {
+        return dstd::Unexpected(*std::exchange(no_group, dstd::nullopt));
+    }
+    void fail(dstd::Error error) {
+        if (!failed) failed = std::move(error);
+    }
+    /// Gives `done`, the end of a change that began: the groups are no longer
+    /// whole when it holds an error.
+    dstd::Result<void> ended(dstd::Result<void> done) {
+        if (!done) fail(done.error());
+        return done;
     }
 
     // Name-keyed dyn side-table: per group, one FieldStat (and, when a Pct
@@ -2004,36 +2038,48 @@ class AggState : public dstd::HeapObject {
     /// Take the light dyn form for a merge destination that holds no group
     /// yet, when it can hold every cell `other` brings. A destination already
     /// light keeps it, or settles back to full cells for `other`.
-    bool dyn_light_open_for_merge(const AggState& other,
-                                  const dstd::Vector<std::uint32_t>* map) {
-        if (!dyn_light_ok) return false;
-        if (dyn_light_on) {
-            if (!other.has_dyn || dyn_light_holds(other, map)) return true;
-            dyn_settle();
-            return false;
-        }
-        if (other.has_dyn && !dyn_light_holds(other, map)) return false;
+    dstd::Result<void> dyn_light_open_for_merge(
+        const AggState& other, const dstd::Vector<std::uint32_t>* map) {
+        if (!dyn_light_ok) return {};
+        if (dyn_light_on)
+            return !other.has_dyn || dyn_light_holds(other, map)
+                       ? dstd::Result<void>()
+                       : dyn_settle();
+        if (other.has_dyn && !dyn_light_holds(other, map)) return {};
         for (const dstd::Vector<DynCell>& cells : dyn_fs)
-            if (!cells.empty()) return false;
+            if (!cells.empty()) return {};
+        const auto groups = static_cast<std::size_t>(ngroups());
+        DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(dyn_light, groups));
+        group_room = 0;
         dyn_light_on = true;
-        dyn_light.assign(static_cast<std::size_t>(ngroups()), DynLightCells{});
+        dyn_light.assign(groups, DynLightCells{});
         dyn_fs.clear();
         dstd::shrink_to_fit(dyn_fs);
-        return true;
+        return {};
     }
 
-    void dyn_settle() {
-        if (!dyn_light_on) return;
-        dyn_fs.resize(static_cast<std::size_t>(ngroups()));
+    /// The state stays light when the room for the full cells is refused.
+    dstd::Result<void> dyn_settle() {
+        if (!dyn_light_on) return {};
+        dstd::Vector<dstd::Vector<DynCell>> full;
+        DFTRACER_UTILS_TRY_VOID(
+            dstd::try_reserve(full, static_cast<std::size_t>(ngroups())));
+        full.resize(static_cast<std::size_t>(ngroups()));
         for (std::int64_t g = 0; g < ngroups(); ++g) {
-            dstd::Vector<DynCell>& cells = dyn_fs[static_cast<std::size_t>(g)];
+            dstd::Vector<DynCell>& cells = full[static_cast<std::size_t>(g)];
+            DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(
+                cells, dyn_light[static_cast<std::size_t>(g)].words.size() /
+                           dyn_light_stride));
             dyn_each_cell(g, [&](std::uint32_t id, const FieldStat& f) {
                 cells.push_back(DynCell{f, id});
             });
         }
+        dyn_fs = std::move(full);
+        group_room = 0;
         dyn_light_on = false;
         dyn_light.clear();
         dstd::shrink_to_fit(dyn_light);
+        return {};
     }
 
     void dyn_light_store(std::int64_t g, std::uint32_t id, std::uint64_t* cell,
@@ -2436,80 +2482,102 @@ class AggState : public dstd::HeapObject {
     /// Rows a caller folds in several calls, so the direct table is sized as
     /// for one call over all of them. Zero: the rows of each call.
     std::int64_t rows_hint = 0;
-    template <typename V>
-    static void reserve_ahead(V& v, std::size_t n, bool all) {
-        if (all || sizeof(typename V::value_type) <= sizeof(FieldStat))
-            v.reserve(n);
+    /// The groups that the key table and every per-group array have room for.
+    /// Adding one below it allocates only what its own values keep.
+    std::size_t group_room = 0;
+    /// Calls `f(array, n)` for each array that gets `n` cells with a group,
+    /// until one fails.
+    template <class F>
+    dstd::Result<void> each_group_array(F&& f) {
+        dstd::Result<void> done;
+        const auto all = [&](std::size_t n, auto&... arrays) {
+            return ((done = f(arrays, n)).has_value() && ...);
+        };
+        for (std::size_t k = 0; k < nkeys; ++k)
+            if (!(key_is_bytes[k] ? all(1, skey_cols[k])
+                                  : all(1, ikey_cols[k])) ||
+                !all(1, nkey_cols[k]))
+                return done;
+        if (!(light_on ? all(light_stride, light) : all(nf, fstats)))
+            return done;
+        if (!all(1, counts)) return done;
+        if (group_first_row.size() == counts.size() && !all(1, group_first_row))
+            return done;
+        if (has_fl && !all(nf, fl_first, fl_last, fl_first_s, fl_last_s,
+                           fl_first_idx, fl_last_idx))
+            return done;
+        if (has_sketch && !all(n_sketch, sketches)) return done;
+        if (has_arg && !(all(n_arg, arg_by, arg_has, arg_row) &&
+                         all(n_arg_repr, arg_repr)))
+            return done;
+        if (has_apos && !all(n_apos, apos_bits, apos_rank, apos_dom))
+            return done;
+        if (has_bw && !all(n_bw, bw_acc, bw_seen)) return done;
+        if (has_bitor && !all(n_bitor, bitor_acc)) return done;
+        if (has_prod && !all(n_prod, prod_acc)) return done;
+        if (has_qv && !all(n_qv, qv)) return done;
+        if (has_msk && !all(n_msk, msk)) return done;
+        if (has_kmv && !all(n_kmv, kmv)) return done;
+        if (has_lst && !all(n_lst, lst)) return done;
+        if (has_ss && !all(n_ss, ss_counters)) return done;
+        if (has_co && !all(n_co, co)) return done;
+        if (has_set && !all(n_set, sets)) return done;
+        if (has_occ && !all(n_occ, occ_deltas, occ_total, occ_ts, occ_te))
+            return done;
+        if (!has_dyn) return done;
+        if (!(dyn_light_on ? all(1, dyn_light) : all(1, dyn_fs))) return done;
+        if (dyn_has_sketch) all(1, dyn_sketch);
+        return done;
     }
-    void reserve_groups(std::size_t h) {
-        next_in_bucket.reserve(h);
-        key_buckets.reserve(h);
-        reserve_slots(h, most_groups != 0 || memory::explicit_hard_cap() != 0);
+    /// Room for `h` groups in the key table and every per-group array; a full
+    /// one doubles when `h` is less. On a refusal the groups stay as they are.
+    dstd::Result<void> reserve_groups(std::size_t h) {
+        const std::size_t next = key_buckets.size() + 1;
+        DFTRACER_UTILS_TRY_VOID(h >= next
+                                    ? dstd::try_reserve(key_buckets, h)
+                                    : dstd::try_reserve_next(key_buckets));
+        const auto entries = static_cast<std::size_t>(
+            static_cast<double>(key_buckets.bucket_count()) *
+            static_cast<double>(key_buckets.max_load_factor()));
+        std::size_t room = counts.size() +
+                           std::min(entries, key_buckets.values().capacity()) -
+                           key_buckets.size();
+        DFTRACER_UTILS_TRY_VOID(reserve_slots(
+            h, most_groups != 0 || memory::explicit_hard_cap() != 0, room));
+        DFTRACER_UTILS_TRY_VOID(reserve_array(next_in_bucket, 1, h, room));
+        group_room = room;
+        return {};
     }
-    /// The per-group arrays, less those that look a key up.
-    void reserve_slots(std::size_t h, bool all) {
-        counts.reserve(h);
-        group_first_row.reserve(h);
-        for (std::size_t k = 0; k < nkeys; ++k) {
-            nkey_cols[k].reserve(h);
-            if (key_is_bytes[k])
-                skey_cols[k].reserve(h);
-            else
-                ikey_cols[k].reserve(h);
-        }
-        if (light_on)
-            light.reserve(h * light_stride);
-        else
-            fstats.reserve(h * nf);
-        // Every array a group grows, so a table sized up front does not
-        // double while it fills. A large slot, such as a sketch, is reserved
-        // ahead only for `all`: under a hard cap, where the table was admitted
-        // first, or for a known count. A probe can foresee many more groups
-        // than come.
-        if (has_fl) {
-            reserve_ahead(fl_first, h * nf, all);
-            reserve_ahead(fl_last, h * nf, all);
-            reserve_ahead(fl_first_s, h * nf, all);
-            reserve_ahead(fl_last_s, h * nf, all);
-            reserve_ahead(fl_first_idx, h * nf, all);
-            reserve_ahead(fl_last_idx, h * nf, all);
-        }
-        if (has_sketch) reserve_ahead(sketches, h * n_sketch, all);
-        if (has_arg) {
-            reserve_ahead(arg_by, h * n_arg, all);
-            reserve_ahead(arg_has, h * n_arg, all);
-            reserve_ahead(arg_row, h * n_arg, all);
-            reserve_ahead(arg_repr, h * n_arg_repr, all);
-        }
-        if (has_apos) {
-            reserve_ahead(apos_bits, h * n_apos, all);
-            reserve_ahead(apos_rank, h * n_apos, all);
-            reserve_ahead(apos_dom, h * n_apos, all);
-        }
-        if (has_bw) {
-            reserve_ahead(bw_acc, h * n_bw, all);
-            reserve_ahead(bw_seen, h * n_bw, all);
-        }
-        if (has_bitor) reserve_ahead(bitor_acc, h * n_bitor, all);
-        if (has_prod) reserve_ahead(prod_acc, h * n_prod, all);
-        if (has_qv) reserve_ahead(qv, h * n_qv, all);
-        if (has_msk) reserve_ahead(msk, h * n_msk, all);
-        if (has_kmv) reserve_ahead(kmv, h * n_kmv, all);
-        if (has_lst) reserve_ahead(lst, h * n_lst, all);
-        if (has_ss) reserve_ahead(ss_counters, h * n_ss, all);
-        if (has_co) reserve_ahead(co, h * n_co, all);
-        if (has_set) reserve_ahead(sets, h * n_set, all);
-        if (has_occ) {
-            reserve_ahead(occ_deltas, h * n_occ, all);
-            reserve_ahead(occ_total, h * n_occ, all);
-            reserve_ahead(occ_ts, h * n_occ, all);
-            reserve_ahead(occ_te, h * n_occ, all);
-        }
-        if (has_dyn) {
-            if (!dyn_light_on) reserve_ahead(dyn_fs, h, all);
-            if (dyn_has_sketch) reserve_ahead(dyn_sketch, h, all);
-        }
-        if (dyn_light_on) dyn_light.reserve(h);
+    /// The per-group arrays alone, `room` no more than the groups that each can
+    /// then hold. Without `all`, a slot larger than a FieldStat only doubles,
+    /// because a probe can foresee many more groups than come.
+    dstd::Result<void> reserve_slots(std::size_t h, bool all,
+                                     std::size_t& room) {
+        return each_group_array([&]<class T>(dstd::Vector<T>& array,
+                                             std::size_t n) {
+            return reserve_array(
+                array, n, all || sizeof(T) <= sizeof(FieldStat) ? h : 0, room);
+        });
+    }
+    /// Room for the chains of `groups` groups in the key table.
+    dstd::Result<void> reserve_index(std::size_t groups) {
+        DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(key_buckets, groups));
+        return dstd::try_reserve(next_in_bucket, groups);
+    }
+    template <class T>
+    static dstd::Result<void> reserve_array(dstd::Vector<T>& array,
+                                            std::size_t n, std::size_t h,
+                                            std::size_t& room) {
+        if (n == 0) return {};
+        const std::size_t next = array.size() + n;
+        const std::size_t held = array.capacity();
+        if (h * n >= next)
+            DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(array, h * n));
+        else if (next > held)
+            DFTRACER_UTILS_TRY_VOID(
+                dstd::try_reserve(array, std::max(next, 2 * held)));
+        room = std::min(room, array.capacity() / n);
+        return {};
     }
     void grow_group() {
         counts.push_back(0);
@@ -2724,66 +2792,100 @@ class AggState : public dstd::HeapObject {
     std::size_t settled_cells() const {
         return light_on ? static_cast<std::size_t>(ngroups()) * nf : 0;
     }
-    void settle_light() {
-        if (!light_on) return;
-        dstd::Vector<FieldStat> settled_stats(settled_cells());
+    /// Nothing changes when the room for the field stats is refused.
+    dstd::Result<void> settle_light() {
+        if (!light_on) return {};
+        dstd::Vector<FieldStat> settled_stats;
+        DFTRACER_UTILS_TRY_VOID(
+            dstd::try_reserve(settled_stats, settled_cells()));
+        settled_stats.resize(settled_cells());
         const auto groups = static_cast<std::size_t>(ngroups());
         for (std::size_t g = 0; g < groups; ++g)
             for (std::size_t fld = 0; fld < nf; ++fld)
                 settled_stats[g * nf + fld] = light_stat_at(g, fld);
         fstats = std::move(settled_stats);
+        group_room = 0;
         light_on = false;
         light_top.clear();
         light_carry.clear();
         light.clear();
         dstd::shrink_to_fit(light);
+        return {};
     }
 
-    // Shared lookup for both live rows (get_int/get_str read a Series cell) and
-    // merge (they read another AggState's already-materialized key columns):
-    // hash the N cells, probe the bucket for an exact column-by-column match,
-    // else append a new group.
+    /// The group at or after `g` in its chain with the key that the getters
+    /// read, or -1, where `last` is then the end of the chain.
     template <class GetInt, class GetStr, class GetNull>
-    std::int64_t find_or_add_group(GetInt&& get_int, GetStr&& get_str,
-                                   GetNull&& get_null) {
-        std::size_t h = 0;
-        for (std::size_t k = 0; k < nkeys; ++k) {
-            const std::size_t cv =
-                get_null(k)
-                    ? std::size_t{dftracer::utils::dstd::hash::GOLDEN_RATIO}
-                : key_is_bytes[k] ? dstd::Hash<dstd::StringView>{}(get_str(k))
-                                  : static_cast<std::size_t>(get_int(k));
-            dftracer::utils::dstd::hash_combine(h, cv);
-        }
-        // Before the lookup: reserving rehashes key_buckets, which would leave
-        // `it` below pointing at a bucket that moved.
-        if (groups_hint != 0 && ngroups() == 0) {
-            reserve_groups(groups_hint);
-            groups_hint = 0;
-        } else if (most_groups != 0 && counts.size() == counts.capacity()) {
-            reserve_groups(grown_groups(counts.size() + 1));
-        }
-        [[maybe_unused]] auto [it, fresh] =
-            key_buckets.try_emplace(static_cast<std::uint64_t>(h), -1);
-        std::int64_t last = -1;
-        for (std::int64_t g = it->second; g >= 0;
-             g = next_in_bucket[static_cast<std::size_t>(g)]) {
+    DFTRACER_UTILS_ALWAYS_INLINE std::int64_t find_in_chain(
+        std::int64_t g, const GetInt& get_int, const GetStr& get_str,
+        const GetNull& get_null, std::int64_t& last) const {
+        for (; g >= 0; g = next_in_bucket[static_cast<std::size_t>(g)]) {
+            const auto at = static_cast<std::size_t>(g);
             bool match = true;
             for (std::size_t k = 0; k < nkeys && match; ++k) {
-                const bool gnull =
-                    nkey_cols[k][static_cast<std::size_t>(g)] != 0;
+                const bool gnull = nkey_cols[k][at] != 0;
                 if (gnull || get_null(k))
                     match = gnull && get_null(k);
                 else
-                    match = key_is_bytes[k]
-                                ? (skey_cols[k][static_cast<std::size_t>(g)] ==
-                                   get_str(k))
-                                : (ikey_cols[k][static_cast<std::size_t>(g)] ==
-                                   get_int(k));
+                    match = key_is_bytes[k] ? skey_cols[k][at] == get_str(k)
+                                            : ikey_cols[k][at] == get_int(k);
             }
             if (match) return g;
             last = g;
         }
+        return -1;
+    }
+    /// Room for one group more, when the arrays are full.
+    DFTRACER_UTILS_NOINLINE dstd::Result<void> reserve_next_group() {
+        const std::size_t n = counts.size();
+        if (n == 0) return reserve_groups(std::exchange(groups_hint, 0));
+        return reserve_groups(most_groups != 0 && n == counts.capacity()
+                                  ? grown_groups(n + 1)
+                                  : 0);
+    }
+
+    /// The hash of the key that the getters read.
+    template <class GetInt, class GetStr, class GetNull>
+    DFTRACER_UTILS_ALWAYS_INLINE std::uint64_t key_hash(
+        const GetInt& get_int, const GetStr& get_str,
+        const GetNull& get_null) const {
+        std::size_t h = 0;
+        for (std::size_t k = 0; k < nkeys; ++k)
+            dftracer::utils::dstd::hash_combine(
+                h, get_null(k)
+                       ? std::size_t{dftracer::utils::dstd::hash::GOLDEN_RATIO}
+                   : key_is_bytes[k]
+                       ? dstd::Hash<dstd::StringView>{}(get_str(k))
+                       : static_cast<std::size_t>(get_int(k)));
+        return h;
+    }
+
+    /// The group of the key that the getters read, added when there is none.
+    /// -1 when its memory is refused: the groups are as they were, and
+    /// group_refused() has the error.
+    template <class GetInt, class GetStr, class GetNull>
+    std::int64_t find_or_add_group(GetInt&& get_int, GetStr&& get_str,
+                                   GetNull&& get_null) {
+        const std::uint64_t key = key_hash(get_int, get_str, get_null);
+        std::int64_t last = -1;
+        // Before the entry is made, as growth moves the entries.
+        if (counts.size() >= group_room) [[unlikely]] {
+            if (const auto it = key_buckets.find(key); it != key_buckets.end())
+                if (const std::int64_t g = find_in_chain(
+                        it->second, get_int, get_str, get_null, last);
+                    g >= 0)
+                    return g;
+            if (dstd::Result<void> room = reserve_next_group(); !room) {
+                no_group = std::move(room.error());
+                return -1;
+            }
+            last = -1;
+        }
+        const auto it = key_buckets.try_emplace(key, -1).first;
+        if (const std::int64_t g =
+                find_in_chain(it->second, get_int, get_str, get_null, last);
+            g >= 0)
+            return g;
         const std::int64_t g = ngroups();
         for (std::size_t k = 0; k < nkeys; ++k) {
             const bool null = get_null(k);
@@ -2832,35 +2934,20 @@ class AggState : public dstd::HeapObject {
     std::int64_t find_group_of_other(const AggState& other,
                                      std::int64_t j) const {
         const auto sj = static_cast<std::size_t>(j);
-        std::size_t h = 0;
-        for (std::size_t k = 0; k < nkeys; ++k) {
-            const std::size_t cv =
-                other.nkey_cols[k][sj] != 0
-                    ? std::size_t{dftracer::utils::dstd::hash::GOLDEN_RATIO}
-                : key_is_bytes[k]
-                    ? dstd::Hash<dstd::StringView>{}(other.skey_cols[k][sj])
-                    : static_cast<std::size_t>(other.ikey_cols[k][sj]);
-            dftracer::utils::dstd::hash_combine(h, cv);
-        }
-        const auto it = key_buckets.find(static_cast<std::uint64_t>(h));
-        if (it == key_buckets.end()) return -1;
-        for (std::int64_t g = it->second; g >= 0;
-             g = next_in_bucket[static_cast<std::size_t>(g)]) {
-            const auto sg = static_cast<std::size_t>(g);
-            bool match = true;
-            for (std::size_t k = 0; k < nkeys && match; ++k) {
-                const bool gnull = nkey_cols[k][sg] != 0;
-                const bool onull = other.nkey_cols[k][sj] != 0;
-                if (gnull || onull)
-                    match = gnull && onull;
-                else
-                    match = key_is_bytes[k]
-                                ? skey_cols[k][sg] == other.skey_cols[k][sj]
-                                : ikey_cols[k][sg] == other.ikey_cols[k][sj];
-            }
-            if (match) return g;
-        }
-        return -1;
+        const auto get_int = [&](std::size_t k) {
+            return other.ikey_cols[k][sj];
+        };
+        const auto get_str = [&](std::size_t k) -> const dstd::String& {
+            return other.skey_cols[k][sj];
+        };
+        const auto get_null = [&](std::size_t k) {
+            return other.nkey_cols[k][sj] != 0;
+        };
+        const auto it = key_buckets.find(key_hash(get_int, get_str, get_null));
+        std::int64_t last = -1;
+        return it == key_buckets.end() ? -1
+                                       : find_in_chain(it->second, get_int,
+                                                       get_str, get_null, last);
     }
     // The rows folded with `key`, one that the state did fold, when the only
     // key column is text and has no nulls. Adds nothing, so callers may probe
@@ -2892,26 +2979,23 @@ class AggState : public dstd::HeapObject {
     }
 
     // Recompute key_buckets from already-populated ikey_cols/skey_cols (after
-    // deserialize), without re-appending group storage.
-    void rebuild_key_buckets(std::int64_t ng) {
+    // deserialize), without re-appending group storage. The caller has the room
+    // (reserve_index).
+    void rebuild_key_buckets() {
+        const auto groups = static_cast<std::size_t>(ngroups());
         key_buckets.clear();
         direct_groups.clear();
-        next_in_bucket.assign(static_cast<std::size_t>(ng), -1);
-        for (std::int64_t g = 0; g < ng; ++g) {
-            std::size_t h = 0;
-            for (std::size_t k = 0; k < nkeys; ++k) {
-                const std::size_t cv =
-                    nkey_cols[k][static_cast<std::size_t>(g)]
-                        ? std::size_t{dftracer::utils::dstd::hash::GOLDEN_RATIO}
-                    : key_is_bytes[k]
-                        ? dstd::Hash<dstd::StringView>{}(
-                              skey_cols[k][static_cast<std::size_t>(g)])
-                        : static_cast<std::size_t>(
-                              ikey_cols[k][static_cast<std::size_t>(g)]);
-                dftracer::utils::dstd::hash_combine(h, cv);
-            }
-            auto [it, fresh] =
-                key_buckets.try_emplace(static_cast<std::uint64_t>(h), g);
+        group_room = 0;
+        next_in_bucket.assign(groups, -1);
+        for (std::size_t at = 0; at < groups; ++at) {
+            const auto g = static_cast<std::int64_t>(at);
+            const auto [it, fresh] = key_buckets.try_emplace(
+                key_hash([&](std::size_t k) { return ikey_cols[k][at]; },
+                         [&](std::size_t k) -> const dstd::String& {
+                             return skey_cols[k][at];
+                         },
+                         [&](std::size_t k) { return nkey_cols[k][at] != 0; }),
+                g);
             if (!fresh) {
                 std::int64_t tail = it->second;
                 while (next_in_bucket[static_cast<std::size_t>(tail)] >= 0)
@@ -3022,7 +3106,8 @@ class AggState : public dstd::HeapObject {
                                                      other.light_stride,
                             may_settle))
                         continue;
-                    settle_light();
+                    if (dstd::Result<void> full = settle_light(); !full)
+                        return fail(std::move(full.error()));
                     break;
                 }
                 const FieldStat o =
@@ -3039,7 +3124,8 @@ class AggState : public dstd::HeapObject {
                 const std::int64_t carry_before = f.ecarry;
                 f.merge(o);
                 if (may_settle && f.wide) {
-                    settle_light();
+                    if (dstd::Result<void> full = settle_light(); !full)
+                        return fail(std::move(full.error()));
                     fstats[db + fi] = f;
                     ++fi;
                     break;
@@ -3221,7 +3307,8 @@ class AggState : public dstd::HeapObject {
             };
             other.dyn_each_cell(j, [&](std::uint32_t id, const FieldStat& f) {
                 if (dyn_light_on && dyn_light_merge(g, other_id(id), f)) return;
-                dyn_settle();
+                if (dstd::Result<void> full = dyn_settle(); !full)
+                    return fail(std::move(full.error()));
                 dyn_cell_of(dyn_fs[static_cast<std::size_t>(g)], other_id(id))
                     .merge(f);
             });
@@ -3269,6 +3356,7 @@ class AggState : public dstd::HeapObject {
         ikey_cols.assign(nkeys, {});
         skey_cols.assign(nkeys, {});
         nkey_cols.assign(nkeys, {});
+        group_room = 0;
     }
 
     // Adopt `other`'s spec/field/layout metadata into an empty (uninited) state
@@ -3365,9 +3453,8 @@ class AggState : public dstd::HeapObject {
 
 /// `st` with its light accumulators folded into fstats (a representation
 /// change only, so a const reader may ask for it).
-inline const AggState& settled(const AggState& st) {
-    const_cast<AggState&>(st).settle_light();
-    return st;
+inline dstd::Result<void> settle(const AggState& st) {
+    return const_cast<AggState&>(st).settle_light();
 }
 
 /// Whether every group of `st` has a first row (agg_first_rows).

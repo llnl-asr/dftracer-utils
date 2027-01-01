@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/batch_ops.h>
+#include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/spill.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
+#include <dftracer/utils/dataframe/kernels/rows.h>
 #include <dftracer/utils/dstd/little_endian.h>
+#include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -20,7 +25,7 @@ namespace dftracer::utils::python::frame::series_detail {
 
 PyObject* Series_quantile(PyObject* self, PyObject* args, PyObject* kwds) {
     Held held_a(self);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
     double q = 0.5;
     const char* interpolation = "linear";
@@ -47,29 +52,31 @@ PyObject* Series_quantile(PyObject* self, PyObject* args, PyObject* kwds) {
                         "'nearest', 'lower', 'higher' or 'midpoint'");
         return nullptr;
     }
-    return reduced_float(*a, "quantile", without_gil(a->length(), [&] {
-        return dftu_series_quantile_interp(a->handle(), q, code);
-    }));
+    const auto out = counted(
+        *a, [&] { return dftu_series_quantile_interp(a->handle(), q, code); });
+    return out ? reduced_float(*a, "quantile", *out) : nullptr;
 }
 PyObject* Series_median(PyObject* self, PyObject*) {
     Held held_a(self);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
-    return reduced_float(*a, "median",
-                         without_gil(a->length(), [&] { return a->median(); }));
+    const auto out = counted(*a, [&] {
+        const dataframe::EntryName entry_name("median");
+        return a->median();
+    });
+    return out ? reduced_float(*a, "median", *out) : nullptr;
 }
 namespace {
 PyObject* sample_reduce(PyObject* self, PyObject* args, PyObject* kwds,
                         dstd::StringView name,
                         double (*fn)(const dftu_series*, std::int32_t)) {
     Held held_a(self);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
     int sample = 1;
     if (!parse_kw<"|p">(args, kwds, {"sample"}, &sample)) return nullptr;
-    return reduced_float(*a, name, without_gil(a->length(), [&] {
-        return fn(a->handle(), sample);
-    }));
+    const auto out = counted(*a, [&] { return fn(a->handle(), sample); });
+    return out ? reduced_float(*a, name, *out) : nullptr;
 }
 }  // namespace
 PyObject* Series_variance(PyObject* self, PyObject* args, PyObject* kwds) {
@@ -80,10 +87,9 @@ PyObject* Series_stddev(PyObject* self, PyObject* args, PyObject* kwds) {
 }
 PyObject* Series_value_counts(PyObject* self, PyObject*) {
     Held held_a(self);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
-    auto out =
-        without_gil(a->length(), [&] { return dataframe::value_counts(*a); });
+    auto out = without_gil(*a, [&] { return dataframe::value_counts(*a); });
     if (!out) {
         core::set_py_error(out.error());
         return nullptr;
@@ -92,86 +98,95 @@ PyObject* Series_value_counts(PyObject* self, PyObject*) {
 }
 PyObject* Series_is_sorted(PyObject* self, PyObject* args, PyObject* kwds) {
     Held held_a(self);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
     int descending = 0;
     if (!parse_kw<"|p">(args, kwds, {"descending"}, &descending))
         return nullptr;
-    return PyBool_FromLong(without_gil(a->length(), [&] {
-        return dftu_series_is_sorted(a->handle(), descending);
-    }));
+    const auto out = counted(
+        *a, [&] { return dftu_series_is_sorted(a->handle(), descending); });
+    return out ? PyBool_FromLong(*out) : nullptr;
 }
 PyObject* Series_is_in(PyObject* self, PyObject* other) {
-    Held held_a(self);
-    Series* a = held_a.get();
-    if (!a) return nullptr;
-    Held held_values(other);
-    Series* values = held_values.get();
-    if (!values || refuses_two_kinds_of_time(a->type(), values->type()))
-        return nullptr;
-    return make_series(
-        named_like(kernel(*a,
-                          [&] {
-                              return Series{dftu_series_is_in(
-                                  a->handle(), values->handle())};
-                          }),
-                   *a));
+    return with_two_held(
+        self, other, [](HeldSeries& a, HeldSeries& values) -> PyObject* {
+            if (refuses_two_kinds_of_time(a.type(), values.type()))
+                return nullptr;
+            return make_series(
+                named_like(kernel({a, values},
+                                  [&] {
+                                      return Series{dftu_series_is_in(
+                                          a.handle(), values.handle())};
+                                  }),
+                           a));
+        });
 }
+namespace {
+
+using OrderMethod = Series (Series::*)(bool, bool) const;
+
+// A sort whose nulls go where the caller or the default says.
+PyObject* series_order(PyObject* self, PyObject* args, PyObject* kwds,
+                       int nulls_last, OrderMethod method) {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
+        int descending = 0;
+        if (!parse_kw<"|pp">(args, kwds, {"descending", "nulls_last"},
+                             &descending, &nulls_last))
+            return nullptr;
+        return make_series(kernel(
+            a, [&] { return (a.*method)(descending != 0, nulls_last != 0); }));
+    });
+}
+
+}  // namespace
+
 PyObject* Series_sort(PyObject* self, PyObject* args, PyObject* kwds) {
-    Held held_a(self);
-    Series* a = held_a.get();
-    if (!a) return nullptr;
-    int descending = 0;
-    int nulls_last = 0;
-    if (!parse_kw<"|pp">(args, kwds, {"descending", "nulls_last"}, &descending,
-                         &nulls_last))
-        return nullptr;
-    return make_series(
-        kernel(*a, [&] { return a->sort(descending != 0, nulls_last != 0); }));
+    return series_order(self, args, kwds, 0, &Series::sort);
 }
 namespace {
 
 // A kernel of no argument.
 template <Series (Series::*Method)() const>
 PyObject* series_kernel(PyObject* self, PyObject*) {
-    return with_held(self, [&](Series& a) -> PyObject* {
-        return make_series(kernel(a, [&] { return (a.*Method)(); }));
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
+        return make_series(kernel(a, [&] { return call_method<Method>(a); }));
     });
 }
 
 // A kernel of one integer argument.
 template <Series (Series::*Method)(std::int64_t) const>
 PyObject* series_int_kernel(PyObject* self, PyObject* arg) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         long long n = PyLong_AsLongLong(arg);
         if (n == -1 && PyErr_Occurred()) return nullptr;
-        return make_series(kernel(
-            a, [&] { return (a.*Method)(static_cast<std::int64_t>(n)); }));
+        return make_series(kernel(a, [&] {
+            return call_method<Method>(a, static_cast<std::int64_t>(n));
+        }));
     });
 }
 
 // A kernel of an optional integer argument `n`, which is 5 when it is left out.
-template <Series (Series::*Method)(std::int64_t) const>
+template <dstd::Result<Series> (*Try)(const Series&, std::int64_t)>
 PyObject* series_n_kernel(PyObject* self, PyObject* args, PyObject* kwds) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         long long n = 5;
         if (!parse_kw<"|L">(args, kwds, {"n"}, &n)) return nullptr;
-        return make_series(kernel(
-            a, [&] { return (a.*Method)(static_cast<std::int64_t>(n)); }));
+        return make_series(
+            kernel(a, [&] { return Try(a, static_cast<std::int64_t>(n)); }));
     });
 }
 
 }  // namespace
 
 PyObject* Series_head(PyObject* self, PyObject* args, PyObject* kwds) {
-    return series_n_kernel<&Series::head>(self, args, kwds);
+    return series_n_kernel<&dataframe::try_head>(self, args, kwds);
 }
 PyObject* Series_tail(PyObject* self, PyObject* args, PyObject* kwds) {
-    return series_n_kernel<&Series::tail>(self, args, kwds);
+    return series_n_kernel<&dataframe::try_tail>(self, args, kwds);
 }
 PyObject* Series_shift(PyObject* self, PyObject* arg) {
     Held held_a(self);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
     long long n = PyLong_AsLongLong(arg);
     if (n == -1 && PyErr_Occurred()) return nullptr;
@@ -183,29 +198,32 @@ PyObject* Series_shift(PyObject* self, PyObject* arg) {
     const std::int64_t k = far     ? len
                            : n < 0 ? -static_cast<std::int64_t>(n)
                                    : static_cast<std::int64_t>(n);
-    if (n != 0 && k < len &&
-        (dataframe::is_arithmetic_type(a->type()) ||
-         dataframe::is_temporal_type(a->type()))) {
-        Series nulls = dataframe::null_column_like(*a, k);
-        Series kept = a->slice(n > 0 ? 0 : k, len - k);
-        if (nulls.valid() && kept.valid()) {
-            dstd::Vector<Series> parts;
-            parts.reserve(2);
-            parts.push_back(n > 0 ? std::move(nulls) : std::move(kept));
-            parts.push_back(n > 0 ? std::move(kept) : std::move(nulls));
-            dstd::Result<Series> joined =
-                dataframe::chunked_column(std::move(parts));
-            if (joined && joined->valid())
-                return make_series(named_like(std::move(*joined), *a));
+    const bool has_chunks = n != 0 && k < len &&
+                            (dataframe::is_arithmetic_type(a->type()) ||
+                             dataframe::is_temporal_type(a->type()));
+    const auto shifted = [&]() -> dstd::Result<Series> {
+        if (has_chunks) {
+            DFTRACER_UTILS_TRY(Series nulls,
+                               dataframe::try_null_column_like(*a, k));
+            DFTRACER_UTILS_TRY(
+                Series kept,
+                dataframe::try_slice(*a->handle(), n > 0 ? 0 : k, len - k));
+            if (nulls.valid() && kept.valid()) {
+                dstd::Vector<Series> parts;
+                parts.reserve(2);
+                parts.push_back(n > 0 ? std::move(nulls) : std::move(kept));
+                parts.push_back(n > 0 ? std::move(kept) : std::move(nulls));
+                dstd::Result<Series> joined =
+                    dataframe::chunked_column(std::move(parts));
+                if (joined ? joined->valid()
+                           : joined.error().is(dstd::Condition::OutOfMemory))
+                    return joined;
+            }
         }
-    }
-    return make_series(
-        named_like(kernel(*a,
-                          [&] {
-                              return Series{dftu_series_shift(
-                                  a->handle(), static_cast<std::int64_t>(n))};
-                          }),
-                   *a));
+        return Series{dftu_series_shift(a->handle(), n)};
+    };
+    return make_series(named_like(
+        kernel(*a, [&] { return dataframe::named("shift", shifted()); }), *a));
 }
 PyObject* Series_top_k(PyObject* self, PyObject* arg) {
     return series_int_kernel<&Series::top_k>(self, arg);
@@ -215,19 +233,19 @@ PyObject* Series_bottom_k(PyObject* self, PyObject* arg) {
 }
 PyObject* Series_sample(PyObject* self, PyObject* args, PyObject* kwds) {
     Held held_a(self);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
     long long n = 0;
     unsigned long long seed = 0;
     if (!parse_kw<"L|K">(args, kwds, {"n", "seed"}, &n, &seed)) return nullptr;
     return make_series(kernel(*a, [&] {
-        return a->sample(static_cast<std::int64_t>(n),
-                         static_cast<std::uint64_t>(seed));
+        return dataframe::try_sample(*a, static_cast<std::int64_t>(n),
+                                     static_cast<std::uint64_t>(seed));
     }));
 }
 PyObject* Series_rank(PyObject* self, PyObject* args, PyObject* kwds) {
     Held held_a(self);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
     const char* method = "average";
     int descending = 0;
@@ -307,7 +325,7 @@ Series search_needles(const Series& sorted, const NeedleGroups& groups,
 }  // namespace
 PyObject* Series_search_sorted(PyObject* self, PyObject* args, PyObject* kwds) {
     Held held_a(self);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
     PyObject* other = nullptr;
     const char* side = "left";
@@ -323,8 +341,8 @@ PyObject* Series_search_sorted(PyObject* self, PyObject* args, PyObject* kwds) {
     // A scalar gives its insertion index, a Series or a sequence of numbers a
     // Series of them.
     const bool scalar = PyFloat_Check(other) || PyLong_Check(other);
-    Held held_values(other, Held::Optional);
-    const Series* given = held_values.get();
+    Held held_values(other, Held::Optional, a->is_own());
+    const HeldSeries* given = held_values.get();
     NeedleGroups groups{{{TypeId::Int64, {}, {}},
                          {TypeId::Uint64, {}, {}},
                          {TypeId::Float64, {}, {}}}};
@@ -343,7 +361,7 @@ PyObject* Series_search_sorted(PyObject* self, PyObject* args, PyObject* kwds) {
                         "Series");
         return nullptr;
     }
-    PyObject* found = make_series(kernel(*a, [&] {
+    PyObject* found = make_series(kernel({*a, given ? *given : *a}, [&] {
         return given ? Series{dftu_series_search_sorted_side(
                            a->handle(), given->handle(), right)}
                      : search_needles(*a, groups, right);
@@ -356,18 +374,28 @@ PyObject* Series_search_sorted(PyObject* self, PyObject* args, PyObject* kwds) {
 
 PyObject* Series_unique(PyObject* self, PyObject* args, PyObject* kwds) {
     Held held_a(self);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
     int maintain_order = 0;
     if (!parse_kw<"|p">(args, kwds, {"maintain_order"}, &maintain_order))
         return nullptr;
-    return make_series(
-        kernel(*a, [&] { return a->unique(maintain_order != 0); }));
+    auto out = without_gil(*a, [&] {
+        return dataframe::named(
+            "unique",
+            dataframe::try_unique(a->without_index(), maintain_order != 0));
+    });
+    if (!out) {
+        core::set_py_error(out.error());
+        return nullptr;
+    }
+    // The values of an index are not one for each row, so no labels.
+    if (out->valid()) out->handle()->name = a->handle()->name;
+    return make_series(std::move(*out));
 }
 
 PyObject* Series_duplicated(PyObject* self, PyObject* args, PyObject* kwds) {
     Held held_a(self);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
     PyObject* keep_obj = nullptr;
     if (!parse_kw<"|O">(args, kwds, {"keep"}, &keep_obj)) return nullptr;
@@ -399,69 +427,55 @@ PyObject* Series_duplicated(PyObject* self, PyObject* args, PyObject* kwds) {
 
 PyObject* Series_take(PyObject* self, PyObject* seq) {
     Held held_a(self);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
     Series holder;
-    dstd::Vector<std::int64_t> parsed;
+    dstd::RawBuffer<std::int64_t> parsed;
     dstd::Span<const std::int64_t> idx;
     if (!frame::row_indices_from_py(seq, "take() expects a sequence of ints",
                                     holder, parsed, idx))
         return nullptr;
-    Series out = kernel(*a, [&] { return a->take(idx); });
-    if (!out.valid()) {
-        PyErr_SetString(PyExc_IndexError,
-                        "take: an index is at or past the column's length");
-        return nullptr;
-    }
+    Series out = kernel(*a, [&] { return dataframe::try_take(*a, idx); });
+    if (!out.valid())
+        return invalid_result(
+            PyExc_IndexError,
+            "take: an index is at or past the column's length");
     return make_series(std::move(out));
 }
 
 PyObject* Series_filter(PyObject* self, PyObject* other) {
-    Held held_a(self);
-    Series* a = held_a.get();
-    if (!a) return nullptr;
-    Held held_mask(other);
-    Series* mask = held_mask.get();
-    if (!mask) return nullptr;
-    return make_series(kernel(*a, [&] { return a->filter(*mask); }));
+    return with_two_held(self, other, [](HeldSeries& a, HeldSeries& mask) {
+        return make_series(
+            kernel({a, mask}, [&] { return dataframe::try_filter(a, mask); }));
+    });
 }
 
 PyObject* Series_where(PyObject* self, PyObject* args) {
     Held held_a(self);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
     PyObject* mask_obj = nullptr;
     PyObject* other_obj = nullptr;
     if (!PyArg_ParseTuple(args, "OO", &mask_obj, &other_obj)) return nullptr;
-    Held held_mask(mask_obj);
-    Series* mask = held_mask.get();
+    Held held_mask(mask_obj, Held::Required, a->is_own());
+    HeldSeries* mask = held_mask.get();
     if (!mask) return nullptr;
-    Held held_other(other_obj);
-    Series* other = held_other.get();
+    Held held_other(other_obj, Held::Required, a->is_own());
+    HeldSeries* other = held_other.get();
     if (!other) return nullptr;
-    Series out = kernel(*a, [&] { return a->where(*mask, *other); });
-    if (!out.valid()) {
-        PyErr_SetString(
+    Series out =
+        kernel({*a, *mask, *other}, [&] { return a->where(*mask, *other); });
+    if (!out.valid())
+        return invalid_result(
             PyExc_ValueError,
             "where() needs a Bool mask and two columns of one type, "
             "one length and the same row labels");
-        return nullptr;
-    }
     return make_series(std::move(out));
 }
 
 static PyObject* argsort_with_default(PyObject* self, PyObject* args,
                                       PyObject* kwds, int default_nulls_last) {
-    Held held_a(self);
-    Series* a = held_a.get();
-    if (!a) return nullptr;
-    int descending = 0;
-    int nulls_last = default_nulls_last;
-    if (!parse_kw<"|pp">(args, kwds, {"descending", "nulls_last"}, &descending,
-                         &nulls_last))
-        return nullptr;
-    return make_series(kernel(
-        *a, [&] { return a->argsort(descending != 0, nulls_last != 0); }));
+    return series_order(self, args, kwds, default_nulls_last, &Series::argsort);
 }
 
 PyObject* Series_argsort(PyObject* self, PyObject* args, PyObject* kwds) {
@@ -472,22 +486,42 @@ PyObject* Series_arg_sort(PyObject* self, PyObject* args, PyObject* kwds) {
     return argsort_with_default(self, args, kwds, 0);
 }
 
-PyObject* Series_dictionary_encode(PyObject* self, PyObject* arg) {
-    return series_kernel<&Series::dictionary_encode>(self, arg);
+PyObject* Series_dictionary_encode(PyObject* self, PyObject*) {
+    return series_kernel<&Series::dictionary_encode>(self, nullptr);
 }
-PyObject* Series_materialize(PyObject* self, PyObject* arg) {
-    return series_kernel<&Series::materialize>(self, arg);
+PyObject* Series_materialize(PyObject* self, PyObject*) {
+    return with_held(self, [](HeldSeries& a) {
+        return make_series(
+            named_like(kernel(a,
+                              [&] {
+                                  return dataframe::named(
+                                      "materialize",
+                                      dataframe::try_materialize(*a.handle()));
+                              }),
+                       a));
+    });
 }
-PyObject* Series_arg_true(PyObject* self, PyObject* arg) {
-    return series_kernel<&Series::arg_true>(self, arg);
+PyObject* Series_arg_true(PyObject* self, PyObject*) {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
+        if (a.type() != dataframe::TypeId::Bool) return make_series(Series{});
+        return make_series(kernel(a, [&] {
+            return dataframe::named(
+                "arg_true",
+                dataframe::try_mask_index_column(a.without_index()));
+        }));
+    });
 }
 PyObject* Series_arg_topk(PyObject* self, PyObject* args) {
     long long k = 0;
     int largest = 1;
     if (!PyArg_ParseTuple(args, "Lp", &k, &largest)) return nullptr;
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         return make_series(kernel(a, [&] {
-            return a.arg_topk(static_cast<std::int64_t>(k), largest != 0);
+            return dataframe::named(
+                largest ? "nlargest" : "nsmallest", dataframe::try_series([&] {
+                    return a.arg_topk(static_cast<std::int64_t>(k),
+                                      largest != 0);
+                }));
         }));
     });
 }
@@ -495,11 +529,15 @@ PyObject* Series_share(PyObject* self, PyObject*) {
     return with_series(self, [](Series& a) { return make_series(a.share()); });
 }
 PyObject* Series_slice(PyObject* self, PyObject* args) {
-    return with_series(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         long long offset = 0, length = 0;
         if (!PyArg_ParseTuple(args, "LL", &offset, &length)) return nullptr;
-        return make_series(a.slice(static_cast<std::int64_t>(offset),
-                                   static_cast<std::int64_t>(length)));
+        return make_series(kernel(a, [&] {
+            return dataframe::named(
+                "slice", dataframe::try_slice(
+                             *a.handle(), static_cast<std::int64_t>(offset),
+                             static_cast<std::int64_t>(length)));
+        }));
     });
 }
 

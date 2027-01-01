@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <doctest/doctest.h>
+#include <memory/fallible_full.h>
 #include <memory/fresh_process.h>
 
 #include <cstddef>
@@ -159,4 +160,74 @@ TEST_CASE("a growth past the size limit aborts with the overflow message") {
     auto result =
         fresh_process::run("a growth past the size limit ends the process");
     CHECK(result.aborted_with("allocation size overflows"));
+}
+
+TEST_CASE("a try_ form grows as the plain form does") {
+    dstd::RawBuffer<std::uint32_t> plain;
+    dstd::RawBuffer<std::uint32_t> fallible;
+    bool same = true;
+    for (std::uint32_t i = 0; i < 100000; ++i) {
+        plain.push_back(i);
+        same &= fallible.try_push_back(i).has_value();
+        same &= fallible.capacity() == plain.capacity() && fallible[i] == i;
+    }
+    CHECK(same);
+    REQUIRE(fallible.try_resize(300000).has_value());
+    plain.resize(300000);
+    CHECK(fallible.size() == 300000);
+    CHECK(fallible.capacity() == plain.capacity());
+    REQUIRE(fallible.try_reserve(1000003).has_value());
+    CHECK(fallible.capacity() == 1000003);
+    CHECK(fallible.size() == 300000);
+    CHECK(fallible[99999] == 99999);
+}
+
+TEST_CASE("an element of the buffer can be pushed while it grows") {
+    dstd::RawBuffer<std::uint64_t> buf(8);
+    buf[0] = 41;
+    REQUIRE(buf.size() == buf.capacity());
+    REQUIRE(buf.try_push_back(buf[0]).has_value());
+    CHECK(buf[8] == 41);
+}
+
+TEST_CASE("a refused growth leaves the buffer as it was") {
+    constexpr std::size_t COUNT = std::size_t{1} << 20;
+    dstd::RawBuffer<std::uint64_t> buf(COUNT);
+    for (std::size_t i = 0; i < COUNT; ++i) buf[i] = i * 3;
+    const std::uint64_t* const data = buf.data();
+    const auto check_refused = [&](const dstd::Result<void>& got) {
+        REQUIRE_FALSE(got.has_value());
+        CHECK(got.error().is(dstd::Condition::OutOfMemory));
+        CHECK(got.error().message() == "no memory for 16777216 bytes");
+        CHECK(buf.data() == data);
+        CHECK(buf.size() == COUNT);
+        CHECK(buf.capacity() == COUNT);
+    };
+    memory::detail::trim(memory::detail::Mode::All);
+    {
+        const FallibleFull full;
+        check_refused(buf.try_push_back(1));
+        check_refused(buf.try_resize(COUNT + 1));
+        check_refused(buf.try_reserve(2 * COUNT));
+    }
+    bool intact = true;
+    for (std::size_t i = 0; i < COUNT; ++i) intact &= buf[i] == i * 3;
+    CHECK(intact);
+    REQUIRE(buf.try_push_back(1).has_value());
+    CHECK(buf[COUNT] == 1);
+    CHECK(buf[COUNT - 1] == (COUNT - 1) * 3);
+}
+
+TEST_CASE("a size that overflows is refused and not an end of the process") {
+    dstd::RawBuffer<std::uint64_t> buf(4);
+    buf[3] = 5;
+    for (const std::size_t n : {SIZE_MAX / 8 + 1, SIZE_MAX / 2, SIZE_MAX}) {
+        CAPTURE(n);
+        for (const auto& got : {buf.try_reserve(n), buf.try_resize(n)}) {
+            REQUIRE_FALSE(got.has_value());
+            CHECK(got.error().is(dstd::Condition::OutOfMemory));
+        }
+        CHECK(buf.size() == 4);
+        CHECK(buf[3] == 5);
+    }
 }

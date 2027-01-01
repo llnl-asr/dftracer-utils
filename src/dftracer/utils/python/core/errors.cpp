@@ -298,6 +298,14 @@ void set_py_error(const dftracer::utils::dstd::Error &error) {
     raise_text(py_error_type_for(error), text_of(error));
 }
 
+void set_py_error_as(PyObject *type,
+                     const dftracer::utils::dstd::Error &error) {
+    if (error.is(dftracer::utils::dstd::Condition::OutOfMemory))
+        set_py_error(error);
+    else
+        PyErr_SetString(type, text_of(error));
+}
+
 void set_py_error(const dftracer::utils::dstd::Error &error,
                   const OwnedException &owned) {
     if (set_exit_cancel(error)) return;

@@ -7,6 +7,7 @@
 #include <dftracer/utils/dataframe/kernels/sort.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/algorithm.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/runtime.h>
@@ -31,13 +32,19 @@ dstd::Vector<dataframe::ColumnReader> views(
     return out;
 }
 
+dstd::Vector<std::int64_t> order_of(
+    dstd::Span<const dataframe::ColumnReader> keys, std::int64_t n) {
+    const auto order = dataframe::order_rows(keys, n);
+    return {order->begin(), order->end()};
+}
+
 }  // namespace
 
 TEST_CASE("order_rows sorts nulls last and ties by row") {
     const dataframe::Series a = ints({3, 1, 2, 1, 9}, {1, 1, 1, 1, 0});
     const auto keys = views({&a});
     const dstd::Vector<std::int64_t> want = {1, 3, 2, 0, 4};
-    CHECK(dataframe::order_rows(keys, 5) == want);
+    CHECK(order_of(keys, 5) == want);
 }
 
 TEST_CASE("order_rows orders by several keys") {
@@ -45,32 +52,29 @@ TEST_CASE("order_rows orders by several keys") {
     const dataframe::Series b = ints({5, 4, 9, 4});
     const auto keys = views({&a, &b});
     const dstd::Vector<std::int64_t> want = {2, 1, 3, 0};
-    CHECK(dataframe::order_rows(keys, 4) == want);
-    CHECK(dataframe::order_rows({}, 3) == dstd::Vector<std::int64_t>{0, 1, 2});
+    CHECK(order_of(keys, 4) == want);
+    CHECK(order_of({}, 3) == dstd::Vector<std::int64_t>{0, 1, 2});
 }
 
 TEST_CASE("order_rows orders strings, unsigned and floats") {
     const dataframe::Series s = dataframe::Series::strings(
         dstd::Vector<dstd::String>{"b", "a", "ab", "b"});
-    CHECK(dataframe::order_rows(views({&s}), 4) ==
-          dstd::Vector<std::int64_t>{1, 2, 0, 3});
+    CHECK(order_of(views({&s}), 4) == dstd::Vector<std::int64_t>{1, 2, 0, 3});
 
     const std::uint64_t u[] = {5, 1, std::numeric_limits<std::uint64_t>::max()};
     const dataframe::Series us =
         dataframe::Series::flat(dataframe::TypeId::Uint64, u, 3);
-    CHECK(dataframe::order_rows(views({&us}), 3) ==
-          dstd::Vector<std::int64_t>{1, 0, 2});
+    CHECK(order_of(views({&us}), 3) == dstd::Vector<std::int64_t>{1, 0, 2});
 
     const double f[] = {1.5, std::nan(""), -2.0, std::nan("")};
     const dataframe::Series fs = dataframe::Series::flat_f64(f, 4);
-    CHECK(dataframe::order_rows(views({&fs}), 4) ==
-          dstd::Vector<std::int64_t>{2, 0, 1, 3});
+    CHECK(order_of(views({&fs}), 4) == dstd::Vector<std::int64_t>{2, 0, 1, 3});
 }
 
 TEST_CASE("run_end finds the run of equal keys, nulls equal nulls") {
     const dataframe::Series a = ints({1, 1, 2, 0, 0}, {1, 1, 1, 0, 0});
     const auto keys = views({&a});
-    const auto order = dataframe::order_rows(keys, 5);
+    const auto order = order_of(keys, 5);
     CHECK(dataframe::run_end(keys, order, 0) == 2);
     CHECK(dataframe::run_end(keys, order, 2) == 3);
     CHECK(dataframe::run_end(keys, order, 3) == 5);

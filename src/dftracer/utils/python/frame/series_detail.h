@@ -7,15 +7,20 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/kernels/reduce.h>
 #include <dftracer/utils/dataframe/kernels/stats.h>
+#include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/memory/pool.h>
 #include <dftracer/utils/python/core/call.h>
+#include <dftracer/utils/python/core/errors.h>
 #include <dftracer/utils/python/core/type_helpers.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 // Private seam shared by the Series extension translation units (series.cpp
 // plus series/{arith,math,window,stats,reduce,string,arrow}.cpp). series.cpp
@@ -30,13 +35,34 @@ using core::guard;
 using core::guard_as;
 using core::parse_kw;
 using core::release_gil;
-using core::without_gil;
 using dataframe::Series;
 using dataframe::TypeId;
 
+// A column that a call may read with the GIL released: one of its own, which no
+// other thread can reach, or the one in a Series object (see Held), which must
+// be read with the GIL held.
+class HeldSeries : public Series {
+   public:
+    HeldSeries() = default;
+    explicit HeldSeries(Series&& own) : Series(std::move(own)), is_own_(true) {}
+
+    bool is_own() const { return is_own_; }
+
+   private:
+    bool is_own_ = false;
+};
+
+// Calls `Method` of Series on a held column. The reference to the base comes
+// first: GCC 12 warns of aliasing for such a pointer called on a HeldSeries.
+template <auto Method, class... Args>
+auto call_method(const HeldSeries& a, Args... args) {
+    const Series& column = a;
+    return (column.*Method)(args...);
+}
+
 struct SeriesObject {
     PyObject_HEAD PyObject* weaklist;
-    Series col;
+    HeldSeries col;
     // Buffer-protocol shape[0] and strides[0]; a column is immutable, so these
     // are constant and every export can point at them (no per-export alloc).
     Py_ssize_t buf_shape;
@@ -125,42 +151,139 @@ struct dftracer::utils::python::core::NativeTraits<
 
 namespace dftracer::utils::python::frame::series_detail {
 
-// The column behind a Series object, for a method that runs a kernel with the
-// GIL released. `s.name = x` swaps the name of the object's own handle, which
-// a released kernel copies into its result. A column long enough to release
-// the GIL is therefore read through a share taken under the GIL, which has its
-// own name; a shorter one is read in place, as no other thread runs meanwhile.
-// With `share_always` the share is taken for every length, for a method whose
-// release depends on more than this column (the sum of two lengths).
+// The column behind a Series object. Another thread can swap its name or its
+// handle once the GIL is released, so a column long enough for that is read
+// through a share; a shorter one is read in place. With `share_always` every
+// length is, for a call that releases the GIL for another column too.
 class Held {
    public:
     enum Mode { Required, Optional };
 
     explicit Held(PyObject* o, Mode mode = Required, bool share_always = false)
-        : p_(mode == Required ? as_native<Series>(o)
-                              : as_native_or_null<Series>(o)) {
+        : p_(static_cast<HeldSeries*>(mode == Required
+                                          ? as_native<Series>(o)
+                                          : as_native_or_null<Series>(o))) {
         if (p_ && (share_always || p_->length() >= core::GIL_RELEASE_ROWS)) {
-            copy_ = p_->share();
+            copy_ = HeldSeries(p_->share());
             p_ = &copy_;
         }
     }
     Held(const Held&) = delete;
     Held& operator=(const Held&) = delete;
 
-    Series* get() const { return p_; }
+    HeldSeries* get() const { return p_; }
 
    private:
-    Series* p_;
-    Series copy_;
+    HeldSeries* p_;
+    HeldSeries copy_;
 };
+
+// The columns that a call reads, each of them, as `{*a, *b}` for more than one.
+class HeldRows {
+   public:
+    template <class... More>
+    HeldRows(const HeldSeries& a, const More&... more)
+        : count_((a.length() + ... + more.length())),
+          is_own_((a.is_own() && ... && more.is_own())) {
+        static_assert((std::is_same_v<More, HeldSeries> && ...));
+    }
+
+    // The rows to release the GIL for: 0 when a column is read in place.
+    std::int64_t count() const { return is_own_ ? count_ : 0; }
+
+   private:
+    std::int64_t count_;
+    bool is_own_;
+};
+
+// Runs `fn`, which reads the columns `a`, with the GIL released when they are
+// long.
+template <class Fn>
+auto without_gil(const HeldRows& a, Fn&& fn) {
+    return core::without_gil(a.count(), fn);
+}
 
 // Runs a kernel over `a` with the GIL released when `a` is long. The body
 // touches no Python object. A zone failure that an earlier call left on this
-// thread is dropped, so raise_tz_failure() gives none but this kernel's.
+// thread is dropped, so raise_tz_failure() gives none but this kernel's. The
+// error that `fn` gives, or that a C entry in it leaves with a NULL, is set as
+// the Python error, and the result is invalid then.
 template <class Fn>
-Series kernel(const Series& a, Fn&& fn) {
+Series kernel(const HeldRows& a, Fn&& fn) {
     dftu_tz_take_error(nullptr);
-    return without_gil(a.length(), fn);
+    auto out = without_gil(a, [&] {
+        dataframe::RefusalScope refusals;
+        dstd::Result<Series> made = fn();
+        if (made && !made->valid())
+            if (auto refused = refusals.take())
+                made = dstd::Unexpected(std::move(*refused));
+        return made;
+    });
+    if (out) return *std::move(out);
+    core::set_py_error(out.error());
+    return Series{};
+}
+
+// Runs `fn`, whose C entry gives a number or a scalar, with the GIL released
+// when `a` is long. Nullopt when the entry left a refusal, which is set as the
+// Python error.
+template <class Fn>
+auto counted(const HeldRows& a, Fn&& fn) {
+    dstd::Optional<dstd::Error> refused;
+    auto made = without_gil(a, [&] {
+        dataframe::RefusalScope refusals;
+        auto out = fn();
+        refused = refusals.take();
+        return out;
+    });
+    if (!refused) return dstd::Optional<decltype(made)>(std::move(made));
+    core::set_py_error(*refused);
+    return dstd::Optional<decltype(made)>();
+}
+
+// The Python error of a reduction that gave none: a MemoryError for a refused
+// allocation, else a TypeError.
+inline PyObject* reduction_error(const dstd::Error& error) {
+    core::set_py_error_as(PyExc_TypeError, error);
+    return nullptr;
+}
+
+// Sets the Python error for the invalid result of a kernel, unless the kernel
+// has set one; gives nullptr.
+template <class... Args>
+PyObject* invalid_result(PyObject* type, const char* format, Args... args) {
+    if (!PyErr_Occurred()) PyErr_Format(type, format, args...);
+    return nullptr;
+}
+
+// Whether `made` is an error, which is then the Python error, with the name of
+// `op`.
+template <class T>
+bool refused(dstd::StringView op, const dstd::Result<T>& made) {
+    if (made.has_value()) return false;
+    core::set_py_error(
+        dataframe::named(op, dstd::Result<void>(dstd::Unexpected(made.error())))
+            .error());
+    return true;
+}
+
+// `made`, a column just built, with a null in each row that `is_null(row)`
+// says.
+template <class IsNull>
+dstd::Result<Series> with_nulls(Series made, IsNull is_null) {
+    const std::int64_t n = made.length();
+    std::int64_t nulls = 0;
+    for (std::int64_t i = 0; i < n; ++i) nulls += is_null(i) ? 1 : 0;
+    if (nulls == 0) return made;
+    DFTRACER_UTILS_TRY(dataframe::BufferView bits,
+                       dataframe::try_make_bitmap(n));
+    std::uint8_t* const valid = dataframe::writable(bits);
+    for (std::int64_t i = 0; i < n; ++i)
+        if (!is_null(i))
+            valid[i >> 3] |= static_cast<std::uint8_t>(1U << (i & 7));
+    made.handle()->validity = std::move(bits);
+    made.handle()->null_count = nulls;
+    return made;
 }
 
 // Defined in series.cpp (owns the SeriesType type object).
@@ -171,9 +294,20 @@ PyObject* make_series(Series&& col);
 template <class Fn>
 PyObject* with_held(PyObject* self, Fn fn) {
     Held held(self);
-    Series* a = held.get();
+    HeldSeries* a = held.get();
     if (!a) return nullptr;
     return fn(*a);
+}
+
+// The same for two columns of one call, `fn(a, b)`.
+template <class Fn>
+PyObject* with_two_held(PyObject* self, PyObject* other, Fn fn) {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
+        Held held(other, Held::Required, a.is_own());
+        HeldSeries* b = held.get();
+        if (!b) return nullptr;
+        return fn(a, *b);
+    });
 }
 
 // The Series behind `self`, read in place, is the argument of `fn`; null with
@@ -188,10 +322,8 @@ PyObject* with_series(PyObject* self, Fn fn) {
 // The result of a kernel as a Series object, or a ValueError with `message`
 // when the kernel refused its column.
 inline PyObject* series_or_error(Series&& out, const char* message) {
-    if (!out.valid()) {
-        PyErr_SetString(core::g_dft_value_error, message);
-        return nullptr;
-    }
+    if (!out.valid())
+        return invalid_result(core::g_dft_value_error, "%s", message);
     return make_series(std::move(out));
 }
 
@@ -207,10 +339,11 @@ inline bool as_str_view(PyObject* arg, dstd::StringView* out) {
 // A kernel of one str argument that has no refusal.
 template <Series (Series::*Method)(dstd::StringView) const>
 PyObject* str_kernel(PyObject* self, PyObject* arg) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         dstd::StringView s;
         if (!as_str_view(arg, &s)) return nullptr;
-        return make_series(kernel(a, [&] { return (a.*Method)(s); }));
+        return make_series(
+            kernel(a, [&] { return call_method<Method>(a, s); }));
     });
 }
 
@@ -218,24 +351,25 @@ PyObject* str_kernel(PyObject* self, PyObject* arg) {
 template <Series (Series::*Method)(dstd::StringView) const,
           core::detail::FormatString Refusal>
 PyObject* str_checked_kernel(PyObject* self, PyObject* arg) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         dstd::StringView s;
         if (!as_str_view(arg, &s)) return nullptr;
-        return series_or_error(kernel(a, [&] { return (a.*Method)(s); }),
-                               Refusal.text);
+        return series_or_error(
+            kernel(a, [&] { return call_method<Method>(a, s); }), Refusal.text);
     });
 }
 
 // A kernel of a (pattern, replacement) pair of str arguments.
 template <Series (Series::*Method)(dstd::StringView, dstd::StringView) const>
 PyObject* str_pair_kernel(PyObject* self, PyObject* args) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         PyObject* pat = nullptr;
         PyObject* repl = nullptr;
         if (!PyArg_ParseTuple(args, "OO", &pat, &repl)) return nullptr;
         dstd::StringView p, r;
         if (!as_str_view(pat, &p) || !as_str_view(repl, &r)) return nullptr;
-        return make_series(kernel(a, [&] { return (a.*Method)(p, r); }));
+        return make_series(
+            kernel(a, [&] { return call_method<Method>(a, p, r); }));
     });
 }
 
@@ -252,18 +386,19 @@ PyObject* regex_result(Series&& out, const Series& a, dstd::StringView pattern,
 template <Series (Series::*Method)(dstd::StringView) const,
           core::detail::FormatString Refusal>
 PyObject* regex_kernel(PyObject* self, PyObject* arg) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         dstd::StringView pattern;
         if (!as_str_view(arg, &pattern)) return nullptr;
-        return regex_result(kernel(a, [&] { return (a.*Method)(pattern); }), a,
-                            pattern, Refusal.text);
+        return regex_result(
+            kernel(a, [&] { return call_method<Method>(a, pattern); }), a,
+            pattern, Refusal.text);
     });
 }
 
 // A kernel of a width and a fill of one character.
 template <Series (Series::*Method)(std::int64_t, dstd::StringView) const>
 PyObject* str_pad(PyObject* self, PyObject* args, PyObject* kwds) {
-    return with_held(self, [&](Series& a) -> PyObject* {
+    return with_held(self, [&](HeldSeries& a) -> PyObject* {
         long long width = 0;
         PyObject* fill = nullptr;
         if (!parse_kw<"L|O">(args, kwds, {"width", "fill"}, &width, &fill))
@@ -280,8 +415,8 @@ PyObject* str_pad(PyObject* self, PyObject* args, PyObject* kwds) {
         return series_or_error(
             kernel(a,
                    [&] {
-                       return (a.*Method)(static_cast<std::int64_t>(width),
-                                          text);
+                       return call_method<Method>(
+                           a, static_cast<std::int64_t>(width), text);
                    }),
             "cannot pad: not a String column, a fill of more than one byte "
             "for a Binary column, or a result over 2 GiB");
@@ -321,35 +456,25 @@ inline PyObject* reduced_float(const Series& a, dstd::StringView name,
     return PyFloat_FromDouble(v);
 }
 
+template <auto Method, class ToPython>
+PyObject* series_reduce(PyObject* self, ToPython&& to_python) {
+    Held held_a(self);
+    HeldSeries* a = held_a.get();
+    if (!a) return nullptr;
+    const auto out = without_gil(*a, [&] { return call_method<Method>(*a); });
+    if (!out) return reduction_error(out.error());
+    return to_python(*a, *out);
+}
 template <auto Method>
 PyObject* series_reduce_scalar(PyObject* self, PyObject*) {
-    Held held_a(self);
-    Series* a = held_a.get();
-    if (!a) return nullptr;
-    auto out = without_gil(a->length(), [&] { return (a->*Method)(); });
-    if constexpr (std::is_same_v<decltype(out),
-                                 dftracer::utils::dstd::Result<
-                                     dftracer::utils::dataframe::Scalar>>) {
-        if (!out) {
-            PyErr_SetString(PyExc_TypeError, out.error().c_str());
-            return nullptr;
-        }
-        return scalar_to_py(*out);
-    } else {
-        return scalar_to_py(out);
-    }
+    return series_reduce<Method>(
+        self, [](const Series&, dftu_scalar v) { return scalar_to_py(v); });
 }
 template <auto Method>
 PyObject* series_reduce_f64(PyObject* self, PyObject*) {
-    Held held_a(self);
-    Series* a = held_a.get();
-    if (!a) return nullptr;
-    auto out = without_gil(a->length(), [&] { return (a->*Method)(); });
-    if (!out) {
-        PyErr_SetString(PyExc_TypeError, out.error().c_str());
-        return nullptr;
-    }
-    return reduced_float(*a, "mean", *out);
+    return series_reduce<Method>(self, [](const Series& a, double v) {
+        return reduced_float(a, "mean", v);
+    });
 }
 // series/arith.cpp
 PyObject* Series_add(PyObject* self, PyObject* other);
@@ -471,14 +596,14 @@ PyObject* Series_str_into(PyObject* self, PyObject* args);
 PyObject* Series_item(PyObject* self, PyObject* arg);
 PyObject* Series_item_unlabelled(PyObject* self, PyObject* arg);
 PyObject* vec_from_list(PyObject* self, PyObject* args);
-// Under a hard cap, room for `bytes` that an import makes with no way to fail.
-// False with a MemoryError set when there is none. Defined in convert.cpp.
-bool admit_import(memory::Reservation& room, std::size_t bytes);
 
 // series/typed.cpp
+// `s` made flat for the op `op`, a share of one that is; invalid with the
+// Python error set when a hard limit has no room for it.
+Series flat_copy(const HeldSeries& s, dstd::StringView op);
 // `s` (or its materialization) read as `type` with the given parameters,
 // sharing its buffers; an invalid Series when the widths differ.
-Series retype_series(const Series& s, TypeId type, dataframe::TimeUnit unit,
+Series retype_series(const HeldSeries& s, TypeId type, dataframe::TimeUnit unit,
                      dftracer::utils::dstd::StringView zone, int precision,
                      int scale, int width);
 PyObject* Series_physical(PyObject* self, PyObject*);
@@ -501,6 +626,7 @@ PyObject* series_retype(PyObject* self, PyObject* args);
 PyObject* series_list_of(PyObject* self, PyObject* args);
 PyObject* series_from_bytes(PyObject* self, PyObject* obj);
 PyObject* series_nulls(PyObject* self, PyObject* args);
+PyObject* series_positions(PyObject* self, PyObject* args);
 PyObject* number_rows(PyObject* self, PyObject* args);
 PyObject* group_distinct(PyObject* self, PyObject* args);
 PyObject* unstack_positions(PyObject* self, PyObject* args);

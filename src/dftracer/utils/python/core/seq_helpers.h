@@ -201,20 +201,6 @@ inline bool parse_bytes_seq(
         });
 }
 
-// Append the integers of a Python sequence to `out` via PyLong_AsLongLong.
-// A non-int item (or overflow) sets the error PyLong_AsLongLong raises.
-inline bool parse_int_seq(PyObject* obj, const char* msg,
-                          dftracer::utils::dstd::Vector<std::int64_t>& out) {
-    return parse_seq<std::int64_t>(
-        obj, msg, out,
-        [](PyObject* item, dftracer::utils::dstd::Vector<std::int64_t>& o) {
-            long long v = PyLong_AsLongLong(item);
-            if (v == -1 && PyErr_Occurred()) return false;
-            o.push_back(static_cast<std::int64_t>(v));
-            return true;
-        });
-}
-
 }  // namespace dftracer::utils::python::core
 
 #endif  // DFTRACER_UTILS_PYTHON_CORE_SEQ_HELPERS_H

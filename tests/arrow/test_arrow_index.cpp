@@ -99,7 +99,7 @@ TEST_CASE("the IPC buffer round trip keeps the index") {
     REQUIRE(writer.write(frame));
     REQUIRE(writer.write(frame));
     REQUIRE(writer.finish());
-    dstd::Vector<std::uint8_t> bytes = writer.take_bytes();
+    const auto bytes = writer.take_bytes();
     Reader reader = ok(Reader::from_bytes(bytes));
     for (int i = 0; i < 2; ++i) {
         auto next = ok(reader.next());
@@ -113,7 +113,7 @@ TEST_CASE("the IPC buffer round trip of an unindexed frame has no index") {
     Writer writer = Writer::to_buffer();
     REQUIRE(writer.write(make_frame({})));
     REQUIRE(writer.finish());
-    dstd::Vector<std::uint8_t> bytes = writer.take_bytes();
+    const auto bytes = writer.take_bytes();
     Reader reader = ok(Reader::from_bytes(bytes));
     auto next = ok(reader.next());
     REQUIRE(next.has_value());

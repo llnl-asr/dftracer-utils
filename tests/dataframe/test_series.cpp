@@ -4,6 +4,7 @@
 #include <dataframe/expr_ok.h>
 #include <dataframe/frame_values.h>
 #include <dataframe/nested_cells.h>
+#include <dataframe/selection_over.h>
 #include <dataframe/series_bit.h>
 #include <dataframe/split_merge.h>
 #include <dftracer/utils/common/config.h>
@@ -14,6 +15,7 @@
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/field_stat.h>
+#include <dftracer/utils/dataframe/internal/cell_ops.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/kernels/dictionary.h>
@@ -1146,7 +1148,8 @@ TEST_SUITE("vec") {
         dstd::Vector<std::int64_t> durs{10, 5, 20, 30, 15};
         Series dur = Series::flat_i64(durs.data(), 5);
 
-        DataFrame g = group_by(names, dur, DFTU_REDUCE_SUM);
+        DataFrame g =
+            dftu_utils_test::ok(group_by(names, dur, DFTU_REDUCE_SUM));
         REQUIRE(g.num_columns() == 2);
         REQUIRE(g.columns[1].valid());
         REQUIRE(g.num_rows() == 2);  // read, write in first-seen order
@@ -1156,21 +1159,25 @@ TEST_SUITE("vec") {
         CHECK(g.columns[1].data<std::int64_t>()[0] == 60);  // 10+20+30
         CHECK(g.columns[1].data<std::int64_t>()[1] == 20);  // 5+15
 
-        DataFrame c = group_by(names, dur, DFTU_REDUCE_COUNT);
+        DataFrame c =
+            dftu_utils_test::ok(group_by(names, dur, DFTU_REDUCE_COUNT));
         CHECK(c.columns[1].data<std::int64_t>()[0] == 3);
 
-        DataFrame mn = group_by(names, dur, DFTU_REDUCE_MEAN);
+        DataFrame mn =
+            dftu_utils_test::ok(group_by(names, dur, DFTU_REDUCE_MEAN));
         CHECK(mn.columns[1].type() == TypeId::Float64);
         CHECK(mn.columns[1].data<double>()[0] ==
               doctest::Approx(20.0));  // 60/3
 
         // A dictionary-encoded key gives the same grouping.
-        DataFrame gd = group_by(dictionary_encode(names), dur, DFTU_REDUCE_SUM);
+        DataFrame gd = dftu_utils_test::ok(
+            group_by(dictionary_encode(names), dur, DFTU_REDUCE_SUM));
         CHECK(gd.columns[1].data<std::int64_t>()[0] == 60);
 
         // Several aggregates in one pass; columns named in flag order.
-        DataFrame multi = group_by(
-            names, dur, DFTU_REDUCE_SUM | DFTU_REDUCE_COUNT | DFTU_REDUCE_MEAN);
+        DataFrame multi = dftu_utils_test::ok(
+            group_by(names, dur,
+                     DFTU_REDUCE_SUM | DFTU_REDUCE_COUNT | DFTU_REDUCE_MEAN));
         REQUIRE(multi.num_columns() == 4);  // key + sum + count + mean
         CHECK(multi.names[0] == "key");
         CHECK(multi.names[1] == "sum");
@@ -1184,9 +1191,9 @@ TEST_SUITE("vec") {
     TEST_CASE("group_by on a numeric key") {
         dstd::Vector<std::int32_t> pid{1, 2, 1, 2, 1};
         dstd::Vector<std::int64_t> val{10, 20, 30, 40, 50};
-        DataFrame g =
+        DataFrame g = dftu_utils_test::ok(
             group_by(Series::flat(TypeId::Int32, pid.data(), 5),
-                     Series::flat_i64(val.data(), 5), DFTU_REDUCE_SUM);
+                     Series::flat_i64(val.data(), 5), DFTU_REDUCE_SUM));
         REQUIRE(g.num_rows() == 2);
         CHECK(g.columns[0].type() == TypeId::Int32);
         CHECK(g.columns[0].data<std::int32_t>()[0] == 1);
@@ -1210,8 +1217,9 @@ TEST_SUITE("vec") {
               -0x1.e1e1e1e1e2bd2p+47);
 
         const dstd::Vector<std::int64_t> keys(21, 7);
-        DataFrame g = group_by(Series::flat_i64(keys.data(), 21), v,
-                               DFTU_REDUCE_MEAN | DFTU_REDUCE_SUM);
+        DataFrame g =
+            dftu_utils_test::ok(group_by(Series::flat_i64(keys.data(), 21), v,
+                                         DFTU_REDUCE_MEAN | DFTU_REDUCE_SUM));
         REQUIRE(g.num_rows() == 1);
         CHECK(g.columns[1].data<std::int64_t>()[0] == 9007199254743331);
         CHECK(g.columns[2].data<double>()[0] == 0x1.8618618618d0ep+48);
@@ -1222,9 +1230,9 @@ TEST_SUITE("vec") {
         dstd::Vector<std::int64_t> key{1, 7, 8, 1};
         const std::uint8_t valid = 0b1001;
         dstd::Vector<std::int64_t> val{10, 20, 30, 40};
-        DataFrame g =
+        DataFrame g = dftu_utils_test::ok(
             group_by(Series::flat_i64(key.data(), 4, &valid),
-                     Series::flat_i64(val.data(), 4), DFTU_REDUCE_SUM);
+                     Series::flat_i64(val.data(), 4), DFTU_REDUCE_SUM));
         REQUIRE(g.num_rows() == 2);
         CHECK_FALSE(g.columns[0].is_null(0));
         CHECK(g.columns[0].data<std::int64_t>()[0] == 1);
@@ -1233,12 +1241,75 @@ TEST_SUITE("vec") {
         CHECK(g.columns[1].data<std::int64_t>()[1] == 50);
 
         const dstd::Vector<dstd::StringView> words{"a", "x", "y", "a"};
-        DataFrame s = group_by(
+        DataFrame s = dftu_utils_test::ok(group_by(
             Series::strings(dstd::Span<const dstd::StringView>(words), &valid),
-            Series::flat_i64(val.data(), 4), DFTU_REDUCE_SUM);
+            Series::flat_i64(val.data(), 4), DFTU_REDUCE_SUM));
         REQUIRE(s.num_rows() == 2);
         CHECK(s.columns[0].string_at(0) == "a");
         CHECK(s.columns[0].is_null(1));
+    }
+
+    TEST_CASE("a fold in blocks is the same with no parallel backend") {
+        // More than one range of each_block, which one thread folds at once.
+        constexpr std::int64_t N = 20'000;
+        dstd::Vector<std::int64_t> key, value, rows;
+        for (std::int64_t i = 0; i < N; ++i) {
+            key.push_back(i % 3);
+            value.push_back(i * 7 % 1000 - 300);
+            rows.push_back(i % 11 == 0 ? -1 : N - 1 - i);
+        }
+        Series same = Series::flat_i64(value.data() + 1, 1);
+        same.handle()->encoding = Encoding::Constant;
+        same.handle()->length = N;
+        const Series flat = Series::flat_i64(value.data(), N);
+        const Series keys = Series::flat_i64(key.data(), N);
+        const Series one_key = keys.eq(std::int64_t{9}).cast(TypeId::Int64);
+        constexpr std::int32_t FOLDS = DFTU_REDUCE_SUM | DFTU_REDUCE_MIN |
+                                       DFTU_REDUCE_MAX | DFTU_REDUCE_COUNT |
+                                       DFTU_REDUCE_MEAN;
+        struct Restore {
+            ~Restore() { install_runtime_parallel_backend(); }
+        } restore;
+        for (const bool has_threads : {false, true}) {
+            CAPTURE(has_threads);
+            if (has_threads)
+                install_runtime_parallel_backend();
+            else
+                set_parallel_backend(nullptr, nullptr);
+            for (const Series& view : {same.share(), selection_over(flat, rows),
+                                       selection_over(same, rows)}) {
+                const Series plain = view.materialize();
+                for (const Series& by : {keys.share(), one_key.share()}) {
+                    const DataFrame got =
+                        dftu_utils_test::ok(group_by(by, view, FOLDS));
+                    const DataFrame want =
+                        dftu_utils_test::ok(group_by(by, plain, FOLDS));
+                    REQUIRE(got.columns.size() == want.columns.size());
+                    REQUIRE(got.num_rows() == want.num_rows());
+                    for (std::size_t c = 0; c < got.columns.size(); ++c)
+                        for (std::int64_t r = 0; r < got.num_rows(); ++r)
+                            CHECK(cell_to_string(got.columns[c], r) ==
+                                  cell_to_string(want.columns[c], r));
+                }
+                CHECK(dftu_utils_test::ok(view.sum()).as<std::int64_t>() ==
+                      dftu_utils_test::ok(plain.sum()).as<std::int64_t>());
+                CHECK(dftu_utils_test::ok(view.min()).as<std::int64_t>() ==
+                      dftu_utils_test::ok(plain.min()).as<std::int64_t>());
+                CHECK(dftu_utils_test::ok(view.max()).as<std::int64_t>() ==
+                      dftu_utils_test::ok(plain.max()).as<std::int64_t>());
+                CHECK(view.arg_min() == plain.arg_min());
+                CHECK(view.arg_max() == plain.arg_max());
+                CHECK(view.bitwise_and().as<std::int64_t>() ==
+                      plain.bitwise_and().as<std::int64_t>());
+                CHECK(view.bitwise_xor().as<std::int64_t>() ==
+                      plain.bitwise_xor().as<std::int64_t>());
+            }
+            const Series bits =
+                selection_over(flat.gt(std::int64_t{-400}), rows);
+            CHECK(bits.all());
+            CHECK(bits.any());
+            CHECK(bits.bitwise_and().as<std::int64_t>() == 1);
+        }
     }
 
     TEST_CASE("cast between numeric types") {
@@ -1733,16 +1804,17 @@ TEST_SUITE("vec") {
         Series c2 = Series::flat_i64(d2.data(), 3);
 
         auto s1 = merged_partials(specs, k1, c1, k2, c2);
-        DataFrame merged = dataframe::agg_finalize(*s1, "cat");
+        DataFrame merged =
+            dftu_utils_test::ok(dataframe::agg_finalize(*s1, "cat"));
         REQUIRE(merged.num_rows() == 2);
         check_io_group_row(merged, "merged");
         CHECK(merged.columns[4].data<std::int64_t>()[0] == 30);
 
         // Serialize the merged partial, ship it (round-trip), finalize - must
         // match (the distributed-partial path).
-        dstd::String blob = dataframe::agg_serialize(*s1);
+        dstd::String blob = dftu_utils_test::ok(dataframe::agg_serialize(*s1));
         auto s3 = dftu_utils_test::ok(dataframe::agg_deserialize(blob));
-        DataFrame rt = dataframe::agg_finalize(*s3, "cat");
+        DataFrame rt = dftu_utils_test::ok(dataframe::agg_finalize(*s3, "cat"));
         REQUIRE(rt.num_rows() == 2);
         CHECK(rt.columns[0].string_at(0) == "io");
         check_io_group_row(rt, "rt");
@@ -1808,11 +1880,11 @@ TEST_SUITE("vec") {
         dstd::Vector<const Series*> v1{&c1}, v2{&c2};
         dftu_utils_test::ok(dataframe::agg_accumulate(*s1, keys1, v1));
         dftu_utils_test::ok(dataframe::agg_accumulate(*s2, keys2, v2));
-        dstd::String blob = dataframe::agg_serialize(*s2);
+        dstd::String blob = dftu_utils_test::ok(dataframe::agg_serialize(*s2));
         auto s2b = dftu_utils_test::ok(dataframe::agg_deserialize(blob));
-        dataframe::agg_merge(*s1, *s2b);
-        DataFrame merged = dataframe::agg_finalize(
-            *s1, dstd::Vector<dstd::String>{"cat", "pid"});
+        dftu_utils_test::ok(dataframe::agg_merge(*s1, *s2b));
+        DataFrame merged = dftu_utils_test::ok(dataframe::agg_finalize(
+            *s1, dstd::Vector<dstd::String>{"cat", "pid"}));
         REQUIRE(merged.num_rows() == 3);
         const std::int64_t mio1 = [&] {
             for (std::int64_t i = 0; i < merged.num_rows(); ++i)
@@ -1865,9 +1937,9 @@ TEST_SUITE("vec") {
         dstd::Vector<double> d2{8, 25, 16, 200};
         Series c2 = Series::flat_f64(d2.data(), 4);
         auto s1 = merged_partials(specs, k1, c1, k2, c2);
-        dstd::String blob = dataframe::agg_serialize(*s1);
-        DataFrame m = dataframe::agg_finalize(
-            *dftu_utils_test::ok(dataframe::agg_deserialize(blob)), "k");
+        dstd::String blob = dftu_utils_test::ok(dataframe::agg_serialize(*s1));
+        DataFrame m = dftu_utils_test::ok(dataframe::agg_finalize(
+            *dftu_utils_test::ok(dataframe::agg_deserialize(blob)), "k"));
         CHECK(m.columns[1].data<double>()[0] ==
               doctest::Approx(g.columns[1].data<double>()[0]));
         CHECK(m.columns[4].data<double>()[0] ==
@@ -2240,13 +2312,15 @@ TEST_SUITE("vec") {
             CHECK(dataframe::nunique(v) <= n);
             for (std::int64_t k = 0; k <= n + 1; ++k) {
                 const std::int64_t want = std::min(k, n);
-                CHECK(dataframe::topk_indices(v, k, true).length() == want);
-                CHECK(dataframe::topk_indices(v, k, false).length() == want);
+                CHECK(dataframe::try_topk_indices(v, k, true)->length() ==
+                      want);
+                CHECK(dataframe::try_topk_indices(v, k, false)->length() ==
+                      want);
             }
         }
         // The values, not just the lengths: the largest two of the five.
         const Series five = Series::flat_i64(vals.data(), 5);
-        const Series top2 = dataframe::topk_indices(five, 2, true);
+        const Series top2 = *dataframe::try_topk_indices(five, 2, true);
         REQUIRE(top2.length() == 2);
         CHECK(vals[static_cast<std::size_t>(top2.data<std::int64_t>()[0])] ==
               9);
@@ -2257,8 +2331,8 @@ TEST_SUITE("vec") {
     TEST_CASE("stats: rank / rolling / cummax / cummin / moments") {
         // rank (average ties): sorted 1,1,2,3 -> ranks by original index.
         dstd::Vector<std::int64_t> rv{3, 1, 2, 1};
-        Series rk = dataframe::rank(Series::flat_i64(rv.data(), 4),
-                                    dataframe::RankMethod::Average, false);
+        Series rk = Series::flat_i64(rv.data(), 4)
+                        .rank(dataframe::RankMethod::Average, false);
         REQUIRE(rk.type() == TypeId::Float64);
         const double* rp = rk.data<double>();
         CHECK(rp[0] == doctest::Approx(4.0));
@@ -2266,27 +2340,27 @@ TEST_SUITE("vec") {
         CHECK(rp[2] == doctest::Approx(3.0));
         CHECK(rp[3] == doctest::Approx(1.5));
 
-        Series rd = dataframe::rank(Series::flat_i64(rv.data(), 4),
-                                    dataframe::RankMethod::Dense, false);
+        Series rd = Series::flat_i64(rv.data(), 4)
+                        .rank(dataframe::RankMethod::Dense, false);
         CHECK(rd.data<double>()[0] ==
               doctest::Approx(3.0));  // 3 is 3rd distinct
 
         // rolling window 3 over 1..5.
         dstd::Vector<std::int64_t> wv{1, 2, 3, 4, 5};
-        Series rs = dataframe::rolling(Series::flat_i64(wv.data(), 5), 3,
-                                       dataframe::RollingOp::Sum);
+        Series rs = Series::flat_i64(wv.data(), 5)
+                        .rolling(dataframe::RollingOp::Sum, 3);
         REQUIRE(rs.length() == 5);
         CHECK(rs.is_null(0));
         CHECK(rs.is_null(1));
         REQUIRE(rs.type() == TypeId::Int64);
         CHECK(rs.data<std::int64_t>()[2] == 6);
         CHECK(rs.data<std::int64_t>()[4] == 12);
-        Series rmax = dataframe::rolling(Series::flat_i64(wv.data(), 5), 3,
-                                         dataframe::RollingOp::Max);
+        Series rmax = Series::flat_i64(wv.data(), 5)
+                          .rolling(dataframe::RollingOp::Max, 3);
         REQUIRE(rmax.type() == TypeId::Int64);
         CHECK(rmax.data<std::int64_t>()[4] == 5);
-        Series rmean = dataframe::rolling(Series::flat_i64(wv.data(), 5), 3,
-                                          dataframe::RollingOp::Mean);
+        Series rmean = Series::flat_i64(wv.data(), 5)
+                           .rolling(dataframe::RollingOp::Mean, 3);
         CHECK(rmean.data<double>()[3] == doctest::Approx(3.0));
 
         // cummax / cummin.
@@ -2576,27 +2650,25 @@ TEST_SUITE("vec") {
     TEST_CASE("D1 windowed stats: rolling_var/std/median/quantile") {
         dstd::Vector<std::int64_t> wv{1, 2, 3, 4, 5};
         // window 3 over 1..5: windows {1,2,3},{2,3,4},{3,4,5} each var 1.0.
-        Series rv = dataframe::rolling_var(Series::flat_i64(wv.data(), 5), 3);
+        Series rv = Series::flat_i64(wv.data(), 5).rolling_var(3);
         REQUIRE(rv.type() == TypeId::Float64);
         CHECK(rv.is_null(0));
         CHECK(rv.is_null(1));
         CHECK(rv.data<double>()[2] == doctest::Approx(1.0));
         CHECK(rv.data<double>()[4] == doctest::Approx(1.0));
-        Series rs = dataframe::rolling_std(Series::flat_i64(wv.data(), 5), 3);
+        Series rs = Series::flat_i64(wv.data(), 5).rolling_std(3);
         CHECK(rs.data<double>()[2] == doctest::Approx(1.0));
-        Series rm =
-            dataframe::rolling_median(Series::flat_i64(wv.data(), 5), 3);
+        Series rm = Series::flat_i64(wv.data(), 5).rolling_median(3);
         CHECK(rm.is_null(1));
         CHECK(rm.data<double>()[2] == doctest::Approx(2.0));
         CHECK(rm.data<double>()[4] == doctest::Approx(4.0));
-        Series rq =
-            dataframe::rolling_quantile(Series::flat_i64(wv.data(), 5), 3, 1.0);
+        Series rq = Series::flat_i64(wv.data(), 5).rolling_quantile(3, 1.0);
         CHECK(rq.data<double>()[2] == doctest::Approx(3.0));  // window max
     }
 
     TEST_CASE("D1 ewm_mean / ewm_std") {
         dstd::Vector<double> x{1, 2, 3, 4};
-        Series em = dataframe::ewm_mean(Series::flat_f64(x.data(), 4), 0.5);
+        Series em = Series::flat_f64(x.data(), 4).ewm_mean(0.5);
         REQUIRE(em.type() == TypeId::Float64);
         // pandas adjust=True: y1 = (2 + .5*1) / 1.5; y3 = (4 + .5*3 + .25*2
         // + .125*1) / 1.875 = 3.2666...
@@ -2606,11 +2678,11 @@ TEST_SUITE("vec") {
         // A null row repeats the previous value and decays the weights.
         const double hx[3] = {1.0, 0.0, 3.0};
         const std::uint8_t hv[1] = {0x05};
-        Series holes = dataframe::ewm_mean(Series::flat_f64(hx, 3, hv), 0.5);
+        Series holes = Series::flat_f64(hx, 3, hv).ewm_mean(0.5);
         CHECK(holes.data<double>()[1] == doctest::Approx(1.0));
         CHECK(holes.data<double>()[2] == doctest::Approx(2.6));
         CHECK_FALSE(holes.is_null(1));
-        Series es = dataframe::ewm_std(Series::flat_f64(x.data(), 4), 0.5);
+        Series es = Series::flat_f64(x.data(), 4).ewm_std(0.5);
         CHECK(es.is_null(0));  // sample std of one point is undefined
         CHECK(es.data<double>()[1] == doctest::Approx(std::sqrt(0.5)));
     }
@@ -2618,8 +2690,8 @@ TEST_SUITE("vec") {
     TEST_CASE("D1 cut / qcut bucketing") {
         dstd::Vector<double> v{5, 15, 25, 35};
         dstd::Vector<double> edges{10, 20, 30};
-        Series binned = dataframe::cut(Series::flat_f64(v.data(), 4),
-                                       Series::flat_f64(edges.data(), 3));
+        Series binned = Series::flat_f64(v.data(), 4)
+                            .cut(Series::flat_f64(edges.data(), 3));
         REQUIRE(binned.type() == TypeId::Int32);
         // count of edges <= x: 5->0, 15->1, 25->2, 35->3.
         CHECK(binned.data<std::int32_t>()[0] == 0);
@@ -2628,8 +2700,7 @@ TEST_SUITE("vec") {
         CHECK(binned.data<std::int32_t>()[3] == 3);
 
         dstd::Vector<std::int64_t> q{1, 2, 3, 4, 5, 6, 7, 8};
-        Series qb =
-            dataframe::qcut(Series::flat_i64(q.data(), 8), 4);  // quartiles
+        Series qb = Series::flat_i64(q.data(), 8).qcut(4);  // quartiles
         REQUIRE(qb.type() == TypeId::Int32);
         CHECK(qb.data<std::int32_t>()[0] == 0);  // smallest in first bucket
         CHECK(qb.data<std::int32_t>()[7] == 3);  // largest in last bucket
@@ -2638,9 +2709,8 @@ TEST_SUITE("vec") {
     TEST_CASE("D1 search_sorted / interpolate") {
         dstd::Vector<std::int64_t> sorted{1, 3, 5, 7};
         dstd::Vector<std::int64_t> queries{0, 3, 4, 8};
-        Series idx =
-            dataframe::search_sorted(Series::flat_i64(sorted.data(), 4),
-                                     Series::flat_i64(queries.data(), 4));
+        Series idx = Series::flat_i64(sorted.data(), 4)
+                         .search_sorted(Series::flat_i64(queries.data(), 4));
         REQUIRE(idx.type() == TypeId::Int64);
         CHECK(idx.data<std::int64_t>()[0] == 0);  // 0 before 1
         CHECK(idx.data<std::int64_t>()[1] == 1);  // 3 lower-bound at index 1
@@ -2918,7 +2988,7 @@ TEST_SUITE("vec") {
             Series::flat(TypeId::Uint8, late, 3, none));
         b = dftu_utils_test::ok(
             b.with_index(dftu_utils_test::span_of<dstd::StringView>({"text"})));
-        const DataFrame row = dataframe::type_rows(b);
+        const DataFrame row = dftu_utils_test::ok(dataframe::type_rows(b));
         REQUIRE(row.num_rows() == 1);
         CHECK(row.names == b.names);
         REQUIRE(row.index_names().size() == 1);
@@ -2930,7 +3000,8 @@ TEST_SUITE("vec") {
         CHECK(row.columns[2].string_at(0) == "");
         CHECK(row.columns[3].type() == TypeId::Uint8);
         CHECK(row.columns[3].is_null(0));
-        const DataFrame no_rows = dataframe::type_rows(b.head(0));
+        const DataFrame no_rows =
+            dftu_utils_test::ok(dataframe::type_rows(b.head(0)));
         CHECK(no_rows.num_rows() == 0);
         CHECK(no_rows.names == b.names);
         for (std::size_t i = 0; i < b.names.size(); ++i) {
@@ -2947,8 +3018,8 @@ TEST_SUITE("vec") {
         const Series list =
             Series::list(offsets, Series::flat_i64(values, 2, second_on));
         const auto row_of = [](Series layer) {
-            const DataFrame rows = dataframe::type_rows(
-                test_types::frame({"v"}, std::move(layer)));
+            const DataFrame rows = dftu_utils_test::ok(dataframe::type_rows(
+                test_types::frame({"v"}, std::move(layer))));
             REQUIRE(rows.num_rows() == 2);
             CHECK(!rows.columns[0].is_null(0));
             CHECK(rows.columns[0].is_null(1));
@@ -3012,14 +3083,15 @@ TEST_SUITE("vec") {
         const std::uint8_t is_fixed[] = {0, 0, 0, 0};
         dataframe::StreamTypes types;
         types.reset(batch(0, false), is_fixed, 2);
-        CHECK(types.add(batch(0, true)));
-        CHECK(types.rows(batch(0, true))[0].is_null(0));
-        CHECK(types.add(batch(0, false)));
-        CHECK_FALSE(types.add(batch(1, false)));
-        CHECK(types.add(batch(2, false)));
-        CHECK_FALSE(types.add(batch(2, true)));
+        CHECK(dftu_utils_test::ok(types.add(batch(0, true))));
+        CHECK(dftu_utils_test::ok(types.rows(batch(0, true)))[0].is_null(0));
+        CHECK(dftu_utils_test::ok(types.add(batch(0, false))));
+        CHECK_FALSE(dftu_utils_test::ok(types.add(batch(1, false))));
+        CHECK(dftu_utils_test::ok(types.add(batch(2, false))));
+        CHECK_FALSE(dftu_utils_test::ok(types.add(batch(2, true))));
 
-        const dstd::Vector<Series> rows = types.rows(batch(0, false));
+        const dstd::Vector<Series> rows =
+            dftu_utils_test::ok(types.rows(batch(0, false)));
         REQUIRE(rows.size() == 4);
         CHECK(rows[0].data<std::int64_t>()[0] == -1);
         CHECK(rows[1].is_flat());
@@ -3032,9 +3104,10 @@ TEST_SUITE("vec") {
         // A column of one type in every batch is a null with no look at it.
         const std::uint8_t all_fixed[] = {1, 1, 1, 1};
         types.reset(batch(2, true), all_fixed, 2);
-        CHECK(types.add(batch(2, true)));
-        CHECK_FALSE(types.add(batch(2, false)));
-        const dstd::Vector<Series> typed = types.rows(batch(2, false));
+        CHECK(dftu_utils_test::ok(types.add(batch(2, true))));
+        CHECK_FALSE(dftu_utils_test::ok(types.add(batch(2, false))));
+        const dstd::Vector<Series> typed =
+            dftu_utils_test::ok(types.rows(batch(2, false)));
         for (std::size_t i = 0; i < typed.size(); ++i) {
             CHECK(typed[i].is_null(0));
             CHECK(typed[i].data_type() == batch(2, false)[i].data_type());
@@ -3052,9 +3125,9 @@ TEST_SUITE("vec") {
         const std::uint8_t is_fixed[] = {1, 1};
         dataframe::StreamTypes types;
         types.reset(like, is_fixed, like.size());
-        CHECK(types.add(like));
-        CHECK_FALSE(types.add(like));
-        const dstd::Vector<Series> rows = types.rows(like);
+        CHECK(dftu_utils_test::ok(types.add(like)));
+        CHECK_FALSE(dftu_utils_test::ok(types.add(like)));
+        const dstd::Vector<Series> rows = dftu_utils_test::ok(types.rows(like));
         REQUIRE(rows.size() == 2);
         for (std::size_t i = 0; i < rows.size(); ++i) {
             CHECK(rows[i].length() == 1);
@@ -3096,8 +3169,8 @@ TEST_SUITE("vec") {
                                   .share());
             for (std::size_t c = 0; c < columns.size(); ++c) {
                 CAPTURE(c);
-                const DataFrame rows =
-                    dataframe::type_rows(frame({"v"}, std::move(columns[c])));
+                const DataFrame rows = dftu_utils_test::ok(
+                    dataframe::type_rows(frame({"v"}, std::move(columns[c]))));
                 const dftu_series* leaf = rows.columns[0].handle();
                 while (!leaf->nested.empty())
                     leaf = leaf->nested[0].series.get();
@@ -4513,14 +4586,14 @@ TEST_CASE(
 TEST_CASE("the name survives the native byte form") {
     const std::int64_t v[2] = {1, 2};
     Series s = Series::flat_i64(v, 2).rename("kept");
-    dstd::String bytes;
+    ByteWriter bytes;
     REQUIRE(spill::put_series(bytes, s));
     const auto* p = reinterpret_cast<const std::uint8_t*>(bytes.data());
     auto back = spill::get_series(p, p + bytes.size());
     REQUIRE(back);
     CHECK(back->name() == "kept");
 
-    dstd::String plain;
+    ByteWriter plain;
     REQUIRE(spill::put_series(plain, Series::flat_i64(v, 2)));
     p = reinterpret_cast<const std::uint8_t*>(plain.data());
     auto bare = spill::get_series(p, p + plain.size());

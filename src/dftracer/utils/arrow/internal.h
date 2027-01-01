@@ -26,8 +26,14 @@ dstd::Result<void> to_arrow(const dataframe::Series& col, ArrowSchema* schema,
 /// as an Arrow array has no chunks); `col` itself shared when it has none. The
 /// schema and the array of a column must come from the same result of this
 /// call: the type of a join can differ from the first chunk's, in a string_view
-/// child for one.
-dataframe::Series for_export(const dataframe::Series& col);
+/// child for one. OutOfMemory when the hard limit refuses the rows of a
+/// selection.
+dstd::Result<dataframe::Series> for_export(const dataframe::Series& col);
+
+/// `col` through @ref for_export, and its Arrow type in
+/// `schema`: the first batch of a stream.
+dstd::Result<dataframe::Series> export_first(const dataframe::Series& col,
+                                             ArrowSchema* schema);
 
 /// Whether `schema` is a column of JSON text, the `arrow.json` extension.
 bool is_json_extension(const ArrowSchema& schema);
@@ -63,17 +69,14 @@ dstd::Result<void> column_schema(const dataframe::Series& col,
 /// schema cannot store.
 dstd::Result<void> check_field_names(const dataframe::Series& col);
 
-/// Fills `array` with the buffers of `col`, zero copy; the caller releases it.
-void column_array(const dataframe::Series& col, ArrowArray* array);
+/// Fills `array` with the buffers of `col`, which the caller releases. Only
+/// text that Arrow has no view form of is copied, and with no memory for it
+/// `array` holds nothing.
+dstd::Result<void> column_array(const dataframe::Series& col,
+                                ArrowArray* array);
 
 /// `frame` as one struct column whose children share its buffers.
 dataframe::Series struct_column(const dataframe::DataFrame& frame);
-
-/// One exported array per chunk of `st`, and in `schema` one export of the
-/// column's schema that all of them follow. The caller releases the schema and
-/// every array.
-dstd::Result<dstd::Vector<ArrowArray>> to_arrow_batches(
-    const dataframe::Series& st, ArrowSchema* schema);
 
 /// Wraps `array`, which it takes ownership of, as a Series; `keep` is co-owned
 /// by every wrapped buffer and outlives the last of them. An invalid Series for

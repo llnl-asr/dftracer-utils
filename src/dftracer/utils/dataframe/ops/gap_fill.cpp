@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/calendar.h>
 #include <dftracer/utils/dataframe/frame_ops.h>
+#include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/frame_index.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/kernels/order.h>
 #include <dftracer/utils/dataframe/ops/ops_common.h>
 #include <dftracer/utils/dstd/int128.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
@@ -140,153 +144,184 @@ static dstd::Result<DataFrame> gap_fill_raw(
     });
 
     const std::int64_t n = df.num_rows();
-    const dstd::Vector<std::int64_t> order = order_rows(keys, n);
+    DFTRACER_UTILS_TRY(const RowVector order,
+                       named("gap_fill", order_rows(keys, n)));
 
     // Per output row: its own row (-1 generated), its partition's row, the
     // last real row before it (Locf) and the low 64 bits of its time.
-    dstd::Vector<std::int64_t> src;
-    dstd::Vector<std::int64_t> part_src;
-    dstd::Vector<std::int64_t> carried;
-    dstd::Vector<std::uint64_t> time_out;
-    dstd::Vector<dstd::Vector<double>> lin_value(linear.size());
-    dstd::Vector<dstd::Vector<std::uint8_t>> lin_valid(linear.size());
+    RowVector src;
+    RowVector part_src;
+    RowVector carried;
+    dstd::RawBuffer<std::uint64_t> time_out;
+    dstd::Vector<dstd::RawBuffer<double>> lin_value(linear.size());
+    dstd::Vector<dstd::RawBuffer<std::uint8_t>> lin_valid(linear.size());
 
-    dstd::Vector<Real> reals;
-    for (std::int64_t p = 0; p < n;) {
-        const std::int64_t q = parts.empty() ? n : run_end(parts, order, p);
-        reals.clear();
-        for (std::int64_t r = p; r < q; ++r) {
-            const std::int64_t g = order[static_cast<std::size_t>(r)];
-            if (times.is_null(g)) continue;
-            const Real real = read_real(g);
-            if (!reals.empty() && reals.back().bucket == real.bucket) continue;
-            reals.push_back(real);
-        }
-        if (!reals.empty()) {
-            const Wide start =
-                range ? Wide{common::floor_div(range->first, bucket)}
-                      : widen(reals.front().bucket);
-            const Wide end =
-                range ? Wide{common::floor_div(range->second, bucket)}
-                      : widen(reals.back().bucket);
-            if (end >= start) {
-                if (end - start >= GRID_MAX_POINTS)
-                    return invalid_argument<
-                        "gap_fill: grid exceeds 10,000,000 points; narrow the "
-                        "range or widen the bucket">();
-                const std::int64_t rep = reals.front().row;
-                std::int64_t j = 0;
-                const auto count = static_cast<std::int64_t>(reals.size());
-                while (j < count &&
-                       widen(reals[static_cast<std::size_t>(j)].bucket) < start)
-                    ++j;
-                const bool starts_real =
-                    j < count &&
-                    widen(reals[static_cast<std::size_t>(j)].bucket) == start;
-                // Grid times rise, so the ends stand for all of them, and the
-                // low bits below are exact.
-                if ((!starts_real && start * bucket < time_min) ||
-                    end * bucket > time_max)
-                    return invalid_argument<
-                        "gap_fill: a grid time does not fit the time column "
-                        "'{}' of type '{}'; narrow the range">(
-                        time, type_name(time_type));
-                const auto points = static_cast<std::uint64_t>(end - start) + 1;
-                for (std::uint64_t step = 0; step < points; ++step) {
-                    const std::uint64_t k =
-                        static_cast<std::uint64_t>(start) + step;
-                    const bool has_real =
+    dstd::RawBuffer<Real> reals;
+    TaskRefusals refused;
+    // Calls `fill(start, points, j)` for the grid of each partition: its first
+    // bucket, its size and the first of `reals` that is on it.
+    const auto each_grid = [&](auto fill) -> dstd::Result<void> {
+        for (std::int64_t p = 0; p < n;) {
+            const std::int64_t q = parts.empty() ? n : run_end(parts, order, p);
+            reals.clear();
+            for (std::int64_t r = p; r < q; ++r) {
+                const std::int64_t g = order[static_cast<std::size_t>(r)];
+                if (times.is_null(g)) continue;
+                const Real real = read_real(g);
+                if (!reals.empty() &&
+                    reals[reals.size() - 1].bucket == real.bucket)
+                    continue;
+                DFTRACER_UTILS_TRY_VOID(reals.try_push_back(real));
+            }
+            if (!reals.empty()) {
+                const Wide start =
+                    range ? Wide{common::floor_div(range->first, bucket)}
+                          : widen(reals[0].bucket);
+                const Wide end =
+                    range ? Wide{common::floor_div(range->second, bucket)}
+                          : widen(reals[reals.size() - 1].bucket);
+                if (end >= start) {
+                    if (end - start >= GRID_MAX_POINTS)
+                        return invalid_argument<
+                            "gap_fill: grid exceeds 10,000,000 points; narrow "
+                            "the "
+                            "range or widen the bucket">();
+                    std::int64_t j = 0;
+                    const auto count = static_cast<std::int64_t>(reals.size());
+                    while (j < count &&
+                           widen(reals[static_cast<std::size_t>(j)].bucket) <
+                               start)
+                        ++j;
+                    const bool starts_real =
                         j < count &&
-                        reals[static_cast<std::size_t>(j)].bucket == k;
-                    const std::uint64_t grid =
-                        has_real ? reals[static_cast<std::size_t>(j)].time
-                                 : k * width;
-                    time_out.push_back(grid);
-                    const std::int64_t prev = j - 1;
-                    const std::int64_t next = j < count ? j : -1;
-                    part_src.push_back(rep);
-                    if (has_real) {
-                        const Real& r = reals[static_cast<std::size_t>(j)];
-                        src.push_back(r.row);
-                        carried.push_back(r.row);
-                    } else {
-                        src.push_back(-1);
-                        carried.push_back(
-                            prev >= 0
-                                ? reals[static_cast<std::size_t>(prev)].row
-                                : -1);
-                    }
-                    for (std::size_t v = 0; v < linear.size(); ++v) {
-                        const ColumnReader& col = linear[v];
-                        double out = 0.0;
-                        bool valid = false;
-                        if (has_real) {
-                            const std::int64_t row =
-                                reals[static_cast<std::size_t>(j)].row;
-                            if (!col.is_null(row)) {
-                                out = col.get_double(row);
-                                valid = true;
-                            }
-                        } else if (prev >= 0 && next >= 0) {
-                            const Real& lo =
-                                reals[static_cast<std::size_t>(prev)];
-                            const Real& hi =
-                                reals[static_cast<std::size_t>(next)];
-                            if (!col.is_null(lo.row) && !col.is_null(hi.row)) {
-                                const double v0 = col.get_double(lo.row);
-                                const double v1 = col.get_double(hi.row);
-                                const auto done =
-                                    static_cast<double>(grid - lo.time);
-                                const auto whole =
-                                    static_cast<double>(hi.time - lo.time);
-                                out = v0 + (v1 - v0) * done / whole;
-                                valid = true;
-                            }
-                        }
-                        lin_value[v].push_back(out);
-                        lin_valid[v].push_back(valid ? 1 : 0);
-                    }
-                    if (has_real) ++j;
+                        widen(reals[static_cast<std::size_t>(j)].bucket) ==
+                            start;
+                    // Grid times rise, so the ends stand for all of them, and
+                    // the low bits below are exact.
+                    if ((!starts_real && start * bucket < time_min) ||
+                        end * bucket > time_max)
+                        return invalid_argument<
+                            "gap_fill: a grid time does not fit the time "
+                            "column "
+                            "'{}' of type '{}'; narrow the range">(
+                            time, type_name(time_type));
+                    fill(start, static_cast<std::uint64_t>(end - start) + 1, j);
+                    if (refused.is_set()) return refused.result();
                 }
             }
+            p = q;
         }
-        p = q;
-    }
+        return {};
+    };
 
+    auto filled = each_grid([&](Wide start, std::uint64_t points,
+                                std::int64_t j) {
+        const auto count = static_cast<std::int64_t>(reals.size());
+        const std::int64_t rep = reals[0].row;
+        for (std::uint64_t step = 0; step < points && !refused.is_set();
+             ++step) {
+            const std::uint64_t k = static_cast<std::uint64_t>(start) + step;
+            const bool has_real =
+                j < count && reals[static_cast<std::size_t>(j)].bucket == k;
+            const std::uint64_t grid =
+                has_real ? reals[static_cast<std::size_t>(j)].time : k * width;
+            refused.push(time_out, grid);
+            const std::int64_t prev = j - 1;
+            const std::int64_t next = j < count ? j : -1;
+            refused.push(part_src, rep);
+            if (has_real) {
+                const Real& r = reals[static_cast<std::size_t>(j)];
+                refused.push(src, r.row);
+                refused.push(carried, r.row);
+            } else {
+                refused.push(src, std::int64_t{-1});
+                refused.push(
+                    carried,
+                    prev >= 0 ? reals[static_cast<std::size_t>(prev)].row : -1);
+            }
+            for (std::size_t v = 0; v < linear.size(); ++v) {
+                const ColumnReader& col = linear[v];
+                double out = 0.0;
+                bool valid = false;
+                if (has_real) {
+                    const std::int64_t row =
+                        reals[static_cast<std::size_t>(j)].row;
+                    if (!col.is_null(row)) {
+                        out = col.get_double(row);
+                        valid = true;
+                    }
+                } else if (prev >= 0 && next >= 0) {
+                    const Real& lo = reals[static_cast<std::size_t>(prev)];
+                    const Real& hi = reals[static_cast<std::size_t>(next)];
+                    if (!col.is_null(lo.row) && !col.is_null(hi.row)) {
+                        const double v0 = col.get_double(lo.row);
+                        const double v1 = col.get_double(hi.row);
+                        const auto done = static_cast<double>(grid - lo.time);
+                        const auto whole =
+                            static_cast<double>(hi.time - lo.time);
+                        out = v0 + (v1 - v0) * done / whole;
+                        valid = true;
+                    }
+                }
+                refused.push(lin_value[v], out);
+                refused.push(lin_valid[v], static_cast<std::uint8_t>(valid));
+            }
+            if (has_real) ++j;
+        }
+    });
+    DFTRACER_UTILS_TRY_VOID(named("gap_fill", std::move(filled)));
+    reals.release();
+    const auto gathered = [](const Series& col,
+                             dstd::Span<const std::int64_t> rows) {
+        return named("gap_fill", try_take(*col.handle(), rows));
+    };
     DataFrame out;
     out.names = df.names;
     for (std::size_t c = 0; c < df.columns.size(); ++c) {
         const Series& col = df.columns[c];
         if (c == time_at) {
-            out.columns.push_back(with_time_type(time_type, [&]<class T>(T) {
-                dstd::Vector<T> narrow(time_out.size());
-                for (std::size_t i = 0; i < time_out.size(); ++i)
-                    narrow[i] = static_cast<T>(time_out[i]);
-                return Series::flat(time_type, narrow.data(),
-                                    static_cast<std::int64_t>(narrow.size()));
-            }));
+            DFTRACER_UTILS_TRY(
+                Series grid, with_time_type(time_type, [&]<class T>(T) {
+                    return named(
+                        "gap_fill", try_entry([&] {
+                            return dftu_fixed_column<T>(
+                                time_type,
+                                static_cast<std::int64_t>(time_out.size()),
+                                [&](std::int64_t i) {
+                                    return static_cast<T>(
+                                        time_out[static_cast<std::size_t>(i)]);
+                                });
+                        }));
+                }));
+            out.columns.push_back(std::move(grid));
             continue;
         }
         if (std::find(part_at.begin(), part_at.end(), c) != part_at.end()) {
-            out.columns.push_back(col.take(part_src));
+            DFTRACER_UTILS_TRY(Series rows, gathered(col, part_src));
+            out.columns.push_back(std::move(rows));
             continue;
         }
         const auto v = std::find(value_at.begin(), value_at.end(), c);
         if (v == value_at.end()) {
-            out.columns.push_back(col.take(src));
+            DFTRACER_UTILS_TRY(Series rows, gathered(col, src));
+            out.columns.push_back(std::move(rows));
         } else if (mode == GapFillMode::Locf) {
-            out.columns.push_back(col.take(carried));
+            DFTRACER_UTILS_TRY(Series rows, gathered(col, carried));
+            out.columns.push_back(std::move(rows));
         } else if (mode == GapFillMode::Linear) {
             const auto at = static_cast<std::size_t>(v - value_at.begin());
-            dstd::Vector<std::uint8_t> bits =
-                ops::valid_bits(lin_value[at].size());
-            for (std::size_t i = 0; i < lin_valid[at].size(); ++i)
-                if (!lin_valid[at][i]) ops::set_null(bits, i);
-            out.columns.push_back(Series::flat_f64(
-                lin_value[at].data(),
-                static_cast<std::int64_t>(lin_value[at].size()), bits.data()));
+            const auto points = static_cast<std::int64_t>(src.size());
+            DFTRACER_UTILS_TRY(
+                auto lines,
+                named("gap_fill", MarkedColumn<double>::try_make(points)));
+            std::copy(lin_value[at].begin(), lin_value[at].end(),
+                      lines.cells());
+            for (std::int64_t i = 0; i < points; ++i)
+                if (lin_valid[at][static_cast<std::size_t>(i)]) lines.mark(i);
+            out.columns.push_back(std::move(lines).finish(TypeId::Float64));
         } else {
-            out.columns.push_back(col.take(src));
+            DFTRACER_UTILS_TRY(Series rows, gathered(col, src));
+            out.columns.push_back(std::move(rows));
         }
     }
     return out;

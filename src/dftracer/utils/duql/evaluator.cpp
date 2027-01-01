@@ -823,7 +823,7 @@ dstd::Optional<Ordered> ordered(const Value& v) {
 // Row `r` of the column `t` reads; the table outlives the leaf. A list or
 // object cell records an error for the scan's caller and reads as null.
 Value table_value(const TLookup& l, const LookupTable& t, std::int64_t r) {
-    const auto& c = t.cells[static_cast<std::size_t>(r)];
+    const dstd::Optional<LookupCell> c = t.cell(r);
     if (!c) {
         l.slot->failure.set(lookup_error(
             dstd::fmt<"View::duql a scan filter reads a list or object "
@@ -831,7 +831,15 @@ Value table_value(const TLookup& l, const LookupTable& t, std::int64_t r) {
                       "filter">(t.name)));
         return VNull{};
     }
-    return of_cell(*c);
+    return std::visit(
+        [](const auto& x) -> Value {
+            if constexpr (std::is_same_v<std::decay_t<decltype(x)>,
+                                         dstd::Monostate>)
+                return VNull{};
+            else
+                return x;
+        },
+        *c);
 }
 
 // Rows `a` and `b` of the column `t` reads hold equal values.
@@ -1155,11 +1163,11 @@ class TermEval {
     Value matching(const TLookup& l, const TQuant& q) const {
         const LookupTable& t = bound_table(l);
         const auto k = key(l);
-        const auto* hits = k ? t.find(*k) : nullptr;
-        if (!hits) return VNull{};
+        const auto hits = k ? t.find(*k) : dstd::Span<const std::int64_t>{};
+        if (hits.empty()) return VNull{};
         const Truth stop = q.all ? Truth::No : Truth::Yes;
         Truth out = q.all ? Truth::Yes : Truth::No;
-        for (const std::int64_t r : *hits) {
+        for (const std::int64_t r : hits) {
             const Value v = t.value ? table_value(l, t, r) : Value{VMissing{}};
             const Truth x = truth(TermEval(rec_, &v)(*q.cond));
             if (x == stop) return of_truth(stop);
@@ -1201,7 +1209,7 @@ class TermEval {
         const LookupTable& t = bound_table(l);
         if (l.range != RangeRead::None) return ranged(l, t);
         if (l.kind == LookupKind::Scalar && l.keys.empty()) {
-            if (t.cells.empty()) return VNull{};
+            if (!t.cell) return VNull{};
             return table_value(l, t, 0);
         }
         const auto k = key(l);
@@ -1213,13 +1221,13 @@ class TermEval {
                         return VNull{};
                 return l.negated;
             }
-            return (t.find(*k) != nullptr) != l.negated;
+            return t.find(*k).empty() == l.negated;
         }
-        const auto* hits = k ? t.find(*k) : nullptr;
-        if (!hits || !t.value) return VMissing{};
-        const std::int64_t first = hits->front();
-        for (std::size_t i = 1; i < hits->size(); ++i)
-            if (!same_value(l, t, first, (*hits)[i])) {
+        const auto hits = k ? t.find(*k) : dstd::Span<const std::int64_t>{};
+        if (hits.empty() || !t.value) return VMissing{};
+        const std::int64_t first = hits.front();
+        for (std::size_t i = 1; i < hits.size(); ++i)
+            if (!same_value(l, t, first, hits[i])) {
                 l.slot->failure.set(conflict_error(t, l.column, *k));
                 return VMissing{};
             }
@@ -1525,8 +1533,9 @@ class TermEval {
                 const auto s = str(arg(c, 0));
                 if (!s || !c.pattern || !c.substitution) return VNull{};
                 dstd::String out;
-                const MatchResult r =
-                    regex_replace(*c.pattern, *c.substitution, *s, out);
+                const MatchResult r = regex_replace(
+                    *c.pattern, *c.substitution, *s,
+                    [&](dstd::StringView piece) { out += piece; });
                 if (r == MatchResult::Limit) return VNull{};
                 if (r == MatchResult::No) return *s;
                 return t_scratch.own(std::move(out));

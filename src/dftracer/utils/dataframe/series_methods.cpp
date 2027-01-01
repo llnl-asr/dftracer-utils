@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/scalar.h>
-#include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/kernels/reduce.h>
 #include <dftracer/utils/dataframe/kernels/stats.h>
 #include <dftracer/utils/dataframe/series.h>
@@ -13,15 +15,68 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 // Out-of-line Series methods over the dftu_series_* C ABI.
 namespace dftracer::utils::dataframe {
 
 namespace {
-std::int32_t sv_size(dstd::StringView s) {
-    return static_cast<std::int32_t>(s.size());
+
+dftu_series* padded(const dftu_series* v, std::int64_t width,
+                    dftu_str_side side, dstd::StringView fill) {
+    return entry(dftu_series_str_pad, v, width, side, fill.data(),
+                 static_cast<std::int32_t>(fill.size()));
 }
+
+// The column that the C entry `fn` builds, for a caller that uses it at once:
+// a refusal ends the process here, also with a RefusalScope open. It copies
+// cells that the caller holds, which are few as a rule.
+template <class Entry, class... Args>
+Series built(Entry fn, Args... args) {
+    const memory::detail::EndingScope ending;
+    return Series{fn(args...)};
+}
+
 }  // namespace
+
+Series Series::flat(TypeId type, const void* data, std::int64_t n,
+                    const std::uint8_t* validity) {
+    return built(dftu_series_new_flat, static_cast<dftu_dtype>(type), data, n,
+                 validity);
+}
+
+Series Series::nulls(TypeId type, std::int64_t n) {
+    return or_end([&] { return try_nulls(type, n); });
+}
+
+template <class Text>
+Series Series::fill_strings(dstd::Span<const Text> values,
+                            const std::uint8_t* validity) {
+    std::size_t total = 0;
+    for (const auto& v : values) total += v.size();
+    check_string_bytes(total);
+    std::int32_t* offsets = nullptr;
+    void* data = nullptr;
+    Series out = built(
+        dftu_series_new_string_uninit, static_cast<dftu_dtype>(TypeId::String),
+        static_cast<std::int64_t>(values.size()),
+        static_cast<std::int64_t>(total), validity, &offsets, &data);
+    if (!out.valid()) dstd::fatal("String column could not be made");
+    auto* bytes = static_cast<char*>(data);
+    std::size_t at = 0;
+    offsets[0] = 0;
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        if (!values[i].empty())
+            std::memcpy(bytes + at, values[i].data(), values[i].size());
+        at += values[i].size();
+        offsets[i + 1] = static_cast<std::int32_t>(at);
+    }
+    return out;
+}
+template Series Series::fill_strings(dstd::Span<const dstd::String>,
+                                     const std::uint8_t*);
+template Series Series::fill_strings(dstd::Span<const dstd::StringView>,
+                                     const std::uint8_t*);
 
 Series Series::rename(const dstd::SharedString& name) const {
     dftu_series* out = dftu_series_share(handle_);
@@ -29,31 +84,22 @@ Series Series::rename(const dstd::SharedString& name) const {
     return Series{out};
 }
 
+template <class Op, class... Args>
+Series Series::mapped(Op op, Args... args) const {
+    return derived(entry(op, handle_, args...));
+}
+
 template <class Op>
 Series Series::paired(const Series& other, Op op) const {
     if (!has_index() && !other.has_index())
-        return derived(op(handle_, other.handle_), other);
-    dstd::Result<AlignedSeries> aligned = align_labels(*this, other);
-    if (!aligned) return Series{};
-    return aligned->left.derived(
-        op(aligned->left.handle_, aligned->right.handle_), aligned->right);
-}
-
-Series Series::nulls(TypeId type, std::int64_t n) {
-    const TypeId narrow = narrow_varwidth_type(type);
-    const bool is_text = narrow == TypeId::String || narrow == TypeId::Binary;
-    if (!is_text && !byte_width(type)) return Series{};
-    n = std::max<std::int64_t>(n, 0);
-    auto* out = new dftu_series();
-    out->type = type;
-    out->encoding = Encoding::Flat;
-    out->length = n;
-    out->null_count = n;
-    if (is_text) out->offsets = zero_buffer(offsets_bytes(type, n));
-    out->data = zero_buffer(is_text ? 0 : buffer_bytes(type, n));
-    if (n > 0)
-        out->validity = zero_buffer(static_cast<std::size_t>((n + 7) / 8));
-    return Series{out};
+        return derived(entry(op, handle_, other.handle_), other);
+    return or_invalid([&]() -> dstd::Result<Series> {
+        DFTRACER_UTILS_TRY(const AlignedSeries both,
+                           align_labels(*this, other));
+        DFTRACER_UTILS_TRY(
+            Series out, try_entry(op, both.left.handle_, both.right.handle_));
+        return both.left.derived(out.release(), both.right);
+    });
 }
 
 Series Series::structs_from(dstd::Span<const char* const> names,
@@ -208,174 +254,156 @@ double Series::median() const { return dataframe::median(*this); }
 std::int64_t Series::nunique() const { return dftu_series_nunique(handle_); }
 
 Series Series::rank(RankMethod method, bool descending, bool pct) const {
-    return derived(
-        dftu_series_rank(handle_, static_cast<dftu_rank_method>(method),
-                         (descending ? DFTU_RANK_FLAG_DESCENDING : 0) |
-                             (pct ? DFTU_RANK_FLAG_PCT : 0)));
+    return mapped(dftu_series_rank, static_cast<dftu_rank_method>(method),
+                  (descending ? DFTU_RANK_FLAG_DESCENDING : 0) |
+                      (pct ? DFTU_RANK_FLAG_PCT : 0));
 }
 Series Series::rolling(RollingOp op, std::int64_t window) const {
-    return derived(
-        dftu_series_rolling(handle_, window, static_cast<dftu_rolling_op>(op)));
+    return mapped(dftu_series_rolling, window,
+                  static_cast<dftu_rolling_op>(op));
 }
 Series Series::rolling_var(std::int64_t window) const {
-    return derived(dftu_series_rolling_var(handle_, window));
+    return mapped(dftu_series_rolling_var, window);
 }
 Series Series::rolling_std(std::int64_t window) const {
-    return derived(dftu_series_rolling_std(handle_, window));
+    return mapped(dftu_series_rolling_std, window);
 }
 Series Series::rolling_median(std::int64_t window) const {
-    return derived(dftu_series_rolling_median(handle_, window));
+    return mapped(dftu_series_rolling_median, window);
 }
 Series Series::rolling_quantile(std::int64_t window, double q) const {
-    return derived(dftu_series_rolling_quantile(handle_, window, q));
+    return mapped(dftu_series_rolling_quantile, window, q);
 }
 Series Series::ewm_mean(double alpha) const {
-    return derived(dftu_series_ewm_mean(handle_, alpha));
+    return mapped(dftu_series_ewm_mean, alpha);
 }
 Series Series::ewm_std(double alpha) const {
-    return derived(dftu_series_ewm_std(handle_, alpha));
+    return mapped(dftu_series_ewm_std, alpha);
 }
 Series Series::cut(const Series& breaks, std::int32_t flags) const {
-    return derived(dftu_series_cut(handle_, breaks.handle_, flags));
+    return mapped(dftu_series_cut, breaks.handle_, flags);
 }
 Series Series::qcut(std::int32_t q) const {
-    return derived(dftu_series_qcut(handle_, q));
+    return mapped(dftu_series_qcut, q);
 }
 Series Series::search_sorted(const Series& values, bool right) const {
-    return Series{
-        dftu_series_search_sorted_side(handle_, values.handle_, right ? 1 : 0)};
+    return Series{entry(dftu_series_search_sorted_side, handle_, values.handle_,
+                        right ? 1 : 0)};
 }
-Series Series::interpolate() const {
-    return derived(dftu_series_interpolate(handle_));
-}
+Series Series::interpolate() const { return mapped(dftu_series_interpolate); }
 Scalar Series::dot(const Series& other) const {
     return dftu_series_dot(handle_, other.handle_);
 }
 
 Series Series::cast(TypeId target) const {
-    return derived(dftu_series_cast(handle_, static_cast<dftu_dtype>(target)));
+    return mapped(dftu_series_cast, static_cast<dftu_dtype>(target));
 }
 Series Series::prim(PrimOp op) const {
-    return derived(dftu_series_prim(handle_, static_cast<dftu_prim_op>(op)));
+    return mapped(dftu_series_prim, static_cast<dftu_prim_op>(op));
 }
-Series Series::abs() const { return derived(dftu_series_abs(handle_)); }
+Series Series::abs() const { return mapped(dftu_series_abs); }
 Series Series::clip(Scalar lo, Scalar hi) const {
-    return derived(dftu_series_clip(handle_, lo, hi));
+    return mapped(dftu_series_clip, lo, hi);
 }
-Series Series::round() const { return derived(dftu_series_round(handle_)); }
+Series Series::round() const { return mapped(dftu_series_round); }
 Series Series::fillna(Scalar fill) const {
-    return derived(dftu_series_fillna(handle_, fill));
+    return mapped(dftu_series_fillna, fill);
 }
 Series Series::fill_nan(Scalar fill) const {
-    return derived(dftu_series_fill_nan(handle_, fill));
+    return mapped(dftu_series_fill_nan, fill);
 }
-Series Series::cumsum() const { return derived(dftu_series_cumsum(handle_)); }
-Series Series::cummax() const { return derived(dftu_series_cummax(handle_)); }
-Series Series::cummin() const { return derived(dftu_series_cummin(handle_)); }
-Series Series::cum_prod() const {
-    return derived(dftu_series_cum_prod(handle_));
-}
-Series Series::cum_count() const {
-    return derived(dftu_series_cum_count(handle_));
-}
-Series Series::ceil() const { return derived(dftu_series_ceil(handle_)); }
-Series Series::floor() const { return derived(dftu_series_floor(handle_)); }
-Series Series::trunc() const { return derived(dftu_series_trunc(handle_)); }
-Series Series::sign() const { return derived(dftu_series_sign(handle_)); }
-Series Series::negate() const { return derived(dftu_series_negate(handle_)); }
-Series Series::diff() const { return derived(dftu_series_diff(handle_)); }
-Series Series::pct_change() const {
-    return derived(dftu_series_pct_change(handle_));
-}
-Series Series::sqrt() const { return derived(dftu_series_sqrt(handle_)); }
-Series Series::exp() const { return derived(dftu_series_exp(handle_)); }
-Series Series::log() const { return derived(dftu_series_log(handle_)); }
-Series Series::log1p() const { return derived(dftu_series_log1p(handle_)); }
-Series Series::expm1() const { return derived(dftu_series_expm1(handle_)); }
-Series Series::sin() const { return derived(dftu_series_sin(handle_)); }
-Series Series::cos() const { return derived(dftu_series_cos(handle_)); }
-Series Series::tan() const { return derived(dftu_series_tan(handle_)); }
-Series Series::cot() const { return derived(dftu_series_cot(handle_)); }
-Series Series::arcsin() const { return derived(dftu_series_arcsin(handle_)); }
-Series Series::arccos() const { return derived(dftu_series_arccos(handle_)); }
-Series Series::arctan() const { return derived(dftu_series_arctan(handle_)); }
-Series Series::sinh() const { return derived(dftu_series_sinh(handle_)); }
-Series Series::cosh() const { return derived(dftu_series_cosh(handle_)); }
-Series Series::tanh() const { return derived(dftu_series_tanh(handle_)); }
-Series Series::arcsinh() const { return derived(dftu_series_arcsinh(handle_)); }
-Series Series::arccosh() const { return derived(dftu_series_arccosh(handle_)); }
-Series Series::arctanh() const { return derived(dftu_series_arctanh(handle_)); }
-Series Series::cbrt() const { return derived(dftu_series_cbrt(handle_)); }
-Series Series::log10() const { return derived(dftu_series_log10(handle_)); }
-Series Series::erf() const { return derived(dftu_series_erf(handle_)); }
-Series Series::erfc() const { return derived(dftu_series_erfc(handle_)); }
+Series Series::cumsum() const { return mapped(dftu_series_cumsum); }
+Series Series::cummax() const { return mapped(dftu_series_cummax); }
+Series Series::cummin() const { return mapped(dftu_series_cummin); }
+Series Series::cum_prod() const { return mapped(dftu_series_cum_prod); }
+Series Series::cum_count() const { return mapped(dftu_series_cum_count); }
+Series Series::ceil() const { return mapped(dftu_series_ceil); }
+Series Series::floor() const { return mapped(dftu_series_floor); }
+Series Series::trunc() const { return mapped(dftu_series_trunc); }
+Series Series::sign() const { return mapped(dftu_series_sign); }
+Series Series::negate() const { return mapped(dftu_series_negate); }
+Series Series::diff() const { return mapped(dftu_series_diff); }
+Series Series::pct_change() const { return mapped(dftu_series_pct_change); }
+Series Series::sqrt() const { return mapped(dftu_series_sqrt); }
+Series Series::exp() const { return mapped(dftu_series_exp); }
+Series Series::log() const { return mapped(dftu_series_log); }
+Series Series::log1p() const { return mapped(dftu_series_log1p); }
+Series Series::expm1() const { return mapped(dftu_series_expm1); }
+Series Series::sin() const { return mapped(dftu_series_sin); }
+Series Series::cos() const { return mapped(dftu_series_cos); }
+Series Series::tan() const { return mapped(dftu_series_tan); }
+Series Series::cot() const { return mapped(dftu_series_cot); }
+Series Series::arcsin() const { return mapped(dftu_series_arcsin); }
+Series Series::arccos() const { return mapped(dftu_series_arccos); }
+Series Series::arctan() const { return mapped(dftu_series_arctan); }
+Series Series::sinh() const { return mapped(dftu_series_sinh); }
+Series Series::cosh() const { return mapped(dftu_series_cosh); }
+Series Series::tanh() const { return mapped(dftu_series_tanh); }
+Series Series::arcsinh() const { return mapped(dftu_series_arcsinh); }
+Series Series::arccosh() const { return mapped(dftu_series_arccosh); }
+Series Series::arctanh() const { return mapped(dftu_series_arctanh); }
+Series Series::cbrt() const { return mapped(dftu_series_cbrt); }
+Series Series::log10() const { return mapped(dftu_series_log10); }
+Series Series::erf() const { return mapped(dftu_series_erf); }
+Series Series::erfc() const { return mapped(dftu_series_erfc); }
 Series Series::bitwise_count_ones() const {
-    return derived(dftu_series_bitwise_count_ones(handle_));
+    return mapped(dftu_series_bitwise_count_ones);
 }
 Series Series::bitwise_count_zeros() const {
-    return derived(dftu_series_bitwise_count_zeros(handle_));
+    return mapped(dftu_series_bitwise_count_zeros);
 }
 Series Series::bitwise_leading_ones() const {
-    return derived(dftu_series_bitwise_leading_ones(handle_));
+    return mapped(dftu_series_bitwise_leading_ones);
 }
 Series Series::bitwise_leading_zeros() const {
-    return derived(dftu_series_bitwise_leading_zeros(handle_));
+    return mapped(dftu_series_bitwise_leading_zeros);
 }
 Series Series::bitwise_trailing_ones() const {
-    return derived(dftu_series_bitwise_trailing_ones(handle_));
+    return mapped(dftu_series_bitwise_trailing_ones);
 }
 Series Series::bitwise_trailing_zeros() const {
-    return derived(dftu_series_bitwise_trailing_zeros(handle_));
+    return mapped(dftu_series_bitwise_trailing_zeros);
 }
 Scalar Series::bitwise_and() const { return dftu_series_bitwise_and(handle_); }
 Scalar Series::bitwise_or() const { return dftu_series_bitwise_or(handle_); }
 Scalar Series::bitwise_xor() const { return dftu_series_bitwise_xor(handle_); }
 Series Series::dictionary_encode() const {
-    return derived(dftu_series_dictionary_encode(handle_));
+    return mapped(dftu_series_dictionary_encode);
 }
-Series Series::null_mask() const {
-    return derived(dftu_series_null_mask(handle_));
-}
-Series Series::valid_mask() const {
-    return derived(dftu_series_valid_mask(handle_));
-}
-Series Series::na_mask() const { return derived(dftu_series_na_mask(handle_)); }
-Series Series::notna_mask() const {
-    return derived(dftu_series_notna_mask(handle_));
-}
-Series Series::is_nan() const { return derived(dftu_series_is_nan(handle_)); }
-Series Series::is_finite() const {
-    return derived(dftu_series_is_finite(handle_));
-}
-Series Series::is_infinite() const {
-    return derived(dftu_series_is_infinite(handle_));
-}
-Series Series::is_unique() const {
-    return derived(dftu_series_is_unique(handle_));
-}
+Series Series::null_mask() const { return mapped(dftu_series_null_mask); }
+Series Series::valid_mask() const { return mapped(dftu_series_valid_mask); }
+Series Series::na_mask() const { return mapped(dftu_series_na_mask); }
+Series Series::notna_mask() const { return mapped(dftu_series_notna_mask); }
+Series Series::is_nan() const { return mapped(dftu_series_is_nan); }
+Series Series::is_finite() const { return mapped(dftu_series_is_finite); }
+Series Series::is_infinite() const { return mapped(dftu_series_is_infinite); }
+Series Series::is_unique() const { return mapped(dftu_series_is_unique); }
 Series Series::duplicated(std::int32_t keep) const {
-    return derived(dftu_series_duplicated(handle_, keep));
+    return mapped(dftu_series_duplicated, keep);
 }
 Series Series::is_duplicated() const {
-    return derived(dftu_series_is_duplicated(handle_));
+    return mapped(dftu_series_is_duplicated);
 }
 bool Series::is_sorted(bool descending) const {
     return dftu_series_is_sorted(handle_, descending ? 1 : 0) != 0;
 }
 Series Series::is_in(const Series& values) const {
-    return derived(dftu_series_is_in(handle_, values.handle_));
+    return mapped(dftu_series_is_in, values.handle_);
 }
 Series Series::shift(std::int64_t n) const {
-    return derived(dftu_series_shift(handle_, n));
+    return mapped(dftu_series_shift, n);
 }
 Series Series::argsort(bool descending, bool nulls_last) const {
-    return derived(dftu_series_argsort_nulls(handle_, descending ? 1 : 0,
-                                             nulls_last ? 1 : 0));
+    return mapped(dftu_series_argsort_nulls, descending ? 1 : 0,
+                  nulls_last ? 1 : 0);
 }
 Series Series::materialize() const {
-    return derived(dftu_series_materialize(handle_));
+    if (!valid()) return Series{};
+    return derived(
+        or_invalid([&] { return try_materialize(*handle_); }).release());
 }
 Series Series::where(const Series& mask, const Series& other) const {
+    const EntryName entry_name("where");
     if ((has_index() && other.has_index() && !same_labels(*this, other)) ||
         (mask.has_index() && has_index() && !same_labels(*this, mask)) ||
         (mask.has_index() && other.has_index() && !same_labels(other, mask)))
@@ -392,7 +420,7 @@ Series Series::where(const Series& mask, const Series& other) const {
         return wide.valid() ? where(mask, wide) : Series{};
     }
     Series out =
-        derived(dftu_series_where(mask.handle_, handle_, other.handle_));
+        derived(entry(dftu_series_where, mask.handle_, handle_, other.handle_));
     if (out.valid() && !out.has_index()) {
         if (other.has_index())
             out = out.with_index_of(other);
@@ -403,220 +431,174 @@ Series Series::where(const Series& mask, const Series& other) const {
 }
 
 Series Series::str_eq(dstd::StringView rhs) const {
-    return derived(dftu_series_str_eq(handle_, rhs.data(),
-                                      static_cast<std::int32_t>(rhs.size())));
+    return derived(text_entry(dftu_series_str_eq, handle_, rhs));
 }
 Series Series::str_contains(dstd::StringView needle) const {
-    return derived(dftu_series_str_contains(
-        handle_, needle.data(), static_cast<std::int32_t>(needle.size())));
+    return derived(text_entry(dftu_series_str_contains, handle_, needle));
 }
 Series Series::str_starts_with(dstd::StringView prefix) const {
-    return derived(dftu_series_str_starts_with(
-        handle_, prefix.data(), static_cast<std::int32_t>(prefix.size())));
+    return derived(text_entry(dftu_series_str_starts_with, handle_, prefix));
 }
 Series Series::str_ends_with(dstd::StringView suffix) const {
-    return derived(dftu_series_str_ends_with(
-        handle_, suffix.data(), static_cast<std::int32_t>(suffix.size())));
+    return derived(text_entry(dftu_series_str_ends_with, handle_, suffix));
 }
 Series Series::str_matches(dstd::StringView pattern) const {
-    return derived(dftu_series_str_matches(
-        handle_, pattern.data(), static_cast<std::int32_t>(pattern.size())));
+    return derived(text_entry(dftu_series_str_matches, handle_, pattern));
 }
 Series Series::str_search(dstd::StringView pattern) const {
-    return derived(dftu_series_str_search(
-        handle_, pattern.data(), static_cast<std::int32_t>(pattern.size())));
+    return derived(text_entry(dftu_series_str_search, handle_, pattern));
 }
 Series Series::str_like(dstd::StringView pattern) const {
-    return derived(dftu_series_str_like(
-        handle_, pattern.data(), static_cast<std::int32_t>(pattern.size())));
+    return derived(text_entry(dftu_series_str_like, handle_, pattern));
 }
 Series Series::str_len_bytes() const {
-    return derived(dftu_series_str_len_bytes(handle_));
+    return mapped(dftu_series_str_len_bytes);
 }
 Series Series::str_len_chars() const {
-    return derived(dftu_series_str_len_chars(handle_));
+    return mapped(dftu_series_str_len_chars);
 }
 Series Series::str_find(dstd::StringView needle) const {
-    return derived(dftu_series_str_find(
-        handle_, needle.data(), static_cast<std::int32_t>(needle.size())));
+    return derived(text_entry(dftu_series_str_find, handle_, needle));
 }
-Series Series::fnv1a() const { return derived(dftu_series_fnv1a(handle_)); }
-Series Series::hex64_parse() const {
-    return derived(dftu_series_hex64_parse(handle_));
-}
-Series Series::hex64_format() const {
-    return derived(dftu_series_hex64_format(handle_));
-}
-Series Series::to_lowercase() const {
-    return derived(dftu_series_to_lowercase(handle_));
-}
-Series Series::to_uppercase() const {
-    return derived(dftu_series_to_uppercase(handle_));
-}
-Series Series::str_strip() const {
-    return derived(dftu_series_str_strip(handle_));
-}
-Series Series::str_lstrip() const {
-    return derived(dftu_series_str_lstrip(handle_));
-}
-Series Series::str_rstrip() const {
-    return derived(dftu_series_str_rstrip(handle_));
-}
+Series Series::fnv1a() const { return mapped(dftu_series_fnv1a); }
+Series Series::hex64_parse() const { return mapped(dftu_series_hex64_parse); }
+Series Series::hex64_format() const { return mapped(dftu_series_hex64_format); }
+Series Series::to_lowercase() const { return mapped(dftu_series_to_lowercase); }
+Series Series::to_uppercase() const { return mapped(dftu_series_to_uppercase); }
+Series Series::str_strip() const { return mapped(dftu_series_str_strip); }
+Series Series::str_lstrip() const { return mapped(dftu_series_str_lstrip); }
+Series Series::str_rstrip() const { return mapped(dftu_series_str_rstrip); }
 Series Series::str_replace(dstd::StringView pat, dstd::StringView repl) const {
-    return derived(dftu_series_str_replace(
-        handle_, pat.data(), static_cast<std::int32_t>(pat.size()), repl.data(),
-        static_cast<std::int32_t>(repl.size())));
+    return derived(text_entry(dftu_series_str_replace, handle_, pat, repl));
 }
 Series Series::str_replace_all(dstd::StringView pat,
                                dstd::StringView repl) const {
-    return derived(dftu_series_str_replace_all(
-        handle_, pat.data(), static_cast<std::int32_t>(pat.size()), repl.data(),
-        static_cast<std::int32_t>(repl.size())));
+    return derived(text_entry(dftu_series_str_replace_all, handle_, pat, repl));
 }
 Series Series::str_slice(std::int64_t start, std::int64_t length) const {
-    return derived(dftu_series_str_slice(handle_, start, length));
+    return mapped(dftu_series_str_slice, start, length);
 }
 Series Series::str_slice_stop(std::int64_t start, std::int64_t stop) const {
-    return derived(dftu_series_str_slice_stop(handle_, start, stop));
+    return mapped(dftu_series_str_slice_stop, start, stop);
 }
 Series Series::str_pad_start(std::int64_t width, dstd::StringView fill) const {
-    return derived(dftu_series_str_pad(handle_, width, DFTU_STR_SIDE_START,
-                                       fill.data(), sv_size(fill)));
+    return derived(padded(handle_, width, DFTU_STR_SIDE_START, fill));
 }
 Series Series::str_pad_end(std::int64_t width, dstd::StringView fill) const {
-    return derived(dftu_series_str_pad(handle_, width, DFTU_STR_SIDE_END,
-                                       fill.data(), sv_size(fill)));
+    return derived(padded(handle_, width, DFTU_STR_SIDE_END, fill));
 }
 Series Series::str_zfill(std::int64_t width) const {
-    return derived(dftu_series_str_zfill(handle_, width));
+    return mapped(dftu_series_str_zfill, width);
 }
 Series Series::str_split(dstd::StringView sep, std::int64_t max_splits,
                          bool from_right) const {
-    return derived(dftu_series_str_split_n(
-        handle_, sep.data(), static_cast<std::int32_t>(sep.size()), max_splits,
-        from_right ? 1 : 0));
+    return derived(text_entry(dftu_series_str_split_n, handle_, sep, max_splits,
+                              from_right ? 1 : 0));
 }
 Series Series::str_extract(dstd::StringView pattern, std::int64_t group) const {
-    return derived(dftu_series_str_extract(
-        handle_, pattern.data(), static_cast<std::int32_t>(pattern.size()),
-        group));
+    return derived(
+        text_entry(dftu_series_str_extract, handle_, pattern, group));
 }
 Series Series::str_regex_replace(dstd::StringView pattern,
                                  dstd::StringView to) const {
-    return derived(dftu_series_str_regex_replace(
-        handle_, pattern.data(), static_cast<std::int32_t>(pattern.size()),
-        to.data(), static_cast<std::int32_t>(to.size())));
+    return derived(
+        text_entry(dftu_series_str_regex_replace, handle_, pattern, to));
 }
-Series Series::list_size() const {
-    return derived(dftu_series_list_len(handle_));
-}
+Series Series::list_size() const { return mapped(dftu_series_list_len); }
 Series Series::list_get(std::int64_t index) const {
-    return derived(dftu_series_list_get(handle_, index));
+    return mapped(dftu_series_list_get, index);
 }
 Series Series::list_join(dstd::StringView sep) const {
-    return derived(dftu_series_list_join(handle_, sep.data(), sv_size(sep)));
+    return derived(text_entry(dftu_series_list_join, handle_, sep));
 }
 Series Series::str_case(std::int32_t op) const {
-    return derived(dftu_series_str_case(handle_, op));
+    return mapped(dftu_series_str_case, op);
 }
 Series Series::str_is(std::int32_t cls) const {
-    return derived(dftu_series_str_is(handle_, cls));
+    return mapped(dftu_series_str_is, cls);
 }
 Series Series::str_count(dstd::StringView pat) const {
-    return derived(dftu_series_str_count(handle_, pat.data(), sv_size(pat)));
+    return derived(text_entry(dftu_series_str_count, handle_, pat));
 }
 Series Series::str_count_matches(dstd::StringView pattern) const {
-    return derived(dftu_series_str_count_matches(handle_, pattern.data(),
-                                                 sv_size(pattern)));
+    return derived(text_entry(dftu_series_str_count_matches, handle_, pattern));
 }
 Series Series::str_rfind(dstd::StringView needle) const {
-    return derived(
-        dftu_series_str_rfind(handle_, needle.data(), sv_size(needle)));
+    return derived(text_entry(dftu_series_str_rfind, handle_, needle));
 }
 Series Series::str_remove_prefix(dstd::StringView prefix) const {
-    return derived(
-        dftu_series_str_remove_prefix(handle_, prefix.data(), sv_size(prefix)));
+    return derived(text_entry(dftu_series_str_remove_prefix, handle_, prefix));
 }
 Series Series::str_remove_suffix(dstd::StringView suffix) const {
-    return derived(
-        dftu_series_str_remove_suffix(handle_, suffix.data(), sv_size(suffix)));
+    return derived(text_entry(dftu_series_str_remove_suffix, handle_, suffix));
 }
 Series Series::str_repeat(std::int64_t n) const {
-    return derived(dftu_series_str_repeat(handle_, n));
+    return mapped(dftu_series_str_repeat, n);
 }
 Series Series::str_center(std::int64_t width, dstd::StringView fill) const {
-    return derived(dftu_series_str_pad(handle_, width, DFTU_STR_SIDE_BOTH,
-                                       fill.data(), sv_size(fill)));
+    return derived(padded(handle_, width, DFTU_STR_SIDE_BOTH, fill));
 }
 Series Series::str_cat(const Series& other) const {
+    const EntryName entry_name("str_cat");
     if (has_index() && other.has_index() && !same_labels(*this, other))
         return Series{};
-    Series out = derived(dftu_series_str_cat(handle_, other.handle_));
+    Series out = mapped(dftu_series_str_cat, other.handle_);
     if (out.valid() && !out.has_index() && other.has_index())
         out = out.with_index_of(other);
     return out;
 }
 Series Series::str_findall(dstd::StringView pattern, std::int64_t group) const {
-    return derived(dftu_series_str_findall_group(handle_, pattern.data(),
-                                                 sv_size(pattern), group));
+    return derived(
+        text_entry(dftu_series_str_findall_group, handle_, pattern, group));
 }
 Series Series::str_partition(dstd::StringView sep, bool from_right) const {
-    return derived(dftu_series_str_partition(handle_, sep.data(), sv_size(sep),
-                                             from_right ? 1 : 0));
+    return derived(text_entry(dftu_series_str_partition, handle_, sep,
+                              from_right ? 1 : 0));
 }
 Series Series::str_normalize(std::int32_t form) const {
-    return derived(dftu_series_str_normalize(handle_, form));
+    return mapped(dftu_series_str_normalize, form);
 }
 Series Series::str_translate(const Series& from, const Series& to) const {
-    return derived(
-        dftu_series_str_translate(handle_, from.handle_, to.handle_));
+    return mapped(dftu_series_str_translate, from.handle_, to.handle_);
 }
 Series Series::str_wrap(std::int64_t width, std::int32_t flags) const {
-    return derived(dftu_series_str_wrap(handle_, width, flags));
+    return mapped(dftu_series_str_wrap, width, flags);
 }
 Series Series::dt_part(std::int32_t part, std::int32_t unit) const {
-    return derived(dftu_series_dt_part(handle_, part, unit));
+    return mapped(dftu_series_dt_part, part, unit);
 }
 Series Series::dt_round(std::int64_t every, std::int32_t mode) const {
-    return derived(dftu_series_dt_round(handle_, every, mode));
+    return mapped(dftu_series_dt_round, every, mode);
 }
 Series Series::dt_format(dstd::StringView fmt, TimeUnit unit) const {
-    return derived(dftu_series_dt_format(handle_, fmt.data(), sv_size(fmt),
-                                         static_cast<std::int32_t>(unit)));
+    return derived(text_entry(dftu_series_dt_format, handle_, fmt,
+                              static_cast<std::int32_t>(unit)));
 }
 Series Series::dt_as_unit(TimeUnit unit, std::int32_t mode) const {
-    return derived(
-        dftu_series_dt_as_unit(handle_, static_cast<std::int32_t>(unit), mode));
+    return mapped(dftu_series_dt_as_unit, static_cast<std::int32_t>(unit),
+                  mode);
 }
-Series Series::dt_date() const { return derived(dftu_series_dt_date(handle_)); }
-Series Series::dt_time() const { return derived(dftu_series_dt_time(handle_)); }
+Series Series::dt_date() const { return mapped(dftu_series_dt_date); }
+Series Series::dt_time() const { return mapped(dftu_series_dt_time); }
 Series Series::with_timezone(dstd::StringView tz) const {
-    return derived(dftu_series_with_timezone(
-        handle_, tz.data(), static_cast<std::int32_t>(tz.size())));
+    return derived(text_entry(dftu_series_with_timezone, handle_, tz));
 }
 Series Series::tz_localize(dstd::StringView tz, std::int32_t ambiguous,
                            std::int32_t nonexistent, std::int64_t shift) const {
-    return derived(dftu_series_tz_localize(handle_, tz.data(),
-                                           static_cast<std::int32_t>(tz.size()),
-                                           ambiguous, nonexistent, shift));
+    return derived(text_entry(dftu_series_tz_localize, handle_, tz, ambiguous,
+                              nonexistent, shift));
 }
 Series Series::floordiv(const Series& other) const {
-    return paired(other, [](const dftu_series* a, const dftu_series* b) {
-        return dftu_series_floordiv(a, b);
-    });
+    return paired(other, dftu_series_floordiv);
 }
 Series Series::mod(const Series& other) const {
-    return paired(other, [](const dftu_series* a, const dftu_series* b) {
-        return dftu_series_mod(a, b);
-    });
+    return paired(other, dftu_series_mod);
 }
 Series Series::pow(const Series& other) const {
-    return paired(other, [](const dftu_series* a, const dftu_series* b) {
-        return dftu_series_pow(a, b);
-    });
+    return paired(other, dftu_series_pow);
 }
-Series Series::ffill() const { return derived(dftu_series_ffill(handle_)); }
-Series Series::bfill() const { return derived(dftu_series_bfill(handle_)); }
+Series Series::ffill() const { return mapped(dftu_series_ffill); }
+Series Series::bfill() const { return mapped(dftu_series_bfill); }
 
 Series Series::logical_and(const Series& o) const {
     return paired(o, [](const dftu_series* a, const dftu_series* b) {
@@ -628,8 +610,6 @@ Series Series::logical_or(const Series& o) const {
         return dftu_series_logical(a, b, DFTU_LOGICAL_OR);
     });
 }
-Series Series::logical_not() const {
-    return derived(dftu_series_logical_not(handle_));
-}
+Series Series::logical_not() const { return mapped(dftu_series_logical_not); }
 
 }  // namespace dftracer::utils::dataframe

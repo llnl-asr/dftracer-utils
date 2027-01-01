@@ -248,16 +248,19 @@ Memory and kernels
        value that is not a byte size is an error that names the variable.
    * - ``DFTRACER_UTILS_MEM_HARD_LIMIT``
      - 90% of the process limit
-     - Bytes of heap the process may hold from the operating system, in bytes
-       or with a unit. An allocation that would pass it ends the process with
-       a message that names the variable and the size asked for. A write of
-       a trace or a table, and the read of a table, fail with ``MemoryError``
-       in Python and the ``OutOfMemory`` condition in C++, and a write that
-       failed leaves no file. Unset or ``0`` uses 90% of the cgroup limit,
-       or of the memory of the machine when there is none. A part of it, an
-       eighth or 320 KiB for each processor when that is more and at most
-       64 MiB, is only for allocations that cannot be refused, so queries get
-       the rest. A bad value is an error that names the variable.
+     - Bytes of heap the process may hold from the operating system, in bytes or
+       with a unit. An operation on a column or a frame, a query, and the read
+       or write of a trace or a table that would pass it fail with
+       ``MemoryError`` in Python and the ``OutOfMemory`` condition in C++. The
+       error names the operation and the size asked for, the process goes on,
+       and a write that failed leaves no file. An allocation that has no way to
+       fail, such as a small one inside an operation, ends the process with a
+       message that names the variable and the size asked for. Unset or ``0``
+       uses 90% of the cgroup limit, or of the memory of the machine when there
+       is none. A part of it, an eighth or 320 KiB for each processor when that
+       is more and at most 64 MiB, is only for allocations that cannot be
+       refused, so queries get the rest. A bad value is an error that names the
+       variable.
    * - ``DFTRACER_UTILS_MEM_LIMIT_HEADROOM``
      - 5% of the limit, at least 256 MB
      - How far below the limit the memory counted against it may grow before

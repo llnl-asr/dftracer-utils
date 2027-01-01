@@ -2,6 +2,7 @@
 #include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/settings.h>
 
 #include <atomic>
 
@@ -40,12 +41,14 @@ struct ScopedBody {
     void* ctx;
     memory::Pool& pool;
     void* user;
+    bool is_granted;
 };
 
-// A backend of plain threads knows nothing of the pool of its caller.
+// A backend of plain threads knows nothing of the scopes of its caller.
 void run_scoped(void* ctx, std::int64_t begin, std::int64_t end) {
     const ScopedBody& in = *static_cast<const ScopedBody*>(ctx);
     const memory::detail::Scope scope(in.pool, in.user);
+    const memory::detail::GrantedScope granted(in.is_granted);
     in.body(in.ctx, begin, end);
 }
 
@@ -62,7 +65,8 @@ void parallel_for_dispatch(std::int64_t n, std::int64_t grain,
         return;
     }
     ScopedBody scoped{body, body_ctx, memory::detail::current_pool(),
-                      memory::detail::task_user()};
+                      memory::detail::task_user(),
+                      memory::detail::GrantedScope::is_open()};
     fn(g_ctx, n, grain, &run_scoped, &scoped);
 }
 

@@ -11,6 +11,8 @@
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/expr.h>
+#include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/text_writer.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/udaf_registry.h>
 #include <dftracer/utils/dataframe/udf.h>
@@ -27,6 +29,7 @@
 #include <dftracer/utils/python/frame/agg_helpers.h>
 #include <dftracer/utils/python/frame/columnar_eval.h>
 #include <dftracer/utils/python/frame/series.h>
+#include <dftracer/utils/python/frame/series_detail.h>
 
 #include <cstdint>
 #include <utility>
@@ -127,14 +130,21 @@ bool py_values_series(PyObject* list, dataframe::Series* out) {
         }
     }
     if (all_str) {
-        dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> values;
-        values.reserve(n);
+        std::size_t total = 0;
+        dstd::StringView s;
         for (Py_ssize_t i = 0; i < items.size(); ++i) {
-            dftracer::utils::dstd::StringView s;
             if (!py_str_view(items.item(i), &s)) return false;
-            values.emplace_back(s);
+            total += s.size();
         }
-        *out = dataframe::Series::strings(values);
+        auto texts = dataframe::TextWriter::try_make(dataframe::TypeId::String,
+                                                     n, total);
+        if (python::frame::series_detail::refused("is_in", texts)) return false;
+        for (Py_ssize_t i = 0; i < items.size(); ++i) {
+            if (!py_str_view(items.item(i), &s)) return false;
+            texts->append(s);
+            texts->end_row();
+        }
+        *out = std::move(*texts).finish();
         return true;
     }
     if (any_str) {
@@ -142,56 +152,49 @@ bool py_values_series(PyObject* list, dataframe::Series* out) {
                         "is_in values must be all strings or all numbers");
         return false;
     }
-    if (any_float) {
-        dftracer::utils::dstd::Vector<double> values;
-        values.reserve(n);
-        for (Py_ssize_t i = 0; i < items.size(); ++i) {
-            values.push_back(PyFloat_AsDouble(items.item(i)));
-            if (PyErr_Occurred()) return false;
-        }
-        *out = dataframe::Series::flat_f64(values.data(),
-                                           static_cast<std::int64_t>(n));
+    // Fills `out` with what `convert(item, value)` gives for each item.
+    const auto fill = [&]<class T>(dataframe::TypeId type, T,
+                                   const auto& convert) {
+        auto cells = dataframe::try_make_buffer(n * sizeof(T));
+        if (python::frame::series_detail::refused("is_in", cells)) return false;
+        T* const at = reinterpret_cast<T*>(dataframe::writable(*cells));
+        for (std::size_t i = 0; i < n; ++i)
+            if (!convert(items.item(static_cast<Py_ssize_t>(i)), at[i]))
+                return false;
+        *out = dataframe::flat_over(type, std::move(*cells),
+                                    static_cast<std::int64_t>(n));
         return true;
-    }
-    dftracer::utils::dstd::Vector<std::int64_t> values;
-    values.reserve(n);
+    };
+    if (any_float)
+        return fill(dataframe::TypeId::Float64, 0.0,
+                    [](PyObject* v, double& x) {
+                        x = PyFloat_AsDouble(v);
+                        return PyErr_Occurred() == nullptr;
+                    });
     bool wide = false;
-    for (Py_ssize_t i = 0; i < items.size() && !wide; ++i) {
-        int overflow = 0;
-        const long long x =
-            PyLong_AsLongLongAndOverflow(items.item(i), &overflow);
-        if (overflow < 0) {
-            PyErr_SetString(PyExc_OverflowError,
-                            "is_in value is below the int64 range");
-            return false;
-        }
-        if (overflow > 0) wide = true;
-        if (x == -1 && PyErr_Occurred()) return false;
-        values.push_back(static_cast<std::int64_t>(x));
-    }
-    if (!wide) {
-        *out = dataframe::Series::flat_i64(values.data(),
-                                           static_cast<std::int64_t>(n));
-        return true;
-    }
-    dftracer::utils::dstd::Vector<std::uint64_t> unsigned_values;
-    unsigned_values.reserve(n);
-    for (Py_ssize_t i = 0; i < items.size(); ++i) {
-        const unsigned long long x = PyLong_AsUnsignedLongLong(items.item(i));
-        if (PyErr_Occurred()) {
-            PyErr_Clear();
-            PyErr_SetString(PyExc_OverflowError,
-                            "is_in values mix negative ints and ints above "
-                            "the int64 range, or one is above the uint64 "
-                            "range");
-            return false;
-        }
-        unsigned_values.push_back(static_cast<std::uint64_t>(x));
-    }
-    *out = dataframe::Series::flat(dataframe::TypeId::Uint64,
-                                   unsigned_values.data(),
-                                   static_cast<std::int64_t>(n));
-    return true;
+    const bool is_filled =
+        fill(dataframe::TypeId::Int64, std::int64_t{},
+             [&](PyObject* v, std::int64_t& x) {
+                 int overflow = 0;
+                 x = PyLong_AsLongLongAndOverflow(v, &overflow);
+                 if (overflow < 0)
+                     PyErr_SetString(PyExc_OverflowError,
+                                     "is_in value is below the int64 range");
+                 wide = overflow > 0;
+                 return overflow == 0 && !(x == -1 && PyErr_Occurred());
+             });
+    if (!wide) return is_filled;
+    return fill(dataframe::TypeId::Uint64, std::uint64_t{},
+                [](PyObject* v, std::uint64_t& x) {
+                    x = PyLong_AsUnsignedLongLong(v);
+                    if (!PyErr_Occurred()) return true;
+                    PyErr_Clear();
+                    PyErr_SetString(
+                        PyExc_OverflowError,
+                        "is_in values mix negative ints and ints above the "
+                        "int64 range, or one is above the uint64 range");
+                    return false;
+                });
 }
 
 // Rebuild a dataframe::Expr from a post-order list of (op, arg0[, arg1])

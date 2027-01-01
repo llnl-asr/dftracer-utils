@@ -4,6 +4,7 @@
 #include <dftracer/utils/dataframe/internal/view_builder.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
@@ -19,6 +20,17 @@ constexpr std::int32_t INLINE_MAX = 12;
 constexpr std::size_t PREFIX_BYTES = 4;
 constexpr std::int64_t INT32_LIMIT = std::numeric_limits<std::int32_t>::max();
 
+std::size_t bitmap_bytes(std::int64_t rows) {
+    return static_cast<std::size_t>(rows + 7) / 8;
+}
+
+/// A block over the memory of `bytes`, which it takes over.
+BufferView block_over(dstd::RawBuffer<std::uint8_t> bytes) {
+    auto held =
+        dstd::make_shared<dstd::RawBuffer<std::uint8_t>>(std::move(bytes));
+    return borrow_buffer(held->data(), held->size(), held);
+}
+
 bool own_null(const dftu_series& c, std::int64_t i) {
     return c.validity.block() && !((c.validity.data()[i >> 3] >> (i & 7)) & 1);
 }
@@ -26,14 +38,20 @@ bool own_null(const dftu_series& c, std::int64_t i) {
 }  // namespace
 
 void ViewBuilder::reserve(std::int64_t rows) {
-    if (rows > 0)
-        views_.reserve(views_.size() +
-                       static_cast<std::size_t>(rows) * VIEW_BYTES);
+    views_.reserve(views_.size() + static_cast<std::size_t>(rows) * VIEW_BYTES);
+    valid_.reserve(bitmap_bytes(length() + rows));
+}
+
+dstd::Result<void> ViewBuilder::try_reserve(std::int64_t rows) {
+    DFTRACER_UTILS_TRY_VOID(views_.try_reserve(
+        views_.size() + static_cast<std::size_t>(rows) * VIEW_BYTES));
+    return valid_.try_reserve(bitmap_bytes(length() + rows));
 }
 
 std::uint8_t* ViewBuilder::new_view() {
     const std::size_t at = views_.size();
     views_.resize(at + VIEW_BYTES);
+    std::memset(views_.data() + at, 0, VIEW_BYTES);
     return views_.data() + at;
 }
 
@@ -91,12 +109,24 @@ void ViewBuilder::append(dstd::StringView bytes, std::int32_t buffer_index) {
     std::memcpy(v + 12, &off, sizeof(off));
 }
 
+void ViewBuilder::mark_null(std::int64_t row) {
+    const std::size_t had = valid_.size();
+    const std::size_t bytes = bitmap_bytes(row + 1);
+    if (had < bytes) {
+        valid_.resize(bytes);
+        std::memset(valid_.data() + had, 0xFF, bytes - had);
+    }
+    valid_[static_cast<std::size_t>(row >> 3)] &=
+        static_cast<std::uint8_t>(~(1u << (row & 7)));
+    ++null_count_;
+}
+
 void ViewBuilder::append_null() {
-    null_rows_.push_back(length());
+    mark_null(length());
     new_view();
 }
 
-void ViewBuilder::append_flat(const dftu_series& c, std::int64_t row) {
+bool ViewBuilder::append_flat(const dftu_series& c, std::int64_t row) {
     const auto idx = static_cast<std::size_t>(row);
     std::int64_t begin, end;
     if (c.wide_offsets()) {
@@ -117,19 +147,25 @@ void ViewBuilder::append_flat(const dftu_series& c, std::int64_t row) {
         const char* bytes =
             reinterpret_cast<const char*>(c.data.data()) + begin;
         if (begin > INT32_LIMIT) {
-            auto copy = new_buffer(static_cast<std::size_t>(len));
-            std::memcpy(writable(copy), bytes, static_cast<std::size_t>(len));
+            auto copy = try_copy_buffer(bytes, static_cast<std::size_t>(len));
+            if (!copy) {
+                refused_bytes_ = static_cast<std::size_t>(len);
+                return false;
+            }
             const dstd::StringView sv(
-                reinterpret_cast<const char*>(copy.data()),
+                reinterpret_cast<const char*>(copy->data()),
                 static_cast<std::size_t>(len));
-            return append(sv, add_buffer(std::move(copy)));
+            append(sv, add_buffer(std::move(*copy)));
+            return true;
         }
-        return append(dstd::StringView(bytes, static_cast<std::size_t>(len)),
-                      cached_buffer(c.data));
+        append(dstd::StringView(bytes, static_cast<std::size_t>(len)),
+               cached_buffer(c.data));
+        return true;
     }
     append_inline(dstd::StringView(
         len ? reinterpret_cast<const char*>(c.data.data()) + begin : "",
         static_cast<std::size_t>(len)));
+    return true;
 }
 
 void ViewBuilder::append_view_row(const dftu_series& c, std::int64_t row) {
@@ -144,18 +180,22 @@ void ViewBuilder::append_view_row(const dftu_series& c, std::int64_t row) {
     std::memcpy(v + 8, &mapped, sizeof(mapped));
 }
 
-void ViewBuilder::append_row(const dftu_series& col, std::int64_t row) {
+bool ViewBuilder::append_row(const dftu_series& col, std::int64_t row) {
     const dftu_series* c = &col;
     std::int64_t i = row;
     for (;;) {
-        if (own_null(*c, i)) return append_null();
+        if (own_null(*c, i)) {
+            append_null();
+            return true;
+        }
         switch (c->encoding) {
             case Encoding::Flat:
                 return append_flat(*c, i);
             case Encoding::Constant:
                 return append_flat(*c, 0);
             case Encoding::View:
-                return append_view_row(*c, i);
+                append_view_row(*c, i);
+                return true;
             case Encoding::Dictionary:
                 i = reinterpret_cast<const std::int32_t*>(
                     c->data.data())[static_cast<std::size_t>(i)];
@@ -164,7 +204,10 @@ void ViewBuilder::append_row(const dftu_series& col, std::int64_t row) {
             case Encoding::Selection:
                 i = reinterpret_cast<const std::int64_t*>(
                     c->data.data())[static_cast<std::size_t>(i)];
-                if (i < 0) return append_null();
+                if (i < 0) {
+                    append_null();
+                    return true;
+                }
                 c = c->child().get();
                 break;
             case Encoding::Chunked: {
@@ -179,16 +222,19 @@ void ViewBuilder::append_row(const dftu_series& col, std::int64_t row) {
     }
 }
 
-void ViewBuilder::append_column(const dftu_series& col) {
+dstd::Result<void> ViewBuilder::try_append_column(const dftu_series& col) {
+    DFTRACER_UTILS_TRY_VOID(try_reserve(col.length));
     if (col.encoding == Encoding::Dictionary && col.child() &&
         col.child()->null_count == 0 && col.child()->length <= col.length) {
         const std::int64_t base = length();
         const std::size_t entries_at = views_.size();
-        append_column(*col.child());
+        DFTRACER_UTILS_TRY_VOID(try_append_column(*col.child()));
         const std::size_t entries = views_.size() - entries_at;
-        const dstd::Vector<std::uint8_t> entry_views(
-            views_.begin() + static_cast<std::ptrdiff_t>(entries_at),
-            views_.end());
+        DFTRACER_UTILS_TRY(auto entry_views,
+                           Scratch<std::uint8_t>::try_make(entries));
+        if (entries != 0)
+            std::memcpy(entry_views.data(), views_.data() + entries_at,
+                        entries);
         views_.resize(entries_at +
                       static_cast<std::size_t>(col.length) * VIEW_BYTES);
         std::uint8_t* dst = views_.data() + entries_at;
@@ -203,16 +249,17 @@ void ViewBuilder::append_column(const dftu_series& col) {
             else
                 std::memset(dst + static_cast<std::size_t>(i) * VIEW_BYTES, 0,
                             VIEW_BYTES);
-            if (code >= k || own_null(col, i)) null_rows_.push_back(base + i);
+            if (code >= k || own_null(col, i)) mark_null(base + i);
         }
-        return;
+        return {};
     }
     if (col.encoding != Encoding::View) {
-        for (std::int64_t i = 0; i < col.length; ++i) append_row(col, i);
-        return;
+        for (std::int64_t i = 0; i < col.length; ++i)
+            if (!append_row(col, i)) return refusal();
+        return {};
     }
     const std::int64_t n = col.length;
-    if (n == 0) return;
+    if (n == 0) return {};
     dstd::Vector<std::int32_t> remap;
     if (col.blobs) {
         remap.reserve(col.blobs->size());
@@ -240,7 +287,8 @@ void ViewBuilder::append_column(const dftu_series& col) {
     }
     if (nulls)
         for (std::int64_t i = 0; i < n; ++i)
-            if (own_null(col, i)) null_rows_.push_back(base + i);
+            if (own_null(col, i)) mark_null(base + i);
+    return {};
 }
 
 Series ViewBuilder::finish(TypeId type, bool json) {
@@ -250,23 +298,21 @@ Series ViewBuilder::finish(TypeId type, bool json) {
     out->set_json(json);
     out->encoding = Encoding::View;
     out->length = n;
-    auto bytes =
-        dstd::make_shared<dstd::Vector<std::uint8_t>>(std::move(views_));
-    out->data = borrow_buffer(bytes->data(), bytes->size(), bytes);
+    out->data = block_over(std::move(views_));
     out->blobs =
         dstd::make_shared<const dstd::Vector<BufferView>>(std::move(buffers_));
-    if (!null_rows_.empty()) {
-        out->validity = new_buffer(static_cast<std::size_t>((n + 7) / 8));
-        std::memset(writable(out->validity), 0xFF, out->validity.size());
-        for (std::int64_t r : null_rows_)
-            writable(out->validity)[r >> 3] &=
-                static_cast<std::uint8_t>(~(1u << (r & 7)));
-        out->null_count = static_cast<std::int64_t>(null_rows_.size());
+    if (null_count_ != 0) {
+        const std::size_t had = valid_.size();
+        valid_.resize(bitmap_bytes(n));
+        std::memset(valid_.data() + had, 0xFF, valid_.size() - had);
+        out->validity = block_over(std::move(valid_));
+        out->null_count = null_count_;
     }
+    valid_.clear();
+    null_count_ = 0;
     views_.clear();
     buffers_.clear();
     index_of_.clear();
-    null_rows_.clear();
     last_data_ = nullptr;
     last_size_ = 0;
     return Series{out};

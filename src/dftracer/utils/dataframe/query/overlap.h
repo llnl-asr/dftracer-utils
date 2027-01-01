@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_DATAFRAME_QUERY_OVERLAP_H
 
 #include <dftracer/utils/common/test_probes.h>
+#include <dftracer/utils/dataframe/internal/value_ids.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -22,8 +23,8 @@ inline std::atomic<std::uint64_t> g_overlap_steps{0};
 /// Each row's matches as CSR lists: row `i` matches the side rows
 /// `rows[offsets[i]..offsets[i + 1])`, in ascending side row order.
 struct OverlapMatches {
-    dstd::Vector<std::int64_t> offsets;
-    dstd::Vector<std::int64_t> rows;
+    RowVector offsets;
+    RowVector rows;
 };
 
 /// One frame's part of an overlap match: FLAT key, start and duration
@@ -43,7 +44,8 @@ struct OverlapColumns {
 /// of integer type are compared exactly when both frames hold integers and
 /// the scales are 1, else as doubles. Runs in
 /// `O((n + m) log m + matches)`. A start or duration that is not a number is an
-/// InvalidArgument error. Key columns of unequal count, or a start and
+/// InvalidArgument error, and memory that is not available an OutOfMemory
+/// error. Key columns of unequal count, or a start and
 /// duration of unequal length, are fatal.
 dstd::Result<OverlapMatches> overlap_matches(const OverlapColumns& rows,
                                              const OverlapColumns& side);

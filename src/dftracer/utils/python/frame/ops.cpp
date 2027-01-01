@@ -224,8 +224,13 @@ PyObject* op_run(PyObject*, PyObject* args) {
         refuses_two_kinds_of_time(in[0]->type, in[1]->type))
         return nullptr;
     if (dftu_op_kind_of(op->sig) == DFTU_OP_KIND_SERIES) {
+        dataframe::RefusalScope refusals;
         dftu_series* out = dftu_op_run(op, in, n_series, &arg);
         if (!out) {
+            if (const auto refused = refusals.take()) {
+                core::set_py_error(*refused);
+                return nullptr;
+            }
             const char* why =
                 dataframe::op_failure_reason(dstd::StringView(name));
             PyErr_Format(core::g_dft_value_error, "op '%s' failed%s%s", name,

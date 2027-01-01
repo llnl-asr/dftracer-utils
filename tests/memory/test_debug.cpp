@@ -7,6 +7,7 @@
 #include <dftracer/utils/memory/detail/pool_access.h>
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
+#include <memory/fallible_full.h>
 #include <memory/fresh_process.h>
 #include <signal.h>
 #include <sys/wait.h>
@@ -305,6 +306,28 @@ TEST_CASE("reallocate moves the block and keeps its pool and contents") {
     debug_drain();
     CHECK(owner->live() == 0);
     CHECK(other->live() == 0);
+}
+
+TEST_CASE("cold thread resizes with no fallible room" * doctest::skip()) {
+    fresh_process::announce();
+    std::atomic<bool> is_full{false};
+    void* p = allocate(100, 16);
+    // The thread asks for its first memory here, in the resize.
+    std::thread cold([&] {
+        while (!is_full.load(std::memory_order_acquire))
+            std::this_thread::yield();
+        p = reallocate(p, 100, 5000, 16);
+    });
+    {
+        const FallibleFull full;
+        is_full.store(true, std::memory_order_release);
+        cold.join();
+    }
+    deallocate(p, 5000);
+}
+
+TEST_CASE("a plain resize on a cold thread takes the kept room") {
+    CHECK(fresh_process::run("cold thread resizes with no fallible room").ok());
 }
 
 TEST_CASE("the pool overload charges its pool under the debug wrapper") {

@@ -9,8 +9,12 @@
 #include <dftracer/utils/dataframe/internal/decimal_text.h>
 #include <dftracer/utils/dataframe/internal/float_key.h>
 #include <dftracer/utils/dataframe/internal/numpy_types.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
+#include <dftracer/utils/dataframe/internal/small_blocks.h>
 #include <dftracer/utils/dataframe/internal/string_reader.h>
+#include <dftracer/utils/dataframe/internal/text_writer.h>
 #include <dftracer/utils/dataframe/internal/value_key.h>
+#include <dftracer/utils/dataframe/kernels/cast.h>
 #include <dftracer/utils/dataframe/kernels/stats.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/sketch.h>  // DDSketch, sketch_bucket_keys
@@ -25,6 +29,7 @@
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
+#include <dftracer/utils/dstd/try_reserve.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/json/fmt.h>
 #include <dftracer/utils/memory/budget.h>
@@ -78,11 +83,13 @@ bool bw_clash(std::uint8_t sign) {
 }
 
 // Slot `slot` of `st` meets a part of type `t` with sign flags `sign`.
-void bw_meet(AggState& st, std::size_t slot, TypeId t, std::uint8_t sign) {
+dstd::Result<void> bw_meet(AggState& st, std::size_t slot, TypeId t,
+                           std::uint8_t sign) {
     std::uint8_t& s = st.bw_sign[slot];
     s |= sign;
     st.bw_type[slot] = bw_type_meet(st.bw_type[slot], t, s);
-    if (bw_clash(s)) st.udaf_note(bw_refusal(st.bw_op[slot]));
+    if (bw_clash(s)) return bw_refusal(st.bw_op[slot]);
+    return {};
 }
 
 dstd::Error bw_refusal(AggOp op) {
@@ -363,12 +370,17 @@ AggStatePtr agg_new_like(const AggState& st) {
     return out;
 }
 
-void agg_open_global_group(AggState& st) {
-    if (st.nkeys != 0 || st.ngroups() != 0) return;
+dstd::Result<void> agg_open_global_group(AggState& st) {
+    const memory::detail::GrantedScope granted;
+    DFTRACER_UTILS_TRY_VOID(agg_check(st));
+    if (st.nkeys != 0 || st.ngroups() != 0) return {};
     st.changed();
-    st.find_or_add_group([](std::size_t) { return std::int64_t{0}; },
-                         [](std::size_t) { return dstd::StringView{}; },
-                         [](std::size_t) { return false; });
+    const std::int64_t g =
+        st.find_or_add_group([](std::size_t) { return std::int64_t{0}; },
+                             [](std::size_t) { return dstd::StringView{}; },
+                             [](std::size_t) { return false; });
+    if (g < 0) return st.group_refused();
+    return {};
 }
 
 dstd::Result<void> agg_accumulate(AggState& st,
@@ -513,7 +525,7 @@ struct PlainKey {
     // dictionary, or of the used entries alone when `row_codes` numbers them.
     const std::int32_t* codes = nullptr;
     std::int64_t first = 0;
-    dstd::Vector<std::int32_t> row_codes;
+    Scratch<std::int32_t> row_codes;
     dstd::Vector<dstd::StringView> dvals;
     // One byte per value of `dvals`, 1 for a null one; empty when none is.
     dstd::Vector<std::uint8_t> null_entry;
@@ -572,7 +584,8 @@ bool plain_key(const Series& c, std::int64_t begin, std::int64_t end,
         out.fixed.validity = h.validity.block() ? h.validity.data() : nullptr;
         const bool few = few_dictionary_rows(end - begin, child->length);
         DictionaryEntries e =
-            few ? used_entries(h, begin, end) : every_entry(h);
+            few ? or_end([&] { return used_entries(h, begin, end); })
+                : every_entry(h);
         if (e.missing) dstd::fatal("group key: a dictionary code has no entry");
         const auto size = static_cast<std::size_t>(e.size);
         out.dvals.resize(size);
@@ -795,17 +808,27 @@ void fast_place(AggState& st, std::uint64_t h, std::uint64_t g) {
 }
 
 // Record the newest group's words (null: not representable) in the table,
-// growing it to stay under half full.
+// growing it to stay under half full. With no room to grow it takes no group
+// more, and the key table finds the rest.
 void fast_add(AggState& st, std::uint64_t h, const std::uint64_t* w) {
     const std::size_t W = st.fast_stride;
     const auto g = static_cast<std::uint64_t>(st.fast_hash.size());
+    const auto has_room = [](auto& array, std::size_t next) {
+        return next <= array.capacity() ||
+               dstd::try_reserve(array, std::max(next, 2 * array.capacity()));
+    };
+    if (!has_room(st.fast_hash, st.fast_hash.size() + 1) ||
+        !has_room(st.fast_words, st.fast_words.size() + W))
+        return;
     if (!w) {
         st.fast_hash.push_back(AggState::FAST_NONE);
         st.fast_words.insert(st.fast_words.end(), W, AggState::FAST_NONE);
         return;
     }
     if ((st.fast_hash.size() + 1) * 2 > st.fast_slots.size()) {
-        st.fast_slots.assign(st.fast_slots.size() * 2, AggState::FAST_NONE);
+        const std::size_t slots = st.fast_slots.size() * 2;
+        if (!dstd::try_reserve(st.fast_slots, slots)) return;
+        st.fast_slots.assign(slots, AggState::FAST_NONE);
         for (std::size_t o = 0; o < st.fast_hash.size(); ++o)
             if (st.fast_hash[o] != AggState::FAST_NONE)
                 fast_place(st, st.fast_hash[o], o);
@@ -832,8 +855,13 @@ bool fast_open(AggState& st, dstd::Span<const PlainKey> k,
         return false;
     }
     if (st.fast_stride == 0) {
+        constexpr std::size_t SLOTS = 1024;
+        if (!dstd::try_reserve(st.fast_slots, SLOTS)) {
+            st.fast_refused = true;
+            return false;
+        }
         st.fast_stride = key_word_count(k);
-        st.fast_slots.assign(1024, AggState::FAST_NONE);
+        st.fast_slots.assign(SLOTS, AggState::FAST_NONE);
     }
     return true;
 }
@@ -1067,9 +1095,10 @@ DFTRACER_UTILS_ALWAYS_INLINE inline void sum_cell(AggState& st,
 
 std::atomic<std::uint64_t> group_lookups{0};
 
-bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
-                      dstd::Span<const Series* const> values,
-                      std::int64_t begin, std::int64_t end) {
+dstd::Result<bool> accumulate_plain(AggState& st,
+                                    dstd::Span<const Series* const> keys,
+                                    dstd::Span<const Series* const> values,
+                                    std::int64_t begin, std::int64_t end) {
     dstd::Vector<PlainKey> k;
     dstd::Vector<Plain8> v;
     if (!plain_shape(st, keys, values, begin, end, k, v)) return false;
@@ -1102,6 +1131,7 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
             const auto slot = static_cast<std::size_t>(sk);
             const Plain8& c = v[fj];
             auto& ks = sketch_keys[slot];
+            DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(ks, clen));
             ks.resize(clen);
             if (c.domain == FieldStatDomain::F64 && c.width == 8 &&
                 reinterpret_cast<std::uintptr_t>(c.data) % alignof(double) ==
@@ -1111,6 +1141,7 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
                 continue;
             }
             auto& vals = sketch_vals[slot];
+            DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(vals, clen));
             vals.resize(clen);
             for (std::size_t r = 0; r < clen; ++r) {
                 const std::uint64_t bits =
@@ -1203,7 +1234,10 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
                 fits = w != 0 && total <= MOST_DIRECT / w;
                 total *= w;
             }
-            if (fits && total <= limit) {
+            // With no room for the table the rows go to the key table.
+            if (fits && total <= limit &&
+                dstd::try_reserve(st.direct_groups,
+                                  static_cast<std::size_t>(total))) {
                 bool same = !st.direct_groups.empty();
                 for (std::size_t j = 0; j < nk && same; ++j)
                     same = st.direct_lo[j] == lo[j] &&
@@ -1386,14 +1420,23 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
         });
     };
     std::uint64_t lookups = 0;
+    // Below 0, and the loops end, when the memory for a new group is refused.
+    bool refused = false;
     auto slow_group = [&](std::int64_t i) {
         ++lookups;
-        return st.find_or_add_group(
+        const std::int64_t groups_before = st.ngroups();
+        const std::int64_t g = st.find_or_add_group(
             [&](std::size_t j) {
                 return static_cast<std::int64_t>(k[j].fixed.key_bits(i));
             },
             [&](std::size_t j) -> dstd::StringView { return k[j].str(i); },
             [&](std::size_t j) { return k[j].is_null(i); });
+        refused = g < 0;
+        // Now, as more groups can come before the rows are added.
+        if (g == groups_before &&
+            static_cast<std::size_t>(g) == st.group_first_row.size())
+            st.group_first_row.push_back(st.row_of(i));
+        return g;
     };
 
     // A batch of rows resolves its groups first and adds them after, each
@@ -1401,7 +1444,24 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
     // depends on overlap instead of stalling one after another.
     constexpr std::int64_t BATCH = 1024;
     constexpr std::int64_t AHEAD = 16;
-    dstd::Vector<std::int64_t> groups(static_cast<std::size_t>(BATCH));
+    const bool fast = fast_open(st, k);
+    const bool dict_key = k.size() == 1 && k[0].codes != nullptr;
+    Scratch<std::int64_t> groups, cand;
+    Scratch<std::uint64_t> words, hashes;
+    Scratch<std::uint8_t> packable;
+    Scratch<std::int32_t> code_group;
+    if (dict_key) {
+        DFTRACER_UTILS_TRY(
+            code_group, Scratch<std::int32_t>::try_make(k[0].dvals.size(), -1));
+    } else if (fast) {
+        constexpr auto ROWS = static_cast<std::size_t>(BATCH);
+        DFTRACER_UTILS_TRY(groups, Scratch<std::int64_t>::try_make(ROWS));
+        DFTRACER_UTILS_TRY(cand, Scratch<std::int64_t>::try_make(ROWS));
+        DFTRACER_UTILS_TRY(
+            words, Scratch<std::uint64_t>::try_make(ROWS * st.fast_stride));
+        DFTRACER_UTILS_TRY(hashes, Scratch<std::uint64_t>::try_make(ROWS));
+        DFTRACER_UTILS_TRY(packable, Scratch<std::uint8_t>::try_make(ROWS));
+    }
     auto sum_batch = [&]<bool IsFloat, bool Counted>(std::int64_t b0,
                                                      std::int64_t m) {
         const SumCols t = sum_tables();
@@ -1480,9 +1540,9 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
         };
         // No key: the one group, made on the first row.
         if (nk == 0) {
+            if (begin < end && slow_group(begin) < 0) return;
             add_rows.template operator()<Moments, Nulls>([&](auto&& add) {
-                for (std::int64_t i = begin; i < end; ++i)
-                    add(i == begin ? slow_group(i) : 0, i);
+                for (std::int64_t i = begin; i < end; ++i) add(0, i);
             });
             return;
         }
@@ -1516,6 +1576,7 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
                 std::int64_t g = at < room ? dir[at] : -1;
                 if (g < 0) [[unlikely]] {
                     g = slow_group(i);
+                    if (g < 0) return;
                     if (at < room)
                         st.direct_groups[static_cast<std::size_t>(at)] = g;
                     if (static_cast<std::size_t>(g) ==
@@ -1588,7 +1649,7 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
                 vc[fj] = v[fj];
                 lc[fj] = lcols[fj];
             }
-            const std::size_t words = st.light_stride;
+            const std::size_t row_words = st.light_stride;
             std::uint64_t* light = st.light.data();
             auto* counts = st.counts.data();
             direct_rows(
@@ -1599,7 +1660,7 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
                 [&](std::size_t g, std::int64_t i)
                     DFTRACER_UTILS_ALWAYS_INLINE {
                         counts[g]++;
-                        std::uint64_t* lr = light + g * words;
+                        std::uint64_t* lr = light + g * row_words;
                         for (std::size_t fj = 0; fj < nf; ++fj)
                             if (const int wr = light_add(
                                     lr, lc[fj].off, lc[fj].mask, fj,
@@ -1643,6 +1704,7 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
                 }
                 if (g < 0) {
                     g = slow_group(i);
+                    if (g < 0) return;
                     if (cached && at < span)
                         st.direct_groups[static_cast<std::size_t>(at)] = g;
                 }
@@ -1660,10 +1722,6 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
     // loops below unroll.
     auto run_fast = [&]<bool Moments, bool Nulls, bool ONE_STR>() {
         const std::size_t W = ONE_STR ? 3 : st.fast_stride;
-        dstd::Vector<std::uint64_t> words(static_cast<std::size_t>(BATCH) * W);
-        dstd::Vector<std::uint64_t> hashes(static_cast<std::size_t>(BATCH));
-        dstd::Vector<std::uint8_t> packable(static_cast<std::size_t>(BATCH));
-        dstd::Vector<std::int64_t> cand(static_cast<std::size_t>(BATCH));
         for (std::int64_t b0 = begin; b0 < end; b0 += BATCH) {
             const std::int64_t m = std::min(BATCH, end - b0);
             for (std::int64_t r = 0; r < m; ++r) {
@@ -1732,12 +1790,14 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
                         g = fast_lookup(st, h, w);
                         if (g < 0) {
                             g = slow_group(i);
+                            if (g < 0) return;
                             if (static_cast<std::size_t>(g) ==
                                 st.fast_hash.size())
                                 fast_add(st, h, w);
                         }
                     } else {
                         g = slow_group(i);
+                        if (g < 0) return;
                         if (static_cast<std::size_t>(g) == st.fast_hash.size())
                             fast_add(st, 0, nullptr);
                     }
@@ -1750,20 +1810,21 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
     // One dictionary key: each distinct value finds its group once, the first
     // time a row shows it, so the groups appear in first-seen row order and the
     // later rows are one table load. The word table, if open, is kept in step.
-    auto run_dict = [&]<bool Moments, bool Nulls>(bool fast) {
+    auto run_dict = [&]<bool Moments, bool Nulls>() {
         const PlainKey& kk = k[0];
-        dstd::Vector<std::int32_t> code_group(kk.dvals.size(), -1);
         std::uint64_t w[3];
         add_rows.template operator()<Moments, Nulls>([&](auto&& add) {
             for (std::int64_t i = begin; i < end; ++i) {
                 std::int64_t g;
                 if (kk.is_null(i)) {
                     g = slow_group(i);
+                    if (g < 0) return;
                 } else {
                     std::int32_t& cg = code_group[static_cast<std::size_t>(
                         kk.codes[i - kk.first])];
                     if (cg < 0) {
                         cg = static_cast<std::int32_t>(slow_group(i));
+                        if (cg < 0) return;
                         if (fast && static_cast<std::size_t>(cg) ==
                                         st.fast_hash.size()) {
                             if (key_words(k, any_float, i, w))
@@ -1781,12 +1842,10 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
     bool nulls = false;
     for (const PlainKey& kk : k) nulls |= kk.has_nulls();
     for (const Plain8& c : v) nulls |= c.validity != nullptr;
-    const bool fast = fast_open(st, k);
-    const bool dict_key = k.size() == 1 && k[0].codes != nullptr;
     const std::size_t dk = direct ? nk : 0;
     auto dispatch = [&]<bool Moments, bool Nulls>() {
         if (dict_key) {
-            run_dict.template operator()<Moments, Nulls>(fast);
+            run_dict.template operator()<Moments, Nulls>();
             return;
         }
         if (fast) {
@@ -1831,6 +1890,7 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
             dispatch.template operator()<false, false>();
     }
     group_lookups.fetch_add(lookups, std::memory_order_relaxed);
+    if (refused) return st.group_refused();
     return true;
 }
 
@@ -2030,16 +2090,20 @@ dstd::Result<void> field_clash(const AggState& st, std::size_t fj) {
         "another">(common::ErrorCode::InvalidArgument);
 }
 
+dstd::Result<void> reserve_index(AggState& st) {
+    return st.reserve_index(static_cast<std::size_t>(st.ngroups()));
+}
+
 // The buckets rebuilt from the key columns after a key changed form, and the
-// caches in front of them dropped.
+// caches in front of them dropped. The index has the room (reserve_index).
 void rekey(AggState& st) {
-    st.rebuild_key_buckets(st.ngroups());
     st.direct_refused = AggState::NO_DIRECT;
     st.direct_groups.clear();
     st.fast_refused = true;
     st.fast_slots.clear();
     st.fast_words.clear();
     st.fast_hash.clear();
+    st.rebuild_key_buckets();
 }
 
 // Key k of `st` as floats, each integer rounded to its nearest float as a
@@ -2051,6 +2115,7 @@ dstd::Result<void> key_to_f64(AggState& st, std::size_t k) {
         st.key_type[k] = TypeId::Float64;
         return {};
     }
+    DFTRACER_UTILS_TRY_VOID(reserve_index(st));
     const auto as_double = [d](std::int64_t v) {
         return d == FieldStatDomain::U64
                    ? static_cast<double>(std::bit_cast<std::uint64_t>(v))
@@ -2070,15 +2135,18 @@ dstd::Result<void> key_to_f64(AggState& st, std::size_t k) {
         if (st.nkey_cols[k][g] == 0 && !exact(keys[g], as_double(keys[g])))
             rounded = true;
     dstd::Vector<std::int64_t> before;
-    if (rounded) before = keys;
+    Scratch<std::int64_t> order;
+    if (rounded) {
+        DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(before, keys.size()));
+        before = keys;
+        DFTRACER_UTILS_TRY(order, iota_to(keys.size()));
+    }
     for (std::size_t g = 0; g < keys.size(); ++g)
         if (st.nkey_cols[k][g] == 0)
             keys[g] = std::bit_cast<std::int64_t>(canonical_f64_bits(
                 std::bit_cast<std::uint64_t>(as_double(keys[g]))));
     if (rounded) {
-        dstd::Vector<std::int64_t> order(keys.size());
-        std::iota(order.begin(), order.end(), 0);
-        std::sort(order.begin(), order.end(),
+        std::sort(order.data(), order.data() + order.size(),
                   [&](std::int64_t a, std::int64_t b) {
                       return agg_key_cmp(st, a, st, b) < 0;
                   });
@@ -2099,13 +2167,14 @@ dstd::Result<void> key_to_f64(AggState& st, std::size_t k) {
 
 // Of the groups `null` of `st`, whose key k is null, those that share their
 // whole key with one before them, each paired with the first of them.
-dstd::Vector<dstd::Pair<std::int64_t, std::int64_t>> same_keys(
+dstd::Result<dstd::Vector<dstd::Pair<std::int64_t, std::int64_t>>> same_keys(
     const AggState& st, dstd::Vector<std::int64_t> null) {
     std::sort(null.begin(), null.end(), [&](std::int64_t a, std::int64_t b) {
         const int c = agg_key_cmp(st, a, st, b);
         return c != 0 ? c < 0 : a < b;
     });
     dstd::Vector<dstd::Pair<std::int64_t, std::int64_t>> out;
+    DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(out, null.size()));
     std::size_t first = 0;
     for (std::size_t i = 1; i < null.size(); ++i) {
         if (agg_key_cmp(st, null[first], st, null[i]) == 0)
@@ -2119,15 +2188,16 @@ dstd::Vector<dstd::Pair<std::int64_t, std::int64_t>> same_keys(
 
 // Merges the first group of each pair into the second, a lower one, and drops
 // it. The groups left keep their order and take new numbers.
-void join_groups(
+dstd::Result<void> join_groups(
     AggState& st,
     dstd::Span<const dstd::Pair<std::int64_t, std::int64_t>> pairs) {
     // The light forms can settle in a merge, while it reads the same state.
-    st.settle_light();
-    if (st.has_dyn) st.dyn_settle();
+    DFTRACER_UTILS_TRY_VOID(st.settle_light());
+    if (st.has_dyn) DFTRACER_UTILS_TRY_VOID(st.dyn_settle());
     if (!agg_first_rows_known(st)) st.group_first_row.clear();
     dstd::Vector<std::int64_t> order;
-    order.reserve(static_cast<std::size_t>(st.ngroups()));
+    DFTRACER_UTILS_TRY_VOID(
+        dstd::try_reserve(order, static_cast<std::size_t>(st.ngroups())));
     for (const auto& [from, into] : pairs) {
         st.merge_group(into, st, from);
         order.push_back(from);
@@ -2139,8 +2209,9 @@ void join_groups(
         else
             order.push_back(g);
     }
-    agg_permute_groups(st, order);
-    agg_take_front(st, pairs.size());
+    DFTRACER_UTILS_TRY_VOID(agg_permute_groups(st, order));
+    return agg_take_front(st, pairs.size()).transform([](const AggStatePtr&) {
+    });
 }
 
 // Key k of `st` as JSON text, written as to_json_series writes a batch's.
@@ -2149,39 +2220,52 @@ void join_groups(
 // the rows in order, cannot join: that is refused before anything changes.
 dstd::Result<void> key_to_json(AggState& st, std::size_t k) {
     if (st.key_is_bytes[k] != 0 && json_key(st, k)) return {};
+    DFTRACER_UTILS_TRY_VOID(reserve_index(st));
     const std::size_t ng = static_cast<std::size_t>(st.ngroups());
-    dstd::Vector<std::uint8_t> valid((ng + 7) / 8, 0);
+    DFTRACER_UTILS_TRY(Scratch<std::uint8_t> valid,
+                       Scratch<std::uint8_t>::try_make((ng + 7) / 8, 0));
     for (std::size_t g = 0; g < ng; ++g)
         if (st.nkey_cols[k][g] == 0)
             valid[g >> 3] |= static_cast<std::uint8_t>(1u << (g & 7));
+    const auto flat = [&](TypeId type, const void* data) {
+        return try_entry(dftu_series_new_flat, static_cast<dftu_dtype>(type),
+                         data, static_cast<std::int64_t>(ng), valid.data());
+    };
     Series cells;
     if (st.key_is_bytes[k] != 0) {
         // Wide text, so to_json_series reports texts too long for one column.
-        const dstd::Vector<dstd::StringView> views(st.skey_cols[k].begin(),
-                                                   st.skey_cols[k].end());
-        cells = large_strings(views);
+        DFTRACER_UTILS_TRY(cells, try_text_column<dstd::String>(
+                                      TypeId::LargeString, st.skey_cols[k]));
     } else if (st.key_type[k] == TypeId::Bool) {
-        dstd::Vector<std::uint8_t> bits((ng + 7) / 8, 0);
+        DFTRACER_UTILS_TRY(Scratch<std::uint8_t> bits,
+                           Scratch<std::uint8_t>::try_make((ng + 7) / 8, 0));
         for (std::size_t g = 0; g < ng; ++g)
             if (st.ikey_cols[k][g] != 0)
                 bits[g >> 3] |= static_cast<std::uint8_t>(1u << (g & 7));
-        cells = Series::flat(TypeId::Bool, bits.data(),
-                             static_cast<std::int64_t>(ng), valid.data());
+        DFTRACER_UTILS_TRY(cells, flat(TypeId::Bool, bits.data()));
     } else {
         const TypeId t =
             st.key_domain[k] == FieldStatDomain::F64   ? TypeId::Float64
             : st.key_domain[k] == FieldStatDomain::U64 ? TypeId::Uint64
                                                        : TypeId::Int64;
-        cells = Series::flat(t, st.ikey_cols[k].data(),
-                             static_cast<std::int64_t>(ng), valid.data());
+        DFTRACER_UTILS_TRY(cells, flat(t, st.ikey_cols[k].data()));
     }
     const dstd::Result<Series> text = to_json_series(cells);
     if (!text) return text.error();
-    dstd::Vector<dstd::String> out(ng);
+    dstd::Vector<dstd::String> out;
+    DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(out, ng));
+    out.resize(ng);
+    SmallBlocks blocks;
     dstd::Vector<std::int64_t> null;
     dstd::Vector<std::int64_t> fresh;
     for (std::size_t g = 0; g < ng; ++g) {
         const auto i = static_cast<std::int64_t>(g);
+        if (null.size() == null.capacity())
+            DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(
+                null, std::max<std::size_t>(1, 2 * null.size())));
+        if (fresh.size() == fresh.capacity())
+            DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(
+                fresh, std::max<std::size_t>(1, 2 * fresh.size())));
         if (st.nkey_cols[k][g] != 0) {
             null.push_back(i);
         } else if (text->is_null(i)) {
@@ -2190,17 +2274,26 @@ dstd::Result<void> key_to_json(AggState& st, std::size_t k) {
             null.push_back(i);
             fresh.push_back(i);
         } else {
-            out[g] = dstd::String(text->string_at(i));
+            const dstd::StringView one = text->string_at(i);
+            if (!blocks.take_text(one.size())) return blocks.refusal();
+            out[g] = dstd::String(one);
         }
     }
     dstd::Vector<dstd::Pair<std::int64_t, std::int64_t>> joined;
     if (!fresh.empty()) {
-        for (const std::int64_t g : fresh)
-            st.nkey_cols[k][static_cast<std::size_t>(g)] = 1;
-        joined = same_keys(st, std::move(null));
-        if (!joined.empty() && (st.has_apos || st.has_udaf)) {
+        const auto mark = [&](std::uint8_t is_null) {
             for (const std::int64_t g : fresh)
-                st.nkey_cols[k][static_cast<std::size_t>(g)] = 0;
+                st.nkey_cols[k][static_cast<std::size_t>(g)] = is_null;
+        };
+        mark(1);
+        auto same = same_keys(st, std::move(null));
+        if (!same) {
+            mark(0);
+            return same.error();
+        }
+        joined = *std::move(same);
+        if (!joined.empty() && (st.has_apos || st.has_udaf)) {
+            mark(0);
             return common::make_error<
                 "group_by: key column {} meets JSON, where NaN is null, and an "
                 "arg_max or arg_min position or a UDAF cannot join their "
@@ -2217,7 +2310,7 @@ dstd::Result<void> key_to_json(AggState& st, std::size_t k) {
     st.key_type[k] = TypeId::String;
     st.key_byte_width[k] = 0;
     rekey(st);
-    if (!joined.empty()) join_groups(st, joined);
+    if (!joined.empty()) return st.ended(join_groups(st, joined));
     return {};
 }
 
@@ -2228,14 +2321,28 @@ bool seeded_key_differs(const AggState& a, const AggState& b, std::size_t k) {
            (!key_typed(a, k) || !key_typed(b, k));
 }
 
+// The most that a character takes in JSON, and that a number takes.
+constexpr std::size_t ESCAPED_SIZE = 6;
+constexpr std::size_t NUMBER_SIZE = 32;
+
+// The most that `text` takes in another form.
+std::size_t turned_size(dstd::StringView text) {
+    return std::max(NUMBER_SIZE, ESCAPED_SIZE * text.size() + 2);
+}
+
 // Key k of `st` as the plain text a seeded state holds. The type stays a
 // placeholder, as in a seeded state, so a later merge still reads plain text.
-void key_to_text(AggState& st, std::size_t k) {
-    if (st.key_is_bytes[k] != 0) return;
+dstd::Result<void> key_to_text(AggState& st, std::size_t k) {
+    if (st.key_is_bytes[k] != 0) return {};
     const auto ng = static_cast<std::size_t>(st.ngroups());
-    dstd::Vector<dstd::String> out(ng);
+    DFTRACER_UTILS_TRY_VOID(reserve_index(st));
+    dstd::Vector<dstd::String> out;
+    DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(out, ng));
+    out.resize(ng);
+    SmallBlocks blocks;
     for (std::size_t g = 0; g < ng; ++g) {
         if (st.nkey_cols[k][g] != 0) continue;
+        if (!blocks.take_text(NUMBER_SIZE)) return blocks.refusal();
         const std::int64_t bits = st.ikey_cols[k][g];
         switch (st.key_domain[k]) {
             case FieldStatDomain::I64:
@@ -2255,17 +2362,18 @@ void key_to_text(AggState& st, std::size_t k) {
     st.key_domain[k] = FieldStatDomain::I64;
     st.key_type[k] = TypeId::Int64;
     rekey(st);
+    return {};
 }
 
 // Field fj of `st` as floats: each group's double sum, min and max stand,
 // and a first or last value turns into its double.
-void field_to_f64(AggState& st, std::size_t fj) {
+dstd::Result<void> field_to_f64(AggState& st, std::size_t fj) {
     const FieldStatDomain d = st.field_domain[fj];
     if (d == FieldStatDomain::F64) {
         st.field_type[fj] = TypeId::Float64;
-        return;
+        return {};
     }
-    st.settle_light();
+    DFTRACER_UTILS_TRY_VOID(st.settle_light());
     const auto as_double = [d](std::uint64_t b) {
         return std::bit_cast<std::uint64_t>(
             d == FieldStatDomain::U64
@@ -2288,6 +2396,7 @@ void field_to_f64(AggState& st, std::size_t fj) {
         }
     st.field_domain[fj] = FieldStatDomain::F64;
     st.field_type[fj] = TypeId::Float64;
+    return {};
 }
 
 bool is_timed_type(TypeId t) {
@@ -2391,16 +2500,19 @@ bool field_top_bit(const AggState& st, std::size_t fj) {
     return false;
 }
 
-void key_to_int(AggState& st, std::size_t k, FieldStatDomain d) {
+dstd::Result<void> key_to_int(AggState& st, std::size_t k, FieldStatDomain d) {
+    DFTRACER_UTILS_TRY_VOID(reserve_index(st));
     st.key_domain[k] = d;
     st.key_type[k] = int_of(d);
     rekey(st);
+    return {};
 }
 
 // Field fj of `st` in integer domain `d`. Every value fits both domains, so
 // each value's bits stand and only the sum's carry is counted again.
-void field_to_int(AggState& st, std::size_t fj, FieldStatDomain d) {
-    st.settle_light();
+dstd::Result<void> field_to_int(AggState& st, std::size_t fj,
+                                FieldStatDomain d) {
+    DFTRACER_UTILS_TRY_VOID(st.settle_light());
     for (std::size_t i = fj; i < st.fstats.size(); i += st.nf) {
         FieldStat& f = st.fstats[i];
         if (f.n == 0 || f.domain == FieldStatDomain::F64) {
@@ -2419,6 +2531,7 @@ void field_to_int(AggState& st, std::size_t fj, FieldStatDomain d) {
     }
     st.field_domain[fj] = d;
     if (st.field_type[fj] != TypeId::Unknown) st.field_type[fj] = int_of(d);
+    return {};
 }
 
 // Whether no group holds a value of key k.
@@ -2470,8 +2583,18 @@ dstd::Result<void> set_key_form(AggState& st, std::size_t k,
     return {};
 }
 
-// Key k of `st`, whose groups all hold null, laid out for its new form.
-void reform_blank_key(AggState& st, std::size_t k) {
+// Room for the cells of key k of `st`, whose groups all hold null, as text or
+// as 64-bit words, and for the index over them.
+dstd::Result<void> reserve_blank_key(AggState& st, std::size_t k,
+                                     bool is_bytes) {
+    const std::size_t ng = st.nkey_cols[k].size();
+    DFTRACER_UTILS_TRY_VOID(is_bytes ? dstd::try_reserve(st.skey_cols[k], ng)
+                                     : dstd::try_reserve(st.ikey_cols[k], ng));
+    return reserve_index(st);
+}
+
+// The cells laid out in the form that the key now has.
+void lay_out_blank_key(AggState& st, std::size_t k) {
     const std::size_t ng = st.nkey_cols[k].size();
     if (st.key_is_bytes[k] != 0) {
         st.skey_cols[k].assign(ng, dstd::String());
@@ -2483,8 +2606,22 @@ void reform_blank_key(AggState& st, std::size_t k) {
     rekey(st);
 }
 
+// Key k of `st`, whose groups all hold null, in the form a column of type `t`
+// gives it.
+dstd::Result<void> reform_blank_key(AggState& st, std::size_t k,
+                                    const DataType& t) {
+    DFTRACER_UTILS_TRY_VOID(reserve_blank_key(st, k, is_bytes_key_type(t.id)));
+    size_key_forms(st);
+    DFTRACER_UTILS_TRY_VOID(set_key_form(st, k, t));
+    lay_out_blank_key(st, k);
+    return {};
+}
+
 // Key k of `to`, which holds no value, in the form of key k of `from`.
-void take_key_form(AggState& to, const AggState& from, std::size_t k) {
+dstd::Result<void> take_key_form(AggState& to, const AggState& from,
+                                 std::size_t k) {
+    DFTRACER_UTILS_TRY_VOID(
+        reserve_blank_key(to, k, from.key_is_bytes[k] != 0));
     size_key_forms(to);
     to.key_is_bytes[k] = from.key_is_bytes[k];
     to.key_domain[k] = from.key_domain[k];
@@ -2499,7 +2636,8 @@ void take_key_form(AggState& to, const AggState& from, std::size_t k) {
     to.key_decimal_precision[k] =
         at(from.key_decimal_precision, std::int32_t{0});
     to.key_decimal_scale[k] = at(from.key_decimal_scale, std::int32_t{0});
-    reform_blank_key(to, k);
+    lay_out_blank_key(to, k);
+    return {};
 }
 
 // The error for a string field read by a numeric aggregate, if one is.
@@ -2556,14 +2694,19 @@ dstd::String json_field_text(const AggState& st, std::size_t fj,
 }
 
 // Field fj of `st` as JSON text: each first and last value turns into its
-// JSON text, and the field keeps only text from then on.
-void field_to_json(AggState& st, std::size_t fj) {
-    if (json_field(st, fj)) return;
-    st.settle_light();
+// JSON text, and the field keeps only text from then on. An error can leave
+// some of them turned.
+dstd::Result<void> field_to_json(AggState& st, std::size_t fj) {
+    if (json_field(st, fj)) return {};
+    DFTRACER_UTILS_TRY_VOID(st.settle_light());
+    SmallBlocks blocks;
+    bool has_room = true;
     // NaN is null in JSON, so it is no value, as in a batch.
     const auto turn = [&](std::uint64_t bits, dstd::String& text,
                           std::int64_t& at) {
-        if (at < 0) return;
+        if (at < 0 || !has_room) return;
+        has_room = blocks.take_text(turned_size(text));
+        if (!has_room) return;
         if (st.field_is_str[fj] == 0 &&
             st.field_domain[fj] == FieldStatDomain::F64 &&
             std::isnan(std::bit_cast<double>(bits)))
@@ -2575,17 +2718,19 @@ void field_to_json(AggState& st, std::size_t fj) {
         for (std::size_t i = fj; i < st.fl_first.size(); i += st.nf) {
             turn(st.fl_first[i], st.fl_first_s[i], st.fl_first_idx[i]);
             turn(st.fl_last[i], st.fl_last_s[i], st.fl_last_idx[i]);
+            if (!has_room) return blocks.refusal();
         }
     if (st.field_json.size() < st.nf) st.field_json.resize(st.nf, 0);
     st.field_json[fj] = 1;
     st.field_is_str[fj] = 1;
     st.field_type[fj] = TypeId::String;
+    return {};
 }
 
 // Field fj of `to`, which holds no value, in the form of field fj of `from`.
 dstd::Result<void> take_field_form(AggState& to, const AggState& from,
                                    std::size_t fj) {
-    to.settle_light();
+    DFTRACER_UTILS_TRY_VOID(to.settle_light());
     to.field_domain[fj] = from.field_domain[fj];
     to.field_type[fj] = from.field_type[fj];
     to.field_time_unit[fj] = from.field_time_unit[fj];
@@ -2597,10 +2742,11 @@ dstd::Result<void> take_field_form(AggState& to, const AggState& from,
 }
 
 // Field fj of `st` where it meets values of type `t`: a Bool field that meets
-// numbers holds 0 and 1.
-void bool_field_meets(AggState& st, std::size_t fj, TypeId t) {
-    if (st.field_type[fj] == TypeId::Bool && number_type(t))
-        st.field_type[fj] = TypeId::Int64;
+// numbers holds 0 and 1. Gives whether the field changed.
+bool bool_field_meets(AggState& st, std::size_t fj, TypeId t) {
+    if (st.field_type[fj] != TypeId::Bool || !number_type(t)) return false;
+    st.field_type[fj] = TypeId::Int64;
+    return true;
 }
 
 // Whether a raw value of type `t` says nothing without its unit or scale.
@@ -2698,14 +2844,12 @@ bool same_forms(const AggState& a, const AggState& b) {
 
 namespace {
 
-// The texts `vs` of form `from` in form `to` (Float or Json), each as a batch
-// of that form makes it: a float as a set writes it when `set`, else as
-// cell_repr does, and JSON as to_json_series writes it.
-dstd::Vector<dstd::String> raw_retext(RawForm from, RawForm to,
-                                      dstd::Span<const dstd::StringView> vs,
-                                      bool set) {
-    dstd::Vector<dstd::String> out;
-    out.reserve(vs.size());
+// Puts in `out` the texts `vs` of form `from` in form `to` (Float or Json),
+// each as a batch of that form makes it: a float as a set writes it when `set`,
+// else as cell_repr does, and JSON as to_json_series writes it.
+void raw_retext(RawForm from, RawForm to, dstd::Span<const dstd::StringView> vs,
+                bool set, dstd::Vector<dstd::String>& out) {
+    out.clear();
     if (from == RawForm::Float32 && to == RawForm::Float) {
         for (const dstd::StringView v : vs) {
             double d = 0.0;
@@ -2715,7 +2859,7 @@ dstd::Vector<dstd::String> raw_retext(RawForm from, RawForm to,
                                     static_cast<double>(static_cast<float>(d)))
                               : dstd::String(v));
         }
-        return out;
+        return;
     }
     if (to == RawForm::Float) {
         for (const dstd::StringView v : vs) {
@@ -2732,16 +2876,16 @@ dstd::Vector<dstd::String> raw_retext(RawForm from, RawForm to,
             out.push_back(set ? dstd::double_text(d)
                               : dstd::exact_fixed_text(d));
         }
-        return out;
+        return;
     }
     if (raw_int(from) || from == RawForm::Json) {
         for (const dstd::StringView v : vs) out.emplace_back(v);
-        return out;
+        return;
     }
     if (from == RawForm::Bool) {
         for (const dstd::StringView v : vs)
             out.emplace_back(v == "0" ? "false" : "true");
-        return out;
+        return;
     }
     for (const dstd::StringView v : vs) {
         if (from == RawForm::Text) {
@@ -2755,7 +2899,6 @@ dstd::Vector<dstd::String> raw_retext(RawForm from, RawForm to,
         // A NaN has no JSON text and keeps its own.
         out.push_back(std::isnan(d) ? dstd::String(v) : json::double_text(d));
     }
-    return out;
 }
 
 // Calls `fn(slot, cell)` for every group's cell of the slots that read value
@@ -2791,20 +2934,47 @@ void set_elem_type(AggState& st, std::size_t slot, const DataType& type) {
 }
 
 // The texts of value column `vc` in every state that reads it as text, in
-// form `to`.
+// form `to`. An error can leave some of them turned.
 dstd::Result<void> raw_to(AggState& st, std::size_t vc, RawForm to) {
     const RawForm from = st.raw_form[vc];
     st.raw_form[vc] = to;
     if (!raw_changes(from, to)) return {};
     const auto col = static_cast<std::int32_t>(vc);
+    SmallBlocks blocks;
+    dstd::Optional<dstd::Error> refused;
     dstd::Vector<dstd::StringView> vs;
-    // The texts `text_of` reads from the items of `cell`, in form `to`.
+    dstd::Vector<dstd::String> out;
+    const auto granted = [&](const dstd::Result<void>& made) {
+        if (!made) refused = made.error();
+        return made.has_value();
+    };
+    // Puts in `out` the texts `text_of` reads from the items of `cell`, in form
+    // `to`, with room for a new cell of them. False once one was refused.
     const auto retext = [&](const auto& cell, auto text_of, bool set) {
+        using Item = typename std::remove_cvref_t<decltype(cell)>::value_type;
+        // An item has the links of its node beside it.
+        constexpr std::size_t NODE =
+            sizeof(Item) + 4 * sizeof(void*) + 2 * SmallBlocks::BLOCK;
+        if (refused) return false;
+        if (cell.size() > vs.capacity()) {
+            const std::size_t most = std::max(cell.size(), 2 * vs.capacity());
+            vs.clear();
+            out.clear();
+            if (!granted(dstd::try_reserve(out, most)) ||
+                !granted(dstd::try_reserve(vs, most)))
+                return false;
+        }
         vs.clear();
-        if (cell.size() > vs.capacity())
-            vs.reserve(std::max(cell.size(), 2 * vs.capacity()));
-        for (const auto& item : cell) vs.push_back(text_of(item));
-        return raw_retext(from, to, vs, set);
+        for (const auto& item : cell) {
+            const dstd::StringView text = text_of(item);
+            if (!blocks.take(NODE + turned_size(text))) {
+                refused = blocks.refusal();
+                return false;
+            }
+            vs.push_back(text);
+        }
+        raw_retext(from, to, vs, set, out);
+        return true;
     };
     const auto first = [](const auto& item) -> dstd::StringView {
         return item.first;
@@ -2812,17 +2982,17 @@ dstd::Result<void> raw_to(AggState& st, std::size_t vc, RawForm to) {
     const auto second = [](const auto& item) -> dstd::StringView {
         return item.second;
     };
-    each_cell_of(
-        st.set_val_col, col, st.sets,
-        [&](std::size_t, AggState::StringSet& set) {
-            if (set.empty()) return;
-            AggState::StringSet next;
-            for (dstd::String& v : retext(
-                     set, [](const auto& v) -> dstd::StringView { return v; },
-                     true))
-                next.insert(std::move(v));
-            set = std::move(next);
-        });
+    const auto whole = [](const auto& item) -> dstd::StringView {
+        return item;
+    };
+    each_cell_of(st.set_val_col, col, st.sets,
+                 [&](std::size_t, AggState::StringSet& set) {
+                     if (set.empty() || !retext(set, whole, true)) return;
+                     AggState::StringSet next;
+                     if (!granted(dstd::try_reserve(next, set.size()))) return;
+                     for (dstd::String& v : out) next.insert(std::move(v));
+                     set = std::move(next);
+                 });
     // A typed set lists its elements in the type they meet in.
     const TypeId elem = to == RawForm::Float ? TypeId::Float64 : TypeId::String;
     for (std::size_t slot = 0; slot < st.n_set; ++slot)
@@ -2835,10 +3005,10 @@ dstd::Result<void> raw_to(AggState& st, std::size_t vc, RawForm to) {
             counts[static_cast<std::size_t>(st.spec_kmv[sp])] = true;
     bool lost = false;
     each_cell_of(st.kmv_val_col, col, st.kmv, [&](std::size_t slot, KmvMap& m) {
-        if (m.empty()) return;
+        if (m.empty() || !retext(m, second, false)) return;
         const bool full = counts[slot] && m.size() >= st.kmv_k[slot];
         KmvMap next;
-        for (dstd::String& v : retext(m, second, false)) {
+        for (dstd::String& v : out) {
             const std::uint64_t h = kmv_hash(v);
             lost = lost || (full && !m.contains(h));
             next.try_emplace(h, std::move(v));
@@ -2846,6 +3016,7 @@ dstd::Result<void> raw_to(AggState& st, std::size_t vc, RawForm to) {
         kmv_trim(next, st.kmv_k[slot]);
         m = std::move(next);
     });
+    if (refused) return *refused;
     if (lost)
         return common::make_error<
             "n_unique: the values change from {} to {} between two parts of "
@@ -2854,20 +3025,20 @@ dstd::Result<void> raw_to(AggState& st, std::size_t vc, RawForm to) {
                     raw_form_name(to));
     each_cell_of(st.ss_val_col, col, st.ss_counters,
                  [&](std::size_t, SpaceSavingMap& m) {
-                     if (m.empty()) return;
-                     dstd::Vector<dstd::String> out = retext(m, first, false);
+                     if (m.empty() || !retext(m, first, false)) return;
                      SpaceSavingMap next;
                      std::size_t at = 0;
                      for (const auto& [v, c] : m)
                          next[std::move(out[at++])] += c;
                      m = std::move(next);
                  });
-    each_cell_of(
-        st.lst_val_col, col, st.lst, [&](std::size_t, ListItems& items) {
-            dstd::Vector<dstd::String> out = retext(items, second, false);
-            for (std::size_t k = 0; k < items.size(); ++k)
-                items[k].second = std::move(out[k]);
-        });
+    each_cell_of(st.lst_val_col, col, st.lst,
+                 [&](std::size_t, ListItems& items) {
+                     if (!retext(items, second, false)) return;
+                     for (std::size_t k = 0; k < items.size(); ++k)
+                         items[k].second = std::move(out[k]);
+                 });
+    if (refused) return *refused;
     for (std::size_t slot = 0; slot < st.n_arg; ++slot)
         for (const int ri : st.arg_slot_reprs[slot]) {
             if (st.arg_val_col[static_cast<std::size_t>(ri)] != col) continue;
@@ -2876,7 +3047,10 @@ dstd::Result<void> raw_to(AggState& st, std::size_t vc, RawForm to) {
                 dstd::String& v = st.arg_repr[g * st.n_arg_repr +
                                               static_cast<std::size_t>(ri)];
                 const dstd::StringView one[1] = {v};
-                v = std::move(raw_retext(from, to, one, false).front());
+                if (!retext(dstd::Span<const dstd::StringView>(one), whole,
+                            false))
+                    return *refused;
+                v = std::move(out.front());
             }
         }
     return {};
@@ -2892,23 +3066,45 @@ bool field_reads(const AggState& st, std::size_t vc) {
     return false;
 }
 
-// `st` and the batch column `c` of value column `vc` in the form they meet
-// in: the state's texts change in place, and the column is returned, invalid
-// when it does not change.
-dstd::Result<Series> raw_to_batch(AggState& st, std::size_t vc,
-                                  const Series& c) {
+// `c` as a FLAT column of type `t`.
+dstd::Result<Series> flat_cast(const Series& c, TypeId t) {
+    DFTRACER_UTILS_TRY(const Series cast, try_cast(c, t));
+    if (cast.valid()) {
+        DFTRACER_UTILS_TRY(Series flat, try_materialize(*cast.handle()));
+        if (flat.valid()) return flat;
+    }
+    return common::make_error<"group_by: a {} column cannot be cast to {}">(
+        common::ErrorCode::InvalidArgument, type_name(c.type()), type_name(t));
+}
+
+// A batch column in the form that a state has after it met the batch, or none
+// when the column can stay. Each function that gives one makes it before it
+// changes the state, and sets `is_changed` once the state did change.
+using MetColumn = dstd::Optional<Series>;
+
+// Value column `vc` of `st` in a form that holds the values of `c` too: the
+// state's texts change in place.
+dstd::Result<MetColumn> raw_to_batch(AggState& st, std::size_t vc,
+                                     const Series& c, bool& is_changed) {
     const RawForm bf = raw_form_of(c);
     const RawForm w = raw_meet(st.raw_form[vc], bf);
-    if (w == st.raw_form[vc] && w == bf) return Series{};
+    MetColumn met;
+    if (w == st.raw_form[vc] && w == bf) return met;
     if (raw_int(w) && raw_int(bf)) {
+        is_changed = true;
         st.raw_form[vc] = w;
-        return Series{};
+        return met;
     }
     if (w == RawForm::Other || (w == RawForm::Json && field_reads(st, vc)))
-        return Series{};
-    if (dstd::Result<void> r = raw_to(st, vc, w); !r) return r.error();
-    if (w == bf) return Series{};
-    return w == RawForm::Float ? c.cast(TypeId::Float64) : to_json_series(c);
+        return met;
+    if (w != bf) {
+        DFTRACER_UTILS_TRY(met, w == RawForm::Float
+                                    ? flat_cast(c, TypeId::Float64)
+                                    : to_json_series(c));
+    }
+    is_changed = true;
+    DFTRACER_UTILS_TRY_VOID(raw_to(st, vc, w));
+    return met;
 }
 
 // Whether field fj of `s` holds integers; a seeded field keeps no type, only
@@ -2929,11 +3125,6 @@ bool int_only_field(const AggState& s, std::size_t fj) {
            s.field_is_str[fj] == 0 && int_field(s, fj);
 }
 
-dstd::Result<void> int_field_to_f64(AggState& s, std::size_t fj) {
-    field_to_f64(s, fj);
-    return {};
-}
-
 // One key or one field, under one interface for the steps that bring the
 // integer values of either to one domain.
 template <auto DomainOf, auto HoldsInt, auto Blank, auto TopBit, auto ToInt,
@@ -2947,40 +3138,49 @@ struct IntSlot {
     bool holds_int(const AggState& s) const { return HoldsInt(s, at); }
     bool blank(const AggState& s) const { return Blank(s, at); }
     bool top_bit(const AggState& s) const { return TopBit(s, at); }
-    void to_int(AggState& s, FieldStatDomain d) const { ToInt(s, at, d); }
+    dstd::Result<void> to_int(AggState& s, FieldStatDomain d) const {
+        return ToInt(s, at, d);
+    }
     dstd::Result<void> to_f64(AggState& s) const { return ToF64(s, at); }
 };
 
 using KeySlot = IntSlot<&AggState::key_domain, int_key, key_blank, key_top_bit,
                         key_to_int, key_to_f64>;
 using FieldSlot = IntSlot<&AggState::field_domain, int_only_field, field_blank,
-                          field_top_bit, field_to_int, int_field_to_f64>;
+                          field_top_bit, field_to_int, field_to_f64>;
 
-// The domain the integers of `slot` of `st` and of batch column `c` meet in.
-// `st` changes to it when it is an integer one.
+// `slot` of `st` and batch column `c`, which both hold integers, in the
+// integer domain they meet in, `c` in `met` when it changes; false, with no
+// change, when only floats hold both.
 template <class Slot>
-FieldStatDomain meet_batch_ints(AggState& st, Slot slot, const Series& c) {
+dstd::Result<bool> meet_batch_ints(AggState& st, Slot slot, const Series& c,
+                                   MetColumn& met, bool& is_changed) {
     const bool s_top = slot.top_bit(st);
     const bool c_top = int_top_bit(c);
     const FieldStatDomain own = slot.domain(st);
     const FieldStatDomain d = own == FieldStatDomain::I64
                                   ? int_meet(s_top, c_top)
                                   : int_meet(c_top, s_top);
-    if (d != FieldStatDomain::F64 && d != own) slot.to_int(st, d);
-    return d;
+    if (d == FieldStatDomain::F64) return false;
+    if (d != col_domain(c.type())) {
+        DFTRACER_UTILS_TRY(met, flat_cast(c, int_of(d)));
+    }
+    if (d != own) DFTRACER_UTILS_TRY_VOID(slot.to_int(st, d));
+    is_changed = true;
+    return true;
 }
 
 // `a` and `b`, which both hold integers in `slot`, in the integer domain they
 // meet in; false, with no change, when only floats hold both.
 template <class Slot>
-bool meet_pair_ints(AggState& a, AggState& b, Slot slot) {
+dstd::Result<bool> meet_pair_ints(AggState& a, AggState& b, Slot slot) {
     AggState& i = slot.domain(a) == FieldStatDomain::I64 ? a : b;
     AggState& u = &i == &a ? b : a;
     const bool negative = slot.top_bit(i);
     const FieldStatDomain d = int_meet(negative, slot.top_bit(u));
     if (d == FieldStatDomain::F64) return false;
-    if (slot.domain(a) != d) slot.to_int(a, d);
-    if (slot.domain(b) != d) slot.to_int(b, d);
+    for (AggState* const st : {&a, &b})
+        if (slot.domain(*st) != d) DFTRACER_UTILS_TRY_VOID(slot.to_int(*st, d));
     return true;
 }
 
@@ -3013,10 +3213,8 @@ dstd::Result<void> meet_part_ints(dstd::Span<AggState* const> parts,
     for (AggState* p : parts) {
         if (!slot.holds_int(*p) || slot.blank(*p) || slot.domain(*p) == d)
             continue;
-        if (d != FieldStatDomain::F64)
-            slot.to_int(*p, d);
-        else if (dstd::Result<void> r = slot.to_f64(*p); !r)
-            return r;
+        DFTRACER_UTILS_TRY_VOID(d != FieldStatDomain::F64 ? slot.to_int(*p, d)
+                                                          : slot.to_f64(*p));
     }
     return {};
 }
@@ -3266,62 +3464,125 @@ bool same_field_unit(const AggState& st, std::size_t fj, const Series& c) {
            t.timezone() == st.field_timezone[fj];
 }
 
+bool all_null(const Series& c) {
+    return c.length() == 0 || c.null_count() == c.length();
+}
+
+// Key k of `st` in a form that holds the values of `c` too.
+dstd::Result<MetColumn> key_to_batch(AggState& st, std::size_t k,
+                                     const Series& c, bool& is_changed) {
+    const TypeId t = c.type();
+    MetColumn met;
+    if (key_blank(st, k)) {
+        DFTRACER_UTILS_TRY_VOID(reform_blank_key(st, k, c.data_type()));
+        is_changed = true;
+        return met;
+    }
+    const Widen w = key_widen(st, k, t, c.is_json());
+    bool is_one = w == Widen::None;
+    if (w == Widen::Float && int_type(st.key_type[k]) && int_type(t)) {
+        DFTRACER_UTILS_TRY(is_one,
+                           meet_batch_ints(st, KeySlot{k}, c, met, is_changed));
+    }
+    if (is_one) {
+        is_changed = true;
+        widen_int_key(st, k, t);
+        return met;
+    }
+    if (w == Widen::Json) {
+        DFTRACER_UTILS_TRY(met, to_json_series(c));
+    } else if (w == Widen::Float && col_domain(t) != FieldStatDomain::F64) {
+        DFTRACER_UTILS_TRY(met, flat_cast(c, TypeId::Float64));
+    }
+    DFTRACER_UTILS_TRY_VOID(widen_key(st, k, w, t));
+    is_changed = true;
+    return met;
+}
+
+// The same for field fj of `st`.
+dstd::Result<MetColumn> field_to_batch(AggState& st, std::size_t fj,
+                                       const Series& c, bool& is_changed) {
+    const TypeId t = c.type();
+    MetColumn met;
+    if (field_blank(st, fj)) {
+        is_changed = true;
+        DFTRACER_UTILS_TRY_VOID(st.settle_light());
+        set_field_form(st, fj, c.data_type());
+        DFTRACER_UTILS_TRY_VOID(string_field_ops(st, fj));
+        return met;
+    }
+    if (bool_field_meets(st, fj, t)) is_changed = true;
+    if (t == TypeId::Bool && number_type(st.field_type[fj]) &&
+        st.field_domain[fj] == FieldStatDomain::F64) {
+        DFTRACER_UTILS_TRY(met, flat_cast(c, TypeId::Float64));
+        DFTRACER_UTILS_TRY_VOID(field_to_f64(st, fj));
+        is_changed = true;
+        return met;
+    }
+    const Widen w = json_field(st, fj) ? Widen::Clash : field_widen(st, fj, t);
+    if (w == Widen::Clash ||
+        (w == Widen::None && c.is_json() != json_field(st, fj))) {
+        // A seeded state keeps no type, only the domain its values took.
+        const TypeId held = st.field_type[fj];
+        if (!text_field_ops(st, fj) || !has_json_text(t) ||
+            (held != TypeId::Unknown && !has_json_text(held)))
+            return field_clash(st, fj).error();
+        if (!c.is_json()) {
+            DFTRACER_UTILS_TRY(met, to_json_series(c));
+        }
+        is_changed = true;
+        DFTRACER_UTILS_TRY_VOID(field_to_json(st, fj));
+        return met;
+    }
+    if (w == Widen::None) return met;
+    if (int_type(st.field_type[fj]) && int_type(t)) {
+        DFTRACER_UTILS_TRY(
+            const bool is_one,
+            meet_batch_ints(st, FieldSlot{fj}, c, met, is_changed));
+        if (is_one) return met;
+    }
+    if (col_domain(t) != FieldStatDomain::F64) {
+        DFTRACER_UTILS_TRY(met, flat_cast(c, TypeId::Float64));
+    }
+    DFTRACER_UTILS_TRY_VOID(field_to_f64(st, fj));
+    is_changed = true;
+    return met;
+}
+
 // `st` widened to take this batch, and the batch columns that must change
 // form to match it in `own`, pointed at by `wide_keys` and `wide_values`
 // (left empty when none does). A side that holds no value takes the other's
-// form.
+// form. An error leaves `st` as it was, or failed.
 dstd::Result<void> widen_to_batch(AggState& st,
                                   dstd::Span<const Series* const> keys,
                                   dstd::Span<const Series* const> values,
                                   dstd::Vector<Series>& own,
                                   dstd::Vector<const Series*>& wide_keys,
                                   dstd::Vector<const Series*>& wide_values) {
+    bool is_changed = false;
+    // Puts the column of `met` in its place. An error fails a changed state.
     const auto put = [&](dstd::Vector<const Series*>& wide,
                          dstd::Span<const Series* const> from, std::size_t at,
-                         Series s) {
-        if (own.empty()) own.reserve(keys.size() + values.size());
+                         dstd::Result<MetColumn> met) -> dstd::Result<void> {
+        if (!met) {
+            if (is_changed) st.fail(met.error());
+            return met.error();
+        }
+        if (!*met) return {};
+        // A value column can change for each field and then for its texts.
+        if (own.empty()) own.reserve(keys.size() + st.nf + st.raw_form.size());
         if (wide.empty()) wide.assign(from.begin(), from.end());
-        if (s.encoding() != Encoding::Flat) s = s.materialize();
-        own.push_back(std::move(s));
+        own.push_back(*std::move(*met));
         wide[at] = &own.back();
-    };
-    const auto blank = [](const Series& c) {
-        return c.length() == 0 || c.null_count() == c.length();
+        return {};
     };
     for (std::size_t k = 0; k < st.nkeys && k < keys.size(); ++k) {
         const Series& c = *keys[k];
-        const TypeId t = c.type();
-        if (same_key_form(st, k, c.data_type()) || t == TypeId::Unknown ||
-            blank(c))
+        if (same_key_form(st, k, c.data_type()) ||
+            c.type() == TypeId::Unknown || all_null(c))
             continue;
-        if (key_blank(st, k)) {
-            size_key_forms(st);
-            if (dstd::Result<void> r = set_key_form(st, k, c.data_type()); !r)
-                return r;
-            reform_blank_key(st, k);
-            continue;
-        }
-        Widen w = key_widen(st, k, t, c.is_json());
-        if (w == Widen::Float && int_type(st.key_type[k]) && int_type(t)) {
-            const FieldStatDomain d = meet_batch_ints(st, KeySlot{k}, c);
-            if (d != FieldStatDomain::F64) {
-                widen_int_key(st, k, t);
-                if (d != col_domain(t))
-                    put(wide_keys, keys, k, c.cast(int_of(d)));
-                continue;
-            }
-        }
-        if (w == Widen::None) {
-            widen_int_key(st, k, t);
-            continue;
-        }
-        if (dstd::Result<void> r = widen_key(st, k, w, t); !r) return r;
-        if (json_key(st, k)) {
-            dstd::Result<Series> text = to_json_series(c);
-            if (!text) return text.error();
-            put(wide_keys, keys, k, std::move(*text));
-        } else if (col_domain(t) != FieldStatDomain::F64)
-            put(wide_keys, keys, k, c.cast(TypeId::Float64));
+        DFTRACER_UTILS_TRY_VOID(
+            put(wide_keys, keys, k, key_to_batch(st, k, c, is_changed)));
     }
     for (std::size_t fj = 0; fj < st.nf; ++fj) {
         const auto vc = static_cast<std::size_t>(st.field_vc[fj]);
@@ -3331,58 +3592,18 @@ dstd::Result<void> widen_to_batch(AggState& st,
         if ((t == st.field_type[fj] && c.is_json() == json_field(st, fj) &&
              same_field_unit(st, fj, c)) ||
             t == TypeId::Unknown || fj >= st.field_is_str.size() ||
-            fj >= st.field_domain.size() || blank(c))
+            fj >= st.field_domain.size() || all_null(c))
             continue;
-        if (field_blank(st, fj)) {
-            st.settle_light();
-            set_field_form(st, fj, c.data_type());
-            if (dstd::Result<void> r = string_field_ops(st, fj); !r) return r;
-            continue;
-        }
-        bool_field_meets(st, fj, t);
-        if (t == TypeId::Bool && number_type(st.field_type[fj]) &&
-            st.field_domain[fj] == FieldStatDomain::F64) {
-            field_to_f64(st, fj);
-            put(wide_values, values, vc, c.cast(TypeId::Float64));
-            continue;
-        }
-        const Widen w =
-            json_field(st, fj) ? Widen::Clash : field_widen(st, fj, t);
-        if (w == Widen::Clash ||
-            (w == Widen::None && c.is_json() != json_field(st, fj))) {
-            // A seeded state keeps no type, only the domain its values took.
-            const TypeId held = st.field_type[fj];
-            if (!text_field_ops(st, fj) || !has_json_text(t) ||
-                (held != TypeId::Unknown && !has_json_text(held)))
-                return field_clash(st, fj);
-            field_to_json(st, fj);
-            if (c.is_json()) continue;
-            dstd::Result<Series> text = to_json_series(c);
-            if (!text) return text.error();
-            put(wide_values, values, vc, std::move(*text));
-            continue;
-        }
-        if (w == Widen::None) continue;
-        if (int_type(st.field_type[fj]) && int_type(t)) {
-            const FieldStatDomain d = meet_batch_ints(st, FieldSlot{fj}, c);
-            if (d != FieldStatDomain::F64) {
-                if (d != col_domain(t))
-                    put(wide_values, values, vc, c.cast(int_of(d)));
-                continue;
-            }
-        }
-        field_to_f64(st, fj);
-        if (col_domain(t) != FieldStatDomain::F64)
-            put(wide_values, values, vc, c.cast(TypeId::Float64));
+        DFTRACER_UTILS_TRY_VOID(put(wide_values, values, vc,
+                                    field_to_batch(st, fj, c, is_changed)));
     }
     for (std::size_t vc = 0; vc < st.raw_form.size() && vc < values.size();
          ++vc) {
         if (st.raw_form[vc] == RawForm::None || values[vc] == nullptr) continue;
         const Series& c = wide_values.empty() ? *values[vc] : *wide_values[vc];
-        if (c.type() == TypeId::Unknown || blank(c)) continue;
-        dstd::Result<Series> wide = raw_to_batch(st, vc, c);
-        if (!wide) return wide.error();
-        if (wide->valid()) put(wide_values, values, vc, std::move(*wide));
+        if (c.type() == TypeId::Unknown || all_null(c)) continue;
+        DFTRACER_UTILS_TRY_VOID(
+            put(wide_values, values, vc, raw_to_batch(st, vc, c, is_changed)));
     }
     return {};
 }
@@ -3393,18 +3614,16 @@ dstd::Result<void> widen_to_batch(AggState& st,
 dstd::Result<void> widen_pair(AggState& a, AggState& b) {
     for (std::size_t k = 0; k < std::min(a.nkeys, b.nkeys); ++k) {
         if (seeded_key_differs(a, b, k)) {
-            key_to_text(a, k);
-            key_to_text(b, k);
+            DFTRACER_UTILS_TRY_VOID(key_to_text(a, k));
+            DFTRACER_UTILS_TRY_VOID(key_to_text(b, k));
             continue;
         }
         if (same_key_form(a, k, key_unit(b, k))) continue;
         const bool a_blank = key_blank(a, k);
         const bool b_blank = key_blank(b, k);
         if (a_blank || b_blank) {
-            if (b_blank)
-                take_key_form(b, a, k);
-            else
-                take_key_form(a, b, k);
+            DFTRACER_UTILS_TRY_VOID(b_blank ? take_key_form(b, a, k)
+                                            : take_key_form(a, b, k));
             continue;
         }
         if (!key_typed(a, k) || !key_typed(b, k)) continue;
@@ -3417,9 +3636,11 @@ dstd::Result<void> widen_pair(AggState& a, AggState& b) {
             if (dstd::Result<void> r = key_to_json(b, k); !r) return r;
             continue;
         }
-        if ((wa != Widen::Float && wb != Widen::Float) ||
-            (int_type(a.key_type[k]) && int_type(b.key_type[k]) &&
-             meet_pair_ints(a, b, KeySlot{k}))) {
+        bool is_one = wa != Widen::Float && wb != Widen::Float;
+        if (!is_one && int_type(a.key_type[k]) && int_type(b.key_type[k])) {
+            DFTRACER_UTILS_TRY(is_one, meet_pair_ints(a, b, KeySlot{k}));
+        }
+        if (is_one) {
             widen_int_key(a, k, b.key_type[k]);
             widen_int_key(b, k, a.key_type[k]);
             continue;
@@ -3452,8 +3673,8 @@ dstd::Result<void> widen_pair(AggState& a, AggState& b) {
                 if (!text_field_ops(a, fj) || !has_json_text(at) ||
                     !has_json_text(bt))
                     return field_clash(wa == Widen::Clash ? a : b, fj);
-                field_to_json(a, fj);
-                field_to_json(b, fj);
+                DFTRACER_UTILS_TRY_VOID(field_to_json(a, fj));
+                DFTRACER_UTILS_TRY_VOID(field_to_json(b, fj));
                 continue;
             }
             if (wa != Widen::Float && wb != Widen::Float) continue;
@@ -3461,11 +3682,13 @@ dstd::Result<void> widen_pair(AggState& a, AggState& b) {
                    a.field_domain[fj] == b.field_domain[fj]) {
             continue;
         }
-        if (int_field(a, fj) && int_field(b, fj) &&
-            meet_pair_ints(a, b, FieldSlot{fj}))
-            continue;
-        field_to_f64(a, fj);
-        field_to_f64(b, fj);
+        if (int_field(a, fj) && int_field(b, fj)) {
+            DFTRACER_UTILS_TRY(const bool is_one,
+                               meet_pair_ints(a, b, FieldSlot{fj}));
+            if (is_one) continue;
+        }
+        DFTRACER_UTILS_TRY_VOID(field_to_f64(a, fj));
+        DFTRACER_UTILS_TRY_VOID(field_to_f64(b, fj));
     }
     for (std::size_t vc = 0;
          vc < std::min(a.raw_form.size(), b.raw_form.size()); ++vc) {
@@ -3523,7 +3746,8 @@ dstd::Result<void> meet_json(dstd::Span<AggState* const> parts) {
         }
         if (!json || apart) continue;
         for (AggState* p : parts)
-            if (!field_blank(*p, fj)) field_to_json(*p, fj);
+            if (!field_blank(*p, fj))
+                DFTRACER_UTILS_TRY_VOID(field_to_json(*p, fj));
         for (AggState* p : parts)
             if (field_blank(*p, fj))
                 if (dstd::Result<void> r = take_field_form(*p, *first, fj); !r)
@@ -3627,11 +3851,7 @@ bool any_nan(const double* cells, std::int64_t n, IsNull is_null) {
     return false;
 }
 
-std::uint32_t series_held(const Series& c) {
-    const auto flat_as = [&](TypeId t) {
-        Series s = c.type() == t ? c.share() : c.cast(t);
-        return s.encoding() == Encoding::Flat ? std::move(s) : s.materialize();
-    };
+dstd::Result<std::uint32_t> series_held(const Series& c) {
     const auto is_null = [&](std::int64_t i) { return c.is_null(i); };
     const bool is_wide = byte_width(c.type()).value_or(0) == 8;
     switch (raw_form_of(c)) {
@@ -3642,13 +3862,14 @@ std::uint32_t series_held(const Series& c) {
                                                               : HeldI64) |
                 (raw_form_of(c) == RawForm::IntNeg ? HeldNegative : 0u);
             if (!is_wide) return own;
-            const Series words = flat_as(TypeId::Int64);
+            DFTRACER_UTILS_TRY(const Series words, flat_cast(c, TypeId::Int64));
             return any_inexact(words.data<std::int64_t>(), c.length(), is_null)
                        ? own | HeldInexact
                        : own;
         }
         case RawForm::IntBig: {
-            const Series words = flat_as(TypeId::Uint64);
+            DFTRACER_UTILS_TRY(const Series words,
+                               flat_cast(c, TypeId::Uint64));
             return HeldU64 | HeldPastI64 |
                    (any_inexact(words.data<std::uint64_t>(), c.length(),
                                 is_null)
@@ -3657,7 +3878,8 @@ std::uint32_t series_held(const Series& c) {
         }
         case RawForm::Float:
         case RawForm::Float32: {
-            const Series cells = flat_as(TypeId::Float64);
+            DFTRACER_UTILS_TRY(const Series cells,
+                               flat_cast(c, TypeId::Float64));
             return any_nan(cells.data<double>(), c.length(), is_null)
                        ? HeldReal | HeldNaN
                        : HeldReal;
@@ -3914,8 +4136,11 @@ void PartForms::add(const AggState& st) {
     }
 }
 
-void PartForms::add(std::size_t k, const Series& c) {
-    if (c.null_count() < c.length()) put_key(k, series_held(c));
+dstd::Result<void> PartForms::add(std::size_t k, const Series& c) {
+    if (c.null_count() == c.length()) return {};
+    DFTRACER_UTILS_TRY(const Held held, series_held(c));
+    put_key(k, held);
+    return {};
 }
 
 void PartForms::add(const PartForms& other) {
@@ -4062,7 +4287,12 @@ dstd::Result<void> PartForms::each_form(const AggState& st, OnKey&& on_key,
 }
 
 dstd::Result<void> PartForms::meet(AggState& st) const {
+    DFTRACER_UTILS_TRY_VOID(agg_check(st));
     st.changed();
+    return st.ended(change(st));
+}
+
+dstd::Result<void> PartForms::change(AggState& st) const {
     dstd::Result<void> done = each_form(
         st,
         [&](std::size_t k, Reform how,
@@ -4071,16 +4301,12 @@ dstd::Result<void> PartForms::meet(AggState& st) const {
                 case Reform::None:
                     break;
                 case Reform::Blank:
-                    size_key_forms(st);
-                    if (auto set = set_key_form(st, k, to); !set) return set;
-                    reform_blank_key(st, k);
-                    break;
+                    return reform_blank_key(st, k, to);
                 case Reform::Label:
                     st.key_type[k] = to.id;
                     break;
                 case Reform::Int:
-                    key_to_int(st, k, col_domain(to.id));
-                    break;
+                    return key_to_int(st, k, col_domain(to.id));
                 case Reform::Float:
                     return key_to_f64(st, k);
                 case Reform::Json:
@@ -4094,22 +4320,21 @@ dstd::Result<void> PartForms::meet(AggState& st) const {
                 case Reform::None:
                     break;
                 case Reform::Blank:
-                    st.settle_light();
+                    DFTRACER_UTILS_TRY_VOID(st.settle_light());
                     set_field_form(st, fj, to);
                     return string_field_ops(st, fj);
                 case Reform::Label:
                     st.field_type[fj] = to.id;
                     break;
                 case Reform::Int:
-                    field_to_int(st, fj, col_domain(to.id));
+                    DFTRACER_UTILS_TRY_VOID(
+                        field_to_int(st, fj, col_domain(to.id)));
                     st.field_type[fj] = to.id;
                     break;
                 case Reform::Float:
-                    field_to_f64(st, fj);
-                    break;
+                    return field_to_f64(st, fj);
                 case Reform::Json:
-                    field_to_json(st, fj);
-                    break;
+                    return field_to_json(st, fj);
             }
             return {};
         },
@@ -4220,7 +4445,7 @@ class ReadColumns {
 };
 
 dstd::Result<Series> flat_copy(const Series& c) {
-    Series flat = c.materialize();
+    DFTRACER_UTILS_TRY(Series flat, try_materialize(*c.handle()));
     if (flat.valid()) return flat;
     return common::make_error<"group_by: a {} column cannot be made flat">(
         common::ErrorCode::InvalidArgument, type_name(c.type()));
@@ -4472,6 +4697,14 @@ bool dyn_settles(dstd::Span<const AggState* const> live) {
     return false;
 }
 
+// Folds rows [begin, end) of columns that it reads in place.
+dstd::Result<void> fold_flat_rows(AggState& st,
+                                  dstd::Span<const Series* const> keys,
+                                  dstd::Span<const Series* const> values,
+                                  dstd::Span<const Series* const> exact,
+                                  dstd::Span<const AggDynInput> dyn_in,
+                                  std::int64_t begin, std::int64_t end);
+
 }  // namespace
 
 std::size_t agg_rewrite_bytes(dstd::Span<const AggState* const> parts) {
@@ -4556,6 +4789,8 @@ dstd::Result<void> agg_accumulate(AggState& st,
                                   dstd::Span<const Series* const> values,
                                   dstd::Span<const AggDynInput> dyn_in,
                                   std::int64_t begin, std::int64_t end) {
+    const memory::detail::GrantedScope granted;
+    DFTRACER_UTILS_TRY_VOID(agg_check(st));
     st.changed();
     if (!st.init_error.empty())
         return common::make_error(common::ErrorCode::InvalidArgument,
@@ -4573,8 +4808,11 @@ dstd::Result<void> agg_accumulate(AggState& st,
                                values[i]->type())) {
             // A cast keeps a dictionary a dictionary, but the fold reads a
             // Float64 value column as its rows' doubles.
-            Series cast = values[i]->cast(TypeId::Float64);
-            if (cast.encoding() != Encoding::Flat) cast = cast.materialize();
+            DFTRACER_UTILS_TRY(Series cast,
+                               try_cast(*values[i], TypeId::Float64));
+            if (cast.encoding() != Encoding::Flat) {
+                DFTRACER_UTILS_TRY(cast, try_materialize(*cast.handle()));
+            }
             flat_values.put(i, std::move(cast));
         } else if (!read_in_place(*values[i]->handle())) {
             dstd::Result<Series> flat = flat_copy(*values[i]);
@@ -4612,15 +4850,25 @@ dstd::Result<void> agg_accumulate(AggState& st,
     dstd::Vector<Series> widened;
     dstd::Vector<const Series*> wide_keys;
     dstd::Vector<const Series*> wide_values;
-    if (st.inited) {
-        dstd::Result<void> wide =
-            widen_to_batch(st, keys, values, widened, wide_keys, wide_values);
-        if (!wide) return wide;
-    }
-    if (begin != end)
-        if (dstd::Result<void> r = meet_units(st, keys, values); !r) return r;
+    if (st.inited)
+        DFTRACER_UTILS_TRY_VOID(
+            widen_to_batch(st, keys, values, widened, wide_keys, wide_values));
     if (!wide_keys.empty()) keys = wide_keys;
     if (!wide_values.empty()) values = wide_values;
+    return st.ended(
+        fold_flat_rows(st, keys, values, exact, dyn_in, begin, end));
+}
+
+namespace {
+
+dstd::Result<void> fold_flat_rows(AggState& st,
+                                  dstd::Span<const Series* const> keys,
+                                  dstd::Span<const Series* const> values,
+                                  dstd::Span<const Series* const> exact,
+                                  dstd::Span<const AggDynInput> dyn_in,
+                                  std::int64_t begin, std::int64_t end) {
+    if (begin != end)
+        if (dstd::Result<void> r = meet_units(st, keys, exact); !r) return r;
     dstd::String sketch_bytes;
     if (st.has_dyn) {
         // Resolve every dyn input once, before the row loop.
@@ -4646,7 +4894,7 @@ dstd::Result<void> agg_accumulate(AggState& st,
             st.dyn_light_on = true;
             st.dyn_light.clear();
         } else if (!light && st.dyn_light_on) {
-            st.dyn_settle();
+            DFTRACER_UTILS_TRY_VOID(st.dyn_settle());
         }
     }
     if (!st.inited) {
@@ -4731,15 +4979,12 @@ dstd::Result<void> agg_accumulate(AggState& st,
     for (std::size_t slot = 0; slot < st.n_bw; ++slot) {
         const Series& c = *exact[static_cast<std::size_t>(st.bw_col[slot])];
         if (c.null_count() == c.length()) continue;
-        if (!bw_supported(c.type())) {
-            st.udaf_note(bw_refusal(st.bw_op[slot]));
-            continue;
-        }
+        if (!bw_supported(c.type())) return bw_refusal(st.bw_op[slot]);
         std::uint8_t sign = 0;
         if (int_top_bit(c))
             sign =
                 col_domain(c.type()) == FieldStatDomain::U64 ? BW_BIG : BW_NEG;
-        bw_meet(st, slot, c.type(), sign);
+        DFTRACER_UTILS_TRY_VOID(bw_meet(st, slot, c.type(), sign));
     }
     // A zero-key state (the whole batch is one group) has no key column to read
     // the row count from, so fall back to a value column; a caller with neither
@@ -4749,7 +4994,7 @@ dstd::Result<void> agg_accumulate(AggState& st,
               : !values.empty() ? values[0]->length()
                                 : 0;
     const std::int64_t clen = end - begin;
-    agg_open_global_group(st);
+    DFTRACER_UTILS_TRY_VOID(agg_open_global_group(st));
     // Each set slot's values, and a List column's elements, flattened once
     // per batch when a dictionary, selection or constant layer holds them.
     dstd::Vector<Series> set_own;
@@ -4770,14 +5015,15 @@ dstd::Result<void> agg_accumulate(AggState& st,
             const bool list = set_is_list(vc->type());
             // A list row reads its own offsets, so the list itself is flat.
             if (list ? !vc->is_flat() : !leaves_flat(*vc->handle())) {
-                set_own[slot] = vc->materialize();
+                DFTRACER_UTILS_TRY(set_own[slot], flat_copy(*vc));
                 vc = &set_own[slot];
             }
             set_vals[slot] = vc;
             if (!list) continue;
             set_elems[slot] = vc->child(0);
-            if (!leaves_flat(*set_elems[slot].handle()))
-                set_elems[slot] = set_elems[slot].materialize();
+            if (!leaves_flat(*set_elems[slot].handle())) {
+                DFTRACER_UTILS_TRY(set_elems[slot], flat_copy(set_elems[slot]));
+            }
         }
         for (std::size_t s = 0; s < st.specs.size(); ++s) {
             if (st.spec_set[s] < 0 || !set_typed(st.specs[s])) continue;
@@ -4793,10 +5039,11 @@ dstd::Result<void> agg_accumulate(AggState& st,
     // positional / collection state. Every buffer is resolved once and the
     // row loop is loads and adds; the generic loop below makes a C ABI call
     // per cell.
-    if (accumulate_plain(st, keys, values, begin, end))
-        return dstd::Result<void>();
+    DFTRACER_UTILS_TRY(const bool is_done,
+                       accumulate_plain(st, keys, values, begin, end));
+    if (is_done) return {};
     if (!st.only_counts()) {
-        st.settle_light();
+        DFTRACER_UTILS_TRY_VOID(st.settle_light());
     } else if (st.ngroups() == 0 && !st.light_on) {
         st.light_on = true;
         st.init_light();
@@ -4820,10 +5067,15 @@ dstd::Result<void> agg_accumulate(AggState& st,
                 values[static_cast<std::size_t>(st.field_vc[fj])];
             dstd::Vector<double>& vals =
                 chunk_vals[static_cast<std::size_t>(sk)];
+            DFTRACER_UTILS_TRY_VOID(
+                dstd::try_reserve(vals, static_cast<std::size_t>(clen)));
             vals.resize(static_cast<std::size_t>(clen));
             for (std::int64_t r = 0; r < clen; ++r)
                 vals[static_cast<std::size_t>(r)] =
                     read_as_double(*vc, begin + r, st.field_domain[fj]);
+            DFTRACER_UTILS_TRY_VOID(
+                dstd::try_reserve(chunk_keys[static_cast<std::size_t>(sk)],
+                                  static_cast<std::size_t>(clen)));
             chunk_keys[static_cast<std::size_t>(sk)].resize(
                 static_cast<std::size_t>(clen));
             sketch_bucket_keys(vals.data(), clen, lg,
@@ -4843,7 +5095,8 @@ dstd::Result<void> agg_accumulate(AggState& st,
 
     const bool any_order = st.row_ids || st.rows_back;
     for (std::int64_t i = begin; i < end; ++i) {
-        std::int64_t g = st.group_of(keys, i);
+        const std::int64_t g = st.group_of(keys, i);
+        if (g < 0) return st.group_refused();
         const std::int64_t row = st.row_of(i);
         if (static_cast<std::size_t>(g) == st.group_first_row.size())
             st.group_first_row.push_back(row);
@@ -4938,15 +5191,11 @@ dstd::Result<void> agg_accumulate(AggState& st,
                 const Series* vc =
                     exact[static_cast<std::size_t>(st.apos_col[slot])];
                 if (vc->is_null(i)) continue;
-                if (!apos_supported(vc->type())) {
-                    st.udaf_note(
-                        common::make_error<
-                            "arg_max/arg_min: the column must be a number, a "
-                            "bool or a temporal type">(
-                            common::ErrorCode::InvalidArgument)
-                            .error());
-                    continue;
-                }
+                if (!apos_supported(vc->type()))
+                    return common::make_error<
+                        "arg_max/arg_min: the column must be a number, a bool "
+                        "or a temporal type">(
+                        common::ErrorCode::InvalidArgument);
                 const FieldStatDomain d = col_domain(vc->type());
                 const std::uint64_t bits = read_bits(*vc, i, d);
                 const auto dom =
@@ -5188,7 +5437,9 @@ dstd::Result<void> agg_accumulate(AggState& st,
     if (st.has_udaf && clen > 0) {
         // The UDAFs take the batch at once, with the group of each row. Every
         // group exists by now, so this only looks them up.
-        dstd::Vector<std::int64_t> udaf_gids(static_cast<std::size_t>(clen));
+        DFTRACER_UTILS_TRY(
+            Scratch<std::int64_t> udaf_gids,
+            Scratch<std::int64_t>::try_make(static_cast<std::size_t>(clen)));
         for (std::int64_t i = begin; i < end; ++i)
             udaf_gids[static_cast<std::size_t>(i - begin)] =
                 st.group_of(keys, i);
@@ -5202,6 +5453,8 @@ dstd::Result<void> agg_accumulate(AggState& st,
             "hold">(common::ErrorCode::InvalidArgument, separator_group);
     return dstd::Result<void>();
 }
+
+}  // namespace
 
 dstd::Result<void> agg_accumulate(AggState& st, const Series& key,
                                   dstd::Span<const Series* const> values,
@@ -5263,10 +5516,12 @@ bool agg_needs_row_order(AggOp op) {
     }
 }
 
-void agg_merge(AggState& into, const AggState& other) {
-    dstd::Vector<std::int64_t> order(static_cast<std::size_t>(other.ngroups()));
-    std::iota(order.begin(), order.end(), 0);
-    agg_merge(into, other, order);
+dstd::Result<void> agg_merge(AggState& into, const AggState& other) {
+    const memory::detail::GrantedScope granted;
+    DFTRACER_UTILS_TRY_VOID(agg_check(into));
+    DFTRACER_UTILS_TRY_VOID(agg_check(other));
+    DFTRACER_UTILS_TRY(const Scratch<std::int64_t> order, groups_of(other));
+    return agg_merge(into, other, order);
 }
 
 namespace {
@@ -5301,75 +5556,23 @@ dstd::Result<void> check_field_types(const AggState& into,
     return {};
 }
 
-// The merge of `other` into `into`, `other` already in `into`'s forms when
-// `widened`.
-void merge_from(AggState& into, const AggState& other,
-                dstd::Span<const std::int64_t> order, bool widened) {
-    into.changed();
-    if (!widened)
-        into.float_bound = std::min(std::numeric_limits<double>::max(),
-                                    into.float_bound + other.float_bound);
-    // Two states of one light layout merge as they are, and `into` goes on
-    // taking rows in the light form; any other pair is merged as field stats.
-    const bool light_merge =
-        into.inited && other.inited && !widened && into.light_matches(other);
-    if (light_merge) {
+void add_float_bound(AggState& into, const AggState& other) {
+    into.float_bound = std::min(std::numeric_limits<double>::max(),
+                                into.float_bound + other.float_bound);
+}
+
+// Merges the groups of `other`, which has the key and field forms of `into`.
+// `is_light` says that the two have one light layout.
+dstd::Result<void> merge_groups(AggState& into, const AggState& other,
+                                dstd::Span<const std::int64_t> order,
+                                bool is_light) {
+    if (is_light)
         for (std::size_t fj = 0; fj < into.nf; ++fj)
             into.light_top[fj] |= other.light_top[fj];
-    } else {
-        into.settle_light();
-    }
-    if (other.udaf_error) into.udaf_note(*other.udaf_error);
-    if (!other.inited) return;
     if (into.inited) {
-        if (dstd::Result<void> same = check_field_types(into, other); !same) {
-            into.udaf_note(std::move(same.error()));
-            return;
-        }
-        if (dstd::Result<void> same = meet_units(into, other); !same) {
-            into.udaf_note(std::move(same.error()));
-            return;
-        }
-        // `other` is never widened: a copy of it is, when the two differ.
-        if (!widened && !same_forms(into, other)) {
-            dstd::Result<AggStatePtr> copy =
-                [&]() -> dstd::Result<AggStatePtr> {
-                const dstd::String blob = agg_serialize(other);
-                if (other.udaf_error)
-                    return dstd::Unexpected(*other.udaf_error);
-                return agg_deserialize(blob, false, &other);
-            }();
-            if (!copy) {
-                into.udaf_note(std::move(copy.error()));
-                return;
-            }
-            (*copy)->group_first_row = other.group_first_row;
-            // A change of form can join groups and so renumber them, so the
-            // copy takes the order first.
-            dstd::Vector<std::int64_t> all(order.begin(), order.end());
-            if (!std::is_sorted(all.begin(), all.end()) ||
-                static_cast<std::int64_t>(all.size()) != other.ngroups()) {
-                AggStatePtr taken = agg_extract_groups(**copy, order);
-                if (agg_first_rows_known(other))
-                    for (const std::int64_t g : order)
-                        taken->group_first_row.push_back(
-                            other.group_first_row[static_cast<std::size_t>(g)]);
-                *copy = std::move(taken);
-            }
-            if (dstd::Result<void> wide = widen_pair(into, **copy); !wide) {
-                into.udaf_note(std::move(wide.error()));
-                return;
-            }
-            all.resize(static_cast<std::size_t>((*copy)->ngroups()));
-            std::iota(all.begin(), all.end(), std::int64_t{0});
-            merge_from(into, **copy, all, true);
-            return;
-        }
+        DFTRACER_UTILS_TRY_VOID(meet_units(into, other));
         const AggState* const held[] = {&into};
-        if (dstd::Result<void> same = meet_sets(into, held, other); !same) {
-            into.udaf_note(std::move(same.error()));
-            return;
-        }
+        DFTRACER_UTILS_TRY_VOID(meet_sets(into, held, other));
         for (std::size_t j = 0;
              j < std::min(into.field_type.size(), other.field_type.size()); ++j)
             if (into.field_type[j] == TypeId::Unknown &&
@@ -5378,11 +5581,10 @@ void merge_from(AggState& into, const AggState& other,
                 into.field_time_unit[j] = other.field_time_unit[j];
                 into.field_timezone[j] = other.field_timezone[j];
             }
-    }
-    if (into.inited) {
         for (std::size_t slot = 0;
              slot < std::min(into.bw_type.size(), other.bw_type.size()); ++slot)
-            bw_meet(into, slot, other.bw_type[slot], other.bw_sign[slot]);
+            DFTRACER_UTILS_TRY_VOID(
+                bw_meet(into, slot, other.bw_type[slot], other.bw_sign[slot]));
         for (std::size_t vc = 0;
              vc < std::min(into.raw_form.size(), other.raw_form.size()); ++vc)
             if (raw_int(into.raw_form[vc]) && raw_int(other.raw_form[vc]))
@@ -5401,13 +5603,11 @@ void merge_from(AggState& into, const AggState& other,
             into.set_elem_type[static_cast<std::size_t>(slot)] =
                 other.set_elem_type[static_cast<std::size_t>(slot)];
         }
-    }
-    if (!into.inited) {
+    } else {
         into.adopt_layout(other);
         into.adopt_keys(other);
         into.inited = true;
-        if (other.light_on && !widened && into.ngroups() == 0 &&
-            into.fstats.empty()) {
+        if (other.light_on && into.ngroups() == 0 && into.fstats.empty()) {
             into.light_on = true;
             into.init_light();
             for (std::size_t fj = 0; fj < into.nf; ++fj)
@@ -5417,9 +5617,11 @@ void merge_from(AggState& into, const AggState& other,
     dstd::Vector<std::uint32_t> dyn_map;
     if (other.has_dyn) dyn_map = into.dyn_remap(other);
     if (into.has_dyn)
-        into.dyn_light_open_for_merge(other,
-                                      other.has_dyn ? &dyn_map : nullptr);
-    dstd::Vector<std::int64_t> udaf_into;
+        DFTRACER_UTILS_TRY_VOID(into.dyn_light_open_for_merge(
+            other, other.has_dyn ? &dyn_map : nullptr));
+    DFTRACER_UTILS_TRY(
+        Scratch<std::int64_t> udaf_into,
+        Scratch<std::int64_t>::try_make(into.has_udaf ? order.size() : 0));
     // A block of groups is probed first and merged after, so the loads of one
     // group's table slot, key and cells overlap those of the next instead of
     // stalling one after another. The keys of `other` are distinct, so a probe
@@ -5431,9 +5633,17 @@ void merge_from(AggState& into, const AggState& other,
         for (std::size_t r = 0; r < m; ++r)
             found[r] = into.find_group_of_other(other, order[b + r]);
         for (std::size_t r = 0; r < m; ++r) {
-            if (found[r] < 0)
+            if (found[r] < 0) {
+                const auto j = static_cast<std::size_t>(order[b + r]);
                 found[r] = into.group_of_other(other, order[b + r]);
-            if (into.has_udaf) udaf_into.push_back(found[r]);
+                if (found[r] < 0) return into.group_refused();
+                // Now, as the block can add more groups before it merges them.
+                if (static_cast<std::size_t>(found[r]) ==
+                        into.group_first_row.size() &&
+                    j < other.group_first_row.size())
+                    into.group_first_row.push_back(other.group_first_row[j]);
+            }
+            if (into.has_udaf) udaf_into[b + r] = found[r];
             const auto g = static_cast<std::size_t>(found[r]);
             dstd::bits::prefetch_write(into.counts.data() + g);
             if (!into.fstats.empty())
@@ -5448,8 +5658,46 @@ void merge_from(AggState& into, const AggState& other,
         for (std::size_t r = 0; r < m; ++r)
             into.merge_group(found[r], other, order[b + r],
                              other.has_dyn ? &dyn_map : nullptr, nullptr, true);
+        if (into.failed) return dstd::Unexpected(*into.failed);
     }
-    if (into.has_udaf) into.udaf_combine(other, udaf_into, order);
+    if (into.has_udaf)
+        DFTRACER_UTILS_TRY_VOID(into.udaf_combine(other, udaf_into, order));
+    return agg_check(into);
+}
+
+// The groups `order` of `other` in a state of their own.
+dstd::Result<AggStatePtr> copy_in_order(const AggState& other,
+                                        dstd::Span<const std::int64_t> order) {
+    DFTRACER_UTILS_TRY(const dstd::String blob, agg_serialize(other));
+    DFTRACER_UTILS_TRY(AggStatePtr copy, agg_deserialize(blob, false, &other));
+    DFTRACER_UTILS_TRY_VOID(
+        dstd::try_reserve(copy->group_first_row, other.group_first_row.size()));
+    copy->group_first_row = other.group_first_row;
+    if (std::is_sorted(order.begin(), order.end()) &&
+        static_cast<std::int64_t>(order.size()) == other.ngroups())
+        return copy;
+    DFTRACER_UTILS_TRY(AggStatePtr taken, agg_extract_groups(*copy, order));
+    if (agg_first_rows_known(other)) {
+        DFTRACER_UTILS_TRY_VOID(
+            dstd::try_reserve(taken->group_first_row, order.size()));
+        for (const std::int64_t g : order)
+            taken->group_first_row.push_back(
+                other.group_first_row[static_cast<std::size_t>(g)]);
+    }
+    return taken;
+}
+
+// Merges `copy`, which is that of the partial `other`, when the two states
+// hold a key or a field in other forms.
+dstd::Result<void> merge_widened(AggState& into, const AggState& other,
+                                 AggState& copy) {
+    add_float_bound(into, other);
+    DFTRACER_UTILS_TRY_VOID(meet_units(into, other));
+    DFTRACER_UTILS_TRY_VOID(widen_pair(into, copy));
+    DFTRACER_UTILS_TRY_VOID(into.settle_light());
+    DFTRACER_UTILS_TRY_VOID(check_field_types(into, copy));
+    DFTRACER_UTILS_TRY(const Scratch<std::int64_t> all, groups_of(copy));
+    return merge_groups(into, copy, all, false);
 }
 
 }  // namespace
@@ -5458,9 +5706,31 @@ std::uint64_t agg_group_lookups() {
     return group_lookups.load(std::memory_order_relaxed);
 }
 
-void agg_merge(AggState& into, const AggState& other,
-               dstd::Span<const std::int64_t> order) {
-    merge_from(into, other, order, false);
+dstd::Result<void> agg_merge(AggState& into, const AggState& other,
+                             dstd::Span<const std::int64_t> order) {
+    const memory::detail::GrantedScope granted;
+    DFTRACER_UTILS_TRY_VOID(agg_check(into));
+    DFTRACER_UTILS_TRY_VOID(agg_check(other));
+    into.changed();
+    // Two states of one light layout merge as they are, and `into` goes on
+    // taking rows in the light form; any other pair is merged as field stats.
+    const bool is_light =
+        into.inited && other.inited && into.light_matches(other);
+    if (!is_light) DFTRACER_UTILS_TRY_VOID(into.settle_light());
+    if (!other.inited) return {};
+    if (into.inited) {
+        DFTRACER_UTILS_TRY_VOID(check_field_types(into, other));
+        // `other` is never widened: a copy of it is, when the two differ. A
+        // change of form can join groups and so renumber them, so the copy
+        // takes the order first.
+        if (!same_forms(into, other)) {
+            DFTRACER_UTILS_TRY(const AggStatePtr copy,
+                               copy_in_order(other, order));
+            return into.ended(merge_widened(into, other, *copy));
+        }
+    }
+    add_float_bound(into, other);
+    return into.ended(merge_groups(into, other, order, is_light));
 }
 
 bool agg_pack_shape(AggState& st, dstd::Span<const Series* const> keys,
@@ -5543,12 +5813,12 @@ bool agg_pack(const AggState& st, dstd::Span<const Series* const> keys,
     }
 }
 
-void agg_accumulate_packed(AggState& st, dstd::Span<const Series* const> keys,
-                           dstd::Span<const Series* const> values,
-                           const AggPacked& shape, const AggPages& rows) {
-    if (!st.inited && !agg_accumulate(st, keys, values, 0, 0))
-        dstd::fatal("agg_accumulate_packed: the columns were rejected");
-    st.changed();
+namespace {
+
+dstd::Result<void> fold_pages(AggState& st,
+                              dstd::Span<const Series* const> keys,
+                              dstd::Span<const Series* const> values,
+                              const AggPacked& shape, const AggPages& rows) {
     dstd::Vector<PlainKey> k;
     dstd::Vector<Plain8> v;
     if (!plain_shape(st, keys, values, 0, 0, k, v))
@@ -5557,8 +5827,9 @@ void agg_accumulate_packed(AggState& st, dstd::Span<const Series* const> keys,
         st.light_on = true;
         st.init_light();
     }
-    if (!st.light_on || !fast_open(st, k, true))
-        dstd::fatal("agg_accumulate_packed: not a light state");
+    if (!st.light_on) dstd::fatal("agg_accumulate_packed: not a light state");
+    // Closed only when it had no room, and the key table has every group.
+    const bool fast = fast_open(st, k, true);
     const std::size_t nf = st.nf;
     // The packed pages arrive in no fixed order, so a float sum would not give
     // the same bits on every run (order_free refuses it).
@@ -5577,10 +5848,11 @@ void agg_accumulate_packed(AggState& st, dstd::Span<const Series* const> keys,
             // The hash's low word, doubled up: the slot bits and a tag.
             const std::uint64_t h32 = rec[0] & 0xFFFFFFFFULL;
             const std::uint64_t h = (h32 << 32) | h32;
-            std::int64_t g = fast_lookup(st, h, w);
+            std::int64_t g = fast ? fast_lookup(st, h, w) : -1;
             if (g < 0) {
                 g = slow_group_words(st, k, w);
-                if (static_cast<std::size_t>(g) == st.fast_hash.size())
+                if (g < 0) return st.group_refused();
+                if (fast && static_cast<std::size_t>(g) == st.fast_hash.size())
                     fast_add(st, h, w);
             }
             const auto gi = static_cast<std::size_t>(g);
@@ -5602,117 +5874,117 @@ void agg_accumulate_packed(AggState& st, dstd::Span<const Series* const> keys,
             }
         }
     }
+    return {};
 }
 
-AggStatePtr agg_in_first_seen_order(AggStatePtr st) {
-    if (!st || !st->inited || !agg_first_rows_known(*st)) return st;
+}  // namespace
+
+dstd::Result<void> agg_accumulate_packed(AggState& st,
+                                         dstd::Span<const Series* const> keys,
+                                         dstd::Span<const Series* const> values,
+                                         const AggPacked& shape,
+                                         const AggPages& rows) {
+    const memory::detail::GrantedScope granted;
+    DFTRACER_UTILS_TRY_VOID(agg_check(st));
+    if (!st.inited)
+        DFTRACER_UTILS_TRY_VOID(agg_accumulate(st, keys, values, 0, 0));
+    st.changed();
+    return st.ended(fold_pages(st, keys, values, shape, rows));
+}
+
+dstd::Result<AggStatePtr> agg_in_first_seen_order(AggStatePtr st) {
+    if (!st) return st;
+    DFTRACER_UTILS_TRY_VOID(agg_check(*st));
+    if (!st->inited || !agg_first_rows_known(*st)) return st;
     const dstd::Vector<std::int64_t>& first = st->group_first_row;
     if (std::is_sorted(first.begin(), first.end())) return st;
-    dstd::Vector<std::int64_t> order(first.size());
-    std::iota(order.begin(), order.end(), 0);
-    std::sort(order.begin(), order.end(), [&](std::int64_t a, std::int64_t b) {
-        return first[static_cast<std::size_t>(a)] <
-               first[static_cast<std::size_t>(b)];
-    });
-    agg_permute_groups(*st, order);
+    DFTRACER_UTILS_TRY(Scratch<std::int64_t> order, groups_of(*st));
+    std::sort(order.data(), order.data() + order.size(),
+              [&](std::int64_t a, std::int64_t b) {
+                  return first[static_cast<std::size_t>(a)] <
+                         first[static_cast<std::size_t>(b)];
+              });
+    DFTRACER_UTILS_TRY_VOID(agg_permute_groups(*st, order));
     return st;
 }
 
-AggStatePtr agg_merge_many(dstd::Vector<AggStatePtr>& partials) {
-    std::size_t widest = partials.size();
-    for (std::size_t p = 0; p < partials.size(); ++p)
-        if (partials[p] && partials[p]->inited &&
-            (widest == partials.size() ||
-             partials[p]->ngroups() > partials[widest]->ngroups()))
-            widest = p;
-    if (widest == partials.size()) {
-        for (AggStatePtr& p : partials)
-            if (p) return std::move(p);
-        return nullptr;
-    }
-    double float_bound = 0.0;
+namespace {
+
+// Merges `partials` into `base`, which is not whole after an error.
+dstd::Result<void> merge_partials(AggState& base,
+                                  dstd::Span<AggStatePtr> partials) {
+    double float_bound = base.float_bound;
     for (const AggStatePtr& p : partials)
         if (p) float_bound += p->float_bound;
-    AggStatePtr base = std::move(partials[widest]);
-    base->changed();
-    base->float_bound =
+    base.changed();
+    base.float_bound =
         std::min(std::numeric_limits<double>::max(), float_bound);
     for (const AggStatePtr& p : partials) {
         if (!p) continue;
-        if (p->udaf_error) base->udaf_note(*p->udaf_error);
         for (std::size_t slot = 0;
-             slot < std::min(base->bw_type.size(), p->bw_type.size()); ++slot)
-            bw_meet(*base, slot, p->bw_type[slot], p->bw_sign[slot]);
+             slot < std::min(base.bw_type.size(), p->bw_type.size()); ++slot)
+            DFTRACER_UTILS_TRY_VOID(
+                bw_meet(base, slot, p->bw_type[slot], p->bw_sign[slot]));
     }
     // Every partial takes the widest type of each key and field: the base
     // widens to each in turn, then each widens to the base.
     {
-        dstd::Vector<AggState*> parts{base.get()};
+        dstd::Vector<AggState*> parts{&base};
         for (AggStatePtr& p : partials)
             if (p && p->inited) parts.push_back(p.get());
-        dstd::Result<void> met = meet_json(parts);
-        if (met) met = meet_int_domains(parts);
-        if (!met) {
-            base->udaf_note(std::move(met.error()));
-            return base;
-        }
+        DFTRACER_UTILS_TRY_VOID(meet_json(parts));
+        DFTRACER_UTILS_TRY_VOID(meet_int_domains(parts));
     }
     for (int pass = 0; pass < 2; ++pass)
         for (AggStatePtr& p : partials)
-            if (p && p->inited)
-                if (dstd::Result<void> wide = widen_pair(*base, *p); !wide) {
-                    base->udaf_note(std::move(wide.error()));
-                    return base;
-                }
-    dstd::Vector<const AggState*> met{base.get()};
+            if (p && p->inited) DFTRACER_UTILS_TRY_VOID(widen_pair(base, *p));
+    dstd::Vector<const AggState*> met{&base};
     for (const AggStatePtr& p : partials)
         if (p && p->inited) {
-            dstd::Result<void> same = check_field_types(*base, *p);
-            if (same) same = meet_units(*base, *p);
-            if (same) same = meet_sets(*base, met, *p);
+            DFTRACER_UTILS_TRY_VOID(check_field_types(base, *p));
+            DFTRACER_UTILS_TRY_VOID(meet_units(base, *p));
+            DFTRACER_UTILS_TRY_VOID(meet_sets(base, met, *p));
             met.push_back(p.get());
-            if (!same) {
-                base->udaf_note(std::move(same.error()));
-                return base;
-            }
         }
     // Partials of one layout merge in the light form, which holds a cell as
     // the words its reducers read; any other mix is expanded into field stats.
     bool light = true;
     for (const AggStatePtr& p : partials)
-        if (p && p->inited && !base->light_matches(*p)) light = false;
-    if (!light) base->settle_light();
+        if (p && p->inited && !base.light_matches(*p)) light = false;
+    if (!light) DFTRACER_UTILS_TRY_VOID(base.settle_light());
     if (light)
         for (const AggStatePtr& p : partials)
             if (p && p->inited)
-                for (std::size_t fj = 0; fj < base->nf; ++fj)
-                    base->light_top[fj] |= p->light_top[fj];
+                for (std::size_t fj = 0; fj < base.nf; ++fj)
+                    base.light_top[fj] |= p->light_top[fj];
     dstd::Vector<const AggState*> others;
     dstd::Vector<std::size_t> owner;  // the partial each of `others` came from
     for (std::size_t i = 0; i < partials.size(); ++i)
         if (partials[i] && partials[i]->inited) {
-            others.push_back(light ? partials[i].get()
-                                   : &settled(*partials[i]));
+            if (!light) DFTRACER_UTILS_TRY_VOID(partials[i]->settle_light());
+            others.push_back(partials[i].get());
             owner.push_back(i);
         }
     // One remap per partial, built here because it grows base's name table
     // and the merges below run in parallel.
     dstd::Vector<dstd::Vector<std::uint32_t>> dyn_map(others.size());
     for (std::size_t p = 0; p < others.size(); ++p)
-        if (others[p]->has_dyn) dyn_map[p] = base->dyn_remap(*others[p]);
+        if (others[p]->has_dyn) dyn_map[p] = base.dyn_remap(*others[p]);
     // Before the parallel merge, as taking or dropping the light dyn form
     // rewrites the whole state.
-    if (base->has_dyn)
+    if (base.has_dyn)
         for (std::size_t p = 0; p < others.size(); ++p)
-            base->dyn_light_open_for_merge(
-                *others[p], others[p]->has_dyn ? &dyn_map[p] : nullptr);
+            DFTRACER_UTILS_TRY_VOID(base.dyn_light_open_for_merge(
+                *others[p], others[p]->has_dyn ? &dyn_map[p] : nullptr));
 
     // Each other's group -> base group, or -1: one fork-join over every
     // (partial, group) pair.
-    dstd::Vector<dstd::Vector<std::int64_t>> map(others.size());
+    dstd::Vector<Scratch<std::int64_t>> map(others.size());
     dstd::Vector<std::int64_t> offset(others.size() + 1, 0);
     for (std::size_t p = 0; p < others.size(); ++p) {
-        map[p].assign(static_cast<std::size_t>(others[p]->ngroups()), -1);
+        DFTRACER_UTILS_TRY(map[p],
+                           Scratch<std::int64_t>::try_make(
+                               static_cast<std::size_t>(others[p]->ngroups())));
         offset[p + 1] = offset[p] + others[p]->ngroups();
     }
     parallel_for(offset.back(), 1024, [&](std::int64_t b, std::int64_t e) {
@@ -5722,7 +5994,7 @@ AggStatePtr agg_merge_many(dstd::Vector<AggStatePtr>& partials) {
             while (offset[p + 1] <= x) ++p;
             const std::int64_t j = x - offset[p];
             map[p][static_cast<std::size_t>(j)] =
-                base->find_group_of_other(*others[p], j);
+                base.find_group_of_other(*others[p], j);
         }
     });
     // The groups the others add: at most each partial's unmapped groups, and at
@@ -5730,34 +6002,36 @@ AggStatePtr agg_merge_many(dstd::Vector<AggStatePtr>& partials) {
     // arrives, unless they may have the room: a copy of them is then waste.
     std::size_t added = 0;
     std::size_t least = 0;
-    for (const dstd::Vector<std::int64_t>& m : map) {
-        const auto fresh =
-            static_cast<std::size_t>(std::count(m.begin(), m.end(), -1));
+    for (const Scratch<std::int64_t>& m : map) {
+        const auto fresh = static_cast<std::size_t>(
+            std::count(m.data(), m.data() + m.size(), -1));
         added += fresh;
         least = std::max(least, fresh);
     }
-    const auto held = static_cast<std::size_t>(base->ngroups());
-    if (held + least > base->counts.capacity())
-        base->reserve_groups(held + added);
+    const auto held = static_cast<std::size_t>(base.ngroups());
+    if (held + least > base.counts.capacity())
+        DFTRACER_UTILS_TRY_VOID(base.reserve_groups(held + added));
     // One partial at a time, in order, and each is released once merged. The
     // groups of one partial map to distinct groups here, so they merge in
     // parallel, and a group still sees the partials in order.
-    bool rows_known = agg_first_rows_known(*base);
+    bool rows_known = agg_first_rows_known(base);
     for (const AggState* o : others)
         rows_known = rows_known && agg_first_rows_known(*o);
     for (std::size_t p = 0; p < others.size(); ++p) {
-        dstd::Vector<std::int64_t>& m = map[p];
+        Scratch<std::int64_t>& m = map[p];
         const dstd::Vector<std::uint32_t>* dm =
             others[p]->has_dyn ? &dyn_map[p] : nullptr;
         for (std::size_t j = 0; j < m.size(); ++j)
-            if (m[j] < 0)
-                m[j] = base->group_of_other(*others[p],
-                                            static_cast<std::int64_t>(j));
-        // The new groups' first rows are taken by the merge like any other.
-        if (rows_known)
-            base->group_first_row.resize(
-                static_cast<std::size_t>(base->ngroups()),
-                std::numeric_limits<std::int64_t>::max());
+            if (m[j] < 0) {
+                m[j] = base.group_of_other(*others[p],
+                                           static_cast<std::int64_t>(j));
+                if (m[j] < 0) return base.group_refused();
+                // The merge takes the first row of a new group like any other.
+                if (rows_known && static_cast<std::size_t>(m[j]) ==
+                                      base.group_first_row.size())
+                    base.group_first_row.push_back(
+                        std::numeric_limits<std::int64_t>::max());
+            }
         // A light cell holds a float sum as one double. Two finite cells that
         // pass the largest double merge to inf here, and the part of the sum
         // that only a field stat keeps is lost, so the cell is inf, NaN, or a
@@ -5770,24 +6044,47 @@ AggStatePtr agg_merge_many(dstd::Vector<AggStatePtr>& partials) {
                      [&](std::int64_t jb, std::int64_t je) {
                          AggState::LightCarries mine;
                          for (std::int64_t j = jb; j < je; ++j)
-                             base->merge_group(m[static_cast<std::size_t>(j)],
-                                               *others[p], j, dm, &mine);
+                             base.merge_group(m[static_cast<std::size_t>(j)],
+                                              *others[p], j, dm, &mine);
                          if (mine.empty()) return;
                          const std::lock_guard<std::mutex> lock(carried_mutex);
                          carried.insert(carried.end(), mine.begin(),
                                         mine.end());
                      });
         for (const auto& [slot, wraps] : carried)
-            base->light_carry[slot] = wraps;
+            base.light_carry[slot] = wraps;
         // The UDAF tables merge one after another: each is used by one thread.
-        if (base->has_udaf) {
-            dstd::Vector<std::int64_t> from(m.size());
-            std::iota(from.begin(), from.end(), std::int64_t{0});
-            base->udaf_combine(*others[p], m, from);
+        if (base.has_udaf) {
+            DFTRACER_UTILS_TRY(const Scratch<std::int64_t> from,
+                               groups_of(*others[p]));
+            DFTRACER_UTILS_TRY_VOID(base.udaf_combine(*others[p], m, from));
         }
+        DFTRACER_UTILS_TRY_VOID(agg_check(base));
         partials[owner[p]].reset();
         m = {};
     }
+    return {};
+}
+
+}  // namespace
+
+dstd::Result<AggStatePtr> agg_merge_many(dstd::Vector<AggStatePtr> partials) {
+    const memory::detail::GrantedScope granted;
+    for (const AggStatePtr& p : partials)
+        if (p) DFTRACER_UTILS_TRY_VOID(agg_check(*p));
+    std::size_t widest = partials.size();
+    for (std::size_t p = 0; p < partials.size(); ++p)
+        if (partials[p] && partials[p]->inited &&
+            (widest == partials.size() ||
+             partials[p]->ngroups() > partials[widest]->ngroups()))
+            widest = p;
+    if (widest == partials.size()) {
+        for (AggStatePtr& p : partials)
+            if (p) return std::move(p);
+        return AggStatePtr();
+    }
+    AggStatePtr base = std::move(partials[widest]);
+    DFTRACER_UTILS_TRY_VOID(merge_partials(*base, partials));
     return base;
 }
 
@@ -5803,14 +6100,15 @@ static dstd::String recut_bucket(dstd::StringView text, std::int64_t width) {
     return dstd::String(text);
 }
 
-AggStatePtr agg_regroup(const AggState& src_in,
-                        dstd::Span<const std::int32_t> keep,
-                        std::int64_t bucket_recut) {
-    const AggState& src = settled(src_in);
+dstd::Result<AggStatePtr> agg_regroup(const AggState& src,
+                                      dstd::Span<const std::int32_t> keep,
+                                      std::int64_t bucket_recut) {
+    const memory::detail::GrantedScope granted;
+    DFTRACER_UTILS_TRY_VOID(agg_check(src));
+    DFTRACER_UTILS_TRY_VOID(settle(src));
     AggStatePtr dst(new AggState());
     dst->specs = src.specs;
     dst->init_layout();
-    if (src.udaf_error) dst->udaf_note(*src.udaf_error);
     dst->adopt_layout(src);  // field_domain/field_is_str are value-derived
     dst->nkeys = keep.size();
     dst->key_is_bytes.resize(dst->nkeys);
@@ -5869,25 +6167,27 @@ AggStatePtr agg_regroup(const AggState& src_in,
                 return src.nkey_cols[static_cast<std::size_t>(keep[k])]
                                     [static_cast<std::size_t>(j)] != 0;
             });
+        if (g < 0) return dst->group_refused();
         dst->merge_group(g, src, j);
         if (dst->has_udaf) udaf_into.push_back(g);
     }
     if (dst->has_udaf) {
-        dstd::Vector<std::int64_t> from(udaf_into.size());
-        std::iota(from.begin(), from.end(), std::int64_t{0});
-        dst->udaf_combine(src, udaf_into, from);
+        DFTRACER_UTILS_TRY(const Scratch<std::int64_t> from, groups_of(src));
+        DFTRACER_UTILS_TRY_VOID(dst->udaf_combine(src, udaf_into, from));
     }
+    DFTRACER_UTILS_TRY_VOID(agg_check(*dst));
     return dst;
 }
 
-AggStatePtr agg_clip_occupancy(const AggState& src_in, std::uint64_t lo,
-                               std::uint64_t hi, std::int64_t bucket_width,
-                               double bucket_scale,
-                               std::int64_t bucket_origin) {
-    const AggState& src = settled(src_in);
+dstd::Result<AggStatePtr> agg_clip_occupancy(const AggState& src,
+                                             std::uint64_t lo, std::uint64_t hi,
+                                             std::int64_t bucket_width,
+                                             double bucket_scale,
+                                             std::int64_t bucket_origin) {
+    const memory::detail::GrantedScope granted;
     dstd::Vector<std::int32_t> all(src.nkeys);
     std::iota(all.begin(), all.end(), 0);
-    AggStatePtr dst = agg_regroup(src, all);
+    DFTRACER_UTILS_TRY(AggStatePtr dst, agg_regroup(src, all));
     AggState& st = *dst;
     if (!st.has_occ) return dst;
     const std::size_t n_occ = st.n_occ;
@@ -5897,11 +6197,9 @@ AggStatePtr agg_clip_occupancy(const AggState& src_in, std::uint64_t lo,
         return dst;
     }
 
-    if (!(bucket_scale > 0 && std::isfinite(bucket_scale))) {
-        st.udaf_note(dstd::Error(common::ErrorCode::InvalidArgument,
-                                 "invalid occupancy bucket scale"));
-        return dst;
-    }
+    if (!(bucket_scale > 0 && std::isfinite(bucket_scale)))
+        return common::make_error(common::ErrorCode::InvalidArgument,
+                                  "invalid occupancy bucket scale");
     bucket_origin %= bucket_width;
     if (bucket_origin < 0) bucket_origin += bucket_width;
     auto bucket_of = [&](std::uint64_t t) {
@@ -5937,11 +6235,10 @@ AggStatePtr agg_clip_occupancy(const AggState& src_in, std::uint64_t lo,
     const auto max_groups = memory::resolve_spill_budget(0) /
                             (AGG_GROWTH_COPIES * (agg_group_bytes(st.specs) +
                                                   sizeof(std::int64_t)));
-    auto refusal = [&]() {
-        st.udaf_note(
-            dstd::Error(common::ErrorCode::InvalidArgument,
-                        "occupancy buckets exceed the time or memory range"));
-        return std::move(dst);
+    const auto refusal = [] {
+        return common::make_error(
+            common::ErrorCode::InvalidArgument,
+            "occupancy buckets exceed the time or memory range");
     };
 
     const std::size_t nkeys = st.nkeys;
@@ -5982,12 +6279,14 @@ AggStatePtr agg_clip_occupancy(const AggState& src_in, std::uint64_t lo,
             sk[k] = st.key_is_bytes[k] ? st.skey_cols[k][rep] : dstd::String();
             nk[k] = st.nkey_cols[k][rep];
         }
+        // NO_SLOT when the memory for a new bucket is refused.
+        constexpr std::size_t NO_SLOT = std::numeric_limits<std::size_t>::max();
         auto slot_of = [&](std::int64_t bucket, std::size_t slot) {
             const std::int64_t g = st.find_or_add_group(
                 [&](std::size_t k) { return k == 0 ? bucket : ik[k]; },
                 [&](std::size_t k) { return dstd::StringView(sk[k]); },
                 [&](std::size_t k) { return k != 0 && nk[k] != 0; });
-            return static_cast<std::size_t>(g) * n_occ + slot;
+            return g < 0 ? NO_SLOT : static_cast<std::size_t>(g) * n_occ + slot;
         };
         for (std::size_t slot = 0; slot < n_occ; ++slot) {
             pts.clear();
@@ -6024,6 +6323,7 @@ AggStatePtr agg_clip_occupancy(const AggState& src_in, std::uint64_t lo,
                             return refusal();
                     }
                     const std::size_t o = slot_of(k, slot);
+                    if (o == NO_SLOT) return st.group_refused();
                     const auto dep = static_cast<std::uint64_t>(depth);
                     if (e > t) {
                         st.occ_total[o] += dep * (t - x);
@@ -6037,6 +6337,7 @@ AggStatePtr agg_clip_occupancy(const AggState& src_in, std::uint64_t lo,
                     }
                     const std::size_t next =
                         slot_of(static_cast<std::int64_t>(bucket_of(e)), slot);
+                    if (next == NO_SLOT) return st.group_refused();
                     st.occ_deltas[next][e] += depth;
                     x = e;
                 }
@@ -6046,6 +6347,7 @@ AggStatePtr agg_clip_occupancy(const AggState& src_in, std::uint64_t lo,
                         return refusal();
                     const auto o =
                         slot_of(static_cast<std::int64_t>(key), slot);
+                    if (o == NO_SLOT) return st.group_refused();
                     st.occ_deltas[o][t] += change;
                 }
                 depth += d;

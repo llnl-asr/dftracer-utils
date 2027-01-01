@@ -19,30 +19,36 @@
 
 namespace dftracer::utils::python::frame {
 
-/// The native bytes of @p frame as a bytes object, or a TypeError.
+/// The native bytes of @p frame as a bytes object, or a TypeError; a
+/// MemoryError when a hard limit has no room for them.
 inline PyObject* frame_bytes(const dataframe::DataFrame& frame) {
     const auto bytes = core::without_gil(
         frame.num_rows(), [&] { return dataframe::frame_to_native(frame); });
     if (!bytes) {
-        PyErr_SetString(PyExc_TypeError, bytes.error().c_str());
+        core::set_py_error_as(PyExc_TypeError, bytes.error());
         return nullptr;
     }
     return PyBytes_FromStringAndSize(bytes->data(),
                                      static_cast<Py_ssize_t>(bytes->size()));
 }
 
-/// Reads the bytes-like @p obj as a native frame into @p out, which stays
-/// empty when they are not one. False with a Python error set when @p obj has
-/// no buffer.
-inline bool frame_from_buffer(
-    PyObject* obj, dftracer::utils::dstd::Optional<dataframe::DataFrame>& out) {
+/// The native frame in the bytes-like @p obj. Empty with a Python error set
+/// when it has no buffer, when a hard limit has no room, or, a ValueError of
+/// the text @p other, when it holds none.
+inline dftracer::utils::dstd::Optional<dataframe::DataFrame> frame_from_buffer(
+    PyObject* obj, const char* other) {
     Py_buffer view;
-    if (PyObject_GetBuffer(obj, &view, PyBUF_SIMPLE) < 0) return false;
-    out = dataframe::frame_from_native(
+    if (PyObject_GetBuffer(obj, &view, PyBUF_SIMPLE) < 0) return {};
+    auto frame = dataframe::frame_from_native(
         dftracer::utils::dstd::StringView(static_cast<const char*>(view.buf),
                                           static_cast<std::size_t>(view.len)));
     PyBuffer_Release(&view);
-    return true;
+    if (frame) return std::move(*frame);
+    if (frame.error().is(dftracer::utils::dstd::Condition::OutOfMemory))
+        core::set_py_error(frame.error());
+    else
+        PyErr_SetString(PyExc_ValueError, other);
+    return {};
 }
 
 /// The window specs of one window() call in their C ABI shape, with the

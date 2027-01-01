@@ -2,6 +2,9 @@
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/governor.h>
 #include <dftracer/utils/dataframe/internal/null_row.h>
+#include <dftracer/utils/dataframe/internal/value_ids.h>
+#include <dftracer/utils/dataframe/kernels/cast.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/kernels/order.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/ops/ops_common.h>
@@ -97,18 +100,6 @@ void count_bytes(Seg& s, dstd::Span<const Series> cols) {
     s.values = spill::columns_bytes(cols);
     s.bytes = s.values + sizeof(Seg) + SHARE_BLOCK_BYTES +
               cols.size() * COLUMN_AND_VIEW * COLUMN_OBJECT_BYTES;
-}
-
-// Whether spill::range_gather_bytes() tells what each row of `h` takes: a FLAT
-// nested column, with no chunked child that a gather joins whole first.
-bool nested_by_row(const dftu_series& h) {
-    const auto whole = [](const auto& self, const dftu_series& c) -> bool {
-        if (c.encoding == Encoding::Chunked) return false;
-        for (const dftu_nested& part : c.nested)
-            if (part.series && !self(self, *part.series)) return false;
-        return true;
-    };
-    return is_nested(h.type) && h.encoding == Encoding::Flat && whole(whole, h);
 }
 
 struct Held {
@@ -290,23 +281,14 @@ class DoublesCursor final : public MapCursor<DoublesCursor> {
 
     MorselResult apply(Morsel m) const {
         for (const std::size_t c : at_) {
-            dstd::Optional<memory::Reservation> room;
-            if (asks_room(nullptr)) {
-                const std::size_t need = spill::cast_bytes(m.columns[c], like_);
-                room = room_beside(nullptr, need);
-                if (!room)
-                    return dstd::Unexpected(
-                        dstd::Error::from_format<
-                            "asof: no memory for {} bytes of a key as doubles">(
-                            dstd::Condition::OutOfMemory, need));
-            }
-            m.columns.push_back(m.columns[c].cast(TypeId::Float64));
+            DFTRACER_UTILS_TRY(Series doubles,
+                               try_cast(m.columns[c], TypeId::Float64));
+            m.columns.push_back(std::move(doubles));
         }
         return MorselResult(std::move(m));
     }
 
     dstd::Vector<std::size_t> at_;
-    Series like_ = Series::nulls(TypeId::Float64, 0);
 };
 
 // Puts the types of the next rows of `in` in `types`, which hold those that its
@@ -361,12 +343,20 @@ class RightFeed {
                 close();
                 continue;
             }
-            for (Series& c : m->columns)
-                if (!c.is_flat()) c = c.materialize();
+            for (Series& c : m->columns) {
+                if (c.is_flat()) continue;
+                auto flat = try_materialize(*c.handle());
+                if (!flat) co_return flat.error();
+                c = std::move(*flat);
+            }
             if (!has_proto_) {
                 has_proto_ = true;
-                for (std::size_t c : lay_.rout)
-                    add_proto(m->columns[c].take(dstd::Vector<std::int64_t>{}));
+                for (std::size_t c : lay_.rout) {
+                    auto none = try_take(*m->columns[c].handle(),
+                                         dstd::Span<const std::int64_t>{});
+                    if (!none) co_return none.error();
+                    add_proto(std::move(*none));
+                }
             }
             if (m->rows == 0) continue;
             auto made = make_seg(std::move(m->columns), m->rows);
@@ -594,6 +584,12 @@ class OrderedJoin : public EndingCursor {
 
     coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
         max_rows_ = max_rows;
+        auto task = next_output();
+        MorselResult out = co_await std::move(task);
+        co_return named(who_, std::move(out));
+    }
+
+    coro::CoroTask<MorselResult> next_output() {
         for (;;) {
             if (lb_ && (busy() || li_ < lb_->m.rows) && !full()) {
                 auto stepping = step();
@@ -602,6 +598,7 @@ class OrderedJoin : public EndingCursor {
                 continue;
             }
             if (!out_left_.empty()) co_return flush();
+            if (no_room_) co_return *no_room_;
             if (lb_) {
                 lb_.reset();
                 continue;
@@ -620,8 +617,8 @@ class OrderedJoin : public EndingCursor {
         feed_.close();
         lb_.reset();
         rep_.reset();
-        out_left_ = dstd::Vector<std::int64_t>();
-        out_ref_ = dstd::Vector<Ref>();
+        out_left_.release();
+        out_ref_.release();
         pinned_ = dstd::Vector<SegPtr>();
         pinned_bytes_ = 0;
         out_bytes_ = 0;
@@ -669,20 +666,15 @@ class OrderedJoin : public EndingCursor {
                ops::compare_values(*s.t, j, *L.t, r) <= 0;
     }
 
-    // Doubles the room of the output index. Under the hard cap the room is
-    // asked first, and false means there is none and rows are waiting to leave.
+    // Doubles the room of the output index. False means there is none: the rows
+    // that wait leave first, and with none waiting no_room_ gets the error.
     bool grow_output() {
         constexpr std::size_t FIRST_ROWS = 64;
         const std::size_t rows = std::max(FIRST_ROWS, 2 * out_left_.size());
-        memory::Reservation room;
-        if (memory::explicit_hard_cap() != 0) {
-            room = memory::detail::current_pool().try_reserve(
-                rows * OUTPUT_INDEX_BYTES);
-            if (!room && !out_left_.empty()) return false;
-        }
-        out_left_.reserve(rows);
-        out_ref_.reserve(rows);
-        return true;
+        auto grown = out_ref_.try_reserve(rows);
+        if (grown) grown = out_left_.try_reserve(rows);
+        if (!grown && out_left_.empty()) no_room_ = grown.error();
+        return grown.has_value();
     }
 
     // `left_bytes` is what the left row takes in the output.
@@ -696,7 +688,8 @@ class OrderedJoin : public EndingCursor {
     }
 
     void push(std::int64_t r, Ref ref, std::uint64_t bytes) {
-        if (left_contig_ && !out_left_.empty() && out_left_.back() + 1 != r)
+        if (left_contig_ && !out_left_.empty() &&
+            out_left_[out_left_.size() - 1] + 1 != r)
             left_contig_ = false;
         out_left_.push_back(r);
         out_ref_.push_back(ref);
@@ -780,9 +773,10 @@ class OrderedJoin : public EndingCursor {
             out = gather_output(n);
         }
         if (!out) return out.error();
-        const auto cut = static_cast<std::ptrdiff_t>(n);
-        out_left_.erase(out_left_.begin(), out_left_.begin() + cut);
-        out_ref_.erase(out_ref_.begin(), out_ref_.begin() + cut);
+        std::copy(out_left_.begin() + n, out_left_.end(), out_left_.begin());
+        std::copy(out_ref_.begin() + n, out_ref_.end(), out_ref_.begin());
+        out_left_.resize(out_left_.size() - n);
+        out_ref_.resize(out_ref_.size() - n);
         out_bytes_ = 0;
         if (!out_left_.empty()) {
             for (std::size_t k = 0; k < out_left_.size(); ++k) {
@@ -812,31 +806,8 @@ class OrderedJoin : public EndingCursor {
             if (!part) return part.error();
             out.columns = std::move(part->columns);
         } else {
-            // Under the hard cap the left rows' gather is asked first.
-            memory::Reservation room;
-            if (memory::explicit_hard_cap() != 0) {
-                std::size_t need = 0;
-                for (const Series& c : lm.columns) {
-                    if (is_bytes_type(c.type())) {
-                        const ColumnReader text(c);
-                        for (const std::int64_t r : left)
-                            need =
-                                dstd::bits::add_sat(need, text_bytes(text, r));
-                        continue;
-                    }
-                    need = dstd::bits::add_sat(
-                        need, spill::take_bytes(
-                                  c, n, static_cast<std::size_t>(lm.rows)));
-                }
-                room = memory::detail::current_pool().try_reserve(need);
-                if (!room)
-                    return dstd::Unexpected(
-                        dstd::Error::from_format<"{}: no memory for {} bytes "
-                                                 "of left rows">(
-                            dstd::Condition::OutOfMemory, who_, need));
-            }
-            for (const Series& c : lm.columns)
-                out.columns.push_back(c.take(left));
+            DFTRACER_UTILS_TRY(out.columns,
+                               try_take_all(lm.columns, left.data(), out.rows));
         }
         auto gathered = gather(right, lay_.rout);
         if (!gathered) return gathered.error();
@@ -844,27 +815,18 @@ class OrderedJoin : public EndingCursor {
         return out;
     }
 
-    // What row `i` of a text column takes once gathered: its value, its offset
-    // and a view.
-    static std::size_t text_bytes(const ColumnReader& c, std::int64_t i) {
-        constexpr std::size_t TEXT_ROW_INDEX = 8 + 16;
-        return TEXT_ROW_INDEX +
-               (i < 0 || c.is_null(i) ? 0 : c.get_bytes(i).size());
-    }
-
     // The right rows of an output or a page by the segment they are in.
     struct Groups {
         dstd::Vector<const Seg*> segs;
         dstd::Vector<std::int64_t> counts;  // the rows in each segment
-        dstd::Vector<std::int64_t> which;   // -1 for a row with no match
-        std::size_t nulls = 0;
+        IdVector which;                     // -1 for a row with no match
     };
 
-    static Groups group_rows(dstd::Span<const Ref> refs) {
+    static dstd::Result<Groups> group_rows(dstd::Span<const Ref> refs) {
         Groups g;
-        g.which.resize(refs.size(), -1);
+        DFTRACER_UTILS_TRY_VOID(g.which.try_assign(refs.size(), -1));
         const Seg* last = nullptr;
-        std::int64_t last_id = -1;
+        std::int32_t last_id = -1;
         std::int64_t matched = 0;
         // The rows before the run of `last`, so a run adds to its count once.
         std::int64_t counted = 0;
@@ -877,7 +839,7 @@ class OrderedJoin : public EndingCursor {
                         matched - counted;
                 counted = matched;
                 const auto it = std::find(g.segs.begin(), g.segs.end(), s);
-                last_id = it - g.segs.begin();
+                last_id = static_cast<std::int32_t>(it - g.segs.begin());
                 if (it == g.segs.end()) {
                     g.segs.push_back(s);
                     g.counts.push_back(0);
@@ -889,126 +851,77 @@ class OrderedJoin : public EndingCursor {
         }
         if (last)
             g.counts[static_cast<std::size_t>(last_id)] += matched - counted;
-        g.nulls = refs.size() - static_cast<std::size_t>(matched);
         return g;
     }
 
-    dstd::Result<memory::Reservation> ask(std::size_t need) const {
-        memory::Reservation room =
-            memory::detail::current_pool().try_reserve(need);
-        if (!room)
-            return dstd::Unexpected(
-                dstd::Error::from_format<"{}: no memory for {} bytes of right "
-                                         "rows">(dstd::Condition::OutOfMemory,
-                                                 who_, need));
-        return room;
-    }
-
-    // Under the hard cap the copies of the grouped rows `refs` are asked first:
-    // a take from each segment, their join and the take into the output order.
-    dstd::Result<memory::Reservation> gather_room(
-        const Groups& g, dstd::Span<const Ref> refs,
-        dstd::Span<const std::size_t> cols) const {
-        using dstd::bits::add_sat;
-        using dstd::bits::mul_sat;
-        if (memory::explicit_hard_cap() == 0) return memory::Reservation{};
-        constexpr std::size_t GATHER_COPIES = 3;
-        std::size_t need =
-            mul_sat(mul_sat(g.segs.size(), cols.size()), COLUMN_OBJECT_BYTES);
-        for (std::size_t at = 0; at < cols.size(); ++at) {
-            const std::size_t k = cols[at];
-            const Series& like =
-                g.segs.empty() ? feed_.proto()[at] : g.segs.front()->cols[k];
-            std::size_t col = mul_sat(null_row_bytes(*like.handle()), g.nulls);
-            if (is_bytes_type(like.type())) {
-                dstd::Vector<ColumnReader> text;
-                text.reserve(g.segs.size());
-                for (const Seg* s : g.segs) text.emplace_back(s->cols[k]);
-                for (std::size_t j = 0; j < refs.size(); ++j)
-                    if (g.which[j] >= 0)
-                        col = add_sat(
-                            col, text_bytes(
-                                     text[static_cast<std::size_t>(g.which[j])],
-                                     refs[j].i));
-            } else if (std::all_of(
-                           g.segs.begin(), g.segs.end(), [&](const Seg* s) {
-                               return nested_by_row(*s->cols[k].handle());
-                           })) {
-                for (const Ref& ref : refs)
-                    if (ref.seg)
-                        col = add_sat(col, spill::range_gather_bytes(
-                                               ref.seg->cols[k], ref.i, 1));
-            } else {
-                for (std::size_t s = 0; s < g.segs.size(); ++s)
-                    col = add_sat(
-                        col, spill::take_bytes(
-                                 g.segs[s]->cols[k],
-                                 static_cast<std::size_t>(g.counts[s]),
-                                 static_cast<std::size_t>(g.segs[s]->rows)));
-            }
-            need = add_sat(need, mul_sat(col, GATHER_COPIES));
+    // Column `col` of the rows of each segment, one segment after the other:
+    // those of segment `s` end at `ends[s]` in `rows`.
+    // With `flat` the pieces are made FLAT.
+    template <class Segs>
+    static dstd::Result<Series> join_pieces(const Segs& segs, std::size_t col,
+                                            dstd::Span<const std::int64_t> rows,
+                                            dstd::Span<const std::int64_t> ends,
+                                            bool flat) {
+        dstd::Vector<Series> pieces;
+        pieces.reserve(segs.size());
+        std::int64_t at = 0;
+        for (std::size_t s = 0; s < segs.size(); ++s) {
+            const dftu_series& from = *segs[s]->cols[col].handle();
+            const auto of_seg =
+                rows.subspan(static_cast<std::size_t>(at),
+                             static_cast<std::size_t>(ends[s] - at));
+            DFTRACER_UTILS_TRY(Series piece, flat ? try_take_flat(from, of_seg)
+                                                  : try_take(from, of_seg));
+            pieces.push_back(std::move(piece));
+            at = ends[s];
         }
-        return ask(need);
+        if (pieces.size() == 1) return std::move(pieces.front());
+        dstd::Vector<const Series*> ptrs;
+        for (const Series& p : pieces) ptrs.push_back(&p);
+        return concat_columns(ptrs);
     }
 
     // The rows `refs` of the columns `cols`, which are the output columns, or
     // any others when every row has a match.
     dstd::Result<dstd::Vector<Series>> gather(
         dstd::Span<const Ref> refs, dstd::Span<const std::size_t> cols) const {
-        // Of each row its group, its place in it and in the output, and at most
-        // one group and its count.
-        constexpr std::size_t ROW_INDEXES = 5;
         const std::size_t n = refs.size();
-        memory::Reservation index_room;
-        if (memory::explicit_hard_cap() != 0) {
-            auto asked = ask(n * ROW_INDEXES * sizeof(std::int64_t));
-            if (!asked) return asked.error();
-            index_room = std::move(*asked);
-        }
-        Groups g = group_rows(refs);
-        auto room = gather_room(g, refs, cols);
-        if (!room) return room.error();
+        DFTRACER_UTILS_TRY(const Groups g, group_rows(refs));
         const dstd::Vector<const Seg*>& segs = g.segs;
-        const dstd::Vector<std::int64_t>& which = g.which;
+        // The rows to take, of one segment after the other.
+        RowVector rows;
+        DFTRACER_UTILS_TRY_VOID(rows.try_resize(n));
         dstd::Vector<Series> out;
         out.reserve(cols.size());
         if (segs.size() <= 1) {
-            dstd::Vector<std::int64_t> idx(n);
             for (std::size_t j = 0; j < n; ++j)
-                idx[j] = which[j] < 0 ? -1 : refs[j].i;
-            for (std::size_t k = 0; k < cols.size(); ++k)
-                out.push_back(segs.empty() ? feed_.proto()[k].take(idx)
-                                           : segs[0]->cols[cols[k]].take(idx));
+                rows[j] = g.which[j] < 0 ? -1 : refs[j].i;
+            for (std::size_t k = 0; k < cols.size(); ++k) {
+                const Series& from =
+                    segs.empty() ? feed_.proto()[k] : segs[0]->cols[cols[k]];
+                DFTRACER_UTILS_TRY(Series taken,
+                                   try_take(*from.handle(), rows));
+                out.push_back(std::move(taken));
+            }
             return out;
         }
-        dstd::Vector<dstd::Vector<std::int64_t>> per(segs.size());
-        // The counts become the first place of each group in the join.
-        dstd::Vector<std::int64_t>& base = g.counts;
-        std::int64_t acc = 0;
-        for (std::size_t s = 0; s < segs.size(); ++s) {
-            per[s].reserve(static_cast<std::size_t>(base[s]));
-            const std::int64_t cnt = base[s];
-            base[s] = acc;
-            acc += cnt;
-        }
-        dstd::Vector<std::int64_t> perm(n, -1);
+        // Where the next row of each segment goes, and last where they end.
+        dstd::Vector<std::int64_t> place(segs.size(), 0);
+        for (std::size_t s = 1; s < segs.size(); ++s)
+            place[s] = place[s - 1] + g.counts[s - 1];
+        // The place of each output row in `rows`.
+        RowVector order;
+        DFTRACER_UTILS_TRY_VOID(order.try_assign(n, -1));
         for (std::size_t j = 0; j < n; ++j) {
-            if (which[j] < 0) continue;
-            const auto s = static_cast<std::size_t>(which[j]);
-            perm[j] = base[s] + static_cast<std::int64_t>(per[s].size());
-            per[s].push_back(refs[j].i);
+            if (g.which[j] < 0) continue;
+            order[j] = place[static_cast<std::size_t>(g.which[j])]++;
+            rows[static_cast<std::size_t>(order[j])] = refs[j].i;
         }
-        for (std::size_t k = 0; k < cols.size(); ++k) {
-            dstd::Vector<Series> pieces;
-            pieces.reserve(segs.size());
-            for (std::size_t s = 0; s < segs.size(); ++s)
-                pieces.push_back(segs[s]->cols[cols[k]].take(per[s]));
-            dstd::Vector<const Series*> ptrs;
-            for (const Series& p : pieces) ptrs.push_back(&p);
-            auto joined = concat_columns(ptrs);
-            if (!joined) return joined.error();
-            pieces.clear();
-            out.push_back(joined->take(perm));
+        for (const std::size_t col : cols) {
+            DFTRACER_UTILS_TRY(Series joined,
+                               join_pieces(segs, col, rows, place, false));
+            DFTRACER_UTILS_TRY(Series taken, try_take(*joined.handle(), order));
+            out.push_back(std::move(taken));
         }
         return out;
     }
@@ -1033,8 +946,10 @@ class OrderedJoin : public EndingCursor {
     std::int64_t rep_row_ = 0;
     bool checked_ = false;
 
-    dstd::Vector<std::int64_t> out_left_;
-    dstd::Vector<Ref> out_ref_;
+    RowVector out_left_;
+    dstd::RawBuffer<Ref> out_ref_;
+    // Why the output index has no room for its first rows.
+    dstd::Optional<dstd::Error> no_room_;
     bool left_contig_ = true;
     dstd::Vector<SegPtr> pinned_;
     std::uint64_t pinned_bytes_ = 0;
@@ -1158,8 +1073,8 @@ class IntervalCursor final : public OrderedJoin {
 
    protected:
     void close() override {
-        active_ = dstd::Vector<Entry>();
-        ordered_ = dstd::Vector<Entry>();
+        active_.release();
+        ordered_.release();
         chunks_ = dstd::Vector<SegPtr>();
         chunk_bytes_ = morsel_bytes_ = 0;
         drop_run();
@@ -1206,11 +1121,12 @@ class IntervalCursor final : public OrderedJoin {
         }
         const bool has_point = !L.t->is_missing(r);
         if (has_point) {
-            while (!active_.empty() && active_.front().seg->hi->compare(
-                                           active_.front().i, *L.t, r) < 0) {
+            while (!active_.empty() &&
+                   active_[0].seg->hi->compare(active_[0].i, *L.t, r) < 0) {
                 std::pop_heap(active_.begin(), active_.end(), hi_greater);
-                --active_.back().seg->live;
-                active_.pop_back();
+                const std::size_t last = active_.size() - 1;
+                --active_[last].seg->live;
+                active_.resize(last);
                 dirty_ = true;
             }
             auto admitting = admit(L, r);
@@ -1235,7 +1151,9 @@ class IntervalCursor final : public OrderedJoin {
             co_return dstd::Result<void>{};
         }
         if (dirty_) {
-            ordered_ = active_;
+            auto sized = ordered_.try_resize(active_.size());
+            if (!sized) co_return sized;
+            std::copy(active_.begin(), active_.end(), ordered_.begin());
             std::sort(ordered_.begin(), ordered_.end(), earlier);
             dirty_ = false;
         }
@@ -1349,23 +1267,17 @@ class IntervalCursor final : public OrderedJoin {
         // Entries of rows that ended give their room back before a spill.
         if (!emitting_ && held_bytes() > share_ &&
             2 * active_.size() < active_.capacity()) {
-            ordered_ = dstd::Vector<Entry>();
+            ordered_.release();
             dirty_ = true;
-            const bool capped = memory::explicit_hard_cap() != 0;
-            memory::Reservation room;
-            if (capped) {
-                // The old entries are more than both new lists take, and go
-                // before the second one is made.
-                room = memory::detail::current_pool().try_reserve(
-                    active_.size() * sizeof(Entry));
+            // The old entries are more than both new lists take, and go before
+            // the second one is made.
+            dstd::RawBuffer<Entry> kept;
+            if (kept.try_resize(active_.size())) {
+                std::copy(active_.begin(), active_.end(), kept.begin());
+                active_ = std::move(kept);
             }
-            if (!capped || room) {
-                dstd::shrink_to_fit(active_);
-                // The next point fills it without asking.
-                ordered_.reserve(active_.size());
-            } else {
-                asked = true;
-            }
+            // The next point fills it.
+            if (!ordered_.try_reserve(active_.size())) asked = true;
         }
         const bool over = held_bytes() > share_;
         // The rows a point is emitting stay where they are.
@@ -1379,7 +1291,7 @@ class IntervalCursor final : public OrderedJoin {
     }
 
     // Copies the active rows of the morsels the feed left, and of mostly dead
-    // copies, into one copy. False when the hard cap has no room for it.
+    // copies, into one copy. False when there is no room for it.
     dstd::Result<bool> copy_active() {
         dstd::Vector<Seg*> from;
         for (const SegPtr& c : chunks_)
@@ -1390,110 +1302,49 @@ class IntervalCursor final : public OrderedJoin {
         if (from.empty()) return true;
         auto copied = copy_from(from);
         for (Seg* s : from) s->slot = -1;
-        if (copied && *copied) {
+        if (copied) {
             drop_chunks([](const Seg& c) { return c.live == 0; });
             hold(*copied);
         }
-        if (!copied) return copied.error();
-        return *copied != nullptr;
+        if (!copied && !copied.error().is(dstd::Condition::OutOfMemory))
+            return copied.error();
+        return copied.has_value();
     }
 
-    // The copy, with the active rows moved to it, or null without room.
+    // The copy, with the active rows moved to it.
     dstd::Result<SegPtr> copy_from(dstd::Span<Seg* const> from) {
         std::int64_t total = 0;
         for (const Seg* s : from) total += s->live;
-        memory::Reservation room;
-        if (memory::explicit_hard_cap() != 0) {
-            // The pieces and their join.
-            constexpr std::size_t FLAT_COPIES = 2;
-            // Those and the take that makes the null rows of a struct.
-            constexpr std::size_t NESTED_COPIES = 3;
-            // The rows taken from a segment and their first place.
-            constexpr std::size_t SEGMENT_INDEX =
-                sizeof(dstd::Vector<std::int64_t>) + sizeof(std::int64_t);
-            std::size_t need = dstd::bits::add_sat(
-                dstd::bits::mul_sat(static_cast<std::size_t>(total),
-                                    sizeof(std::int64_t)),
-                dstd::bits::mul_sat(
-                    from.size(),
-                    SEGMENT_INDEX + kept_.size() * COLUMN_OBJECT_BYTES));
-            // A nested column counts the rows that are copied, so a wide row
-            // that ended asks for nothing.
-            const auto add = [&](std::size_t bytes, std::size_t copies) {
-                need = dstd::bits::add_sat(need,
-                                           dstd::bits::mul_sat(bytes, copies));
-            };
-            dstd::Vector<std::size_t> by_row;
-            for (std::size_t c : kept_) {
-                const bool nested = is_nested(from.front()->cols[c].type());
-                // The row index of that take.
-                if (nested)
-                    add(sizeof(std::int64_t), static_cast<std::size_t>(total));
-                if (std::all_of(from.begin(), from.end(), [&](const Seg* s) {
-                        return nested_by_row(*s->cols[c].handle());
-                    })) {
-                    by_row.push_back(c);
-                    continue;
-                }
-                for (const Seg* s : from)
-                    add(dstd::bits::add_sat(
-                            spill::part_flat_bytes(
-                                s->cols[c], static_cast<std::size_t>(s->live),
-                                static_cast<std::size_t>(s->rows)),
-                            spill::child_index_bytes(s->cols[c])),
-                        nested ? NESTED_COPIES : FLAT_COPIES);
-            }
-            if (!by_row.empty())
-                for (const Entry& e : active_)
-                    if (e.seg->slot >= 0)
-                        for (std::size_t c : by_row)
-                            add(spill::range_gather_bytes(e.seg->cols[c], e.i,
-                                                          1),
-                                NESTED_COPIES);
-            room = memory::detail::current_pool().try_reserve(need);
-            if (!room) return SegPtr();
-        }
-        dstd::Vector<dstd::Vector<std::int64_t>> rows(from.size());
-        for (std::size_t k = 0; k < from.size(); ++k)
-            rows[k].reserve(static_cast<std::size_t>(from[k]->live));
+        // The rows of one segment after the other, and where those of each end.
+        RowVector rows;
+        DFTRACER_UTILS_TRY_VOID(
+            rows.try_resize(static_cast<std::size_t>(total)));
+        dstd::Vector<std::int64_t> ends(from.size(), 0);
+        for (std::size_t k = 1; k < from.size(); ++k)
+            ends[k] = ends[k - 1] + from[k - 1]->live;
         for (const Entry& e : active_)
             if (e.seg->slot >= 0)
-                rows[static_cast<std::size_t>(e.seg->slot)].push_back(e.i);
-        dstd::Vector<std::int64_t> base(from.size(), 0);
-        std::int64_t at = 0;
-        for (std::size_t k = 0; k < from.size(); ++k) {
-            std::sort(rows[k].begin(), rows[k].end());
-            base[k] = at;
-            at += static_cast<std::int64_t>(rows[k].size());
-        }
+                rows[static_cast<std::size_t>(
+                    ends[static_cast<std::size_t>(e.seg->slot)]++)] = e.i;
+        const auto first_of = [&](std::size_t k) {
+            return rows.begin() + (k == 0 ? 0 : ends[k - 1]);
+        };
+        for (std::size_t k = 0; k < from.size(); ++k)
+            std::sort(first_of(k), rows.begin() + ends[k]);
         dstd::Vector<Series> cols;
-        for (std::size_t col : kept_) {
-            dstd::Vector<Series> pieces;
-            pieces.reserve(from.size());
-            for (std::size_t k = 0; k < from.size(); ++k) {
-                Series piece = from[k]->cols[col].take(rows[k]);
-                // A text view would keep the text of the dead rows too.
-                pieces.push_back(piece.is_flat() ? std::move(piece)
-                                                 : piece.materialize());
-            }
-            if (pieces.size() == 1) {
-                cols.push_back(std::move(pieces.front()));
-                continue;
-            }
-            dstd::Vector<const Series*> ptrs;
-            for (const Series& p : pieces) ptrs.push_back(&p);
-            auto joined = concat_columns(ptrs);
-            if (!joined) return joined.error();
-            cols.push_back(std::move(*joined));
+        for (const std::size_t col : kept_) {
+            // A text view would keep the text of the dead rows too.
+            DFTRACER_UTILS_TRY(Series joined,
+                               join_pieces(from, col, rows, ends, true));
+            cols.push_back(std::move(joined));
         }
         SegPtr c = make_copy(std::move(cols), total);
         c->live = total;
         const auto move = [&](Entry& e) {
             if (e.seg->slot < 0) return;
             const auto k = static_cast<std::size_t>(e.seg->slot);
-            const dstd::Vector<std::int64_t>& v = rows[k];
-            e.i = base[k] +
-                  (std::lower_bound(v.begin(), v.end(), e.i) - v.begin());
+            e.i = std::lower_bound(first_of(k), rows.begin() + ends[k], e.i) -
+                  rows.begin();
             e.seg = c.get();
         };
         for (Entry& e : active_) move(e);
@@ -1531,10 +1382,10 @@ class IntervalCursor final : public OrderedJoin {
             }
             std::sort(active_.begin(), active_.end(), earlier);
             // The page takes the room that ordered_ gives back.
-            ordered_ = dstd::Vector<Entry>();
-            dstd::Vector<Ref> page;
-            page.reserve(std::min<std::size_t>(active_.size(),
-                                               PAGE_BYTES / sizeof(Ref) + 1));
+            ordered_.release();
+            dstd::RawBuffer<Ref> page;
+            DFTRACER_UTILS_TRY_VOID(page.try_reserve(std::min<std::size_t>(
+                active_.size(), PAGE_BYTES / sizeof(Ref) + 1)));
             std::uint64_t bytes = 0;
             for (const Entry& e : active_) {
                 page.push_back(Ref{e.seg, e.i});
@@ -1548,8 +1399,8 @@ class IntervalCursor final : public OrderedJoin {
             auto wrote = write_page(page);
             if (!wrote) return wrote;
         }
-        active_ = dstd::Vector<Entry>();
-        ordered_ = dstd::Vector<Entry>();
+        active_.release();
+        ordered_.release();
         dirty_ = true;
         drop_chunks([](Seg& c) {
             c.live = 0;
@@ -1711,8 +1562,8 @@ class IntervalCursor final : public OrderedJoin {
         return !asked_;
     }
 
-    // Makes row `i` of `s` active. False when the share or the hard cap has no
-    // room for its entry until the active rows are written.
+    // Makes row `i` of `s` active. False when there is no room for its entry
+    // until the active rows are written.
     dstd::Result<bool> add_active(const SegPtr& s, std::int64_t i) {
         if (active_.size() == active_.capacity()) {
             constexpr std::size_t FIRST_ENTRIES = 64;
@@ -1723,19 +1574,10 @@ class IntervalCursor final : public OrderedJoin {
                     n, used < share_ ? (share_ - used) / ENTRY_BYTES : 0);
                 if (n <= active_.size()) return false;
             }
-            memory::Reservation room;
-            if (memory::explicit_hard_cap() != 0) {
-                const std::size_t need = n * ENTRY_BYTES;
-                room = memory::detail::current_pool().try_reserve(need);
-                if (!room && !active_.empty()) return false;
-                if (!room)
-                    return dstd::Unexpected(
-                        dstd::Error::from_format<
-                            "{}: no memory for {} bytes of active rows">(
-                            dstd::Condition::OutOfMemory, who_, need));
-            }
-            active_.reserve(n);
-            ordered_.reserve(n);
+            auto grown = active_.try_reserve(n);
+            if (grown) grown = ordered_.try_reserve(n);
+            if (!grown && !active_.empty()) return false;
+            DFTRACER_UTILS_TRY_VOID(std::move(grown));
         }
         hold(s);
         ++s->live;
@@ -1782,8 +1624,8 @@ class IntervalCursor final : public OrderedJoin {
 
     bool outer_;
     dstd::Vector<std::size_t> kept_;  // the columns a copy or a page has
-    dstd::Vector<Entry> active_;
-    dstd::Vector<Entry> ordered_;
+    dstd::RawBuffer<Entry> active_;
+    dstd::RawBuffer<Entry> ordered_;
     dstd::Vector<SegPtr> chunks_;
     std::uint64_t chunk_bytes_ = 0;   // of all chunks_
     std::uint64_t morsel_bytes_ = 0;  // of those that are feed morsels

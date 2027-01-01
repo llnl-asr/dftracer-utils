@@ -225,6 +225,14 @@ def test_labels_follow_the_native_ops_too():
     assert s[1:3].index.to_list() == [10, 20]
 
 
+def test_unique_has_no_labels_when_every_value_is_distinct():
+    s = Series([3, 1, 2], index=["a", "b", "c"], name="v")
+    out = s.unique()
+    assert sorted(out.to_list()) == [1, 2, 3]
+    assert out.name == "v"
+    assert out.index_names() == []
+
+
 def test_pickling_keeps_the_values_and_the_labels():
     import pickle
 

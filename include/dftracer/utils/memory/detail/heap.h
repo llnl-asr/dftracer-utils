@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 namespace dftracer::utils::memory {
 class Pool;
@@ -58,6 +59,37 @@ void* allocate_at(std::size_t size, std::size_t align, Pool& pool, void* site);
  */
 void* try_allocate(std::size_t size, std::size_t align) noexcept;
 
+/**
+ * @brief The block of an allocate() that cannot give a refusal, made before it.
+ *
+ * For a container that grows by itself. Put it before the growth: the next
+ * allocate() of @p size and @p align on this thread takes the block, and the
+ * destructor frees one that was not taken. A size under LEAST is only tried,
+ * and a size of 0 asks for nothing.
+ */
+class BlockAhead {
+   public:
+    static constexpr std::size_t LEAST = 1024;
+
+    BlockAhead(std::size_t size, std::size_t align) noexcept;
+    ~BlockAhead();
+    BlockAhead(const BlockAhead&) = delete;
+    BlockAhead& operator=(const BlockAhead&) = delete;
+
+    /// False when the request was refused.
+    bool has_room() const noexcept { return has_room_; }
+
+   private:
+    friend void* allocate(std::size_t size, std::size_t align);
+    static void* take(std::size_t size, std::size_t align) noexcept;
+
+    std::size_t size_;
+    std::size_t align_;
+    void* block_;
+    bool has_room_;
+    BlockAhead* outer_;
+};
+
 /// A block of over 1 MiB can take 1 / LARGE_BLOCK_STEPS more than its size, as
 /// its class rounds it up.
 inline constexpr std::size_t LARGE_BLOCK_STEPS = 8;
@@ -96,6 +128,8 @@ std::uint32_t fork_count() noexcept;
  * when the hard cap refused the thread's last backing.
  */
 [[noreturn]] void out_of_memory(std::size_t size) noexcept;
+/// The same with @p why, the text of a refusal that a caller heard.
+[[noreturn]] void out_of_memory(std::string_view why) noexcept;
 
 /// Charge @p bytes of anonymous memory mapped outside the heap, such as an
 /// io_uring ring, within the fallible cap. Charge the whole mapping, rounded
@@ -139,6 +173,11 @@ void deallocate_retained(void* p, std::size_t size) noexcept;
  */
 void* reallocate(void* p, std::size_t old_size, std::size_t new_size,
                  std::size_t align);
+
+/// Like reallocate(), but null when the memory is not available, and then
+/// @p p and its bytes stay as they were.
+void* try_reallocate(void* p, std::size_t old_size, std::size_t new_size,
+                     std::size_t align) noexcept;
 
 /**
  * @brief Give idle memory back to the operating system.

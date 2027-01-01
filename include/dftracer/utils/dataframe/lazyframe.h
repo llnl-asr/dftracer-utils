@@ -116,8 +116,10 @@ struct Morsel {
 };
 
 /// What reading a @ref Cursor gives: the next morsel, nullopt at the end of
-/// the stream, or the error that ended the read. After an error the cursor
-/// gives nothing more.
+/// the stream, or an error. After an error each later call gives the same
+/// error, or the cursor goes on as if the refused call never came: it never
+/// leaves rows out or gives them twice. The engine holds a source's first error
+/// itself.
 using MorselResult = dstd::Result<dstd::Optional<Morsel>>;
 
 /// A stateful reader over one Source. next() returns the next morsel, or
@@ -687,9 +689,9 @@ class LazyFrame {
     /// makes it null); other columns pass through.
     LazyFrame fill_nan(Scalar value) const;
     /// Keeps the rows at `indices` (arbitrary order, repeats allowed), as
-    /// DataFrame::take. Not streaming: the whole frame must be resident before
-    /// the indices can be applied.
-    LazyFrame take(dstd::Vector<std::int64_t> indices) const;
+    /// DataFrame::take. The plan keeps a copy of them. Not streaming: the whole
+    /// frame must be resident before the indices can be applied.
+    LazyFrame take(dstd::Span<const std::int64_t> indices) const;
     /// Keeps rows where the precomputed `mask` is true, positionally aligned to
     /// this frame's rows. Streams: each morsel consumes the matching mask
     /// slice. Named apart from filter(Expr) - a mask column is data, not a

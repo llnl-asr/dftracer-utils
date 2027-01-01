@@ -1974,6 +1974,11 @@ def _series_nulls(type_id: int, n: int) -> PublicSeries:
     ...
 
 
+def _series_positions(n: int, start: int) -> PublicSeries:
+    """The Int64 column ``start .. start + n - 1``."""
+    ...
+
+
 def _group_distinct(
     keys: Sequence[PublicSeries], value: PublicSeries
 ) -> tuple[list[PublicSeries], PublicSeries] | None:
@@ -2919,6 +2924,7 @@ _EXPORTS = (
     "_series_from_arrow",
     "_tz_set_search_path",
     "_series_nulls",
+    "_series_positions",
     "_group_distinct",
     "_number_rows",
     "_unstack_positions",

@@ -346,8 +346,8 @@ TEST_CASE("agg_merge refuses a typed and an untyped set_union partial") {
         dftu_utils_test::ok(dataframe::agg_accumulate(*first, key, vals, 0, 1));
         dftu_utils_test::ok(
             dataframe::agg_accumulate(*second, key, vals, 1, 2));
-        dataframe::agg_merge(*first, *second);
-        const dstd::Result<void> checked = dataframe::agg_check(*first);
+        const dstd::Result<void> checked =
+            dataframe::agg_merge(*first, *second);
         REQUIRE(!checked.has_value());
         CHECK(dstd::StringView(checked.error().message())
                   .find("typed in one partial and untyped") !=

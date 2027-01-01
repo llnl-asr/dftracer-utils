@@ -614,18 +614,17 @@ dstd::Result<dataframe::DataFrame> finalize_engine_result(
     if (clips_occupancy(plan) && dataframe::agg_group_count(st) > 0) {
         const auto win = occupancy_window(plan).value_or(dstd::make_pair(
             std::uint64_t{0}, std::numeric_limits<std::uint64_t>::max()));
-        dataframe::AggStatePtr clipped = dataframe::agg_clip_occupancy(
-            st, win.first, win.second,
-            static_cast<std::int64_t>(plan.time_bucket_us), plan.time_scale,
-            bucket_offset(plan));
-        dataframe::DataFrame r = dataframe::agg_finalize(*clipped, names);
-        if (auto checked = dataframe::agg_check(*clipped); !checked)
-            return checked.error();
+        DFTRACER_UTILS_TRY(const dataframe::AggStatePtr clipped,
+                           dataframe::agg_clip_occupancy(
+                               st, win.first, win.second,
+                               static_cast<std::int64_t>(plan.time_bucket_us),
+                               plan.time_scale, bucket_offset(plan)));
+        DFTRACER_UTILS_TRY(dataframe::DataFrame r,
+                           dataframe::agg_finalize(*clipped, names));
         return finalize_engine_frame(std::move(r), plan, build_dyn_specs(plan));
     }
-    dataframe::DataFrame r = dataframe::agg_finalize(st, names);
-    if (auto checked = dataframe::agg_check(st); !checked)
-        return checked.error();
+    DFTRACER_UTILS_TRY(dataframe::DataFrame r,
+                       dataframe::agg_finalize(st, names));
     return finalize_engine_frame(std::move(r), plan, build_dyn_specs(plan));
 }
 
@@ -1388,8 +1387,8 @@ coro::CoroTask<dstd::Result<dataframe::DataFrame>> aggregated_no_rows(
     const dataframe::AggStatePtr state = empty_state(*spec);
     auto finalizing = finalize_scan_result(*state, plan);
     auto made = co_await std::move(finalizing);
-    if (!made) co_return made;
-    co_return dataframe::no_rows_of(*made);
+    if (made) made = dataframe::no_rows_of(*made);
+    co_return made;
 }
 
 namespace {

@@ -5,6 +5,7 @@
 // included; the errors a UDAF or its call reports reach the caller.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/refuse_steps.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/frame_ops.h>
@@ -663,6 +664,75 @@ TEST_CASE("the tree of a window holds only the levels its frames can use") {
     const std::int64_t nodes = rows + rows / 2 + rows / 4 + rows / 8;
     CHECK(counter("udaf_plugin_inits") - inits == nodes + rows);
 }
+
+#if DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("a refused request of a UDAF window gives its error") {
+    using dataframe::op_inputs::check_no_ending;
+    using dataframe::op_inputs::refuse_steps;
+    using dataframe::op_inputs::RefuseNth;
+    auto set = load();
+    const DataFrame df = make_big(600, 2);
+    for (const char* name : {"usumr", "usum", "uhash", "userial"}) {
+        for (const Frame& f : {Frame{"rows 3", 2, 0, WindowFrameMode::Rows},
+                               Frame{"rows 64", 63, 0, WindowFrameMode::Rows},
+                               Frame{"range 7", 12, 0, WindowFrameMode::Range},
+                               Frame{"rows whole", UNBOUNDED, UNBOUNDED,
+                                     WindowFrameMode::Rows}}) {
+            CAPTURE(name);
+            CAPTURE(f.label);
+            const auto run_window = [&] {
+                return window_of(df, {udaf_of(name, "x", 1, f.preceding,
+                                              f.following, f.mode)});
+            };
+            CHECK(refuse_steps(run_window, RefuseNth::Which::One, "window") >
+                  0);
+            check_no_ending([&] { CHECK(run_window().has_value()); });
+        }
+    }
+}
+
+TEST_CASE("a refused text of a UDAF window wins over a value of no use") {
+    using dataframe::op_inputs::RefuseNth;
+    auto set = load();
+    // The first partition gives a text, then the second one an integer.
+    const std::int64_t part[] = {0, 1};
+    const std::int64_t order[] = {0, 0};
+    const std::int64_t value[] = {2, 1};
+    const std::uint8_t valid[] = {3};
+    const DataFrame df = pov_frame(part, order, value, valid);
+    int refused = 0;
+    for (int nth = 0;; ++nth) {
+        CAPTURE(nth);
+        const RefuseNth hook(nth);
+        const auto got = window_of(
+            df, {udaf_of("utext", "x", 1, 3, 0, WindowFrameMode::Rows)});
+        const bool was_refused = hook.was_refused();
+        REQUIRE(!got.has_value());
+        CHECK(got.error().is(was_refused ? dstd::Condition::OutOfMemory
+                                         : dstd::Condition::InvalidArgument));
+        if (!was_refused) break;
+        ++refused;
+    }
+    CHECK(refused > 0);
+}
+
+TEST_CASE("a refused UDAF window destroys each state that it made") {
+    using dataframe::op_inputs::refuse_steps;
+    auto set = load();
+    const DataFrame df = make_big(600, 2);
+    for (const std::int64_t back : {2, 63}) {
+        CAPTURE(back);
+        const std::int64_t inits = counter("udaf_plugin_inits");
+        const std::int64_t destroys = counter("udaf_plugin_destroys");
+        CHECK(refuse_steps([&] {
+                  return window_of(df, {udaf_of("udistinct", "x", 1, back, 0,
+                                                WindowFrameMode::Rows)});
+              }) > 0);
+        CHECK(counter("udaf_plugin_inits") - inits ==
+              counter("udaf_plugin_destroys") - destroys);
+    }
+}
+#endif
 
 TEST_CASE("a sliding UDAF over frames reaching the end of a long partition") {
     auto set = load();

@@ -63,41 +63,43 @@ inline bool ticks_differ(const dftu_series& a, const dftu_series& b) noexcept {
 
 /// Each tick of `c` times `ratio` as Int64, a null row kept; an invalid Series
 /// when one does not fit.
-inline Series ticks_times(const dftu_series& c, std::int64_t ratio) {
-    const std::int64_t n = c.length;
-    dstd::Vector<std::int64_t> out(static_cast<std::size_t>(n), 0);
-    dstd::Vector<std::uint8_t> valid(static_cast<std::size_t>((n + 7) / 8), 0);
-    for (std::int64_t i = 0; i < n; ++i) {
+inline dstd::Result<Series> ticks_times(const dftu_series& c,
+                                        std::int64_t ratio) {
+    DFTRACER_UTILS_TRY(auto out,
+                       MarkedColumn<std::int64_t>::try_make(c.length, 0));
+    for (std::int64_t i = 0; i < c.length; ++i) {
         std::int64_t tick = 0;
         if (!try_cell_i64(&c, i, tick)) continue;
-        if (dstd::bits::mul_overflow(tick, ratio,
-                                     &out[static_cast<std::size_t>(i)]))
-            return Series{};
-        valid[static_cast<std::size_t>(i >> 3)] |=
-            static_cast<std::uint8_t>(1u << (i & 7));
+        if (dstd::bits::mul_overflow(tick, ratio, &out[i])) return Series{};
+        out.mark(i);
     }
-    return Series::flat(TypeId::Int64, out.data(), n, valid.data());
+    return std::move(out).finish(TypeId::Int64);
 }
 
 /// `fn(a, b, rest...)` on the two columns of @ref ticks_differ as Int64 counts
-/// of the shorter tick. Null, with the reason logged, when a value does not fit
-/// 64 bits in it.
+/// of the shorter tick. Null when the memory is not available, with the error
+/// left by @ref keep_refusal, or when a value does not fit 64 bits in it, with
+/// that logged.
 template <class Fn, class... Rest>
 dftu_series* in_one_tick(const dftu_series& a, const dftu_series& b, Fn fn,
                          Rest... rest) {
     const std::int64_t of_a = tick_nanos(a.type, a.time_unit());
     const std::int64_t of_b = tick_nanos(b.type, b.time_unit());
     const std::int64_t tick = std::min(of_a, of_b);
-    const Series x = ticks_times(a, of_a / tick);
-    const Series y = ticks_times(b, of_b / tick);
-    if (!x.valid() || !y.valid()) {
+    const auto x = ticks_times(a, of_a / tick);
+    const auto y = ticks_times(b, of_b / tick);
+    if (!x || !y) {
+        keep_refusal(x ? y.error() : x.error());
+        return nullptr;
+    }
+    if (!x->valid() || !y->valid()) {
         DFTRACER_UTILS_LOG_ERROR(
             "a time value of type '{}' or '{}' does not fit 64 bits in the "
             "finer unit of the two",
             type_name(a.type), type_name(b.type));
         return nullptr;
     }
-    return fn(x.handle(), y.handle(), rest...);
+    return fn(x->handle(), y->handle(), rest...);
 }
 
 }  // namespace dftracer::utils::dataframe

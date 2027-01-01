@@ -22,7 +22,7 @@ inline DataFrame accumulated_whole(dstd::Span<const AggSpec> specs,
     auto full =
         dataframe::agg_new(dstd::Vector<AggSpec>(specs.begin(), specs.end()));
     dftu_utils_test::ok(dataframe::agg_accumulate(*full, key, vals));
-    return dataframe::agg_finalize(*full, "k");
+    return dftu_utils_test::ok(dataframe::agg_finalize(*full, "k"));
 }
 
 /// Rows [0, split) and [split, end) accumulated into two states. The second
@@ -39,10 +39,10 @@ inline DataFrame merged_across_blob(dstd::Span<const AggSpec> specs,
         dataframe::agg_new(dstd::Vector<AggSpec>(specs.begin(), specs.end()));
     dftu_utils_test::ok(
         dataframe::agg_accumulate(*second, key, vals, split, end));
-    auto rebuilt = dftu_utils_test::ok(
-        dataframe::agg_deserialize(dataframe::agg_serialize(*second)));
-    dataframe::agg_merge(*first, *rebuilt);
-    return dataframe::agg_finalize(*first, "k");
+    auto rebuilt = dftu_utils_test::ok(dataframe::agg_deserialize(
+        dftu_utils_test::ok(dataframe::agg_serialize(*second))));
+    dftu_utils_test::ok(dataframe::agg_merge(*first, *rebuilt));
+    return dftu_utils_test::ok(dataframe::agg_finalize(*first, "k"));
 }
 
 /// `c1` grouped by `k1` and `c2` grouped by `k2` into two states, merged.
@@ -56,7 +56,7 @@ inline AggStatePtr merged_partials(dstd::Span<const AggSpec> specs,
     dstd::Vector<const Series*> v1{&c1}, v2{&c2};
     dftu_utils_test::ok(dataframe::agg_accumulate(*s1, k1, v1));
     dftu_utils_test::ok(dataframe::agg_accumulate(*s2, k2, v2));
-    dataframe::agg_merge(*s1, *s2);
+    dftu_utils_test::ok(dataframe::agg_merge(*s1, *s2));
     return s1;
 }
 

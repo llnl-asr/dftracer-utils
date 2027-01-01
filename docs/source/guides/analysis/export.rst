@@ -351,7 +351,7 @@ The IPC format is ``arrow::Writer`` and ``arrow::Reader`` in ``dftracer/utils/ar
    arrow::Writer writer = arrow::Writer::to_buffer();
    writer.write(df);
    writer.finish();
-   dstd::Vector<std::uint8_t> bytes = writer.take_bytes();
+   dstd::RawBuffer<std::uint8_t> bytes = writer.take_bytes();
 
    dstd::Result<arrow::Reader> reader =
        arrow::Reader::from_bytes(dstd::Span<const std::uint8_t>(

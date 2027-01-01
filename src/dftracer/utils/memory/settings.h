@@ -208,6 +208,49 @@ void note_refused(Refused why) noexcept;
 Refused last_refused() noexcept;
 std::size_t last_refused_cap() noexcept;
 
+/// While one is open, a request of this thread that can be refused is made as
+/// one that cannot: its caller would end the process for the refusal, and so
+/// the request may use the room that is kept for those. The threads of a
+/// parallel_for do not see it: they are refused at the limit, and the caller
+/// then ends the process.
+class EndingScope {
+   public:
+    /// With @p is_ending false, for a request inside one that the caller can do
+    /// without: that one is refused as it is with no scope open.
+    explicit EndingScope(bool is_ending = true) noexcept;
+    ~EndingScope();
+    EndingScope(const EndingScope&) = delete;
+    EndingScope& operator=(const EndingScope&) = delete;
+
+    static bool is_open() noexcept;
+
+   private:
+    // The thread's own, kept as each lookup of a thread local costs a call.
+    bool& is_open_;
+    bool outer_;
+};
+
+/// While one is open, a request of this thread that can be refused may use the
+/// room that is kept for those that cannot. For the blocks of work whose bytes
+/// were asked for before: the heap takes them by the page, which is a little
+/// more. A reservation does not see it. The tasks of a parallel_for inside one
+/// have it too.
+class GrantedScope {
+   public:
+    /// With @p is_granted false, the one outside stays as it is.
+    explicit GrantedScope(bool is_granted = true) noexcept;
+    ~GrantedScope();
+    GrantedScope(const GrantedScope&) = delete;
+    GrantedScope& operator=(const GrantedScope&) = delete;
+
+    static bool is_open() noexcept;
+
+   private:
+    bool outer_;
+};
+/// limit_for() of a block that the heap backs for this thread.
+Limit block_limit(bool fallible) noexcept;
+
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
 /// Points inside a cap check where a test runs code to force a schedule.
 enum class CapProbe : std::uint8_t {
@@ -308,6 +351,17 @@ enum class CapProbe : std::uint8_t {
     /// A holder found that a request has room now and has not dropped it yet.
     RequestChecked,
 };
+/// Sees each request for heap memory before the heap does, on the thread that
+/// makes it. @p is_fallible is false when a refusal ends the process. False
+/// refuses a request that can be refused and is not read for any other.
+using RequestHook = bool (*)(std::size_t bytes, bool is_fallible) noexcept;
+/// Null removes the hook.
+void set_request_probe(RequestHook hook) noexcept;
+using EndingHook = void (*)() noexcept;
+/// Sees each @ref note_ending, on its thread. Null removes the hook.
+void set_ending_probe(EndingHook hook) noexcept;
+/// The caller opens an @ref EndingScope around code that could say no.
+void note_ending() noexcept;
 using CapProbeHook = void (*)(CapProbe point) noexcept;
 /// Null removes the hook.
 void set_cap_probe(CapProbeHook hook) noexcept;
@@ -324,6 +378,8 @@ bool take_map_failure() noexcept;
 void set_cap_stall_ms(std::uint64_t ms) noexcept;
 /// The exact bytes of the reservations the cap admitted and has not released.
 std::size_t admitted_reservations() noexcept;
+#else
+inline void note_ending() noexcept {}
 #endif
 
 }  // namespace dftracer::utils::memory::detail

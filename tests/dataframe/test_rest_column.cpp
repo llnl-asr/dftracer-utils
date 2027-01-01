@@ -21,6 +21,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
+#include <span_list.h>
 #include <task_result.h>
 
 #include <algorithm>
@@ -347,7 +348,11 @@ TEST_SUITE("rest column") {
             {"head", [](const LazyFrame& l) { return l.head(5); }},
             {"slice", [](const LazyFrame& l) { return l.slice(2, 4); }},
             {"tail", [](const LazyFrame& l) { return l.tail(4); }},
-            {"take", [](const LazyFrame& l) { return l.take({4, 0, 7, 5}); }},
+            {"take",
+             [](const LazyFrame& l) {
+                 return l.take(
+                     dftu_utils_test::span_of<std::int64_t>({4, 0, 7, 5}));
+             }},
             {"reverse", [](const LazyFrame& l) { return l.reverse(); }},
             {"sort", [](const LazyFrame& l) { return l.sort_by("a"); }},
             {"sort multi",

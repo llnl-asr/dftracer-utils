@@ -167,7 +167,7 @@ Series rows_of(const Series& c, std::int64_t first, std::int64_t count) {
 bool check_joins(const Parts& parts, bool has_cells, bool may_refuse) {
     const dstd::Result<Series> whole = as_one(parts);
     JoinedColumn joined("k");
-    for (const Series& p : parts) joined.add(p);
+    for (const Series& p : parts) ok(joined.add(p));
     if (const auto one = joined.check(); !one) {
         check_named(one.error());
         REQUIRE((may_refuse || !whole.has_value()));
@@ -235,7 +235,7 @@ TEST_CASE("lists of two item types join as their items do") {
         const Series* const parts[] = {&a, &b};
         const Series whole = ok(join_parts(parts));
         JoinedColumn joined("k");
-        for (const Series* p : parts) joined.add(*p);
+        for (const Series* p : parts) ok(joined.add(*p));
         CHECK(joined.check().has_value());
         std::int64_t row = 0;
         for (const Series* p : parts) {
@@ -275,8 +275,8 @@ TEST_CASE("maps and fixed lists of two item types are refused by name") {
     for (const Series& a : lists)
         for (const Series& b : lists) {
             JoinedColumn joined("k");
-            joined.add(a);
-            joined.add(b);
+            ok(joined.add(a));
+            ok(joined.add(b));
             const auto one = joined.check();
             CHECK(one.has_value() == (a.data_type() == b.data_type()));
             if (!one) check_named(one.error());
@@ -290,14 +290,14 @@ TEST_CASE("a part that has the joined type is not copied") {
     const Series* two[] = {&list, &list};
     const Series chunked = ok(concat_columns(two));
     JoinedColumn numbers("k"), lists("k");
-    numbers.add(part);
-    numbers.add(Series::nulls(TypeId::Int64, 1));
+    ok(numbers.add(part));
+    ok(numbers.add(Series::nulls(TypeId::Int64, 1)));
     CHECK(numbers.varies());
     CHECK(!numbers.meets());
     CHECK(ok(numbers.cells(part)).data<std::int8_t>() ==
           part.data<std::int8_t>());
-    lists.add(list);
-    lists.add(chunked);
+    ok(lists.add(list));
+    ok(lists.add(chunked));
     CHECK(!lists.varies());
 }
 
@@ -355,8 +355,9 @@ TEST_CASE("a joined column keeps no cell of a wide part") {
         fields.push_back(make_string({text, text}));
     }
     JoinedColumn joined("k");
-    joined.add(Series::structs(dstd::Span<const dstd::String>(names),
-                               std::move(fields)));
+    const auto added = joined.add(Series::structs(
+        dstd::Span<const dstd::String>(names), std::move(fields)));
+    REQUIRE(added.has_value());
     const Series& kept = joined.like();
     CHECK(kept.length() == 0);
     CHECK(kept.num_children() == static_cast<std::int64_t>(FIELDS));
@@ -374,7 +375,8 @@ TEST_CASE("a part of one type in chunks is read in place") {
     JoinedColumn numbers("k");
     const CapGuard guard(cap_with(ROOM));
     const std::size_t before = memory::detail::backed_total();
-    for (const Series* part : {&cells, &chunked, &picked}) numbers.add(*part);
+    for (const Series* part : {&cells, &chunked, &picked})
+        ok(numbers.add(*part));
     CHECK(!numbers.varies());
     CHECK(memory::detail::backed_total() < before + ROOM / 4);
 }
@@ -401,7 +403,7 @@ TEST_CASE("the fields of a struct in any layout are read in place") {
     const CapGuard guard(cap_with(ROOM));
     const std::size_t before = memory::detail::backed_total();
     const Series* const parts[] = {&one, &picked, &entries, &chunked};
-    for (const Series* part : parts) joined.add(*part);
+    for (const Series* part : parts) ok(joined.add(*part));
     CHECK(memory::detail::backed_total() < before + ROOM / 4);
     CHECK(!joined.varies());
     CHECK(joined.like().data_type() == one.data_type());
@@ -415,9 +417,9 @@ TEST_CASE("a flat part of text beside a part of views leaves in views") {
     for (const bool is_flat_first : {false, true}) {
         CAPTURE(is_flat_first);
         JoinedColumn joined("k");
-        joined.add(is_flat_first ? flat : views);
+        ok(joined.add(is_flat_first ? flat : views));
         CHECK_FALSE(joined.varies());
-        joined.add(is_flat_first ? views : flat);
+        ok(joined.add(is_flat_first ? views : flat));
         CHECK(joined.varies());
         const Series cells = ok(joined.cells(flat));
         CHECK(cells.encoding() == Encoding::View);
@@ -440,8 +442,8 @@ TEST_CASE("only the rows of a view say what a column holds") {
                                 list.take(rows).materialize()};
         for (const Series& part : parts) {
             JoinedColumn joined("k");
-            joined.add(texts);
-            joined.add(part);
+            ok(joined.add(texts));
+            ok(joined.add(part));
             CHECK(joined.check().has_value());
             CHECK(joined.like().data_type() == texts.data_type());
         }
@@ -459,8 +461,8 @@ TEST_CASE("a null of a list of fixed size has items in any layout") {
                                 lists.take(rows).materialize()};
         for (const Series& part : parts) {
             JoinedColumn joined("k");
-            joined.add(pairs);
-            joined.add(part);
+            ok(joined.add(pairs));
+            ok(joined.add(part));
             CHECK(!joined.check().has_value());
         }
     }
@@ -480,8 +482,8 @@ TEST_CASE("a code with no list or struct is a null in a join of two types") {
         const Series lists = coded(list_of({0, 2}, i64s({5, 6})), no_entry);
         const Series doubles = list_of({0, 1}, f64s({0.5}));
         JoinedColumn joined;
-        joined.add(lists);
-        joined.add(doubles);
+        ok(joined.add(lists));
+        ok(joined.add(doubles));
         const Series cells = ok(joined.cells(lists));
         REQUIRE(cells.length() == 2);
         CHECK(!cells.is_null(0));
@@ -525,8 +527,8 @@ TEST_CASE("a typed part of the same type gives the joined column a type") {
         for (const bool is_first : {false, true}) {
             CAPTURE(is_first);
             JoinedColumn column("v");
-            column.add(is_first ? typed : none);
-            column.add(is_first ? none : typed);
+            ok(column.add(is_first ? typed : none));
+            ok(column.add(is_first ? none : typed));
             CHECK_FALSE(column.like().data_type().is_untyped());
             for (const Series& part : {untyped_nulls(0), untyped_nulls(1)})
                 CHECK_FALSE(ok(column.cells(part)).data_type().is_untyped());

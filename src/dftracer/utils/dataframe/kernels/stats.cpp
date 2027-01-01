@@ -7,12 +7,14 @@
 #include <dftracer/utils/dataframe/internal/exact_cells.h>
 #include <dftracer/utils/dataframe/internal/numeric_dispatch.h>
 #include <dftracer/utils/dataframe/internal/one_tick.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/quantile_lerp.h>
 #include <dftracer/utils/dataframe/internal/string_reader.h>  // is_string_column
 #include <dftracer/utils/dataframe/internal/value_ids.h>
 #include <dftracer/utils/dataframe/kernels/cast.h>            // cast_simd
 #include <dftracer/utils/dataframe/kernels/field_stat.h>  // field_stat_reduce
 #include <dftracer/utils/dataframe/kernels/filter.h>      // take
+#include <dftracer/utils/dataframe/kernels/rows.h>
 #include <dftracer/utils/dataframe/kernels/running.h>
 #include <dftracer/utils/dataframe/kernels/sort.h>  // argsort, parallel_packed_sort
 #include <dftracer/utils/dataframe/kernels/stats.h>
@@ -88,11 +90,12 @@ void fill_dense_parallel(const dftu_series& h, double* dst) {
 // so it goes through the SIMD cast fast path (memcpy for Float64, one
 // Convert/Promote for Float32/Int32/Int64); only the null-skipping compaction
 // path stays scalar.
-dstd::Vector<double> nonnull_values(const Series& v) {
+dstd::Result<dstd::RawBuffer<double>> nonnull_values(const Series& v) {
     const std::int64_t n = v.length();
     const dftu_series& h = *v.handle();
+    dstd::RawBuffer<double> out;
     if (n > 0 && v.encoding() == Encoding::Flat && v.null_count() == 0) {
-        dstd::Vector<double> out(static_cast<std::size_t>(n));
+        DFTRACER_UTILS_TRY_VOID(out.try_resize(static_cast<std::size_t>(n)));
         fill_dense(h, out.data());
         return out;
     }
@@ -100,28 +103,29 @@ dstd::Vector<double> nonnull_values(const Series& v) {
         // Each chunk takes the fast path of its own encoding; a per-cell walk
         // would search the chunk starts for every row.
         const std::int64_t nulls = cell_null_count(h);
+        DFTRACER_UTILS_TRY_VOID(
+            out.try_resize(static_cast<std::size_t>(n - nulls)));
         if (nulls == 0) {
-            dstd::Vector<double> out(static_cast<std::size_t>(n));
             fill_dense_parallel(h, out.data());
             return out;
         }
-        dstd::Vector<double> out;
-        out.reserve(static_cast<std::size_t>(n - nulls));
+        double* at = out.data();
         for (const auto& piece : h.nested) {
-            Series chunk{piece.series.get()};
-            const dstd::Vector<double> part = nonnull_values(chunk);
-            chunk.release();
-            out.insert(out.end(), part.begin(), part.end());
+            const Series chunk{dftu_series_share(piece.series.get())};
+            DFTRACER_UTILS_TRY(const auto part, nonnull_values(chunk));
+            at = std::copy(part.begin(), part.end(), at);
         }
         return out;
     }
     if (v.encoding() == Encoding::Constant) {
         const std::int64_t present = n - cell_null_count(h);
-        if (present == 0) return {};
+        if (present == 0) return out;
         std::int64_t first = 0;
         while (cell_is_null(&h, first)) ++first;
-        return dstd::Vector<double>(static_cast<std::size_t>(present),
-                                    cell_f64(&h, first));
+        DFTRACER_UTILS_TRY_VOID(
+            out.try_resize(static_cast<std::size_t>(present)));
+        std::fill(out.begin(), out.end(), cell_f64(&h, first));
+        return out;
     }
     // Nulls, or a view: compact per chunk in parallel, then stitch. A flat
     // Float64 / Int64 column reads its buffers directly; the rest goes
@@ -130,7 +134,9 @@ dstd::Vector<double> nonnull_values(const Series& v) {
     const bool has_nulls = !layered && v.null_count() > 0;
     constexpr std::int64_t GRAIN = std::int64_t{1} << 16;
     const std::int64_t chunks = (n + GRAIN - 1) / GRAIN;
-    dstd::Vector<dstd::Vector<double>> parts(static_cast<std::size_t>(chunks));
+    dstd::Vector<dstd::RawBuffer<double>> parts(
+        static_cast<std::size_t>(chunks));
+    TaskRefusals refused;
     const std::uint8_t* valid =
         h.encoding == Encoding::Flat && h.validity.block() ? h.validity.data()
                                                            : nullptr;
@@ -138,8 +144,12 @@ dstd::Vector<double> nonnull_values(const Series& v) {
         h.encoding == Encoding::Flat && h.data.block() &&
         (v.type() == TypeId::Float64 || v.type() == TypeId::Int64);
     parallel_for(n, GRAIN, [&](std::int64_t b, std::int64_t e) {
-        dstd::Vector<double>& out = parts[static_cast<std::size_t>(b / GRAIN)];
-        out.reserve(static_cast<std::size_t>(e - b));
+        dstd::RawBuffer<double>& part =
+            parts[static_cast<std::size_t>(b / GRAIN)];
+        // Room for every row, so no push below grows it.
+        if (refused.is_set() ||
+            !refused.granted(part.try_reserve(static_cast<std::size_t>(e - b))))
+            return;
         if (flat64) {
             const auto* d =
                 reinterpret_cast<const std::uint8_t*>(h.data.data());
@@ -148,25 +158,26 @@ dstd::Vector<double> nonnull_values(const Series& v) {
                 if (valid && !((valid[i >> 3] >> (i & 7)) & 1)) continue;
                 std::uint64_t bits;
                 std::memcpy(&bits, d + static_cast<std::size_t>(i) * 8, 8);
-                out.push_back(is_f ? std::bit_cast<double>(bits)
-                                   : static_cast<double>(
-                                         std::bit_cast<std::int64_t>(bits)));
+                part.push_back(is_f ? std::bit_cast<double>(bits)
+                                    : static_cast<double>(
+                                          std::bit_cast<std::int64_t>(bits)));
             }
             return;
         }
         for (std::int64_t i = b; i < e; ++i) {
             if (layered) {
                 double x = 0.0;
-                if (try_cell_f64(&h, i, x)) out.push_back(x);
+                if (try_cell_f64(&h, i, x)) part.push_back(x);
             } else if (!has_nulls || !v.is_null(i)) {
-                out.push_back(read_f64(v, i));
+                part.push_back(read_f64(v, i));
             }
         }
     });
+    DFTRACER_UTILS_TRY_VOID(refused.result());
     dstd::Vector<std::size_t> at(parts.size() + 1, 0);
     for (std::size_t c = 0; c < parts.size(); ++c)
         at[c + 1] = at[c] + parts[c].size();
-    dstd::Vector<double> out(at.back());
+    DFTRACER_UTILS_TRY_VOID(out.try_resize(at.back()));
     parallel_for(
         static_cast<std::int64_t>(parts.size()), 1,
         [&](std::int64_t b, std::int64_t e) {
@@ -369,23 +380,24 @@ bool bracket_order_statistics(const T* x, std::size_t n,
         out = {static_cast<double>(low), static_cast<double>(low)};
         return true;
     }
-    dstd::Vector<dstd::Vector<T>> parts(chunks);
+    // With no room the caller takes another way.
+    dstd::RawBuffer<T> held;
+    if (!held.try_resize(in)) return false;
+    dstd::Vector<T*> starts(chunks);
+    T* start = held.data();
+    for (std::size_t c = 0; c < chunks; ++c) {
+        starts[c] = start;
+        start += inside[c];
+    }
     parallel_for(static_cast<std::int64_t>(n), GRAIN,
                  [&](std::int64_t b, std::int64_t e) {
-                     const auto c = static_cast<std::size_t>(b) / GRAIN;
-                     dstd::Vector<T>& part = parts[c];
-                     part.reserve(inside[c]);
+                     T* to = starts[static_cast<std::size_t>(b) / GRAIN];
                      for (std::int64_t i = b; i < e; ++i) {
                          const auto si = static_cast<std::size_t>(i);
                          const T v = x[si];
-                         if (valid(si) && v >= low && v <= high)
-                             part.push_back(v);
+                         if (valid(si) && v >= low && v <= high) *to++ = v;
                      }
                  });
-    dstd::Vector<T> held;
-    held.reserve(in);
-    for (const auto& part : parts)
-        held.insert(held.end(), part.begin(), part.end());
     const std::size_t at = lo - lt;
     const auto nth = held.begin() + static_cast<std::ptrdiff_t>(at);
     std::nth_element(held.begin(), nth, held.end());
@@ -435,7 +447,10 @@ dstd::Pair<double, double> two_order_statistics(const T* x, std::size_t n,
     const std::size_t chunks = (n + static_cast<std::size_t>(GRAIN) - 1) /
                                static_cast<std::size_t>(GRAIN);
     dstd::Vector<std::size_t> hist(chunks * BUCKETS, 0);
-    Scratch<std::uint16_t> which(n);  // each value's bucket, found once
+    // Each value's bucket, found once. With no room the caller sorts.
+    auto buckets = Scratch<std::uint16_t>::try_make(n);
+    if (!buckets) return {std::nan(""), std::nan("")};
+    Scratch<std::uint16_t>& which = *buckets;
     parallel_for(
         static_cast<std::int64_t>(n), GRAIN,
         [&](std::int64_t b, std::int64_t e) {
@@ -468,24 +483,30 @@ dstd::Pair<double, double> two_order_statistics(const T* x, std::size_t n,
     if (lo + 1 < present)
         while (start[b1 + 1] <= lo + 1) ++b1;
     if (start[b1 + 1] - start[b0] > n / 4) return {std::nan(""), std::nan("")};
-    dstd::Vector<dstd::Vector<T>> parts(chunks);
-    parallel_for(
-        static_cast<std::int64_t>(n), GRAIN,
-        [&](std::int64_t b, std::int64_t e) {
-            dstd::Vector<T>& out = parts[static_cast<std::size_t>(b) / GRAIN];
-            for (std::int64_t i = b; i < e; ++i) {
-                const std::size_t k = which[static_cast<std::size_t>(i)];
-                if (k < b0 || k > b1) continue;
-                const T v = x[static_cast<std::size_t>(i)];
-                if constexpr (std::is_floating_point_v<T>) {
-                    if (std::isnan(v)) continue;
-                }
-                out.push_back(v);
-            }
-        });
-    dstd::Vector<T> held;
-    held.reserve(start[b1 + 1] - start[b0]);
-    for (const auto& p : parts) held.insert(held.end(), p.begin(), p.end());
+    dstd::Vector<dstd::RawBuffer<T>> parts(chunks);
+    TaskRefusals refused;
+    parallel_for(static_cast<std::int64_t>(n), GRAIN,
+                 [&](std::int64_t b, std::int64_t e) {
+                     dstd::RawBuffer<T>& out =
+                         parts[static_cast<std::size_t>(b) / GRAIN];
+                     for (std::int64_t i = b; i < e; ++i) {
+                         const std::size_t k =
+                             which[static_cast<std::size_t>(i)];
+                         if (k < b0 || k > b1) continue;
+                         const T v = x[static_cast<std::size_t>(i)];
+                         if constexpr (std::is_floating_point_v<T>) {
+                             if (std::isnan(v)) continue;
+                         }
+                         if (!refused.push(out, v)) return;
+                     }
+                 });
+    std::size_t values = 0;
+    for (const auto& p : parts) values += p.size();
+    dstd::RawBuffer<T> held;
+    if (refused.is_set() || !held.try_resize(values))
+        return {std::nan(""), std::nan("")};
+    T* to = held.data();
+    for (const auto& p : parts) to = std::copy(p.begin(), p.end(), to);
     std::sort(held.begin(), held.end());
     const std::size_t at = lo - start[b0];
     const std::size_t in_range = start[b1 + 1] - start[b0];
@@ -508,8 +529,8 @@ double quantile(const Series& v, double q) {
 
 namespace {
 
-double quantile_by_rank(const Series& v, double q, Interpolation interp,
-                        QuantileForm form) {
+dstd::Result<double> quantile_by_rank(const Series& v, double q,
+                                      Interpolation interp, QuantileForm form) {
     if (refuse_non_numeric("quantile", v.type()) || std::isnan(q))
         return std::nan("");
     const std::int64_t nulls = cell_null_count(*v.handle());
@@ -541,13 +562,13 @@ double quantile_by_rank(const Series& v, double q, Interpolation interp,
     // nulls it is filled in parallel with no zero fill first.
     if (n > (std::size_t{1} << 18) && parallel_backend_installed() &&
         nulls == 0 && v.encoding() != Encoding::Flat) {
-        Scratch<double> dense(n);
+        DFTRACER_UTILS_TRY(auto dense, Scratch<double>::try_make(n));
         fill_dense_parallel(*v.handle(), dense.data());
         auto [a, b] =
             two_order_statistics(dense.data(), n, nullptr, at, sortable_key);
         if (!std::isnan(a)) return picked(a, b);
     }
-    dstd::Vector<double> x = nonnull_values(v);
+    DFTRACER_UTILS_TRY(auto x, nonnull_values(v));
     const bool is_float = v.type() == TypeId::Float64 ||
                           v.type() == TypeId::Float32 ||
                           v.type() == TypeId::Float16;
@@ -558,12 +579,13 @@ double quantile_by_rank(const Series& v, double q, Interpolation interp,
 
 double quantile(const Series& v, double q, Interpolation interp,
                 QuantileForm form) {
-    return positive_zero(quantile_by_rank(v, q, interp, form));
+    return positive_zero(or_value(
+        std::nan(""), [&] { return quantile_by_rank(v, q, interp, form); }));
 }
 
 namespace {
 
-double quantile_ranked(dstd::Vector<double>& x, double q, Interpolation interp,
+double quantile_ranked(dstd::Span<double> x, double q, Interpolation interp,
                        bool may_have_nan, QuantileForm form) {
     const std::size_t n = x.size();
     if (n == 0 || std::isnan(q)) return std::nan("");
@@ -606,7 +628,7 @@ double quantile_ranked(dstd::Vector<double>& x, double q, Interpolation interp,
 
 }  // namespace
 
-double quantile_of(dstd::Vector<double>& x, double q, Interpolation interp,
+double quantile_of(dstd::Span<double> x, double q, Interpolation interp,
                    bool may_have_nan, QuantileForm form) {
     return positive_zero(quantile_ranked(x, q, interp, may_have_nan, form));
 }
@@ -693,38 +715,48 @@ double median(const Series& v) {
 }
 
 std::int64_t nunique(const Series& v) {
+    return or_end([&] { return try_nunique(v); });
+}
+
+dstd::Result<std::int64_t> try_nunique(const Series& v) {
     if (v.length() == 0) return 0;
     if (refuse_nested_value("nunique", v.type())) return 0;
     // One null counts once: a null dictionary entry is a null row too.
     const std::int64_t null_one = cell_null_count(*v.handle()) > 0 ? 1 : 0;
-    if (std::size_t count = 0; short_text_distinct(*v.handle(), count))
-        return static_cast<std::int64_t>(count) - null_one;
-    return unique(v).length() - null_one;
+    std::size_t count = 0;
+    DFTRACER_UTILS_TRY(const bool is_short,
+                       short_text_distinct(*v.handle(), count));
+    if (is_short) return static_cast<std::int64_t>(count) - null_one;
+    DFTRACER_UTILS_TRY(const Series f, try_materialize(*v.handle()));
+    ValueIds ids;
+    DFTRACER_UTILS_TRY_VOID(need_value_ids(*f.handle(), ids));
+    return static_cast<std::int64_t>(ids.first.size()) - null_one;
 }
 
 // The first row of every distinct value, ascending: one null row stands for
 // all the nulls. Every type compares as value_ids does, so a float's -0.0 is
 // 0.0 and every NaN is one value (as pandas and Polars key a float).
-static dstd::Vector<std::int64_t> distinct_first_rows(const Series& f) {
-    dstd::Vector<std::int64_t> firsts;
+static dstd::Result<RowVector> distinct_first_rows(const Series& f) {
     ValueIds ids;
-    value_ids(*f.handle(), ids);
-    firsts.assign(ids.first.begin(), ids.first.end());
-    return firsts;
+    DFTRACER_UTILS_TRY_VOID(need_value_ids(*f.handle(), ids));
+    return std::move(ids.first);
 }
 
 Series unique(const Series& v, bool maintain_order) {
-    if (refuse_nested_value("unique", v.type())) return Series{};
-    const Series f =
-        v.encoding() == Encoding::Flat ? v.share() : v.materialize();
-    const dstd::Vector<std::int64_t> firsts = distinct_first_rows(f);
-    Series d = f.take(firsts);
-    if (d.encoding() != Encoding::Flat) d = d.materialize();
-    if (maintain_order) return d;
-    return d.sort(false, false);
+    return or_end([&] { return try_unique(v, maintain_order); });
 }
 
-Series rank(const Series& v, RankMethod method, bool descending, bool pct) {
+dstd::Result<Series> try_unique(const Series& v, bool maintain_order) {
+    if (refuse_nested_value("unique", v.type())) return Series{};
+    DFTRACER_UTILS_TRY(const Series f, try_materialize(*v.handle()));
+    DFTRACER_UTILS_TRY(const RowVector firsts, distinct_first_rows(f));
+    auto d = try_take_flat(*f.handle(), firsts);
+    if (!d || maintain_order) return d;
+    return try_series([&] { return d->sort(false, false); });
+}
+
+dstd::Result<Series> rank(const Series& v, RankMethod method, bool descending,
+                          bool pct) {
     const std::int64_t n = v.length();
     if (refuse_nested_value("rank", v.type())) return Series{};
     const Encoding encoding = v.encoding();
@@ -732,8 +764,9 @@ Series rank(const Series& v, RankMethod method, bool descending, bool pct) {
         (encoding == Encoding::Chunked || !is_string_column(*v.handle()) ||
          has_constant_layer(*v.handle()))) {
         // One copy: argsort sorts a flat buffer, so the ties read it too.
-        const Series flat = v.materialize();
-        return flat.valid() ? rank(flat, method, descending, pct) : Series{};
+        DFTRACER_UTILS_TRY(const Series flat, try_materialize(*v.handle()));
+        if (!flat.valid()) return Series{};
+        return rank(flat, method, descending, pct);
     }
     const dftu_series* h = v.handle();
     const std::int64_t nulls = cell_null_count(*h);
@@ -742,8 +775,9 @@ Series rank(const Series& v, RankMethod method, bool descending, bool pct) {
     // pct divisor counts neither) and give the missing rows a null rank.
     if (v.type() == TypeId::Float64 || v.type() == TypeId::Float32 ||
         v.type() == TypeId::Float16) {
-        dstd::Vector<std::int64_t> keep;
-        keep.reserve(static_cast<std::size_t>(n));
+        // Room for every row, so no push below grows it.
+        RowVector keep;
+        DFTRACER_UTILS_TRY_VOID(keep.try_reserve(static_cast<std::size_t>(n)));
         bool has_nan = false;
         for (std::int64_t i = 0; i < n; ++i) {
             if (has_nulls && cell_is_null(h, i)) continue;
@@ -754,22 +788,23 @@ Series rank(const Series& v, RankMethod method, bool descending, bool pct) {
             keep.push_back(i);
         }
         if (has_nan) {
-            const Series ranked = rank(take(v, keep), method, descending, pct);
+            DFTRACER_UTILS_TRY(const Series kept, try_take(*h, keep));
+            DFTRACER_UTILS_TRY(const Series ranked,
+                               rank(kept, method, descending, pct));
             const double* r = ranked.data<double>();
-            dstd::Vector<double> out(static_cast<std::size_t>(n), std::nan(""));
-            dstd::Vector<std::uint8_t> ok(static_cast<std::size_t>((n + 7) / 8),
-                                          0);
+            DFTRACER_UTILS_TRY(auto out,
+                               MarkedColumn<double>::try_make(n, std::nan("")));
             for (std::size_t t = 0; t < keep.size(); ++t) {
-                const std::int64_t i = keep[t];
-                out[static_cast<std::size_t>(i)] = r[t];
-                ok[static_cast<std::size_t>(i >> 3)] |=
-                    static_cast<std::uint8_t>(1u << (i & 7));
+                out[keep[t]] = r[t];
+                out.mark(keep[t]);
             }
-            return Series::flat(TypeId::Float64, out.data(), n, ok.data());
+            return std::move(out).finish(TypeId::Float64);
         }
     }
-    dstd::Vector<double> ranks(static_cast<std::size_t>(n), std::nan(""));
-    const Series order = argsort(v, descending);  // nulls sort last
+    DFTRACER_UTILS_TRY(auto ranks,
+                       MarkedColumn<double>::try_make(n, std::nan("")));
+    // Nulls sort last.
+    DFTRACER_UTILS_TRY(const Series order, try_argsort(v, descending));
     const std::int64_t* idx = order.data<std::int64_t>();
     const bool whole = has_whole_cells(v.type());
     std::int64_t k = 0, dense = 0;
@@ -803,7 +838,9 @@ Series rank(const Series& v, RankMethod method, bool descending, bool pct) {
                     r = static_cast<double>(k + 1 + j) / 2.0;
                     break;
             }
-            ranks[static_cast<std::size_t>(idx[t])] = r;
+            // A null value has a null rank (pandas and polars both), not a NaN.
+            ranks[idx[t]] = r;
+            ranks.mark(idx[t]);
         }
         k = j;
     }
@@ -815,17 +852,9 @@ Series rank(const Series& v, RankMethod method, bool descending, bool pct) {
                                    ? static_cast<double>(dense)
                                    : static_cast<double>(n - nulls);
         for (std::int64_t i = 0; i < n; ++i)
-            if (!has_nulls || !cell_is_null(h, i))
-                ranks[static_cast<std::size_t>(i)] /= divisor;
+            if (!has_nulls || !cell_is_null(h, i)) ranks[i] /= divisor;
     }
-    // A null value has a null rank (pandas and polars both), not a NaN.
-    if (!has_nulls) return Series::flat(TypeId::Float64, ranks.data(), n);
-    dstd::Vector<std::uint8_t> valid(static_cast<std::size_t>((n + 7) / 8), 0);
-    for (std::int64_t i = 0; i < n; ++i)
-        if (!cell_is_null(h, i))
-            valid[static_cast<std::size_t>(i >> 3)] |=
-                static_cast<std::uint8_t>(1u << (i & 7));
-    return Series::flat(TypeId::Float64, ranks.data(), n, valid.data());
+    return std::move(ranks).finish(TypeId::Float64);
 }
 
 namespace {
@@ -833,7 +862,7 @@ namespace {
 // pandas min_periods = window: a window holding a null gives a null. Clears
 // the valid bit of every row within `window` of a null input.
 void null_windows(const Series& v, std::int64_t nulls, std::int64_t window,
-                  dstd::Vector<std::uint8_t>& valid) {
+                  std::uint8_t* valid) {
     if (nulls == 0) return;
     const std::int64_t n = v.length();
     // A longer window is as full as this one: never.
@@ -842,17 +871,18 @@ void null_windows(const Series& v, std::int64_t nulls, std::int64_t window,
     for (std::int64_t i = 0; i < n; ++i) {
         if (cell_is_null(v.handle(), i)) last_null = i;
         if (i - last_null < window)
-            valid[static_cast<std::size_t>(i >> 3)] &=
-                static_cast<std::uint8_t>(~(1u << (i & 7)));
+            valid[i >> 3] &= static_cast<std::uint8_t>(~(1u << (i & 7)));
     }
 }
 
 // Every row of `v` as a double, with `nulls` set to its null rows: one copy,
 // as the windows index a plain array. A null row is 0, since a NaN or an inf
 // under it would stay in a running sum past its window.
-Scratch<double> window_values(const Series& v, std::int64_t& nulls) {
+dstd::Result<Scratch<double>> window_values(const Series& v,
+                                            std::int64_t& nulls) {
     const dftu_series& h = *v.handle();
-    Scratch<double> out(static_cast<std::size_t>(h.length));
+    DFTRACER_UTILS_TRY(auto out, Scratch<double>::try_make(
+                                     static_cast<std::size_t>(h.length)));
     const bool bulk = h.encoding == Encoding::Flat || h.is_chunked();
     if (bulk) {
         nulls = cell_null_count(h);
@@ -881,26 +911,22 @@ Scratch<double> window_values(const Series& v, std::int64_t& nulls) {
 
 }  // namespace
 
-// The validity bitmap of a rolling result over `n` rows: every full window
-// (rows [window-1, n)) is valid. The contiguous run is set in bulk, a byte
-// memset for the interior, instead of one bit per row.
-static dstd::Vector<std::uint8_t> full_window_mask(std::int64_t n,
-                                                   std::int64_t window) {
-    dstd::Vector<std::uint8_t> valid(static_cast<std::size_t>((n + 7) / 8), 0);
+// Marks every full window (rows [window-1, n)) in `valid`, the bitmap of a
+// rolling result with every bit 0. The interior is set a byte at a time.
+static void mark_full_windows(std::uint8_t* valid, std::int64_t n,
+                              std::int64_t window) {
+    const auto set = [&](std::int64_t i) {
+        valid[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
+    };
     std::int64_t i = std::max<std::int64_t>(window - 1, 0);
-    for (; i < n && (i & 7); ++i)
-        valid[static_cast<std::size_t>(i >> 3)] |=
-            static_cast<std::uint8_t>(1u << (i & 7));
+    for (; i < n && (i & 7); ++i) set(i);
     const std::int64_t full_end = n & ~std::int64_t{7};
     if (i < full_end) {
-        std::memset(&valid[static_cast<std::size_t>(i >> 3)], 0xFF,
+        std::memset(valid + (i >> 3), 0xFF,
                     static_cast<std::size_t>((full_end - i) / 8));
         i = full_end;
     }
-    for (; i < n; ++i)
-        valid[static_cast<std::size_t>(i >> 3)] |=
-            static_cast<std::uint8_t>(1u << (i & 7));
-    return valid;
+    for (; i < n; ++i) set(i);
 }
 
 namespace {
@@ -915,171 +941,172 @@ std::int64_t rolling_grain(std::int64_t n, std::int64_t window) {
 // state that steps::FrameFold gives for its doubles: a stretch ends at each
 // multiple of `window`, so the chunks do not change an answer.
 template <class State, class Emit>
-void rolling_fold(const double* p, std::int64_t n, std::int64_t window,
-                  Emit&& emit) {
-    parallel_for(
-        n, rolling_grain(n, window), [&](std::int64_t b, std::int64_t e) {
-            Scratch<State> tail(static_cast<std::size_t>(std::min(window, n)));
-            State* const tails = tail.data();
-            for (std::int64_t end = b - b % window; end < e;) {
-                const std::int64_t first =
-                    std::max<std::int64_t>(0, end - window + 1);
-                State back;
-                for (std::int64_t i = end; i >= first; --i) {
-                    back.add(p[i]);
-                    tails[i - first] = back;
-                }
-                if (end >= b && end >= window - 1) emit(end, back);
-                const std::int64_t stop = std::min(e, end + window);
-                State head;
-                for (std::int64_t i = end + 1; i < stop; ++i) {
-                    head.add(p[i]);
-                    if (i < b || i < window - 1) continue;
-                    State all = tails[i - window + 1 - first];
-                    all.merge(head);
-                    emit(i, all);
-                }
-                end += window;
-            }
-        });
+dstd::Result<void> rolling_fold(const double* p, std::int64_t n,
+                                std::int64_t window, Emit&& emit) {
+    TaskRefusals refused;
+    parallel_for(n, rolling_grain(n, window),
+                 [&](std::int64_t b, std::int64_t e) {
+                     auto tail = Scratch<State>::try_make(
+                         static_cast<std::size_t>(std::min(window, n)));
+                     if (!tail) return refused.keep(tail.error());
+                     State* const tails = tail->data();
+                     for (std::int64_t end = b - b % window; end < e;) {
+                         const std::int64_t first =
+                             std::max<std::int64_t>(0, end - window + 1);
+                         State back;
+                         for (std::int64_t i = end; i >= first; --i) {
+                             back.add(p[i]);
+                             tails[i - first] = back;
+                         }
+                         if (end >= b && end >= window - 1) emit(end, back);
+                         const std::int64_t stop = std::min(e, end + window);
+                         State head;
+                         for (std::int64_t i = end + 1; i < stop; ++i) {
+                             head.add(p[i]);
+                             if (i < b || i < window - 1) continue;
+                             State all = tails[i - window + 1 - first];
+                             all.merge(head);
+                             emit(i, all);
+                         }
+                         end += window;
+                     }
+                 });
+    return refused.result();
 }
 
 // The best value of each full window, by the order of the column's values.
 template <class T, class Out>
-void rolling_extreme(const T* p, std::int64_t n, std::int64_t window,
-                     bool smallest, Out* out) {
+dstd::Result<void> rolling_extreme(const T* p, std::int64_t n,
+                                   std::int64_t window, bool smallest,
+                                   Out* out) {
     const auto keeps = [&](T back, T x) {
         if constexpr (std::is_same_v<T, double>)
             return steps::beats(back, x, smallest);
         else
             return smallest ? back < x : back > x;
     };
+    TaskRefusals refused;
     parallel_for(
         n, rolling_grain(n, window), [&](std::int64_t b, std::int64_t e) {
             steps::SlidingExtreme best;
             for (std::int64_t i = std::max<std::int64_t>(0, b - window + 1);
                  i < e; ++i) {
-                best.enter(i, [&](std::int64_t back) {
+                best.enter(i, refused, [&](std::int64_t back) {
                     return !keeps(p[back], p[i]);
                 });
                 best.drop_before(i - window + 1);
+                if (best.empty()) return;
                 if (i >= b && i >= window - 1) out[i] = p[best.best()];
             }
         });
+    return refused.result();
 }
 
-// The sum of each full window of integers, in 128 bits: emit(i, sum).
+// The sum of each full window of integers that ends in [b, e), in 128 bits:
+// emit(i, sum).
 template <class T, class Emit>
-void rolling_integers(const T* p, std::int64_t n, std::int64_t window,
-                      Emit&& emit) {
-    parallel_for(n, rolling_grain(n, window),
-                 [&](std::int64_t b, std::int64_t e) {
-                     const std::int64_t first =
-                         std::max<std::int64_t>(0, b - window + 1);
-                     steps::Wide sum = 0;
-                     for (std::int64_t i = first; i < e; ++i) {
-                         sum += static_cast<steps::Wide>(p[i]);
-                         if (i - window >= first)
-                             sum -= static_cast<steps::Wide>(p[i - window]);
-                         if (i >= b && i >= window - 1) emit(i, sum);
-                     }
-                 });
-}
-
-// The column that a rolling kernel writes from row `window - 1` on, with the
-// rows that `valid` clears as nulls.
-Series rolling_output(TypeId type, std::int64_t n, std::int64_t window,
-                      dstd::Span<const std::uint8_t> valid) {
-    auto* out = new dftu_series();
-    out->type = type;
-    out->encoding = Encoding::Flat;
-    out->length = n;
-    out->data = new_buffer(buffer_bytes(type, n));
-    std::memset(writable(out->data), 0,
-                buffer_bytes(type, std::min(window - 1, n)));
-    out->null_count = n;
-    for (const std::uint8_t byte : valid)
-        out->null_count -= std::popcount(byte);
-    if (out->null_count > 0) {
-        out->validity = new_buffer(valid.size());
-        std::memcpy(writable(out->validity), valid.data(), valid.size());
+void integer_windows(const T* p, std::int64_t b, std::int64_t e,
+                     std::int64_t window, Emit&& emit) {
+    const std::int64_t first = std::max<std::int64_t>(0, b - window + 1);
+    steps::Wide sum = 0;
+    for (std::int64_t i = first; i < e; ++i) {
+        sum += static_cast<steps::Wide>(p[i]);
+        if (i - window >= first) sum -= static_cast<steps::Wide>(p[i - window]);
+        if (i >= b && i >= window - 1) emit(i, sum);
     }
-    return Series{out};
 }
 
+// The column that a rolling kernel writes from row `window - 1` on, with a null
+// for each row whose window is not full or holds one of the `nulls` of `v`.
 template <class T>
-T* rows_of(const Series& out) {
-    return reinterpret_cast<T*>(writable(out.handle()->data));
+dstd::Result<MarkedColumn<T>> rolling_output(const Series& v,
+                                             std::int64_t nulls,
+                                             std::int64_t window) {
+    const std::int64_t n = v.length();
+    DFTRACER_UTILS_TRY(auto out, MarkedColumn<T>::try_make(n));
+    std::fill_n(out.cells(), std::min(window - 1, n), T{});
+    mark_full_windows(out.bits(), n, window);
+    null_windows(v, nulls, window, out.bits());
+    return out;
 }
 
 // A rolling reduction of an integer column. A sum is an Int64 or a Uint64, and
 // one that leaves it is null, as in FRAME_SUM.
 template <class T>
-void rolling_whole(const Series& v, std::int64_t window, RollingOp op,
-                   dstd::Span<const std::uint8_t> valid, Series& out) {
+dstd::Result<Series> rolling_whole(const Series& v, std::int64_t window,
+                                   RollingOp op) {
     const std::int64_t n = v.length();
+    const std::int64_t nulls = v.null_count();
     const T* p = v.data<T>();
     if (op == RollingOp::Min || op == RollingOp::Max) {
-        out = rolling_output(v.type(), n, window, valid);
-        rolling_extreme(p, n, window, op == RollingOp::Min, rows_of<T>(out));
-        return;
+        DFTRACER_UTILS_TRY(auto out, rolling_output<T>(v, nulls, window));
+        DFTRACER_UTILS_TRY_VOID(
+            rolling_extreme(p, n, window, op == RollingOp::Min, out.cells()));
+        return std::move(out).finish(v.type());
     }
     if (op == RollingOp::Mean) {
-        out = rolling_output(TypeId::Float64, n, window, valid);
-        double* to = rows_of<double>(out);
-        rolling_integers(p, n, window, [&](std::int64_t i, steps::Wide sum) {
-            to[i] = rounded_mean(sum, static_cast<std::uint64_t>(window));
-        });
-        return;
+        DFTRACER_UTILS_TRY(auto out, rolling_output<double>(v, nulls, window));
+        double* const to = out.cells();
+        parallel_for(
+            n, rolling_grain(n, window), [&](std::int64_t b, std::int64_t e) {
+                integer_windows(
+                    p, b, e, window, [&](std::int64_t i, steps::Wide sum) {
+                        to[i] = rounded_mean(
+                            sum, static_cast<std::uint64_t>(window));
+                    });
+            });
+        return std::move(out).finish(TypeId::Float64);
     }
     using Sum =
         std::conditional_t<std::is_signed_v<T>, std::int64_t, std::uint64_t>;
     constexpr bool IS_SIGNED = std::is_signed_v<T>;
-    const TypeId type = IS_SIGNED ? TypeId::Int64 : TypeId::Uint64;
     const auto fits = [](steps::Wide sum) {
         return IS_SIGNED ? steps::fits_int64(sum) : steps::fits_uint64(sum);
     };
-    out = rolling_output(type, n, window, valid);
-    Sum* to = rows_of<Sum>(out);
+    DFTRACER_UTILS_TRY(auto out, rolling_output<Sum>(v, nulls, window));
+    Sum* const to = out.cells();
+    std::uint8_t* const valid = out.bits();
     std::atomic<bool> overflowed{false};
-    rolling_integers(p, n, window, [&](std::int64_t i, steps::Wide sum) {
-        to[i] = static_cast<Sum>(sum);
-        if (!fits(sum) && bit_at(valid.data(), i)) [[unlikely]]
-            overflowed.store(true, std::memory_order_relaxed);
-    });
-    if (!overflowed.load(std::memory_order_relaxed)) return;
-    // Rows of one byte of the bitmap can be on two threads.
-    dstd::Vector<std::uint8_t> held(static_cast<std::size_t>(n), 1);
-    rolling_integers(p, n, window, [&](std::int64_t i, steps::Wide sum) {
-        held[static_cast<std::size_t>(i)] = fits(sum);
-    });
-    dstd::Vector<std::uint8_t> kept(valid.begin(), valid.end());
-    for (std::int64_t i = 0; i < n; ++i)
-        if (held[static_cast<std::size_t>(i)] == 0)
-            kept[static_cast<std::size_t>(i >> 3)] &=
-                static_cast<std::uint8_t>(~(1U << (i & 7)));
-    const Series sums = std::move(out);
-    out = rolling_output(type, n, window, kept);
-    if (n > 0)
-        std::memcpy(rows_of<Sum>(out), sums.data<Sum>(),
-                    static_cast<std::size_t>(n) * sizeof(Sum));
+    parallel_for(
+        n, rolling_grain(n, window), [&](std::int64_t b, std::int64_t e) {
+            integer_windows(
+                p, b, e, window, [&](std::int64_t i, steps::Wide sum) {
+                    to[i] = static_cast<Sum>(sum);
+                    if (!fits(sum) && bit_at(valid, i)) [[unlikely]]
+                        overflowed.store(true, std::memory_order_relaxed);
+                });
+        });
+    // On one thread, as rows of one byte of the bitmap can be on two.
+    if (overflowed.load(std::memory_order_relaxed))
+        integer_windows(p, 0, n, window, [&](std::int64_t i, steps::Wide sum) {
+            if (!fits(sum))
+                valid[i >> 3] &= static_cast<std::uint8_t>(~(1U << (i & 7)));
+        });
+    return std::move(out).finish(IS_SIGNED ? TypeId::Int64 : TypeId::Uint64);
+}
+
+template <class T>
+void rolling_whole_to(const Series& v, std::int64_t window, RollingOp op,
+                      dstd::Result<Series>& out) {
+    out = rolling_whole<T>(v, window, op);
 }
 
 }  // namespace
 
-Series rolling(const Series& v, std::int64_t window, RollingOp op) {
+dstd::Result<Series> rolling(const Series& v, std::int64_t window,
+                             RollingOp op) {
     if (refuse_non_numeric("rolling", v.type())) return Series{};
     const std::int64_t n = v.length();
     if (window < 1) window = 1;
-    dstd::Vector<std::uint8_t> valid = full_window_mask(n, window);
     if (is_numeric_dispatchable(v.type()) && !is_float_id(v.type())) {
-        const Series flat =
-            v.encoding() == Encoding::Flat ? v.share() : v.materialize();
+        Series flat = v.share();
+        if (v.encoding() != Encoding::Flat) {
+            DFTRACER_UTILS_TRY(flat, try_materialize(*v.handle()));
+        }
         if (!flat.valid()) return Series{};
-        null_windows(flat, flat.null_count(), window, valid);
-        Series out;
-        DFTRACER_UTILS_NUMERIC_DISPATCH(v.type(), rolling_whole, flat, window,
-                                        op, valid, out)
+        dstd::Result<Series> out = Series{};
+        DFTRACER_UTILS_NUMERIC_DISPATCH(v.type(), rolling_whole_to, flat,
+                                        window, op, out)
         return out;
     }
 
@@ -1091,37 +1118,37 @@ Series rolling(const Series& v, std::int64_t window, RollingOp op) {
         v.type() == TypeId::Float64 && v.null_count() == 0) {
         p = v.data<double>();
     } else {
-        vals = window_values(v, nulls);
+        DFTRACER_UTILS_TRY(vals, window_values(v, nulls));
         p = vals.data();
     }
-    null_windows(v, nulls, window, valid);
-    Series result = rolling_output(TypeId::Float64, n, window, valid);
-    double* out = rows_of<double>(result);
+    DFTRACER_UTILS_TRY(auto result, rolling_output<double>(v, nulls, window));
+    double* const out = result.cells();
     switch (op) {
         case RollingOp::Sum:
-            rolling_fold<steps::FrameSum>(
+            DFTRACER_UTILS_TRY_VOID(rolling_fold<steps::FrameSum>(
                 p, n, window, [&](std::int64_t i, const steps::FrameSum& s) {
                     out[i] = s.total();
-                });
+                }));
             break;
         case RollingOp::Mean:
-            rolling_fold<steps::FrameSum>(
+            DFTRACER_UTILS_TRY_VOID(rolling_fold<steps::FrameSum>(
                 p, n, window, [&](std::int64_t i, const steps::FrameSum& s) {
                     out[i] = s.mean(window);
-                });
+                }));
             break;
         default:
-            rolling_extreme(p, n, window, op == RollingOp::Min, out);
+            DFTRACER_UTILS_TRY_VOID(
+                rolling_extreme(p, n, window, op == RollingOp::Min, out));
             break;
     }
-    return result;
+    return std::move(result).finish(TypeId::Float64);
 }
 
 namespace {
 
 // Quantile (linear interpolation between the two nearest ranks) of a scratch
 // vector; the caller may leave it unsorted (this sorts in place). NaN if empty.
-double quantile_sorted(dstd::Vector<double>& x, double q) {
+double quantile_sorted(dstd::Span<double> x, double q) {
     const std::size_t n = x.size();
     if (n == 0) return std::nan("");
     std::sort(x.begin(), x.end());
@@ -1141,93 +1168,87 @@ double quantile_sorted(dstd::Vector<double>& x, double q) {
 // parallel_for; the valid mask is filled in bulk first so worker threads only
 // ever touch their own disjoint `out` slots.
 template <class Agg>
-Series rolling_window(const Series& v, std::int64_t window, Agg agg,
-                      dstd::StringView op_name) {
+dstd::Result<Series> rolling_window(const Series& v, std::int64_t window,
+                                    Agg agg, dstd::StringView op_name) {
     if (refuse_non_numeric(op_name, v.type())) return Series{};
     const std::int64_t n = v.length();
     if (window < 1) window = 1;
-    dstd::Vector<double> out(static_cast<std::size_t>(n), 0.0);
-    dstd::Vector<std::uint8_t> valid = full_window_mask(n, window);
+    DFTRACER_UTILS_TRY(auto out, MarkedColumn<double>::try_make(n, 0.0));
 
     std::int64_t nulls = 0;
-    const Scratch<double> vals = window_values(v, nulls);
+    DFTRACER_UTILS_TRY(const auto vals, window_values(v, nulls));
     const double* p = vals.data();
 
     const std::int64_t begin = std::min<std::int64_t>(window - 1, n);
     const std::int64_t rows = n - begin;
     constexpr std::int64_t GRAIN = 1 << 12;
-    if (parallel_backend_installed() && rows > GRAIN) {
-        parallel_for(rows, GRAIN, [&](std::int64_t b, std::int64_t e) {
-            dstd::Vector<double> buf;
-            buf.reserve(static_cast<std::size_t>(std::min(window, n)));
-            for (std::int64_t i = begin + b; i < begin + e; ++i) {
-                buf.clear();
-                for (std::int64_t j = i - window + 1; j <= i; ++j)
-                    buf.push_back(p[j]);
-                out[static_cast<std::size_t>(i)] = agg(buf);
-            }
-        });
-    } else {
-        dstd::Vector<double> buf;
-        buf.reserve(static_cast<std::size_t>(std::min(window, n)));
-        for (std::int64_t i = begin; i < n; ++i) {
-            buf.clear();
-            for (std::int64_t j = i - window + 1; j <= i; ++j)
-                buf.push_back(p[j]);
-            out[static_cast<std::size_t>(i)] = agg(buf);
+    TaskRefusals refused;
+    parallel_for(rows, GRAIN, [&](std::int64_t b, std::int64_t e) {
+        if (b >= e || refused.is_set()) return;
+        const auto width = static_cast<std::size_t>(window);
+        auto held = Scratch<double>::try_make(width);
+        if (!held) return refused.keep(held.error());
+        for (std::int64_t i = begin + b; i < begin + e; ++i) {
+            std::copy_n(p + (i - window + 1), width, held->data());
+            out[i] = agg(dstd::Span<double>(held->data(), width));
         }
-    }
-    null_windows(v, nulls, window, valid);
-    return Series::flat(TypeId::Float64, out.data(), n, valid.data());
+    });
+    DFTRACER_UTILS_TRY_VOID(refused.result());
+    mark_full_windows(out.bits(), n, window);
+    null_windows(v, nulls, window, out.bits());
+    return std::move(out).finish(TypeId::Float64);
 }
 
 }  // namespace
 
 namespace {
 
-Series rolling_spread(const Series& v, std::int64_t window, bool root) {
+dstd::Result<Series> rolling_spread(const Series& v, std::int64_t window,
+                                    bool root) {
     if (refuse_non_numeric(root ? "rolling_std" : "rolling_var", v.type()))
         return Series{};
     const std::int64_t n = v.length();
     // A window too short for the statistic is null, as polars (pandas: NaN).
-    if (window < 2) return Series::nulls(TypeId::Float64, n);
-    dstd::Vector<std::uint8_t> valid = full_window_mask(n, window);
+    if (window < 2) {
+        DFTRACER_UTILS_TRY(auto none, MarkedColumn<double>::try_make(n, 0.0));
+        return std::move(none).finish(TypeId::Float64);
+    }
     std::int64_t nulls = 0;
-    const Scratch<double> vals = window_values(v, nulls);
-    null_windows(v, nulls, window, valid);
-    Series result = rolling_output(TypeId::Float64, n, window, valid);
-    double* out = rows_of<double>(result);
-    rolling_fold<steps::Spread>(
+    DFTRACER_UTILS_TRY(const auto vals, window_values(v, nulls));
+    DFTRACER_UTILS_TRY(auto result, rolling_output<double>(v, nulls, window));
+    double* const out = result.cells();
+    DFTRACER_UTILS_TRY_VOID(rolling_fold<steps::Spread>(
         vals.data(), n, window, [&](std::int64_t i, const steps::Spread& s) {
             out[i] = root ? std::sqrt(s.variance()) : s.variance();
-        });
-    return result;
+        }));
+    return std::move(result).finish(TypeId::Float64);
 }
 
 }  // namespace
 
-Series rolling_var(const Series& v, std::int64_t window) {
+dstd::Result<Series> rolling_var(const Series& v, std::int64_t window) {
     return rolling_spread(v, window, false);
 }
 
-Series rolling_std(const Series& v, std::int64_t window) {
+dstd::Result<Series> rolling_std(const Series& v, std::int64_t window) {
     return rolling_spread(v, window, true);
 }
 
-Series rolling_median(const Series& v, std::int64_t window) {
+dstd::Result<Series> rolling_median(const Series& v, std::int64_t window) {
     return rolling_window(
         v, window,
-        [](dstd::Vector<double>& w) {
+        [](dstd::Span<double> w) {
             return quantile_of(w, 0.5, Interpolation::Midpoint, true,
                                QuantileForm::PandasGroup);
         },
         "rolling_median");
 }
 
-Series rolling_quantile(const Series& v, std::int64_t window, double q) {
+dstd::Result<Series> rolling_quantile(const Series& v, std::int64_t window,
+                                      double q) {
     return rolling_window(
         v, window,
-        [q](dstd::Vector<double>& w) {
+        [q](dstd::Span<double> w) {
             return positive_zero(quantile_sorted(w, q));
         },
         "rolling_quantile");
@@ -1244,12 +1265,12 @@ static AffineT affine_compose(AffineT lhs, AffineT rhs) {
 
 // out[i] = a(i)*out[i-1] + c(i), out[0] = c(0), on one thread.
 template <class A, class C>
-void affine_serial(std::int64_t n, A&& a, C&& c, dstd::Vector<double>& out) {
+void affine_serial(std::int64_t n, A&& a, C&& c, double* out) {
     double y = c(0);
     out[0] = y;
     for (std::int64_t i = 1; i < n; ++i) {
         y = a(i) * y + c(i);
-        out[static_cast<std::size_t>(i)] = y;
+        out[i] = y;
     }
 }
 
@@ -1257,8 +1278,7 @@ void affine_serial(std::int64_t n, A&& a, C&& c, dstd::Vector<double>& out) {
 // chunk, which also writes out[0], and 0 in any other. Returns the first index
 // the chunk still has to scan.
 template <class C>
-std::int64_t affine_chunk_start(std::int64_t b, C&& c,
-                                dstd::Vector<double>& out, double& y) {
+std::int64_t affine_chunk_start(std::int64_t b, C&& c, double* out, double& y) {
     y = (b == 0) ? c(0) : 0.0;
     if (b == 0) out[0] = y;
     return (b == 0) ? 1 : b;
@@ -1272,7 +1292,7 @@ std::int64_t affine_chunk_start(std::int64_t b, C&& c,
 // correction: c(0) fixes the true value outright, independent of any seed.
 template <class C>
 void affine_scan_const_a(std::int64_t n, std::int64_t grain, double a, C&& c,
-                         dstd::Vector<double>& out) {
+                         double* out) {
     if (n == 0) return;
     if (!parallel_backend_installed() || n <= grain) {
         affine_serial(n, [a](std::int64_t) { return a; }, c, out);
@@ -1285,7 +1305,7 @@ void affine_scan_const_a(std::int64_t n, std::int64_t grain, double a, C&& c,
             const std::int64_t i0 = affine_chunk_start(b, c, out, y);
             for (std::int64_t i = i0; i < e; ++i) {
                 y = a * y + c(i);
-                out[static_cast<std::size_t>(i)] = y;
+                out[i] = y;
             }
             if (b == 0) return AffineT{0.0, y};
             return AffineT{std::pow(a, e - b), y};
@@ -1295,7 +1315,7 @@ void affine_scan_const_a(std::int64_t n, std::int64_t grain, double a, C&& c,
             const double v_pre = offset.second;
             double p = a;
             for (std::int64_t i = b; i < e; ++i) {
-                out[static_cast<std::size_t>(i)] += p * v_pre;
+                out[i] += p * v_pre;
                 p *= a;
             }
         },
@@ -1311,7 +1331,7 @@ void affine_scan_const_a(std::int64_t n, std::int64_t grain, double a, C&& c,
 // multiply against the true entering value.
 template <class A, class C>
 void affine_scan_var_a(std::int64_t n, std::int64_t grain, A&& a, C&& c,
-                       dstd::Vector<double>& out, dstd::Vector<double>& aprod) {
+                       double* out, double* aprod) {
     if (n == 0) return;
     if (!parallel_backend_installed() || n <= grain) {
         affine_serial(n, a, c, out);
@@ -1326,9 +1346,9 @@ void affine_scan_var_a(std::int64_t n, std::int64_t grain, A&& a, C&& c,
             for (std::int64_t i = i0; i < e; ++i) {
                 const double ai = a(i);
                 y = ai * y + c(i);
-                out[static_cast<std::size_t>(i)] = y;
+                out[i] = y;
                 aacc *= ai;
-                aprod[static_cast<std::size_t>(i)] = aacc;
+                aprod[i] = aacc;
             }
             if (b == 0) return AffineT{0.0, y};
             return AffineT{aacc, y};
@@ -1336,21 +1356,34 @@ void affine_scan_var_a(std::int64_t n, std::int64_t grain, A&& a, C&& c,
         [&](std::int64_t b, std::int64_t e, AffineT offset) {
             if (b == 0) return;
             const double v_pre = offset.second;
-            for (std::int64_t i = b; i < e; ++i)
-                out[static_cast<std::size_t>(i)] +=
-                    aprod[static_cast<std::size_t>(i)] * v_pre;
+            for (std::int64_t i = b; i < e; ++i) out[i] += aprod[i] * v_pre;
         },
         affine_compose);
+}
+
+namespace {
+
+using EwmFill = dstd::Result<void> (*)(const Series& v, double alpha,
+                                       MarkedColumn<double>& out);
+
+// The Float64 column of the ewm op `op`, whose rows `fill` sets; they start as
+// null.
+dstd::Result<Series> ewm_column(dstd::StringView op, const Series& v,
+                                double alpha, EwmFill fill) {
+    if (refuse_non_numeric(op, v.type())) return Series{};
+    DFTRACER_UTILS_TRY(auto out,
+                       MarkedColumn<double>::try_make(v.length(), 0.0));
+    if (v.length() != 0) DFTRACER_UTILS_TRY_VOID(fill(v, alpha, out));
+    return std::move(out).finish(TypeId::Float64);
 }
 
 // pandas ewm(adjust=True, ignore_na=False): at row i observation j carries
 // weight decay^(i-j) whether or not the rows between were null; a null row
 // adds no observation and repeats the previous value; a Float64 column.
-Series ewm_mean(const Series& v, double alpha) {
-    if (refuse_non_numeric("ewm_mean", v.type())) return Series{};
+dstd::Result<void> fill_ewm_mean(const Series& v, double alpha,
+                                 MarkedColumn<double>& out) {
     const std::int64_t n = v.length();
-    dstd::Vector<double> out(static_cast<std::size_t>(n), 0.0);
-    if (n == 0) return Series::flat(TypeId::Float64, out.data(), n);
+    const auto rows = static_cast<std::size_t>(n);
     const double decay = 1.0 - alpha;
     constexpr std::int64_t GRAIN = 1 << 14;
     const dftu_series* h = v.handle();
@@ -1359,13 +1392,13 @@ Series ewm_mean(const Series& v, double alpha) {
         // w_sum[i] = sum_{k=0}^{i} decay^k, a closed form per index, so
         // mean[i] = mean[i-1] * (1 - 1 / w_sum[i]) + x[i] / w_sum[i] is an
         // affine scan with an index-only coefficient.
-        dstd::Vector<double> w_sum(static_cast<std::size_t>(n), 1.0);
+        DFTRACER_UTILS_TRY(auto w_sum, Scratch<double>::try_make(rows, 1.0));
         parallel_for(n, GRAIN, [&](std::int64_t b, std::int64_t e) {
             for (std::int64_t i = std::max<std::int64_t>(b, 1); i < e; ++i)
                 w_sum[static_cast<std::size_t>(i)] =
                     (1.0 - std::pow(decay, i + 1)) / (1.0 - decay);
         });
-        dstd::Vector<double> aprod(static_cast<std::size_t>(n), 0.0);
+        DFTRACER_UTILS_TRY(auto aprod, Scratch<double>::try_make(rows, 0.0));
         affine_scan_var_a(
             n, GRAIN,
             [&](std::int64_t i) {
@@ -1376,10 +1409,10 @@ Series ewm_mean(const Series& v, double alpha) {
                               : cell_f64(h, i) /
                                     w_sum[static_cast<std::size_t>(i)];
             },
-            out, aprod);
-        return Series::flat(TypeId::Float64, out.data(), n);
+            out.cells(), aprod.data());
+        mark_full_windows(out.bits(), n, 1);
+        return {};
     }
-    dstd::Vector<std::uint8_t> valid(static_cast<std::size_t>((n + 7) / 8), 0);
     const auto read = present_rows(v);
     double w_sum = 0.0, mean = 0.0;
     for (std::int64_t i = 0; i < n; ++i) {
@@ -1390,20 +1423,17 @@ Series ewm_mean(const Series& v, double alpha) {
             mean = w_sum == 1.0 ? x : mean + (x - mean) / w_sum;
         }
         if (w_sum > 0.0) {
-            out[static_cast<std::size_t>(i)] = mean;
-            valid[static_cast<std::size_t>(i >> 3)] |=
-                static_cast<std::uint8_t>(1u << (i & 7));
+            out[i] = mean;
+            out.mark(i);
         }
     }
-    return Series::flat(TypeId::Float64, out.data(), n, valid.data());
+    return {};
 }
 
-Series ewm_std(const Series& v, double alpha) {
-    if (refuse_non_numeric("ewm_std", v.type())) return Series{};
+dstd::Result<void> fill_ewm_std(const Series& v, double alpha,
+                                MarkedColumn<double>& out) {
     const std::int64_t n = v.length();
-    dstd::Vector<double> out(static_cast<std::size_t>(n), 0.0);
-    dstd::Vector<std::uint8_t> valid(static_cast<std::size_t>((n + 7) / 8), 0);
-    if (n == 0) return Series::flat(TypeId::Float64, out.data(), n);
+    const auto rows = static_cast<std::size_t>(n);
     // The variance is unchanged by a shift, so run the recurrences on the
     // values minus the first valid one: a running mean of values near 1e9 would
     // lose the digits of a spread of 1 in a single double.
@@ -1426,8 +1456,8 @@ Series ewm_std(const Series& v, double alpha) {
         // depend only on i, not on any row's value, so each index is a
         // closed-form geometric sum computable independently in parallel:
         // w_sum[i] = sum_{k=0}^{i} decay^k, w2_sum[i] = sum_{k=0}^{i} decay^2k.
-        dstd::Vector<double> w_sum(static_cast<std::size_t>(n), 1.0);
-        dstd::Vector<double> w2_sum(static_cast<std::size_t>(n), 1.0);
+        DFTRACER_UTILS_TRY(auto w_sum, Scratch<double>::try_make(rows, 1.0));
+        DFTRACER_UTILS_TRY(auto w2_sum, Scratch<double>::try_make(rows, 1.0));
         const double decay2 = decay * decay;
         parallel_for(n, GRAIN, [&](std::int64_t b, std::int64_t e) {
             for (std::int64_t i = std::max<std::int64_t>(b, 1); i < e; ++i) {
@@ -1441,8 +1471,8 @@ Series ewm_std(const Series& v, double alpha) {
         // mean[i] = mean[i-1]*(1 - 1/w_sum[i]) + x[i]/w_sum[i]: an affine
         // scan whose coefficient depends only on i (via w_sum), so it runs
         // through the variable-coefficient scan above.
-        dstd::Vector<double> mean(static_cast<std::size_t>(n), 0.0);
-        dstd::Vector<double> aprod(static_cast<std::size_t>(n), 0.0);
+        DFTRACER_UTILS_TRY(auto mean, Scratch<double>::try_make(rows, 0.0));
+        DFTRACER_UTILS_TRY(auto aprod, Scratch<double>::try_make(rows, 0.0));
         affine_scan_var_a(
             n, GRAIN,
             [&](std::int64_t i) {
@@ -1453,7 +1483,7 @@ Series ewm_std(const Series& v, double alpha) {
                               : (cell_f64(h, i) - x0) /
                                     w_sum[static_cast<std::size_t>(i)];
             },
-            mean, aprod);
+            mean.data(), aprod.data());
 
         // s[i] = decay*s[i-1] + delta*(x[i]-mean[i]), delta = x[i]-mean[i-1]:
         // constant coefficient `decay`, so it reuses the ewm_mean-style scan.
@@ -1465,22 +1495,21 @@ Series ewm_std(const Series& v, double alpha) {
                 const double delta = x - mean[static_cast<std::size_t>(i - 1)];
                 return delta * (x - mean[static_cast<std::size_t>(i)]);
             },
-            out);
+            out.cells());
 
         parallel_for(n, GRAIN, [&](std::int64_t b, std::int64_t e) {
             for (std::int64_t i = std::max<std::int64_t>(b, 1); i < e; ++i) {
                 const std::size_t ui = static_cast<std::size_t>(i);
                 const double denom = w_sum[ui] - w2_sum[ui] / w_sum[ui];
                 if (denom > 0.0) {
-                    out[ui] = std::sqrt(out[ui] / denom);
-                    valid[static_cast<std::size_t>(i >> 3)] |=
-                        static_cast<std::uint8_t>(1u << (i & 7));
+                    out[i] = std::sqrt(out[i] / denom);
+                    out.mark(i);
                 } else {
-                    out[ui] = 0.0;
+                    out[i] = 0.0;
                 }
             }
         });
-        return Series::flat(TypeId::Float64, out.data(), n, valid.data());
+        return {};
     }
     // The serial scan, null-aware: a null row decays the weights, adds no
     // observation and repeats the previous std.
@@ -1504,17 +1533,23 @@ Series ewm_std(const Series& v, double alpha) {
         }
         const double denom = w_sum - (w_sum > 0.0 ? w2_sum / w_sum : 0.0);
         if (denom > 0.0) {
-            out[static_cast<std::size_t>(i)] = std::sqrt(s / denom);
+            out[i] = std::sqrt(s / denom);
             have = true;
         }
-        if (have)
-            valid[static_cast<std::size_t>(i >> 3)] |=
-                static_cast<std::uint8_t>(1u << (i & 7));
-        if (have && denom <= 0.0)
-            out[static_cast<std::size_t>(i)] =
-                out[static_cast<std::size_t>(i - 1)];
+        if (have) out.mark(i);
+        if (have && denom <= 0.0) out[i] = out[i - 1];
     }
-    return Series::flat(TypeId::Float64, out.data(), n, valid.data());
+    return {};
+}
+
+}  // namespace
+
+dstd::Result<Series> ewm_mean(const Series& v, double alpha) {
+    return ewm_column("ewm_mean", v, alpha, fill_ewm_mean);
+}
+
+dstd::Result<Series> ewm_std(const Series& v, double alpha) {
+    return ewm_column("ewm_std", v, alpha, fill_ewm_std);
 }
 
 namespace {
@@ -1535,15 +1570,13 @@ bool below(A a, B b) {
 // below it. Values that arrive in ascending order walk one pointer along the
 // sorted edges; a value below its predecessor falls back to a binary search.
 template <class T, class Edge, class Read>
-Series cut_with(std::int64_t n, dstd::Span<const Edge> edges, bool right,
-                bool inner, Read read) {
+dstd::Result<Series> cut_with(std::int64_t n, dstd::Span<const Edge> edges,
+                              bool right, bool inner, Read read) {
     const std::int64_t nb = static_cast<std::int64_t>(edges.size());
-    dstd::Vector<std::int32_t> out(static_cast<std::size_t>(n), -1);
-    dstd::Vector<std::uint8_t> valid(static_cast<std::size_t>((n + 7) / 8), 0);
+    DFTRACER_UTILS_TRY(auto out, MarkedColumn<std::int32_t>::try_make(n, -1));
     std::int64_t at = 0;
     bool have_prev = false;
     T prev{};
-    std::uint8_t acc = 0;
     for (std::int64_t i = 0; i < n; ++i) {
         T x{};
         if (read(i, x)) {
@@ -1577,22 +1610,18 @@ Series cut_with(std::int64_t n, dstd::Span<const Edge> edges, bool right,
                 --bin;
             }
             if (in_range) {
-                out[static_cast<std::size_t>(i)] = bin;
-                acc |= static_cast<std::uint8_t>(1u << (i & 7));
+                out[i] = bin;
+                out.mark(i);
             }
         }
-        if ((i & 7) == 7) {
-            valid[static_cast<std::size_t>(i >> 3)] = acc;
-            acc = 0;
-        }
     }
-    if ((n & 7) != 0) valid[static_cast<std::size_t>(n >> 3)] = acc;
-    return Series::flat(TypeId::Int32, out.data(), n, valid.data());
+    return std::move(out).finish(TypeId::Int32);
 }
 
 }  // namespace
 
-Series cut(const Series& v, const Series& breaks, std::int32_t flags) {
+dstd::Result<Series> cut(const Series& v, const Series& breaks,
+                         std::int32_t flags) {
     if (refuse_non_numeric("cut", v.type())) return Series{};
     if ((flags & ~(DFTU_CUT_RIGHT | DFTU_CUT_INNER)) != 0) return Series{};
     const bool right = (flags & DFTU_CUT_RIGHT) != 0;
@@ -1606,25 +1635,27 @@ Series cut(const Series& v, const Series& breaks, std::int32_t flags) {
         return Series{};
     }
     const std::int64_t n = v.length();
-    return with_exact_cells(*bh, [&]<class Edge>(Edge, auto read_break) {
-        // A copy of the breaks: the binary search needs them sorted.
-        dstd::Vector<Edge> edges(static_cast<std::size_t>(nb));
-        for (std::int64_t k = 0; k < nb; ++k)
-            read_break(k, edges[static_cast<std::size_t>(k)]);
-        std::sort(edges.begin(), edges.end());
-        const dstd::Span<const Edge> span(edges.data(), edges.size());
-        return with_exact_cells(*h, [&]<class T>(T, auto read) {
-            return cut_with<T>(n, span, right, inner, read);
+    return with_exact_cells(
+        *bh, [&]<class Edge>(Edge, auto read_break) -> dstd::Result<Series> {
+            // A copy of the breaks: the binary search needs them sorted.
+            DFTRACER_UTILS_TRY(auto edges, Scratch<Edge>::try_make(
+                                               static_cast<std::size_t>(nb)));
+            for (std::int64_t k = 0; k < nb; ++k)
+                read_break(k, edges[static_cast<std::size_t>(k)]);
+            std::sort(edges.data(), edges.data() + edges.size());
+            const dstd::Span<const Edge> span(edges.data(), edges.size());
+            return with_exact_cells(*h, [&]<class T>(T, auto read) {
+                return cut_with<T>(n, span, right, inner, read);
+            });
         });
-    });
 }
 
-Series qcut(const Series& v, std::int32_t q) {
+dstd::Result<Series> qcut(const Series& v, std::int32_t q) {
     if (refuse_non_numeric("qcut", v.type())) return Series{};
     if (q < 1) q = 1;
-    dstd::Vector<double> vals = nonnull_values(v);
-    dstd::Vector<double> edges;
-    edges.reserve(static_cast<std::size_t>(q - 1));
+    DFTRACER_UTILS_TRY(auto vals, nonnull_values(v));
+    dstd::RawBuffer<double> edges;
+    DFTRACER_UTILS_TRY_VOID(edges.try_reserve(static_cast<std::size_t>(q - 1)));
     for (std::int32_t k = 1; k < q; ++k)
         edges.push_back(quantile_sorted(
             vals, static_cast<double>(k) / static_cast<double>(q)));
@@ -1632,19 +1663,16 @@ Series qcut(const Series& v, std::int32_t q) {
     // copy's contents in place, so successive edges stay consistent).
     std::sort(edges.begin(), edges.end());
     const std::int64_t n = v.length();
-    dstd::Vector<std::int32_t> out(static_cast<std::size_t>(n), -1);
-    dstd::Vector<std::uint8_t> valid(static_cast<std::size_t>((n + 7) / 8), 0);
+    DFTRACER_UTILS_TRY(auto out, MarkedColumn<std::int32_t>::try_make(n, -1));
     const dftu_series* h = v.handle();
     for (std::int64_t i = 0; i < n; ++i) {
         double x = 0.0;
         if (!try_cell_f64(h, i, x)) continue;
         auto it = std::upper_bound(edges.begin(), edges.end(), x);
-        out[static_cast<std::size_t>(i)] =
-            static_cast<std::int32_t>(it - edges.begin());
-        valid[static_cast<std::size_t>(i >> 3)] |=
-            static_cast<std::uint8_t>(1u << (i & 7));
+        out[i] = static_cast<std::int32_t>(it - edges.begin());
+        out.mark(i);
     }
-    return Series::flat(TypeId::Int32, out.data(), n, valid.data());
+    return std::move(out).finish(TypeId::Int32);
 }
 
 namespace {
@@ -1675,59 +1703,71 @@ SortKey<T> sort_key(Read read, std::int64_t i) {
 
 }  // namespace
 
-Series search_sorted(const Series& v, const Series& values, bool right) {
+dstd::Result<Series> search_sorted(const Series& v, const Series& values,
+                                   bool right) {
     if (refuse_non_numeric("search_sorted", v.type())) return Series{};
     if (refuse_non_numeric("search_sorted", values.type())) return Series{};
     const std::int64_t n = v.length();
     const std::int64_t m = values.length();
-    return with_exact_cells(*v.handle(), [&]<class T>(T, auto read) {
-        // A copy of `v` as keys: the binary searches index one plain array.
-        dstd::Vector<SortKey<T>> self(static_cast<std::size_t>(n));
-        for (std::int64_t i = 0; i < n; ++i)
-            self[static_cast<std::size_t>(i)] = sort_key<T>(read, i);
-        return with_exact_cells(
-            *values.handle(), [&]<class Q>(Q, auto read_needle) {
-                dstd::Vector<std::int64_t> out(static_cast<std::size_t>(m), 0);
-                for (std::int64_t k = 0; k < m; ++k) {
-                    const SortKey<Q> needle = sort_key<Q>(read_needle, k);
-                    const auto it =
-                        right ? std::upper_bound(self.begin(), self.end(),
-                                                 needle, sorts_before<Q, T>)
-                              : std::lower_bound(self.begin(), self.end(),
-                                                 needle, sorts_before<T, Q>);
-                    out[static_cast<std::size_t>(k)] =
-                        static_cast<std::int64_t>(it - self.begin());
-                }
-                return Series::flat(TypeId::Int64, out.data(), m);
-            });
-    });
+    return with_exact_cells(
+        *v.handle(), [&]<class T>(T, auto read) -> dstd::Result<Series> {
+            // A copy of `v` as keys: the binary searches index one plain array.
+            DFTRACER_UTILS_TRY(auto keys, Scratch<SortKey<T>>::try_make(
+                                              static_cast<std::size_t>(n)));
+            const dstd::Span<SortKey<T>> self(keys.data(), keys.size());
+            for (std::int64_t i = 0; i < n; ++i)
+                self[static_cast<std::size_t>(i)] = sort_key<T>(read, i);
+            return with_exact_cells(
+                *values.handle(),
+                [&]<class Q>(Q, auto read_needle) -> dstd::Result<Series> {
+                    DFTRACER_UTILS_TRY(
+                        BufferView cells,
+                        try_make_buffer(static_cast<std::size_t>(m) *
+                                        sizeof(std::int64_t)));
+                    auto* const out =
+                        reinterpret_cast<std::int64_t*>(writable(cells));
+                    for (std::int64_t k = 0; k < m; ++k) {
+                        const SortKey<Q> needle = sort_key<Q>(read_needle, k);
+                        const auto it =
+                            right
+                                ? std::upper_bound(self.begin(), self.end(),
+                                                   needle, sorts_before<Q, T>)
+                                : std::lower_bound(self.begin(), self.end(),
+                                                   needle, sorts_before<T, Q>);
+                        out[k] = static_cast<std::int64_t>(it - self.begin());
+                    }
+                    return flat_over(TypeId::Int64, std::move(cells), m);
+                });
+        });
 }
 
-Series interpolate(const Series& v) {
+dstd::Result<Series> interpolate(const Series& v) {
     if (refuse_non_numeric("interpolate", v.type())) return Series{};
     const std::int64_t n = v.length();
     const dftu_series* h = v.handle();
     // Fast path: no nulls -> a plain widening copy.
     if (cell_null_count(*h) == 0) {
-        const dstd::Vector<double> widened = nonnull_values(v);
-        return Series::flat(TypeId::Float64, widened.data(), n);
+        DFTRACER_UTILS_TRY(
+            BufferView cells,
+            try_make_buffer(static_cast<std::size_t>(n) * sizeof(double)));
+        auto* const widened = reinterpret_cast<double*>(writable(cells));
+        if (v.is_flat())
+            fill_dense(*h, widened);
+        else
+            fill_dense_parallel(*h, widened);
+        return flat_over(TypeId::Float64, std::move(cells), n);
     }
-    dstd::Vector<double> out(static_cast<std::size_t>(n), 0.0);
-    dstd::Vector<std::uint8_t> valid(static_cast<std::size_t>((n + 7) / 8), 0);
-    auto mark = [&](std::int64_t i) {
-        valid[static_cast<std::size_t>(i >> 3)] |=
-            static_cast<std::uint8_t>(1u << (i & 7));
-    };
+    DFTRACER_UTILS_TRY(auto out, MarkedColumn<double>::try_make(n, 0.0));
     // Collect anchors (non-null rows) first; the null runs between
     // consecutive anchors are then independent of each other, so they can be
     // filled in parallel once the anchor list (and its values) is known.
-    dstd::Vector<std::int64_t> anchors;
+    RowVector anchors;
     for (std::int64_t i = 0; i < n; ++i) {
         double x = 0.0;
         if (!try_cell_f64(h, i, x)) continue;
-        out[static_cast<std::size_t>(i)] = x;
-        mark(i);
-        anchors.push_back(i);
+        out[i] = x;
+        out.mark(i);
+        DFTRACER_UTILS_TRY_VOID(anchors.try_push_back(i));
     }
     constexpr std::int64_t INTERPOLATE_GRAIN = 1 << 16;
     const std::int64_t npairs = static_cast<std::int64_t>(anchors.size()) - 1;
@@ -1738,12 +1778,12 @@ Series interpolate(const Series& v) {
             const std::int64_t i0 = anchors[static_cast<std::size_t>(k)];
             const std::int64_t i1 = anchors[static_cast<std::size_t>(k) + 1];
             if (i1 - i0 <= 1) continue;
-            const double a = out[static_cast<std::size_t>(i0)];
-            const double cur = out[static_cast<std::size_t>(i1)];
+            const double a = out[i0];
+            const double cur = out[i1];
             const double span = static_cast<double>(i1 - i0);
             for (std::int64_t j = i0 + 1; j < i1; ++j) {
                 const double t = static_cast<double>(j - i0) / span;
-                out[static_cast<std::size_t>(j)] = a + (cur - a) * t;
+                out[j] = a + (cur - a) * t;
                 mark_row(j);
             }
         }
@@ -1751,27 +1791,25 @@ Series interpolate(const Series& v) {
     if (parallel_backend_installed() && npairs > INTERPOLATE_GRAIN) {
         // Two threads filling adjacent runs can land bits in the same
         // validity byte, so bit-sets here must be atomic (a plain `|=` would
-        // race); fold into the plain bitmap once every run is filled.
-        dstd::Vector<std::atomic<std::uint8_t>> avalid(valid.size());
-        for (std::size_t i = 0; i < valid.size(); ++i) avalid[i] = valid[i];
+        // race).
+        std::uint8_t* const bits = out.bits();
         auto amark = [&](std::int64_t i) {
-            avalid[static_cast<std::size_t>(i >> 3)].fetch_or(
-                static_cast<std::uint8_t>(1u << (i & 7)),
-                std::memory_order_relaxed);
+            dstd::bits::set_shared_bits(
+                bits[i >> 3], static_cast<std::uint8_t>(1u << (i & 7)));
         };
         parallel_for(
             npairs, INTERPOLATE_GRAIN,
             [&](std::int64_t b, std::int64_t e) { fill_pairs(b, e, amark); });
-        for (std::size_t i = 0; i < valid.size(); ++i)
-            valid[i] = avalid[i].load(std::memory_order_relaxed);
     } else {
-        fill_pairs(0, npairs, mark);
+        fill_pairs(0, npairs, [&](std::int64_t i) { out.mark(i); });
     }
-    return Series::flat(TypeId::Float64, out.data(), n, valid.data());
+    return std::move(out).finish(TypeId::Float64);
 }
 
 }  // namespace dftracer::utils::dataframe
 
+using dftracer::utils::dataframe::or_empty;
+using dftracer::utils::dataframe::or_null;
 using dftracer::utils::dataframe::Series;
 using dftracer::utils::dataframe::with_borrowed;
 
@@ -1780,17 +1818,17 @@ namespace {
 // `kernel` on two columns, in one tick first when their units differ. `entry`
 // is the C function that called.
 template <class Arg>
-dftu_series* on_two(const dftu_series* v, const dftu_series* other,
-                    std::int32_t arg,
-                    dftu_series* (*entry)(const dftu_series*,
-                                          const dftu_series*, std::int32_t),
-                    Series (*kernel)(const Series&, const Series&, Arg)) {
+dftu_series* on_two(
+    const dftu_series* v, const dftu_series* other, std::int32_t arg,
+    dftu_series* (*entry)(const dftu_series*, const dftu_series*, std::int32_t),
+    dftracer::utils::dstd::Result<Series> (*kernel)(const Series&,
+                                                    const Series&, Arg)) {
     if (!v || !other) return nullptr;
     if (dftracer::utils::dataframe::ticks_differ(*v, *other))
         return dftracer::utils::dataframe::in_one_tick(*v, *other, entry, arg);
     return with_borrowed(v, [&](const Series& c) {
         return with_borrowed(other, [&](const Series& o) {
-            return kernel(c, o, static_cast<Arg>(arg)).release();
+            return or_null(kernel(c, o, static_cast<Arg>(arg)));
         });
     });
 }
@@ -1840,6 +1878,7 @@ double dftu_series_kurtosis_unbiased(const dftu_series* v) {
     return r;
 }
 double dftu_series_quantile(const dftu_series* v, double q) {
+    const dftracer::utils::dataframe::EntryName entry_name("quantile");
     if (!v) return 0.0;
     dftracer::utils::dataframe::Series c{const_cast<dftu_series*>(v)};
     double r = dftracer::utils::dataframe::quantile(c, q);
@@ -1848,6 +1887,7 @@ double dftu_series_quantile(const dftu_series* v, double q) {
 }
 double dftu_series_quantile_interp(const dftu_series* v, double q,
                                    dftu_interpolation interp) {
+    const dftracer::utils::dataframe::EntryName entry_name("quantile");
     if (!v) return 0.0;
     if (interp < DFTU_INTERP_LINEAR || interp > DFTU_INTERP_MIDPOINT)
         return std::nan("");
@@ -1858,129 +1898,92 @@ double dftu_series_quantile_interp(const dftu_series* v, double q,
     return r;
 }
 std::int64_t dftu_series_nunique(const dftu_series* v) {
+    const dftracer::utils::dataframe::EntryName entry_name("nunique");
     if (!v) return 0;
-    dftracer::utils::dataframe::Series c{const_cast<dftu_series*>(v)};
-    std::int64_t r = dftracer::utils::dataframe::nunique(c);
-    c.release();
-    return r;
+    return with_borrowed(v, [](const Series& c) {
+        return dftracer::utils::dataframe::or_value(std::int64_t{0}, [&] {
+            return dftracer::utils::dataframe::try_nunique(c);
+        });
+    });
 }
 dftu_series* dftu_series_unique(const dftu_series* v) {
+    const dftracer::utils::dataframe::EntryName entry_name("unique");
     if (!v) return nullptr;
-    dftracer::utils::dataframe::Series c{const_cast<dftu_series*>(v)};
-    dftracer::utils::dataframe::Series r =
-        dftracer::utils::dataframe::unique(c.drop_nulls(), false);
-    c.release();
-    return r.release();
+    const Series present =
+        or_empty(dftracer::utils::dataframe::try_drop_nulls(*v));
+    if (!present.valid()) return nullptr;
+    return or_null(dftracer::utils::dataframe::try_unique(present, false));
 }
 dftu_series* dftu_series_unique_nulls(const dftu_series* v,
                                       std::int32_t maintain_order) {
-    if (!v) return nullptr;
-    dftracer::utils::dataframe::Series c{const_cast<dftu_series*>(v)};
-    dftracer::utils::dataframe::Series r =
-        dftracer::utils::dataframe::unique(c, maintain_order != 0);
-    c.release();
-    return r.release();
+    return series_entry("unique", v, dftracer::utils::dataframe::try_unique,
+                        maintain_order != 0);
 }
 dftu_series* dftu_series_rank(const dftu_series* v, dftu_rank_method method,
                               std::int32_t flags) {
-    if (!v) return nullptr;
-    dftracer::utils::dataframe::Series c{const_cast<dftu_series*>(v)};
-    dftracer::utils::dataframe::Series r = dftracer::utils::dataframe::rank(
-        c, static_cast<dftracer::utils::dataframe::RankMethod>(method),
+    return series_entry(
+        "rank", v, dftracer::utils::dataframe::rank,
+        static_cast<dftracer::utils::dataframe::RankMethod>(method),
         (flags & DFTU_RANK_FLAG_DESCENDING) != 0,
         (flags & DFTU_RANK_FLAG_PCT) != 0);
-    c.release();
-    return r.release();
 }
 dftu_series* dftu_series_rolling(const dftu_series* v, std::int64_t window,
                                  dftu_rolling_op op) {
-    if (!v) return nullptr;
-    dftracer::utils::dataframe::Series c{const_cast<dftu_series*>(v)};
-    dftracer::utils::dataframe::Series r = dftracer::utils::dataframe::rolling(
-        c, window, static_cast<dftracer::utils::dataframe::RollingOp>(op));
-    c.release();
-    return r.release();
+    return series_entry("rolling", v, dftracer::utils::dataframe::rolling,
+                        window,
+                        static_cast<dftracer::utils::dataframe::RollingOp>(op));
 }
 dftu_series* dftu_series_rolling_var(const dftu_series* v,
                                      std::int64_t window) {
-    if (!v) return nullptr;
-    dftracer::utils::dataframe::Series c{const_cast<dftu_series*>(v)};
-    dftracer::utils::dataframe::Series r =
-        dftracer::utils::dataframe::rolling_var(c, window);
-    c.release();
-    return r.release();
+    return series_entry("rolling_var", v,
+                        dftracer::utils::dataframe::rolling_var, window);
 }
 dftu_series* dftu_series_rolling_std(const dftu_series* v,
                                      std::int64_t window) {
-    if (!v) return nullptr;
-    dftracer::utils::dataframe::Series c{const_cast<dftu_series*>(v)};
-    dftracer::utils::dataframe::Series r =
-        dftracer::utils::dataframe::rolling_std(c, window);
-    c.release();
-    return r.release();
+    return series_entry("rolling_std", v,
+                        dftracer::utils::dataframe::rolling_std, window);
 }
 dftu_series* dftu_series_rolling_median(const dftu_series* v,
                                         std::int64_t window) {
-    if (!v) return nullptr;
-    dftracer::utils::dataframe::Series c{const_cast<dftu_series*>(v)};
-    dftracer::utils::dataframe::Series r =
-        dftracer::utils::dataframe::rolling_median(c, window);
-    c.release();
-    return r.release();
+    return series_entry("rolling_median", v,
+                        dftracer::utils::dataframe::rolling_median, window);
 }
 dftu_series* dftu_series_rolling_quantile(const dftu_series* v,
                                           std::int64_t window, double q) {
-    if (!v) return nullptr;
-    dftracer::utils::dataframe::Series c{const_cast<dftu_series*>(v)};
-    dftracer::utils::dataframe::Series r =
-        dftracer::utils::dataframe::rolling_quantile(c, window, q);
-    c.release();
-    return r.release();
+    return series_entry("rolling_quantile", v,
+                        dftracer::utils::dataframe::rolling_quantile, window,
+                        q);
 }
 dftu_series* dftu_series_ewm_mean(const dftu_series* v, double alpha) {
-    if (!v) return nullptr;
-    dftracer::utils::dataframe::Series c{const_cast<dftu_series*>(v)};
-    dftracer::utils::dataframe::Series r =
-        dftracer::utils::dataframe::ewm_mean(c, alpha);
-    c.release();
-    return r.release();
+    return series_entry("ewm_mean", v, dftracer::utils::dataframe::ewm_mean,
+                        alpha);
 }
 dftu_series* dftu_series_ewm_std(const dftu_series* v, double alpha) {
-    if (!v) return nullptr;
-    dftracer::utils::dataframe::Series c{const_cast<dftu_series*>(v)};
-    dftracer::utils::dataframe::Series r =
-        dftracer::utils::dataframe::ewm_std(c, alpha);
-    c.release();
-    return r.release();
+    return series_entry("ewm_std", v, dftracer::utils::dataframe::ewm_std,
+                        alpha);
 }
 dftu_series* dftu_series_cut(const dftu_series* v, const dftu_series* breaks,
                              std::int32_t flags) {
+    const dftracer::utils::dataframe::EntryName entry_name("cut");
     return on_two(v, breaks, flags, dftu_series_cut,
                   dftracer::utils::dataframe::cut);
 }
 dftu_series* dftu_series_qcut(const dftu_series* v, std::int32_t q) {
-    if (!v) return nullptr;
-    dftracer::utils::dataframe::Series c{const_cast<dftu_series*>(v)};
-    dftracer::utils::dataframe::Series r =
-        dftracer::utils::dataframe::qcut(c, q);
-    c.release();
-    return r.release();
+    return series_entry("qcut", v, dftracer::utils::dataframe::qcut, q);
 }
 dftu_series* dftu_series_search_sorted(const dftu_series* v,
                                        const dftu_series* values) {
+    const dftracer::utils::dataframe::EntryName entry_name("search_sorted");
     return dftu_series_search_sorted_side(v, values, 0);
 }
 dftu_series* dftu_series_search_sorted_side(const dftu_series* v,
                                             const dftu_series* values,
                                             std::int32_t right) {
+    const dftracer::utils::dataframe::EntryName entry_name("search_sorted");
     return on_two(v, values, right, dftu_series_search_sorted_side,
                   dftracer::utils::dataframe::search_sorted);
 }
 dftu_series* dftu_series_interpolate(const dftu_series* v) {
-    if (!v) return nullptr;
-    dftracer::utils::dataframe::Series c{const_cast<dftu_series*>(v)};
-    dftracer::utils::dataframe::Series r =
-        dftracer::utils::dataframe::interpolate(c);
-    c.release();
-    return r.release();
+    return series_entry("interpolate", v,
+                        dftracer::utils::dataframe::interpolate);
 }

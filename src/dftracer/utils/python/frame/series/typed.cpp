@@ -5,6 +5,8 @@
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/frame_native.h>
 #include <dftracer/utils/dataframe/internal/reshape.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
+#include <dftracer/utils/dataframe/kernels/rows.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -72,17 +74,25 @@ std::size_t nbytes_of(const dftu_series& c) {
     return total;
 }
 
-Series flat_copy(const Series& s) {
-    return s.encoding() == dataframe::Encoding::Flat ? s.share()
-                                                     : s.materialize();
-}
-
 }  // namespace
 
-Series retype_series(const Series& s, TypeId type, dataframe::TimeUnit unit,
+Series flat_copy(const HeldSeries& s, dstd::StringView op) {
+    if (s.encoding() == dataframe::Encoding::Flat) return s.share();
+    Series flat = kernel(s, [&] {
+        return dataframe::named(op, dataframe::try_materialize(*s.handle()));
+    });
+    if (!flat.valid())
+        invalid_result(PyExc_TypeError,
+                       "a column of type '%s' has a layout with no flat form",
+                       dataframe::type_name(s.type()));
+    return flat;
+}
+
+Series retype_series(const HeldSeries& s, TypeId type, dataframe::TimeUnit unit,
                      dftracer::utils::dstd::StringView zone, int precision,
                      int scale, int width) {
-    Series flat = flat_copy(s);
+    Series flat = flat_copy(s, "retype");
+    if (!flat.valid()) return flat;
     const auto from_width = dataframe::byte_width(flat.type());
     const auto to_width = dataframe::byte_width(type, width);
     if (!from_width || !to_width || *from_width != *to_width) return Series{};
@@ -100,9 +110,11 @@ Series retype_series(const Series& s, TypeId type, dataframe::TimeUnit unit,
 // column, sharing its buffers and nulls: int32 for date32 and time32, int64
 // for date64, time64, timestamp and duration, uint16 for float16.
 PyObject* Series_physical(PyObject* self, PyObject*) {
-    Series* a = as_native<Series>(self);
+    Held held(self);
+    HeldSeries* a = held.get();
     if (!a) return nullptr;
-    Series flat = flat_copy(*a);
+    Series flat = flat_copy(*a, "physical");
+    if (!flat.valid()) return nullptr;
     TypeId to = TypeId::Int64;
     switch (flat.type()) {
         case TypeId::Date32:
@@ -221,10 +233,7 @@ dstd::Result<Series> plain_text(const Series& s) {
     if (h->encoding != dataframe::Encoding::Flat) {
         // A view, or a selection or dictionary over views or over nested
         // columns that hold them: gathered flat, then cleaned below.
-        Series flat = s.materialize();
-        if (!flat.valid())
-            return dataframe::invalid_argument<
-                "a view column cannot be made flat">();
+        DFTRACER_UTILS_TRY(Series flat, dataframe::try_materialize(*h));
         if (!has_view_text(*flat.handle())) return flat;
         return plain_text(flat);
     }
@@ -267,7 +276,8 @@ PyObject* Series_joined_dictionary(PyObject* self, PyObject*) {
                 return c.series->encoding == dataframe::Encoding::Dictionary;
             });
     if (!dictionaries) Py_RETURN_NONE;
-    auto out = dataframe::join_chunks(*a);
+    auto out =
+        dataframe::named("joined_dictionary", dataframe::join_chunks(*a));
     if (!out) {
         core::set_py_error(out.error());
         return nullptr;
@@ -276,9 +286,10 @@ PyObject* Series_joined_dictionary(PyObject* self, PyObject*) {
 }
 
 // _nulls_like(n) -> Series: n null rows of this column's full type, nested
-// types included (see dataframe::null_column_like).
+// types included (see dataframe::try_null_column_like).
 PyObject* Series_nulls_like(PyObject* self, PyObject* arg) {
-    Series* a = as_native<Series>(self);
+    Held held(self);
+    HeldSeries* a = held.get();
     if (!a) return nullptr;
     const long long n = PyLong_AsLongLong(arg);
     if (n == -1 && PyErr_Occurred()) return nullptr;
@@ -286,12 +297,13 @@ PyObject* Series_nulls_like(PyObject* self, PyObject* arg) {
         PyErr_SetString(PyExc_ValueError, "_nulls_like: n must be >= 0");
         return nullptr;
     }
-    Series out = dataframe::null_column_like(*a, n);
+    Series out =
+        kernel(*a, [&] { return dataframe::try_null_column_like(*a, n); });
     if (!out.valid()) {
-        PyErr_Format(PyExc_TypeError,
-                     "_nulls_like: a column of type '%s' has no null form",
-                     dataframe::type_name(a->type()));
-        return nullptr;
+        return invalid_result(
+            PyExc_TypeError,
+            "_nulls_like: a column of type '%s' has no null form",
+            dataframe::type_name(a->type()));
     }
     return make_series(std::move(out));
 }
@@ -361,7 +373,8 @@ PyObject* series_retype(PyObject*, PyObject* args) {
     if (!PyArg_ParseTuple(args, "Oi|isiii", &obj, &type, &unit, &zone,
                           &precision, &scale, &width))
         return nullptr;
-    Series* a = as_native_or_null<Series>(obj);
+    Held held(obj, Held::Optional);
+    HeldSeries* a = held.get();
     if (!a) {
         PyErr_SetString(PyExc_TypeError, "retype: expected a Series");
         return nullptr;
@@ -373,12 +386,10 @@ PyObject* series_retype(PyObject*, PyObject* args) {
     Series out = retype_series(*a, static_cast<TypeId>(type),
                                static_cast<dataframe::TimeUnit>(unit), zone,
                                precision, scale, width);
-    if (!out.valid()) {
-        PyErr_SetString(PyExc_TypeError,
-                        "retype: the target type does not have the width of "
-                        "the column");
-        return nullptr;
-    }
+    if (!out.valid())
+        return invalid_result(PyExc_TypeError,
+                              "retype: the target type does not have the width "
+                              "of the column");
     return make_series(std::move(out));
 }
 
@@ -389,11 +400,16 @@ PyObject* series_list_of(PyObject*, PyObject* args) {
     PyObject* offsets_obj = nullptr;
     if (!PyArg_ParseTuple(args, "OO", &values_obj, &offsets_obj))
         return nullptr;
-    Series *values, *ends;
-    if (!series_pair(values_obj, offsets_obj, values, ends,
-                     "list_of: expected two Series"))
+    Held held_values(values_obj, Held::Optional);
+    Held held_ends(offsets_obj, Held::Optional);
+    const HeldSeries* values = held_values.get();
+    const HeldSeries* ends = held_ends.get();
+    if (!values || !ends) {
+        PyErr_SetString(PyExc_TypeError, "list_of: expected two Series");
         return nullptr;
-    const Series flat_ends = ends->materialize();
+    }
+    const Series flat_ends = flat_copy(*ends, "list_of");
+    if (!flat_ends.valid()) return nullptr;
     if (flat_ends.type() != TypeId::Int64 || flat_ends.null_count() != 0) {
         PyErr_SetString(PyExc_ValueError,
                         "list_of: ends must be an Int64 column without nulls");
@@ -401,8 +417,17 @@ PyObject* series_list_of(PyObject*, PyObject* args) {
     }
     const std::int64_t n = flat_ends.length();
     const auto* src = flat_ends.data<std::int64_t>();
-    dftracer::utils::dstd::Vector<std::int32_t> narrow(
-        static_cast<std::size_t>(n) + 1, 0);
+    auto offsets = dataframe::named(
+        "list_of",
+        dataframe::try_make_buffer((static_cast<std::size_t>(n) + 1) *
+                                   sizeof(std::int32_t)));
+    if (!offsets) {
+        core::set_py_error(offsets.error());
+        return nullptr;
+    }
+    auto* narrow =
+        reinterpret_cast<std::int32_t*>(dataframe::writable(*offsets));
+    narrow[0] = 0;
     for (std::int64_t i = 0; i < n; ++i) {
         const std::int64_t at = src[i];
         if (at < 0 || at > values->length() || (i > 0 && at < src[i - 1]) ||
@@ -412,9 +437,12 @@ PyObject* series_list_of(PyObject*, PyObject* args) {
                             "within the values");
             return nullptr;
         }
-        narrow[static_cast<std::size_t>(i) + 1] = static_cast<std::int32_t>(at);
+        narrow[i + 1] = static_cast<std::int32_t>(at);
     }
-    return make_series(Series::list(narrow, values->materialize()));
+    Series cells = flat_copy(*values, "list_of");
+    if (!cells.valid()) return nullptr;
+    return make_series(
+        dataframe::list_over(std::move(*offsets), std::move(cells), n));
 }
 
 PyObject* Series_get_nbytes(PyObject* self, void*) {
@@ -454,8 +482,34 @@ PyObject* series_nulls(PyObject*, PyObject* args) {
                         "_series_nulls: the length must not be negative");
         return nullptr;
     }
-    return make_series(Series::nulls(static_cast<TypeId>(type_id),
-                                     static_cast<std::int64_t>(n)));
+    auto out = dataframe::named(
+        "nulls", dataframe::try_nulls(static_cast<TypeId>(type_id),
+                                      static_cast<std::int64_t>(n)));
+    if (!out) {
+        core::set_py_error(out.error());
+        return nullptr;
+    }
+    return make_series(std::move(*out));
+}
+
+// _series_positions(n, start): the Int64 column start .. start + n - 1.
+PyObject* series_positions(PyObject*, PyObject* args) {
+    long long n = 0;
+    long long start = 0;
+    if (!PyArg_ParseTuple(args, "LL", &n, &start)) return nullptr;
+    if (n < 0) {
+        PyErr_SetString(PyExc_ValueError,
+                        "_series_positions: the length must not be negative");
+        return nullptr;
+    }
+    auto out = core::without_gil(n, [&] {
+        return dataframe::named("positions", dataframe::row_numbers(start, n));
+    });
+    if (!out) {
+        core::set_py_error(out.error());
+        return nullptr;
+    }
+    return make_series(std::move(*out));
 }
 
 // _number_rows(keys, sorted) -> (ids, first): see dataframe::number_rows.
@@ -467,11 +521,11 @@ PyObject* number_rows(PyObject*, PyObject* args) {
     if (!series_keys(keys_obj, "_number_rows: keys must be a list",
                      "_number_rows: expected Series", keys))
         return nullptr;
-    auto out = without_gil(keys.empty() ? 0 : keys.front().length(), [&] {
-        return dataframe::number_rows(keys, sorted != 0);
-    });
+    const std::int64_t n = keys.empty() ? 0 : keys.front().length();
+    auto out = core::without_gil(
+        n, [&] { return dataframe::number_rows(keys, sorted != 0); });
     if (!out) {
-        core::set_py_error(out.error());
+        core::set_py_error(dataframe::named_refusal("unstack", out.error()));
         return nullptr;
     }
     return pair_steal(make_series(std::move(out->ids)),
@@ -493,10 +547,16 @@ PyObject* group_distinct(PyObject*, PyObject* args) {
         PyErr_SetString(PyExc_TypeError, "_group_distinct: expected Series");
         return nullptr;
     }
-    const Series value = v->share();
-    auto out = without_gil(value.length(), [&] {
-        return dataframe::group_distinct_counts(keys, value);
+    const HeldSeries value(v->share());
+    auto counted = without_gil(value, [&] {
+        return dataframe::named("group_by",
+                                dataframe::group_distinct_counts(keys, value));
     });
+    if (!counted) {
+        core::set_py_error(counted.error());
+        return nullptr;
+    }
+    auto& out = *counted;
     if (!out) Py_RETURN_NONE;
     return pair_steal(series_list(out->keys),
                       [&] { return make_series(std::move(out->count)); });
@@ -516,10 +576,11 @@ PyObject* unstack_positions(PyObject*, PyObject* args) {
     if (!series_pair(rows_obj, cols_obj, rows, cols,
                      "_unstack_positions: expected Series"))
         return nullptr;
-    const Series r = rows->share();
-    const Series c = cols->share();
-    auto out = without_gil(r.length(), [&] {
-        return dataframe::unstack_positions(r, c, row_count, col_count);
+    const HeldSeries r(rows->share());
+    const HeldSeries c(cols->share());
+    auto out = without_gil({r, c}, [&] {
+        return dataframe::named("unstack", dataframe::unstack_positions(
+                                               r, c, row_count, col_count));
     });
     if (!out) {
         core::set_py_error(out.error());
@@ -540,24 +601,23 @@ PyObject* unstack_columns(PyObject*, PyObject* args) {
     if (!series_pair(values_obj, positions_obj, values, positions,
                      "_unstack_columns: expected Series"))
         return nullptr;
-    const Series v = values->share();
-    const Series p = positions->share();
-    auto out = without_gil(p.length(), [&] {
-        return dataframe::unstack_columns(v, p, row_count);
-    });
+    const HeldSeries v(values->share());
+    const HeldSeries p(positions->share());
+    auto out = without_gil(
+        {v, p}, [&] { return dataframe::unstack_columns(v, p, row_count); });
     if (!out) {
-        core::set_py_error(out.error());
+        core::set_py_error(dataframe::named_refusal("unstack", out.error()));
         return nullptr;
     }
     return series_list(*out);
 }
 
 PyObject* series_from_bytes(PyObject*, PyObject* obj) {
-    dftracer::utils::dstd::Optional<dataframe::DataFrame> f;
-    if (!frame_from_buffer(obj, f)) return nullptr;
-    if (!f || f->columns.size() != 1) {
-        PyErr_SetString(PyExc_ValueError,
-                        "not a Series written by this version");
+    constexpr const char* OTHER = "not a Series written by this version";
+    auto f = frame_from_buffer(obj, OTHER);
+    if (!f) return nullptr;
+    if (f->columns.size() != 1) {
+        PyErr_SetString(PyExc_ValueError, OTHER);
         return nullptr;
     }
     return make_series(std::move(f->columns.front()));

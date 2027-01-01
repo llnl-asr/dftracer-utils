@@ -1144,10 +1144,10 @@ compile_substitution(const CompiledPattern& p, dstd::StringView to) {
 }
 
 MatchResult regex_replace(const CompiledPattern& p, const Substitution& sub,
-                          dstd::StringView s, dstd::String& out) {
-    out.clear();
+                          dstd::StringView s,
+                          dstd::FunctionRef<void(dstd::StringView)> add) {
     if (p.kind != Kind::Regex || !has_required(p, s)) {
-        out.assign(s);
+        add(s);
         return MatchResult::No;
     }
     ValueMatch m(*p.regex, s);
@@ -1157,13 +1157,12 @@ MatchResult regex_replace(const CompiledPattern& p, const Substitution& sub,
     MatchResult r;
     while ((r = m.at(copied, empty)) == MatchResult::Yes) {
         const PCRE2_SIZE* ov = m.bounds();
-        out.append(s.substr(copied, ov[0] - copied));
+        add(s.substr(copied, ov[0] - copied));
         for (const auto& piece : sub.pieces) {
             if (!piece.is_group) {
-                out += piece.text;
+                add(piece.text);
             } else if (ov[2 * piece.group] != PCRE2_UNSET) {
-                out.append(
-                    s.substr(ov[2 * piece.group],
+                add(s.substr(ov[2 * piece.group],
                              ov[2 * piece.group + 1] - ov[2 * piece.group]));
             }
         }
@@ -1173,10 +1172,10 @@ MatchResult regex_replace(const CompiledPattern& p, const Substitution& sub,
     }
     if (r == MatchResult::Limit) return r;
     if (!any) {
-        out.assign(s);
+        add(s);
         return MatchResult::No;
     }
-    out.append(s.substr(copied));
+    add(s.substr(copied));
     return MatchResult::Yes;
 }
 

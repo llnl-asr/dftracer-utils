@@ -1,6 +1,22 @@
 # Test cases that cannot run as WebAssembly in Node: <test>: <case>, or * for each case.
 
 # A process that forks, or a child that a signal or _exit ends at once
+artifact/test_changes: a writer that a child process inherits changes nothing
+artifact/test_changes: the lock of a process that died is taken over
+artifact/test_changes: writers in many processes lose no item
+artifact/test_damage: a directory that takes much memory is an error at the hard limit
+artifact/test_lock: a child process leaves the lock of its parent alone
+artifact/test_lock: a child process leaves the private files of its parent alone
+artifact/test_lock: a record of a take-over whose answer is lost goes
+artifact/test_lock: a take-over makes the names in the folder durable
+artifact/test_lock: a take-over that another process holds up
+artifact/test_lock: a take-over whose sync fails leaves it to the next writer
+artifact/test_lock: a waiter that saw a dead holder does not replace a live one
+artifact/test_lock: one of many waiters takes over the lock of a dead process
+artifact/test_lock: the answer to a request for the lock is lost
+artifact/test_lock: writers that die while they take a lock over
+artifact/test_part_files: a crash before the last names leaves only files that go
+artifact/test_partitions: processes that each save a partition of a new file
 common/test_filesystem_info: a dead build leaves its space to one that needs it
 common/test_filesystem_info: a scratch session is of the process and folder that made it
 common/test_filesystem_info: a scratch session removes what dead processes of this host left
@@ -319,3 +335,6 @@ trace/index/test_index_skip: a second dftracer_index skips files that did not ch
 
 # Two seconds natively, but over two minutes here
 dataframe/test_join_spill: a skewed anti join keeps no state for each left row
+
+# A rename that never replaces is two steps there
+artifact/test_lock: a lock that comes and goes is no error

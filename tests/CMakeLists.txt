@@ -228,7 +228,7 @@ elseif(DFTRACER_UTILS_BUILD_SHARED)
 endif()
 if(DFTRACER_UTILS_BUILD_SHARED)
   set(CODEC_EXPORT_LIBS)
-  foreach(lib memory dstd common runtime store fileio json yaml duql dataframe trace plugins domains)
+  foreach(lib memory dstd common runtime store fileio json yaml duql dataframe artifact trace plugins domains)
     dftu_variant_target(_target dftracer_utils_${lib} shared)
     if(TARGET ${_target})
       list(APPEND CODEC_EXPORT_LIBS $<TARGET_FILE:${_target}>)
@@ -293,6 +293,12 @@ add_test(
     [=[bad=$(grep -rnE '^[[:space:]]*#[[:space:]]*include[[:space:]]*<dftracer/utils/' "$0/src/dftracer/utils/yaml" | grep -vE '<dftracer/utils/(memory|dstd|common|yaml)/'); if [ -n "$bad" ]; then echo "include from yaml into a library above it:"; echo "$bad"; exit 1; fi]=]
     ${CMAKE_SOURCE_DIR})
 add_test(
+  NAME artifact_no_upward
+  COMMAND
+    sh -c
+    [=[bad=$(grep -rnE '^[[:space:]]*#[[:space:]]*include[[:space:]]*<dftracer/utils/' "$0/include/dftracer/utils/artifact" "$0/src/dftracer/utils/artifact" | grep -vE '<dftracer/utils/(memory|dstd|common|coro|runtime|store|json|dataframe|artifact)/'); if [ -n "$bad" ]; then echo "include from artifact into a library above it:"; echo "$bad"; exit 1; fi]=]
+    ${CMAKE_SOURCE_DIR})
+add_test(
   NAME trace_no_upward
   COMMAND
     sh -c
@@ -302,16 +308,16 @@ add_test(
   NAME lower_no_plugins
   COMMAND
     sh -c
-    [=[bad=$(for lib in memory dstd common coro runtime comm store json yaml duql fileio dataframe trace; do for root in include src; do [ -d "$0/$root/dftracer/utils/$lib" ] && grep -rnE '^[[:space:]]*#[[:space:]]*include[[:space:]]*<dftracer/utils/plugins/' "$0/$root/dftracer/utils/$lib"; done; done); if [ -n "$bad" ]; then echo "include of a plugins header from a library below plugins:"; echo "$bad"; exit 1; fi]=]
+    [=[bad=$(for lib in memory dstd common coro runtime comm store json yaml duql fileio dataframe artifact trace; do for root in include src; do [ -d "$0/$root/dftracer/utils/$lib" ] && grep -rnE '^[[:space:]]*#[[:space:]]*include[[:space:]]*<dftracer/utils/plugins/' "$0/$root/dftracer/utils/$lib"; done; done); if [ -n "$bad" ]; then echo "include of a plugins header from a library below plugins:"; echo "$bad"; exit 1; fi]=]
     ${CMAKE_SOURCE_DIR})
 # Arrow stays in the arrow library, the Python bindings and tests/arrow/.
-# slice_bench measures the conversion, and arrow_convert.c shows a plugin that
+# slice_bench measures the conversion, artifact_bench compares with IPC, and arrow_convert.c shows a plugin that
 # brings its own nanoarrow.
 add_test(
   NAME arrow_only_in_arrow
   COMMAND
     sh -c
-    [=[cd "$0" && bad=$(grep -rnE '^[[:space:]]*#[[:space:]]*include[[:space:]]*<(nanoarrow/|dftracer/utils/arrow/)' include src tests benchmarks examples | grep -vE '^(include|src)/dftracer/utils/arrow/|^src/dftracer/utils/python/|^tests/arrow/|^benchmarks/slice_bench\.cpp:|^examples/plugins/arrow_convert\.c:'); if [ -n "$bad" ]; then echo "Arrow include outside the arrow library, the Python bindings and tests/arrow:"; echo "$bad"; exit 1; fi]=]
+    [=[cd "$0" && bad=$(grep -rnE '^[[:space:]]*#[[:space:]]*include[[:space:]]*<(nanoarrow/|dftracer/utils/arrow/)' include src tests benchmarks examples | grep -vE '^(include|src)/dftracer/utils/arrow/|^src/dftracer/utils/python/|^tests/arrow/|^benchmarks/(slice|artifact)_bench\.cpp:|^examples/plugins/arrow_convert\.c:'); if [ -n "$bad" ]; then echo "Arrow include outside the arrow library, the Python bindings and tests/arrow:"; echo "$bad"; exit 1; fi]=]
     ${CMAKE_SOURCE_DIR})
 add_test(
   NAME plugins_no_upward
@@ -1192,6 +1198,12 @@ add_subdirectory(trace)
 add_subdirectory(arrow)
 
 # +++++++++++++++++++++++++++++++++++++++++
+# Artifact File Tests
+# +++++++++++++++++++++++++++++++++++++++++
+
+add_subdirectory(artifact)
+
+# +++++++++++++++++++++++++++++++++++++++++
 # JSON Library Tests
 # +++++++++++++++++++++++++++++++++++++++++
 
@@ -1242,6 +1254,7 @@ set(TEST_BINARY_SOURCES
     binaries/test_cli_global_plugins.cpp
     binaries/test_dftracer_event_count.cpp
     binaries/test_dftracer_validate.cpp
+    binaries/test_dftracer_artifact.cpp
     binaries/test_dftracer_split.cpp
     binaries/test_dftracer_pgzip.cpp
     binaries/test_dftracer_gen_fake_trace.cpp
@@ -1512,6 +1525,9 @@ foreach(test_file ${TEST_BINARY_SOURCES})
   elseif(bin_exec STREQUAL "binaries/test_cli_global_plugins")
     set_tests_properties(${bin_exec} PROPERTIES ENVIRONMENT
       "DFTRACER_UTILS_EVENT_COUNT_PATH=$<TARGET_FILE:dftracer_event_count>;DFTRACER_UTILS_INDEX_PATH=$<TARGET_FILE:dftracer_index>;DFTRACER_UTILS_STATS_PATH=$<TARGET_FILE:dftracer_stats>;DFTRACER_UTILS_PLUGIN_PATH=$<TARGET_FILE:dftracer_plugin>;DFTRACER_UTILS_CHUNKED_FORMAT_PLUGIN=$<TARGET_FILE:chunked_format_plugin>")
+  elseif(bin_exec STREQUAL "binaries/test_dftracer_artifact")
+    set_tests_properties(${bin_exec} PROPERTIES ENVIRONMENT
+      "DFTRACER_UTILS_ARTIFACT_PATH=$<TARGET_FILE:dftracer_artifact>")
   elseif(bin_exec STREQUAL "binaries/test_dftracer_split")
     set_tests_properties(${bin_exec} PROPERTIES ENVIRONMENT
       "DFTRACER_UTILS_SPLIT_PATH=$<TARGET_FILE:dftracer_split>")
@@ -1768,6 +1784,16 @@ if(DFTRACER_UTILS_PACKAGE_TESTS)
         -DTEST_TYPE=pkgconfig -P
         ${CMAKE_CURRENT_SOURCE_DIR}/test_package_discovery.cmake)
 
+    # Test artifact library
+    add_test(
+      NAME test_pkgconfig_discovery_artifact
+      COMMAND
+        ${CMAKE_COMMAND}
+        -DPKG_CONFIG_PATH=${TEST_INSTALL_PREFIX}/lib/pkgconfig:${TEST_INSTALL_PREFIX}/lib64/pkgconfig:${TEST_INSTALL_PREFIX}/lib/${CMAKE_LIBRARY_ARCHITECTURE}/pkgconfig
+        -DLIBRARY_NAME=dftracer_utils_artifact
+        -DTEST_TYPE=pkgconfig -P
+        ${CMAKE_CURRENT_SOURCE_DIR}/test_package_discovery.cmake)
+
     # Test trace library
     add_test(
       NAME test_pkgconfig_discovery_trace
@@ -1874,6 +1900,15 @@ if(DFTRACER_UTILS_PACKAGE_TESTS)
       COMMAND
         ${CMAKE_COMMAND} -DCMAKE_PREFIX_PATH=${TEST_INSTALL_PREFIX}
         -DLIBRARY_NAME=dftracer_utils_fileio
+        -DTEST_TYPE=cmake -P
+        ${CMAKE_CURRENT_SOURCE_DIR}/test_package_discovery.cmake)
+
+    # Test artifact library
+    add_test(
+      NAME test_cmake_discovery_artifact
+      COMMAND
+        ${CMAKE_COMMAND} -DCMAKE_PREFIX_PATH=${TEST_INSTALL_PREFIX}
+        -DLIBRARY_NAME=dftracer_utils_artifact
         -DTEST_TYPE=cmake -P
         ${CMAKE_CURRENT_SOURCE_DIR}/test_package_discovery.cmake)
 
@@ -2025,6 +2060,7 @@ if(DFTRACER_UTILS_PACKAGE_TESTS)
       test_pkgconfig_discovery_runtime
       test_pkgconfig_discovery_store
       test_pkgconfig_discovery_io
+      test_pkgconfig_discovery_artifact
       test_pkgconfig_discovery_trace
       test_pkgconfig_discovery_plugins
       test_pkgconfig_discovery_domains
@@ -2033,6 +2069,7 @@ if(DFTRACER_UTILS_PACKAGE_TESTS)
       test_cmake_discovery_runtime
       test_cmake_discovery_store
       test_cmake_discovery_io
+      test_cmake_discovery_artifact
       test_cmake_discovery_trace
       test_cmake_discovery_plugins
       test_cmake_discovery_domains)
@@ -2057,7 +2094,7 @@ if(DFTRACER_UTILS_PACKAGE_TESTS)
   foreach(VARIANT IN LISTS PACKAGE_TEST_VARIANTS)
     if(NOT DFTRACER_UTILS_SINGLE_LIBRARY)
       foreach(LIBRARY dftracer_utils_memory dftracer_utils_dstd dftracer_utils_common dftracer_utils_coro
-                      dftracer_utils_runtime dftracer_utils_store dftracer_utils_fileio dftracer_utils_trace dftracer_utils_plugins dftracer_utils_domains)
+                      dftracer_utils_runtime dftracer_utils_store dftracer_utils_fileio dftracer_utils_artifact dftracer_utils_trace dftracer_utils_plugins dftracer_utils_domains)
         add_target_alias_test(test_target_${LIBRARY}_${VARIANT}
                               "${LIBRARY}::${VARIANT}")
         list(APPEND PACKAGE_DISCOVERY_TESTS test_target_${LIBRARY}_${VARIANT})

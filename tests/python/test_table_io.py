@@ -745,9 +745,18 @@ def doc_examples(*parts):
     return blocks
 
 
-@pytest.mark.parametrize("parts", [("api", "table.rst"), ("guides", "data", "save-tables.rst")])
+@pytest.mark.parametrize(
+    "parts",
+    [
+        ("api", "table.rst"),
+        ("api", "artifact.rst"),
+        ("guides", "data", "save-tables.rst"),
+        ("guides", "data", "artifacts.rst"),
+    ],
+)
 def test_documented_examples_run(tmp_path, monkeypatch, parts):
     monkeypatch.chdir(tmp_path)
+    (tmp_path / "plot.png").write_bytes(b"\x89PNG")
     scope = {}
     blocks = doc_examples(*parts)
     assert blocks

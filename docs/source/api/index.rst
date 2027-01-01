@@ -22,6 +22,7 @@ This section contains the Python API documentation for dftracer utilities.
    runtime
    errors
    indexer
+   artifact
    store
    schemas
    jit
@@ -49,5 +50,6 @@ The dftracer utilities Python package provides the following main modules:
 - :doc:`errors`: The ``DFTUtilsError`` hierarchy every call raises
 - :doc:`plugins`: ``load_plugin`` and ``PluginHandle``, which load a compiled plugin for a block of code
 - :doc:`indexer`: Indexing and searching capabilities
+- :doc:`artifact`: **Artifact**, named tables, notes and blobs in one ``.dfa`` file
 - :doc:`store`: **Store**, the key-value store
 - :doc:`schemas`: Record schemas: declare, register, detect and explain record formats

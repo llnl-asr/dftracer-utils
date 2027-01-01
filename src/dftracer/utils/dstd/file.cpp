@@ -607,6 +607,12 @@ Expected<void, Error> File::resize(std::uint64_t size) const {
     return {};
 }
 
+Expected<void, Error> File::touch() const {
+    if (::futimens(handle_, nullptr) != 0)
+        return Unexpected(internal::errno_error(errno, "futimens"));
+    return {};
+}
+
 Expected<void, Error> File::sync(SyncMode mode) const {
     int rc = -1;
     do {

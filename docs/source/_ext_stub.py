@@ -80,6 +80,9 @@ class DFTUtilsPipelineError(DFTUtilsError): ...
 class DFTUtilsAggregationError(DFTUtilsError): ...
 
 
+class DFTUtilsBusyError(DFTUtilsError, TimeoutError): ...
+
+
 class _ArrowBatchCapsule:
     """Internal Arrow batch wrapper implementing __arrow_c_array__ protocol."""
     @property
@@ -849,6 +852,37 @@ def get_default_runtime() -> Runtime: ...
 
 
 def peek_default_runtime() -> Runtime | None: ...
+
+
+class ArtifactFile:
+    def __init__(self, path: bytes, trusted: bool) -> None: ...
+    def items(
+        self,
+    ) -> list[tuple[str, str, int, int, int, int, int, int | None, str, str]]: ...
+    def table(self, name: str, /) -> LazyFrame: ...
+    def read(self, name: str, /) -> bytes: ...
+
+
+class ArtifactWriter:
+    def __init__(self, path: bytes) -> None: ...
+    def add_table(
+        self,
+        name: str,
+        table: DataFrame | LazyFrame,
+        meta: str,
+        partition: int | None,
+        num_partitions: int | None,
+    ) -> None: ...
+    def add_note(self, name: str, text: str, /) -> None: ...
+    def add_blob(self, name: str, data: bytes, media_type: str, /) -> None: ...
+    def remove(self, name: str, /) -> None: ...
+    def commit(self) -> None: ...
+
+
+def _artifact_compact(path: bytes, /) -> None: ...
+
+
+def _artifact_verify(path: bytes, /) -> tuple[list[str], list[tuple[str, str]]]: ...
 
 
 class StoreNamespace:
@@ -2824,6 +2858,7 @@ _EXPORTS = (
     "DFTUtilsIndexerError",
     "DFTUtilsPipelineError",
     "DFTUtilsAggregationError",
+    "DFTUtilsBusyError",
     "_ArrowBatchCapsule",
     "Indexer",
     "CheckpointIndexer",
@@ -2860,6 +2895,10 @@ _EXPORTS = (
     "_RuntimeHolder",
     "get_default_runtime",
     "peek_default_runtime",
+    "ArtifactFile",
+    "ArtifactWriter",
+    "_artifact_compact",
+    "_artifact_verify",
     "StoreNamespace",
     "StoreBatch",
     "StoreCursor",

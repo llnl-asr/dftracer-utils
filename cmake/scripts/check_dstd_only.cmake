@@ -45,12 +45,15 @@ set(_dirs
     src/dftracer/utils/trace
     include/dftracer/utils/dataframe
     src/dftracer/utils/dataframe
+    include/dftracer/utils/artifact
     include/dftracer/utils/arrow
+    src/dftracer/utils/artifact
     src/dftracer/utils/arrow
     src/dftracer/utils/domains
     src/dftracer/utils/cli
     src/dftracer/utils/python
     benchmarks
+    tests/artifact
     tests/binaries
     tests/cmake
     tests/common

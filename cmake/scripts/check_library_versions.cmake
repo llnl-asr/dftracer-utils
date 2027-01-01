@@ -8,7 +8,8 @@
 # library needs: memory needs none, dstd needs only memory, common needs only
 # memory and dstd, coro needs only memory, dstd and common, fileio needs only memory,
 # dstd, common, coro, runtime and json, yaml needs only memory, dstd and common,
-# trace needs everything but plugins and domains, plugins needs everything but
+# artifact needs only memory, dstd, common, coro, runtime, store, json, dataframe
+# and duql (through dataframe), trace needs everything but plugins and domains, plugins needs everything but
 # domains, json and duql do not need runtime, and comm_mpi needs only memory,
 # dstd, common, coro, runtime and comm.
 # Library names come from the create_library NAME arguments in
@@ -280,6 +281,17 @@ foreach(_name ${_names})
          "dftracer_utils_common")
     if(_above_yaml)
       message(SEND_ERROR "${_name}: needs ${_above_yaml}, but yaml needs only memory, dstd and common")
+      set(_failed TRUE)
+    endif()
+  endif()
+  if(_name STREQUAL "dftracer_utils_artifact")
+    set(_above_artifact ${_needed})
+    list(REMOVE_ITEM _above_artifact "dftracer_utils_memory" "dftracer_utils_dstd"
+         "dftracer_utils_common" "dftracer_utils_coro" "dftracer_utils_runtime"
+         "dftracer_utils_store" "dftracer_utils_json" "dftracer_utils_duql"
+         "dftracer_utils_dataframe")
+    if(_above_artifact)
+      message(SEND_ERROR "${_name}: needs ${_above_artifact}, but artifact needs only memory, dstd, common, coro, runtime, store, json, duql and dataframe")
       set(_failed TRUE)
     endif()
   endif()

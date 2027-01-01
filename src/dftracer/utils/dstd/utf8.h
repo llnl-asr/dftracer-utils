@@ -46,6 +46,18 @@ inline std::size_t utf8_letter_size(StringView text) {
     return size == 0 ? 1 : size;
 }
 
+/// Whether all of @p text is well-formed UTF-8.
+inline bool is_utf8(StringView text) {
+    const auto* p = reinterpret_cast<const unsigned char*>(text.data());
+    for (std::size_t i = 0; i < text.size();) {
+        const std::size_t size =
+            p[i] < 0x80 ? 1 : utf8_sequence_size(p + i, text.size() - i);
+        if (size == 0) return false;
+        i += size;
+    }
+    return true;
+}
+
 /// The code point of the sequence of `size` bytes at `p` that
 /// @ref utf8_sequence_size accepted.
 inline std::uint32_t utf8_code_point(const unsigned char* p, std::size_t size) {

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/artifact/artifact.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/duql/errc.h>
@@ -23,6 +24,7 @@ PyObject *g_dft_reader_error = nullptr;
 PyObject *g_dft_indexer_error = nullptr;
 PyObject *g_dft_pipeline_error = nullptr;
 PyObject *g_dft_aggregation_error = nullptr;
+PyObject *g_dft_busy_error = nullptr;
 
 namespace {
 
@@ -65,6 +67,7 @@ int init_py_errors(PyObject *m) {
         {"DFTUtilsIndexerError", &g_dft_indexer_error, nullptr},
         {"DFTUtilsPipelineError", &g_dft_pipeline_error, nullptr},
         {"DFTUtilsAggregationError", &g_dft_aggregation_error, nullptr},
+        {"DFTUtilsBusyError", &g_dft_busy_error, &PyExc_TimeoutError},
     };
     for (const ErrorSpec &spec : specs) {
         PyObject *bases = spec.extra_base == nullptr
@@ -121,6 +124,8 @@ PyObject *py_error_type_for(const dftracer::utils::dstd::Error &error) {
     // Domain-specific types take precedence over the portable-condition map.
     if (error.domain().id == dftracer::utils::duql::ERROR_DOMAIN.id)
         return g_dft_duql_error;
+    if (error.is_code(dftracer::utils::artifact::ArtifactError::Busy))
+        return g_dft_busy_error;
     if (error.condition() == dftracer::utils::dstd::Condition::OutOfMemory)
         return PyExc_MemoryError;
     return py_error_type_for(common::errorcode_of(error));

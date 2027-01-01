@@ -509,6 +509,31 @@ set(DFTRACER_UTILS_TRACE_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/trace/table/table_source.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/trace/table/table_writer.cpp)
 
+set(DFTRACER_UTILS_ARTIFACT_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/artifact/byte_split.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/artifact/change.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/artifact/codec.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/artifact/compact.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/artifact/directory.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/artifact/file.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/artifact/item_list.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/artifact/item_reader.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/artifact/list_change.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/artifact/lock_file.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/artifact/file_io.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/artifact/part_file.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/artifact/piece_decoder.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/artifact/piece_encoder.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/artifact/private_file.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/artifact/prune.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/artifact/staging.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/artifact/start_page.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/artifact/table_source.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/artifact/table_writer.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/artifact/value_filter.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/artifact/verify.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/artifact/writer.cpp)
+
 set(DFTRACER_UTILS_ARROW_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/arrow/arrow.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/arrow/arrow_bridge.cpp
@@ -1805,6 +1830,81 @@ endif()
 set(DFTRACER_UTILS_ARROW_TARGET ${DFTRACER_UTILS_ARROW_TARGET} PARENT_SCOPE)
 
 # +++++++++++++++++++++++++++++++++++++++++
+# Artifact Library
+# +++++++++++++++++++++++++++++++++++++++++
+
+create_library(
+  NAME
+  dftracer_utils_artifact
+  NAMESPACE
+  dftracer_utils_artifact
+  SOURCES
+  ${DFTRACER_UTILS_ARTIFACT_SOURCES}
+  VERSION
+  ${PROJECT_VERSION}
+  DESCRIPTION
+  "DFTracer utils artifact library (the .dfa artifact file)"
+  URL
+  "https://github.com/llnl-asr/dftracer-utils"
+  BUILD_SHARED
+  ${DFTRACER_UTILS_BUILD_SHARED}
+  BUILD_STATIC
+  ${DFTRACER_UTILS_BUILD_STATIC}
+  SHARED_LINK_LIBRARIES
+    dftracer_utils_memory::shared
+    dftracer_utils_dstd::shared
+    dftracer_utils_common::shared
+    dftracer_utils_coro::shared
+    dftracer_utils_runtime::shared
+    dftracer_utils_json::shared
+    dftracer_utils_store::shared
+    dftracer_utils_dataframe::shared
+  STATIC_LINK_LIBRARIES
+    dftracer_utils_memory::static
+    dftracer_utils_dstd::static
+    dftracer_utils_common::static
+    dftracer_utils_coro::static
+    dftracer_utils_runtime::static
+    dftracer_utils_json::static
+    dftracer_utils_store::static
+    dftracer_utils_dataframe::static
+  PUBLIC_INCLUDE_DIRS
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../include>
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+  $<BUILD_INTERFACE:${CMAKE_BINARY_DIR}/include>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+  PRIVATE_COMPILE_OPTIONS
+  ${COVERAGE_COMPILE_OPTIONS}
+  PKG_CONFIG_REQUIRES
+  "dftracer_utils_runtime dftracer_utils_json dftracer_utils_store dftracer_utils_dataframe"
+  FIND_DEPENDENCIES
+  dftracer_utils_runtime
+  dftracer_utils_json
+  dftracer_utils_store
+  dftracer_utils_dataframe)
+
+foreach(variant objects shared static)
+  dftu_variant_target(VARIANT_TARGET dftracer_utils_artifact ${variant})
+  if(TARGET ${VARIANT_TARGET})
+    if(variant STREQUAL "objects")
+      target_set_warnings(dftracer_utils_artifact_objects)
+      target_compile_options(dftracer_utils_artifact_objects
+                             PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+      # Calls to header-inline code (dstd, dataframe) stay inside artifact and do
+      # not bind through the PLT to another library's copy, which is built
+      # with other flags.
+      set_target_properties(dftracer_utils_artifact_objects
+                            PROPERTIES VISIBILITY_INLINES_HIDDEN ON)
+    elseif(COVERAGE_LINK_OPTIONS)
+      target_link_libraries(${VARIANT_TARGET}
+                            PRIVATE ${COVERAGE_LINK_OPTIONS})
+    endif()
+  endif()
+endforeach()
+
+use_precompiled_header(dftracer_utils_artifact_objects)
+
+# +++++++++++++++++++++++++++++++++++++++++
 # Trace Library (index, views, reader)
 # +++++++++++++++++++++++++++++++++++++++++
 
@@ -2398,6 +2498,27 @@ if(NOT DFTRACER_UTILS_SINGLE_LIBRARY)
 
   create_unified_library_config(
     NAME
+    dftracer_utils_artifact
+    VERSION
+    ${PROJECT_VERSION}
+    DESCRIPTION
+    "DFTracer utils artifact library (the .dfa artifact file)"
+    URL
+    "https://github.com/llnl-asr/dftracer-utils"
+    BUILD_SHARED
+    ${DFTRACER_UTILS_BUILD_SHARED}
+    BUILD_STATIC
+    ${DFTRACER_UTILS_BUILD_STATIC}
+    PKG_CONFIG_REQUIRES
+    "dftracer_utils_runtime dftracer_utils_json dftracer_utils_store dftracer_utils_dataframe"
+    FIND_DEPENDENCIES
+    dftracer_utils_runtime
+    dftracer_utils_json
+    dftracer_utils_store
+    dftracer_utils_dataframe)
+
+  create_unified_library_config(
+    NAME
     dftracer_utils_trace
     VERSION
     ${PROJECT_VERSION}
@@ -2535,7 +2656,7 @@ else()
       dftracer_utils_shared
       INTERFACE dftracer_utils_runtime::shared dftracer_utils_comm::shared
                 dftracer_utils_store::shared
-                dftracer_utils_fileio::shared dftracer_utils_trace::shared dftracer_utils_plugins::shared dftracer_utils_domains::shared
+                dftracer_utils_fileio::shared dftracer_utils_artifact::shared dftracer_utils_trace::shared dftracer_utils_plugins::shared dftracer_utils_domains::shared
                 dftracer_utils_dataframe::shared)
 
     # Create aliases
@@ -2554,7 +2675,7 @@ else()
       dftracer_utils_static
       INTERFACE dftracer_utils_runtime::static dftracer_utils_comm::static
                 dftracer_utils_store::static
-                dftracer_utils_fileio::static dftracer_utils_trace::static dftracer_utils_plugins::static dftracer_utils_domains::static
+                dftracer_utils_fileio::static dftracer_utils_artifact::static dftracer_utils_trace::static dftracer_utils_plugins::static dftracer_utils_domains::static
                 dftracer_utils_dataframe::static)
 
     # Create aliases
@@ -2585,7 +2706,7 @@ if(DFTRACER_UTILS_PREFERRED_TYPE)
   string(APPEND UNIFIED_CONFIG_CONTENT "@PACKAGE_INIT@\n\n")
   string(APPEND UNIFIED_CONFIG_CONTENT "include(CMakeFindDependencyMacro)\n\n")
   if(NOT DFTRACER_UTILS_SINGLE_LIBRARY)
-    string(APPEND UNIFIED_CONFIG_CONTENT "# Find memory, dstd, common, coro, runtime, comm, store, fileio, trace, plugins, domains and dataframe libraries\n")
+    string(APPEND UNIFIED_CONFIG_CONTENT "# Find memory, dstd, common, coro, runtime, comm, store, fileio, artifact, trace, plugins, domains and dataframe libraries\n")
     string(APPEND UNIFIED_CONFIG_CONTENT "find_dependency(dftracer_utils_memory)\n")
     string(APPEND UNIFIED_CONFIG_CONTENT "find_dependency(dftracer_utils_dstd)\n")
     string(APPEND UNIFIED_CONFIG_CONTENT "find_dependency(dftracer_utils_common)\n")
@@ -2594,6 +2715,7 @@ if(DFTRACER_UTILS_PREFERRED_TYPE)
     string(APPEND UNIFIED_CONFIG_CONTENT "find_dependency(dftracer_utils_comm)\n")
     string(APPEND UNIFIED_CONFIG_CONTENT "find_dependency(dftracer_utils_store)\n")
     string(APPEND UNIFIED_CONFIG_CONTENT "find_dependency(dftracer_utils_fileio)\n")
+    string(APPEND UNIFIED_CONFIG_CONTENT "find_dependency(dftracer_utils_artifact)\n")
     string(APPEND UNIFIED_CONFIG_CONTENT "find_dependency(dftracer_utils_trace)\n")
     string(APPEND UNIFIED_CONFIG_CONTENT "find_dependency(dftracer_utils_plugins)\n")
     string(APPEND UNIFIED_CONFIG_CONTENT
@@ -2726,7 +2848,7 @@ endif()
     set(DFTRACER_UTILS_PKG_CONFIG_LIBS_PRIVATE "-lpthread")
   else()
     set(DFTRACER_UTILS_PKG_CONFIG_REQUIRES
-        "dftracer_utils_runtime dftracer_utils_comm dftracer_utils_store dftracer_utils_fileio dftracer_utils_trace dftracer_utils_plugins dftracer_utils_domains dftracer_utils_dataframe")
+        "dftracer_utils_runtime dftracer_utils_comm dftracer_utils_store dftracer_utils_fileio dftracer_utils_artifact dftracer_utils_trace dftracer_utils_plugins dftracer_utils_domains dftracer_utils_dataframe")
     set(DFTRACER_UTILS_PKG_CONFIG_LIBS_PRIVATE "")
   endif()
   create_pkgconfig_file(
@@ -2869,6 +2991,7 @@ if(DFTRACER_UTILS_BUILD_BINARIES)
   set(DFTRACER_UTILS_BINARIES
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/cli/dftracer_event_count.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/cli/dftracer_validate.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/cli/dftracer_artifact.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/cli/dftracer_pgzip.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/cli/dftracer_split.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/cli/dftracer_info.cpp
@@ -3109,6 +3232,8 @@ option(DFTRACER_UTILS_BUILD_BENCHMARKS "Build standalone benchmarks" OFF)
 
 if(DFTRACER_UTILS_BUILD_BENCHMARKS)
   set(DFTRACER_UTILS_BENCHMARKS
+      ${CMAKE_CURRENT_SOURCE_DIR}/../benchmarks/artifact_bench.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/../benchmarks/artifact_partitions_bench.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/../benchmarks/member_cache_bench.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/../benchmarks/dataframe_parallel_bench.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/../benchmarks/view_api_bench.cpp
@@ -3162,6 +3287,7 @@ if(DFTRACER_UTILS_BUILD_BENCHMARKS)
 
   target_link_libraries(gzip_crc_bench PRIVATE dftracer::zlib)
   target_link_libraries(slice_bench PRIVATE ${DFTRACER_UTILS_ARROW_TARGET})
+  target_link_libraries(artifact_bench PRIVATE ${DFTRACER_UTILS_ARROW_TARGET})
 
   # `--smoke` runs one tiny case. ctest sees these only when
   # DFTRACER_UTILS_TESTS is ON, which the `bench` preset sets.
@@ -3210,6 +3336,12 @@ if(DFTRACER_UTILS_BUILD_BENCHMARKS)
 
     add_test(NAME bench_smoke/string_intern COMMAND string_intern_bench --smoke)
     set_tests_properties(bench_smoke/string_intern PROPERTIES LABELS bench_smoke)
+
+    add_test(NAME bench_smoke/artifact COMMAND artifact_bench --smoke)
+    add_test(NAME bench_smoke/artifact_partitions
+             COMMAND artifact_partitions_bench --smoke)
+    set_tests_properties(bench_smoke/artifact bench_smoke/artifact_partitions
+                         PROPERTIES LABELS bench_smoke)
 
     add_test(NAME bench_smoke/slice COMMAND slice_bench --smoke)
     set_tests_properties(bench_smoke/slice PROPERTIES LABELS bench_smoke)
@@ -3293,6 +3425,7 @@ if(DFTRACER_UTILS_BUILD_PYTHON)
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/core/errors.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/core/errors.h
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/core/call.h
+      ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/core/in_use.h
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/core/api.def
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/core/api_methods.h
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/index/indexer.cpp
@@ -3354,6 +3487,8 @@ if(DFTRACER_UTILS_BUILD_PYTHON)
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/formats/value.h
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/formats/writer.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/formats/writer.h
+      ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/artifact/artifact.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/artifact/artifact.h
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/store/store.cpp
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/store/store.h
       ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/python/runtime/task_handle.cpp

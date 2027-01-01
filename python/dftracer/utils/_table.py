@@ -17,12 +17,13 @@ import math
 import os
 import re
 import types
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Tuple, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Tuple, Union, cast
 
 from . import dftracer_utils_ext as _ext
 from ._convert import (
     _DICTIONARY,
     _one_dictionary,
+    _pandas_default,
     arrow_native_type,
     clean_dictionary,
     flat,
@@ -229,6 +230,19 @@ def _pandas_field(name: str, series: pd.Series) -> tuple[dict[str, object], pd.S
     return None
 
 
+def _table_args(name: str) -> Header:
+    """The header args of the table ``name`` that describe no column yet."""
+    return {
+        "format": "dftu.table",
+        "format_version": _ext.TABLE_FORMAT_VERSION,
+        "table": name,
+        "index": [],
+        "index_names": [],
+        "fields": [],
+        "meta": {},
+    }
+
+
 def _describe_pandas(
     df: pd.DataFrame,
     columns: list[tuple[str, pd.Series]],
@@ -258,14 +272,11 @@ def _describe_pandas(
         return imported, None
     index_fields = [n for n, _ in levels]
     header: Header = {
-        "format": "dftu.table",
-        "format_version": _ext.TABLE_FORMAT_VERSION,
-        "table": "",
+        **_table_args(""),
         "nrows": len(df),
         "index": index_fields,
         "index_names": [None if n is None else n for n in df.index.names] if levels else [],
         "fields": fields,
-        "meta": {},
     }
     return imported, header
 
@@ -302,12 +313,44 @@ def _list_elem_dtype(name: str, native: Series) -> str:
     return item
 
 
+def _native_field(df: DataFrame, col: str, marks: Mapping[str, Any]) -> dict[str, object]:
+    """The field of a column from its native type. A column keeps its width; one
+    that holds a null takes the nullable dtype, so a null stays apart from NaN.
+    Strings are ``object`` and a dictionary column of strings a ``category``."""
+    native = _one_dictionary(_column(df, col))
+    if col in marks and _holds_labels(col, native, marks[col]):
+        return {"name": col, **marks[col][0]}
+    t = DType(native.type)
+    nulls = native.null_count > 0
+    field: dict[str, object] = {"name": col}
+    if native.encoding == _DICTIONARY and t.is_text:
+        _, values = native._dictionary_parts()
+        field.update(
+            dtype="category",
+            categories=values.to_list(),
+            categories_dtype="object",
+            ordered=False,
+        )
+    elif t.is_integer:
+        stem = t.name.lower().capitalize() if nulls else t.name.lower()
+        field["dtype"] = stem.replace("Uint", "UInt")
+    elif t in (DType.FLOAT32, DType.FLOAT64):
+        field["dtype"] = t.name.capitalize() if nulls else t.name.lower()
+    elif t == DType.BOOL:
+        field["dtype"] = "boolean" if nulls else "bool"
+    elif t.is_text:
+        field["dtype"] = "object"
+    elif t in _LIST_TYPES:
+        field.update(dtype="object", elem="list", elem_dtype=_list_elem_dtype(col, native))
+    else:
+        raise TypeError(f"column {col!r} has the type {t.name.lower()}, which a table cannot store")
+    return field
+
+
 def _prepare_native(df: DataFrame, name: str, meta: Meta | None) -> Header:
-    """The header of a dftracer.utils frame, from its native column types. A
-    column keeps its width; one that holds a null takes the nullable dtype, so
-    a null stays apart from NaN. Strings are ``object``, a dictionary column of
-    strings a ``category``, and the frame's row index names become the
-    header's index."""
+    """The header of a dftracer.utils frame, from its native column types (see
+    :func:`_native_field`). The frame's row index names become the header's
+    index."""
     names = df._names()
     twice = [n for n in names if names.count(n) > 1] if len(set(names)) < len(names) else []
     if twice:
@@ -315,53 +358,21 @@ def _prepare_native(df: DataFrame, name: str, meta: Meta | None) -> Header:
             f"table {name!r}: duplicate field name {twice[0]!r}: an index level or a column "
             "collides with another"
         )
-    fields: list[dict[str, object]] = []
     marks = _category_marks(df)
-    for col in names:
-        native = _one_dictionary(_column(df, col))
-        if col in marks and _holds_labels(col, native, marks[col]):
-            fields.append({"name": col, **marks[col][0]})
-            continue
-        t = DType(native.type)
-        nulls = native.null_count > 0
-        field: dict[str, object] = {"name": col}
-        if native.encoding == _DICTIONARY and t.is_text:
-            _, values = native._dictionary_parts()
-            field.update(
-                dtype="category",
-                categories=values.to_list(),
-                categories_dtype="object",
-                ordered=False,
-            )
-        elif t.is_integer:
-            stem = t.name.lower().capitalize() if nulls else t.name.lower()
-            field["dtype"] = stem.replace("Uint", "UInt")
-        elif t in (DType.FLOAT32, DType.FLOAT64):
-            field["dtype"] = t.name.capitalize() if nulls else t.name.lower()
-        elif t == DType.BOOL:
-            field["dtype"] = "boolean" if nulls else "bool"
-        elif t.is_text:
-            field["dtype"] = "object"
-        elif t in _LIST_TYPES:
-            field.update(dtype="object", elem="list", elem_dtype=_list_elem_dtype(col, native))
-        else:
-            raise TypeError(
-                f"column {col!r} has the type {t.name.lower()}, which a table cannot store"
-            )
-        fields.append(field)
     index_fields = list(df.index_names())
     return {
-        "format": "dftu.table",
-        "format_version": _ext.TABLE_FORMAT_VERSION,
-        "table": name,
+        **_table_args(name),
         "nrows": df.num_rows,
         "index": index_fields,
-        "index_names": [
-            None if re.fullmatch(r"__index_level_\d+__", n) else n for n in index_fields
-        ],
-        "fields": fields,
+        "index_names": [_level_name(n) for n in index_fields],
+        "fields": [_native_field(df, col, marks) for col in names],
         "meta": meta or {},
     }
+
+
+def _level_name(column: str) -> str | None:
+    """The name of the index level that ``column`` holds, None for no name."""
+    return None if re.fullmatch(r"__index_level_\d+__", column) else column
 
 
 def _write_header(
@@ -377,6 +388,10 @@ def _write_header(
             fields: list[dict[str, Any]] = own["fields"]
             if all(_fits(str(f["name"]), _column(df, str(f["name"])), f) for f in fields):
                 own = {**own, "table": name or own.get("table") or stem}
+                marks = _category_marks(df)
+                own["fields"] = [
+                    f if "dtype" in f else _native_field(df, str(f["name"]), marks) for f in fields
+                ]
                 if meta is not None:
                     own["meta"] = meta
                 return own, _raw_columns(own)
@@ -447,7 +462,10 @@ def _restore_category(name: str, native: Series, field: dict[str, Any]) -> pd.Ca
     np, pd = _pandas_libs()
     labels = list(field.get("categories") or [])
     dtype_text = field.get("categories_dtype")
-    cat_dtype: Any = _resolve(dtype_text) if dtype_text else None
+    try:
+        cat_dtype: Any = _resolve(dtype_text) if dtype_text else None
+    except TypeError:
+        raise _DoesNotFit(f"column {name!r}: unknown category dtype {dtype_text!r}") from None
     legacy = dtype_text is None
     if cat_dtype is not None and getattr(cat_dtype, "kind", "") == "f":
         labels = [_FLOAT_TEXT.get(c, c) if isinstance(c, str) else c for c in labels]
@@ -497,7 +515,12 @@ def _restore_category(name: str, native: Series, field: dict[str, Any]) -> pd.Ca
             f"column {name!r}: {shown[int(np.argmax(bad))]!r} is not one of its categories"
         )
     codes_out = np.where(missing, -1, codes_out)
-    categories = pd.Index(labels, dtype=cat_dtype) if cat_dtype is not None else pd.Index(labels)
+    try:
+        categories = pd.Index(labels, dtype=cat_dtype) if dtype_text else pd.Index(labels)
+    except (OverflowError, TypeError, ValueError):
+        raise _DoesNotFit(f"column {name!r}: its categories are not {dtype_text}") from None
+    if categories.hasnans:
+        raise _DoesNotFit(f"column {name!r}: a category is missing")
     return pd.Categorical.from_codes(
         codes_out, categories=categories, ordered=bool(field.get("ordered", False))
     )
@@ -570,7 +593,9 @@ def _fits(name: str, native: Series, field: dict[str, Any]) -> bool:
     """Whether the column's current type is one the header's dtype restores
     from, so that restoring it cannot wrap, truncate or turn a null into a
     value. The plain dtype names need no pandas, so a frame a table read gave
-    writes back without it."""
+    writes back without it. A field with no dtype leaves it to the column."""
+    if "dtype" not in field:
+        return True
     kind = _kind(DType(native.type))
     dtype = str(field["dtype"])
     plain = _PLAIN_FITS.get(dtype) if "arrow_type" not in field else None
@@ -609,6 +634,9 @@ def _fits(name: str, native: Series, field: dict[str, Any]) -> bool:
 
 def _restore(name: str, native: Series, field: dict[str, Any], set_type: SetType = set) -> Column:
     np, pd = _pandas_libs()
+    if "dtype" not in field:
+        values = _pandas_default(native)
+        return values if isinstance(values, pd.Series) else pd.Series(values, copy=True)
     dtype = str(field["dtype"])
     if dtype == "category":
         return _restore_category(name, native, field)
@@ -726,7 +754,7 @@ def _index_level(
     row: from the dictionary of a string column, from the sorted distinct values
     of an integer column. None for a column of another kind."""
     np, pd = _pandas_libs()
-    if str(field["dtype"]) == "category" or field.get("elem") or native.length == 0:
+    if field.get("dtype") == "category" or field.get("elem") or native.length == 0:
         return None
     kind = DType(native.type)
     if kind.is_integer:

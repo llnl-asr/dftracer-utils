@@ -1185,6 +1185,14 @@ TEST_CASE("glob_match_name classes") {
     CHECK(glob_match_name("a\\*", "a\\*"));
 }
 
+TEST_CASE("sync_directory takes a folder and keeps the cause of an error") {
+    dftu_utils_test::ScopedTestDir dir("fs_sync_directory");
+    CHECK(dstd::fs::sync_directory(dir.path()).has_value());
+    const auto none = dstd::fs::sync_directory(in(dir, "none"));
+    REQUIRE(!none.has_value());
+    CHECK(none.error().is(dstd::Condition::NotFound));
+}
+
 TEST_CASE("has_glob_chars") {
     using dstd::fs::has_glob_chars;
     CHECK(has_glob_chars("a/*.gz"));

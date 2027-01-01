@@ -681,6 +681,19 @@ Expected<void, Error> append_file(PathView path, StringView data) {
     return write_with_flags(path, data, O_APPEND);
 }
 
+Expected<void, Error> sync_directory(PathView path) {
+    const Expected<Dir, Error> dir = Dir::open(path);
+    if (!dir) return Unexpected(dir.error());
+    int error = 0;
+    do {
+        error = ::fsync(dir->fd()) == 0 ? 0 : errno;
+    } while (error == EINTR);
+    if (error == 0 || error == EINVAL || error == ENOTSUP ||
+        error == EOPNOTSUPP)
+        return {};
+    return Unexpected(errno_error(error, path.str()));
+}
+
 Expected<Path, Error> weakly_canonical(PathView path) {
     if (path.empty()) return Path();
     StringView head = strip_trailing_separators(path.str());

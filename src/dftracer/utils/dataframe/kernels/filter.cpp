@@ -1205,9 +1205,9 @@ static dftu_series* gather_column(const dftu_series& base, const Idx* idx,
         return gather_fixed_list(base, idx, n, info);
     if (base.type == TypeId::Bool) return gather_bool(base, idx, n, info);
 
-    const std::size_t width =
-        byte_width(base.type, base.fixed_size()).value_or(0);
-    if (width == 0) return nullptr;
+    const auto known_width = byte_width(base.type, base.fixed_size());
+    if (!known_width) return nullptr;
+    const std::size_t width = *known_width;
 
     auto* out = new dftu_series();
     dftracer::utils::dataframe::adopt_type_from(*out, base);
@@ -1223,7 +1223,9 @@ static dftu_series* gather_column(const dftu_series& base, const Idx* idx,
     bool contiguous = n > 0 && idx[0] >= 0;
     for (std::int64_t i = 1; contiguous && i < n; ++i)
         contiguous = idx[i] == idx[i - 1] + 1;
-    if (contiguous && idx[n - 1] < base.length) {
+    if (width == 0) {
+        // A column of cells of no bytes can have no buffer to read.
+    } else if (contiguous && idx[n - 1] < base.length) {
         std::memcpy(dst, src + static_cast<std::size_t>(idx[0]) * width,
                     static_cast<std::size_t>(n) * width);
     } else {

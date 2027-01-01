@@ -199,6 +199,17 @@ dstd::Result<dstd::SharedPtr<ScopedSpillSubdir>> private_dir(
 /// removed the one there.
 void forget_private_dir(dstd::PathView root);
 
+/// The name of this host, as the system says it.
+dstd::String host_name();
+
+/// What the kernel calls this start of the host, empty when it does not tell.
+dstd::String boot_id();
+
+/// The pid namespace that the ids of this process belong to, empty where the
+/// system has one alone. Nothing when it cannot be read, and then no pid of
+/// another process may be taken for one of this host.
+dstd::Optional<dstd::String> pid_space();
+
 /// `<prefix>_<host>_<pid>_`, the start of a directory name that sweep_stale()
 /// knows the owner of. On Linux the host part ends with the pid namespace.
 dstd::String owned_prefix(dstd::StringView prefix);

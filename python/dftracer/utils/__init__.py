@@ -11,6 +11,12 @@ from . import (  # noqa: F401
     typing,
 )
 from ._agg import Udaf, count, udaf  # noqa: F401
+from ._artifact import (  # noqa: F401
+    Artifact,
+    ArtifactBatch,
+    ArtifactItem,
+    ArtifactReport,
+)
 from ._dataframe import DataFrame  # noqa: F401
 from ._enums import AggOp, DType, GroupKey, TimeUnit  # noqa: F401
 from ._expr import (  # noqa: F401
@@ -81,6 +87,10 @@ __all__ = [
     "LazyResult",
     "LazyScalar",
     "BoundColumn",
+    "Artifact",
+    "ArtifactBatch",
+    "ArtifactItem",
+    "ArtifactReport",
     "SinkSummary",
     "TraceWriteOptions",
     "DType",

@@ -190,6 +190,39 @@ dstd::Expected<dstd::Vector<std::uint8_t>, dstd::Error> encode_extent(
     return out;
 }
 
+bool compress_frame(dstd::ByteView raw, int level,
+                    dstd::Vector<std::uint8_t>& out) {
+    out.clear();
+    thread_local CompressContext context;
+    ZSTD_CCtx* const ctx = context.get();
+    if (ctx == nullptr || raw.empty()) return false;
+    out.resize(ZSTD_compressBound(raw.size()));
+    const std::size_t size = ZSTD_compressCCtx(ctx, out.data(), out.size(),
+                                               raw.data(), raw.size(), level);
+    if (ZSTD_isError(size) != 0 || size >= raw.size()) {
+        out.clear();
+        return false;
+    }
+    out.resize(size);
+    return true;
+}
+
+bool decompress_frame(dstd::ByteView frame, std::uint64_t max_window,
+                      dstd::Span<std::uint8_t> out) {
+    ZSTD_frameHeader header;
+    if (ZSTD_getFrameHeader(&header, frame.data(), frame.size()) != 0 ||
+        header.frameType != ZSTD_frame ||
+        header.frameContentSize != out.size() ||
+        header.windowSize > max_window ||
+        ZSTD_findFrameCompressedSize(frame.data(), frame.size()) !=
+            frame.size())
+        return false;
+    thread_local DecompressContext context;
+    const std::size_t got = ZSTD_decompressDCtx(
+        context.ctx, out.data(), out.size(), frame.data(), frame.size());
+    return ZSTD_isError(got) == 0 && got == out.size();
+}
+
 std::size_t ExtentPages::table_size(dstd::ByteView header) {
     if (header.size() < EXTENT_HEADER_BYTES) return 0;
     const std::uint32_t count = dstd::read_u32_le(bytes_of(header));

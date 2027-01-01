@@ -149,6 +149,18 @@ bool compress_meta(dstd::ByteView raw, int level,
 dstd::Expected<dstd::Vector<std::uint8_t>, dstd::Error> decode_meta(
     dstd::ByteView stored);
 
+/// One zstd frame of `raw` at `level` in `out`, with its decoded size and no
+/// framing of ours around it. False, with `out` left empty, when the frame is
+/// not smaller than `raw` or there is no memory for the encoder.
+bool compress_frame(dstd::ByteView raw, int level,
+                    dstd::Vector<std::uint8_t>& out);
+
+/// Fills `out` from `frame`, which must be one zstd frame that states
+/// `out.size()` as its decoded size, has a window of at most `max_window` bytes
+/// and ends where `frame` ends. False for any other bytes.
+bool decompress_frame(dstd::ByteView frame, std::uint64_t max_window,
+                      dstd::Span<std::uint8_t> out);
+
 /// The pages of one stored extent, read in place over bytes that outlive it,
 /// or its page table alone, whose pages are read one range at a time.
 class ExtentPages {

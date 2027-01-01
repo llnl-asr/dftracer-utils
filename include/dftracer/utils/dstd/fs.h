@@ -100,6 +100,9 @@ Expected<String, Error> read_file(PathView path);
 Expected<void, Error> write_file(PathView path, StringView data);
 /// Adds `data` at the end of a file, creating it as write_file does.
 Expected<void, Error> append_file(PathView path, StringView data);
+/// Makes the names in the directory `path`, such as a new or renamed one,
+/// durable. A file system that cannot sync a directory is no error.
+Expected<void, Error> sync_directory(PathView path);
 /// canonical of the longest existing prefix of path with the missing rest
 /// appended and normalized lexically. A relative path with no existing prefix
 /// resolves against the current directory. An empty path gives an empty path.

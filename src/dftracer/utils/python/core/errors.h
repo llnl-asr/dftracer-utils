@@ -25,6 +25,7 @@ extern PyObject *g_dft_reader_error;       // DFTUtilsReaderError
 extern PyObject *g_dft_indexer_error;      // DFTUtilsIndexerError
 extern PyObject *g_dft_pipeline_error;     // DFTUtilsPipelineError
 extern PyObject *g_dft_aggregation_error;  // DFTUtilsAggregationError
+extern PyObject *g_dft_busy_error;         // DFTUtilsBusyError
 
 // Register the exception hierarchy on module `m`. Returns 0 on success, or -1
 // with a Python error set.
@@ -41,8 +42,9 @@ PyObject *py_error_type_for(const dftracer::utils::dstd::Error &error);
 // maps by its error, std::invalid_argument to DFTUtilsValueError,
 // std::out_of_range to KeyError, std::bad_alloc to MemoryError and anything
 // else to the DFTUtilsError base. DFTUtilsValueError also derives from
-// ValueError and DFTUtilsNotFoundError from KeyError (with the plain message
-// as its str), so `except ValueError` and `except KeyError` keep catching them.
+// ValueError, DFTUtilsBusyError from TimeoutError and DFTUtilsNotFoundError
+// from KeyError (with the plain message as its str), so `except ValueError`
+// and `except KeyError` keep catching them.
 void set_typed_py_error(const std::exception &e);
 
 // Set the current Python error from an error value, with the Python type

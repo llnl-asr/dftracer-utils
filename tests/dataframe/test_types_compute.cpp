@@ -405,6 +405,28 @@ TEST_SUITE("dataframe_types_compute") {
         CHECK(dstd::String(d + 12, 4) == "cccc");
     }
 
+    TEST_CASE("FixedSizeBinary of width 0 is sliced and taken") {
+        const Series s = make_fixed_size_binary(
+            dftu_utils_test::span_of<dstd::String>({"", "", "", ""}), 0);
+        REQUIRE(s.valid());
+        const auto check = [&](const Series& got, std::int64_t rows) {
+            REQUIRE(got.valid());
+            CHECK(got.length() == rows);
+            CHECK(got.data_type() == s.data_type());
+            CHECK(got.null_count() == 0);
+        };
+        check(s.slice(1, 2), 2);
+        const std::int64_t rows[] = {3, 0, 0};
+        check(s.take(rows), 3);
+        check(s.head(1), 1);
+        // One that came from outside can have no buffer.
+        Series bare = s.slice(0, 4);
+        bare.handle()->data = {};
+        check(bare.take(rows), 3);
+        const std::int64_t run[] = {1, 2};
+        check(bare.take(run), 2);
+    }
+
     TEST_CASE("FixedSizeBinary is_in matches on exact bytes") {
         Series s = make_fixed_size_binary(
             dftu_utils_test::span_of<dstd::String>({"aaaa", "bbbb", "cccc"}),

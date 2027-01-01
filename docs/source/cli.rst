@@ -330,6 +330,71 @@ shared :ref:`cli-shared-flags` (e.g. ``--log-level``).
    # Show per-file detail
    dftracer_validate ./traces --log-level debug
 
+.. _cli-artifact:
+
+dftracer_artifact
+-----------------
+
+**Description:** List, read, save and remove the items of a ``.dfa`` artifact file, which holds named tables, notes and blobs.
+:doc:`guides/data/artifacts` shows when to use one.
+
+**Usage:**
+
+.. code-block:: bash
+
+   dftracer_artifact list FILE [--json]
+   dftracer_artifact read FILE NAME [--limit N] [-o PATH]
+   dftracer_artifact save FILE NAME --text TEXT
+   dftracer_artifact save FILE NAME PATH [--media-type TYPE]
+   dftracer_artifact save FILE NAME PATH --table [--partition N [--num-partitions N]]
+   dftracer_artifact remove FILE NAME
+   dftracer_artifact compact FILE
+   dftracer_artifact verify FILE
+
+**Commands:**
+
+- ``list``: Each item with its kind, rows, columns, partitions, size, time of the save (UTC) and media type.
+  ``--json`` prints one JSON object per item.
+- ``read``: A table as JSON lines, one object per row, a note as its text and a blob as its bytes.
+  A blob does not go to a terminal.
+- ``save``: Saves a note, the bytes of a file or the rows in it, in place of an item of the same name.
+- ``remove``: Takes an item out of the file.
+  Its bytes stay until ``compact``.
+- ``compact``: Writes the file again without unused bytes and with all partitions in it.
+- ``verify``: Reads the whole file and checks it.
+  It prints ``ok`` or ``damaged`` for each item with what is wrong, and exits with 1 when there is a problem.
+
+**Options:**
+
+- ``--limit <count>``: ``read`` prints at most this many rows of a table (0 = all)
+- ``-o, --output <path>``: ``read`` writes to this file, which appears when it is whole (default: stdout)
+- ``--text <text>``: ``save`` makes a note of this text
+- ``--table``: ``save`` reads the rows of a trace or a table file, and not its bytes
+- ``--media-type <type>``: The type of a saved file (default: from the extension, else ``application/octet-stream``)
+- ``--index-dir <path>``: The folder for the index of a trace that ``save --table`` reads (default: beside the trace)
+- ``--partition <number>``: The rows are this partition of the table, from 0 on
+- ``--num-partitions <count>``: How many partitions make the whole table
+- ``--memory-budget <bytes>``: Most memory the tool holds.
+  ``save`` refuses a file whose bytes, twice, do not fit in it.
+
+``save --table`` on a trace uses the index of the trace and builds a missing one beside it, or in the folder of ``--index-dir``.
+See also the shared :ref:`cli-shared-flags`.
+
+**Example:**
+
+.. code-block:: bash
+
+   # Save a note, a plot and the rows of a trace
+   dftracer_artifact save run1.dfa why --text "Rank 7 was slow"
+   dftracer_artifact save run1.dfa plot plot.png
+   dftracer_artifact save run1.dfa events rows.pfw.gz --table
+
+   # Look at the first rows
+   dftracer_artifact read run1.dfa events --limit 20
+
+   # Write the plot to a file
+   dftracer_artifact read run1.dfa plot -o plot.png
+
 dftracer_pgzip
 --------------
 

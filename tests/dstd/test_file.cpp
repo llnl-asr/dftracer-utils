@@ -607,3 +607,20 @@ TEST_CASE("read_into fills the buffer behind the bytes it returns") {
     CHECK_FALSE(reader.read_into(past));
     CHECK(reader.offset() == 10);
 }
+
+TEST_CASE("touch gives the file the time of now") {
+    dftu_utils_test::ScopedTestDir dir("dstd_file_touch");
+    const dstd::Path path = dir.file("f");
+    REQUIRE(dstd::fs::write_file(path, "text"));
+    const std::uint64_t now = dstd::fs::stat(path)->mtime_ns;
+    constexpr std::uint64_t DAY_NS = std::uint64_t{86'400} * 1'000'000'000;
+    REQUIRE(dstd::fs::set_mtime_ns(path, now - DAY_NS));
+    const auto file =
+        dstd::File::open(path, {.access = dstd::Access::ReadWrite});
+    REQUIRE(file);
+    REQUIRE(file->touch());
+    CHECK(file->stat()->mtime_ns >= now - 1'000'000'000);
+    CHECK(file->stat()->mtime_ns < now + DAY_NS);
+    CHECK(*dstd::fs::read_file(path) == "text");
+    CHECK_FALSE(dstd::File().touch());
+}

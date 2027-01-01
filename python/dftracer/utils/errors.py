@@ -8,6 +8,7 @@ place the rest of the package, and ``dftracer.utils``, take them from.
 from ._public import set_home as _set_home
 from .dftracer_utils_ext import (
     DFTUtilsAggregationError,
+    DFTUtilsBusyError,
     DFTUtilsCompressionError,
     DFTUtilsDuqlError,
     DFTUtilsError,
@@ -29,6 +30,7 @@ class DFTUtilsTranspileError(DFTUtilsValueError):
 
 __all__ = [
     "DFTUtilsAggregationError",
+    "DFTUtilsBusyError",
     "DFTUtilsCompressionError",
     "DFTUtilsDuqlError",
     "DFTUtilsError",

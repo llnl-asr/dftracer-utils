@@ -326,16 +326,13 @@ static DataFrame take_raw(const DataFrame& b, const Series& indices) {
 // times the result's size alive.
 constexpr std::int64_t DEFER_MIN_ROWS = std::int64_t{1} << 16;
 
-static bool lent(const BufferView& b) {
-    return b.block() && b.block().kind() == memory::Block::Kind::Lent;
-}
-
 // Whether any buffer under `c` is memory a caller may still write.
 static bool has_lent(const dftu_series& c) {
-    if (lent(c.data) || lent(c.offsets) || lent(c.validity)) return true;
+    if (is_lent(c.data) || is_lent(c.offsets) || is_lent(c.validity))
+        return true;
     if (c.blobs)
         for (const BufferView& b : *c.blobs)
-            if (lent(b)) return true;
+            if (is_lent(b)) return true;
     for (const dftu_nested& n : c.nested)
         if (n.series && has_lent(*n.series)) return true;
     return false;

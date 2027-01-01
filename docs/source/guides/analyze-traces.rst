@@ -132,6 +132,12 @@ Export
 
       Store a frame as a typed JSON-lines file and read it back.
 
+   .. grid-item-card:: Keep results in one file
+      :link: data/artifacts
+      :link-type: doc
+
+      Save tables, notes and plots by name in one ``.dfa`` artifact file.
+
 .. toctree::
    :hidden:
 
@@ -152,3 +158,4 @@ Export
    data/pandas-index
    analysis/export
    data/save-tables
+   data/artifacts

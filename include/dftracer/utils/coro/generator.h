@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/detail/frame.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/optional.h>
 
@@ -64,7 +65,7 @@ class Generator {
         /**
          * Create Generator from promise
          */
-        Generator get_return_object() {
+        DFTRACER_UTILS_FRAME_ON_HEAP Generator get_return_object() {
             return Generator{
                 std::coroutine_handle<promise_type>::from_promise(*this)};
         }

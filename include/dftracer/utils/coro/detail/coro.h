@@ -6,6 +6,7 @@
 #include <dftracer/utils/coro/detail/frame.h>
 #include <dftracer/utils/coro/detail/pool_resume.h>
 #include <dftracer/utils/coro/hooks.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/memory/detail/manager.h>
 
@@ -102,7 +103,7 @@ struct CoroPromise : FrameAllocation {
     /// never resumes and the locals die with the frame.
     void finish_cancelled() noexcept;
 
-    Coro get_return_object() {
+    DFTRACER_UTILS_FRAME_ON_HEAP Coro get_return_object() {
         return Coro{std::coroutine_handle<CoroPromise>::from_promise(*this)};
     }
 

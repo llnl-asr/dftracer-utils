@@ -6,6 +6,7 @@
 #include <dftracer/utils/coro/timer_service.h>
 #include <dftracer/utils/coro/yield.h>
 #include <dftracer/utils/dstd/clock.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/shutdown.h>
@@ -120,7 +121,7 @@ CoroTask<void> release_later(memory::Reservation* held,
 
 struct Bare {
     struct promise_type {
-        Bare get_return_object() {
+        DFTRACER_UTILS_FRAME_ON_HEAP Bare get_return_object() {
             return Bare{
                 std::coroutine_handle<promise_type>::from_promise(*this)};
         }

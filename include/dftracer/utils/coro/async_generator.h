@@ -6,6 +6,7 @@
 #include <dftracer/utils/coro/detail/pool_resume.h>
 #include <dftracer/utils/coro/hooks.h>
 #include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/memory/detail/manager.h>
 
@@ -73,7 +74,7 @@ class AsyncGenerator {
             this->report_unfinished();
         }
 
-        AsyncGenerator get_return_object() {
+        DFTRACER_UTILS_FRAME_ON_HEAP AsyncGenerator get_return_object() {
             return AsyncGenerator{
                 std::coroutine_handle<promise_type>::from_promise(*this)};
         }

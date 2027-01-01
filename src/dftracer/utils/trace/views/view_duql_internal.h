@@ -408,7 +408,9 @@ struct UnionRows {
 struct Ctx {
     dstd::SharedPtr<Sides> sides;
     duql::Roles roles;
-    dstd::Function<View(const View&)> order;
+    // The rows of a view in file order. The view keeps the columns that
+    // `columns`, when not null, gave.
+    dstd::Function<View(const View&, const dataframe::Source* columns)> order;
     dstd::Function<View(const View&, dstd::SharedPtr<const detail::BuildStep>)>
         with_step;
     dstd::Function<View(const duql::Input&)> input;
@@ -501,6 +503,8 @@ class Applier {
     dstd::Vector<std::size_t> collected_;
     bool main_;
     View v_;
+    // The source that view_schema() read last.
+    dstd::SharedPtr<const dataframe::Source> columns_source_;
     const trace::index::RecordSchema& schema_;
     const duql::Roles& roles_;
     const Ctx& ctx_;

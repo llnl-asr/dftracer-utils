@@ -1543,6 +1543,16 @@ dstd::SharedPtr<ViewSource> ViewSource::over(detail::ScanPlan plan) const {
     return next;
 }
 
+dstd::SharedPtr<ViewSource> ViewSource::with_columns_of(
+    const ViewSource& read) const {
+    auto next = over(plan_);
+    next->origin_ = origin_;
+    next->distinct_ = distinct_;
+    next->distinct_key_idx_ = distinct_key_idx_;
+    next->schema_ = read.schema_;
+    return next;
+}
+
 dstd::SharedPtr<const dataframe::Source> ViewSource::with_memory_budget(
     std::uint64_t bytes) const {
     // The callback of a branch has one owner.

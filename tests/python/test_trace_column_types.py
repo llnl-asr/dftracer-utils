@@ -1457,3 +1457,21 @@ def test_a_trace_sink_keeps_each_json_value(tmp_path, eager, scanned):
 
 
 ENVELOPE = ("name", "cat", "pid", "tid", "ts", "ph", "dur")
+
+
+@each_state
+@each_budget
+@pytest.mark.parametrize("side", ["args.r", "ts"])
+@pytest.mark.parametrize("first", ["window sort args.r { n = count() over 1 }", "sort args.r"])
+def test_an_index_built_by_a_query_moves_no_column(tmp_path, first, side, budget, scanned):
+    """The plan reads the columns before the side of its ``in`` builds the
+    index, which lists more of them and in another order."""
+    path = write(tmp_path / "a.pfw.gz", [[0.5, 0.25]], a=["a", "b"])
+    query = (
+        f"{first} | where args.v - args.v < 1 | where args.r <= args.r"
+        f" | where {side} in (from data | select k = ts) | select args.v, args.r, args.a"
+    )
+    frame = duql(path, scanned, budget, query).sort("args.r")
+    assert cells(frame, "args.r") == ([0, 1], INT)
+    assert cells(frame, "args.v") == ([0.5, 0.25], FLOAT)
+    assert cells(frame, "args.a") == (["a", "b"], TEXT)

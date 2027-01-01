@@ -39,6 +39,7 @@ dataframe::Schema Applier::view_schema() {
         tree_error_ = loaded.error();
         return {};
     }
+    columns_source_ = dataframe::detail::plan_source(v_.lazy());
     return v_.output_schema();
 }
 
@@ -266,7 +267,7 @@ void Applier::leave_scan(dstd::StringView stage) {
     });
     blocker_ = stage;
     lines.push_back("scan order: file, then line");
-    v_ = ctx_.order(v_);
+    v_ = ctx_.order(v_, columns_source_.get());
 }
 
 bool Applier::name_paths(dstd::Span<const dstd::String> read,

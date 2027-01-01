@@ -95,7 +95,8 @@ Status Applier::apply(const duql::PipelineStage& stage) {
 }
 
 Status Applier::finish_columns(bool for_union) {
-    if (scan_ && !detail::scan_plan_of(v_)->ordered) v_ = ctx_.order(v_);
+    if (scan_ && !detail::scan_plan_of(v_)->ordered)
+        v_ = ctx_.order(v_, columns_source_.get());
     return drop_hidden(
         [for_union, args_fallback = schema_.args_fallback](dstd::StringView n) {
             const bool is_kept =
@@ -234,7 +235,7 @@ dstd::Result<Built> build(const Ctx& ctx, const duql::Pipeline& p,
     if (auto kept = v.status(); !kept) return kept.error();
     if ((ordered || (p.stages.empty() && (!main || !p.scan_select.empty()))) &&
         p.input.kind != duql::InputKind::Side)
-        v = ctx.order(v);
+        v = ctx.order(v, nullptr);
     dstd::Optional<dstd::Vector<dataframe::query::VectorColumn>> side_cols;
     if (p.input.kind == duql::InputKind::Side) {
         const std::size_t i = p.input.side;
@@ -675,13 +676,19 @@ View::duql_plan_typed(dstd::StringView text, const duql::Params& params,
     if (policy == NoCatalog::Stop) ctx.lacks_types = &is_stopped;
     ctx.only_explains = only_explains;
     ctx.sides = dstd::make_shared<Sides>(std::move(*p));
-    ctx.order = [](const View& in) {
+    ctx.order = [](const View& in, const dataframe::Source* columns) {
         const auto* src = dynamic_cast<const ViewSource*>(
             dataframe::detail::plan_source(in.lazy()).get());
         if (!src || src->output() != TraceOutput::Events) return in;
-        return in.reshape("duql", [](const detail::ScanPlan& s) {
+        View out = in.reshape("duql", [](const detail::ScanPlan& s) {
             return detail::scan::ordered(s);
         });
+        const auto* read = dynamic_cast<const ViewSource*>(columns);
+        const auto* made = dynamic_cast<const ViewSource*>(
+            dataframe::detail::plan_source(out.lazy()).get());
+        if (!read || !made) return out;
+        return out.with_lazy(dataframe::detail::rebase(
+            out.lazy(), made->with_columns_of(*read)));
     };
     ctx.with_step = [](const View& in,
                        dstd::SharedPtr<const detail::BuildStep> step) {

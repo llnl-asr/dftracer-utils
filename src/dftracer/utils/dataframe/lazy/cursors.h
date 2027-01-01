@@ -92,6 +92,13 @@ CursorResult make_compare_agg(dstd::UniquePtr<Cursor> in,
                               dstd::Vector<dstd::String> sch, LazyFrame other,
                               std::int64_t n_key, std::uint64_t budget);
 
+// compare_agg as a plan, over sides whose metrics are named `l_` and `r_` and
+// then as in `base`: they are outer joined on `keys` and sorted by them. Each
+// of `metrics` that both have and that is numeric gets `delta_` and `pct_`
+// columns.
+LazyFrame compose_compared(const LazyFrame& base, LazyFrame variant,
+                           dstd::Span<const Field> metrics,
+                           dstd::Vector<dstd::String> keys);
 dstd::Result<LazyFrame> compose_compare_agg(const LazyFrame& base,
                                             const LazyFrame& variant,
                                             dstd::Span<const Field> lhs,

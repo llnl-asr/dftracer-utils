@@ -173,7 +173,9 @@ The rows, their order and their types are the same as with no budget.
 
 These operations write to disk past the budget:
 
-- ``join``, ``explode``, ``unnest``, ``unpivot`` and ``to_dummies`` make their result in pieces.
+- ``join``, ``asof``, ``interval`` and ``compare_agg`` run in memory while their index, their row lists and their result fit the budget.
+  Past it they run again as the plan does, which writes its rows to disk.
+- ``explode``, ``unnest``, ``unpivot`` and ``to_dummies`` make their result in pieces.
   The pieces past the budget go to a spill file like those of a ``collect``.
 - ``group_by`` with at least one key writes its groups to disk when a sample of the rows shows that they pass the budget.
   A group-by of many rows with few groups stays in memory.

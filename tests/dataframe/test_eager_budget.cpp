@@ -12,6 +12,7 @@
 #include <dataframe/peak_sampler.h>
 #include <dataframe/spill_slot.h>
 #include <dataframe/total_udaf.h>
+#include <dftracer/utils/common/spill_dir_internal.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg/computed.h>
 #include <dftracer/utils/dataframe/agg_expr.h>
@@ -100,16 +101,6 @@ DataFrame input(std::int64_t rows, std::int64_t keys, std::int64_t items = 1) {
                  Series::list(offsets, i64s(std::move(list))));
 }
 
-void check_same(const DataFrame& got, const DataFrame& want) {
-    CHECK(dstd::to_strings(got.names) == dstd::to_strings(want.names));
-    REQUIRE(got.columns.size() == want.columns.size());
-    for (std::size_t c = 0; c < want.columns.size(); ++c)
-        CHECK(got.columns[c].data_type() == want.columns[c].data_type());
-    CHECK(dstd::to_strings(got.index_names()) ==
-          dstd::to_strings(want.index_names()));
-    check_cell_texts(got, want);
-}
-
 // `op` under `budget` gives what it gives with none, writes to disk on the way
 // and leaves no file, also when a write fails.
 template <class Op>
@@ -125,7 +116,7 @@ void check_spills(Op&& op, std::size_t budget = BUDGET) {
         CHECK(dftu_utils_test::list_dir(dir.dir.path()).empty());
     }
     CHECK(spill_slot_bytes() == 0);
-    check_same(ok(op()), want);
+    check_same_table(ok(op()), want);
     CHECK(spill_slot_bytes() == 0);
     CHECK(dftu_utils_test::list_dir(dir.dir.path()).empty());
 }
@@ -153,7 +144,7 @@ void check_stays(Op&& op, std::size_t budget = BUDGET) {
     const DataFrame want = ok(op());
     const BudgetGuard guard(budget);
     const DiskRoom none(0);
-    check_same(ok(op()), want);
+    check_same_table(ok(op()), want);
 }
 
 }  // namespace
@@ -324,8 +315,8 @@ TEST_CASE("a plan with no budget of its own process stays in memory") {
         const DataFrame want = run(plan.collect());
         const BudgetGuard guard(BUDGET);
         const DiskRoom none(0);
-        check_same(run(plan.memory_budget(memory::NO_SPILL_BUDGET).collect()),
-                   want);
+        check_same_table(
+            run(plan.memory_budget(memory::NO_SPILL_BUDGET).collect()), want);
     };
     each(df.lazy().explode("l"));
     each(df.lazy().unnest("l"));
@@ -372,6 +363,8 @@ TEST_CASE("the first join of a process reads its hard limit" *
     std::iota(k.begin(), k.end(), std::int64_t{0});
     const DataFrame df = frame({"k"}, i64s(std::move(k)));
     const Names on{"k"};
+    // With a disk the join would write its rows there.
+    common::detail::g_no_spill_disk = true;
     for (const JoinHow how : {JoinHow::Inner, JoinHow::Lookup}) {
         const auto refused = df.join(df, on, on, how);
         REQUIRE_FALSE(refused.has_value());
@@ -714,7 +707,7 @@ TEST_CASE("a group by of rows too wide to sample goes to disk") {
     const SpillDir dir;
     const BudgetGuard guard(MIB / 8);
     const std::uint64_t runs = ops::group_columns_runs();
-    check_same(ok(df.group_by(keys, aggs)), want);
+    check_same_table(ok(df.group_by(keys, aggs)), want);
     CHECK(ops::group_columns_runs() == runs + 1);
 }
 
@@ -728,7 +721,7 @@ TEST_CASE("a group by with no folder for its files gives rows or an error") {
     ok(dstd::fs::write_file(taken, "x"));
     const dftu_utils_test::ScopedEnv none("DFTRACER_UTILS_SPILL_DIR",
                                           (taken / "spill").c_str());
-    check_same(ok(df.group_by(Names{"k"}, aggs)), want);
+    check_same_table(ok(df.group_by(Names{"k"}, aggs)), want);
     bool has_rows = false;
     bool has_error = false;
     for (std::size_t room = 2 * MIB; room <= 128 * MIB; room *= 2) {
@@ -736,7 +729,7 @@ TEST_CASE("a group by with no folder for its files gives rows or an error") {
         const CapGuard guard(cap_with(room));
         const auto got = df.group_by(Names{"k"}, aggs);
         if (got) {
-            check_same(*got, want);
+            check_same_table(*got, want);
             has_rows = true;
         } else {
             CHECK(!got.error().message().empty());
@@ -809,7 +802,7 @@ TEST_CASE("an unpivot of uneven text cuts its pieces by their bytes") {
         [&] { got = ok(df.unpivot(Names{"id"}, Names{"s"})); });
     CAPTURE(peak);
     CHECK(peak < 2 * MIB);
-    check_same(*got, want);
+    check_same_table(*got, want);
 }
 
 TEST_CASE("the dummies of a long column hold few bytes a row beside them") {

@@ -612,7 +612,8 @@ TEST_CASE("a refused request of a lookup that spills gives its error") {
     const DataFrame right = test_types::frame(
         {"id", "more"}, left.columns[0].slice(0, N / 2), texts(N / 2));
     const dstd::String on[] = {dstd::String("id")};
-    const ConfigGuard guard(CapGuard::with(0, 4096));
+    // The index fits and the rows do not.
+    const ConfigGuard guard(CapGuard::with(0, 24 << 10));
     const std::uint64_t written = common::spill_bytes().written;
     CHECK(refuse_steps([&] { return left.join(right, on, JoinHow::Lookup); },
                        RefuseNth::Which::One, "join") > 0);

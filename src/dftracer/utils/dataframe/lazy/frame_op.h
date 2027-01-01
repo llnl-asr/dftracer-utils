@@ -517,8 +517,10 @@ inline constexpr const char* INTERVAL_OP = "dftu.frame.interval";
 inline constexpr const char* GROUP_TRANSFORM_OP = "dftu.frame.group_transform";
 inline constexpr std::int64_t NATIVE_SHIFT_MAX = 1024;
 
-// The frame `plan` collects to, its rows in the order of its source.
-coro::CoroTask<dstd::Result<DataFrame>> collect_in_order(LazyFrame plan);
+// The frame `plan` collects to, its rows in the order of its source, read
+// `batch_size` rows at a time.
+coro::CoroTask<dstd::Result<DataFrame>> collect_in_order(
+    LazyFrame plan, std::int64_t batch_size = 0);
 
 // Runs the registry op `op` over `primary`, collecting each further frame
 // operand's plan, and returns its result.

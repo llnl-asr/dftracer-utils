@@ -12928,11 +12928,11 @@ coro::CoroTask<dstd::Result<DataFrame>> collect_owned(LazyFrame plan,
 }  // namespace
 
 coro::CoroTask<dstd::Result<DataFrame>> lazy_internal::collect_in_order(
-    LazyFrame plan) {
-    if (auto kept = plan.status(); !kept)
-        return failed_task<DataFrame>(kept.error());
+    LazyFrame plan, std::int64_t batch_size) {
+    if (auto ready = ready_to_run(plan); !ready)
+        return failed_task<DataFrame>(ready.error());
     const std::uint64_t budget = detail::PlanAccess::memory_budget(plan);
-    return collect_owned(std::move(plan), budget, 0, RowPick::ByPlace);
+    return collect_owned(std::move(plan), budget, batch_size, RowPick::ByPlace);
 }
 
 LazyFrame lazy_internal::sort_keeping_ties(const LazyFrame& plan,

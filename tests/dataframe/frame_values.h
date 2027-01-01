@@ -12,6 +12,7 @@
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/shared_string.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -58,6 +59,17 @@ inline void check_cell_texts(const DataFrame& got, const DataFrame& want) {
         CAPTURE(want.names[c]);
         CHECK(cell_texts(got.columns[c]) == cell_texts(want.columns[c]));
     }
+}
+
+/// The same names, types, index and cells.
+inline void check_same_table(const DataFrame& got, const DataFrame& want) {
+    CHECK(dstd::to_strings(got.names) == dstd::to_strings(want.names));
+    REQUIRE(got.columns.size() == want.columns.size());
+    for (std::size_t c = 0; c < want.columns.size(); ++c)
+        CHECK(got.columns[c].data_type() == want.columns[c].data_type());
+    CHECK(dstd::to_strings(got.index_names()) ==
+          dstd::to_strings(want.index_names()));
+    check_cell_texts(got, want);
 }
 
 template <class Cells>

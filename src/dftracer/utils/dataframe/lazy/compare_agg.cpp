@@ -19,9 +19,35 @@ using namespace lazy_internal;
 
 namespace lazy_internal {
 
-// compare_agg as a plan: the metrics of each side are prefixed `l_` / `r_`,
-// the sides are outer joined on the key columns and sorted by them, and each
-// metric both sides carry and that is numeric gets `delta_` and `pct_` columns.
+LazyFrame compose_compared(const LazyFrame& base, LazyFrame variant,
+                           dstd::Span<const Field> metrics,
+                           dstd::Vector<dstd::String> keys) {
+    LazyFrame out =
+        base.join(std::move(variant), keys, keys, JoinHow::Outer, "_right")
+            .sort_by_multi(keys, false);
+    const Schema joined = out.output_schema();
+    auto index_of = [&](dstd::StringView name) {
+        for (std::size_t i = 0; i < joined.fields.size(); ++i)
+            if (joined.fields[i].name == name)
+                return static_cast<std::int32_t>(i);
+        return std::int32_t{-1};
+    };
+    for (const Field& metric : metrics) {
+        const dstd::String& m = metric.name;
+        const std::int32_t li = index_of(dstd::fmt<"l_{}">(m)),
+                           ri = index_of(dstd::fmt<"r_{}">(m));
+        if (ri < 0 || !is_numeric_dispatchable(joined.fields[li].type.id) ||
+            !is_numeric_dispatchable(joined.fields[ri].type.id))
+            continue;
+        const Expr delta = expr_col(ri) - expr_col(li);
+        out = out.with_column(dstd::fmt<"delta_{}">(m), delta)
+                  .with_column(dstd::fmt<"pct_{}">(m),
+                               (delta * lit(1.0)) / (expr_col(li) * lit(1.0)) *
+                                   lit(100.0));
+    }
+    return out;
+}
+
 dstd::Result<LazyFrame> compose_compare_agg(const LazyFrame& base,
                                             const LazyFrame& variant,
                                             dstd::Span<const Field> lhs,
@@ -47,30 +73,9 @@ dstd::Result<LazyFrame> compose_compare_agg(const LazyFrame& base,
         from_r.push_back(rhs[i].name);
         to_r.push_back(dstd::fmt<"r_{}">(rhs[i].name));
     }
-    LazyFrame out = base.rename_columns(from_l, to_l)
-                        .join(variant.rename_columns(from_r, to_r), keys, keys,
-                              JoinHow::Outer, "_right")
-                        .sort_by_multi(keys, false);
-    const Schema joined = out.output_schema();
-    auto index_of = [&](dstd::StringView name) {
-        for (std::size_t i = 0; i < joined.fields.size(); ++i)
-            if (joined.fields[i].name == name)
-                return static_cast<std::int32_t>(i);
-        return std::int32_t{-1};
-    };
-    for (std::size_t i = nk; i < lhs.size(); ++i) {
-        const dstd::String& m = lhs[i].name;
-        const std::int32_t li = index_of(dstd::fmt<"l_{}">(m)),
-                           ri = index_of(dstd::fmt<"r_{}">(m));
-        if (ri < 0 || !is_numeric_dispatchable(joined.fields[li].type.id) ||
-            !is_numeric_dispatchable(joined.fields[ri].type.id))
-            continue;
-        const Expr delta = expr_col(ri) - expr_col(li);
-        out = out.with_column(dstd::fmt<"delta_{}">(m), delta)
-                  .with_column(dstd::fmt<"pct_{}">(m),
-                               (delta * lit(1.0)) / (expr_col(li) * lit(1.0)) *
-                                   lit(100.0));
-    }
+    LazyFrame out = compose_compared(base.rename_columns(from_l, to_l),
+                                     variant.rename_columns(from_r, to_r),
+                                     lhs.subspan(nk), std::move(keys));
     if (auto built = out.status(); !built) return built.error();
     return out;
 }

@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_DATAFRAME_OPS_OPS_COMMON_H
 
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/exec/eager.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/numpy_types.h>
 #include <dftracer/utils/dataframe/internal/op_failure.h>
@@ -243,8 +244,9 @@ struct RightPartition {
 
 inline dstd::Result<dstd::RawBuffer<RightPartition>> right_partitions(
     dstd::Span<const ColumnReader> requi, dstd::Span<const std::int64_t> rorder,
-    const ColumnReader& ordering) {
+    const ColumnReader& ordering, exec::EagerWork& work) {
     dstd::RawBuffer<RightPartition> parts;
+    TaskRefusals refused;
     const auto count = static_cast<std::int64_t>(rorder.size());
     for (std::int64_t i = 0; i < count;) {
         const std::int64_t j = run_end(requi, rorder, i);
@@ -252,8 +254,10 @@ inline dstd::Result<dstd::RawBuffer<RightPartition>> right_partitions(
         while (end < j &&
                !ordering.is_missing(rorder[static_cast<std::size_t>(end)]))
             ++end;
-        DFTRACER_UTILS_TRY_VOID(
-            parts.try_push_back({rorder[static_cast<std::size_t>(i)], i, end}));
+        if (!work.push(
+                refused, parts,
+                RightPartition{rorder[static_cast<std::size_t>(i)], i, end}))
+            return refused.result().error();
         i = j;
     }
     return parts;
@@ -273,6 +277,11 @@ inline bool seek_partition(dstd::Span<const ColumnReader> lequi,
     return rp < parts.size() && keys_match(lequi, lrep, requi, parts[rp].rep);
 }
 
+/// What a list of `rows` rows takes.
+inline std::uint64_t list_bytes(std::int64_t rows) {
+    return static_cast<std::uint64_t>(rows) * sizeof(std::int64_t);
+}
+
 /// The equi keys of both sides, the row order of each by them and the
 /// ordering column, and the right runs of equal equi key.
 struct EquiPlan {
@@ -285,23 +294,26 @@ struct EquiPlan {
     dstd::RawBuffer<RightPartition> rparts;
 };
 
-inline dstd::Result<EquiPlan> equi_plan(const DataFrame& left,
-                                        const DataFrame& right,
-                                        dstd::Span<const dstd::String> by,
-                                        std::size_t left_at,
-                                        std::size_t right_at,
-                                        dstd::StringView who) {
+inline dstd::Result<EquiPlan> equi_plan(
+    const DataFrame& left, const DataFrame& right,
+    dstd::Span<const dstd::String> by, std::size_t left_at,
+    std::size_t right_at, dstd::StringView who, exec::EagerWork& work) {
     dstd::Result<EquiKeys> keys =
         equi_keys(left, right, by, left_at, right_at, who);
     if (!keys) return keys.error();
     EquiPlan plan;
+    DFTRACER_UTILS_TRY_VOID(
+        work.take(list_bytes(left.num_rows()) + list_bytes(right.num_rows()),
+                  "order its rows"));
     DFTRACER_UTILS_TRY(plan.lorder,
                        named(who, order_rows(keys->lkeys, left.num_rows())));
     DFTRACER_UTILS_TRY(plan.rorder,
                        named(who, order_rows(keys->rkeys, right.num_rows())));
+    work.hold(work.data() + list_bytes(left.num_rows()) +
+              list_bytes(right.num_rows()));
     DFTRACER_UTILS_TRY(plan.rparts,
                        named(who, right_partitions(keys->requi, plan.rorder,
-                                                   keys->rkeys.back())));
+                                                   keys->rkeys.back(), work)));
     plan.lequi = std::move(keys->lequi);
     plan.requi = std::move(keys->requi);
     plan.lkeys = std::move(keys->lkeys);
@@ -327,44 +339,29 @@ void for_each_left_group(const EquiPlan& plan, Body body) {
     }
 }
 
-/// A frame of `left`'s columns gathered at `left_rows` followed by the columns
-/// of `right` not in `skip`, gathered at `right_rows` (-1 gathers a null). A
-/// right name that a left name or an earlier right name holds gets "_right";
-/// a second collision is an InvalidArgument error naming `who`.
-inline dstd::Result<DataFrame> join_columns(
-    const DataFrame& left, const DataFrame& right,
-    dstd::Span<const std::size_t> skip,
-    dstd::Span<const std::int64_t> left_rows,
-    dstd::Span<const std::int64_t> right_rows, dstd::StringView who) {
-    DataFrame out;
-    out.names = left.names;
-    DFTRACER_UTILS_TRY(
-        out.columns,
-        named(who, try_take_all(left.columns, left_rows.data(),
-                                static_cast<std::int64_t>(left_rows.size()))));
-    for (std::size_t c = 0; c < right.columns.size(); ++c) {
-        if (std::find(skip.begin(), skip.end(), c) != skip.end()) continue;
-        dstd::SharedString name = right.names[c];
-        auto taken = [&](dstd::StringView n) {
-            return std::find(out.names.begin(), out.names.end(), n) !=
-                   out.names.end();
-        };
-        if (taken(name)) {
-            dstd::String suffixed{name.view()};
-            suffixed += "_right";
-            if (taken(suffixed))
-                return invalid_argument<"{}: output column name collision: {}">(
-                    who, suffixed);
-            name = dstd::SharedString{suffixed};
-        }
-        out.names.push_back(std::move(name));
-        DFTRACER_UTILS_TRY(
-            Series column,
-            named(who, try_take(*right.columns[c].handle(), right_rows)));
-        out.columns.push_back(std::move(column));
-    }
-    return out;
-}
+/// The columns of a join that gathers rows: those of `left`, then those of
+/// `right` that it keeps.
+struct JoinColumns {
+    dstd::Vector<dstd::SharedString> names;
+    dstd::Vector<Series> left;
+    dstd::Vector<Series> right;
+};
+
+/// Each column of `left`, then the columns of `right` not in `skip`. A right
+/// name that a left name or an earlier right name holds gets "_right"; a
+/// second collision is an InvalidArgument error naming `who`.
+dstd::Result<JoinColumns> join_columns(const DataFrame& left,
+                                       const DataFrame& right,
+                                       dstd::Span<const std::size_t> skip,
+                                       dstd::StringView who);
+
+/// The left columns at `left_rows` and the right ones at `right_rows` (-1
+/// gathers a null), in pieces where `work` has no room for all rows at once.
+dstd::Result<DataFrame> gather_joined(const JoinColumns& from,
+                                      dstd::Span<const std::int64_t> left_rows,
+                                      dstd::Span<const std::int64_t> right_rows,
+                                      dstd::StringView who,
+                                      exec::EagerWork& work);
 
 }  // namespace dftracer::utils::dataframe::ops
 

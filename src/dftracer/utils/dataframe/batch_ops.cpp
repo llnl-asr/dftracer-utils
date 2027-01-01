@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/memory_config.h>
-#include <dftracer/utils/coro/run_loop.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg/computed.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
@@ -8,6 +7,7 @@
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/containment.h>
+#include <dftracer/utils/dataframe/exec/eager.h>
 #include <dftracer/utils/dataframe/exec/parts.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/cell_ops.h>  // shared cell helpers
@@ -723,24 +723,35 @@ dstd::Result<Series> dictionary_key(const Series& column, const Series& codes) {
     return std::move(out).finish(TypeId::Int32);
 }
 
-std::uint64_t sort_spill_budget(const DataFrame& frame, std::size_t key_count) {
-    if (frame.num_rows() < 2 || key_count == 0) return 0;
+}  // namespace
+
+std::size_t sort_peak_bytes(const DataFrame& frame, std::size_t key_count) {
     using dstd::bits::add_sat;
     using dstd::bits::mul_sat;
-    const auto rows = static_cast<std::size_t>(frame.num_rows());
-    const auto order = mul_sat(rows, sizeof(std::int64_t));
+    const auto order = mul_sat(static_cast<std::size_t>(frame.num_rows()),
+                               sizeof(std::int64_t));
     // The output gather keeps the permutation after the scratch is gone.
     // Two packed keys per row during a merge, plus the key passes.
     constexpr std::size_t PACKED_WORDS = 4;
-    const auto scratch = mul_sat(order, PACKED_WORDS + key_count);
+    std::size_t gather = order;
+    for (const Series& column : frame.columns) {
+        gather = add_sat(gather, gathered_bytes(column));
+        if (is_nested(column.type()))
+            gather = add_sat(gather, spill::child_index_bytes(column));
+    }
+    return std::max(mul_sat(order, PACKED_WORDS + key_count), gather);
+}
+
+namespace {
+
+std::uint64_t sort_spill_budget(const DataFrame& frame, std::size_t key_count) {
+    if (frame.num_rows() < 2 || key_count == 0) return 0;
+    using dstd::bits::add_sat;
+    const auto rows = static_cast<std::size_t>(frame.num_rows());
     std::size_t bytes = 0;
     for (const Series& column : frame.columns)
         bytes = add_sat(bytes, gathered_bytes(column));
-    std::size_t gather = add_sat(bytes, order);
-    for (const Series& column : frame.columns)
-        if (is_nested(column.type()))
-            gather = add_sat(gather, spill::child_index_bytes(column));
-    const auto need = std::max(scratch, gather);
+    const std::size_t need = sort_peak_bytes(frame, key_count);
     // What the runs of a spill hold.
     std::size_t flat = 0;
     for (const Series& column : frame.columns)
@@ -1022,17 +1033,18 @@ dstd::Result<DataFrame> spill_sort(const DataFrame& frame,
         lazy_internal::rows_within(budget / share::SMALL,
                                    spill::columns_bytes(input.columns) / rows,
                                    lazy_internal::DEFAULT_BATCH_SIZE));
-    coro::RunLoop loop;
-    coro::CurrentScope bound(loop);
-    auto sorted = lazy(std::move(input))
-                      .sort_by_multi(std::move(by), std::move(descending),
-                                     std::move(nulls_last));
-    auto out = sorted.memory_budget(budget).collect(batch).get();
-    if (!out) return out.error();
-    out->names = frame.names;
-    out->columns.resize(columns.size());
+    DFTRACER_UTILS_TRY(
+        DataFrame out,
+        exec::run_streamed(
+            lazy(std::move(input))
+                .sort_by_multi(std::move(by), std::move(descending),
+                               std::move(nulls_last))
+                .memory_budget(budget),
+            batch));
+    out.names = frame.names;
+    out.columns.resize(columns.size());
     for (std::size_t i = 0; i < columns.size(); ++i)
-        restore_dictionaries(*out->columns[i].handle(), *columns[i].handle());
+        restore_dictionaries(*out.columns[i].handle(), *columns[i].handle());
     return out;
 }
 

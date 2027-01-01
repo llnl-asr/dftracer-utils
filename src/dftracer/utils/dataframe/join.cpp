@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
+#include <dftracer/utils/dataframe/exec/eager.h>
 #include <dftracer/utils/dataframe/exec/parts.h>
 #include <dftracer/utils/dataframe/internal/cell_ops.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
@@ -21,6 +22,7 @@
 #include <dftracer/utils/dataframe/kernels/cast.h>
 #include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/lazy/common.h>
+#include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/query/vectorize.h>
 #include <dftracer/utils/dstd/bits.h>
@@ -1098,10 +1100,11 @@ dstd::Result<void> check_join_key(TypeId type) {
         type_name(type));
 }
 
-dstd::Result<HashJoin> HashJoin::make_unindexed(
-    DataFrame right, dstd::Vector<dstd::String> left_on,
-    dstd::Vector<dstd::String> right_on, JoinHow how, dstd::String suffix,
-    bool nulls_equal, const memory::Reservation* promise) {
+dstd::Result<void> HashJoin::check(const DataFrame& right,
+                                   dstd::Span<const dstd::String> left_on,
+                                   dstd::Span<const dstd::String> right_on,
+                                   JoinHow how, dstd::StringView suffix,
+                                   bool nulls_equal) {
     if (!valid_join_how(how))
         return invalid_argument<"join: unknown join kind {}">(
             static_cast<int>(how));
@@ -1112,15 +1115,11 @@ dstd::Result<HashJoin> HashJoin::make_unindexed(
             how == JoinHow::Cross    ? "cross"
             : how == JoinHow::Lookup ? "lookup"
                                      : "nest");
-    if (how == JoinHow::Cross) {
-        left_on.clear();
-        right_on.clear();
-    } else {
-        if (left_on.empty()) return invalid_argument<"join: no key columns">();
-        if (left_on.size() != right_on.size())
-            return invalid_argument<
-                "join: left_on and right_on differ in length">();
-    }
+    if (how == JoinHow::Cross) return {};
+    if (left_on.empty()) return invalid_argument<"join: no key columns">();
+    if (left_on.size() != right_on.size())
+        return invalid_argument<
+            "join: left_on and right_on differ in length">();
     if (how == JoinHow::Nest && suffix.empty())
         return invalid_argument<
             "join: a nest join names its list column with `suffix`">();
@@ -1129,6 +1128,19 @@ dstd::Result<HashJoin> HashJoin::make_unindexed(
         if (ri < 0) return not_found<"join: no right column named {}">(k);
         DFTRACER_UTILS_TRY_VOID(
             check_join_key(right.columns[static_cast<std::size_t>(ri)].type()));
+    }
+    return {};
+}
+
+dstd::Result<HashJoin> HashJoin::make_unindexed(
+    DataFrame right, dstd::Vector<dstd::String> left_on,
+    dstd::Vector<dstd::String> right_on, JoinHow how, dstd::String suffix,
+    bool nulls_equal, const memory::Reservation* promise) {
+    DFTRACER_UTILS_TRY_VOID(
+        check(right, left_on, right_on, how, suffix, nulls_equal));
+    if (how == JoinHow::Cross) {
+        left_on.clear();
+        right_on.clear();
     }
     return HashJoin(std::move(right), std::move(left_on), std::move(right_on),
                     how, std::move(suffix), nulls_equal, promise);
@@ -1259,6 +1271,7 @@ dstd::Result<void> HashJoin::build_index(JoinIndex index) {
             if (!views[0].is_null(i))
                 index_.next[static_cast<std::size_t>(i)] =
                     std::exchange(index_.direct[0], i);
+        index_.has_repeats = true;
         index_.is_typed = true;
         return {};
     }
@@ -1282,7 +1295,10 @@ dstd::Result<void> HashJoin::build_index(JoinIndex index) {
             if (null_row[static_cast<std::size_t>(i)]) continue;
             std::int64_t& slot = index_.direct[static_cast<std::size_t>(
                 hashes[static_cast<std::size_t>(i)] - index_.direct_base)];
-            if (slot >= 0) index_.next[static_cast<std::size_t>(i)] = slot;
+            if (slot >= 0) {
+                index_.next[static_cast<std::size_t>(i)] = slot;
+                index_.has_repeats = true;
+            }
             slot = i;
         }
     } else {
@@ -1294,7 +1310,10 @@ dstd::Result<void> HashJoin::build_index(JoinIndex index) {
             const std::int64_t later = index_.first.try_exchange(
                 hashes[static_cast<std::size_t>(i)], i);
             if (later == FirstRows::REFUSED) return index_.first.refusal();
-            if (later >= 0) index_.next[static_cast<std::size_t>(i)] = later;
+            if (later >= 0) {
+                index_.next[static_cast<std::size_t>(i)] = later;
+                index_.has_repeats = true;
+            }
         }
     }
     if (how_ == JoinHow::Lookup &&
@@ -1549,6 +1568,30 @@ const RowSpread& HashJoin::right_spread(
     spread_->mean =
         s.total / static_cast<std::size_t>(std::max<std::int64_t>(rows, 1));
     return *spread_;
+}
+
+std::uint64_t HashJoin::most_bytes(const DataFrame& left) {
+    const auto l = static_cast<std::uint64_t>(left.num_rows());
+    const auto r = static_cast<std::uint64_t>(right_.num_rows());
+    bool is_once = index_.is_typed && !index_.has_repeats && !left_on_.empty();
+    // Keys of two types are indexed once more, and can be equal then.
+    for (std::size_t p = 0; is_once && p < left_on_.size(); ++p)
+        is_once =
+            left.column(left_on_[p]).data_type() == right_key(p).data_type();
+    // The right rows that a left row meets.
+    const std::uint64_t each = is_once ? 1 : r;
+    const std::uint64_t pairs = mul_sat(l, each);
+    // The row lists, and for each column an offset and a validity byte.
+    const std::uint64_t beside = 3 * sizeof(std::int64_t) +
+                                 (left.columns.size() + right_.columns.size()) *
+                                     (sizeof(std::int64_t) + 1);
+    const std::uint64_t lists = mul_sat(add_sat(pairs, l + r), beside);
+    if (lists > Holder::MOST_FLOOR) return lists;
+    const std::uint64_t left_bytes =
+        mul_sat<std::uint64_t>(spill::columns_bytes(left.columns), each + 1);
+    const std::uint64_t right_bytes = mul_sat<std::uint64_t>(
+        add_sat(pairs, r), right_spread(left.names).widest);
+    return add_sat(lists, add_sat(left_bytes, right_bytes));
 }
 
 dstd::Result<DataFrame> HashJoin::probe_some(
@@ -2739,6 +2782,12 @@ dstd::Result<DataFrame> HashJoin::probe_values(
             dstd::Vector<Series> parts,
             named(asks, try_take_all(right_.columns, rows.data(),
                                      static_cast<std::int64_t>(rows.size()))));
+        // A view keeps, and counts, the text of all right rows.
+        for (Series& part : parts) {
+            if (!bounded || part.encoding() != Encoding::View) continue;
+            DFTRACER_UTILS_TRY(part,
+                               named(asks, try_materialize(*part.handle())));
+        }
         out.names.push_back(dstd::SharedString{suffix_});
         DFTRACER_UTILS_TRY(
             BufferView ends,
@@ -2928,81 +2977,160 @@ dstd::Result<DataFrame> HashJoin::flush_rows(
     return out;
 }
 
-static dstd::Result<DataFrame> join_raw(const DataFrame& left,
-                                        const DataFrame& right,
-                                        dstd::Span<const dstd::String> left_on,
-                                        dstd::Span<const dstd::String> right_on,
-                                        JoinHow how, dstd::StringView suffix,
-                                        bool nulls_equal,
-                                        std::uint64_t most = 0) {
-    // Before the hash table, which a hard cap can refuse.
-    const auto found_budget = lazy_internal::eager_budget(most);
-    if (!found_budget) return found_budget.error();
-    dstd::Vector<Series> shared;
-    shared.reserve(right.columns.size());
-    for (const Series& c : right.columns) shared.push_back(c.share());
-    auto hj = HashJoin::make(
-        DataFrame{right.names, std::move(shared)},
-        dstd::Vector<dstd::String>(left_on.begin(), left_on.end()),
-        dstd::Vector<dstd::String>(right_on.begin(), right_on.end()), how,
-        dstd::String(suffix), nulls_equal);
-    if (!hj) return hj.error();
+namespace {
+
+// A join of two tables in memory. What the spans and the text are of must
+// outlive it.
+struct EagerJoin {
+    const DataFrame& left;
+    const DataFrame& right;
+    dstd::Span<const dstd::String> left_on;
+    dstd::Span<const dstd::String> right_on;
+    JoinHow how;
+    dstd::StringView suffix;
+    bool nulls_equal;
+    dstd::Vector<Field> left_fields{};
+    dstd::Vector<Field> out_fields{};
+
+    /// Finds each error that the rows do not decide.
+    dstd::Result<void> prepare();
+    /// The rows. `work` holds nothing yet.
+    dstd::Result<DataFrame> run(exec::EagerWork& work) const;
+
+   private:
+    // What the probe makes of the left keys.
+    std::size_t left_key_bytes() const;
+};
+
+dstd::Result<void> EagerJoin::prepare() {
+    DFTRACER_UTILS_TRY_VOID(
+        HashJoin::check(right, left_on, right_on, how, suffix, nulls_equal));
     // A cross join has no keys, whatever the caller names.
     if (how == JoinHow::Cross) left_on = right_on = {};
-    const auto fields = join_out_fields(fields_of(left), fields_of(right),
-                                        left_on, right_on, how, suffix);
-    if (!fields) return fields.error();
-    // The lists of a nest stay in memory in any case.
-    const std::uint64_t budget =
-        how == JoinHow::Nest ? memory::NO_SPILL_BUDGET : *found_budget;
-    const std::uint64_t share = lazy_internal::output_share(budget);
-    exec::PartHolder parts(budget);
+    left_fields = fields_of(left);
+    DFTRACER_UTILS_TRY(out_fields,
+                       join_out_fields(left_fields, fields_of(right), left_on,
+                                       right_on, how, suffix));
+    return {};
+}
+
+std::size_t EagerJoin::left_key_bytes() const {
+    std::size_t bytes = 0;
+    for (std::size_t k = 0; k < left_on.size(); ++k) {
+        const std::int64_t l = left.column_index(left_on[k]);
+        if (l < 0) continue;
+        const Series& key = left.columns[static_cast<std::size_t>(l)];
+        const Series other = right.column(right_on[k]);
+        const std::size_t flat_bytes = spill::flat_bytes(key);
+        if (!reads_flat(key)) bytes = add_sat(bytes, flat_bytes);
+        // In the type of the right key it is made once more.
+        if (key.data_type() != other.data_type())
+            bytes = add_sat(bytes, flat_bytes);
+    }
+    return bytes;
+}
+
+dstd::Result<DataFrame> EagerJoin::run(exec::EagerWork& work) const {
+    JoinBuildPrice price(left_fields, left_on, right_on, how, nulls_equal);
+    price.add(right);
+    const std::uint64_t kept = add_sat(price.kept_bytes(), left_key_bytes());
+    DFTRACER_UTILS_TRY_VOID(work.take(kept, "index the right rows"));
+    DFTRACER_UTILS_TRY(
+        auto hj,
+        HashJoin::make(
+            right.share(),
+            dstd::Vector<dstd::String>(left_on.begin(), left_on.end()),
+            dstd::Vector<dstd::String>(right_on.begin(), right_on.end()), how,
+            dstd::String(suffix), nulls_equal, price.index(), work.promise()));
+    work.hold(kept);
+    work.expect(hj.most_bytes(left));
+    hj.count_against(work.promise());
+    // The lists of a nest stay in memory in any case, so they leave whole.
+    const bool is_cut = how != JoinHow::Nest && work.is_counted() &&
+                        work.left() != memory::NO_SPILL_BUDGET;
+    const std::uint64_t piece =
+        is_cut ? work.piece_bytes() : memory::NO_SPILL_BUDGET;
+    exec::PartHolder parts(is_cut ? dstd::bits::sub_sat(work.left(), piece)
+                                  : memory::NO_SPILL_BUDGET);
+    std::uint64_t share = piece;
+    const auto take_piece = [&]() -> dstd::Result<void> {
+        if (!is_cut) return {};
+        work.hold(kept + parts.held_bytes());
+        DFTRACER_UTILS_TRY(
+            share,
+            work.take(std::min<std::uint64_t>(
+                          lazy_internal::least_output_piece(piece), piece),
+                      piece, "make its rows"));
+        return {};
+    };
     // The first piece has the types of a result with no row.
     dstd::Optional<DataFrame> no_rows;
     ProbePlace at;
     do {
         const bool is_first = at.left == 0 && at.right < 0;
-        auto piece = hj->probe_some(left, at, share);
-        if (!piece) return piece.error();
-        if (piece->num_rows() == 0) {
-            if (is_first) no_rows = std::move(*piece);
+        DFTRACER_UTILS_TRY_VOID(take_piece());
+        DFTRACER_UTILS_TRY(DataFrame rows, hj.probe_some(left, at, share));
+        if (rows.num_rows() == 0) {
+            if (is_first) no_rows = std::move(rows);
             continue;
         }
         no_rows.reset();
-        auto added = parts.add(std::move(*piece), "join");
-        if (!added) return added.error();
+        DFTRACER_UTILS_TRY_VOID(parts.add(std::move(rows), "join"));
     } while (at.left < left.num_rows());
     FlushPlace rest_at;
-    while (true) {
-        auto rest = hj->flush_some(left.names, left.columns, rest_at, share);
-        if (!rest) return rest.error();
-        if (rest->num_rows() == 0) break;
-        const auto fits = match_offsets(*rest, *fields);
-        if (!fits) return fits.error();
+    while (keeps_unmatched_right(how)) {
+        DFTRACER_UTILS_TRY_VOID(take_piece());
+        DFTRACER_UTILS_TRY(
+            DataFrame rows,
+            hj.flush_some(left.names, left.columns, rest_at, share));
+        if (rows.num_rows() == 0) break;
+        DFTRACER_UTILS_TRY_VOID(match_offsets(rows, out_fields));
         no_rows.reset();
-        auto added = parts.add(std::move(*rest), "join");
-        if (!added) return added.error();
+        DFTRACER_UTILS_TRY_VOID(parts.add(std::move(rows), "join"));
     }
-    if (no_rows) {
-        auto added = parts.add(std::move(*no_rows), "join");
-        if (!added) return added.error();
-    }
+    if (no_rows)
+        DFTRACER_UTILS_TRY_VOID(parts.add(std::move(*no_rows), "join"));
     // The hash table goes before the pieces are joined.
     {
-        const HashJoin done = std::move(*hj);
+        const HashJoin done = std::move(hj);
+        at = {};
     }
+    work.hold(0);
     // A nest gives more than one piece when its lists do not fit one column.
-    auto out = how == JoinHow::Nest
-                   ? named("join", exec::join_parts_now(parts.take()))
-                   : exec::join_held(std::move(parts), "join");
-    if (!out) return out.error();
+    DFTRACER_UTILS_TRY(DataFrame out,
+                       how == JoinHow::Nest
+                           ? named("join", exec::join_parts_now(parts.take()))
+                           : work.join(std::move(parts)));
     // The concat joins text as views of the narrow type.
-    const auto typed = match_offsets(*out, *fields);
-    if (!typed) return typed.error();
+    DFTRACER_UTILS_TRY_VOID(match_offsets(out, out_fields));
     return out;
 }
 
-namespace {
+dstd::Result<DataFrame> join_raw(const DataFrame& left, const DataFrame& right,
+                                 dstd::Span<const dstd::String> left_on,
+                                 dstd::Span<const dstd::String> right_on,
+                                 JoinHow how, dstd::StringView suffix,
+                                 bool nulls_equal) {
+    DFTRACER_UTILS_TRY(const std::uint64_t budget,
+                       lazy_internal::eager_budget(0));
+    EagerJoin join{left, right, left_on, right_on, how, suffix, nulls_equal};
+    DFTRACER_UTILS_TRY_VOID(join.prepare());
+    DFTRACER_UTILS_TRY(
+        DataFrame out,
+        exec::run_eager(
+            "join", left, right, budget,
+            [&](exec::EagerWork& work) { return join.run(work); },
+            [&](const LazyFrame& l, LazyFrame r) {
+                return l.join(
+                    std::move(r),
+                    dstd::Vector<dstd::String>(left_on.begin(), left_on.end()),
+                    dstd::Vector<dstd::String>(right_on.begin(),
+                                               right_on.end()),
+                    how, dstd::String(suffix), nulls_equal);
+            }));
+    DFTRACER_UTILS_TRY_VOID(match_offsets(out, join.out_fields));
+    return out;
+}
 
 DataFrame prefix_metrics(const DataFrame& b, std::size_t n_key,
                          dstd::StringView prefix) {
@@ -3019,12 +3147,74 @@ DataFrame prefix_metrics(const DataFrame& b, std::size_t n_key,
     return out;
 }
 
-}  // namespace
+// The rows of `outer` by its first `nk` columns, with the columns that compare
+// the metrics of `base`.
+dstd::Result<DataFrame> compare_sorted(const DataFrame& base, std::size_t nk,
+                                       DataFrame outer, exec::EagerWork& work) {
+    dstd::Vector<const Series*> by;
+    for (std::size_t i = 0; i < nk; ++i)
+        by.push_back(&outer.columns[static_cast<std::size_t>(
+            outer.column_index(base.names[i]))]);
+    DFTRACER_UTILS_TRY_VOID(
+        work.take(sort_peak_bytes(outer, nk), "sort its rows"));
+    DFTRACER_UTILS_TRY(DataFrame joined,
+                       sort_in_memory(outer, std::move(by), {}, {}));
+    outer = {};
+    work.hold(spill::columns_bytes(joined.columns));
+    const auto put = [&joined](dstd::StringView prefix, dstd::StringView metric,
+                               const Series& col) {
+        const dstd::String name = dstd::fmt<"{}{}">(prefix, metric);
+        const std::int64_t at = joined.column_index(name);
+        if (at >= 0) {
+            joined.columns[static_cast<std::size_t>(at)] = col.share();
+            return;
+        }
+        joined.names.emplace_back(name);
+        joined.columns.push_back(col.share());
+    };
 
-static dstd::Result<DataFrame> compare_agg_raw(const DataFrame& base,
-                                               const DataFrame& variant,
-                                               std::int64_t n_key,
-                                               std::uint64_t budget) {
+    // A column of numbers and its validity.
+    const std::uint64_t column_bytes = mul_sat<std::uint64_t>(
+        static_cast<std::uint64_t>(joined.num_rows()), sizeof(double) + 1);
+    for (std::size_t i = nk; i < base.names.size(); ++i) {
+        const dstd::StringView m{base.names[i]};
+        if (joined.column_index(dstd::fmt<"r_{}">(m)) < 0) continue;
+        DFTRACER_UTILS_TRY(
+            const Series l,
+            try_materialize(*joined.column(dstd::fmt<"l_{}">(m)).handle()));
+        DFTRACER_UTILS_TRY(
+            const Series r,
+            try_materialize(*joined.column(dstd::fmt<"r_{}">(m)).handle()));
+        if (!is_numeric_dispatchable(l.type()) ||
+            !is_numeric_dispatchable(r.type()))
+            continue;
+        // `delta` to `pct` are there at once, and two of them stay.
+        DFTRACER_UTILS_TRY_VOID(
+            work.take(5 * column_bytes, "compare its metrics"));
+        DFTRACER_UTILS_TRY(const Series delta,
+                           try_series([&] { return r.sub(l); }));
+        const auto as_reals = [](const Series& v) {
+            return try_series([&] { return v.cast(TypeId::Float64); });
+        };
+        DFTRACER_UTILS_TRY(const Series change, as_reals(delta));
+        DFTRACER_UTILS_TRY(const Series before, as_reals(l));
+        DFTRACER_UTILS_TRY(const Series ratio,
+                           try_series([&] { return change.div(before); }));
+        DFTRACER_UTILS_TRY(const Series pct,
+                           try_series([&] { return ratio * 100.0; }));
+        put("delta_", m, delta);
+        put("pct_", m, pct);
+        work.hold(work.data() + 2 * column_bytes);
+    }
+    return joined;
+}
+
+dstd::Result<DataFrame> compare_agg_raw(const DataFrame& base,
+                                        const DataFrame& variant,
+                                        std::int64_t n_key,
+                                        std::uint64_t most) {
+    DFTRACER_UTILS_TRY(const std::uint64_t budget,
+                       lazy_internal::eager_budget(most));
     if (n_key < 1) return invalid_argument<"compare_agg: n_key < 1">();
     const auto nk = static_cast<std::size_t>(n_key);
     if (nk > base.names.size() || nk > variant.names.size())
@@ -3039,63 +3229,25 @@ static dstd::Result<DataFrame> compare_agg_raw(const DataFrame& base,
                 dstd::StringView{variant.names[i]});
         keys.emplace_back(base.names[i].view());
     }
-
-    auto outer = join_raw(prefix_metrics(base, nk, "l_"),
-                          prefix_metrics(variant, nk, "r_"), keys, keys,
-                          JoinHow::Outer, "_right", false, budget);
-    if (!outer) return outer.error();
-    const auto sort_it = [&]() -> dstd::Result<DataFrame> {
-        if (budget != memory::NO_SPILL_BUDGET)
-            return sort_by_multi(*outer, keys, false);
-        dstd::Vector<const Series*> by;
-        for (const dstd::String& key : keys)
-            by.push_back(&outer->columns[static_cast<std::size_t>(
-                outer->column_index(key))]);
-        return sort_in_memory(*outer, std::move(by), {}, {});
-    };
-    auto sorted = sort_it();
-    if (!sorted) return sorted.error();
-    DataFrame joined = std::move(*sorted);
-    const auto put = [&joined](dstd::StringView prefix, dstd::StringView metric,
-                               const Series& col) {
-        const dstd::String name = dstd::fmt<"{}{}">(prefix, metric);
-        const std::int64_t at = joined.column_index(name);
-        if (at >= 0) {
-            joined.columns[static_cast<std::size_t>(at)] = col.share();
-            return;
-        }
-        joined.names.emplace_back(name);
-        joined.columns.push_back(col.share());
-    };
-
-    for (std::size_t i = nk; i < base.names.size(); ++i) {
-        const dstd::StringView m{base.names[i]};
-        if (joined.column_index(dstd::fmt<"r_{}">(m)) < 0) continue;
-        DFTRACER_UTILS_TRY(
-            const Series l,
-            try_materialize(*joined.column(dstd::fmt<"l_{}">(m)).handle()));
-        DFTRACER_UTILS_TRY(
-            const Series r,
-            try_materialize(*joined.column(dstd::fmt<"r_{}">(m)).handle()));
-        if (!is_numeric_dispatchable(l.type()) ||
-            !is_numeric_dispatchable(r.type()))
-            continue;
-        DFTRACER_UTILS_TRY(const Series delta,
-                           try_series([&] { return r.sub(l); }));
-        const auto as_reals = [](const Series& v) {
-            return try_series([&] { return v.cast(TypeId::Float64); });
-        };
-        DFTRACER_UTILS_TRY(const Series change, as_reals(delta));
-        DFTRACER_UTILS_TRY(const Series before, as_reals(l));
-        DFTRACER_UTILS_TRY(const Series ratio,
-                           try_series([&] { return change.div(before); }));
-        DFTRACER_UTILS_TRY(const Series pct,
-                           try_series([&] { return ratio * 100.0; }));
-        put("delta_", m, delta);
-        put("pct_", m, pct);
-    }
-    return joined;
+    const DataFrame left = prefix_metrics(base, nk, "l_");
+    const DataFrame right = prefix_metrics(variant, nk, "r_");
+    EagerJoin join{left, right, keys, keys, JoinHow::Outer, "_right", false};
+    DFTRACER_UTILS_TRY_VOID(join.prepare());
+    return exec::run_eager(
+        "compare_agg", left, right, budget,
+        [&](exec::EagerWork& work) -> dstd::Result<DataFrame> {
+            DFTRACER_UTILS_TRY(DataFrame outer, join.run(work));
+            return compare_sorted(base, nk, std::move(outer), work);
+        },
+        [&](const LazyFrame& l, LazyFrame r) {
+            const auto fields = fields_of(base);
+            return lazy_internal::compose_compared(
+                l, std::move(r), dstd::Span<const Field>(fields).subspan(nk),
+                keys);
+        });
 }
+
+}  // namespace
 
 dstd::Result<DataFrame> join(const DataFrame& left, const DataFrame& right,
                              dstd::Span<const dstd::String> left_on,

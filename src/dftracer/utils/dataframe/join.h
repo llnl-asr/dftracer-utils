@@ -312,6 +312,13 @@ class HashJoin {
         dstd::Vector<dstd::String> right_on, JoinHow how, dstd::String suffix,
         bool nulls_equal, const memory::Reservation* promise);
 
+    /// The checks of @ref make.
+    static dstd::Result<void> check(const DataFrame& right,
+                                    dstd::Span<const dstd::String> left_on,
+                                    dstd::Span<const dstd::String> right_on,
+                                    JoinHow how, dstd::StringView suffix,
+                                    bool nulls_equal);
+
     /// join_out_names over this build side's column names.
     dstd::Result<dstd::Vector<dstd::String>> out_names(
         dstd::Span<const dstd::String> left_names) const;
@@ -371,13 +378,19 @@ class HashJoin {
 
     JoinHow how() const noexcept { return how_; }
     const DataFrame& right() const noexcept { return right_; }
+    /// The join with `left` makes no more than this, as far as the index tells.
+    /// Exact sizes do not matter past Holder::MOST_FLOOR.
+    std::uint64_t most_bytes(const DataFrame& left);
+    /// From here on its memory counts against `promise`, as for @ref make.
+    void count_against(const memory::Reservation* promise) noexcept {
+        promise_ = promise;
+    }
 
    private:
     HashJoin(DataFrame right, dstd::Vector<dstd::String> left_on,
              dstd::Vector<dstd::String> right_on, JoinHow how,
              dstd::String suffix, bool nulls_equal,
              const memory::Reservation* promise);
-    /// The checks of @ref make.
     static dstd::Result<HashJoin> make_unindexed(
         DataFrame right, dstd::Vector<dstd::String> left_on,
         dstd::Vector<dstd::String> right_on, JoinHow how, dstd::String suffix,
@@ -503,6 +516,8 @@ class HashJoin {
         // Lookup and Nest by value: the rows of each value key, in order.
         dstd::StringViewMap<dstd::Vector<std::int64_t>> by_value;
         bool has_values = false;
+        // Whether some right rows have one typed key.
+        bool has_repeats = false;
         RowVector conflicts;
         // Those of the groups by value, while the typed index stays beside
         // them.

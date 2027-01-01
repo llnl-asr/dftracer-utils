@@ -5,6 +5,7 @@
 #include <dftracer/utils/common/spill_dir_internal.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/budget_share.h>
 #include <dftracer/utils/dataframe/internal/holder.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -37,9 +38,15 @@ class PartHolder {
         std::uint64_t budget,
         Holder::CanSpill can_spill = common::detail::has_spill_disk)
         : budget_(CAN_MAP_FILES ? budget : memory::NO_SPILL_BUDGET),
-          can_spill_(can_spill) {}
+          can_spill_(can_spill),
+          counts_(budget_ != memory::NO_SPILL_BUDGET),
+          piece_bytes_(counts_ ? std::min(budget_ / share::SMALL,
+                                          spill::spool_write_bytes())
+                               : 0) {}
 
-    /// A part that goes to the file is made flat first. An OutOfMemory error
+    /// A part that goes to the file is made flat first. Small parts with no
+    /// place wait, and are joined when they and their column headers, which can
+    /// be the most of it, take much of the budget. An OutOfMemory error
     /// names the operation `who`, when it is not empty. `place` is that of the
     /// rows in the result (see Morsel::place), -1 for rows that come after
     /// those before them. A part of no rows needs none.
@@ -49,6 +56,9 @@ class PartHolder {
     dstd::Vector<DataFrame> take();
     /// Whether the parts passed the budget, in the file or in memory.
     bool is_over_budget() const { return is_over_budget_; }
+    /// The bytes of the parts in memory. None without a budget.
+    std::uint64_t held_bytes() const { return held_ + small_bytes_; }
+    std::size_t size() const { return parts_.size() + small_.size(); }
 
    private:
     struct Part {
@@ -56,8 +66,23 @@ class PartHolder {
         std::int64_t place;
     };
 
+    dstd::Result<void> keep(DataFrame&& df, dstd::StringView who,
+                            std::int64_t place);
+    /// Makes the first of `parts` all of them, `data` bytes. False, with the
+    /// same rows in each part, when there is no room for that.
+    static bool join_small(dstd::Span<DataFrame> parts, std::uint64_t data);
+    /// Keeps the parts that wait, joined once they are many for the budget.
+    dstd::Result<void> keep_small(dstd::StringView who);
+    std::uint64_t small_most() const { return budget_ / share::CHUNK; }
+
     std::uint64_t budget_;
     Holder::CanSpill can_spill_;
+    bool counts_;
+    /// The data of a part that does not wait, and of some joined ones.
+    std::uint64_t piece_bytes_;
+    /// The data of those that wait and their column headers.
+    std::uint64_t small_bytes_ = 0;
+    dstd::Vector<DataFrame> small_;
     dstd::Vector<Part> parts_;
     dstd::UniquePtr<spill::PartFile> file_;
     std::uint64_t held_ = 0;

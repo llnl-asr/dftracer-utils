@@ -222,6 +222,11 @@ dataframe/test_eager_budget: one long list among short ones is cut out of its sl
 dataframe/test_eager_budget: the dummies of many values stay whole columns
 dataframe/test_eager_budget: the ops that make rows go past the budget to disk
 dataframe/test_eager_budget: the unmatched right rows of a join past the budget leave in order
+dataframe/test_eager_joins: a join by one key of eight budgets stays near the budget
+dataframe/test_eager_joins: a join by order of eight budgets stays near the budget
+dataframe/test_eager_joins: an interval join of many pairs stays near the budget
+dataframe/test_eager_joins: an outer, cut or cross join stays near the budget
+dataframe/test_eager_joins: small parts that come in order are joined
 dataframe/test_join_spill: a join counts each retained text buffer up to its largest extent
 dataframe/test_join_spill: a spill stores a repeated text view once per part
 dataframe/test_join_spill: small parts of a collect lie side by side on disk

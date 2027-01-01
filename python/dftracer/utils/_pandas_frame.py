@@ -65,6 +65,7 @@ if TYPE_CHECKING:
     from ._dataframe import DataFrame
     from ._groupby import GroupBy
     from ._pandas_series import ReplaceKey, ReplaceValue
+    from ._series import Cell, ColumnData
     from .dftracer_utils_ext import Scalar
 
 _R = TypeVar("_R")
@@ -817,8 +818,9 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
         rebind(frame, frame.drop(columns=name) if name in self.columns else frame.drop(name))
         return out
 
-    def insert(self, loc: int, column: str, value: Series | int | float | str) -> None:
-        """Put ``column`` at position ``loc`` (this handle is rebound)."""
+    def insert(self, loc: int, column: str, value: ColumnData | Cell) -> None:
+        """Put ``column`` at position ``loc`` (this handle is rebound), from
+        what ``df[column] = value`` takes."""
         if column in self.columns:
             raise ValueError(f"insert: column {column!r} already exists")
         from ._loc import Rows, assign_rows, rebind

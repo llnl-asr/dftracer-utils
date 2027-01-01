@@ -80,7 +80,7 @@ from ._label_join import (
 from ._levels import LevelArg, pick_levels
 from ._pandas_frame import FramePandasMixin, named_table
 from ._polars_frame import FramePolarsMixin, _require_polars
-from ._series import Series
+from ._series import Series, _column_of
 from ._series_index import (
     all_names,
     default_name,
@@ -106,6 +106,7 @@ if TYPE_CHECKING:
     from ._groupby import GroupBy
     from ._lazyframe import LazyFrame
     from ._loc import At, ILoc, Loc, Resampler
+    from ._series import Cell, ColumnData, FrameData
     from ._table import JsonValue
     from ._time_index import TimeResampler
     from .dftracer_utils_ext import Scalar
@@ -1228,7 +1229,10 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
     """A named set of columns: native frame ops plus Arrow conversion.
 
     ``DataFrame({"a": [1, 2]})`` builds one from a ``{name: array-like}``
-    mapping, the pandas / polars constructor. A labelled Series in the mapping
+    mapping, the pandas / polars constructor. Numbers that lie side by side in a
+    NumPy array or in a pandas Series, Index or array are borrowed, so a later
+    write to them changes the frame; an array with a step, bools, times and text
+    are copied. A labelled Series in the mapping
     gives the frame its labels, as pandas (see :func:`_with_series_labels`);
     :meth:`from_dict` takes the columns only."""
 
@@ -1444,17 +1448,19 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
 
         return At(self, by_position=True)
 
-    def __setitem__(self, key: object, value: object) -> None:
-        """``df["c"] = series | scalar`` adds or replaces a column;
-        ``df[mask] = value`` writes every column where the mask holds. The
+    def __setitem__(self, key: object, value: FrameData) -> None:
+        """``df["c"] = values | scalar`` adds or replaces a column, from what
+        :meth:`assign` takes but an expression; ``df[["a", "b"]] = value`` takes a
+        frame, a list of Series or a 2-D array too, and a list or a 1-D array of
+        one value for each of the columns; ``df[mask] = value`` writes every column where the mask holds. The
         frame's columns are immutable: the handle is rebound to a new frame
         that shares every untouched column."""
         from ._loc import Labels, Rows, assign_rows, rows_by_label
 
         if isinstance(key, str):
-            assign_rows(self, Rows.all(), [key], value)
+            assign_rows(self, Rows.all(), [key], value, one_for_all=False)
         elif isinstance(key, (list, tuple)):
-            assign_rows(self, Rows.all(), [str(k) for k in key], value)
+            assign_rows(self, Rows.all(), [str(k) for k in key], value, one_for_all=False)
         elif isinstance(key, Series):
             every = range(len(self.columns))
             assign_rows(self, rows_by_label(Labels(self), key), every, value)
@@ -2133,11 +2139,15 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
             return _ext._series_nulls(int(kind), n)
         return _ext._series_nulls(int(kind), n).fill_null(value)
 
-    def assign(self, **columns: Series | Expr | bool | int | float | str | None) -> DataFrame:
-        """Add or replace columns from Series, column expressions or Python
-        scalars (pandas ``assign``; polars ``with_columns``). A scalar, or
-        ``lit(value)``, gives a column of the frame's row count holding it;
-        ``None`` (or ``lit(None)``) gives an all-null String column."""
+    def assign(self, **columns: Expr | ColumnData | Cell) -> DataFrame:
+        """Add or replace columns from column expressions, scalars or one value
+        for each row: a Series, a list, a NumPy array, a pandas or polars Series,
+        a pandas array or an Arrow array (pandas ``assign``; polars
+        ``with_columns``). The values go in by position, whatever labels they
+        have. A NumPy or pandas array is copied; a polars Series and an Arrow array
+        are shared, for their data does not change. A scalar, or ``lit(value)``, gives a column
+        of the frame's row count holding it; ``None`` (or ``lit(None)``) gives an
+        all-null String column."""
 
         out = self
         for name, value in columns.items():
@@ -2145,13 +2155,16 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
                 value = None  # lit(None) is the null constant, as a bare None is
             if value is None or isinstance(value, (bool, int, float, str)):
                 value = out._constant_column(value)
-            col = value if isinstance(value, Series) else value.apply(out)
+            if isinstance(value, Series):
+                col = value
+            elif isinstance(value, Expr):
+                col = value.apply(out)
+            else:
+                col = _assigned_column(out, name, value)
             out = _with_marked(out, name, col, value)
         return out
 
-    def with_columns(
-        self, *named: Named, **columns: Series | Expr | bool | int | float | str | None
-    ) -> DataFrame:
+    def with_columns(self, *named: Named, **columns: Expr | ColumnData | Cell) -> DataFrame:
         """:meth:`assign`, also taking named expressions positionally
         (``with_columns((col("a") * 2).alias("b"))``, the polars spelling)."""
 
@@ -3951,79 +3964,50 @@ def _frame_of(columns: Sequence[tuple[str, object]], read: Callable[[Any], Serie
 def _native_columns(
     mapping: Mapping[str, object],
 ) -> tuple[list[str], list[Series]] | None:
-    """The names and native columns of a mapping whose values are all Series,
-    lists of scalars, NumPy arrays or pandas and polars Series that import
-    without Arrow; None otherwise."""
+    """The names and native columns of a mapping whose values are all columns
+    (see :func:`_column_of`), a pandas Series with its row labels; None
+    otherwise."""
     from ._series_index import pandas_labels
 
-    names: list[str] = []
+    pd = sys.modules.get("pandas")
     cols: list[Series] = []
     # The columns of one pandas frame share its index; import its labels once.
     labels_of: dict[int, tuple[object, tuple[list[str], list[Series]] | None]] = {}
-    for name, value in mapping.items():
+    for value in mapping.values():
         if isinstance(value, Series):
             cols.append(value)
-        elif isinstance(value, (list, tuple, range)):
-            try:
-                cols.append(Series.from_list(list(value)))
-            except TypeError:
-                return None
-        elif type(value).__module__.startswith("pandas") and type(value).__name__ == "Series":
-            pandas_series = cast(Any, value)
-            try:
-                col = Series._from_pandas_values(pandas_series)
-            except TypeError:
-                return None
-            index = pandas_series.index
+            continue
+        try:
+            col = _column_of(value, copy=False)
+        except TypeError:
+            return None
+        if col is None:
+            return None
+        if pd is not None and isinstance(value, pd.Series):
+            index = value.index
             seen = labels_of.get(id(index))
             if seen is None or seen[0] is not index:
-                seen = (index, pandas_labels(pandas_series))
+                seen = (index, pandas_labels(value))
                 labels_of[id(index)] = seen
             if seen[1] is not None:
                 col = with_levels(col, *seen[1])
-            cols.append(col)
-        elif _is_flat_pandas_index(value):
-            # an Index gives values, not row labels, as in the pandas constructor
-            try:
-                cols.append(
-                    Series.from_pandas(
-                        sys.modules["pandas"].Series(cast(Any, value).array, copy=False)
-                    )
-                )
-            except TypeError:
-                return None
-        elif type(value).__module__.startswith("polars") and type(value).__name__ == "Series":
-            try:
-                cols.append(Series.from_polars(cast(Any, value)))
-            except TypeError:
-                return None
-        elif type(value).__module__ == "numpy" and type(value).__name__ == "ndarray":
-            try:
-                cols.append(Series.from_numpy(cast(Any, value)))
-            except (TypeError, BufferError, RuntimeError, ImportError):
-                return None
-        elif hasattr(value, "__arrow_c_array__") or hasattr(value, "__arrow_c_stream__"):
-            cols.append(Series.from_arrow(cast(Any, value)))
-        elif _is_pandas_array(value):
-            try:
-                pd = sys.modules["pandas"]
-                cols.append(Series.from_pandas(pd.Series(cast(Any, value), copy=False)))
-            except TypeError:
-                return None
-        else:
-            return None
-        names.append(name)
-    return names, cols
+        cols.append(col)
+    return list(mapping), cols
 
 
-def _is_pandas_array(value: object) -> bool:
-    pd = sys.modules.get("pandas")
-    return pd is not None and isinstance(value, (pd.Categorical, pd.api.extensions.ExtensionArray))
+def _assigned_column(frame: DataFrame, name: str, value: object) -> Series:
+    """``value``, which is no Series and no expression, as a column of ``frame``
+    (see :func:`~dftracer.utils._loc._in_column`)."""
+    from ._loc import _broadcast, _in_column
 
-
-def _is_flat_pandas_index(value: object) -> bool:
-    pd = sys.modules.get("pandas")
-    return pd is not None and isinstance(value, pd.Index) and not isinstance(value, pd.MultiIndex)
+    if isinstance(value, dict):
+        raise TypeError(f"cannot assign a dict to column {name!r}")
+    places = _ext.DataFrame._data_places(frame, name)
+    given = _in_column(value, _ext.DataFrame._data_column(frame, places[0]) if places else None)
+    # The first column of a frame with none gives it its rows, as a Series does.
+    if isinstance(given, Series) and not frame._names():
+        return given
+    return _broadcast(given, len(frame), None)
 
 
 def _with_series_labels(names: list[str], cols: list[Series]) -> DataFrame:

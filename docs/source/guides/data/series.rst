@@ -39,7 +39,9 @@ Or build one from data you already have.
 
          from dftracer.utils import Series
 
-         s = Series.from_numpy(arr)
+         s = Series(arr)              # a NumPy array: its type is kept, its values copied
+         s = Series(pandas_series)    # the same, with the name and the row labels
+         s = Series.from_numpy(arr)   # as above, but numbers borrow the array's memory
          s = Series.from_pandas(pandas_series)
          s = Series.from_arrow(pyarrow_array)
          s = Series.from_polars(polars_series)

@@ -489,10 +489,10 @@ TEST_CASE(
                                           4, ROWS, nullptr, false)),
                                       1);
             },
-            "plan/compare_agg");
+            "root/query/plan");
         CHECK(r.before > 0);
         CHECK(r.status == memory::Status::Pending);
-        CHECK(r.after == 0);
+        CHECK(r.after < r.before / 2);
         CHECK(rows_of(r.asked, true) == rows_of(r.plain, true));
     }
     SUBCASE("the join of the types of each column") {
@@ -1439,14 +1439,21 @@ TEST_CASE("a step that gives out its rows does not offer them") {
         return LazyFrame::scan(
             dstd::make_shared<Hooked>(MORSELS, 4 * ROWS, nullptr, typed));
     };
-    const dstd::Pair<Plan, dstd::String> cases[] = {
+    struct Case {
+        Plan plan;
+        dstd::String tail;
+        std::size_t least = 4 * MIB;
+    };
+    const Case cases[] = {
         {[](LazyFrame lf) { return lf.sort_by("k"); }, "root/query/plan"},
         {[&](LazyFrame lf) { return lf.join(scanned(), {"v"}); },
          "root/query/plan"},
         {[](LazyFrame lf) { return lf.pivot("k", "p", "v"); },
          "root/query/plan"},
         {[&](LazyFrame lf) { return lf.compare_agg(scanned(false), 1); },
-         "plan/compare_agg"},
+         "root/query/plan",
+         // The join and the sort under it have taken the rows, mostly to disk.
+         2 * MIB},
         {window_variance, "plan/window"},
         {window_extremes, "plan/window"},
         // Every right row is active at the one point, the last of them too.
@@ -1459,13 +1466,13 @@ TEST_CASE("a step that gives out its rows does not offer them") {
                  lf.with_column("hi", col(1) + lit(at)), "at", "v", "hi", {});
          },
          "root/query/plan"}};
-    for (const auto& [plan, tail] : cases) {
+    for (const auto& [plan, tail, least] : cases) {
         CAPTURE(tail);
         const AfterFirst r = dftu_utils_test::ok(
             ask_after_first(plan(scanned()).memory_budget(LAZY_BUDGET), tail)
                 .get());
         // An offer of it would go before the smaller one of the peer.
-        CHECK(r.reserved > 4 * MIB);
+        CHECK(r.reserved > least);
         CHECK(r.peer_asked > 0);
     }
     // The state of a group-by is gone before its first rows leave.

@@ -506,6 +506,9 @@ class Spool {
     /// Call after all adds, as often as needed. Returns an Io error if the
     /// run cannot be closed or opened. A read that failed can be called again.
     dstd::Result<dstd::UniquePtr<Cursor>> reader();
+    /// As reader(), but the last one: each morsel in memory leaves the spool
+    /// when it is read. Fatal on RunFiles.
+    dstd::Result<dstd::UniquePtr<Cursor>> last_reader();
     enum class Reverse { Blocks, Pieces };
     /// Replay the last block first. By default the rows of each block stay
     /// in order. Use Reverse::Pieces to walk backwards through the rows of
@@ -544,6 +547,7 @@ class Spool {
 
    private:
     friend class RunFiles;
+    dstd::Result<dstd::UniquePtr<Cursor>> make_reader(bool is_last);
     // The work of add(). `bytes` are those of the columns.
     dstd::Result<void> keep(dstd::Vector<Series> columns, std::int64_t rows,
                             std::size_t bytes);

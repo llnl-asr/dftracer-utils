@@ -7,6 +7,7 @@
 #include <dataframe/disk_room.h>
 #include <dataframe/frame_parts_cursor.h>
 #include <dataframe/frame_values.h>
+#include <dataframe/hooked_source.h>
 #include <dataframe/morsel_stream.h>
 #include <dataframe/peak_sampler.h>
 #include <dataframe/refuse_steps.h>
@@ -1915,4 +1916,241 @@ TEST_CASE("an as-of join counts its left rows and its candidate row") {
         })));
     CHECK(rows == LEFTS);
     CHECK(least >= WIDE + LEFTS / 4 * sizeof(std::int64_t));
+}
+
+namespace {
+
+// A compare_agg of two plans of which the left one declares no types, so it
+// keeps the rows of both first. `hook` runs before each right morsel. A key is
+// in one row of each side, or in one of the left rows alone.
+struct Late {
+    std::int64_t morsels = 8;
+    std::int64_t rows = 64;
+
+    std::uint64_t side_bytes() const {
+        return static_cast<std::uint64_t>(morsels * rows) * 3 *
+               sizeof(std::int64_t);
+    }
+    LazyFrame compared(std::uint64_t budget,
+                       test_types::HookedSource::Hook hook = nullptr) const {
+        const auto side = [&](std::int64_t count,
+                              test_types::HookedSource::Hook before,
+                              bool typed) {
+            return LazyFrame::scan(dstd::make_shared<test_types::HookedSource>(
+                count, rows,
+                std::initializer_list<dstd::StringView>{"k", "a", "b"},
+                [](std::int64_t c, std::int64_t r) {
+                    return c == 0 ? r ^ 0x55 : r * (c + 1);
+                },
+                std::move(before), typed));
+        };
+        return side(morsels + 1, nullptr, false)
+            .memory_budget(budget)
+            .compare_agg(side(morsels, std::move(hook), true), 1);
+    }
+};
+
+}  // namespace
+
+TEST_CASE("a compare_agg of late types that is refused room loses no row") {
+    const dftu_utils_test::SpillDir folder;
+    const Late late;
+    constexpr std::uint64_t ON_DISK = 1 << 14;
+    const dstd::String want =
+        ok(cells_of(late.compared(memory::NO_SPILL_BUDGET), 64));
+    enum class Refused { Ask, Request };
+    for (const std::uint64_t budget : {std::uint64_t{1} << 24, ON_DISK}) {
+        CAPTURE(budget);
+        for (const Refused what : {Refused::Ask, Refused::Request}) {
+            CAPTURE(static_cast<int>(what));
+            int kept = 0;
+            int recovered = 0;
+            for (int nth = 1;; ++nth) {
+                CAPTURE(nth);
+                bool was_refused = false;
+                dstd::Optional<RefuseNth> hook;
+                const auto stop = [&] {
+                    if (what == Refused::Request) {
+                        was_refused =
+                            was_refused || (hook && hook->was_refused());
+                        hook.reset();
+                    } else {
+                        was_refused = was_refused || g_refused_ask.load() == 0;
+                        g_refused_ask = 0;
+                    }
+                };
+                if (what == Refused::Request)
+                    hook.emplace(nth);
+                else
+                    g_refused_ask = nth;
+                bool has_stopped = false;
+                const auto got =
+                    cells_of(late.compared(budget,
+                                           [&](std::int64_t i) {
+                                               // The join from disk that
+                                               // follows has tests of its own.
+                                               if (budget != ON_DISK ||
+                                                   i != late.morsels - 1)
+                                                   return;
+                                               stop();
+                                               has_stopped = true;
+                                           }),
+                             64);
+                if (!has_stopped) stop();
+                if (got) {
+                    CHECK((*got == want));
+                    recovered += was_refused;
+                } else {
+                    const dstd::StringView text = got.error().c_str();
+                    CAPTURE(text);
+                    CHECK(was_refused);
+                    CHECK(got.error().is(dstd::Condition::OutOfMemory));
+                    CHECK(text.starts_with("compare_agg: "));
+                    kept += text.ends_with("to keep its rows");
+                }
+                CHECK(common::spill_bytes().live == 0);
+                CHECK(is_empty(folder));
+                if (!was_refused) break;
+            }
+            CHECK(recovered + kept > 0);
+            if (what == Refused::Ask) CHECK(kept > 0);
+        }
+    }
+}
+
+TEST_CASE("a compare_agg of late types stays near the budget") {
+    constexpr std::uint64_t BUDGET = 1 << 20;
+    Late late;
+    late.rows = 1024;
+    late.morsels = 8 * BUDGET / (Late{1, late.rows}.side_bytes());
+    const std::uint64_t written = common::spill_bytes().written;
+    std::int64_t rows = 0;
+    const std::size_t peak = dftu_utils_test::peak_of([&] {
+        ok(dftu_utils_test::run_here(stream_rows(
+            late.compared(BUDGET), 1024,
+            [&](const DataFrame& part) { rows += part.num_rows(); })));
+    });
+    CHECK(peak < 3 * BUDGET);
+    CHECK(rows == (late.morsels + 1) * late.rows);
+    CHECK(common::spill_bytes().written - written > BUDGET);
+}
+
+TEST_CASE("a compare_agg of late types counts the places of its morsels") {
+    // Each morsel is one write, whose place in the file stays in memory.
+    Late late;
+    late.rows = 1;
+    late.morsels = 4000;
+    std::size_t held = 0;
+    ok(dftu_utils_test::run_here(
+        stream_rows(late.compared(1 << 14,
+                                  [&](std::int64_t i) {
+                                      if (i == late.morsels - 1)
+                                          held = query_bytes();
+                                  }),
+                    1024, [](const DataFrame&) {})));
+    CHECK(held >= 2 * late.morsels * sizeof(std::uint64_t));
+}
+
+TEST_CASE("a compare_agg of late types gives its rows to the plan under it") {
+    Late late;
+    late.rows = 4096;
+    late.morsels = 32;
+    constexpr std::uint64_t BUDGET = 1 << 28;
+    std::int64_t rows = 0;
+    std::size_t at_end = SIZE_MAX;
+    ok(dftu_utils_test::run_here(
+        stream_rows(late.compared(BUDGET), 4096, [&](const DataFrame& part) {
+            rows += part.num_rows();
+            at_end = query_bytes();
+        })));
+    CHECK(rows == (late.morsels + 1) * late.rows);
+    // The sort holds the key and the columns of both sides.
+    const std::uint64_t sorted =
+        static_cast<std::uint64_t>(rows) * 5 * sizeof(std::int64_t);
+    CHECK(at_end < sorted + late.side_bytes());
+}
+
+TEST_CASE("a request of another query takes the late rows of both sides") {
+    constexpr std::uint64_t BUDGET = 64 * cap_wait::MIB;
+    const ProcessBudget process(BUDGET);
+    Late late;
+    late.rows = 4096;
+    late.morsels = 32;
+    const std::int64_t at = late.morsels / 2;
+    const dstd::String want =
+        ok(cells_of(late.compared(memory::NO_SPILL_BUDGET), 4096));
+    const std::uint64_t written = common::spill_bytes().written;
+    std::uint64_t before = 0;
+    std::uint64_t after = 0;
+    std::size_t held = 0;
+    std::size_t rest = SIZE_MAX;
+    const dstd::String got = ok(cells_of(
+        late.compared(memory::NO_SPILL_BUDGET - 1,
+                      [&](std::int64_t i) {
+                          if (i == at) {
+                              before = common::spill_bytes().written;
+                              held = query_bytes();
+                              CHECK(ask_past_budget(2 * cap_wait::MIB) ==
+                                    memory::Status::Pending);
+                          } else if (i == at + 1) {
+                              after = common::spill_bytes().written;
+                              rest = query_bytes();
+                          }
+                      }),
+        4096));
+    CHECK((got == want));
+    CHECK(before == written);
+    CHECK(after > before);
+    CHECK(rest < held / 4);
+}
+
+TEST_CASE("a compare_agg of late types with no disk keeps its rows") {
+    const Late late;
+    const dstd::String want =
+        ok(cells_of(late.compared(memory::NO_SPILL_BUDGET), 64));
+    for (const bool has_disk : {true, false}) {
+        CAPTURE(has_disk);
+        common::detail::g_no_spill_disk = !has_disk;
+        const auto end =
+            dstd::defer([] { common::detail::g_no_spill_disk = false; });
+        // The step that joins the types of the left columns writes before.
+        std::uint64_t first = 0;
+        std::uint64_t last = 0;
+        const auto got =
+            cells_of(late.compared(1 << 14,
+                                   [&](std::int64_t i) {
+                                       last = common::spill_bytes().written;
+                                       if (i == 0) first = last;
+                                   }),
+                     64);
+        CHECK((ok(got) == want));
+        CHECK((last > first) == has_disk);
+    }
+}
+
+TEST_CASE("a compare_agg of late types that is stopped leaves no file") {
+    const dftu_utils_test::SpillDir folder;
+    const Late late;
+    const std::size_t before = promised();
+    for (const bool has_rows : {false, true}) {
+        CAPTURE(has_rows);
+        bool had_file = false;
+        {
+            auto rows = late.compared(1 << 14,
+                                      [&](std::int64_t) {
+                                          had_file =
+                                              had_file || !is_empty(folder);
+                                      })
+                            .stream(1);
+            const auto first = [&]() -> coro::CoroTask<dstd::Result<void>> {
+                const auto part = co_await rows.next();
+                co_return !part || *part ? dstd::Result<void>{} : part->error();
+            };
+            if (has_rows) ok(dftu_utils_test::run_here(first()));
+            CHECK(had_file == has_rows);
+        }
+        default_runtime().wait_all();
+        CHECK(is_empty(folder));
+        CHECK(promised() == before);
+    }
 }

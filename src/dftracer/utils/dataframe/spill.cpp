@@ -225,9 +225,10 @@ namespace {
 // Cursor replaying a Spool: in-memory morsels first, then the spilled run.
 class SpoolReader : public Cursor {
    public:
-    SpoolReader(const dstd::Vector<Morsel>* mem, dstd::SharedPtr<Reader> disk,
-                const dstd::Vector<std::uint64_t>* offsets)
-        : mem_(mem), disk_(std::move(disk)), offsets_(offsets) {}
+    // With `held`, the bytes of `mem`, each morsel of it goes as it is read.
+    SpoolReader(dstd::Vector<Morsel>* mem, dstd::SharedPtr<Reader> disk,
+                const dstd::Vector<std::uint64_t>* offsets, std::size_t* held)
+        : mem_(mem), disk_(std::move(disk)), offsets_(offsets), held_(held) {}
     // Other spools can keep the reader of a shared file for long.
     ~SpoolReader() override {
         if (disk_) disk_->drop_buffer();
@@ -250,7 +251,12 @@ class SpoolReader : public Cursor {
     // next() must do the awaiting.
     bool try_next(std::int64_t, MorselResult& out) override {
         if (pos_ >= mem_->size()) return false;
-        const Morsel& m = (*mem_)[pos_++];
+        Morsel& m = (*mem_)[pos_++];
+        if (held_) {
+            *held_ -= columns_bytes(m.columns);
+            out = std::move(m);
+            return true;
+        }
         Morsel o;
         o.rows = m.rows;
         o.columns.reserve(m.columns.size());
@@ -260,11 +266,12 @@ class SpoolReader : public Cursor {
     }
 
    private:
-    const dstd::Vector<Morsel>* mem_;
+    dstd::Vector<Morsel>* mem_;
     std::size_t pos_ = 0;
     dstd::SharedPtr<Reader> disk_;
     const dstd::Vector<std::uint64_t>* offsets_;
     std::size_t at_ = 0;
+    std::size_t* held_;
 };
 
 // Cursor replaying two spool cursors in turn, the first to its end.
@@ -1767,12 +1774,21 @@ dstd::Result<dstd::SharedPtr<Reader>> Spool::open_disk() {
 }
 
 dstd::Result<dstd::UniquePtr<Cursor>> Spool::reader() {
+    return make_reader(false);
+}
+
+dstd::Result<dstd::UniquePtr<Cursor>> Spool::last_reader() {
+    if (files_) dstd::fatal("spool: the files of others count its morsels");
+    return make_reader(true);
+}
+
+dstd::Result<dstd::UniquePtr<Cursor>> Spool::make_reader(bool is_last) {
     auto disk = open_disk();
     if (!disk) return disk.error();
-    dstd::UniquePtr<Cursor> suffix =
-        dstd::make_unique<SpoolReader>(&mem_, std::move(*disk), &offsets_);
+    dstd::UniquePtr<Cursor> suffix = dstd::make_unique<SpoolReader>(
+        &mem_, std::move(*disk), &offsets_, is_last ? &bytes_ : nullptr);
     if (!prefix_) return suffix;
-    auto first = prefix_->reader();
+    auto first = prefix_->make_reader(is_last);
     if (!first) return first.error();
     return dstd::UniquePtr<Cursor>(
         dstd::make_unique<SpoolRunPair>(std::move(*first), std::move(suffix)));

@@ -5,6 +5,7 @@
 #include <dftracer/utils/coro/run_on.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dstd/clock.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
@@ -157,7 +158,7 @@ struct Detached {
     struct promise_type {
         coro::detail::RunContext context;
 
-        Detached get_return_object() {
+        DFTRACER_UTILS_FRAME_ON_HEAP Detached get_return_object() {
             return {std::coroutine_handle<promise_type>::from_promise(*this)};
         }
         coro::detail::EnterPoolOnStart initial_suspend() noexcept {

@@ -120,6 +120,10 @@ TEST_CASE("a drive that is not there has no kind and no mount point") {
     }
 }
 
+TEST_CASE("the system does not repair an access that is not aligned") {
+    CHECK((::GetErrorMode() & SEM_NOALIGNMENTFAULTEXCEPT) == 0);
+}
+
 TEST_CASE("a job and an affinity limit the CPUs") {
     const DWORD online = ::GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
     const HANDLE free_job = ::CreateJobObjectW(nullptr, nullptr);

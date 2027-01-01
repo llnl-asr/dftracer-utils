@@ -10,6 +10,7 @@
 #include <dftracer/utils/coro/detail/pool_resume.h>
 #include <dftracer/utils/coro/hooks.h>
 #include <dftracer/utils/coro/yield.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/either.h>
 #include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/fatal.h>
@@ -579,7 +580,7 @@ class CoroTask {
 
         ~promise_type() { this->report_unfinished(); }
 
-        CoroTask<T> get_return_object(
+        DFTRACER_UTILS_FRAME_ON_HEAP CoroTask<T> get_return_object(
 #if DFTRACER_UTILS_LOGGER_TRACE_ENABLED
             const char* file = DFTRACER_UTILS_CALLER_FILE(),
             std::uint_least32_t line = DFTRACER_UTILS_CALLER_LINE()

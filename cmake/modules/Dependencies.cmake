@@ -1305,9 +1305,22 @@ endfunction()
 # ==============================================================================
 
 function(need_test_deps)
+  set(doctest_patch "")
+  if(WIN32)
+    dftracer_utils_patch_args(doctest_patch 2.5.3 doctest_windows_faults)
+    # An installed doctest does not have the patch.
+    list(APPEND doctest_patch FORCE YES)
+  endif()
   cpmaddpackage(
-    NAME doctest GITHUB_REPOSITORY doctest/doctest VERSION 2.5.3
-    OPTIONS "DOCTEST_NO_INSTALL ON")
+    NAME
+    doctest
+    GITHUB_REPOSITORY
+    doctest/doctest
+    VERSION
+    2.5.3
+    ${doctest_patch}
+    OPTIONS
+    "DOCTEST_NO_INSTALL ON")
 
   cpmaddpackage(
     NAME

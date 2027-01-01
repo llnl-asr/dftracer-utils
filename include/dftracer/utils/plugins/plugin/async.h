@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/dataframe/plugin_error.h>
 #include <dftracer/utils/dstd/byte_view.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -118,7 +119,7 @@ class Task {
         dstd::UniquePtr<detail::ProxyCtx> proxy;
         dstd::Error error;
 
-        Task get_return_object() {
+        DFTRACER_UTILS_FRAME_ON_HEAP Task get_return_object() {
             return Task{
                 std::coroutine_handle<promise_type>::from_promise(*this)};
         }

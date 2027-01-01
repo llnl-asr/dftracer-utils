@@ -334,6 +334,22 @@
       }
     },
     {
+      "name": "wasm-browser-tests",
+      "displayName": "Run WebAssembly Tests in Chromium",
+      "configurePreset": "wasm-tests",
+      "filter": {
+        "include": {
+          "name": "^browser/"
+        }
+      },
+      "execution": {
+        "jobs": 2
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
       "name": "wasm-tests",
       "displayName": "Run WebAssembly Tests in Node",
       "configurePreset": "wasm-tests",
@@ -342,7 +358,7 @@
       },
       "filter": {
         "include": {
-          "name": "^(dstd|common|coro|runtime|comm|store|fileio|domains|trace|arrow|json|yaml|duql|dataframe|memory|layout)/"
+          "name": "^(artifact|dstd|common|coro|runtime|comm|store|fileio|domains|trace|arrow|json|yaml|duql|dataframe|memory|layout)/"
         },
         "exclude": {
           "name": "^(trace/index/(test_input_syscalls|test_indexer_abi_c)|trace/views/test_dynamic_prune_t224|memory/test_heap_interposed)$"

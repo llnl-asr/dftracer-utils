@@ -190,7 +190,8 @@ Expected<void, Error> Dir::rename(StringView name, const Dir& to,
                                   StringView to_name) const {
     const PathCString from(name);
     const PathCString target(to_name);
-    if (::renameat(fd_.get(), from.c_str(), to.fd(), target.c_str()) != 0) {
+    if (internal::rename_at(fd_.get(), from.view(), to.fd(), target.view()) !=
+        0) {
         return Unexpected(errno_error(errno, name, to_name));
     }
     return {};

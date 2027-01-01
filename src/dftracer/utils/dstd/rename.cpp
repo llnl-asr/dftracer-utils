@@ -5,36 +5,15 @@
 #include <sys/stat.h>
 
 #include <cerrno>
-#include <mutex>
 
 namespace dftracer::utils::dstd::internal {
 
-#if defined(__EMSCRIPTEN__)
-
-// Emscripten has no renameat2 and no hard links. An empty file that takes the
-// name first would be atomic, but a reader could open it, so this checks under
-// a lock that every exclusive rename of the process takes.
-int rename_exclusive(int from_dir, CStringView from, int to_dir,
-                     CStringView to) noexcept {
-    static constinit std::mutex mu;
-    std::lock_guard<std::mutex> lock(mu);
-    struct stat st;
-    if (::fstatat(from_dir, from.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0)
-        return -1;
-    if (::fstatat(to_dir, to.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0) {
-        errno = EEXIST;
-        return -1;
-    }
-    if (errno != ENOENT) return -1;
+int rename_at(int from_dir, CStringView from, int to_dir,
+              CStringView to) noexcept {
     return ::renameat(from_dir, from.c_str(), to_dir, to.c_str());
 }
 
-int rename_swap(CStringView, CStringView) noexcept {
-    errno = ENOSYS;
-    return -1;
-}
-
-#elif defined(__APPLE__)
+#if defined(__APPLE__)
 
 int rename_exclusive(int from_dir, CStringView from, int to_dir,
                      CStringView to) noexcept {

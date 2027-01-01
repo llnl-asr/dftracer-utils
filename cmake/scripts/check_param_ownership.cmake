@@ -121,6 +121,14 @@ function site(T, s, e, exempt_file,    m, kind, p, c, q, depth, n, i, opener, j,
     }
   }
   if (!opener) return 0
+  # The base class sets the parameters of an override, and is checked itself.
+  depth = 0
+  for (i = p; i <= length(T); i++) {
+    c = substr(T, i, 1)
+    if (c == "(") depth++
+    else if (c == ")" && depth-- == 0) break
+  }
+  if (substr(T, i + 1) ~ /^[ \t\n]*((const|noexcept)[ \t\n]+)*override[^A-Za-z0-9_]/) return 0
   j = opener - 1
   while (j > 0 && substr(T, j, 1) ~ /[ \t\n]/) j--
   if (substr(T, j, 1) == ")" && substr(T, j - 9 > 0 ? j - 9 : 1, 10) != "operator()") return 0
@@ -380,10 +388,12 @@ if(SELF_TEST)
        "using Fn = std::function<void(const std::string&)>;\n"
        "int main(int argc, const char* argv[]);\n"
        "void q(dstd::Vector<int>& grow, dstd::String by_value);\n"
-       "void r(const std::map<int, int>& ok);\n")
+       "void r(const std::map<int, int>& ok);\n"
+       "int s(const std::string& a,\n"
+       "      const std::string& b) const override {}\n")
   param_ownership_run("${_root}" "${_root}/work" _out _rc "${_file}")
   _expect("every site is reported" TRUE "${_out}" ${_rc} "a.cpp:1: void f" "a.cpp:3:        const std::string& b" "a.cpp:4: void h" "a.cpp: 3 parameter sites")
-  if(_out MATCHES "a.cpp:[5-9]:" OR _out MATCHES "a.cpp:1[0-6]:")
+  if(_out MATCHES "a.cpp:[5-9]:" OR _out MATCHES "a.cpp:1[0-8]:")
     message(FATAL_ERROR "param_ownership self test: a masked or exempt line was reported:\n${_out}")
   endif()
 

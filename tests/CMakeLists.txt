@@ -180,6 +180,8 @@ add_test(NAME server_public_headers
 add_test(NAME library_folders
          COMMAND ${CMAKE_COMMAND} -DCOMPILE_COMMANDS=${CMAKE_BINARY_DIR}/compile_commands.json -P
                  ${CMAKE_SOURCE_DIR}/cmake/scripts/check_library_folders.cmake)
+add_test(NAME wasm_skipped COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/wasm/check_skipped.py
+                                   ${CMAKE_SOURCE_DIR})
 add_test(NAME test_folders
          COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -P
                  ${CMAKE_SOURCE_DIR}/cmake/scripts/check_test_folders.cmake)
@@ -391,12 +393,13 @@ add_test(NAME one_hash_constant_self
 # common/platform_compat.h, so MSVC needs one port. The allow list holds the
 # plugin SDK header (self-contained by design), the plugin examples, and only
 # the __builtin_return_address and __builtin_frame_address reads that name the
-# caller of an allocation or check a stack frame.
+# caller of an allocation or check a stack frame. wasm_malloc.cpp is only for
+# Emscripten.
 add_test(
   NAME no_builtin
   COMMAND
     sh -c
-    "bad=$(grep -rnF '__builtin_' \"$0/include\" \"$0/src\" \"$0/tests\" \"$0/benchmarks\" \"$0/examples\" --include='*.h' --include='*.hpp' --include='*.c' --include='*.cc' --include='*.cpp' --include='*.inl' | grep -v 'dftracer/utils/dstd/vendor/' | grep -vE '^[^:]*/(include/dftracer/utils/dstd/(bits|int128)\\.h|include/dftracer/utils/common/(platform_compat|export)\\.h|include/dftracer/utils/plugins/prims\\.h):|^[^:]*/examples/plugins/|^[^:]*/(src/dftracer/utils/memory/[^:]*|src/dftracer/utils/dstd/concurrent_queue\\.cpp|tests/memory/test_exit_hook_order\\.cpp|tests/coro/test_async_mutex\\.cpp):[0-9]+:.*__builtin_(return|frame)_address\\('); if [ -n \"$bad\" ]; then echo 'compiler built-in; use dstd/bits.h or DFTRACER_UTILS_UNREACHABLE (common/platform_compat.h):'; echo \"$bad\"; exit 1; fi"
+    "bad=$(grep -rnF '__builtin_' \"$0/include\" \"$0/src\" \"$0/tests\" \"$0/benchmarks\" \"$0/examples\" --include='*.h' --include='*.hpp' --include='*.c' --include='*.cc' --include='*.cpp' --include='*.inl' | grep -v 'dftracer/utils/dstd/vendor/' | grep -vE '^[^:]*/(include/dftracer/utils/dstd/(bits|int128)\\.h|include/dftracer/utils/common/(platform_compat|export)\\.h|include/dftracer/utils/plugins/prims\\.h):|^[^:]*/examples/plugins/|^[^:]*/(src/dftracer/utils/memory/[^:]*|src/dftracer/utils/dstd/concurrent_queue\\.cpp|tests/memory/test_exit_hook_order\\.cpp|tests/coro/test_async_mutex\\.cpp):[0-9]+:.*__builtin_(return|frame)_address\\(|^[^:]*/src/dftracer/utils/memory/wasm_malloc\\.cpp:[0-9]+:.*__builtin_wasm_'); if [ -n \"$bad\" ]; then echo 'compiler built-in; use dstd/bits.h or DFTRACER_UTILS_UNREACHABLE (common/platform_compat.h):'; echo \"$bad\"; exit 1; fi"
     ${CMAKE_SOURCE_DIR})
 add_test(NAME no_builtin_self
          COMMAND
@@ -917,7 +920,8 @@ foreach(test_file ${TEST_CPP_SOURCES})
   set(default_test_timeout 120)
   # A coverage build is barely optimized and counts every branch, so the heavy
   # store, index and reader tests take several times their usual time.
-  if(DFTRACER_UTILS_COVERAGE)
+  # WebAssembly in Node is slow too.
+  if(DFTRACER_UTILS_COVERAGE OR EMSCRIPTEN)
     set(default_test_timeout 900)
   endif()
   if(DFTRACER_UTILS_ENABLE_TSAN OR DFTRACER_UTILS_ENABLE_ASAN)
@@ -933,7 +937,7 @@ foreach(test_file ${TEST_CPP_SOURCES})
      OR bin_exec STREQUAL "coro/test_channel_queue")
     set(heavy_thread_timeout 180)
     if(DFTRACER_UTILS_ENABLE_TSAN OR DFTRACER_UTILS_COVERAGE
-       OR DFTRACER_UTILS_ENABLE_ASAN)
+       OR DFTRACER_UTILS_ENABLE_ASAN OR EMSCRIPTEN)
       set(heavy_thread_timeout 600)
     endif()
     if(DFTRACER_UTILS_ENABLE_TSAN)
@@ -985,7 +989,7 @@ foreach(test_file ${TEST_CPP_SOURCES})
      OR bin_exec STREQUAL "trace/index/test_catalog"
      OR bin_exec STREQUAL "trace/index/test_build_memory")
     set(slow_serial_timeout 300)
-    if(DFTRACER_UTILS_COVERAGE OR DFTRACER_UTILS_ENABLE_ASAN)
+    if(DFTRACER_UTILS_COVERAGE OR DFTRACER_UTILS_ENABLE_ASAN OR EMSCRIPTEN)
       set(slow_serial_timeout 900)
     endif()
     if(DFTRACER_UTILS_ENABLE_TSAN OR DFTRACER_UTILS_ENABLE_ASAN)

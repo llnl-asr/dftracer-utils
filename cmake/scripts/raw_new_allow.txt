@@ -53,3 +53,5 @@ src/dftracer/utils/plugins/host/fold_adapter/store.cpp | Owned | derives dstd::H
 # arrays, which only a plain new[] can fill.
 src/dftracer/utils/json/dom_value.cpp | uint64_t | simdjson document tape
 src/dftracer/utils/json/dom_value.cpp | uint8_t | simdjson document string bytes
+
+src/dftracer/utils/dstd/browser_storage.cpp | Promise | JavaScript in an EM_JS block

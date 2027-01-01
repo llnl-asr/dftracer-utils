@@ -102,6 +102,7 @@ dftracer/utils/dstd/ascii.h
 dftracer/utils/dstd/base64.h
 dftracer/utils/dstd/big_endian.h
 dftracer/utils/dstd/bits.h
+dftracer/utils/dstd/browser_storage.h
 dftracer/utils/dstd/byte_view.h
 dftracer/utils/dstd/cache/eviction_policy.h
 dftracer/utils/dstd/clock.h

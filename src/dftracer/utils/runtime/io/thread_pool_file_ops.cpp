@@ -2,6 +2,7 @@
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/file_lock.h>
 #include <dftracer/utils/dstd/os.h>
+#include <dftracer/utils/dstd/rename.h>
 #include <dftracer/utils/runtime/io/io_sendfile.h>
 #include <dftracer/utils/runtime/io/socket_transfer.h>
 #include <dftracer/utils/runtime/io/system_types.h>
@@ -233,7 +234,8 @@ std::int64_t run_blocking(IoOp& op) noexcept {
             result = ::rmdir(op.path);
             break;
         case IoOpKind::Rename:
-            result = ::rename(op.path, op.path2);
+            result = dstd::internal::rename_at(AT_FDCWD, op.path, AT_FDCWD,
+                                               op.path2);
             break;
         case IoOpKind::Mkdir:
             result = ::mkdir(op.path, static_cast<mode_t>(op.mode));

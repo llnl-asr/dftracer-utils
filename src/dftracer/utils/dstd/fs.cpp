@@ -375,7 +375,8 @@ Expected<std::uint64_t, Error> remove_all(PathView path) {
 Expected<void, Error> rename(PathView from, PathView to) {
     const PathCString source(from.str());
     const PathCString target(to.str());
-    if (::rename(source.c_str(), target.c_str()) != 0) {
+    if (internal::rename_at(AT_FDCWD, source.view(), AT_FDCWD, target.view()) !=
+        0) {
         return Unexpected(errno_error(errno, from.str(), to.str()));
     }
     return {};

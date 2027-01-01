@@ -105,7 +105,7 @@ jobs:
               - 'VERSION'
               - 'CMakeLists.txt'
               - 'CMakePresets.json'
-              - 'scripts/ci/**'
+              - 'scripts/ci/{*,jobs/**}'
               - 'scripts/run_python_tests.py'
               - '.github/actions/wheel-build/**'
               - '.github/workflows/{ci,wheel}.yml'
@@ -366,7 +366,8 @@ jobs:
   summary:
     name: Summary
     needs: [changes, abi-manifest, naming, linux-tests, test-ubuntu-22-04, test-ubuntu-22-04-arm, test-macos, sanitizers, wasm, web, web-check, wheel-linux, wheel-linux-arm, package-linux, wheel-macos]
-    if: ${{ always() && github.event_name == 'pull_request' && needs.changes.result != 'skipped' }}
+    # With always(), a cancelled run waits for a machine for this job and holds up the next run.
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:

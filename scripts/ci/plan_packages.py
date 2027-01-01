@@ -32,7 +32,7 @@ DEVELOP = "refs/heads/develop"
 SHIPPED = (
     "CMakeLists.txt pyproject.toml cmake src include python web VERSION README.md LICENSE NOTICE "
     "THIRD-PARTY-NOTICES.md scripts/ci .github/actions/wheel-build .github/workflows/wheel.yml "
-    ".github/workflows/python-publish.yaml"
+    ".github/workflows/python-publish.yaml :(exclude)scripts/ci/local"
 ).split()
 NOT_TEXT = [".", *(f":(exclude,glob){glob}" for glob in ("*.md", "docs/**/*.md", "docs/**/*.rst"))]
 

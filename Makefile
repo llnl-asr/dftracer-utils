@@ -1,6 +1,6 @@
 .PHONY: coverage coverage-clean coverage-view coverage-open test test-coverage test-py test-single build clean format check-format cmake-format lint typecheck help \
         valgrind valgrind-cpp valgrind-py valgrind-mpi valgrind-build valgrind-shell valgrind-clean \
-        docker-test-gcc12 docker-test-latest
+        docker-test-gcc12 docker-test-latest ci-short ci-full
 
 RUN_TY ?= 0
 PYTEST_ARGS ?=
@@ -33,6 +33,8 @@ help:
 	@echo "  valgrind-build  - Build the Valgrind Docker image (macOS only)"
 	@echo "  valgrind-shell  - Open a shell in the Valgrind Docker image"
 	@echo "  valgrind-clean  - Remove Valgrind build/venv/logs"
+	@echo "  ci-short        - Run the CI jobs that a change needs most, in Linux machines like GitHub's"
+	@echo "  ci-full         - Run every Linux x86 CI test job, and name the jobs it leaves out"
 	@echo "  docker-test-gcc12  - Build+test under GCC 12 in Docker (incremental build/build-docker-gcc12)"
 	@echo "  docker-test-latest - Build+test under newest GCC (Ubuntu 24.04) in Docker"
 	@echo "  clean           - Clean all build directories"
@@ -106,6 +108,12 @@ test-single:
 
 # Valgrind tests
 VALGRIND_MAKE = $(MAKE) --no-print-directory -C tests/valgrind
+
+ci-short:
+	@scripts/ci/local/run.sh short
+
+ci-full:
+	@scripts/ci/local/run.sh full
 
 # Build + test in a Linux toolchain container (persistent incremental build dir)
 docker-test-gcc12:

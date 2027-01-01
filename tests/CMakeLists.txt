@@ -180,6 +180,8 @@ add_test(NAME server_public_headers
 add_test(NAME library_folders
          COMMAND ${CMAKE_COMMAND} -DCOMPILE_COMMANDS=${CMAKE_BINARY_DIR}/compile_commands.json -P
                  ${CMAKE_SOURCE_DIR}/cmake/scripts/check_library_folders.cmake)
+add_test(NAME wasm_skipped COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/wasm/check_skipped.py
+                                   ${CMAKE_SOURCE_DIR})
 add_test(NAME test_folders
          COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -P
                  ${CMAKE_SOURCE_DIR}/cmake/scripts/check_test_folders.cmake)
@@ -917,7 +919,8 @@ foreach(test_file ${TEST_CPP_SOURCES})
   set(default_test_timeout 120)
   # A coverage build is barely optimized and counts every branch, so the heavy
   # store, index and reader tests take several times their usual time.
-  if(DFTRACER_UTILS_COVERAGE)
+  # WebAssembly in Node is slow too.
+  if(DFTRACER_UTILS_COVERAGE OR EMSCRIPTEN)
     set(default_test_timeout 900)
   endif()
   if(DFTRACER_UTILS_ENABLE_TSAN OR DFTRACER_UTILS_ENABLE_ASAN)
@@ -933,7 +936,7 @@ foreach(test_file ${TEST_CPP_SOURCES})
      OR bin_exec STREQUAL "coro/test_channel_queue")
     set(heavy_thread_timeout 180)
     if(DFTRACER_UTILS_ENABLE_TSAN OR DFTRACER_UTILS_COVERAGE
-       OR DFTRACER_UTILS_ENABLE_ASAN)
+       OR DFTRACER_UTILS_ENABLE_ASAN OR EMSCRIPTEN)
       set(heavy_thread_timeout 600)
     endif()
     if(DFTRACER_UTILS_ENABLE_TSAN)
@@ -985,7 +988,7 @@ foreach(test_file ${TEST_CPP_SOURCES})
      OR bin_exec STREQUAL "trace/index/test_catalog"
      OR bin_exec STREQUAL "trace/index/test_build_memory")
     set(slow_serial_timeout 300)
-    if(DFTRACER_UTILS_COVERAGE OR DFTRACER_UTILS_ENABLE_ASAN)
+    if(DFTRACER_UTILS_COVERAGE OR DFTRACER_UTILS_ENABLE_ASAN OR EMSCRIPTEN)
       set(slow_serial_timeout 900)
     endif()
     if(DFTRACER_UTILS_ENABLE_TSAN OR DFTRACER_UTILS_ENABLE_ASAN)

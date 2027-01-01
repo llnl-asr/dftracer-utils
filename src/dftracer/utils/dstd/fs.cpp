@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/dir.h>
+#include <dftracer/utils/dstd/file_probe.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/os.h>
@@ -375,8 +376,9 @@ Expected<std::uint64_t, Error> remove_all(PathView path) {
 Expected<void, Error> rename(PathView from, PathView to) {
     const PathCString source(from.str());
     const PathCString target(to.str());
-    if (internal::rename_at(AT_FDCWD, source.view(), AT_FDCWD, target.view()) !=
-        0) {
+    const int status = internal::probed_rename(
+        internal::rename_at, AT_FDCWD, source.view(), AT_FDCWD, target.view());
+    if (status != 0) {
         return Unexpected(errno_error(errno, from.str(), to.str()));
     }
     return {};
@@ -385,12 +387,14 @@ Expected<void, Error> rename(PathView from, PathView to) {
 Expected<bool, Error> rename_no_replace(PathView from, PathView to) {
     const PathCString source(from.str());
     const PathCString target(to.str());
-    if (internal::rename_exclusive(AT_FDCWD, source.view(), AT_FDCWD,
-                                   target.view()) == 0)
-        return true;
+    const int status =
+        internal::probed_rename(internal::rename_exclusive, AT_FDCWD,
+                                source.view(), AT_FDCWD, target.view());
+    if (status == 0) return true;
     const int error = errno;
     if (error == EEXIST) return false;
-    if (error == EINVAL || error == ENOSYS || error == ENOTSUP) {
+    if (error == EINVAL || error == ENOSYS || error == ENOTSUP ||
+        error == EOPNOTSUPP) {
         return Unexpected(Error(
             Condition::Unsupported,
             make_message(from.str(), to.str(),
@@ -404,7 +408,8 @@ Expected<void, Error> rename_exchange(PathView a, PathView b) {
     const PathCString second(b.str());
     if (internal::rename_swap(first.view(), second.view()) == 0) return {};
     const int error = errno;
-    if (error == EINVAL || error == ENOSYS || error == ENOTSUP) {
+    if (error == EINVAL || error == ENOSYS || error == ENOTSUP ||
+        error == EOPNOTSUPP) {
         return Unexpected(
             Error(Condition::Unsupported,
                   make_message(a.str(), b.str(),
@@ -413,22 +418,59 @@ Expected<void, Error> rename_exchange(PathView a, PathView b) {
     return Unexpected(errno_error(error, a.str(), b.str()));
 }
 
+namespace {
+
+ScopedFd open_fd(const PathCString& path, int flags) {
+    ssize_t fd = -1;
+    do {
+        fd = detail::probed(detail::FileCall::Open, 0, [&](std::size_t) {
+            return ::open(path.c_str(), flags | O_CLOEXEC, 0644);
+        });
+    } while (fd < 0 && errno == EINTR);
+    return ScopedFd(static_cast<int>(fd));
+}
+
+Expected<void, Error> write_all(const ScopedFd& fd, StringView data,
+                                PathView path) {
+    while (!data.empty()) {
+        const ssize_t put = detail::probed(
+            detail::FileCall::Write, data.size(), [&](std::size_t size) {
+                return ::write(fd.get(), data.data(), size);
+            });
+        if (put < 0 && errno == EINTR) continue;
+        if (put <= 0)
+            return Unexpected(errno_error(put < 0 ? errno : EIO, path.str()));
+        data.remove_prefix(static_cast<std::size_t>(put));
+    }
+    return {};
+}
+
+/// A network disk can report a full disk only here.
+Expected<void, Error> close_written(ScopedFd fd, PathView path) {
+    const ssize_t status =
+        detail::probed(detail::FileCall::Close, 0,
+                       [&](std::size_t) { return ::close(fd.release()); });
+    if (status != 0 && errno != EINTR)
+        return Unexpected(errno_error(errno, path.str()));
+    return {};
+}
+
+}  // namespace
+
 Expected<void, Error> copy_file(PathView from, PathView to, CopyMode mode) {
     const PathCString source(from.str());
     const PathCString target(to.str());
-    ScopedFd in(::open(source.c_str(), O_RDONLY | O_CLOEXEC));
+    const ScopedFd in = open_fd(source, O_RDONLY);
     if (!in.valid()) return Unexpected(errno_error(errno, from.str()));
-    constexpr int WRITE_FLAGS = O_WRONLY | O_CLOEXEC;
     bool created = true;
     ScopedFd out;
     if (mode == CopyMode::FailIfExists) {
-        out.reset(::open(target.c_str(), WRITE_FLAGS | O_CREAT | O_EXCL, 0644));
+        out = open_fd(target, O_WRONLY | O_CREAT | O_EXCL);
     } else {
-        out.reset(::open(target.c_str(), WRITE_FLAGS));
+        out = open_fd(target, O_WRONLY);
         created = false;
         if (!out.valid() && errno == ENOENT) {
-            out.reset(
-                ::open(target.c_str(), WRITE_FLAGS | O_CREAT | O_EXCL, 0644));
+            out = open_fd(target, O_WRONLY | O_CREAT | O_EXCL);
             created = true;
         }
     }
@@ -463,17 +505,12 @@ Expected<void, Error> copy_file(PathView from, PathView to, CopyMode mode) {
             return fail(errno_error(errno, from.str()));
         }
         if (got == 0) break;
-        std::size_t done = 0;
-        const std::size_t total = static_cast<std::size_t>(got);
-        while (done < total) {
-            const ssize_t put = ::write(out.get(), buffer + done, total - done);
-            if (put < 0) {
-                if (errno == EINTR) continue;
-                return fail(errno_error(errno, to.str()));
-            }
-            done += static_cast<std::size_t>(put);
-        }
+        const StringView read(buffer, static_cast<std::size_t>(got));
+        if (auto wrote = write_all(out, read, to); !wrote)
+            return fail(std::move(wrote.error()));
     }
+    if (auto closed = close_written(std::move(out), to); !closed)
+        return fail(std::move(closed.error()));
     return {};
 }
 
@@ -525,7 +562,7 @@ Expected<Path, Error> canonical(PathView path) {
 
 Expected<String, Error> read_file(PathView path) {
     const PathCString name(path.str());
-    ScopedFd fd(::open(name.c_str(), O_RDONLY | O_CLOEXEC));
+    const ScopedFd fd = open_fd(name, O_RDONLY);
     if (!fd.valid()) return Unexpected(errno_error(errno, path.str()));
     String out;
     const int error = internal::read_to_end(fd.get(), out);
@@ -538,21 +575,10 @@ namespace {
 Expected<void, Error> write_with_flags(PathView path, StringView data,
                                        int flags) {
     const PathCString name(path.str());
-    ScopedFd fd(
-        ::open(name.c_str(), flags | O_WRONLY | O_CREAT | O_CLOEXEC, 0644));
+    ScopedFd fd = open_fd(name, flags | O_WRONLY | O_CREAT);
     if (!fd.valid()) return Unexpected(errno_error(errno, path.str()));
-    const char* p = data.data();
-    std::size_t left = data.size();
-    while (left > 0) {
-        const ssize_t put = ::write(fd.get(), p, left);
-        if (put < 0) {
-            if (errno == EINTR) continue;
-            return Unexpected(errno_error(errno, path.str()));
-        }
-        p += put;
-        left -= static_cast<std::size_t>(put);
-    }
-    return {};
+    if (auto wrote = write_all(fd, data, path); !wrote) return wrote;
+    return close_written(std::move(fd), path);
 }
 
 }  // namespace

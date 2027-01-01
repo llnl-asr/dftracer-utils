@@ -1114,6 +1114,7 @@ foreach(fence_test store_test_publish_fence trace_index_test_index_fence)
 endforeach()
 
 if(DFTRACER_UTILS_HAVE_IO_URING)
+  target_compile_definitions(runtime_io_test_async_io PRIVATE DFTRACER_UTILS_HAVE_IO_URING)
   target_compile_definitions(runtime_test_io_op PRIVATE DFTRACER_UTILS_HAVE_IO_URING)
   target_compile_definitions(runtime_test_io_uring_charge PRIVATE DFTRACER_UTILS_HAVE_IO_URING)
   target_compile_definitions(runtime_test_io_uring_ring PRIVATE DFTRACER_UTILS_HAVE_IO_URING)
@@ -1276,6 +1277,7 @@ set(TEST_BINARY_SOURCES
     binaries/test_nested_inputs.cpp
     binaries/test_run_on_pool.cpp
     binaries/test_cli_read_only_dir.cpp
+    binaries/test_cli_output.cpp
     )
 
 # A backend library that carries the stamp of another comm: the loader refuses
@@ -1559,6 +1561,14 @@ foreach(test_file ${TEST_BINARY_SOURCES})
   elseif(bin_exec STREQUAL "binaries/test_dftracer_view")
     set_tests_properties(${bin_exec} PROPERTIES ENVIRONMENT
       "DFTRACER_UTILS_VIEW_PATH=$<TARGET_FILE:dftracer_view>;DFTRACER_UTILS_CSV_SINK_PLUGIN=$<TARGET_FILE:csv_sink_plugin>")
+  elseif(bin_exec STREQUAL "binaries/test_cli_output")
+    set(tool_paths)
+    foreach(tool comparator event_count gen_dlio_config gen_fake_trace genesis_gen_dist
+                 index info pgzip plugin replay run server split stats validate view)
+      string(TOUPPER ${tool} tool_name)
+      list(APPEND tool_paths "DFTRACER_UTILS_${tool_name}_PATH=$<TARGET_FILE:dftracer_${tool}>")
+    endforeach()
+    set_tests_properties(${bin_exec} PROPERTIES ENVIRONMENT "${tool_paths}")
   elseif(bin_exec STREQUAL "binaries/test_nested_inputs")
     set_tests_properties(${test_names} PROPERTIES ENVIRONMENT
       "DFTRACER_UTILS_INDEX_PATH=$<TARGET_FILE:dftracer_index>;DFTRACER_UTILS_EVENT_COUNT_PATH=$<TARGET_FILE:dftracer_event_count>;DFTRACER_UTILS_INFO_PATH=$<TARGET_FILE:dftracer_info>;DFTRACER_UTILS_STATS_PATH=$<TARGET_FILE:dftracer_stats>;DFTRACER_UTILS_SPLIT_PATH=$<TARGET_FILE:dftracer_split>;DFTRACER_UTILS_COMPARATOR_PATH=$<TARGET_FILE:dftracer_comparator>;DFTRACER_UTILS_REPLAY_PATH=$<TARGET_FILE:dftracer_replay>;DFTRACER_UTILS_VALIDATE_PATH=$<TARGET_FILE:dftracer_validate>;DFTRACER_UTILS_VIEW_PATH=$<TARGET_FILE:dftracer_view>")

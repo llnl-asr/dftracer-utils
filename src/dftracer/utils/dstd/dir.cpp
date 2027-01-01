@@ -190,8 +190,9 @@ Expected<void, Error> Dir::rename(StringView name, const Dir& to,
                                   StringView to_name) const {
     const PathCString from(name);
     const PathCString target(to_name);
-    if (internal::rename_at(fd_.get(), from.view(), to.fd(), target.view()) !=
-        0) {
+    const int status = internal::probed_rename(
+        internal::rename_at, fd_.get(), from.view(), to.fd(), target.view());
+    if (status != 0) {
         return Unexpected(errno_error(errno, name, to_name));
     }
     return {};
@@ -201,12 +202,14 @@ Expected<bool, Error> Dir::rename_no_replace(StringView name, const Dir& to,
                                              StringView to_name) const {
     const PathCString from(name);
     const PathCString target(to_name);
-    if (internal::rename_exclusive(fd_.get(), from.view(), to.fd(),
-                                   target.view()) == 0)
-        return true;
+    const int status =
+        internal::probed_rename(internal::rename_exclusive, fd_.get(),
+                                from.view(), to.fd(), target.view());
+    if (status == 0) return true;
     const int error = errno;
     if (error == EEXIST) return false;
-    if (error == EINVAL || error == ENOSYS || error == ENOTSUP) {
+    if (error == EINVAL || error == ENOSYS || error == ENOTSUP ||
+        error == EOPNOTSUPP) {
         return Unexpected(
             Error(Condition::Unsupported,
                   internal::make_message(

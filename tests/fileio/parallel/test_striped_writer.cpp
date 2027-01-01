@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/path.h>
 #include <doctest/doctest.h>
 #include <fileio/parallel/writer_support.h>
+#include <small_files.h>
 
 #include <cstdio>
 
@@ -15,7 +16,9 @@ using namespace dftracer::utils::fileio::parallel;
 using writer_test::chunk;
 using writer_test::footer;
 using writer_test::header;
+using writer_test::long_text;
 using writer_test::run_writes;
+using writer_test::ShortWrites;
 using writer_test::sv;
 using writer_test::tmp_path;
 using writer_test::Write;
@@ -65,6 +68,36 @@ TEST_CASE("StripedWriter - empty chunks are no-ops") {
     dstd::fs::remove(path).discard();
 }
 
+TEST_CASE("StripedWriter - every byte of short and interrupted writes lands") {
+    const dstd::Path path = tmp_path("test_striped_short.txt");
+    const dstd::String head = long_text(1500);
+    const dstd::String text = long_text(10 * ShortWrites::MOST + 1);
+    const Write writes[] = {header(sv(head)), chunk(0, sv(text)),
+                            chunk(1, sv(text)), footer(sv(head))};
+    CHECK(run_writes(make_striped_writer, path,
+                     {.workers = 2, .is_short = true}, writes,
+                     "striped_short") == 0);
+    CHECK(ShortWrites::cut > 20);
+    CHECK(ShortWrites::interrupted > 20);
+    CHECK((dftu_utils_test::read_text(path) == head + text + text + head));
+    dstd::fs::remove(path).discard();
+}
+
+TEST_CASE("StripedWriter - a chunk that fits in part is an error") {
+    const dstd::Path path = tmp_path("test_striped_part.txt");
+    const Write writes[] = {chunk(0, sv("first\n")), chunk(0, sv("second\n"))};
+    {
+        const dftu_utils_test::SmallFiles guard(9);
+        CHECK(run_writes(make_striped_writer, path, {}, writes,
+                         "striped_part") == 3);
+    }
+    CHECK(dftu_utils_test::read_text(path) == "first\nsec");
+    CHECK(run_writes(make_striped_writer, path, {}, writes, "striped_room") ==
+          0);
+    CHECK(dftu_utils_test::read_text(path) == "first\nsecond\n");
+    dstd::fs::remove(path).discard();
+}
+
 TEST_CASE("a striped writer that cannot open its file names no output") {
     const dstd::Path directory = tmp_path("test_striped_directory");
     REQUIRE(dstd::fs::create_directories(directory).has_value());
@@ -99,3 +132,10 @@ TEST_CASE("StripedWriter - output_files returns single entry") {
     CHECK(paths[0] == path);
     dstd::fs::remove(path).discard();
 }
+
+#if DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("StripedWriter - a failed close is an error") {
+    const Write writes[] = {chunk(0, sv("text\n"))};
+    writer_test::check_closes(make_striped_writer, {}, writes);
+}
+#endif

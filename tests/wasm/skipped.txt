@@ -41,6 +41,7 @@ dataframe/test_op_peak_memory: each op stays within its bound at a small budget
 dataframe/test_query_run: a fork at the first use of the queries leaves a child that works
 dataframe/test_query_run: a forked child has queries of its own beside a wait of its parent
 dataframe/test_spill_full_disk: a forked child leaves the run files of its parent
+dataframe/test_spill_full_disk: the next spill removes the files of a killed process
 dstd/test_fs: weakly_canonical ends when the current directory is gone
 dstd/test_process: process_is_alive tells a running process from a gone one
 dstd/test_run_program: *
@@ -103,6 +104,7 @@ memory/test_system_backend: a fork waits for a high-water credit return in fligh
 memory/test_system_backend: a fork waits for a refused draw's credit return in flight
 memory/test_system_backend: a forked child gives back the credit of threads it lost
 memory/test_system_backend: a thread exit waits for a fork that holds the lock
+runtime/io/test_async_io: AsyncIO - a cancel ends a read that a signal interrupted
 runtime/scheduler/test_runtime_elasticity: the env decides the mode of a new runtime
 runtime/test_coro_scope_join: a joined scope is destroyed without terminating
 runtime/test_coro_scope_join: an un-joined scope terminates
@@ -174,11 +176,13 @@ dataframe/test_spill: an aggregate drains more runs than files it may open
 dataframe/test_spill: sorts that open their runs at once share the files
 dataframe/test_spill: two sorts at once share the files a process may open
 dataframe/test_spill_full_disk: a file size limit is an error and not the end of the process
+dstd/test_fs: a failed write_file is an error and the next one is whole
 dstd/test_random: random bits need no open file
 dstd/test_random: unique bits differ for each call and need no open file
 fileio/parallel/test_padded_striped_writer: PaddedStripedWriter - the first error stays
 fileio/parallel/test_sharded_writer: ShardedWriter - a chunk that fits in part is an error
 fileio/parallel/test_sharded_writer: merge_shards - joins the shards in order
+fileio/parallel/test_striped_writer: StripedWriter - a chunk that fits in part is an error
 fileio/test_file_decompressor: decompression reports the cause of a buffered write failure
 fileio/test_gzip_line_writer: gzip reports the cause of open and write failures
 fileio/test_streaming_file_writer: streaming reports the cause of open and write failures
@@ -186,12 +190,16 @@ runtime/io/test_async_io: AsyncIO - a short sequential write moves the position 
 runtime/test_fs: find_all - a folder is never left out for lack of open files
 runtime/test_fs_inputs: a lack of open files at the first of two globs is an error
 store/test_snapshot: a file that lacks a descriptor is an error, a cut one a skip
+store/test_store_api: a full disk ends a commit and the last good one stays
+trace/index/store/test_shard_manifest: a full disk keeps the prior manifest and no other file
 trace/test_trace_config: a view that failed gives its cause, not a default
 trace/views/test_live_view: a call for new rows that fails returns none of them
 trace/views/test_open_file_limit: a count is right or names the lack of open files
 trace/views/test_unreadable_columns: a plan builds again when files can open again
 trace/views/test_unreadable_columns: a view tells no answer about ops it cannot place
 trace/views/test_unreadable_columns: a view that failed does not say if it aggregates
+trace/views/test_view_mv: MV - a save on a full disk serves no part of a view
+trace/writer/test_output_writer: a full disk is an error, keeps the old output and loses no row
 trace/writer/test_trace_writer: every call gives the first error
 
 # A result that goes to a mapped file: wasm keeps it in memory
@@ -305,6 +313,7 @@ fileio/test_gzip_line_writer: a write that fails keeps a pipe or a link and remo
 runtime/io/test_async_io: AsyncIO - a read of a named pipe ends when its writer leaves
 runtime/io/test_async_io: AsyncIO - a shutdown ends a poll of a named pipe with no writer
 runtime/test_io_op: io op: madvise gives zero, and -EINVAL for an advice it lacks
+store/test_store_id: a file system that cannot rename to a new name takes a link
 trace/index/test_schema_registry: a schema file that is slow to read holds up no other load
 
 # A file that closes when a program starts: wasm starts none and drops the flag

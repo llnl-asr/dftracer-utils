@@ -95,8 +95,8 @@ class IoUringBackend : public ThreadPoolFileOps {
     void fill_worker(WorkerRing& worker) noexcept;
     void flush_worker(WorkerRing& worker) noexcept;
     void quiet_worker(WorkerRing& worker) noexcept;
-    static std::size_t drain_worker(WorkerRing& worker) noexcept;
-    static std::size_t reap_worker(WorkerRing& worker) noexcept;
+    std::size_t drain_worker(WorkerRing& worker) noexcept;
+    std::size_t reap_worker(WorkerRing& worker) noexcept;
 
     void ring_loop() noexcept;
     void wake() noexcept;
@@ -104,6 +104,9 @@ class IoUringBackend : public ThreadPoolFileOps {
     void fill_ring() noexcept;
     std::size_t reap() noexcept;
     void fail(IoOp& op, std::int64_t result) noexcept;
+    /// Completes `op` with the result of its completion entry, or submits an
+    /// interrupted file operation again.
+    void finish(IoOp& op, std::int64_t result) noexcept;
     void unlink_waiting(IoOp& op) noexcept;
     void cancel_waiting() noexcept;
 

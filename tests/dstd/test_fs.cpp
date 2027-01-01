@@ -5,13 +5,16 @@
 #include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
+#include <file_faults.h>
 #include <signal.h>
+#include <small_files.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -22,10 +25,17 @@
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 
 using namespace dftracer::utils;
 
 namespace {
+
+using dftu_utils_test::FileCall;
+using dftu_utils_test::FileFault;
+#if DFTRACER_UTILS_TEST_PROBES
+using dftu_utils_test::PlannedFault;
+#endif
 
 dstd::Path in(const dftu_utils_test::ScopedTestDir& dir,
               dstd::StringView name) {
@@ -913,6 +923,105 @@ TEST_CASE("read_file returns the whole file") {
 
     const auto directory = dstd::fs::read_file(in(dir, ".").view());
     CHECK_FALSE(directory.has_value());
+}
+
+#if DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("interrupted and short calls of fs lose no byte") {
+    dftu_utils_test::ScopedTestDir dir("dstd_fs_cut");
+    dstd::String text;
+    while (text.size() < 400000) dstd::fmt_append<"{};">(text, text.size());
+    {
+        dftu_utils_test::CutWrites cut;
+        CHECK(dstd::fs::write_file(in(dir, "from"), text).has_value());
+        CHECK(dstd::fs::append_file(in(dir, "from"), text).has_value());
+        CHECK(copy_in(dir, "from", "to", dstd::fs::CopyMode::FailIfExists)
+                  .has_value());
+        CHECK(copy_in(dir, "from", "to", dstd::fs::CopyMode::Overwrite)
+                  .has_value());
+        CHECK(cut.end() > 8);
+    }
+    CHECK((read_text(in(dir, "from")) == text + text));
+    CHECK((read_text(in(dir, "to")) == text + text));
+}
+
+TEST_CASE("an interrupted open or close of fs is no error") {
+    dftu_utils_test::ScopedTestDir dir("dstd_fs_eintr");
+    dir.create_file("from", "hello");
+    using Mode = dstd::fs::CopyMode;
+    const dstd::Function<bool()> calls[] = {
+        [&] { return dstd::fs::write_file(in(dir, "a"), "x").has_value(); },
+        [&] { return dstd::fs::append_file(in(dir, "a"), "y").has_value(); },
+        [&] { return copy_in(dir, "from", "b", Mode::Overwrite).has_value(); },
+        [&] {
+            return copy_in(dir, "from", "c", Mode::FailIfExists).has_value();
+        },
+        [&] {
+            const auto text = dstd::fs::read_file(in(dir, "from"));
+            return text && *text == "hello";
+        },
+    };
+    for (std::size_t i = 0; i < std::size(calls); ++i) {
+        CAPTURE(i);
+        {
+            PlannedFault open(FileCall::Open, FileFault::Interrupted);
+            PlannedFault close(FileCall::Close, FileFault::Interrupted);
+            CHECK(calls[i]());
+            CHECK(open.was_taken());
+            // read_file closes a file that it only read.
+            CHECK(close.was_taken() == (i != 4));
+        }
+        dstd::fs::remove(in(dir, "c")).discard();
+    }
+    // The second open of a copy is the one of its target.
+    PlannedFault open(FileCall::Open, FileFault::Interrupted, 1);
+    CHECK(copy_in(dir, "from", "b", Mode::Overwrite).has_value());
+    CHECK(open.was_taken());
+    CHECK(read_text(in(dir, "a")) == "xy");
+    CHECK(read_text(in(dir, "b")) == "hello");
+}
+
+TEST_CASE("fs reports a write of no byte and a failed write or close") {
+    dftu_utils_test::ScopedTestDir dir("dstd_fs_faults");
+    dir.create_file("from", "hello");
+    struct Case {
+        FileCall call;
+        FileFault fault;
+    };
+    for (const Case& c : {Case{FileCall::Write, FileFault::Zero},
+                          Case{FileCall::Write, FileFault::Failed},
+                          Case{FileCall::Close, FileFault::Failed}}) {
+        CAPTURE(static_cast<int>(c.call));
+        CAPTURE(static_cast<int>(c.fault));
+        const auto check = [&](dstd::StringView name, const auto& call) {
+            PlannedFault fault(c.call, c.fault);
+            const dstd::Expected<void, dstd::Error> done = call();
+            CHECK(fault.was_taken());
+            REQUIRE_FALSE(done.has_value());
+            CHECK(done.error().is(dstd::Condition::Io));
+            CHECK(contains(done.error().message(), in(dir, name).str()));
+        };
+        check("text",
+              [&] { return dstd::fs::write_file(in(dir, "text"), "x"); });
+        check("copy", [&] {
+            return copy_in(dir, "from", "copy", dstd::fs::CopyMode::Overwrite);
+        });
+        CHECK_FALSE(dstd::fs::exists(in(dir, "copy")).value());
+    }
+}
+#endif
+
+TEST_CASE("a failed write_file is an error and the next one is whole") {
+    dftu_utils_test::ScopedTestDir dir("dstd_fs_write_full");
+    const dstd::Path path = in(dir, "text");
+    const dstd::String text(10000, 'x');
+    {
+        const dftu_utils_test::SmallFiles guard(4096);
+        const auto wrote = dstd::fs::write_file(path, text);
+        REQUIRE_FALSE(wrote.has_value());
+        CHECK(contains(wrote.error().message(), path.str()));
+    }
+    REQUIRE(dstd::fs::write_file(path, text).has_value());
+    CHECK((read_text(path) == text));
 }
 
 TEST_CASE("absolute only joins the current directory") {

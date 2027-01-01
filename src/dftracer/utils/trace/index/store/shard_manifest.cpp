@@ -92,17 +92,18 @@ dstd::Result<void> write_shard_manifest(dstd::PathView root,
         dstd::fmt<"{}.tmp.{}">(SHARD_MANIFEST, dstd::internal::process_id());
 
     const dstd::String body = to_json(manifest);
-    if (!dstd::fs::write_file(tmp_path, body)) {
+    const auto written = dstd::fs::write_file(tmp_path, body);
+    if (!written) {
         dstd::fs::remove(tmp_path).discard();
         return common::make_error<"failed to write shard manifest: {}">(
-            common::ErrorCode::Io, tmp_path.str());
+            common::ErrorCode::Io, written.error().message());
     }
 
     const auto renamed = dstd::fs::rename(tmp_path, final_path);
     if (!renamed) {
         dstd::fs::remove(tmp_path).discard();
-        return common::make_error<"failed to publish shard manifest to {}: {}">(
-            common::ErrorCode::Io, final_path.str(), renamed.error().message());
+        return common::make_error<"failed to publish shard manifest: {}">(
+            common::ErrorCode::Io, renamed.error().message());
     }
     return {};
 }

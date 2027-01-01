@@ -140,6 +140,19 @@ dstd::String read_sorted_gz(dstd::CStringView path) {
     return out;
 }
 
+// The lines "exit <code>" of `text`, sorted.
+dstd::Vector<dstd::String> exit_lines(dstd::StringView text) {
+    dstd::Vector<dstd::String> out;
+    while (!text.empty()) {
+        const auto end = std::min(text.find('\n'), text.size());
+        const auto line = text.substr(0, end);
+        if (line.starts_with("exit ")) out.emplace_back(line);
+        text.remove_prefix(std::min(end + 1, text.size()));
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 // One case's environment, the input dir under it and the view tool: every case
 // writes its shards there and runs the tool over that dir.
 struct ViewMpiCase {
@@ -171,12 +184,26 @@ struct ViewMpiCase {
     }
 
     // The output of `ranks` ranks that count by name over `input` with `extra`
-    // flags, with one line "exit <code>" per rank. Each rank runs in its folder
-    // `<env>/<rank>` when there is one, and takes the argument in its file
-    // `arg` too.
+    // flags, as exits_with gives it.
     dstd::String exits_of(int ranks, dstd::StringView out_name,
                           dstd::PathView input,
                           dstd::Span<const dstd::String> extra = {}) const {
+        dstd::Vector<dstd::String> args = {dstd::String(input.str()),
+                                           "--group-by",
+                                           "name",
+                                           "--agg",
+                                           "count",
+                                           "--output",
+                                           dstd::String(out(out_name).str())};
+        args.insert(args.end(), extra.begin(), extra.end());
+        return exits_with(ranks, args);
+    }
+
+    // The output of `ranks` ranks that run the tool with `args`, with one line
+    // "exit <code>" per rank. Each rank runs in its folder `<env>/<rank>` when
+    // there is one, and takes the argument in its file `arg` too.
+    dstd::String exits_with(int ranks,
+                            dstd::Span<const dstd::String> args) const {
         ::setenv("OMPI_ALLOW_RUN_AS_ROOT", "1", 1);
         ::setenv("OMPI_ALLOW_RUN_AS_ROOT_CONFIRM", "1", 1);
         dstd::Vector<dstd::String> launch = {
@@ -194,15 +221,8 @@ struct ViewMpiCase {
             "sh",
             dstd::String(env.dir().str()),
             HANG_LIMIT,
-            view.bin,
-            dstd::String(input.str()),
-            "--group-by",
-            "name",
-            "--agg",
-            "count",
-            "--output",
-            dstd::String(out(out_name).str())};
-        launch.insert(launch.end(), extra.begin(), extra.end());
+            view.bin};
+        launch.insert(launch.end(), args.begin(), args.end());
         int code = 0;
         return dftu_utils_test::run_process_capture(view.launcher, launch, true,
                                                     &code);
@@ -329,6 +349,66 @@ TEST_SUITE("dftracer_view_mpi") {
         CHECK_MESSAGE(done.find("exit 0") == dstd::String::npos, done);
         // The limit on a rank that hangs kills it with signal 9.
         CHECK_MESSAGE(done.find("exit 137") == dstd::String::npos, done);
+    }
+
+    // A rank that comes late would empty what rank 0 wrote. Each rank runs in
+    // its own folder, so a relative path shows which one opened its file.
+    TEST_CASE("only the rank that writes opens the output") {
+        const ViewMpiCase c;
+        if (!c.ready()) return;
+        write_two_shards(c.in);
+        for (const char* rank : {"0", "1"})
+            REQUIRE(
+                dstd::fs::create_directories(c.env.dir() / rank).has_value());
+        dstd::Vector<dstd::String> args = {dstd::String(c.in.str())};
+        dstd::StringView name = "o.json";
+        SUBCASE("a mode of one rank") {
+            args.insert(args.end(), {"--call-tree", "--output", "o.json"});
+        }
+        SUBCASE("a mode of every rank") {
+            args.insert(args.end(), {"--group-by", "name", "--agg", "count",
+                                     "--output", "o.json"});
+        }
+        SUBCASE("a saved recipe") {
+            name = "mine.json";
+            args.insert(args.end(), {"--group-by", "name", "--agg", "count",
+                                     "--save-recipe", "mine.json"});
+        }
+        const dstd::String done = c.exits_with(2, args);
+        CAPTURE(done);
+        CHECK(exit_lines(done) ==
+              dstd::Vector<dstd::String>{"exit 0", "exit 0"});
+        const auto size = dstd::fs::file_size(c.env.dir() / "0" / name);
+        CHECK(size.value_or(0) > 0);
+        CHECK_FALSE(dstd::fs::exists(c.env.dir() / "1" / name).value());
+    }
+
+    TEST_CASE("an output that cannot open fails the run") {
+        const ViewMpiCase c;
+        if (!c.ready()) return;
+        write_two_shards(c.in);
+        const dstd::Path missing = c.env.dir() / "none" / "o.json";
+        dstd::Vector<dstd::String> args = {dstd::String(c.in.str()), "--output",
+                                           dstd::String(missing.str())};
+        bool is_distributed = false;
+        SUBCASE("a mode of one rank") { args.emplace_back("--call-tree"); }
+        SUBCASE("a mode of every rank") {
+            is_distributed = true;
+            args.insert(args.end(), {"--group-by", "name", "--agg", "count"});
+        }
+        const dstd::String done = c.exits_with(2, args);
+        CAPTURE(done);
+        CHECK(done.find(dstd::fmt<"Failed to open output file: {}">(missing)) !=
+              dstd::String::npos);
+        const dstd::Vector<dstd::String> exits = exit_lines(done);
+        if (is_distributed) {
+            // MPI_Abort of one rank can end the other before its line.
+            REQUIRE_FALSE(exits.empty());
+            for (const dstd::String& line : exits) CHECK(line == "exit 1");
+        } else {
+            CHECK(exits == dstd::Vector<dstd::String>{"exit 0", "exit 1"});
+        }
+        CHECK(c.view.run_on_two_ranks(args) == 1);
     }
 
     // A plain file at the store path of the root breaks the merge of rank 0.

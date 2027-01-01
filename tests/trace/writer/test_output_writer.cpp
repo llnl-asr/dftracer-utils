@@ -24,7 +24,9 @@
 #include <dftracer/utils/trace/writer/output_writer.h>
 #include <dftracer/utils/trace/writer/sink_plan.h>
 #include <doctest/doctest.h>
+#include <file_faults.h>
 #include <memory/fresh_process.h>
+#include <small_files.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <task_result.h>
@@ -123,16 +125,18 @@ dstd::Result<OutputSummary> run(OutputOptions options,
     return std::move(*done);
 }
 
-coro::CoroTask<dstd::Result<OutputSummary>> write_then_create(
-    OutputOptions options, DataFrame frame, dstd::Path create_path) {
+// Runs `then` between the write and the close.
+template <class Then>
+coro::CoroTask<dstd::Result<OutputSummary>> write_then(OutputOptions options,
+                                                       DataFrame frame,
+                                                       Then then) {
     auto opening = OutputWriter::open(std::move(options));
     if (!opening) co_return opening.error();
     OutputWriter out = std::move(*opening);
     auto writing = out.write(frame);
     auto written = co_await std::move(writing);
     if (!written) co_return written.error();
-    auto created = dstd::fs::write_file(create_path, "mine");
-    if (!created) co_return created.error();
+    then();
     auto closing = out.close();
     co_return co_await std::move(closing);
 }
@@ -680,15 +684,167 @@ TEST_SUITE("trace.writer.output_writer") {
         CHECK_FALSE(has_name(env.dir().str(), ".out.old-1-1"));
     }
 
+    TEST_CASE("a close in a locked folder keeps the old output") {
+        // Root writes in a folder of any mode.
+        if (::geteuid() == 0) return;
+        for (const dstd::StringView name : {"t.pfw.gz", "t.pfw", "folder"}) {
+            CAPTURE(name);
+            TestEnvironment env(0);
+            const dstd::Path target = env.dir() / name;
+            OutputOptions o = records_to(target);
+            o.compress = name != "t.pfw";
+            REQUIRE(run(o, one(ints(0, 3))).has_value());
+            const auto before = file_texts(env.dir());
+            o.mode = OutputMode::Overwrite;
+            const auto lock = [&] {
+                REQUIRE(::chmod(env.dir().c_str(), 0555) == 0);
+            };
+            auto done = default_runtime().block_on(coro::named(
+                "write_then_lock", write_then(o, ints(0, 40), lock)));
+            default_runtime().wait_all();
+            REQUIRE(::chmod(env.dir().c_str(), 0755) == 0);
+            CHECK_FALSE(done.has_value());
+            for (const auto& [path, text] : before)
+                CHECK((read_text(path) == text));
+            const auto next = run(o, one(ints(0, 50)));
+            REQUIRE(next.has_value());
+            CHECK(rows_in(next->files) == 50);
+        }
+    }
+
+#if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("a last rename that fails keeps the old output") {
+        using dftu_utils_test::FileCall;
+        using dftu_utils_test::FileFault;
+        struct Case {
+            dstd::StringView name;
+            OutputMode mode;
+            // The renames of the close before the last one.
+            std::uint32_t skip;
+        };
+        for (const Case& c : {Case{"t.pfw.gz", OutputMode::Overwrite, 0},
+                              Case{"t.pfw.gz", OutputMode::Error, 0},
+                              Case{"folder", OutputMode::Overwrite, 1},
+                              Case{"folder", OutputMode::Error, 0}}) {
+            CAPTURE(c.name);
+            CAPTURE(static_cast<int>(c.mode));
+            TestEnvironment env(0);
+            OutputOptions o = records_to(env.dir() / c.name);
+            if (c.mode == OutputMode::Overwrite)
+                REQUIRE(run(o, one(ints(0, 3))).has_value());
+            const auto before = file_texts(env.dir());
+            o.mode = c.mode;
+            dstd::Optional<dftu_utils_test::PlannedFault> fault;
+            const auto plan = [&] {
+                fault.emplace(FileCall::Rename, FileFault::Failed, c.skip);
+            };
+            auto done = default_runtime().block_on(coro::named(
+                "write_then_plan", write_then(o, ints(0, 40), plan)));
+            default_runtime().wait_all();
+            REQUIRE(fault.has_value());
+            CHECK(fault->was_taken());
+            REQUIRE_FALSE(done.has_value());
+            CHECK(common::errorcode_of(done.error()) == common::ErrorCode::Io);
+            CHECK((file_texts(env.dir()) == before));
+            CHECK_FALSE(has_staging(env.dir()));
+            const auto next = run(o, one(ints(0, 50)));
+            REQUIRE(next.has_value());
+            CHECK(rows_in(next->files) == 50);
+        }
+    }
+#endif
+
+    TEST_CASE("a folder that takes the name of the file stays") {
+        TestEnvironment env(0);
+        const dstd::Path target = env.dir() / "t.pfw.gz";
+        OutputOptions o = records_to(target);
+        o.mode = OutputMode::Overwrite;
+        const auto take = [&] {
+            REQUIRE(dstd::fs::create_directories(target).has_value());
+            REQUIRE(dstd::fs::write_file(target / "keep", "mine").has_value());
+        };
+        auto done = default_runtime().block_on(
+            coro::named("write_then_take", write_then(o, ints(0, 3), take)));
+        default_runtime().wait_all();
+        CHECK_FALSE(done.has_value());
+        CHECK(read_text(target / "keep") == "mine");
+        CHECK(names_in(env.dir()).size() == 1);
+        REQUIRE(dstd::fs::remove_all(target).has_value());
+        const auto next = run(o, one(ints(0, 5)));
+        REQUIRE(next.has_value());
+        CHECK(rows_in(next->files) == 5);
+    }
+
+    TEST_CASE(
+        "a full disk is an error, keeps the old output and loses no row") {
+        constexpr std::int64_t ROWS = 3000;
+        const auto keys = group_keys(5);
+        struct Shape {
+            dstd::StringView name;
+            void (*set)(OutputOptions&);
+        };
+        const Shape shapes[] = {
+            {"gzip.pfw.gz", [](OutputOptions&) {}},
+            {"plain.pfw", [](OutputOptions& o) { o.compress = false; }},
+            {"small.pfw.gz", [](OutputOptions& o) { o.member_size = 2000; }},
+            {"indexed.pfw.gz", [](OutputOptions& o) { o.build_index = true; }},
+            {"parts", [](OutputOptions& o) { o.part_size = 1000; }},
+            {"keyed", [](OutputOptions& o) { o.partition_by.push_back("k"); }},
+            {"few_open",
+             [](OutputOptions& o) {
+                 o.partition_by.push_back("k");
+                 o.max_open_files = 2;
+             }},
+        };
+        for (const Shape& shape : shapes) {
+            CAPTURE(shape.name);
+            TestEnvironment env(0);
+            OutputOptions o = records_to(env.dir() / shape.name);
+            o.header_args_json = dstd::String(KEYED_HEADER_ARGS);
+            shape.set(o);
+            const auto old = run(o, one(keyed(keys, 10)));
+            REQUIRE(old.has_value());
+            o.mode = OutputMode::Overwrite;
+            int full_count = 0;
+            for (rlim_t room = 16;; room *= 4) {
+                CAPTURE(room);
+                REQUIRE(room < rlim_t{1} << 32);
+                const auto done = [&] {
+                    const SmallFiles guard(room);
+                    auto result = run(o, one(keyed(keys, ROWS)));
+                    // The tasks of a failed attempt end under its limit.
+                    default_runtime().wait_all();
+                    return result;
+                }();
+                CHECK_FALSE(has_staging(env.dir()));
+                if (done) {
+                    CHECK(rows_in(done->files) == ROWS);
+                    break;
+                }
+                CHECK(common::errorcode_of(done.error()) ==
+                      common::ErrorCode::Io);
+                CHECK(rows_in(old->files) == 10);
+                ++full_count;
+            }
+            CHECK(full_count > 2);
+            const auto next = run(o, one(keyed(keys, 30)));
+            REQUIRE(next.has_value());
+            CHECK(rows_in(next->files) == 30);
+        }
+    }
+
     TEST_CASE("mode error refuses a target created after open") {
         TestEnvironment env(0);
         for (const bool folder : {false, true}) {
             CAPTURE(folder);
             const dstd::Path target =
                 env.dir() / (folder ? "raced" : "raced.pfw.gz");
+            const auto create = [&] {
+                REQUIRE(dstd::fs::write_file(target, "mine").has_value());
+            };
             auto done = default_runtime().block_on(coro::named(
                 "write_then_create",
-                write_then_create(records_to(target), ints(0, 3), target)));
+                write_then(records_to(target), ints(0, 3), create)));
             CHECK_FALSE(done.has_value());
             CHECK(read_text(target) == "mine");
             for (const dstd::String& n : names_in(env.dir().str()))

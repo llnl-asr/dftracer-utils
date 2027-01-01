@@ -360,6 +360,22 @@ TEST_CASE("PaddedStripedWriter - every stripe ends in whole gzip members") {
 }
 
 TEST_CASE(
+    "PaddedStripedWriter - every byte of short and interrupted writes lands") {
+    const dstd::Path path = tmp_path("test_padded_short.json.gz");
+    dstd::String payload;
+    const auto member = exact_member("{\"short\":1}\n", 'x', 5000, payload);
+    const Write writes[] = {header(as_bv(member)), chunk(0, as_bv(member)),
+                            footer(as_bv(member))};
+    CHECK(run_writes([] { return make_padded_striped_writer(STRIPE); }, path,
+                     {.gzip = true, .scoped = true, .is_short = true}, writes,
+                     "padded_short") == 0);
+    CHECK(writer_test::ShortWrites::cut > 1000);
+    CHECK(writer_test::ShortWrites::interrupted > 1000);
+    CHECK((gunzip_all(path) == payload + payload + payload));
+    dstd::fs::remove(path).discard();
+}
+
+TEST_CASE(
     "PaddedStripedWriter - a task stopped after a write drops its writer "
     "cleanly and the chunk lands") {
     dstd::Path path = tmp_path("test_padded_stopped.json.gz");
@@ -444,3 +460,13 @@ TEST_CASE("PaddedStripedWriter - the first error stays") {
               "PaddedStripedWriter - a refusal behind a failed write", 60000)
               .ok());
 }
+
+#if DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("PaddedStripedWriter - a failed close is an error") {
+    dstd::String payload;
+    const auto member = exact_member("{\"close\":1}\n", 'x', 5000, payload);
+    const Write writes[] = {header(as_bv(member)), chunk(0, as_bv(member))};
+    writer_test::check_closes([] { return make_padded_striped_writer(STRIPE); },
+                              {.gzip = true, .scoped = true}, writes);
+}
+#endif

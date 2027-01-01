@@ -24,6 +24,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/shutdown.h>
@@ -42,9 +43,12 @@
 #include <dftracer/utils/trace/index/build/resolver.h>
 #include <dftracer/utils/trace/index/index.h>
 #include <dftracer/utils/trace/index/indexer.h>
+#include <poll.h>
 #include <sys/resource.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -86,6 +90,44 @@ inline void apply_log_level_arg(dstd::StringView name) {
     }
 }
 
+// The errno of the first write to standard output that failed. stdio itself
+// keeps only that one did.
+inline std::atomic<int> g_stdout_error{0};
+
+// The errno of a write to `stream` that failed now, or of the first one for
+// standard output. A failed std::printf leaves none, so the state of the file
+// then tells whether its reader left.
+inline int output_error(std::FILE* stream) {
+    int error = errno;
+    if (error == 0) {
+        struct pollfd file{::fileno(stream), POLLOUT, 0};
+        const bool has_left = ::poll(&file, 1, 0) > 0 &&
+                              (file.revents & (POLLERR | POLLHUP)) != 0;
+        error = has_left ? EPIPE : EIO;
+    }
+    int first = 0;
+    if (stream != stdout ||
+        g_stdout_error.compare_exchange_strong(first, error))
+        return error;
+    return first;
+}
+
+// Writes `text` to `stream` and gives 0, or the errno of a failure.
+inline int write_output(std::FILE* stream, dstd::StringView text) {
+    errno = 0;
+    if (std::fwrite(text.data(), 1, text.size(), stream) == text.size())
+        return 0;
+    return output_error(stream);
+}
+
+// Writes out what `stream` still holds and gives the errno of a write to it
+// that failed, now or before, or 0.
+inline int flush_output(std::FILE* stream) {
+    errno = 0;
+    if (std::fflush(stream) == 0 && std::ferror(stream) == 0) return 0;
+    return output_error(stream);
+}
+
 // Logs the error of a tool and gives its exit code. A thrown-origin error
 // prints its message alone, as the tools always did.
 inline int report_error(const dstd::Error& error) {
@@ -117,8 +159,7 @@ class ArgParse {
     dstd::Optional<int> parse(int argc, char** argv) {
         const ParseOutcome outcome = parser_.parse(argc, argv);
         if (outcome.exit_code) {
-            if (!outcome.out.empty())
-                std::fwrite(outcome.out.data(), 1, outcome.out.size(), stdout);
+            if (!outcome.out.empty()) write_output(stdout, outcome.out);
             if (!outcome.err.empty()) {
                 DFTRACER_UTILS_LOG_ERROR("Error: {}", outcome.err);
                 std::fprintf(stderr, "%s\n", parser_.help().c_str());
@@ -209,14 +250,25 @@ inline std::size_t open_file_budget() {
                             : 0;
 }
 
+// Ends a tool that returns `code` and wrote to standard output. When a part of
+// the output is lost, prints the reason and gives 1 for a `code` of 0. A reader
+// that closed its pipe wants no more, so that is no failure.
+inline int finish_stdout(int code) {
+    const int error = flush_output(stdout);
+    if (error == 0 || error == EPIPE) return code;
+    DFTRACER_UTILS_LOG_ERROR("Cannot write standard output: {}",
+                             dstd::internal::errno_text(error));
+    return code != 0 ? code : 1;
+}
+
 // Shared CLI main prologue: logger init, parser construction with the package
 // version, description, ArgParse (CliT) setup+parse (returns its exit code),
 // then `run(cli)`. `run` is a template param so it inlines with no type
 // erasure; it receives the parsed CliT and returns the process exit code, or a
 // dstd::Result<int> whose error is logged and exits with 1.
 template <class CliT, class RunFn>
-int cli_main(int argc, char** argv, dstd::String name, dstd::String description,
-             RunFn&& run) {
+int run_cli(int argc, char** argv, dstd::String name, dstd::String description,
+            RunFn&& run) {
     // Run the shutdown hooks at cli_main scope, while the runtime the store
     // writers wait on still runs.
     auto shutdown_guard =
@@ -258,6 +310,14 @@ int cli_main(int argc, char** argv, dstd::String name, dstd::String description,
         }
         return *outcome;
     }
+}
+
+template <class CliT, class RunFn>
+int cli_main(int argc, char** argv, dstd::String name, dstd::String description,
+             RunFn&& run) {
+    return finish_stdout(run_cli<CliT>(argc, argv, std::move(name),
+                                       std::move(description),
+                                       std::forward<RunFn>(run)));
 }
 
 enum class DirMode { DefaultDot, DefaultEmpty, Required };

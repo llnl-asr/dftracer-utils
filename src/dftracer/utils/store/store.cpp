@@ -431,15 +431,9 @@ dstd::Expected<std::uint64_t, dstd::Error> read_change_count(
 
 dstd::Expected<void, dstd::Error> write_change_count(const dstd::File& lock,
                                                      std::uint64_t count) {
-    auto written = lock.write_at(
+    return lock.write_all_at(
         0, dstd::ByteView(reinterpret_cast<const std::byte*>(&count),
                           sizeof(count)));
-    if (!written) return dstd::Unexpected<dstd::Error>(written.error());
-    if (*written != sizeof(count)) {
-        return dstd::Unexpected<dstd::Error>(dstd::Error(
-            dstd::Condition::Io, "store: a short write to the publish lock"));
-    }
-    return {};
 }
 
 /// Counts one more change in a held publish lock.

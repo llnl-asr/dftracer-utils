@@ -15,6 +15,7 @@
 #include <dftracer/utils/fileio/compress/gzip_member_reader.h>
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
 #include <dftracer/utils/fileio/gzip_line_writer.h>
+#include <dftracer/utils/memory/settings.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <fileio/gunzip.h>

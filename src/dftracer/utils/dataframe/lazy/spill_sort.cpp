@@ -727,9 +727,17 @@ class SortMergeCursor : public EndingCursor {
    protected:
     coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
         if (merger_) {
-            if (!fit_block())
-                co_return holder_.refused("merge a row",
-                                          holder_.promise().bytes());
+            if (final_input_.runs == 0) co_return dstd::Optional<Morsel>{};
+            if (holder_.should_stop()) co_return holder_.refused("merge a row");
+            if (fit_block()) {
+                grow_block();
+            } else {
+                auto waiting = wait_for_block();
+                const bool has_room = co_await std::move(waiting);
+                if (!has_room)
+                    co_return holder_.refused("merge a row",
+                                              holder_.promise().bytes());
+            }
             // Each pull stays within the rows the merge asked for.
             auto merging = merger_->next(std::min(max_rows, final_.rows));
             auto merged = co_await std::move(merging);
@@ -936,21 +944,23 @@ class SortMergeCursor : public EndingCursor {
             std::max(LEAST_BATCH_BYTES, holder_.bound() / PART_OF_BOUND));
     }
 
-    // Takes a morsel into the run in memory, in parts when it does not fit.
-    dstd::Result<void> add(dstd::Vector<Series> cols, std::int64_t rows,
-                           std::int64_t max_rows) {
+    // Takes a morsel into the run in memory, in parts when it does not fit. It
+    // keeps what is not taken yet while it waits for memory.
+    coro::CoroTask<dstd::Result<void>> add(dstd::Vector<Series> cols,
+                                           std::int64_t rows,
+                                           std::int64_t max_rows) {
         if (rows == 0) {
             // One of them gives the types of all that are like it.
             if (!run_.parts.empty() &&
                 spill::same_types(run_.parts.back(), cols))
-                return {};
+                co_return dstd::Result<void>{};
             for (Series& c : cols)
                 if (Series none = null_column_like(c, 0); none.valid())
                     c = std::move(none);
             run_.parts.push_back(std::move(cols));
-            return {};
+            co_return dstd::Result<void>{};
         }
-        if (auto known = check_keys(cols); !known) return known.error();
+        if (auto known = check_keys(cols); !known) co_return known.error();
         const std::uint64_t bytes = dstd::bits::add_sat<std::uint64_t>(
             spill::columns_bytes(cols), piece_bytes());
         const std::uint64_t widest = widest_row(cols);
@@ -972,15 +982,29 @@ class SortMergeCursor : public EndingCursor {
             Work work = &SortMergeCursor::run_work;
             Reply got = ask_for(one, rest, work);
             // The rows may still all fit in memory, with no write.
-            if (got.answer == Answer::Refused) {
-                work = &SortMergeCursor::sort_work;
+            if (got.answer == Answer::Refused || got.answer == Answer::Wait) {
+                const Reply with_write = got;
+                got = ask_for(one, rest, &SortMergeCursor::sort_work);
+                if (got.answer != Answer::Yes &&
+                    with_write.answer == Answer::Wait)
+                    got = with_write;
+                else
+                    work = &SortMergeCursor::sort_work;
+            }
+            if (got.answer == Answer::Wait) {
+                auto waiting =
+                    wait_for(least_of(one, work),
+                             least_of(one, &SortMergeCursor::sort_work));
+                const bool has_room = co_await std::move(waiting);
+                // The sort alone takes less, and others go on meanwhile.
+                if (!has_room) work = &SortMergeCursor::sort_work;
                 got = ask_for(one, rest, work);
             }
-            if (got.answer == Answer::Refused)
-                return holder_.refused("sort a row");
+            if (got.answer == Answer::Refused || got.answer == Answer::Wait)
+                co_return holder_.refused("sort a row");
             if (got.answer == Answer::Spill) {
                 auto spilled = spill_run(cols, bytes, max_rows);
-                if (!spilled) return spilled;
+                if (!spilled) co_return spilled;
                 others = 0;
                 has_spilled = true;
                 continue;
@@ -1003,7 +1027,7 @@ class SortMergeCursor : public EndingCursor {
             run_.bytes = std::min(run_.bytes, kept_bytes() + piece_bytes());
         cols.clear();
         holder_.hold({run_.bytes, run_.bytes, run_.work});
-        return {};
+        co_return dstd::Result<void>{};
     }
 
     // Keys that no type joins end the sort before their rows are joined, which
@@ -1042,10 +1066,23 @@ class SortMergeCursor : public EndingCursor {
 
     using Work = std::uint64_t (SortMergeCursor::*)(const RowBytes&) const;
 
+    std::uint64_t least_of(const RowBytes& one, Work work) const {
+        return lacking((this->*work)(run_.rows + one));
+    }
+
+    // Waits for memory that other queries hold. Whether it got `bytes`. If not,
+    // `least` can have room.
+    coro::CoroTask<bool> wait_for(std::uint64_t bytes, std::uint64_t least) {
+        auto waiting = holder_.wait(bytes, least);
+        const WaitEnd end = co_await std::move(waiting);
+        if (end == WaitEnd::Ending) co_await coro::stop_here();
+        co_return end == WaitEnd::Granted;
+    }
+
     // Asks for the work that `rest` more rows, and `one` of them at least, add.
     Reply ask_for(const RowBytes& one, const RowBytes& rest, Work work) {
         return holder_.ask(
-            lacking((this->*work)(run_.rows + one)),
+            least_of(one, work),
             lacking(std::max((this->*work)(run_.rows + rest), merge_room_)));
     }
 
@@ -1261,8 +1298,8 @@ class SortMergeCursor : public EndingCursor {
     }
 
     // Asks for a merge of `ids`, or of its first runs, `rows` rows at a time.
-    dstd::Result<MergePlan> plan_merge(dstd::Span<const int> ids,
-                                       std::int64_t rows) {
+    coro::CoroTask<dstd::Result<MergePlan>> plan_merge(
+        dstd::Span<const int> ids, std::int64_t rows) {
         using dstd::bits::add_sat;
         const bool can_be_last = ids.size() <= 2;
         const MergeInput all = input_of(ids);
@@ -1272,18 +1309,26 @@ class SortMergeCursor : public EndingCursor {
             merge_bytes(some, std::min(rows, few_rows()), !can_be_last);
         Reply got =
             holder_.ask(lacking(least), lacking(merge_bytes(all, rows, false)));
+        if (got.answer != Answer::Yes) {
+            const std::uint64_t one_row =
+                lacking(merge_bytes(some, 1, !can_be_last));
+            got = holder_.ask(one_row, lacking(least));
+            if (got.answer == Answer::Wait) {
+                auto waiting = wait_for(one_row, one_row);
+                const bool has_room = co_await std::move(waiting);
+                if (has_room) got = holder_.ask(one_row, lacking(least));
+            }
+        }
         if (got.answer != Answer::Yes)
-            got = holder_.ask(lacking(merge_bytes(some, 1, !can_be_last)),
-                              lacking(least));
-        if (got.answer != Answer::Yes) return holder_.refused("merge its runs");
+            co_return holder_.refused("merge its runs");
         run_.work += got.bytes;
         // A merge of all runs with small blocks costs less than another pass.
         const MergePlan last = largest_block(all, rows, false);
         if (can_be_last ||
             (add_sat(all.loaded, last.work) <= run_.work &&
              (last.rows == rows || last.work >= run_.work / BLOCK_PART)))
-            return last;
-        return plan_to_disk(ids, ids.size() - 1);
+            co_return last;
+        co_return plan_to_disk(ids, ids.size() - 1);
     }
 
     // The plan of `in` with the most rows, up to `rows`, that the promised work
@@ -1321,7 +1366,8 @@ class SortMergeCursor : public EndingCursor {
         return largest_block(some, batch_rows, true);
     }
 
-    // Gives back what the runs of the final merge that are at their end took.
+    // Gives back what the runs of the final merge that are at their end took,
+    // and all of it after the last one.
     void drop_read_runs() {
         MergeInput left;
         std::uint64_t read = 0;
@@ -1334,8 +1380,10 @@ class SortMergeCursor : public EndingCursor {
         if (left.loaded == final_input_.loaded && read == final_input_.read)
             return;
         final_input_ = left;
-        final_.work =
-            std::min(final_.work, block_plan(left, final_.rows, false).work);
+        final_.work = left.runs == 0
+                          ? 0
+                          : std::min(final_.work,
+                                     block_plan(left, final_.rows, false).work);
         holder_.hold({left.loaded, 0, final_.work});
     }
 
@@ -1345,11 +1393,52 @@ class SortMergeCursor : public EndingCursor {
     bool fit_block() {
         while (!memory::detail::make_cap_room(0)) {
             if (final_.rows == 1) return false;
-            final_ = block_plan(final_input_, final_.rows / 2, false);
-            merger_->set_block_bytes(final_.block_bytes);
-            holder_.hold({final_input_.loaded, 0, final_.work});
+            set_block(block_plan(final_input_, final_.rows / 2, false));
         }
         return true;
+    }
+
+    void set_block(MergePlan plan) {
+        final_ = plan;
+        merger_->set_block_bytes(final_.block_bytes);
+        holder_.hold({final_input_.loaded, 0, final_.work});
+    }
+
+    // A block that got smaller grows again while there is room to spare.
+    void grow_block() {
+        if (final_.rows >= full_rows_) return;
+        const MergePlan twice = block_plan(
+            final_input_, std::min(final_.rows * 2, full_rows_), false);
+        if (holder_.add_spare(lacking_of(twice))) set_block(twice);
+    }
+
+    // After fit_block() found no room: waits until other queries leave some for
+    // a small block, or else for one row. False when they do not.
+    coro::CoroTask<bool> wait_for_block() {
+        // The block has the promise for one row, but the limit is passed.
+        constexpr std::uint64_t ONE_ROW = 1;
+        const MergePlan few =
+            block_plan(final_input_, std::min(full_rows_, few_rows()), false);
+        std::uint64_t least = std::max(ONE_ROW, lacking_of(few));
+        Reply got = holder_.ask(least, least);
+        if (got.answer == Answer::Refused) {
+            least = ONE_ROW;
+            got = holder_.ask(least, least);
+        }
+        if (got.answer == Answer::Wait) {
+            auto waiting = wait_for(least, ONE_ROW);
+            const bool has_room = co_await std::move(waiting);
+            if (!has_room) least = ONE_ROW;
+            got = holder_.ask(least, least);
+        }
+        if (got.answer != Answer::Yes) co_return false;
+        set_block(least >= lacking_of(few) ? few : final_);
+        co_return true;
+    }
+
+    // What a block of `plan` takes beside the promise of the block now.
+    std::uint64_t lacking_of(const MergePlan& plan) const {
+        return plan.work > final_.work ? plan.work - final_.work : 0;
     }
 
     // The rows of a morsel that a merge writes.
@@ -1388,6 +1477,7 @@ class SortMergeCursor : public EndingCursor {
         SpilledRun run{w->file()};
         std::uint64_t total = 0;
         for (;;) {
+            if (holder_.should_stop()) co_return holder_.refused("merge a row");
             auto task = from.next(rows);
             auto m = co_await std::move(task).or_fail();
             if (!m) break;
@@ -1520,7 +1610,8 @@ class SortMergeCursor : public EndingCursor {
             auto task = in_->next(max_rows);
             auto m = co_await std::move(task).or_fail();
             if (!m) break;
-            auto added = add(std::move(m->columns), m->rows, max_rows);
+            auto adding = add(std::move(m->columns), m->rows, max_rows);
+            auto added = co_await std::move(adding);
             if (!added) co_return added.error();
         }
 
@@ -1557,7 +1648,8 @@ class SortMergeCursor : public EndingCursor {
             const std::size_t count = merged.size() + ids.size() - at;
             dstd::Vector<int> left(ids.begin() + at, ids.end());
             left.insert(left.end(), merged.begin(), merged.end());
-            auto plan = plan_merge(left, rows);
+            auto planning = plan_merge(left, rows);
+            auto plan = co_await std::move(planning);
             if (!plan) co_return plan.error();
             if (plan->runs == count) {
                 dstd::Vector<int> last = merged;
@@ -1598,6 +1690,7 @@ class SortMergeCursor : public EndingCursor {
         MergePlan plan, dstd::Vector<int> ids,
         dstd::Vector<dstd::UniquePtr<spill::Reader>> runs) {
         final_ = plan;
+        full_rows_ = plan.rows;
         final_input_ = input_of(ids);
         for (const int id : ids) final_runs_.push_back(input_of(id));
         auto opening =
@@ -1632,6 +1725,8 @@ class SortMergeCursor : public EndingCursor {
     MergeInput final_input_;
     dstd::Vector<MergeInput> final_runs_;
     MergePlan final_;
+    // The rows of its blocks while there is room.
+    std::int64_t full_rows_ = 0;
     dstd::UniquePtr<Cursor> in_;
     dstd::Vector<dstd::String> sch_;
     dstd::Vector<dstd::String> keys_;

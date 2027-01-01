@@ -69,7 +69,8 @@ if(DFTRACER_UTILS_TEST_PROBES)
                                      test_group_dynamic.cpp
                                      test_spill_full_disk.cpp
                                      test_spool_gather.cpp
-                                     test_eager_budget.cpp)
+                                     test_eager_budget.cpp
+                                     test_query_run.cpp)
 endif()
 
 foreach(test_file ${DATAFRAME_TEST_SOURCES})

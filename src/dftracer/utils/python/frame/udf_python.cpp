@@ -29,6 +29,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/plugins/host/plugins_internal.h>
 #include <dftracer/utils/python/core/errors.h>
 #include <dftracer/utils/python/core/gil.h>
@@ -99,6 +100,8 @@ struct Job {
     dftu_status status = DFTU_OK;
     dstd::String message;
     dftu_series* out = nullptr;
+    // A query that the function runs is a part of the one that calls it.
+    memory::detail::PoolTag pool = memory::detail::current_pool_tag();
 };
 
 const char* const SERIES_CAPSULE = "dftu.series";
@@ -372,6 +375,9 @@ class Lane {
             job->state = Job::State::Running;
             lock.unlock();
             {
+                const memory::detail::Scope scope(
+                    memory::detail::current_pool());
+                memory::detail::enter_pool(job->pool);
                 PyGILState_STATE gil = PyGILState_Ensure();
                 run_batch(*job);
                 PyGILState_Release(gil);

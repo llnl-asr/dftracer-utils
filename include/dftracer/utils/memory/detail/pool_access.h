@@ -38,7 +38,8 @@ struct PoolAccess {
                           AdmitMode mode) noexcept;
     /// Reserves @p bytes past the budget and past the limit of each pool, and
     /// takes room from the caches when the hard cap refuses them. The result is
-    /// empty when the cap still does.
+    /// empty when the cap still does: Pending when a release can end that,
+    /// OverCap for a request past the whole cap.
     static Reservation reserve_past_budget(Pool& p, std::size_t bytes) noexcept;
     /// Asks the holders that offer more than @p more_than for what @p refusal
     /// is short of. @p whole is the size that was refused. A request is void
@@ -51,6 +52,15 @@ struct PoolAccess {
     /// What the hard cap leaves free now, and in the mode Budget the budget of
     /// the process too, where counted files take room as in a try.
     static std::size_t free_room(AdmitMode mode) noexcept;
+    /// What must come back before @p bytes more fit the hard cap.
+    static std::size_t shortage(std::size_t bytes) noexcept;
+
+    /// The bytes reserved in @p p and the pools below it, with no rounding. It
+    /// takes no lock, so it is off by what changes meanwhile, and it reads the
+    /// whole pool table.
+    static std::size_t exact_bytes(const Pool& p) noexcept;
+    /// Whether @p p is @p above or a pool below it.
+    static bool is_within(const Pool& p, const Pool& above) noexcept;
 
     /// Counts @p bytes that are in memory at @p p, past any limit. A charge
     /// with bytes stays at the pool it has. Stops at MAX_RESERVED.

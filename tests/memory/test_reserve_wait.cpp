@@ -3,10 +3,14 @@
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
+#include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
+#include <memory/stopped_at.h>
+#include <runtime/cap_wait.h>
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <random>
 #include <thread>
 #include <vector>
@@ -41,10 +45,12 @@ void on_resume(void* context) noexcept {
 
 struct Waiter {
     Waiter(Pool& pool, std::size_t bytes, int id = 0,
-           std::vector<int>* log = nullptr) {
+           std::vector<int>* log = nullptr,
+           AdmitMode mode = AdmitMode::Budget) {
         wake.id = id;
         wake.log = log;
-        node = ReserveWait::create(pool, bytes, on_resume, &wake);
+        node =
+            ReserveWait::create(pool, bytes, on_resume, &wake, nullptr, mode);
         REQUIRE(node != nullptr);
     }
     Waiter(const Waiter&) = delete;
@@ -429,3 +435,121 @@ TEST_CASE("many threads reserve, wait, cancel and release") {
     CHECK(self.load() + resumed.load() + cancelled.load() == waits.load());
     CHECK(root().reserved() == 0);
 }
+
+namespace {
+
+/// A hard cap with room for 64 MiB, which the pool "h" holds.
+struct FullCap {
+    dftracer::utils::cap_wait::CapRoom room{64 * MIB};
+    PoolHandle h = root().child("h");
+    PoolHandle a = root().child("a");
+    Reservation held = PoolAccess::reserve(*h, 64 * MIB);
+};
+
+}  // namespace
+
+TEST_CASE("a request past the budget goes by one that the budget refuses") {
+    Crowded crowded(64 * MIB);
+    auto& [budget, h, a, held] = crowded;
+    Waiter first(*a, 16 * MIB);
+    CHECK(first.node->push() == Status::Pending);
+    Waiter past(*a, 16 * MIB, 0, nullptr, AdmitMode::PastBudget);
+    CHECK(past.node->push() == Status::Ok);
+    // No budget and no limit of a pool makes one too large.
+    PoolHandle limited =
+        root().child("limited", PoolKind::Scratch, Limits{4 * MIB});
+    Waiter large(*limited, 128 * MIB, 0, nullptr, AdmitMode::PastBudget);
+    CHECK(large.node->push() == Status::Ok);
+    CHECK(first.node->state() == WaitState::Waiting);
+}
+
+TEST_CASE("a request that the hard cap refuses holds up all behind it") {
+    FullCap full;
+    REQUIRE(full.held);
+    std::vector<int> log;
+    log.reserve(8);
+    Waiter head(*full.a, 40 * MIB, 1, &log, AdmitMode::PastBudget);
+    Waiter past(*full.a, 8 * MIB, 2, &log, AdmitMode::PastBudget);
+    Waiter within(*full.a, 8 * MIB, 3, &log);
+    CHECK(head.node->push() == Status::Pending);
+    CHECK(past.node->push() == Status::Pending);
+    CHECK(within.node->push() == Status::Pending);
+
+    Reservation rest;
+    PoolAccess::take_from(rest, full.held, 32 * MIB);
+    rest.release();
+    CHECK(log.empty());
+    full.held.release();
+    CHECK(log == std::vector<int>{1, 2, 3});
+}
+
+TEST_CASE("the hard cap holds up requests behind one that the budget refuses") {
+    FullCap full;
+    REQUIRE(full.held);
+    Config c = config();
+    c.budget = 64 * MIB;
+    configure(c);
+    Waiter over_budget(*full.a, 48 * MIB);
+    Waiter past(*full.a, 16 * MIB, 0, nullptr, AdmitMode::PastBudget);
+    CHECK(over_budget.node->push() == Status::Pending);
+    CHECK(past.node->push() == Status::Pending);
+    Reservation rest;
+    PoolAccess::take_from(rest, full.held, 24 * MIB);
+    rest.release();
+    CHECK(over_budget.node->state() == WaitState::Waiting);
+    CHECK(past.node->state() == WaitState::Granted);
+}
+
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("a charge for a cancelled request stays in hand until it is back") {
+    Crowded crowded(64 * MIB);
+    Waiter w(*crowded.a, 48 * MIB);
+    CHECK(w.node->push() == Status::Pending);
+    CHECK_FALSE(w.node->has_charge_in_hand());
+    {
+        memory_test::StoppedAt granting(CapProbe::WaitCharged,
+                                        [&] { crowded.held.release(); });
+        CHECK(w.node->cancel());
+        CHECK(w.node->has_charge_in_hand());
+        CHECK(root().reserved() == 48 * MIB);
+    }
+    CHECK_FALSE(w.node->has_charge_in_hand());
+    CHECK(w.wake.calls.load() == 0);
+    CHECK(root().reserved() == 0);
+}
+
+TEST_CASE("a pool that closes under a grant is not reused until it ends") {
+    Crowded crowded(64 * MIB);
+    PoolHandle pool = root().child("gone");
+    const std::uint16_t id = PoolAccess::id(*pool);
+    {
+        Waiter w(*pool, 48 * MIB);
+        CHECK(w.node->push() == Status::Pending);
+        memory_test::StoppedAt granting(CapProbe::WaitSeen,
+                                        [&] { crowded.held.release(); });
+        CHECK(w.node->cancel());
+        pool.close();
+        pool = root().child("next");
+        CHECK(PoolAccess::id(*pool) != id);
+    }
+    CHECK(root().reserved() == 0);
+    // A wait that is over holds nothing back.
+    const std::uint16_t next = PoolAccess::id(*pool);
+    {
+        Waiter w(*pool, MIB);
+    }
+    pool.close();
+    pool = root().child("last");
+    CHECK(PoolAccess::id(*pool) == next);
+}
+
+TEST_CASE("a granted request has no charge in hand") {
+    Crowded crowded(64 * MIB);
+    auto& [budget, h, a, held] = crowded;
+    Waiter w(*a, 48 * MIB);
+    CHECK(w.node->push() == Status::Pending);
+    held.release();
+    CHECK(w.node->state() == WaitState::Granted);
+    CHECK_FALSE(w.node->has_charge_in_hand());
+}
+#endif

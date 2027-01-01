@@ -21,8 +21,9 @@
 
 namespace cap_sweep {
 
-// A thread with no heap page yet needs one for the text.
-constexpr std::size_t LEAST_ROOM_FOR_TEXT = std::size_t{1} << 20;
+// A thread with no heap page yet needs one for the text, and other threads can
+// take the last ones first.
+constexpr std::size_t LEAST_ROOM_FOR_TEXT = std::size_t{2} << 20;
 
 struct Outcome {
     int written = 0;

@@ -325,15 +325,16 @@ TEST_SUITE("IndexBuildMemory") {
     }
 
     TEST_CASE("a file alone at a full cap ends with an error") {
-        // The task that waits for the build can hold the memory, so a wait
-        // could have no end.
+        // The task that waits for the build can hold the memory, so the wait
+        // has an end.
         Runtime rt(2);
         const memory::Reservation held =
             memory::detail::Manager::get().root().try_reserve(MIB);
         REQUIRE(held);
         cap_wait::Blocks blocks;
         blocks.add(64, MIB);
-        trace::index::build::FileAdmission admission(512 * MIB, 2, 0, 1);
+        trace::index::build::FileAdmission admission(
+            512 * MIB, 2, 0, 1, std::chrono::milliseconds(100));
         REQUIRE(trace::index::build::FileAdmission::estimate(MIB).total <
                 64 * MIB);
         std::atomic<int> admitted{0};
@@ -347,6 +348,24 @@ TEST_SUITE("IndexBuildMemory") {
             CHECK(admission.max_in_flight() == 0);
         }
         dftu_utils_test::ok(task.get());
+    }
+
+    TEST_CASE("a file alone waits for the room that others give back") {
+        Runtime rt(2);
+        trace::index::build::FileAdmission admission(512 * MIB, 2, 0, 1,
+                                                     std::chrono::seconds(60));
+        const cap_wait::CapRoom cap(64 * MIB);
+        memory::Reservation held =
+            memory::detail::PoolAccess::reserve_past_budget(
+                memory::detail::Manager::get().root(), 63 * MIB);
+        REQUIRE(held);
+        std::atomic<int> admitted{0};
+        auto task = rt.submit(admit_one(&admission, MIB, &admitted));
+        CHECK(cap_wait::until(memory::detail::cap_wait_parked));
+        CHECK(admitted.load() == 0);
+        held.release();
+        dftu_utils_test::ok(task.get());
+        CHECK(admitted.load() == 1);
     }
 
     TEST_CASE("a file alone takes the room of the caches at a full cap") {

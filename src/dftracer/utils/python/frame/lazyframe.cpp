@@ -1007,6 +1007,7 @@ dftracer::utils::coro::CoroTask<void> drain_stream(
         state,
     LazyFrame lf, std::int64_t batch_size) {
     dstd::Optional<dstd::Error> failed;
+    bool is_stopped = false;
     {
         // Python goes on as soon as `state` ends, so the plan and the data it
         // reads go before that.
@@ -1019,7 +1020,11 @@ dftracer::utils::coro::CoroTask<void> drain_stream(
                 if (settled.value) dstd::discard_unread(*settled.value);
                 break;
             }
-            if (settled.stopped) co_await dftracer::utils::coro::stop_here();
+            if (settled.stopped) {
+                is_stopped = true;
+                failed = dftracer::utils::coro::detail::stopped_error();
+                break;
+            }
             if (settled.error) {
                 failed = std::move(*settled.error);
                 break;
@@ -1041,6 +1046,7 @@ dftracer::utils::coro::CoroTask<void> drain_stream(
         state->fail(std::move(*failed));
     else
         state->complete();
+    if (is_stopped) co_await dftracer::utils::coro::stop_here();
 }
 
 PyObject* LazyFrame_stream(PyObject* self, PyObject* args, PyObject* kwds) {

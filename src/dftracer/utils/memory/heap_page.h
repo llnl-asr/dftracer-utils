@@ -119,6 +119,10 @@ std::size_t page_idle_backed() noexcept;
 /// and IDLE_BACKED_CAP, and the cached large runs at @p bytes, at most
 /// LARGE_IDLE_CAP. Thread-safe.
 void page_set_idle_cap(std::size_t bytes) noexcept;
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+/// The bound of the cached large runs now.
+std::size_t page_large_idle_cap() noexcept;
+#endif
 /// Push the calling thread's buffered remote frees to their pages.
 void page_flush_remote() noexcept;
 /// Heaps ever created. A heap is never unmapped and an exited thread's heap is

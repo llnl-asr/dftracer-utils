@@ -39,6 +39,15 @@ namespace dataframe {
 /// The rows of one batch of a DataFrame Arrow stream, and of a scan handed no
 /// batch size of its own.
 inline constexpr std::int64_t BATCH_SIZE = 65536;
+/// How long a query waits for memory that other queries hold: until one of them
+/// is chosen to stop, and again until that one gave its memory back.
+inline constexpr std::int64_t WAIT_PART_MS = 5000;
+/// What it waits longer than the query it chose, which can wait as well.
+inline constexpr std::int64_t WAIT_GRACE_MS = 1000;
+/// The last try at the end of a part, in which a late grant comes back.
+inline constexpr std::int64_t WAIT_RETRY_MS = 50;
+/// No wait of a query takes longer.
+inline constexpr std::int64_t WAIT_TOTAL_MS = 20000;
 }  // namespace dataframe
 
 namespace plugins {
@@ -218,6 +227,8 @@ inline constexpr std::uint64_t VIZ_RESULT_DEFAULT_STORE_BYTES =
 /// budget, in bytes held per byte of plaintext. Set from the manager's peak on
 /// traces of 1 to 30 MiB compressed.
 namespace file_admission {
+/// How long a file waits for the hard cap when no other file is in flight.
+inline constexpr std::int64_t CAP_WAIT_MS = 5000;
 /// The intern, folds, driver and queues of a file.
 inline constexpr std::uint64_t FIXED_BYTES = std::uint64_t{2} << 20;
 /// A piece holds its plaintext and its decoded events.

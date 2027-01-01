@@ -262,8 +262,8 @@ void check_runs_in_query_pool(const dstd::Function<void(LazyFrame)>& run) {
     std::int64_t seen = 0;
     auto source = dstd::make_shared<Hooked>(4, ROWS, [&](std::int64_t) {
         ++seen;
-        CHECK(memory::detail::current_pool().path() == "root/query");
-        CHECK(pools_named("root/query/sort").size() == 1);
+        CHECK(memory::detail::current_pool().path() == "root/query/plan");
+        CHECK(pools_named("root/query/plan/sort").size() == 1);
     });
     run(LazyFrame::scan(source).sort_by("k").memory_budget(LAZY_BUDGET));
     CHECK(seen == 4);
@@ -282,7 +282,7 @@ TEST_CASE("a request posted to a sort makes it spill at the next morsel") {
     auto source = dstd::make_shared<Hooked>(MORSELS, ROWS, [&](std::int64_t i) {
         if (i == ASK_AT) {
             const dstd::Vector<memory::detail::PoolStats> sorts =
-                pools_named("root/query");
+                pools_named("root/query/plan");
             REQUIRE(sorts.size() == 1);
             sort_pool = sorts.front().id;
             before = sorts.front().reserved;
@@ -312,7 +312,7 @@ TEST_CASE("a request posted to a group by makes it spill at the next morsel") {
     auto source = dstd::make_shared<Hooked>(MORSELS, ROWS, [&](std::int64_t i) {
         if (i == ASK_AT) {
             const dstd::Vector<memory::detail::PoolStats> groups =
-                pools_named("query/group_by");
+                pools_named("plan/group_by");
             REQUIRE(groups.size() == 1);
             group_pool = groups.front().id;
             before = groups.front().reserved;
@@ -350,7 +350,7 @@ TEST_CASE(
     auto source = dstd::make_shared<Hooked>(MORSELS, ROWS, [&](std::int64_t i) {
         if (i == ASK_AT) {
             const dstd::Vector<memory::detail::PoolStats> sorts =
-                pools_named("root/query");
+                pools_named("root/query/plan");
             REQUIRE(sorts.size() == 1);
             first_pool = sorts.front().id;
             before = sorts.front().reserved;
@@ -423,10 +423,10 @@ TEST_CASE("a run's pools close and its live bytes return to zero") {
     auto source = dstd::make_shared<Hooked>(16, 4096, [&](std::int64_t i) {
         if (i != 8) return;
         const dstd::Vector<memory::detail::PoolStats> runs =
-            pools_named("root/query");
+            pools_named("root/query/plan");
         REQUIRE(runs.size() == 1);
         run_live = runs.front().live;
-        scratch = pools_named("root/query/sort").size();
+        scratch = pools_named("root/query/plan/sort").size();
     });
     {
         const DataFrame got = dftu_utils_test::ok(
@@ -449,7 +449,7 @@ TEST_CASE(
 
     SUBCASE("topk hands its best rows to a sort") {
         const Asked r = run_asked(
-            [](LazyFrame lf) { return lf.topk("k", KEYS / 2); }, "query/topk");
+            [](LazyFrame lf) { return lf.topk("k", KEYS / 2); }, "plan/topk");
         CHECK(r.before > 0);
         CHECK(r.status == memory::Status::Pending);
         CHECK(r.after == 0);
@@ -458,7 +458,7 @@ TEST_CASE(
     SUBCASE("is_duplicated") {
         const Asked r = run_asked(
             [](LazyFrame lf) { return lf.select({"k"}).is_duplicated(); },
-            "query/is_duplicated");
+            "plan/is_duplicated");
         CHECK(r.before > 0);
         CHECK(r.status == memory::Status::Pending);
         CHECK(r.after == 0);
@@ -467,7 +467,7 @@ TEST_CASE(
     SUBCASE("pivot") {
         const Asked r = run_asked(
             [](LazyFrame lf) { return lf.pivot("k", "p", "v", "sum"); },
-            "query/pivot");
+            "plan/pivot");
         CHECK(r.before > 0);
         CHECK(r.status == memory::Status::Pending);
         CHECK(r.after == 0);
@@ -483,7 +483,7 @@ TEST_CASE(
                                           4, ROWS, nullptr, false)),
                                       1);
             },
-            "query/compare_agg");
+            "plan/compare_agg");
         CHECK(r.before > 0);
         CHECK(r.status == memory::Status::Pending);
         CHECK(r.after == 0);
@@ -504,7 +504,7 @@ TEST_CASE(
         CHECK(rows_of(r.asked, false) == rows_of(r.plain, false));
     }
     SUBCASE("window keeps its result; its chunk cannot leave memory") {
-        const Asked r = run_asked(window_lag, "query/window");
+        const Asked r = run_asked(window_lag, "plan/window");
         CHECK(r.status == memory::Status::Pending);
         CHECK(rows_of(r.asked, false) == rows_of(r.plain, false));
     }
@@ -549,7 +549,7 @@ TEST_CASE("a request posted to a join's build side turns it to grace") {
     left.columns.push_back(Series::flat_i64(w.data(), n));
     const Asked r = run_asked(
         [&](LazyFrame right) { return left.lazy().join(right, {"k"}); },
-        "query/join");
+        "plan/join");
     check_gave_back(r);
 }
 
@@ -569,7 +569,7 @@ TEST_CASE("a request makes a join on disk write the rows that wait") {
     Budget budget(BUDGET);
     const LazyFrame right = large_right();
     const Asked r = run_asked(
-        [&](LazyFrame left) { return left.join(right, {"k"}); }, "query/join");
+        [&](LazyFrame left) { return left.join(right, {"k"}); }, "plan/join");
     check_gave_back(r);
 }
 
@@ -585,7 +585,7 @@ TEST_CASE("a join on disk reserves only the rows that wait") {
             LEFTS, LEFT_ROWS, std::initializer_list<dstd::StringView>{"k", "l"},
             [](std::int64_t c, std::int64_t row) { return c == 0 ? 0 : row; },
             [&](std::int64_t) {
-                const auto pools = pools_named("query/join");
+                const auto pools = pools_named("plan/join");
                 REQUIRE(pools.size() == 1);
                 reserved.push_back(pools.front().reserved);
             }));
@@ -760,9 +760,9 @@ TEST_CASE("unique keeps its table in its own pool") {
         LazyFrame::scan(dstd::make_shared<Hooked>(MORSELS, ROWS, nullptr))
             .unique({"k"})
             .memory_budget(LAZY_BUDGET);
-    CHECK(dftu_utils_test::ok(held_while_streaming(lf, "query/unique").get())
+    CHECK(dftu_utils_test::ok(held_while_streaming(lf, "plan/unique").get())
               .live > 0);
-    CHECK(pools_named("query/unique").empty());
+    CHECK(pools_named("plan/unique").empty());
     CHECK_FALSE(memory::detail::Manager::get().leaked());
 }
 
@@ -778,9 +778,9 @@ TEST_CASE("is_duplicated reserves its counts on its pool while it emits") {
     const std::size_t entries =
         keys.size() * sizeof(dstd::Pair<dstd::String, std::int64_t>);
     CHECK(dftu_utils_test::ok(
-              held_while_streaming(lf, "query/is_duplicated").get())
+              held_while_streaming(lf, "plan/is_duplicated").get())
               .reserved >= entries);
-    CHECK(pools_named("query/is_duplicated").empty());
+    CHECK(pools_named("plan/is_duplicated").empty());
     CHECK_FALSE(memory::detail::Manager::get().leaked());
 }
 
@@ -908,7 +908,7 @@ TEST_CASE("a join whose build side fits the budget does not turn to grace") {
         dstd::make_shared<Hooked>(SIDE_MORSELS, SIDE_ROWS, [&](std::int64_t i) {
             if (i != SIDE_MORSELS - 1) return;
             const dstd::Vector<memory::detail::PoolStats> joins =
-                pools_named("query/join");
+                pools_named("plan/join");
             REQUIRE(joins.size() == 1);
             reserved = joins.front().reserved;
         });
@@ -1113,7 +1113,7 @@ TEST_CASE("the rows a refused unique spools stay bounded or are counted") {
             live_max = std::max(live_max, live);
             if (i != MORSELS - 1) return;
             const dstd::Vector<memory::detail::PoolStats> pools =
-                pools_named("query/unique");
+                pools_named("plan/unique");
             REQUIRE(pools.size() == 1);
             reserved = pools.front().reserved;
         });
@@ -1315,17 +1315,18 @@ TEST_CASE("a step that gives out its rows does not offer them") {
             dstd::make_shared<Hooked>(MORSELS, 4 * ROWS, nullptr, typed));
     };
     const dstd::Pair<Plan, dstd::String> cases[] = {
-        {[](LazyFrame lf) { return lf.sort_by("k"); }, "root/query"},
+        {[](LazyFrame lf) { return lf.sort_by("k"); }, "root/query/plan"},
         {[](LazyFrame lf) {
              return lf.group_by("v", {GroupAgg{Agg::Sum, "k", "s"}});
          },
-         "query/group_by"},
-        {[&](LazyFrame lf) { return lf.join(scanned(), {"v"}); }, "query/join"},
-        {[](LazyFrame lf) { return lf.pivot("k", "p", "v"); }, "root/query"},
+         "plan/group_by"},
+        {[&](LazyFrame lf) { return lf.join(scanned(), {"v"}); }, "plan/join"},
+        {[](LazyFrame lf) { return lf.pivot("k", "p", "v"); },
+         "root/query/plan"},
         {[&](LazyFrame lf) { return lf.compare_agg(scanned(false), 1); },
-         "query/compare_agg"},
-        {window_variance, "query/window"},
-        {window_extremes, "query/window"},
+         "plan/compare_agg"},
+        {window_variance, "plan/window"},
+        {window_extremes, "plan/window"},
         // Every right row is active at the one point, the last of them too.
         {[](LazyFrame lf) {
              const std::int64_t at = std::int64_t{1} << 30;
@@ -1335,7 +1336,7 @@ TEST_CASE("a step that gives out its rows does not offer them") {
              return points.lazy().interval(
                  lf.with_column("hi", col(1) + lit(at)), "at", "v", "hi", {});
          },
-         "query/interval"}};
+         "plan/interval"}};
     for (const auto& [plan, tail] : cases) {
         CAPTURE(tail);
         const AfterFirst r = dftu_utils_test::ok(
@@ -1351,8 +1352,8 @@ TEST_CASE("unique and head_by do not offer the rows they read back") {
     constexpr std::int64_t MANY = 4 * MORSELS;
     Budget budget(64 * MIB);
     const dstd::Pair<Plan, dstd::String> cases[] = {
-        {[](LazyFrame lf) { return lf.unique({"v"}); }, "query/unique"},
-        {[](LazyFrame lf) { return lf.head_by({"v"}, 1); }, "query/head_by"}};
+        {[](LazyFrame lf) { return lf.unique({"v"}); }, "plan/unique"},
+        {[](LazyFrame lf) { return lf.head_by({"v"}, 1); }, "plan/head_by"}};
     for (const auto& [plan, tail] : cases) {
         CAPTURE(tail);
         bool all_read = false;
@@ -1528,12 +1529,12 @@ TEST_CASE("a stream kept after its end holds nothing of its plan") {
     const auto source = dstd::make_shared<Hooked>(MORSELS, ROWS, nullptr);
     for (const auto& [plan, tail] :
          {dstd::Pair<Plan, dstd::String>{
-              [](LazyFrame lf) { return lf.sort_by("k"); }, "query/sort"},
+              [](LazyFrame lf) { return lf.sort_by("k"); }, "plan/sort"},
           dstd::Pair<Plan, dstd::String>{
-              [](LazyFrame lf) { return lf.topk("k", 8); }, "query/topk"},
+              [](LazyFrame lf) { return lf.topk("k", 8); }, "plan/topk"},
           dstd::Pair<Plan, dstd::String>{
               [](LazyFrame lf) { return lf.select({"k"}).is_duplicated(); },
-              "query/is_duplicated"}}) {
+              "plan/is_duplicated"}}) {
         CAPTURE(tail);
         const Ended ended = dftu_utils_test::ok(
             open_at_end(
@@ -1569,7 +1570,7 @@ TEST_CASE("a window gives back the partitions it gave out") {
     const dstd::Vector<std::size_t> reserved = dftu_utils_test::ok(
         reserved_at_frames(window_extremes(LazyFrame::scan(source))
                                .memory_budget(WINDOW_BUDGET),
-                           "query/window")
+                           "plan/window")
             .get());
     // The last output holds one partition.
     CHECK(falls(reserved, 2 * MIB, 3 * MIB / 2));
@@ -1581,7 +1582,7 @@ TEST_CASE("is_duplicated gives its counts back when they pass its share") {
         dstd::make_shared<Hooked>(MORSELS, ROWS, [&](std::int64_t) {
             std::size_t sum = 0;
             for (const memory::detail::PoolStats& p :
-                 pools_named("query/is_duplicated"))
+                 pools_named("plan/is_duplicated"))
                 sum += p.reserved;
             reserved.push_back(sum);
         });
@@ -1615,7 +1616,7 @@ TEST_CASE("a spilled group by gives a part back before the next one") {
         reserved_at_frames(df.lazy()
                                .group_by("k", {GroupAgg{Agg::First, "t", "t"}})
                                .memory_budget(8 * MIB),
-                           "query/group_by")
+                           "plan/group_by")
             .get());
     CHECK(falls(reserved, LONG, LONG / 2));
 }
@@ -1992,7 +1993,7 @@ TEST_CASE("a group built on first pull charges the query under a hard cap") {
     Budget budget(capped);
     bool charged = false;
     const auto source = dstd::make_shared<Hooked>(8, ROWS, [&](std::int64_t) {
-        const auto runs = pools_named("root/query");
+        const auto runs = pools_named("root/query/plan");
         CHECK(runs.size() == 1);
         if (runs.size() != 1) return;
         charged |= runs.front().reserved > 0;

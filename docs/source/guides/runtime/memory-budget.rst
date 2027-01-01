@@ -485,6 +485,17 @@ DuckDB, Velox and Trino treat their memory limits the same way.
 
 To hold the whole process under a hard limit, run it in a job or a cgroup with that limit, and set the budget well below it, for example at three quarters of the limit.
 
+Two queries that need the last memory
+-------------------------------------
+
+A sort that finds no room under ``DFTRACER_UTILS_MEM_HARD_LIMIT`` and has nothing to spill waits about 5 seconds for the memory that other queries hold.
+When none comes back, the query that holds the most is stopped, and the others go on.
+The stopped query ends with ``MemoryError`` in Python and ``OutOfMemory`` in C++.
+The message says ``stopped to free N bytes for another query``, or ``no memory for N bytes`` when the sort that waits holds the most itself.
+A sort that holds less than 1 MiB stops no other query and gets the error itself.
+A stream that you do not read cannot stop, so the sort that waits for it gets the error, after 20 seconds at most.
+No other dataframe operation waits for the memory of other queries.
+
 See also
 --------
 

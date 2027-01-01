@@ -236,6 +236,8 @@ class Pool {
     std::atomic<PoolKind> kind_{PoolKind::Scratch};
     std::uint8_t name_size_ = 0;
     char name_[NAME_CAPACITY] = {};
+    // The ReserveWaits that name it. A grant can charge one that was cancelled.
+    std::atomic<std::uint32_t> waits_{0};
 };
 
 /**

@@ -198,6 +198,7 @@ Reply Holder::order_spill(std::uint64_t least) noexcept {
 }
 
 Reply Holder::ask(std::uint64_t least, std::uint64_t want) noexcept {
+    if (should_stop()) return {Answer::Refused, 0};
     want = std::max(want, least);
     const std::uint64_t bound = this->bound();
     const std::uint64_t floor = floor_of(bound);
@@ -218,6 +219,7 @@ Reply Holder::ask(std::uint64_t least, std::uint64_t want) noexcept {
         return order_spill(least);
     }
     bool can_ask = true;
+    bool is_transient = false;
     for (const bool has_trimmed : {false, true}) {
         const std::uint64_t most = share_of_free();
         Refusal no = grow_within(least, want, step(bound), most);
@@ -253,6 +255,7 @@ Reply Holder::ask(std::uint64_t least, std::uint64_t want) noexcept {
                 size = std::max(least, size / 2);
             }
         }
+        is_transient = no.admit.transient;
         if (has_trimmed) {
             const std::uint64_t whole =
                 want <= memory::detail::reservation_cap() ? want : least;
@@ -263,7 +266,28 @@ Reply Holder::ask(std::uint64_t least, std::uint64_t want) noexcept {
         }
     }
     last_least_ = least;
-    return has_spill() ? order_spill(least) : Reply{Answer::Refused, 0};
+    if (has_spill()) return order_spill(least);
+    const bool can_wait =
+        is_transient && query_ &&
+        query_->others_hold(PoolAccess::shortage(left(least, credit())));
+    return {can_wait ? Answer::Wait : Answer::Refused, 0};
+}
+
+bool Holder::add_spare(std::uint64_t bytes) noexcept {
+    const std::uint64_t more = left(bytes, credit());
+    if (PoolAccess::free_room(AdmitMode::Budget) / 2 < more ||
+        try_add(more, false).admit.status != memory::Status::Ok)
+        return false;
+    grant(bytes);
+    return true;
+}
+
+coro::CoroTask<WaitEnd> Holder::wait(std::uint64_t bytes, std::uint64_t least,
+                                     WaitTimes times) {
+    if (!query_) co_return WaitEnd::Refused;
+    auto waiting = query_->wait(run_, promise_, left(bytes, credit()),
+                                left(least, credit()), times);
+    co_return co_await std::move(waiting);
 }
 
 void Holder::hold(Room now) noexcept {
@@ -301,6 +325,7 @@ dstd::Error Holder::refused(dstd::StringView what) const {
 }
 
 dstd::Error Holder::refused(dstd::StringView what, std::uint64_t bytes) const {
+    if (query_ && query_->is_stopped()) return query_->stop_error(name_);
     return dstd::Error::from_format<"{}: no memory for {} bytes to {}">(
         dstd::Condition::OutOfMemory, name_, bytes, what);
 }

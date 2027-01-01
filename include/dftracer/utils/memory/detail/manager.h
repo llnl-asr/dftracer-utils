@@ -46,14 +46,23 @@ enum class WaitState : std::uint8_t {
     Refused,
 };
 
+/// The bounds a reservation meets.
+enum class AdmitMode : std::uint8_t {
+    Budget,
+    /// The hard cap alone refuses. Pools and the root take any size.
+    PastBudget,
+};
+
 /**
  * @brief A request for bytes in a pool that waits for a release to free room.
  *
  * Granted in push order, charging the bytes to the pool and checking them
  * against the hard cap before the node turns Granted. A node the cap refuses
- * turns Refused and is resumed as a granted one is.
- * Reference counted: create() and push() each add one, other holders call
- * retain(), the last drop() frees it. The pool must stay open until then.
+ * turns Refused and is resumed as a granted one is. One of
+ * AdmitMode::PastBudget does not stand behind a request that only a budget or a
+ * pool refuses. Reference counted: create() and push() each add one, other
+ * holders call retain(), the last drop() frees it. The pool must stay open
+ * while the node is Waiting. A closed one is not reused before the last drop().
  */
 class ReserveWait {
    public:
@@ -66,8 +75,8 @@ class ReserveWait {
     /// else OverBudget). The node is charged to the general pool, so it may
     /// outlive @p pool.
     static ReserveWait* create(Pool& pool, std::size_t bytes, Resume resume,
-                               void* context,
-                               Status* refusal = nullptr) noexcept;
+                               void* context, Status* refusal = nullptr,
+                               AdmitMode mode = AdmitMode::Budget) noexcept;
 
     ReserveWait(const ReserveWait&) = delete;
     ReserveWait& operator=(const ReserveWait&) = delete;
@@ -93,6 +102,12 @@ class ReserveWait {
     }
     std::size_t bytes() const noexcept { return bytes_; }
 
+    /// Whether a grant pass may hold a charge for the node. After a cancel()
+    /// that returned true, false says that no charge of it is left.
+    bool has_charge_in_hand() const noexcept {
+        return in_hand_.load(std::memory_order_seq_cst);
+    }
+
     /// The granted bytes as a Reservation, once. Empty when the node is not
     /// Granted or the bytes were taken; its status is the refusal when the node
     /// is Refused.
@@ -100,9 +115,13 @@ class ReserveWait {
 
    private:
     friend struct ManagerAccess;
-    ReserveWait(Pool& pool, std::size_t bytes, Resume resume,
-                void* context) noexcept
-        : bytes_(bytes), pool_(&pool), resume_(resume), context_(context) {}
+    ReserveWait(Pool& pool, std::size_t bytes, Resume resume, void* context,
+                AdmitMode mode) noexcept
+        : bytes_(bytes),
+          pool_(&pool),
+          resume_(resume),
+          context_(context),
+          mode_(mode) {}
     ~ReserveWait() = default;
 
     std::uint64_t arrival_ = 0;
@@ -118,13 +137,10 @@ class ReserveWait {
     bool taken_ = false;
     // Written before the node turns Refused.
     Status refusal_ = Status::OverCap;
-};
-
-/// The bounds a reservation meets.
-enum class AdmitMode : std::uint8_t {
-    Budget,
-    /// The hard cap alone refuses. Pools and the root take any size.
-    PastBudget,
+    AdmitMode mode_;
+    // Set by the grant pass from before it reads the state until the charge it
+    // tried is the waiter's or is given back.
+    std::atomic<bool> in_hand_{false};
 };
 
 /// The verdict on one try of a reservation.

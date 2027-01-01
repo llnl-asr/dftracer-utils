@@ -4,6 +4,9 @@
 
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/spill_dir_internal.h>
+#include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/dataframe/internal/query_run.h>
+#include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/memory/detail/manager.h>
@@ -22,6 +25,9 @@ enum class Answer : std::uint8_t {
     Spill,
     /// Neither memory nor a spill can help: end with @ref Holder::refused.
     Refused,
+    /// Other queries hold the memory: await @ref Holder::wait with the same
+    /// least size, then ask again. Who cannot wait takes it as Refused.
+    Wait,
 };
 
 struct Reply {
@@ -34,9 +40,9 @@ struct Reply {
  * @brief The one place where a stateful operation asks for memory.
  *
  * Data in memory counts as held, work that is still to come as a promise, both
- * in the pool of the query that was current at construction. ask() never waits
- * and may pass the budget by a little when that is the only way to go on. The
- * hard limit is never passed. For one thread at a time.
+ * in the pool of the query that was current at construction. ask() never waits,
+ * as only wait() does, and may pass the budget by a little when that is the
+ * only way to go on. The hard limit is never passed. For one thread at a time.
  */
 class Holder final : public memory::detail::Reclaimer {
    public:
@@ -65,6 +71,23 @@ class Holder final : public memory::detail::Reclaimer {
     /// already promised. What it grants counts as work until the next hold().
     Reply ask(std::uint64_t least, std::uint64_t want) noexcept;
 
+    /// Adds `bytes` of work when the budgets of the operation and of the query
+    /// have them free, and the process twice as much. It asks no other holder.
+    bool add_spare(std::uint64_t bytes) noexcept;
+
+    /// After Answer::Wait, waits until the hard limit has room for `bytes`, or
+    /// for its end. Granted: the next ask() for it says Yes when no hold() came
+    /// between. Refused: ask for `least`, which can have room, or end with
+    /// @ref refused. Stopped: end with it. Ending: end the task with
+    /// coro::stop_here().
+    coro::CoroTask<WaitEnd> wait(std::uint64_t bytes, std::uint64_t least,
+                                 WaitTimes times = wait_times());
+
+    /// Whether the query must end: then end with @ref refused.
+    bool should_stop() const noexcept {
+        return query_ && query_->should_stop();
+    }
+
     /// Call it after each step. Data that is new takes the promise of the work
     /// that made it, and what neither needs goes back.
     void hold(Room now) noexcept;
@@ -83,7 +106,8 @@ class Holder final : public memory::detail::Reclaimer {
     }
     /// The smallest of the limits that ask() keeps to.
     std::uint64_t bound() const noexcept;
-    /// The OutOfMemory error after Answer::Refused.
+    /// The OutOfMemory error after Answer::Refused, which names the reason when
+    /// the query was stopped.
     dstd::Error refused(dstd::StringView what) const;
     /// The same for `bytes` that a step past ask() found no room for.
     dstd::Error refused(dstd::StringView what, std::uint64_t bytes) const;
@@ -133,6 +157,9 @@ class Holder final : public memory::detail::Reclaimer {
     void warn(std::uint64_t bytes) noexcept;
 
     memory::Pool& run_ = memory::detail::current_pool();
+    // The call of the user that the operation is a part of. Null in a pool of
+    // no such call: then it never waits.
+    dstd::SharedPtr<QueryRun> query_ = QueryRun::find(run_);
     // Names the operation in the statistics. The charges go to run_, as each
     // pool rounds its own up.
     memory::PoolHandle pool_;

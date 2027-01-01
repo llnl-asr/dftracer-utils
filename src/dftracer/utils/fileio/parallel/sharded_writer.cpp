@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/logging.h>
+#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -10,10 +11,9 @@
 #include <dftracer/utils/fileio/parallel/parallel_writer.h>
 #include <dftracer/utils/fileio/parallel/write_fully.h>
 #include <dftracer/utils/runtime/io/io.h>
-#include <fcntl.h>
-#include <unistd.h>
 
 #include <cerrno>
+#include <utility>
 
 namespace dftracer::utils::fileio::parallel {
 
@@ -28,35 +28,38 @@ class ShardedWriter final : public ParallelWriter {
         const dstd::String ext = gzip_extension ? ".gz" : "";
         shard_paths_.resize(worker_count);
         output_files_.clear();
-        shard_fds_.assign(worker_count, -1);
+        shard_files_.clear();
+        shard_files_.resize(worker_count);
         shard_offsets_.assign(worker_count, 0);
         per_worker_last_.assign(worker_count, dstd::nullopt);
         for (std::size_t i = 0; i < worker_count; ++i) {
             shard_paths_[i] = dstd::Path(
                 dstd::fmt<"{}.shard_{}{}">(base_path_.str(), i, ext));
-            ssize_t fd = co_await ::dftracer::utils::runtime::io::open(
-                shard_paths_[i], O_WRONLY | O_CREAT | O_TRUNC, 0644);
-            if (fd < 0) {
+            auto opening = ::dftracer::utils::runtime::io::open(
+                shard_paths_[i], {.access = dstd::Access::Write,
+                                  .creation = dstd::Creation::AlwaysNew});
+            auto opened = co_await opening;
+            if (!opened) {
                 failed_ = i;
                 DFTRACER_UTILS_LOG_ERROR("Failed to open shard: {}",
                                          shard_paths_[i].str());
-                co_return static_cast<int>(fd);
+                co_return -opened.error();
             }
-            shard_fds_[i] = static_cast<int>(fd);
-            output_files_.push_back(
-                make_output_file(shard_paths_[i], shard_fds_[i]));
+            shard_files_[i] = std::move(*opened);
+            output_files_.push_back(make_output_file(
+                shard_paths_[i], shard_files_[i].native_handle()));
         }
         co_return 0;
     }
 
     coro::CoroTask<int> write_header(dstd::ByteView data) override {
-        if (shard_fds_.empty()) co_return -EINVAL;
+        if (shard_files_.empty()) co_return -EINVAL;
         co_return co_await append(0, data);
     }
 
     coro::CoroTask<int> write_chunk(std::size_t worker_idx,
                                     dstd::ByteView data) override {
-        if (worker_idx >= shard_fds_.size()) co_return -EINVAL;
+        if (worker_idx >= shard_files_.size()) co_return -EINVAL;
         const auto base = shard_offsets_[worker_idx];
         const int rc = co_await append(worker_idx, data);
         if (rc != 0) co_return rc;
@@ -65,21 +68,19 @@ class ShardedWriter final : public ParallelWriter {
     }
 
     coro::CoroTask<int> write_footer(dstd::ByteView data) override {
-        if (shard_fds_.empty()) co_return -EINVAL;
-        co_return co_await append(shard_fds_.size() - 1, data);
+        if (shard_files_.empty()) co_return -EINVAL;
+        co_return co_await append(shard_files_.size() - 1, data);
     }
 
     coro::CoroTask<int> close() override {
         int status = 0;
-        for (std::size_t i = 0; i < shard_fds_.size(); ++i) {
-            auto& fd = shard_fds_[i];
-            if (fd < 0) continue;
-            auto rc = co_await ::dftracer::utils::runtime::io::close(fd);
+        for (std::size_t i = 0; i < shard_files_.size(); ++i) {
+            const int rc = co_await ::dftracer::utils::runtime::io::close_file(
+                shard_files_[i]);
             if (rc < 0 && status == 0) {
-                status = static_cast<int>(rc);
+                status = rc;
                 failed_ = i;
             }
-            fd = -1;
         }
         co_return status;
     }
@@ -113,7 +114,8 @@ class ShardedWriter final : public ParallelWriter {
 
    private:
     coro::CoroTask<int> append(std::size_t shard, dstd::ByteView data) {
-        const int rc = co_await write_fully(shard_fds_[shard], data);
+        const int rc =
+            co_await write_fully(shard_files_[shard].native_handle(), data);
         if (rc != 0) {
             DFTRACER_UTILS_LOG_ERROR("write failed on {}",
                                      shard_paths_[shard].str());
@@ -127,7 +129,7 @@ class ShardedWriter final : public ParallelWriter {
     dstd::Path base_path_;
     dstd::Vector<dstd::Path> shard_paths_;
     dstd::Vector<OutputFile> output_files_;
-    dstd::Vector<int> shard_fds_;
+    dstd::Vector<dstd::File> shard_files_;
     dstd::Vector<std::uint64_t> shard_offsets_;
     dstd::Vector<dstd::Optional<MemberSpan>> per_worker_last_;
 };

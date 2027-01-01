@@ -3,16 +3,13 @@
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/runtime/io/io_backend.h>
 #include <dftracer/utils/runtime/io/ops.h>
-#include <dftracer/utils/runtime/io/thread_pool_file_ops.h>
-#include <fcntl.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <sys/uio.h>
-#include <unistd.h>
+#include <dftracer/utils/runtime/io/system_types.h>
 
 #include <algorithm>
 #include <cerrno>
+#include <limits>
+#include <memory>
+#include <utility>
 
 namespace dftracer::utils::runtime::io {
 
@@ -27,11 +24,15 @@ struct BackendSlot {
 
 thread_local BackendSlot t_backend;
 
-IoAwaitable dispatch(IoAwaitable op) noexcept {
+void use_current_backend(IoAwaitable& op) noexcept {
     if (IoBackend* backend = current_backend()) {
         op.backend = backend;
         op.resume_on = coro::Executor::current();
     }
+}
+
+IoAwaitable dispatch(IoAwaitable op) noexcept {
+    use_current_backend(op);
     return op;
 }
 
@@ -43,23 +44,50 @@ IoAwaitable make_op(IoOpKind kind, dstd::NativeHandle fd) noexcept {
 }
 
 IoAwaitable make_buffer_op(IoOpKind kind, dstd::NativeHandle fd, void* buf,
-                           std::size_t len, std::uint64_t offset = 0,
-                           int flags = 0) noexcept {
+                           std::size_t len, std::uint64_t offset = 0) noexcept {
     IoAwaitable op = make_op(kind, fd);
     op.buffer = buf;
     op.length = len;
     op.offset = static_cast<std::int64_t>(offset);
-    op.flags = flags;
     return op;
 }
 
+// The system refuses a count this high, so a cut one gives its error too.
+int piece_count(dstd::Span<const Buffer> buffers) noexcept {
+    constexpr std::size_t MOST = std::numeric_limits<int>::max();
+    return static_cast<int>(std::min(buffers.size(), MOST));
+}
+
 IoAwaitable make_vector_op(IoOpKind kind, dstd::NativeHandle fd,
-                           const struct iovec* iov, int iovcnt,
+                           dstd::Span<const Buffer> buffers,
                            std::uint64_t offset = 0) noexcept {
     IoAwaitable op = make_op(kind, fd);
-    op.iov = iov;
-    op.iov_count = iovcnt;
+    op.buffers = buffers.data();
+    op.buffer_count = piece_count(buffers);
     op.offset = static_cast<std::int64_t>(offset);
+    return op;
+}
+
+IoAwaitable make_socket_op(IoOpKind kind, dstd::NativeSocket socket) noexcept {
+    IoAwaitable op;
+    op.kind = kind;
+    op.socket = socket;
+    return op;
+}
+
+IoAwaitable make_message_op(IoOpKind kind, dstd::NativeSocket socket, void* buf,
+                            std::size_t len, MessageFlags flags) noexcept {
+    IoAwaitable op = make_socket_op(kind, socket);
+    op.buffer = buf;
+    op.length = len;
+    op.message_flags = flags;
+    return op;
+}
+
+IoAwaitable make_address_op(IoOpKind kind, dstd::NativeSocket socket,
+                            const SocketAddress& address) noexcept {
+    IoAwaitable op = make_socket_op(kind, socket);
+    op.address = const_cast<SocketAddress*>(&address);
     return op;
 }
 
@@ -97,12 +125,14 @@ IoAwaitable pwrite(dstd::NativeHandle fd, const void* buf, std::size_t len,
                                    len, offset));
 }
 
-IoAwaitable open(dstd::CStringView path, int flags, mode_t mode) noexcept {
-    IoAwaitable op = make_op(IoOpKind::Open, -1);
+FileAwaitable open(dstd::CStringView path, dstd::OpenOptions options) noexcept {
+    FileAwaitable op;
+    op.kind = IoOpKind::Open;
     op.path = path.c_str();
-    op.flags = flags;
-    op.mode = mode;
-    return dispatch(op);
+    std::construct_at(&op.open, options);
+    if (system_open_flags(options) < 0) op.result = -EINVAL;
+    use_current_backend(op);
+    return op;
 }
 
 coro::CoroTask<dstd::Expected<dstd::File, dstd::Error>> open_file(
@@ -115,16 +145,14 @@ coro::CoroTask<dstd::Expected<dstd::File, dstd::Error>> open_file(
     auto flags = dstd::File::native_open_flags(options);
     if (!flags) co_return dstd::Unexpected(flags.error());
     const dstd::internal::PathCString c_path(path.str());
-    ssize_t fd = -EINTR;
-    while (fd == -EINTR) {
-        fd = co_await open(c_path.c_str(), *flags,
-                           static_cast<mode_t>(options.mode));
-    }
-    if (fd < 0) {
+    for (;;) {
+        auto opening = open(c_path.view(), options);
+        auto file = co_await opening;
+        if (file) co_return std::move(*file);
+        if (file.error() == EINTR) continue;
         co_return dstd::Unexpected(
-            dstd::internal::errno_error(static_cast<int>(-fd), path.str()));
+            dstd::internal::errno_error(file.error(), path.str()));
     }
-    co_return dstd::File::from_native_handle(static_cast<int>(fd));
 }
 
 IoAwaitable close(dstd::NativeHandle fd) noexcept {
@@ -133,7 +161,7 @@ IoAwaitable close(dstd::NativeHandle fd) noexcept {
 
 coro::CoroTask<int> close_file(dstd::File& file) {
     if (!file.is_open()) co_return 0;
-    const ssize_t closed = co_await close(file.native_handle());
+    const std::int64_t closed = co_await close(file.native_handle());
     (void)file.release();
     co_return static_cast<int>(closed);
 }
@@ -148,34 +176,33 @@ IoAwaitable ftruncate(dstd::NativeHandle fd, std::uint64_t length) noexcept {
     return dispatch(op);
 }
 
-IoAwaitable fstat(dstd::NativeHandle fd, struct stat* buf) noexcept {
+IoAwaitable fstat(dstd::NativeHandle fd, dstd::fs::FileStat* out) noexcept {
     IoAwaitable op = make_op(IoOpKind::Fstat, fd);
-    op.stat_out = buf;
+    op.stat = out;
     return dispatch(op);
 }
 
 IoAwaitable unlink(dstd::CStringView path) noexcept {
-    IoAwaitable op = make_op(IoOpKind::Unlink, -1);
+    IoAwaitable op = make_op(IoOpKind::Unlink, dstd::INVALID_HANDLE);
     op.path = path.c_str();
     return dispatch(op);
 }
 
 IoAwaitable rmdir(dstd::CStringView path) noexcept {
-    IoAwaitable op = make_op(IoOpKind::Unlink, -1);
+    IoAwaitable op = make_op(IoOpKind::Rmdir, dstd::INVALID_HANDLE);
     op.path = path.c_str();
-    op.flags = AT_REMOVEDIR;
     return dispatch(op);
 }
 
 IoAwaitable rename(dstd::CStringView from, dstd::CStringView to) noexcept {
-    IoAwaitable op = make_op(IoOpKind::Rename, -1);
+    IoAwaitable op = make_op(IoOpKind::Rename, dstd::INVALID_HANDLE);
     op.path = from.c_str();
     op.path2 = to.c_str();
     return dispatch(op);
 }
 
-IoAwaitable mkdir(dstd::CStringView path, mode_t mode) noexcept {
-    IoAwaitable op = make_op(IoOpKind::Mkdir, -1);
+IoAwaitable mkdir(dstd::CStringView path, std::uint32_t mode) noexcept {
+    IoAwaitable op = make_op(IoOpKind::Mkdir, dstd::INVALID_HANDLE);
     op.path = path.c_str();
     op.mode = mode;
     return dispatch(op);
@@ -190,13 +217,12 @@ IoAwaitable fadvise(dstd::NativeHandle fd, std::uint64_t offset,
     return dispatch(op);
 }
 
-IoAwaitable linkat(dstd::NativeHandle from_dirfd, dstd::CStringView from,
-                   dstd::NativeHandle to_dirfd, dstd::CStringView to,
-                   int flags) noexcept {
+IoAwaitable linkat(int from_dirfd, dstd::CStringView from, int to_dirfd,
+                   dstd::CStringView to, int flags) noexcept {
     IoAwaitable op = make_op(IoOpKind::Linkat, from_dirfd);
     op.path = from.c_str();
     op.path2 = to.c_str();
-    op.out_handle = to_dirfd;
+    op.out_fd = to_dirfd;
     op.flags = flags;
     return dispatch(op);
 }
@@ -209,59 +235,59 @@ IoAwaitable symlinkat(dstd::CStringView target, dstd::NativeHandle dirfd,
     return dispatch(op);
 }
 
-IoAwaitable socket(int domain, int type, int protocol) noexcept {
-    IoAwaitable op = make_op(IoOpKind::Socket, domain);
-    op.offset = type;
-    op.flags = protocol;
-    return dispatch(op);
+SocketAwaitable socket(SocketFamily family, SocketKind kind) noexcept {
+    SocketAwaitable op;
+    op.kind = IoOpKind::Socket;
+    op.family = family;
+    op.socket_kind = kind;
+    use_current_backend(op);
+    return op;
 }
 
-IoAwaitable connect(dstd::NativeHandle fd, const struct sockaddr* addr,
-                    socklen_t addrlen) noexcept {
-    IoAwaitable op = make_op(IoOpKind::Connect, fd);
-    op.addr = const_cast<struct sockaddr*>(addr);
-    op.length = addrlen;
-    return dispatch(op);
+IoAwaitable close_socket(dstd::NativeSocket socket) noexcept {
+    return dispatch(make_socket_op(IoOpKind::CloseSocket, socket));
 }
 
-IoAwaitable bind(dstd::NativeHandle fd, const struct sockaddr* addr,
-                 socklen_t addrlen) noexcept {
-    IoAwaitable op = make_op(IoOpKind::Bind, fd);
-    op.addr = const_cast<struct sockaddr*>(addr);
-    op.length = addrlen;
-    return dispatch(op);
+IoAwaitable connect(dstd::NativeSocket socket,
+                    const SocketAddress& address) noexcept {
+    return dispatch(make_address_op(IoOpKind::Connect, socket, address));
 }
 
-IoAwaitable listen(dstd::NativeHandle fd, int backlog) noexcept {
-    IoAwaitable op = make_op(IoOpKind::Listen, fd);
+IoAwaitable bind(dstd::NativeSocket socket,
+                 const SocketAddress& address) noexcept {
+    return dispatch(make_address_op(IoOpKind::Bind, socket, address));
+}
+
+IoAwaitable listen(dstd::NativeSocket socket, int backlog) noexcept {
+    IoAwaitable op = make_socket_op(IoOpKind::Listen, socket);
     op.flags = backlog;
     return dispatch(op);
 }
 
-IoAwaitable shutdown(dstd::NativeHandle fd, int how) noexcept {
-    IoAwaitable op = make_op(IoOpKind::Shutdown, fd);
-    op.flags = how;
+IoAwaitable shutdown(dstd::NativeSocket socket, ShutdownSide side) noexcept {
+    IoAwaitable op = make_socket_op(IoOpKind::Shutdown, socket);
+    op.side = side;
     return dispatch(op);
 }
 
-IoAwaitable sendmsg(dstd::NativeHandle fd, const struct msghdr* msg,
+IoAwaitable sendmsg(dstd::NativeSocket socket, const struct msghdr* msg,
                     int flags) noexcept {
-    IoAwaitable op = make_op(IoOpKind::Sendmsg, fd);
+    IoAwaitable op = make_socket_op(IoOpKind::Sendmsg, socket);
     op.msg = const_cast<struct msghdr*>(msg);
     op.flags = flags;
     return dispatch(op);
 }
 
-IoAwaitable recvmsg(dstd::NativeHandle fd, struct msghdr* msg,
+IoAwaitable recvmsg(dstd::NativeSocket socket, struct msghdr* msg,
                     int flags) noexcept {
-    IoAwaitable op = make_op(IoOpKind::Recvmsg, fd);
+    IoAwaitable op = make_socket_op(IoOpKind::Recvmsg, socket);
     op.msg = msg;
     op.flags = flags;
     return dispatch(op);
 }
 
 IoAwaitable madvise(void* addr, std::size_t length, int advice) noexcept {
-    IoAwaitable op = make_op(IoOpKind::Madvise, -1);
+    IoAwaitable op = make_op(IoOpKind::Madvise, dstd::INVALID_HANDLE);
     op.buffer = addr;
     op.length = length;
     op.flags = advice;
@@ -317,29 +343,32 @@ IoAwaitable splice(dstd::NativeHandle in_fd, std::int64_t in_offset,
     IoAwaitable op = make_op(IoOpKind::Splice, in_fd);
     op.offset = in_offset;
     op.out_offset = out_offset;
-    op.out_handle = out_fd;
+    op.out_fd = out_fd;
     op.length = length;
     op.flags = static_cast<int>(flags);
     return dispatch(op);
 }
 
-IoAwaitable openat2(dstd::NativeHandle dirfd, dstd::CStringView path,
-                    const OpenHow& how) noexcept {
-    IoAwaitable op = make_op(IoOpKind::Openat2, dirfd);
+FileAwaitable openat2(int dirfd, dstd::CStringView path,
+                      const OpenHow& how) noexcept {
+    FileAwaitable op;
+    op.kind = IoOpKind::Openat2;
+    op.handle = dirfd;
     op.path = path.c_str();
     op.how = &how;
-    return dispatch(op);
+    use_current_backend(op);
+    return op;
 }
 
 IoAwaitable getxattr(dstd::CStringView path, const XattrArgs& args) noexcept {
-    IoAwaitable op = make_op(IoOpKind::Getxattr, -1);
+    IoAwaitable op = make_op(IoOpKind::Getxattr, dstd::INVALID_HANDLE);
     op.path = path.c_str();
     op.xattr = &args;
     return dispatch(op);
 }
 
 IoAwaitable setxattr(dstd::CStringView path, const XattrArgs& args) noexcept {
-    IoAwaitable op = make_op(IoOpKind::Setxattr, -1);
+    IoAwaitable op = make_op(IoOpKind::Setxattr, dstd::INVALID_HANDLE);
     op.path = path.c_str();
     op.xattr = &args;
     return dispatch(op);
@@ -360,14 +389,14 @@ IoAwaitable fsetxattr(dstd::NativeHandle fd, const XattrArgs& args) noexcept {
 IoAwaitable tee(dstd::NativeHandle in_fd, dstd::NativeHandle out_fd,
                 std::size_t length, unsigned flags) noexcept {
     IoAwaitable op = make_op(IoOpKind::Tee, in_fd);
-    op.out_handle = out_fd;
+    op.out_fd = out_fd;
     op.length = length;
     op.flags = static_cast<int>(flags);
     return dispatch(op);
 }
 
 IoAwaitable pipe(int* fds, int flags) noexcept {
-    IoAwaitable op = make_op(IoOpKind::Pipe, -1);
+    IoAwaitable op = make_op(IoOpKind::Pipe, dstd::INVALID_HANDLE);
     op.pipe_fds = fds;
     op.flags = flags;
     return dispatch(op);
@@ -375,7 +404,7 @@ IoAwaitable pipe(int* fds, int flags) noexcept {
 
 IoAwaitable futex_wait(const std::uint32_t* uaddr, std::uint32_t expected,
                        std::uint64_t mask, unsigned futex_flags) noexcept {
-    IoAwaitable op = make_op(IoOpKind::FutexWait, -1);
+    IoAwaitable op = make_op(IoOpKind::FutexWait, dstd::INVALID_HANDLE);
     op.futex = const_cast<std::uint32_t*>(uaddr);
     op.offset = expected;
     op.futex_mask = mask;
@@ -385,7 +414,7 @@ IoAwaitable futex_wait(const std::uint32_t* uaddr, std::uint32_t expected,
 
 IoAwaitable futex_wake(std::uint32_t* uaddr, std::uint32_t count,
                        std::uint64_t mask, unsigned futex_flags) noexcept {
-    IoAwaitable op = make_op(IoOpKind::FutexWake, -1);
+    IoAwaitable op = make_op(IoOpKind::FutexWake, dstd::INVALID_HANDLE);
     op.futex = uaddr;
     op.offset = count;
     op.futex_mask = mask;
@@ -394,7 +423,7 @@ IoAwaitable futex_wake(std::uint32_t* uaddr, std::uint32_t count,
 }
 
 IoAwaitable futex_waitv(const FutexWaitv* waiters, unsigned count) noexcept {
-    IoAwaitable op = make_op(IoOpKind::FutexWaitv, -1);
+    IoAwaitable op = make_op(IoOpKind::FutexWaitv, dstd::INVALID_HANDLE);
     op.futex_waitv = waiters;
     op.length = count;
     return dispatch(op);
@@ -420,49 +449,61 @@ IoAwaitable epoll_wait(dstd::NativeHandle epfd, struct epoll_event* events,
 #endif
 
 IoAwaitable call(BlockingFn fn, void* context) noexcept {
-    IoAwaitable op = make_op(IoOpKind::Call, -1);
+    IoAwaitable op = make_op(IoOpKind::Call, dstd::INVALID_HANDLE);
     op.call = fn;
     op.call_context = context;
     return dispatch(op);
 }
 
-IoAwaitable accept(dstd::NativeHandle listen_fd, struct sockaddr* addr,
-                   socklen_t* addrlen) noexcept {
-    IoAwaitable op = make_op(IoOpKind::Accept, listen_fd);
-    op.addr = addr;
-    op.addrlen = addrlen;
+SocketAwaitable accept(dstd::NativeSocket listener,
+                       SocketAddress* peer) noexcept {
+    SocketAwaitable op;
+    op.kind = IoOpKind::Accept;
+    op.socket = listener;
+    op.address = peer;
+    if (peer != nullptr) peer->size = 0;
+    use_current_backend(op);
+    return op;
+}
+
+IoAwaitable recv(dstd::NativeSocket socket, void* buf, std::size_t len,
+                 MessageFlags flags) noexcept {
+    return dispatch(make_message_op(IoOpKind::Recv, socket, buf, len, flags));
+}
+
+IoAwaitable send(dstd::NativeSocket socket, const void* buf, std::size_t len,
+                 MessageFlags flags) noexcept {
+    return dispatch(make_message_op(IoOpKind::Send, socket,
+                                    const_cast<void*>(buf), len, flags));
+}
+
+IoAwaitable sendv(dstd::NativeSocket socket, dstd::Span<const Buffer> buffers,
+                  MessageFlags flags) noexcept {
+    IoAwaitable op = make_socket_op(IoOpKind::Sendv, socket);
+    op.buffers = buffers.data();
+    op.buffer_count = piece_count(buffers);
+    op.message_flags = flags;
     return dispatch(op);
 }
 
-IoAwaitable recv(dstd::NativeHandle fd, void* buf, std::size_t len,
-                 int flags) noexcept {
-    return dispatch(make_buffer_op(IoOpKind::Recv, fd, buf, len, 0, flags));
+IoAwaitable readv(dstd::NativeHandle fd,
+                  dstd::Span<const Buffer> buffers) noexcept {
+    return dispatch(make_vector_op(IoOpKind::Readv, fd, buffers));
 }
 
-IoAwaitable send(dstd::NativeHandle fd, const void* buf, std::size_t len,
-                 int flags) noexcept {
-    return dispatch(make_buffer_op(IoOpKind::Send, fd, const_cast<void*>(buf),
-                                   len, 0, flags));
+IoAwaitable writev(dstd::NativeHandle fd,
+                   dstd::Span<const Buffer> buffers) noexcept {
+    return dispatch(make_vector_op(IoOpKind::Writev, fd, buffers));
 }
 
-IoAwaitable readv(dstd::NativeHandle fd, const struct iovec* iov,
-                  int iovcnt) noexcept {
-    return dispatch(make_vector_op(IoOpKind::Readv, fd, iov, iovcnt));
-}
-
-IoAwaitable writev(dstd::NativeHandle fd, const struct iovec* iov,
-                   int iovcnt) noexcept {
-    return dispatch(make_vector_op(IoOpKind::Writev, fd, iov, iovcnt));
-}
-
-IoAwaitable preadv(dstd::NativeHandle fd, const struct iovec* iov, int iovcnt,
+IoAwaitable preadv(dstd::NativeHandle fd, dstd::Span<const Buffer> buffers,
                    std::uint64_t offset) noexcept {
-    return dispatch(make_vector_op(IoOpKind::Preadv, fd, iov, iovcnt, offset));
+    return dispatch(make_vector_op(IoOpKind::Preadv, fd, buffers, offset));
 }
 
-IoAwaitable pwritev(dstd::NativeHandle fd, const struct iovec* iov, int iovcnt,
+IoAwaitable pwritev(dstd::NativeHandle fd, dstd::Span<const Buffer> buffers,
                     std::uint64_t offset) noexcept {
-    return dispatch(make_vector_op(IoOpKind::Pwritev, fd, iov, iovcnt, offset));
+    return dispatch(make_vector_op(IoOpKind::Pwritev, fd, buffers, offset));
 }
 
 IoAwaitable lseek(dstd::NativeHandle fd, std::int64_t offset,
@@ -476,7 +517,7 @@ IoAwaitable lseek(dstd::NativeHandle fd, std::int64_t offset,
 IoAwaitable sendfile(dstd::NativeHandle out_fd, dstd::NativeHandle in_fd,
                      std::uint64_t offset, std::size_t count) noexcept {
     IoAwaitable op = make_op(IoOpKind::Sendfile, in_fd);
-    op.out_handle = out_fd;
+    op.out_fd = out_fd;
     op.offset = static_cast<std::int64_t>(offset);
     op.length = count;
     return dispatch(op);

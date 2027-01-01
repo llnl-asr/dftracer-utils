@@ -10,7 +10,8 @@
 #include <dftracer/utils/fileio/parallel/merge.h>
 #include <dftracer/utils/fileio/parallel/write_fully.h>
 #include <dftracer/utils/runtime/io/io.h>
-#include <fcntl.h>
+
+#include <utility>
 
 namespace dftracer::utils::fileio::parallel {
 
@@ -20,18 +21,18 @@ constexpr std::size_t COPY_BUFFER_BYTES = 256 * 1024;
 
 coro::CoroTask<int> stream_shard_to_fd(int out_fd, dstd::CStringView shard,
                                        dstd::Path* failed_shard) {
-    const auto input_error = [&](ssize_t rc) {
+    const auto input_error = [&](std::int64_t rc) {
         if (failed_shard) *failed_shard = dstd::Path(shard);
         return static_cast<int>(rc);
     };
-    ssize_t in_fd = co_await ::dftracer::utils::runtime::io::open(shard.c_str(),
-                                                                  O_RDONLY, 0);
-    if (in_fd < 0) {
+    auto opening = ::dftracer::utils::runtime::io::open(shard);
+    auto opened = co_await opening;
+    if (!opened) {
         DFTRACER_UTILS_LOG_ERROR("merge_shards: failed to open shard: {}",
                                  shard);
-        co_return input_error(in_fd);
+        co_return input_error(-opened.error());
     }
-    dstd::File in = dstd::File::from_native_handle(static_cast<int>(in_fd));
+    dstd::File in = std::move(*opened);
     dstd::Vector<char> buf(COPY_BUFFER_BYTES);
     while (true) {
         auto n = co_await ::dftracer::utils::runtime::io::read(
@@ -60,15 +61,17 @@ coro::CoroTask<int> merge_shards(dstd::CStringView target,
                                  dstd::Path* failed_shard, OutputFile* merged) {
     if (shards.empty()) co_return 0;
 
-    ssize_t out_fd = co_await ::dftracer::utils::runtime::io::open(
-        target.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (out_fd < 0) {
+    auto opening = ::dftracer::utils::runtime::io::open(
+        target,
+        {.access = dstd::Access::Write, .creation = dstd::Creation::AlwaysNew});
+    auto opened = co_await opening;
+    if (!opened) {
         DFTRACER_UTILS_LOG_ERROR("merge_shards: failed to open target: {}",
                                  target);
-        co_return static_cast<int>(out_fd);
+        co_return -opened.error();
     }
 
-    dstd::File out = dstd::File::from_native_handle(static_cast<int>(out_fd));
+    dstd::File out = std::move(*opened);
     auto file = make_output_file(dstd::Path(target), out.native_handle());
     bool is_whole = false;
     const auto drop_partial = dstd::defer([&] {

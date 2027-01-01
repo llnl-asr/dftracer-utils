@@ -6,7 +6,6 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/runtime/io/socket.h>
-#include <sys/socket.h>
 
 #include <utility>
 
@@ -24,7 +23,7 @@ dstd::Result<void> TcpListener::start() {
 
 class TcpListener::Connection {
    public:
-    Connection(TcpListener& listener, dstd::ScopedFd fd)
+    Connection(TcpListener& listener, dstd::ScopedSocket fd)
         : listener_(listener), fd_(std::move(fd)) {
         std::lock_guard<std::mutex> lock(listener_.active_mu_);
         listener_.active_fds_.insert(fd_.get());
@@ -38,11 +37,11 @@ class TcpListener::Connection {
         listener_.active_fds_.erase(fd_.get());
     }
 
-    int fd() const { return fd_.get(); }
+    dstd::NativeSocket fd() const { return fd_.get(); }
 
    private:
     TcpListener& listener_;
-    dstd::ScopedFd fd_;
+    dstd::ScopedSocket fd_;
 };
 
 coro::CoroTask<void> TcpListener::accept_loop(coro::Scope& scope,
@@ -78,17 +77,16 @@ coro::CoroTask<void> TcpListener::accept_loop(coro::Scope& scope,
 
     // Take the listener back from the signal handler. One that a signal came
     // for before is closed already.
-    if (g_listen_fd.exchange(-1, std::memory_order_acq_rel) < 0 &&
+    if (g_listen_fd.exchange(dstd::INVALID_SOCKET_HANDLE,
+                             std::memory_order_acq_rel) ==
+            dstd::INVALID_SOCKET_HANDLE &&
         g_shutdown_requested.load(std::memory_order_acquire))
         listener_.release();
 }
 
 void TcpListener::shutdown_active() {
     std::lock_guard<std::mutex> lock(active_mu_);
-    for (int fd : active_fds_) {
-        // Wakes a blocked recv/send in the handler; the handler then closes fd.
-        ::shutdown(fd, SHUT_RDWR);
-    }
+    for (const dstd::NativeSocket fd : active_fds_) runtime::io::interrupt(fd);
 }
 
 }  // namespace dftracer::utils::domains::server

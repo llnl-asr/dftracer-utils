@@ -141,6 +141,7 @@ dftracer/utils/dstd/list.h
 dftracer/utils/dstd/little_endian.h
 dftracer/utils/dstd/map.h
 dftracer/utils/dstd/memory.h
+dftracer/utils/dstd/native_handle.h
 dftracer/utils/dstd/no_destructor.h
 dftracer/utils/dstd/optional.h
 dftracer/utils/dstd/pair.h
@@ -151,6 +152,7 @@ dftracer/utils/dstd/raw_buffer.h
 dftracer/utils/dstd/result.h
 dftracer/utils/dstd/scope_exit.h
 dftracer/utils/dstd/scoped_fd.h
+dftracer/utils/dstd/scoped_socket.h
 dftracer/utils/dstd/shared_string.h
 dftracer/utils/dstd/shutdown.h
 dftracer/utils/dstd/simd.h

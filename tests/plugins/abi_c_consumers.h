@@ -64,14 +64,15 @@ int dftu_test_ops_find(const dftu_plugin_host*);
 int dftu_test_trace_roundtrip(dftu_ctx*, const dftu_plugin_host*, const char*,
                               const dftu_dataframe*, int*);
 dftu_status dftu_test_io_open(dftu_ctx*, const dftu_plugin_host*, const char*,
-                              int*, dftu_task**);
+                              int64_t*, dftu_task**);
 dftu_status dftu_test_io_open_existing(dftu_ctx*, const dftu_plugin_host*,
-                                       const char*, int*, dftu_task**);
-dftu_status dftu_test_io_write(dftu_ctx*, const dftu_plugin_host*, int,
+                                       const char*, int64_t*, dftu_task**);
+dftu_status dftu_test_io_write(dftu_ctx*, const dftu_plugin_host*, int64_t,
                                const void*, uint64_t, int64_t*, dftu_task**);
-dftu_status dftu_test_io_pread(dftu_ctx*, const dftu_plugin_host*, int, void*,
-                               uint64_t, uint64_t, int64_t*, dftu_task**);
-dftu_status dftu_test_io_close(dftu_ctx*, const dftu_plugin_host*, int,
+dftu_status dftu_test_io_pread(dftu_ctx*, const dftu_plugin_host*, int64_t,
+                               void*, uint64_t, uint64_t, int64_t*,
+                               dftu_task**);
+dftu_status dftu_test_io_close(dftu_ctx*, const dftu_plugin_host*, int64_t,
                                dftu_task**);
 /* What the C scenarios call back into: run a task to the end and give its
  * status and error text, record one check, and read the text the last refused
@@ -85,6 +86,12 @@ void dftu_test_io_fs_ops(dftu_ctx*, const dftu_plugin_host*,
                          const dftu_test_harness*, const char* dir);
 void dftu_test_io_socket_ops(dftu_ctx*, const dftu_plugin_host*,
                              const dftu_test_harness*);
+void dftu_test_io_open_modes(dftu_ctx*, const dftu_plugin_host*,
+                             const dftu_test_harness*, const char* dir);
+void dftu_test_io_messages(dftu_ctx*, const dftu_plugin_host*,
+                           const dftu_test_harness*);
+void dftu_test_io_refusals(dftu_ctx*, const dftu_plugin_host*,
+                           const dftu_test_harness*, const char* dir);
 void dftu_test_io_linux_ops(dftu_ctx*, const dftu_plugin_host*,
                             const dftu_test_harness*, const char* dir);
 void dftu_test_format_ops(dftu_ctx*, const dftu_plugin_host*,

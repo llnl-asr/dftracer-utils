@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
-#include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/coro/async_event.h>
 #include <dftracer/utils/coro/async_semaphore.h>
 #include <dftracer/utils/coro/channel.h>
@@ -8,6 +7,7 @@
 #include <dftracer/utils/dstd/buffer_room.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -31,7 +31,6 @@
 #include <dftracer/utils/trace/index/tables.h>
 #include <dftracer/utils/trace/index/write_feed.h>
 #include <dftracer/utils/trace/internal/utils.h>
-#include <sys/stat.h>
 
 #include <algorithm>
 #include <atomic>
@@ -418,20 +417,19 @@ coro::CoroTask<dstd::Result<void>> WriteFeed::commit() {
         build::FileGroup group;
         std::size_t tag = 0;
         for (File* f : files) {
-            struct stat st{};
-            if (::stat(f->final_path.c_str(), &st) != 0)
+            const auto st = dstd::fs::stat(f->final_path);
+            if (!st)
                 co_return common::make_error<"cannot stat {}">(
                     ErrorCode::Io, f->final_path.str());
-            const auto size = static_cast<std::uint64_t>(st.st_size);
+            const std::uint64_t size = st->size;
             dstd::OpenOptions read;
             auto opened = dstd::File::open(f->final_path, read);
             if (!opened)
                 co_return common::make_error<"cannot open {}: {}">(
                     ErrorCode::Io, f->final_path.str(),
                     opened.error().message());
-            const SourceStat stat{
-                static_cast<std::uint64_t>(common::stat_mtime_ns(st)), size,
-                fileio::calculate_file_hash(*opened, size)};
+            const SourceStat stat{st->mtime_ns, size,
+                                  fileio::calculate_file_hash(*opened, size)};
             auto started = index->build(f->logical_path, stat);
             if (!started) co_return started.error();
             // The driver's value table names the intern, so it goes first.

@@ -34,18 +34,16 @@ inline coro::AsyncGenerator<dstd::Result<Line>> async_streaming_gz_lines(
         nullptr) {
     dftracer::utils::dstd::File owned;
     if (!open_file) {
-        ssize_t fd_result = co_await ::dftracer::utils::runtime::io::open(
-            file_path.c_str(), O_RDONLY);
-        if (fd_result < 0) {
+        auto opening = ::dftracer::utils::runtime::io::open(file_path);
+        auto opened = co_await opening;
+        if (!opened) {
             co_yield dstd::Result<Line>(
                 common::make_error<
                     "Cannot open compressed file: {} (errno={})">(
-                    common::ErrorCode::Io, file_path.str(),
-                    static_cast<int>(-fd_result)));
+                    common::ErrorCode::Io, file_path.str(), opened.error()));
             co_return;
         }
-        owned = dftracer::utils::dstd::File::from_native_handle(
-            static_cast<int>(fd_result));
+        owned = std::move(*opened);
     }
     dftracer::utils::dstd::File& fd = open_file ? *open_file : owned;
 

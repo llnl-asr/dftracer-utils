@@ -197,6 +197,13 @@ void dftu_test_fs_ops(dftu_ctx* ctx, const dftu_plugin_host* h,
         finish(s, fs->find_all(ctx, h->h, missing, &opts, &list, &t), &t),
         DFTU_E_NOT_FOUND, "find_all");
 
+    opts.struct_size = sizeof opts + 1;
+    t = NULL;
+    expect_status(s, "find_all with a long options struct",
+                  fs->find_all(ctx, h->h, root, &opts, &list, &t),
+                  DFTU_E_INVALID, NULL);
+    hn->expect("a refused find_all starts no task", t == NULL);
+
     const char* const paths[3] = {a, missing, sub};
     dftu_fs_stat stats[3];
     dftu_status statuses[3] = {DFTU_OK, DFTU_OK, DFTU_OK};

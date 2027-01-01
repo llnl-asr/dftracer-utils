@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/runtime/io/ops.h>
 
+#include <cstdint>
 #include <type_traits>
 #include <utility>
 
@@ -16,7 +17,7 @@ struct IoCall {
     Fn* fn;
     dstd::Optional<std::invoke_result_t<Fn&>> result;
 
-    static ssize_t run(void* context) noexcept {
+    static std::int64_t run(void* context) noexcept {
         auto* call = static_cast<IoCall*>(context);
         call->result.emplace((*call->fn)());
         return 0;

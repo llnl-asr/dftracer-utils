@@ -378,12 +378,11 @@ dftu_status host_gz_open(::dftu_ctx* ctx, void* h, const char* path,
     fileio::GzipWriterOptions options;
     if (opts != nullptr) {
         dftu_gz_options given{sizeof(dftu_gz_options), 0, 0, 0};
-        if (!common::copy_struct(&given, sizeof(given), opts, opts->struct_size,
-                                 offsetof(dftu_gz_options, level))) {
-            return invalid(
-                ctx, "gz_open",
-                "options struct_size does not reach the first field");
-        }
+        if (opts->struct_size > sizeof(given) ||
+            !common::copy_struct(&given, sizeof(given), opts, opts->struct_size,
+                                 offsetof(dftu_gz_options, level)))
+            return invalid(ctx, "gz_open",
+                           "the options have a wrong struct_size");
         if (given.level != 0) options.level = given.level;
         if (given.member_size != 0)
             options.member_size = static_cast<std::size_t>(given.member_size);

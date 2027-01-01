@@ -64,8 +64,13 @@ constexpr std::size_t RESULT_VOID_BUDGET = 24;
 constexpr std::size_t RECORD_ITEM_BUDGET = 72;
 // Four counts, a mode and a kind, laid out by decreasing alignment.
 constexpr std::size_t FILE_STAT_BUDGET = 40;
-// Lives in the frame of each task that awaits I/O.
+// Lives in the frame of each task that awaits I/O. On Windows it also holds a
+// handle of 8 bytes and the kernel's request block of 32.
+#ifdef _WIN32
+constexpr std::size_t IO_OP_BUDGET = 120;
+#else
 constexpr std::size_t IO_OP_BUDGET = 80;
+#endif
 // Lives in each waiter that a cancel can wake, in place of a heap block for
 // each suspend: the callback with its argument, the executor, the task that
 // waits, two links and two flags.

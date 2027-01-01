@@ -14,10 +14,14 @@
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/expected.h>
+#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash/fnv1a.h>
 #include <dftracer/utils/dstd/intern_cache.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/native_handle.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
@@ -45,8 +49,6 @@
 #include <dftracer/utils/trace/views/fold_event.h>
 #include <dftracer/utils/trace/views/native_row_fold.h>
 #include <dftracer/utils/trace/views/view.h>
-#include <sys/stat.h>
-#include <sys/types.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -55,6 +57,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <new>
 #include <string>
@@ -133,15 +136,113 @@ bool io_ok(plugins::AbiTask* task, dstd::StringView op, std::int64_t result) {
     return false;
 }
 
-// Runs one I/O call and stores its non-negative result in `slot`, if any.
-template <class Slot, class Make>
-coro::CoroTask<void> io_body(plugins::AbiTask* task, dstd::String op,
-                             Slot* slot, Make make) {
-    const std::int64_t result = static_cast<std::int64_t>(co_await make());
+template <class E>
+constexpr std::int32_t code(E e) {
+    return static_cast<std::int32_t>(e);
+}
+
+static_assert(code(dstd::Access::Read) == DFTU_ACCESS_READ);
+static_assert(code(dstd::Access::Write) == DFTU_ACCESS_WRITE);
+static_assert(code(dstd::Access::ReadWrite) == DFTU_ACCESS_READ_WRITE);
+static_assert(code(dstd::Access::Append) == DFTU_ACCESS_APPEND);
+static_assert(code(dstd::Creation::OpenExisting) ==
+              DFTU_CREATION_OPEN_EXISTING);
+static_assert(code(dstd::Creation::IfNeeded) == DFTU_CREATION_IF_NEEDED);
+static_assert(code(dstd::Creation::OnlyIfNew) == DFTU_CREATION_ONLY_IF_NEW);
+static_assert(code(dstd::Creation::TruncateExisting) ==
+              DFTU_CREATION_TRUNCATE_EXISTING);
+static_assert(code(dstd::Creation::AlwaysNew) == DFTU_CREATION_ALWAYS_NEW);
+static_assert(code(dstd::Caching::Normal) == DFTU_CACHING_NORMAL);
+static_assert(code(dstd::Caching::Bypass) == DFTU_CACHING_BYPASS);
+static_assert(code(runtime::io::SocketFamily::Ipv4) == DFTU_SOCKET_FAMILY_IPV4);
+static_assert(code(runtime::io::SocketFamily::Ipv6) == DFTU_SOCKET_FAMILY_IPV6);
+static_assert(code(runtime::io::SocketFamily::Unix) == DFTU_SOCKET_FAMILY_UNIX);
+static_assert(code(runtime::io::SocketKind::Stream) == DFTU_SOCKET_KIND_STREAM);
+static_assert(code(runtime::io::SocketKind::Datagram) ==
+              DFTU_SOCKET_KIND_DATAGRAM);
+static_assert(code(runtime::io::ShutdownSide::Receive) ==
+              DFTU_SHUTDOWN_RECEIVE);
+static_assert(code(runtime::io::ShutdownSide::Send) == DFTU_SHUTDOWN_SEND);
+static_assert(code(runtime::io::ShutdownSide::Both) == DFTU_SHUTDOWN_BOTH);
+static_assert(code(runtime::io::MessageFlags::None) == DFTU_MESSAGE_NONE);
+static_assert(code(runtime::io::MessageFlags::Peek) == DFTU_MESSAGE_PEEK);
+static_assert(code(runtime::io::MessageFlags::WaitAll) ==
+              DFTU_MESSAGE_WAIT_ALL);
+
+static_assert(sizeof(dftu_buffer) == sizeof(runtime::io::Buffer) &&
+              alignof(dftu_buffer) == alignof(runtime::io::Buffer) &&
+              offsetof(dftu_buffer, data) ==
+                  offsetof(runtime::io::Buffer, data) &&
+              offsetof(dftu_buffer, size) ==
+                  offsetof(runtime::io::Buffer, size) &&
+              sizeof(dftu_buffer::size) == sizeof(runtime::io::Buffer::size));
+static_assert(sizeof(dftu_socket_address::u) ==
+              sizeof(runtime::io::SocketAddress::bytes));
+
+dftu_status refuse(::dftu_ctx* ctx, dstd::StringView op, dstd::StringView why) {
+    return host_fail(ctx, DFTU_E_INVALID, dstd::fmt<"{}: {}">(op, why));
+}
+
+// The enum of a C value, whose last value is `last`. The two have the same
+// values, as checked above.
+template <class E>
+dstd::Optional<E> enum_of(std::int32_t value, E last) {
+    if (value < 0 || value > code(last)) return dstd::nullopt;
+    return static_cast<E>(value);
+}
+
+dstd::Optional<runtime::io::MessageFlags> message_flags_of(
+    dftu_message_flags flags) {
+    using runtime::io::MessageFlags;
+    if ((flags & ~code(MessageFlags::Peek | MessageFlags::WaitAll)) != 0)
+        return dstd::nullopt;
+    return static_cast<MessageFlags>(flags);
+}
+
+// A number that no handle of this system has gives the invalid one, so the
+// operation fails with EBADF and never reaches another file.
+template <class Native>
+Native native_of(std::int64_t handle) {
+    const auto native = static_cast<Native>(handle);
+    return static_cast<std::int64_t>(native) == handle
+               ? native
+               : static_cast<Native>(-1);
+}
+
+dstd::NativeHandle file_of(std::int64_t file) {
+    return native_of<dstd::NativeHandle>(file);
+}
+
+dstd::NativeSocket socket_of(std::int64_t socket) {
+    return native_of<dstd::NativeSocket>(socket);
+}
+
+// Stores the result of an operation that did not fail in `slot`, if any.
+template <class Slot>
+void end_io(plugins::AbiTask* task, dstd::StringView op, std::int64_t result,
+            Slot* slot) {
     if (io_ok(task, op, result) && slot != nullptr)
         *slot = static_cast<Slot>(result);
 }
 
+// The same for a new file or socket, which closes unless the slot takes it.
+template <class Owner>
+void end_io(plugins::AbiTask* task, dstd::StringView op,
+            dstd::Expected<Owner, int> made, std::int64_t* slot) {
+    if (io_ok(task, op, made ? 0 : -made.error()))
+        *slot = static_cast<std::int64_t>(made->release());
+}
+
+// Runs one I/O call and stores what it gives in `slot`. `op` is a literal.
+template <class Slot, class Make>
+coro::CoroTask<void> io_body(plugins::AbiTask* task, dstd::StringView op,
+                             Slot* slot, Make make) {
+    auto call = make();
+    auto result = co_await call;
+    end_io(task, op, std::move(result), slot);
+}
+
+// `make(task)` builds the body before the call returns.
 template <class Make>
 dftu_status start_task(::dftu_ctx* ctx, ::dftu_task** out, Make&& make) {
     if (out == nullptr)
@@ -152,187 +253,223 @@ dftu_status start_task(::dftu_ctx* ctx, ::dftu_task** out, Make&& make) {
 
 // The caller's result slot must outlive the task.
 template <class Slot, class Make>
-dftu_status io_start(::dftu_ctx* ctx, ::dftu_task** out, dstd::String op,
+dftu_status io_start(::dftu_ctx* ctx, ::dftu_task** out, dstd::StringView op,
                      Slot* slot, Make make) {
-    return start_task(ctx, out, [=](plugins::AbiTask* task) {
-        return io_body<Slot>(task, op, slot, make);
+    return start_task(ctx, out, [&](plugins::AbiTask* task) {
+        return io_body<Slot>(task, op, slot, std::move(make));
     });
 }
 
 // The path is copied into the task: the plugin's buffer need not outlive the
 // call. `make(copy)` gives the I/O call.
 template <class Slot, class Make>
-dftu_status io_path_start(::dftu_ctx* ctx, ::dftu_task** out, dstd::String op,
-                          dstd::StringView path, Slot* slot, Make make) {
-    if (path.data() == nullptr)
-        return host_fail(ctx, DFTU_E_INVALID,
-                         dstd::fmt<"{}: path is NULL">(op));
-    const dstd::String copy(path);
-    return io_start(ctx, out, op, slot, [=] { return make(copy); });
+dftu_status io_path_start(::dftu_ctx* ctx, ::dftu_task** out,
+                          dstd::StringView op, dstd::StringView path,
+                          Slot* slot, Make make) {
+    if (path.data() == nullptr) return refuse(ctx, op, "path is NULL");
+    return io_start(ctx, out, op, slot,
+                    [make, copy = dstd::String(path)] { return make(copy); });
 }
 
 // The same for a call on two paths.
 template <class Make>
-dftu_status io_paths_start(::dftu_ctx* ctx, ::dftu_task** out, dstd::String op,
-                           dstd::StringView first, dstd::StringView second,
-                           Make make) {
+dftu_status io_paths_start(::dftu_ctx* ctx, ::dftu_task** out,
+                           dstd::StringView op, dstd::StringView first,
+                           dstd::StringView second, Make make) {
     if (first.data() == nullptr || second.data() == nullptr)
-        return host_fail(ctx, DFTU_E_INVALID,
-                         dstd::fmt<"{}: a path is NULL">(op));
-    const dstd::String first_copy(first);
-    const dstd::String second_copy(second);
+        return refuse(ctx, op, "a path is NULL");
     return io_start(ctx, out, op, static_cast<std::int64_t*>(nullptr),
-                    [=] { return make(first_copy, second_copy); });
+                    [make, first_copy = dstd::String(first),
+                     second_copy = dstd::String(second)] {
+                        return make(first_copy, second_copy);
+                    });
+}
+
+// The calls that make a file or a socket refuse a NULL slot, which would leak
+// it.
+template <class Make>
+dftu_status new_handle_start(::dftu_ctx* ctx, ::dftu_task** out,
+                             dstd::StringView op, std::int64_t* slot,
+                             Make make) {
+    if (slot == nullptr) return refuse(ctx, op, "the result slot is NULL");
+    return io_start(ctx, out, op, slot, std::move(make));
+}
+
+// `make(pieces)` gives the call on the buffers, which the caller keeps.
+template <class Make>
+dftu_status buffers_start(::dftu_ctx* ctx, ::dftu_task** out,
+                          dstd::StringView op, const dftu_buffer* buffers,
+                          std::int32_t count, std::int64_t* out_n, Make make) {
+    if (count < 0 || (buffers == nullptr && count > 0))
+        return refuse(ctx, op, "the buffers are NULL or their count negative");
+    // The cast is safe: the layouts match, as checked above.
+    const dstd::Span<const runtime::io::Buffer> pieces(
+        reinterpret_cast<const runtime::io::Buffer*>(buffers),
+        static_cast<std::size_t>(count));
+    return io_start(ctx, out, op, out_n, [=] { return make(pieces); });
+}
+
+// The ring takes a position below zero as the current one, so a larger one must
+// not reach it.
+bool is_position(std::uint64_t off) {
+    return off <=
+           static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
 }
 
 dftu_status io_open(::dftu_ctx* ctx, void*, const char* path,
-                    std::int32_t flags, std::int32_t mode, std::int32_t* out_fd,
+                    const dftu_open_options* options, std::int64_t* out_file,
                     ::dftu_task** out) {
-    return io_path_start(
-        ctx, out, "open", view_of(path), out_fd, [=](dstd::CStringView copy) {
-            return runtime::io::open(copy, flags, static_cast<mode_t>(mode));
-        });
+    if (path == nullptr) return refuse(ctx, "open", "path is NULL");
+    dstd::OpenOptions how;
+    if (options != nullptr) {
+        dftu_open_options given{};
+        if (options->struct_size > sizeof(given) ||
+            !common::copy_struct(&given, sizeof(given), options,
+                                 options->struct_size, sizeof(given)))
+            return refuse(ctx, "open", "the options have a wrong struct_size");
+        const auto access = enum_of(given.access, dstd::Access::Append);
+        const auto creation =
+            enum_of(given.creation, dstd::Creation::AlwaysNew);
+        const auto caching = enum_of(given.caching, dstd::Caching::Bypass);
+        if (!access || !creation || !caching)
+            return refuse(ctx, "open", "unknown access, creation or caching");
+        how = {*access, *creation, *caching, given.mode};
+    }
+    return new_handle_start(ctx, out, "open", out_file,
+                            [how, copy = dstd::String(path)] {
+                                return runtime::io::open(copy, how);
+                            });
 }
 
-dftu_status io_close(::dftu_ctx* ctx, void*, std::int32_t fd,
+dftu_status io_close(::dftu_ctx* ctx, void*, std::int64_t file,
                      ::dftu_task** out) {
     return io_start(ctx, out, "close", static_cast<std::int64_t*>(nullptr),
-                    [=] { return runtime::io::close(fd); });
+                    [=] { return runtime::io::close(file_of(file)); });
 }
 
-dftu_status io_read(::dftu_ctx* ctx, void*, std::int32_t fd, void* buf,
+dftu_status io_read(::dftu_ctx* ctx, void*, std::int64_t file, void* buf,
                     std::uint64_t len, std::int64_t* out_n, ::dftu_task** out) {
     return io_start(ctx, out, "read", out_n, [=] {
-        return runtime::io::read(fd, buf, static_cast<std::size_t>(len));
+        return runtime::io::read(file_of(file), buf,
+                                 static_cast<std::size_t>(len));
     });
 }
 
-dftu_status io_write(::dftu_ctx* ctx, void*, std::int32_t fd, const void* buf,
+dftu_status io_write(::dftu_ctx* ctx, void*, std::int64_t file, const void* buf,
                      std::uint64_t len, std::int64_t* out_n,
                      ::dftu_task** out) {
     return io_start(ctx, out, "write", out_n, [=] {
-        return runtime::io::write(fd, buf, static_cast<std::size_t>(len));
+        return runtime::io::write(file_of(file), buf,
+                                  static_cast<std::size_t>(len));
     });
 }
 
-dftu_status io_pread(::dftu_ctx* ctx, void*, std::int32_t fd, void* buf,
+dftu_status io_pread(::dftu_ctx* ctx, void*, std::int64_t file, void* buf,
                      std::uint64_t len, std::uint64_t off, std::int64_t* out_n,
                      ::dftu_task** out) {
+    if (!is_position(off)) return refuse(ctx, "pread", "off is too large");
     return io_start(ctx, out, "pread", out_n, [=] {
-        return runtime::io::pread(fd, buf, static_cast<std::size_t>(len), off);
+        return runtime::io::pread(file_of(file), buf,
+                                  static_cast<std::size_t>(len), off);
     });
 }
 
-dftu_status io_pwrite(::dftu_ctx* ctx, void*, std::int32_t fd, const void* buf,
-                      std::uint64_t len, std::uint64_t off, std::int64_t* out_n,
-                      ::dftu_task** out) {
+dftu_status io_pwrite(::dftu_ctx* ctx, void*, std::int64_t file,
+                      const void* buf, std::uint64_t len, std::uint64_t off,
+                      std::int64_t* out_n, ::dftu_task** out) {
+    if (!is_position(off)) return refuse(ctx, "pwrite", "off is too large");
     return io_start(ctx, out, "pwrite", out_n, [=] {
-        return runtime::io::pwrite(fd, buf, static_cast<std::size_t>(len), off);
+        return runtime::io::pwrite(file_of(file), buf,
+                                   static_cast<std::size_t>(len), off);
     });
 }
 
-dftu_status io_fsync(::dftu_ctx* ctx, void*, std::int32_t fd,
+dftu_status io_fsync(::dftu_ctx* ctx, void*, std::int64_t file,
                      ::dftu_task** out) {
     return io_start(ctx, out, "fsync", static_cast<std::int64_t*>(nullptr),
-                    [=] { return runtime::io::fsync(fd); });
+                    [=] { return runtime::io::fsync(file_of(file)); });
 }
 
-dftu_status io_ftruncate(::dftu_ctx* ctx, void*, std::int32_t fd,
+dftu_status io_ftruncate(::dftu_ctx* ctx, void*, std::int64_t file,
                          std::uint64_t len, ::dftu_task** out) {
     return io_start(ctx, out, "ftruncate", static_cast<std::int64_t*>(nullptr),
-                    [=] { return runtime::io::ftruncate(fd, len); });
+                    [=] { return runtime::io::ftruncate(file_of(file), len); });
 }
 
-coro::CoroTask<void> fstat_body(plugins::AbiTask* task, std::int32_t fd,
+coro::CoroTask<void> fstat_body(plugins::AbiTask* task, std::int64_t file,
                                 dftu_stat* out) {
-    struct stat st{};
-    const ssize_t rc = co_await runtime::io::fstat(fd, &st);
+    dstd::fs::FileStat st;
+    const std::int64_t rc = co_await runtime::io::fstat(file_of(file), &st);
     if (!io_ok(task, "fstat", rc) || out == nullptr) co_return;
-    out->size = static_cast<std::uint64_t>(st.st_size);
-#if defined(__APPLE__)
-    const struct timespec& mt = st.st_mtimespec;
-#else
-    const struct timespec& mt = st.st_mtim;
-#endif
-    out->mtime_ns = static_cast<std::uint64_t>(mt.tv_sec) * 1000000000ull +
-                    static_cast<std::uint64_t>(mt.tv_nsec);
-    out->mode = static_cast<std::uint32_t>(st.st_mode);
+    out->size = st.size;
+    out->mtime_ns = st.mtime_ns;
+    out->mode = st.mode;
 }
 
-dftu_status io_fstat(::dftu_ctx* ctx, void*, std::int32_t fd, dftu_stat* out_st,
-                     ::dftu_task** out) {
+dftu_status io_fstat(::dftu_ctx* ctx, void*, std::int64_t file,
+                     dftu_stat* out_st, ::dftu_task** out) {
     return start_task(ctx, out, [=](plugins::AbiTask* task) {
-        return fstat_body(task, fd, out_st);
+        return fstat_body(task, file, out_st);
     });
 }
 
-dftu_status io_readv(::dftu_ctx* ctx, void*, std::int32_t fd,
-                     const struct iovec* iov, std::int32_t iovcnt,
+dftu_status io_readv(::dftu_ctx* ctx, void*, std::int64_t file,
+                     const dftu_buffer* buffers, std::int32_t buffer_count,
                      std::int64_t* out_n, ::dftu_task** out) {
-    return io_start(ctx, out, "readv", out_n,
-                    [=] { return runtime::io::readv(fd, iov, iovcnt); });
+    return buffers_start(ctx, out, "readv", buffers, buffer_count, out_n,
+                         [=](dstd::Span<const runtime::io::Buffer> pieces) {
+                             return runtime::io::readv(file_of(file), pieces);
+                         });
 }
 
-dftu_status io_writev(::dftu_ctx* ctx, void*, std::int32_t fd,
-                      const struct iovec* iov, std::int32_t iovcnt,
+dftu_status io_writev(::dftu_ctx* ctx, void*, std::int64_t file,
+                      const dftu_buffer* buffers, std::int32_t buffer_count,
                       std::int64_t* out_n, ::dftu_task** out) {
-    return io_start(ctx, out, "writev", out_n,
-                    [=] { return runtime::io::writev(fd, iov, iovcnt); });
+    return buffers_start(ctx, out, "writev", buffers, buffer_count, out_n,
+                         [=](dstd::Span<const runtime::io::Buffer> pieces) {
+                             return runtime::io::writev(file_of(file), pieces);
+                         });
 }
 
-dftu_status io_preadv(::dftu_ctx* ctx, void*, std::int32_t fd,
-                      const struct iovec* iov, std::int32_t iovcnt,
+dftu_status io_preadv(::dftu_ctx* ctx, void*, std::int64_t file,
+                      const dftu_buffer* buffers, std::int32_t buffer_count,
                       std::uint64_t off, std::int64_t* out_n,
                       ::dftu_task** out) {
-    return io_start(ctx, out, "preadv", out_n,
-                    [=] { return runtime::io::preadv(fd, iov, iovcnt, off); });
+    if (!is_position(off)) return refuse(ctx, "preadv", "off is too large");
+    return buffers_start(ctx, out, "preadv", buffers, buffer_count, out_n,
+                         [=](dstd::Span<const runtime::io::Buffer> pieces) {
+                             return runtime::io::preadv(file_of(file), pieces,
+                                                        off);
+                         });
 }
 
-dftu_status io_pwritev(::dftu_ctx* ctx, void*, std::int32_t fd,
-                       const struct iovec* iov, std::int32_t iovcnt,
+dftu_status io_pwritev(::dftu_ctx* ctx, void*, std::int64_t file,
+                       const dftu_buffer* buffers, std::int32_t buffer_count,
                        std::uint64_t off, std::int64_t* out_n,
                        ::dftu_task** out) {
-    return io_start(ctx, out, "pwritev", out_n,
-                    [=] { return runtime::io::pwritev(fd, iov, iovcnt, off); });
+    if (!is_position(off)) return refuse(ctx, "pwritev", "off is too large");
+    return buffers_start(ctx, out, "pwritev", buffers, buffer_count, out_n,
+                         [=](dstd::Span<const runtime::io::Buffer> pieces) {
+                             return runtime::io::pwritev(file_of(file), pieces,
+                                                         off);
+                         });
 }
 
-dftu_status io_lseek(::dftu_ctx* ctx, void*, std::int32_t fd, std::int64_t off,
-                     std::int32_t whence, std::int64_t* out_off,
-                     ::dftu_task** out) {
-    return io_start(ctx, out, "lseek", out_off,
-                    [=] { return runtime::io::lseek(fd, off, whence); });
+dftu_status io_lseek(::dftu_ctx* ctx, void*, std::int64_t file,
+                     std::int64_t off, std::int32_t whence,
+                     std::int64_t* out_off, ::dftu_task** out) {
+    return io_start(ctx, out, "lseek", out_off, [=] {
+        return runtime::io::lseek(file_of(file), off, whence);
+    });
 }
 
-dftu_status io_sendfile(::dftu_ctx* ctx, void*, std::int32_t out_fd,
-                        std::int32_t in_fd, std::uint64_t off,
+dftu_status io_sendfile(::dftu_ctx* ctx, void*, std::int64_t out_file,
+                        std::int64_t in_file, std::uint64_t off,
                         std::uint64_t count, std::int64_t* out_n,
                         ::dftu_task** out) {
     return io_start(ctx, out, "sendfile", out_n, [=] {
-        return runtime::io::sendfile(out_fd, in_fd, off,
+        return runtime::io::sendfile(file_of(out_file), file_of(in_file), off,
                                      static_cast<std::size_t>(count));
-    });
-}
-
-dftu_status io_accept(::dftu_ctx* ctx, void*, std::int32_t fd,
-                      struct sockaddr* addr, socklen_t* addrlen,
-                      std::int32_t* out_fd, ::dftu_task** out) {
-    return io_start(ctx, out, "accept", out_fd,
-                    [=] { return runtime::io::accept(fd, addr, addrlen); });
-}
-
-dftu_status io_recv(::dftu_ctx* ctx, void*, std::int32_t fd, void* buf,
-                    std::uint64_t len, std::int32_t flags, std::int64_t* out_n,
-                    ::dftu_task** out) {
-    return io_start(ctx, out, "recv", out_n, [=] {
-        return runtime::io::recv(fd, buf, static_cast<std::size_t>(len), flags);
-    });
-}
-
-dftu_status io_send(::dftu_ctx* ctx, void*, std::int32_t fd, const void* buf,
-                    std::uint64_t len, std::int32_t flags, std::int64_t* out_n,
-                    ::dftu_task** out) {
-    return io_start(ctx, out, "send", out_n, [=] {
-        return runtime::io::send(fd, buf, static_cast<std::size_t>(len), flags);
     });
 }
 
@@ -364,124 +501,184 @@ dftu_status io_mkdir(::dftu_ctx* ctx, void*, const char* path,
     return io_path_start(
         ctx, out, "mkdir", view_of(path), static_cast<std::int64_t*>(nullptr),
         [=](dstd::CStringView copy) {
-            return runtime::io::mkdir(copy, static_cast<mode_t>(mode));
+            return runtime::io::mkdir(copy, static_cast<std::uint32_t>(mode));
         });
 }
 
-dftu_status io_fadvise(::dftu_ctx* ctx, void*, std::int32_t fd,
+dftu_status io_fadvise(::dftu_ctx* ctx, void*, std::int64_t file,
                        std::uint64_t off, std::uint64_t len,
                        std::int32_t advice, ::dftu_task** out) {
-    return io_start(ctx, out, "fadvise", static_cast<std::int64_t*>(nullptr),
-                    [=] { return runtime::io::fadvise(fd, off, len, advice); });
+    return io_start(
+        ctx, out, "fadvise", static_cast<std::int64_t*>(nullptr),
+        [=] { return runtime::io::fadvise(file_of(file), off, len, advice); });
 }
 
-dftu_status io_linkat(::dftu_ctx* ctx, void*, std::int32_t from_dirfd,
-                      const char* from, std::int32_t to_dirfd, const char* to,
+dftu_status io_linkat(::dftu_ctx* ctx, void*, std::int64_t from_dir,
+                      const char* from, std::int64_t to_dir, const char* to,
                       std::int32_t flags, ::dftu_task** out) {
     return io_paths_start(
         ctx, out, "linkat", view_of(from), view_of(to),
         [=](dstd::CStringView from_copy, dstd::CStringView to_copy) {
-            return runtime::io::linkat(from_dirfd, from_copy, to_dirfd, to_copy,
-                                       flags);
+            return runtime::io::linkat(file_of(from_dir), from_copy,
+                                       file_of(to_dir), to_copy, flags);
         });
 }
 
 dftu_status io_symlinkat(::dftu_ctx* ctx, void*, const char* target,
-                         std::int32_t dirfd, const char* link,
+                         std::int64_t dir, const char* link,
                          ::dftu_task** out) {
     return io_paths_start(
         ctx, out, "symlinkat", view_of(target), view_of(link),
         [=](dstd::CStringView target_copy, dstd::CStringView link_copy) {
-            return runtime::io::symlinkat(target_copy, dirfd, link_copy);
+            return runtime::io::symlinkat(target_copy, file_of(dir), link_copy);
         });
 }
 
-dftu_status io_socket(::dftu_ctx* ctx, void*, std::int32_t domain,
-                      std::int32_t type, std::int32_t protocol,
-                      std::int32_t* out_fd, ::dftu_task** out) {
-    return io_start(ctx, out, "socket", out_fd, [=] {
-        return runtime::io::socket(domain, type, protocol);
+dftu_status io_socket(::dftu_ctx* ctx, void*, dftu_socket_family family,
+                      dftu_socket_kind kind, std::int64_t* out_socket,
+                      ::dftu_task** out) {
+    const auto of_family = enum_of(family, runtime::io::SocketFamily::Unix);
+    const auto of_kind = enum_of(kind, runtime::io::SocketKind::Datagram);
+    if (!of_family || !of_kind)
+        return refuse(ctx, "socket", "unknown family or kind");
+    return new_handle_start(ctx, out, "socket", out_socket, [=] {
+        return runtime::io::socket(*of_family, *of_kind);
     });
 }
 
-// The address is copied into the task: the plugin's buffer need not outlive
-// the call.
-bool copy_sockaddr(::dftu_ctx* ctx, dstd::StringView op,
-                   const struct sockaddr* addr, socklen_t addrlen,
-                   struct sockaddr_storage* out) {
-    if (addr == nullptr || addrlen > sizeof(*out)) {
-        host_fail(ctx, DFTU_E_INVALID,
-                  dstd::fmt<"{}: the socket address is NULL or too long">(op));
-        return false;
-    }
-    std::memset(out, 0, sizeof(*out));
-    std::memcpy(out, addr, addrlen);
-    return true;
-}
-
-// The socket-address calls: copy the address, then run the call as a task.
-template <class Call>
-dftu_status sockaddr_start(::dftu_ctx* ctx, std::int32_t fd,
-                           const struct sockaddr* addr, socklen_t addrlen,
-                           ::dftu_task** out, dstd::StringView op, Call call) {
-    struct sockaddr_storage ss;
-    if (!copy_sockaddr(ctx, op, addr, addrlen, &ss)) return DFTU_E_INVALID;
+dftu_status io_close_socket(::dftu_ctx* ctx, void*, std::int64_t socket,
+                            ::dftu_task** out) {
     return io_start(
-        ctx, out, dstd::String(op), static_cast<std::int64_t*>(nullptr), [=] {
-            return call(fd, reinterpret_cast<const struct sockaddr*>(&ss),
-                        addrlen);
-        });
+        ctx, out, "close_socket", static_cast<std::int64_t*>(nullptr),
+        [=] { return runtime::io::close_socket(socket_of(socket)); });
 }
 
-dftu_status io_connect(::dftu_ctx* ctx, void*, std::int32_t fd,
-                       const struct sockaddr* addr, socklen_t addrlen,
-                       ::dftu_task** out) {
-    return sockaddr_start(ctx, fd, addr, addrlen, out, "connect",
-                          runtime::io::connect);
+// The address is copied into the task: the plugin's struct need not outlive the
+// call.
+template <class Call>
+dftu_status address_start(::dftu_ctx* ctx, ::dftu_task** out,
+                          dstd::StringView op, std::int64_t socket,
+                          const dftu_socket_address* address, Call call) {
+    runtime::io::SocketAddress copy;
+    if (address == nullptr || address->size > sizeof(copy.bytes))
+        return refuse(ctx, op, "the socket address is NULL or too long");
+    std::memcpy(copy.bytes, address->u.bytes, address->size);
+    copy.size = address->size;
+    return io_start(ctx, out, op, static_cast<std::int64_t*>(nullptr),
+                    [=] { return call(socket_of(socket), copy); });
 }
 
-dftu_status io_bind(::dftu_ctx* ctx, void*, std::int32_t fd,
-                    const struct sockaddr* addr, socklen_t addrlen,
-                    ::dftu_task** out) {
-    return sockaddr_start(ctx, fd, addr, addrlen, out, "bind",
-                          runtime::io::bind);
+dftu_status io_connect(::dftu_ctx* ctx, void*, std::int64_t socket,
+                       const dftu_socket_address* address, ::dftu_task** out) {
+    return address_start(ctx, out, "connect", socket, address,
+                         runtime::io::connect);
 }
 
-dftu_status io_listen(::dftu_ctx* ctx, void*, std::int32_t fd,
+dftu_status io_bind(::dftu_ctx* ctx, void*, std::int64_t socket,
+                    const dftu_socket_address* address, ::dftu_task** out) {
+    return address_start(ctx, out, "bind", socket, address, runtime::io::bind);
+}
+
+dftu_status io_listen(::dftu_ctx* ctx, void*, std::int64_t socket,
                       std::int32_t backlog, ::dftu_task** out) {
-    return io_start(ctx, out, "listen", static_cast<std::int64_t*>(nullptr),
-                    [=] { return runtime::io::listen(fd, backlog); });
+    return io_start(
+        ctx, out, "listen", static_cast<std::int64_t*>(nullptr),
+        [=] { return runtime::io::listen(socket_of(socket), backlog); });
 }
 
-dftu_status io_shutdown(::dftu_ctx* ctx, void*, std::int32_t fd,
-                        std::int32_t how, ::dftu_task** out) {
-    return io_start(ctx, out, "shutdown", static_cast<std::int64_t*>(nullptr),
-                    [=] { return runtime::io::shutdown(fd, how); });
+coro::CoroTask<void> accept_body(plugins::AbiTask* task, std::int64_t listener,
+                                 dftu_socket_address* out_peer,
+                                 std::int64_t* out_socket) {
+    runtime::io::SocketAddress peer;
+    auto accepting = runtime::io::accept(socket_of(listener),
+                                         out_peer != nullptr ? &peer : nullptr);
+    auto accepted = co_await accepting;
+    if (accepted && out_peer != nullptr) {
+        std::memcpy(out_peer->u.bytes, peer.bytes, peer.size);
+        out_peer->size = peer.size;
+    }
+    end_io(task, "accept", std::move(accepted), out_socket);
 }
 
-dftu_status io_sendmsg(::dftu_ctx* ctx, void*, std::int32_t fd,
+dftu_status io_accept(::dftu_ctx* ctx, void*, std::int64_t listener,
+                      dftu_socket_address* out_peer, std::int64_t* out_socket,
+                      ::dftu_task** out) {
+    if (out_socket == nullptr)
+        return refuse(ctx, "accept", "the result slot is NULL");
+    return start_task(ctx, out, [=](plugins::AbiTask* task) {
+        return accept_body(task, listener, out_peer, out_socket);
+    });
+}
+
+dftu_status io_shutdown(::dftu_ctx* ctx, void*, std::int64_t socket,
+                        dftu_shutdown_side side, ::dftu_task** out) {
+    const auto of_side = enum_of(side, runtime::io::ShutdownSide::Both);
+    if (!of_side) return refuse(ctx, "shutdown", "unknown side");
+    return io_start(
+        ctx, out, "shutdown", static_cast<std::int64_t*>(nullptr),
+        [=] { return runtime::io::shutdown(socket_of(socket), *of_side); });
+}
+
+dftu_status io_recv(::dftu_ctx* ctx, void*, std::int64_t socket, void* buf,
+                    std::uint64_t len, dftu_message_flags flags,
+                    std::int64_t* out_n, ::dftu_task** out) {
+    const auto of_flags = message_flags_of(flags);
+    if (!of_flags) return refuse(ctx, "recv", "unknown message flag");
+    return io_start(ctx, out, "recv", out_n, [=] {
+        return runtime::io::recv(socket_of(socket), buf,
+                                 static_cast<std::size_t>(len), *of_flags);
+    });
+}
+
+dftu_status io_send(::dftu_ctx* ctx, void*, std::int64_t socket,
+                    const void* buf, std::uint64_t len,
+                    dftu_message_flags flags, std::int64_t* out_n,
+                    ::dftu_task** out) {
+    const auto of_flags = message_flags_of(flags);
+    if (!of_flags) return refuse(ctx, "send", "unknown message flag");
+    return io_start(ctx, out, "send", out_n, [=] {
+        return runtime::io::send(socket_of(socket), buf,
+                                 static_cast<std::size_t>(len), *of_flags);
+    });
+}
+
+dftu_status io_sendv(::dftu_ctx* ctx, void*, std::int64_t socket,
+                     const dftu_buffer* buffers, std::int32_t buffer_count,
+                     dftu_message_flags flags, std::int64_t* out_n,
+                     ::dftu_task** out) {
+    const auto of_flags = message_flags_of(flags);
+    if (!of_flags) return refuse(ctx, "sendv", "unknown message flag");
+    return buffers_start(ctx, out, "sendv", buffers, buffer_count, out_n,
+                         [=](dstd::Span<const runtime::io::Buffer> pieces) {
+                             return runtime::io::sendv(socket_of(socket),
+                                                       pieces, *of_flags);
+                         });
+}
+
+dftu_status io_sendmsg(::dftu_ctx* ctx, void*, std::int64_t socket,
                        const struct msghdr* msg, std::int32_t flags,
                        std::int64_t* out_n, ::dftu_task** out) {
-    if (msg == nullptr)
-        return host_fail(ctx, DFTU_E_INVALID, "sendmsg: msg is NULL");
-    return io_start(ctx, out, "sendmsg", out_n,
-                    [=] { return runtime::io::sendmsg(fd, msg, flags); });
+    if (msg == nullptr) return refuse(ctx, "sendmsg", "msg is NULL");
+    return io_start(ctx, out, "sendmsg", out_n, [=] {
+        return runtime::io::sendmsg(socket_of(socket), msg, flags);
+    });
 }
 
-dftu_status io_recvmsg(::dftu_ctx* ctx, void*, std::int32_t fd,
+dftu_status io_recvmsg(::dftu_ctx* ctx, void*, std::int64_t socket,
                        struct msghdr* msg, std::int32_t flags,
                        std::int64_t* out_n, ::dftu_task** out) {
-    if (msg == nullptr)
-        return host_fail(ctx, DFTU_E_INVALID, "recvmsg: msg is NULL");
-    return io_start(ctx, out, "recvmsg", out_n,
-                    [=] { return runtime::io::recvmsg(fd, msg, flags); });
+    if (msg == nullptr) return refuse(ctx, "recvmsg", "msg is NULL");
+    return io_start(ctx, out, "recvmsg", out_n, [=] {
+        return runtime::io::recvmsg(socket_of(socket), msg, flags);
+    });
 }
 
-dftu_status io_poll_add(::dftu_ctx* ctx, void*, std::int32_t fd,
+dftu_status io_poll_add(::dftu_ctx* ctx, void*, std::int64_t file,
                         std::uint32_t events, std::uint32_t* out_events,
                         ::dftu_task** out) {
-    return io_start(ctx, out, "poll_add", out_events,
-                    [=] { return runtime::io::poll_add(fd, events); });
+    return io_start(ctx, out, "poll_add", out_events, [=] {
+        return runtime::io::poll_add(file_of(file), events);
+    });
 }
 
 #ifdef __linux__
@@ -490,12 +687,12 @@ std::int64_t timestamp_ns(const runtime::io::StatxTimestamp& t) {
     return t.sec * 1000000000ll + static_cast<std::int64_t>(t.nsec);
 }
 
-coro::CoroTask<void> statx_body(plugins::AbiTask* task, std::int32_t dirfd,
+coro::CoroTask<void> statx_body(plugins::AbiTask* task, std::int64_t dir,
                                 dstd::String path, std::int32_t flags,
                                 std::uint32_t mask, dftu_statx* out) {
     runtime::io::Statx st{};
-    const ssize_t rc =
-        co_await runtime::io::statx(dirfd, path, flags, mask, &st);
+    const std::int64_t rc =
+        co_await runtime::io::statx(file_of(dir), path, flags, mask, &st);
     if (!io_ok(task, "statx", rc) || out == nullptr) co_return;
     out->attributes = st.attributes;
     out->ino = st.ino;
@@ -518,127 +715,111 @@ coro::CoroTask<void> statx_body(plugins::AbiTask* task, std::int32_t dirfd,
     out->dev_minor = st.dev_minor;
 }
 
-dftu_status io_statx(::dftu_ctx* ctx, void*, std::int32_t dirfd,
-                     const char* path, std::int32_t flags, std::uint32_t mask,
-                     dftu_statx* out_st, ::dftu_task** out) {
-    if (path == nullptr)
-        return host_fail(ctx, DFTU_E_INVALID, "statx: path is NULL");
-    dstd::String copy(path);
+dftu_status io_statx(::dftu_ctx* ctx, void*, std::int64_t dir, const char* path,
+                     std::int32_t flags, std::uint32_t mask, dftu_statx* out_st,
+                     ::dftu_task** out) {
+    if (path == nullptr) return refuse(ctx, "statx", "path is NULL");
     return start_task(ctx, out, [=](plugins::AbiTask* task) {
-        return statx_body(task, dirfd, copy, flags, mask, out_st);
+        return statx_body(task, dir, dstd::String(path), flags, mask, out_st);
     });
 }
 
-dftu_status io_fallocate(::dftu_ctx* ctx, void*, std::int32_t fd,
+dftu_status io_fallocate(::dftu_ctx* ctx, void*, std::int64_t file,
                          std::int32_t mode, std::uint64_t off,
                          std::uint64_t len, ::dftu_task** out) {
-    return io_start(ctx, out, "fallocate", static_cast<std::int64_t*>(nullptr),
-                    [=] { return runtime::io::fallocate(fd, mode, off, len); });
+    return io_start(
+        ctx, out, "fallocate", static_cast<std::int64_t*>(nullptr),
+        [=] { return runtime::io::fallocate(file_of(file), mode, off, len); });
 }
 
-dftu_status io_sync_file_range(::dftu_ctx* ctx, void*, std::int32_t fd,
+dftu_status io_sync_file_range(::dftu_ctx* ctx, void*, std::int64_t file,
                                std::uint64_t off, std::uint64_t len,
                                std::uint32_t flags, ::dftu_task** out) {
     return io_start(
-        ctx, out, "sync_file_range", static_cast<std::int64_t*>(nullptr),
-        [=] { return runtime::io::sync_file_range(fd, off, len, flags); });
+        ctx, out, "sync_file_range", static_cast<std::int64_t*>(nullptr), [=] {
+            return runtime::io::sync_file_range(file_of(file), off, len, flags);
+        });
 }
 
-coro::CoroTask<void> splice_body(plugins::AbiTask* task, std::int32_t in_fd,
-                                 std::int64_t* in_off, std::int32_t out_fd,
+coro::CoroTask<void> splice_body(plugins::AbiTask* task, std::int64_t in_file,
+                                 std::int64_t* in_off, std::int64_t out_file,
                                  std::int64_t* out_off, std::uint64_t len,
                                  std::uint32_t flags, std::int64_t* out_n) {
     const std::int64_t from = in_off != nullptr ? *in_off : -1;
     const std::int64_t to = out_off != nullptr ? *out_off : -1;
     const std::int64_t result =
-        static_cast<std::int64_t>(co_await runtime::io::splice(
-            in_fd, from, out_fd, to, static_cast<std::size_t>(len), flags));
+        co_await runtime::io::splice(file_of(in_file), from, file_of(out_file),
+                                     to, static_cast<std::size_t>(len), flags);
     if (!io_ok(task, "splice", result)) co_return;
     if (in_off != nullptr) *in_off += result;
     if (out_off != nullptr) *out_off += result;
     if (out_n != nullptr) *out_n = result;
 }
 
-dftu_status io_splice(::dftu_ctx* ctx, void*, std::int32_t in_fd,
-                      std::int64_t* in_off, std::int32_t out_fd,
+dftu_status io_splice(::dftu_ctx* ctx, void*, std::int64_t in_file,
+                      std::int64_t* in_off, std::int64_t out_file,
                       std::int64_t* out_off, std::uint64_t len,
                       std::uint32_t flags, std::int64_t* out_n,
                       ::dftu_task** out) {
     return start_task(ctx, out, [=](plugins::AbiTask* task) {
-        return splice_body(task, in_fd, in_off, out_fd, out_off, len, flags,
+        return splice_body(task, in_file, in_off, out_file, out_off, len, flags,
                            out_n);
     });
 }
 
-coro::CoroTask<void> openat2_body(plugins::AbiTask* task, std::int32_t dirfd,
-                                  dstd::String path, dftu_open_how how,
-                                  std::int32_t* out_fd) {
-    const runtime::io::OpenHow open_how{how.flags, how.mode, how.resolve};
-    const std::int64_t result = static_cast<std::int64_t>(
-        co_await runtime::io::openat2(dirfd, path, open_how));
-    if (io_ok(task, "openat2", result) && out_fd != nullptr)
-        *out_fd = static_cast<std::int32_t>(result);
-}
-
-dftu_status io_openat2(::dftu_ctx* ctx, void*, std::int32_t dirfd,
+dftu_status io_openat2(::dftu_ctx* ctx, void*, std::int64_t dir,
                        const char* path, const dftu_open_how* how,
-                       std::int32_t* out_fd, ::dftu_task** out) {
+                       std::int64_t* out_file, ::dftu_task** out) {
     if (path == nullptr || how == nullptr)
-        return host_fail(ctx, DFTU_E_INVALID, "openat2: path or how is NULL");
-    const dstd::String copy(path);
-    const dftu_open_how how_copy = *how;
-    return start_task(ctx, out, [=](plugins::AbiTask* task) {
-        return openat2_body(task, dirfd, copy, how_copy, out_fd);
-    });
+        return refuse(ctx, "openat2", "path or how is NULL");
+    const runtime::io::OpenHow how_copy{how->flags, how->mode, how->resolve};
+    return new_handle_start(ctx, out, "openat2", out_file,
+                            [dir, how_copy, copy = dstd::String(path)] {
+                                return runtime::io::openat2(file_of(dir), copy,
+                                                            how_copy);
+                            });
 }
 
 enum class XattrKind { Get, Set, FGet, FSet };
 
 // The name and the arguments live in the frame until the await ends.
 coro::CoroTask<void> xattr_body(plugins::AbiTask* task, XattrKind kind,
-                                dstd::String op, dstd::String path,
-                                std::int32_t fd, dstd::String name, void* value,
-                                std::uint64_t size, std::int32_t flags,
-                                std::int64_t* out_n) {
+                                dstd::StringView op, dstd::String path,
+                                std::int64_t file, dstd::String name,
+                                void* value, std::uint64_t size,
+                                std::int32_t flags, std::int64_t* out_n) {
     const runtime::io::XattrArgs args{name.c_str(), value,
                                       static_cast<std::size_t>(size), flags};
     std::int64_t result = 0;
     switch (kind) {
         case XattrKind::Get:
-            result = static_cast<std::int64_t>(
-                co_await runtime::io::getxattr(path, args));
+            result = co_await runtime::io::getxattr(path, args);
             break;
         case XattrKind::Set:
-            result = static_cast<std::int64_t>(
-                co_await runtime::io::setxattr(path, args));
+            result = co_await runtime::io::setxattr(path, args);
             break;
         case XattrKind::FGet:
-            result = static_cast<std::int64_t>(
-                co_await runtime::io::fgetxattr(fd, args));
+            result = co_await runtime::io::fgetxattr(file_of(file), args);
             break;
         case XattrKind::FSet:
-            result = static_cast<std::int64_t>(
-                co_await runtime::io::fsetxattr(fd, args));
+            result = co_await runtime::io::fsetxattr(file_of(file), args);
             break;
     }
     if (io_ok(task, op, result) && out_n != nullptr) *out_n = result;
 }
 
 dftu_status xattr_null(::dftu_ctx* ctx, dstd::StringView op) {
-    return host_fail(ctx, DFTU_E_INVALID,
-                     dstd::fmt<"{}: the path or name is NULL">(op));
+    return refuse(ctx, op, "the path or name is NULL");
 }
 
-dftu_status xattr_start(::dftu_ctx* ctx, XattrKind kind, dstd::String op,
-                        dstd::StringView path, std::int32_t fd,
+dftu_status xattr_start(::dftu_ctx* ctx, XattrKind kind, dstd::StringView op,
+                        dstd::StringView path, std::int64_t file,
                         dstd::StringView name, void* value, std::uint64_t size,
                         std::int32_t flags, std::int64_t* out_n,
                         ::dftu_task** out) {
-    const dstd::String path_copy(path);
-    const dstd::String name_copy(name);
     return start_task(ctx, out, [=](plugins::AbiTask* task) {
-        return xattr_body(task, kind, op, path_copy, fd, name_copy, value, size,
-                          flags, out_n);
+        return xattr_body(task, kind, op, dstd::String(path), file,
+                          dstd::String(name), value, size, flags, out_n);
     });
 }
 
@@ -658,38 +839,48 @@ dftu_status io_setxattr(::dftu_ctx* ctx, void*, const char* path,
                        const_cast<void*>(value), size, flags, nullptr, out);
 }
 
-dftu_status io_fgetxattr(::dftu_ctx* ctx, void*, std::int32_t fd,
+dftu_status io_fgetxattr(::dftu_ctx* ctx, void*, std::int64_t file,
                          const char* name, void* value, std::uint64_t size,
                          std::int64_t* out_n, ::dftu_task** out) {
     if (name == nullptr) return xattr_null(ctx, "fgetxattr");
-    return xattr_start(ctx, XattrKind::FGet, "fgetxattr", {}, fd, name, value,
+    return xattr_start(ctx, XattrKind::FGet, "fgetxattr", {}, file, name, value,
                        size, 0, out_n, out);
 }
 
-dftu_status io_fsetxattr(::dftu_ctx* ctx, void*, std::int32_t fd,
+dftu_status io_fsetxattr(::dftu_ctx* ctx, void*, std::int64_t file,
                          const char* name, const void* value,
                          std::uint64_t size, std::int32_t flags,
                          ::dftu_task** out) {
     if (name == nullptr) return xattr_null(ctx, "fsetxattr");
-    return xattr_start(ctx, XattrKind::FSet, "fsetxattr", {}, fd, name,
+    return xattr_start(ctx, XattrKind::FSet, "fsetxattr", {}, file, name,
                        const_cast<void*>(value), size, flags, nullptr, out);
 }
 
-dftu_status io_tee(::dftu_ctx* ctx, void*, std::int32_t in_fd,
-                   std::int32_t out_fd, std::uint64_t len, std::uint32_t flags,
-                   std::int64_t* out_n, ::dftu_task** out) {
+dftu_status io_tee(::dftu_ctx* ctx, void*, std::int64_t in_file,
+                   std::int64_t out_file, std::uint64_t len,
+                   std::uint32_t flags, std::int64_t* out_n,
+                   ::dftu_task** out) {
     return io_start(ctx, out, "tee", out_n, [=] {
-        return runtime::io::tee(in_fd, out_fd, static_cast<std::size_t>(len),
-                                flags);
+        return runtime::io::tee(file_of(in_file), file_of(out_file),
+                                static_cast<std::size_t>(len), flags);
     });
 }
 
-dftu_status io_pipe(::dftu_ctx* ctx, void*, std::int32_t fds[2],
+coro::CoroTask<void> pipe_body(plugins::AbiTask* task, std::int64_t* files,
+                               std::int32_t flags) {
+    int ends[2] = {-1, -1};
+    const std::int64_t rc = co_await runtime::io::pipe(ends, flags);
+    if (!io_ok(task, "pipe", rc)) co_return;
+    files[0] = ends[0];
+    files[1] = ends[1];
+}
+
+dftu_status io_pipe(::dftu_ctx* ctx, void*, std::int64_t files[2],
                     std::int32_t flags, ::dftu_task** out) {
-    if (fds == nullptr)
-        return host_fail(ctx, DFTU_E_INVALID, "pipe: fds is NULL");
-    return io_start(ctx, out, "pipe", static_cast<std::int64_t*>(nullptr),
-                    [=] { return runtime::io::pipe(fds, flags); });
+    if (files == nullptr) return refuse(ctx, "pipe", "files is NULL");
+    return start_task(ctx, out, [=](plugins::AbiTask* task) {
+        return pipe_body(task, files, flags);
+    });
 }
 
 #else
@@ -699,30 +890,30 @@ dftu_status io_unsupported(::dftu_ctx* ctx, dstd::StringView op) {
                      dstd::fmt<"{}: not supported on this platform">(op));
 }
 
-dftu_status io_statx(::dftu_ctx* ctx, void*, std::int32_t, const char*,
+dftu_status io_statx(::dftu_ctx* ctx, void*, std::int64_t, const char*,
                      std::int32_t, std::uint32_t, dftu_statx*, ::dftu_task**) {
     return io_unsupported(ctx, "statx");
 }
 
-dftu_status io_fallocate(::dftu_ctx* ctx, void*, std::int32_t, std::int32_t,
+dftu_status io_fallocate(::dftu_ctx* ctx, void*, std::int64_t, std::int32_t,
                          std::uint64_t, std::uint64_t, ::dftu_task**) {
     return io_unsupported(ctx, "fallocate");
 }
 
-dftu_status io_sync_file_range(::dftu_ctx* ctx, void*, std::int32_t,
+dftu_status io_sync_file_range(::dftu_ctx* ctx, void*, std::int64_t,
                                std::uint64_t, std::uint64_t, std::uint32_t,
                                ::dftu_task**) {
     return io_unsupported(ctx, "sync_file_range");
 }
 
-dftu_status io_splice(::dftu_ctx* ctx, void*, std::int32_t, std::int64_t*,
-                      std::int32_t, std::int64_t*, std::uint64_t, std::uint32_t,
+dftu_status io_splice(::dftu_ctx* ctx, void*, std::int64_t, std::int64_t*,
+                      std::int64_t, std::int64_t*, std::uint64_t, std::uint32_t,
                       std::int64_t*, ::dftu_task**) {
     return io_unsupported(ctx, "splice");
 }
 
-dftu_status io_openat2(::dftu_ctx* ctx, void*, std::int32_t, const char*,
-                       const dftu_open_how*, std::int32_t*, ::dftu_task**) {
+dftu_status io_openat2(::dftu_ctx* ctx, void*, std::int64_t, const char*,
+                       const dftu_open_how*, std::int64_t*, ::dftu_task**) {
     return io_unsupported(ctx, "openat2");
 }
 
@@ -737,74 +928,45 @@ dftu_status io_setxattr(::dftu_ctx* ctx, void*, const char*, const char*,
     return io_unsupported(ctx, "setxattr");
 }
 
-dftu_status io_fgetxattr(::dftu_ctx* ctx, void*, std::int32_t, const char*,
+dftu_status io_fgetxattr(::dftu_ctx* ctx, void*, std::int64_t, const char*,
                          void*, std::uint64_t, std::int64_t*, ::dftu_task**) {
     return io_unsupported(ctx, "fgetxattr");
 }
 
-dftu_status io_fsetxattr(::dftu_ctx* ctx, void*, std::int32_t, const char*,
+dftu_status io_fsetxattr(::dftu_ctx* ctx, void*, std::int64_t, const char*,
                          const void*, std::uint64_t, std::int32_t,
                          ::dftu_task**) {
     return io_unsupported(ctx, "fsetxattr");
 }
 
-dftu_status io_tee(::dftu_ctx* ctx, void*, std::int32_t, std::int32_t,
+dftu_status io_tee(::dftu_ctx* ctx, void*, std::int64_t, std::int64_t,
                    std::uint64_t, std::uint32_t, std::int64_t*, ::dftu_task**) {
     return io_unsupported(ctx, "tee");
 }
 
-dftu_status io_pipe(::dftu_ctx* ctx, void*, std::int32_t[2], std::int32_t,
+dftu_status io_pipe(::dftu_ctx* ctx, void*, std::int64_t[2], std::int32_t,
                     ::dftu_task**) {
     return io_unsupported(ctx, "pipe");
 }
 
 #endif
 
-const dftu_io g_io = {sizeof(dftu_io),
-                      io_open,
-                      io_close,
-                      io_read,
-                      io_write,
-                      io_pread,
-                      io_pwrite,
-                      io_fsync,
-                      io_ftruncate,
-                      io_fstat,
-                      io_readv,
-                      io_writev,
-                      io_preadv,
-                      io_pwritev,
-                      io_lseek,
-                      io_sendfile,
-                      io_accept,
-                      io_recv,
-                      io_send,
-                      io_unlink,
-                      io_rmdir,
-                      io_rename,
-                      io_mkdir,
-                      io_fadvise,
-                      io_linkat,
-                      io_symlinkat,
-                      io_socket,
-                      io_connect,
-                      io_bind,
-                      io_listen,
-                      io_shutdown,
-                      io_sendmsg,
-                      io_recvmsg,
-                      io_poll_add,
-                      io_statx,
-                      io_fallocate,
-                      io_sync_file_range,
-                      io_splice,
-                      io_openat2,
-                      io_getxattr,
-                      io_setxattr,
-                      io_fgetxattr,
-                      io_fsetxattr,
-                      io_tee,
-                      io_pipe};
+const dftu_io g_io = {sizeof(dftu_io), io_open,      io_close,
+                      io_read,         io_write,     io_pread,
+                      io_pwrite,       io_fsync,     io_ftruncate,
+                      io_fstat,        io_readv,     io_writev,
+                      io_preadv,       io_pwritev,   io_lseek,
+                      io_sendfile,     io_unlink,    io_rmdir,
+                      io_rename,       io_mkdir,     io_fadvise,
+                      io_linkat,       io_symlinkat, io_socket,
+                      io_close_socket, io_connect,   io_bind,
+                      io_listen,       io_accept,    io_shutdown,
+                      io_recv,         io_send,      io_sendv,
+                      io_sendmsg,      io_recvmsg,   io_poll_add,
+                      io_statx,        io_fallocate, io_sync_file_range,
+                      io_splice,       io_openat2,   io_getxattr,
+                      io_setxattr,     io_fgetxattr, io_fsetxattr,
+                      io_tee,          io_pipe};
 
 // DDSketch lacks a mean, so the box tracks the running weighted sum.
 struct SketchBox : dstd::HeapObject {

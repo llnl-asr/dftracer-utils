@@ -19,6 +19,14 @@ A backend takes an ``IoOp``, runs it, sets ``result`` and calls ``complete``.
 The submitter owns the ``IoOp``, so a submit allocates nothing.
 The backend must not touch the operation after ``complete``, which can destroy it.
 
+``result`` holds a count or 0, or a negative errno.
+It never holds a new file or socket.
+An operation that makes one stores it in the ``IoOp`` and gives 0:
+
+- ``Open`` and ``Openat2`` store the file in ``handle``.
+- ``Socket`` stores the socket in ``socket``.
+- ``Accept`` stores the new socket in ``accepted``, and ``socket`` stays the listener.
+
 .. code-block:: cpp
 
    #include <dftracer/utils/runtime/io/backend.h>
@@ -28,11 +36,11 @@ The backend must not touch the operation after ``complete``, which can destroy i
 
    class MyBackend final : public runtime::io::IoBackend {
       public:
-       void start() override {}
+       dstd::Result<void> start() override { return {}; }
        void stop() override {}
        void submit(runtime::io::IoOp& op) override {
            // run_it is yours: read op.kind and the fields of that kind, make
-           // the call and give its value or a negative errno.
+           // the call and give a count, 0 or a negative errno.
            op.result = run_it(op);
            op.complete(op);
        }
@@ -45,6 +53,9 @@ The backend must not touch the operation after ``complete``, which can destroy i
    }
 
    Runtime rt(ExecutorConfig{.io_backend_factory = &make_mine});
+
+The comment on each ``IoOpKind`` says when only Unix or only Linux has it.
+End an operation that you do not run with ``-ENOSYS``.
 
 A backend that holds operations must also do these three things:
 

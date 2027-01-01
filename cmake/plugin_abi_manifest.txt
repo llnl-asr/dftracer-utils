@@ -7,7 +7,7 @@ const DFTU_SVC_FILEIO "dftu.svc.fileio"
 const DFTU_SVC_FILE_FORMATS "dftu.svc.file_formats"
 const DFTU_SVC_FS "dftu.svc.fs"
 const DFTU_SVC_INDEX "dftu.svc.index"
-const DFTU_SVC_IO "dftu.svc.io"
+const DFTU_SVC_IO "dftu.svc.async_io"
 const DFTU_SVC_JSON "dftu.svc.json"
 const DFTU_SVC_MEMORY "dftu.svc.memory"
 const DFTU_SVC_NODES "dftu.svc.nodes"
@@ -22,6 +22,10 @@ const DFTU_SVC_TRACE "dftu.svc.trace"
 const DFTU_SVC_YAML "dftu.svc.yaml"
 const DFTU_TOK_COUNT 26
 const DFTU_WINDOW_UNBOUNDED 9223372036854775807
+enum DFTU_ACCESS_APPEND 3
+enum DFTU_ACCESS_READ 0
+enum DFTU_ACCESS_READ_WRITE 2
+enum DFTU_ACCESS_WRITE 1
 enum DFTU_AGG_ACTIVE 19
 enum DFTU_AGG_APPROX_TOPK 27
 enum DFTU_AGG_ARGMAX 13
@@ -86,6 +90,8 @@ enum DFTU_APPLY_TOPN 4
 enum DFTU_ASOF_BACKWARD 0
 enum DFTU_ASOF_FORWARD 1
 enum DFTU_ASOF_NEAREST 2
+enum DFTU_CACHING_BYPASS 1
+enum DFTU_CACHING_NORMAL 0
 enum DFTU_CHANNEL_F_CREDITS 1
 enum DFTU_CHANNEL_F_MAX_MSG_BYTES 4
 enum DFTU_CHANNEL_F_OVERFLOW 2
@@ -100,6 +106,11 @@ enum DFTU_CMP_LT 2
 enum DFTU_CMP_NE 5
 enum DFTU_CONCAT_DIAGONAL 1
 enum DFTU_CONCAT_VERTICAL 0
+enum DFTU_CREATION_ALWAYS_NEW 4
+enum DFTU_CREATION_IF_NEEDED 1
+enum DFTU_CREATION_ONLY_IF_NEW 2
+enum DFTU_CREATION_OPEN_EXISTING 0
+enum DFTU_CREATION_TRUNCATE_EXISTING 3
 enum DFTU_CUT_INNER 2
 enum DFTU_CUT_RIGHT 1
 enum DFTU_DT_CEIL 1
@@ -224,6 +235,9 @@ enum DFTU_MERGE_MAX 2
 enum DFTU_MERGE_MIN 1
 enum DFTU_MERGE_SUM 0
 enum DFTU_MERGE_UNION 3
+enum DFTU_MESSAGE_NONE 0
+enum DFTU_MESSAGE_PEEK 1
+enum DFTU_MESSAGE_WAIT_ALL 2
 enum DFTU_NORM_NFC 0
 enum DFTU_NORM_NFD 2
 enum DFTU_NORM_NFKC 1
@@ -284,6 +298,14 @@ enum DFTU_SCALAR_TAG_I64 0
 enum DFTU_SCALAR_TAG_NULL 5
 enum DFTU_SCALAR_TAG_STR 3
 enum DFTU_SCALAR_TAG_U64 1
+enum DFTU_SHUTDOWN_BOTH 2
+enum DFTU_SHUTDOWN_RECEIVE 0
+enum DFTU_SHUTDOWN_SEND 1
+enum DFTU_SOCKET_FAMILY_IPV4 0
+enum DFTU_SOCKET_FAMILY_IPV6 1
+enum DFTU_SOCKET_FAMILY_UNIX 2
+enum DFTU_SOCKET_KIND_DATAGRAM 1
+enum DFTU_SOCKET_KIND_STREAM 0
 enum DFTU_STR_ALNUM 0
 enum DFTU_STR_ALPHA 1
 enum DFTU_STR_CAPITALIZE 0
@@ -540,6 +562,8 @@ field dftu_apply_sort_args.n_by offset 16 size 4
 field dftu_apply_tail_args.n offset 0 size 8
 field dftu_apply_topn_args.k offset 24 size 8
 field dftu_apply_topn_args.sort offset 0 size 24
+field dftu_buffer.data offset 0 size 8
+field dftu_buffer.size offset 8 size 8
 field dftu_bytes.data offset 0 size 8
 field dftu_bytes.free_fn offset 16 size 8
 field dftu_bytes.len offset 8 size 8
@@ -642,49 +666,51 @@ field dftu_index_leaf.value offset 24 size 8
 field dftu_index_out.append offset 16 size 8
 field dftu_index_out.self offset 8 size 8
 field dftu_index_out.struct_size offset 0 size 4
-field dftu_io.accept offset 128 size 8
-field dftu_io.bind offset 224 size 8
+field dftu_io.accept offset 224 size 8
+field dftu_io.bind offset 208 size 8
 field dftu_io.close offset 16 size 8
-field dftu_io.connect offset 216 size 8
-field dftu_io.fadvise offset 184 size 8
-field dftu_io.fallocate offset 280 size 8
-field dftu_io.fgetxattr offset 328 size 8
-field dftu_io.fsetxattr offset 336 size 8
+field dftu_io.close_socket offset 192 size 8
+field dftu_io.connect offset 200 size 8
+field dftu_io.fadvise offset 160 size 8
+field dftu_io.fallocate offset 296 size 8
+field dftu_io.fgetxattr offset 344 size 8
+field dftu_io.fsetxattr offset 352 size 8
 field dftu_io.fstat offset 72 size 8
 field dftu_io.fsync offset 56 size 8
 field dftu_io.ftruncate offset 64 size 8
-field dftu_io.getxattr offset 312 size 8
-field dftu_io.linkat offset 192 size 8
-field dftu_io.listen offset 232 size 8
+field dftu_io.getxattr offset 328 size 8
+field dftu_io.linkat offset 168 size 8
+field dftu_io.listen offset 216 size 8
 field dftu_io.lseek offset 112 size 8
-field dftu_io.mkdir offset 176 size 8
+field dftu_io.mkdir offset 152 size 8
 field dftu_io.open offset 8 size 8
-field dftu_io.openat2 offset 304 size 8
-field dftu_io.pipe offset 352 size 8
-field dftu_io.poll_add offset 264 size 8
+field dftu_io.openat2 offset 320 size 8
+field dftu_io.pipe offset 368 size 8
+field dftu_io.poll_add offset 280 size 8
 field dftu_io.pread offset 40 size 8
 field dftu_io.preadv offset 96 size 8
 field dftu_io.pwrite offset 48 size 8
 field dftu_io.pwritev offset 104 size 8
 field dftu_io.read offset 24 size 8
 field dftu_io.readv offset 80 size 8
-field dftu_io.recv offset 136 size 8
-field dftu_io.recvmsg offset 256 size 8
-field dftu_io.rename offset 168 size 8
-field dftu_io.rmdir offset 160 size 8
-field dftu_io.send offset 144 size 8
+field dftu_io.recv offset 240 size 8
+field dftu_io.recvmsg offset 272 size 8
+field dftu_io.rename offset 144 size 8
+field dftu_io.rmdir offset 136 size 8
+field dftu_io.send offset 248 size 8
 field dftu_io.sendfile offset 120 size 8
-field dftu_io.sendmsg offset 248 size 8
-field dftu_io.setxattr offset 320 size 8
-field dftu_io.shutdown offset 240 size 8
-field dftu_io.socket offset 208 size 8
-field dftu_io.splice offset 296 size 8
-field dftu_io.statx offset 272 size 8
+field dftu_io.sendmsg offset 264 size 8
+field dftu_io.sendv offset 256 size 8
+field dftu_io.setxattr offset 336 size 8
+field dftu_io.shutdown offset 232 size 8
+field dftu_io.socket offset 184 size 8
+field dftu_io.splice offset 312 size 8
+field dftu_io.statx offset 288 size 8
 field dftu_io.struct_size offset 0 size 4
-field dftu_io.symlinkat offset 200 size 8
-field dftu_io.sync_file_range offset 288 size 8
-field dftu_io.tee offset 344 size 8
-field dftu_io.unlink offset 152 size 8
+field dftu_io.symlinkat offset 176 size 8
+field dftu_io.sync_file_range offset 304 size 8
+field dftu_io.tee offset 360 size 8
+field dftu_io.unlink offset 128 size 8
 field dftu_io.write offset 32 size 8
 field dftu_io.writev offset 88 size 8
 field dftu_job_desc.fn offset 8 size 8
@@ -743,6 +769,11 @@ field dftu_op_val.winlist.n offset 8 size 4
 field dftu_open_how.flags offset 0 size 8
 field dftu_open_how.mode offset 8 size 8
 field dftu_open_how.resolve offset 16 size 8
+field dftu_open_options.access offset 4 size 4
+field dftu_open_options.caching offset 12 size 4
+field dftu_open_options.creation offset 8 size 4
+field dftu_open_options.mode offset 16 size 4
+field dftu_open_options.struct_size offset 0 size 4
 field dftu_path_entry.kind offset 28 size 4
 field dftu_path_entry.mtime_ns offset 16 size 8
 field dftu_path_entry.path offset 0 size 8
@@ -815,6 +846,9 @@ field dftu_sink_vt.destroy offset 40 size 8
 field dftu_sink_vt.finalize offset 24 size 8
 field dftu_sink_vt.struct_size offset 0 size 4
 field dftu_sink_vt.write offset 16 size 8
+field dftu_socket_address.size offset 128 size 4
+field dftu_socket_address.u.align offset 0 size 8
+field dftu_socket_address.u.bytes offset 0 size 128
 field dftu_source_vt.apply offset 40 size 8
 field dftu_source_vt.destroy offset 24 size 8
 field dftu_source_vt.explain offset 48 size 8
@@ -1113,50 +1147,52 @@ fnptr dftu_index_extension.release void (*)(void*)
 fnptr dftu_index_extension.step dftu_status (*)(dftu_ctx*, void*, const dftu_bytes*, uint64_t)
 fnptr dftu_index_extension.step_column dftu_status (*)(dftu_ctx*, void*, const char*, uint32_t, const dftu_series*)
 fnptr dftu_index_out.append void (*)(void*, const void*, uint64_t)
-fnptr dftu_io.accept dftu_status (*)(dftu_ctx*, void*, int32_t, struct sockaddr*, socklen_t*, int32_t*, dftu_task**)
-fnptr dftu_io.bind dftu_status (*)(dftu_ctx*, void*, int32_t, const struct sockaddr*, socklen_t, dftu_task**)
-fnptr dftu_io.close dftu_status (*)(dftu_ctx*, void*, int32_t, dftu_task**)
-fnptr dftu_io.connect dftu_status (*)(dftu_ctx*, void*, int32_t, const struct sockaddr*, socklen_t, dftu_task**)
-fnptr dftu_io.fadvise dftu_status (*)(dftu_ctx*, void*, int32_t, uint64_t, uint64_t, int32_t, dftu_task**)
-fnptr dftu_io.fallocate dftu_status (*)(dftu_ctx*, void*, int32_t, int32_t, uint64_t, uint64_t, dftu_task**)
-fnptr dftu_io.fgetxattr dftu_status (*)(dftu_ctx*, void*, int32_t, const char*, void*, uint64_t, int64_t*, dftu_task**)
-fnptr dftu_io.fsetxattr dftu_status (*)(dftu_ctx*, void*, int32_t, const char*, const void*, uint64_t, int32_t, dftu_task**)
-fnptr dftu_io.fstat dftu_status (*)(dftu_ctx*, void*, int32_t, dftu_stat*, dftu_task**)
-fnptr dftu_io.fsync dftu_status (*)(dftu_ctx*, void*, int32_t, dftu_task**)
-fnptr dftu_io.ftruncate dftu_status (*)(dftu_ctx*, void*, int32_t, uint64_t, dftu_task**)
+fnptr dftu_io.accept dftu_status (*)(dftu_ctx*, void*, int64_t, dftu_socket_address*, int64_t*, dftu_task**)
+fnptr dftu_io.bind dftu_status (*)(dftu_ctx*, void*, int64_t, const dftu_socket_address*, dftu_task**)
+fnptr dftu_io.close dftu_status (*)(dftu_ctx*, void*, int64_t, dftu_task**)
+fnptr dftu_io.close_socket dftu_status (*)(dftu_ctx*, void*, int64_t, dftu_task**)
+fnptr dftu_io.connect dftu_status (*)(dftu_ctx*, void*, int64_t, const dftu_socket_address*, dftu_task**)
+fnptr dftu_io.fadvise dftu_status (*)(dftu_ctx*, void*, int64_t, uint64_t, uint64_t, int32_t, dftu_task**)
+fnptr dftu_io.fallocate dftu_status (*)(dftu_ctx*, void*, int64_t, int32_t, uint64_t, uint64_t, dftu_task**)
+fnptr dftu_io.fgetxattr dftu_status (*)(dftu_ctx*, void*, int64_t, const char*, void*, uint64_t, int64_t*, dftu_task**)
+fnptr dftu_io.fsetxattr dftu_status (*)(dftu_ctx*, void*, int64_t, const char*, const void*, uint64_t, int32_t, dftu_task**)
+fnptr dftu_io.fstat dftu_status (*)(dftu_ctx*, void*, int64_t, dftu_stat*, dftu_task**)
+fnptr dftu_io.fsync dftu_status (*)(dftu_ctx*, void*, int64_t, dftu_task**)
+fnptr dftu_io.ftruncate dftu_status (*)(dftu_ctx*, void*, int64_t, uint64_t, dftu_task**)
 fnptr dftu_io.getxattr dftu_status (*)(dftu_ctx*, void*, const char*, const char*, void*, uint64_t, int64_t*, dftu_task**)
-fnptr dftu_io.linkat dftu_status (*)(dftu_ctx*, void*, int32_t, const char*, int32_t, const char*, int32_t, dftu_task**)
-fnptr dftu_io.listen dftu_status (*)(dftu_ctx*, void*, int32_t, int32_t, dftu_task**)
-fnptr dftu_io.lseek dftu_status (*)(dftu_ctx*, void*, int32_t, int64_t, int32_t, int64_t*, dftu_task**)
+fnptr dftu_io.linkat dftu_status (*)(dftu_ctx*, void*, int64_t, const char*, int64_t, const char*, int32_t, dftu_task**)
+fnptr dftu_io.listen dftu_status (*)(dftu_ctx*, void*, int64_t, int32_t, dftu_task**)
+fnptr dftu_io.lseek dftu_status (*)(dftu_ctx*, void*, int64_t, int64_t, int32_t, int64_t*, dftu_task**)
 fnptr dftu_io.mkdir dftu_status (*)(dftu_ctx*, void*, const char*, int32_t, dftu_task**)
-fnptr dftu_io.open dftu_status (*)(dftu_ctx*, void*, const char*, int32_t, int32_t, int32_t*, dftu_task**)
-fnptr dftu_io.openat2 dftu_status (*)(dftu_ctx*, void*, int32_t, const char*, const dftu_open_how*, int32_t*, dftu_task**)
-fnptr dftu_io.pipe dftu_status (*)(dftu_ctx*, void*, int32_t [2], int32_t, dftu_task**)
-fnptr dftu_io.poll_add dftu_status (*)(dftu_ctx*, void*, int32_t, uint32_t, uint32_t*, dftu_task**)
-fnptr dftu_io.pread dftu_status (*)(dftu_ctx*, void*, int32_t, void*, uint64_t, uint64_t, int64_t*, dftu_task**)
-fnptr dftu_io.preadv dftu_status (*)(dftu_ctx*, void*, int32_t, const struct iovec*, int32_t, uint64_t, int64_t*, dftu_task**)
-fnptr dftu_io.pwrite dftu_status (*)(dftu_ctx*, void*, int32_t, const void*, uint64_t, uint64_t, int64_t*, dftu_task**)
-fnptr dftu_io.pwritev dftu_status (*)(dftu_ctx*, void*, int32_t, const struct iovec*, int32_t, uint64_t, int64_t*, dftu_task**)
-fnptr dftu_io.read dftu_status (*)(dftu_ctx*, void*, int32_t, void*, uint64_t, int64_t*, dftu_task**)
-fnptr dftu_io.readv dftu_status (*)(dftu_ctx*, void*, int32_t, const struct iovec*, int32_t, int64_t*, dftu_task**)
-fnptr dftu_io.recv dftu_status (*)(dftu_ctx*, void*, int32_t, void*, uint64_t, int32_t, int64_t*, dftu_task**)
-fnptr dftu_io.recvmsg dftu_status (*)(dftu_ctx*, void*, int32_t, struct msghdr*, int32_t, int64_t*, dftu_task**)
+fnptr dftu_io.open dftu_status (*)(dftu_ctx*, void*, const char*, const dftu_open_options*, int64_t*, dftu_task**)
+fnptr dftu_io.openat2 dftu_status (*)(dftu_ctx*, void*, int64_t, const char*, const dftu_open_how*, int64_t*, dftu_task**)
+fnptr dftu_io.pipe dftu_status (*)(dftu_ctx*, void*, int64_t [2], int32_t, dftu_task**)
+fnptr dftu_io.poll_add dftu_status (*)(dftu_ctx*, void*, int64_t, uint32_t, uint32_t*, dftu_task**)
+fnptr dftu_io.pread dftu_status (*)(dftu_ctx*, void*, int64_t, void*, uint64_t, uint64_t, int64_t*, dftu_task**)
+fnptr dftu_io.preadv dftu_status (*)(dftu_ctx*, void*, int64_t, const dftu_buffer*, int32_t, uint64_t, int64_t*, dftu_task**)
+fnptr dftu_io.pwrite dftu_status (*)(dftu_ctx*, void*, int64_t, const void*, uint64_t, uint64_t, int64_t*, dftu_task**)
+fnptr dftu_io.pwritev dftu_status (*)(dftu_ctx*, void*, int64_t, const dftu_buffer*, int32_t, uint64_t, int64_t*, dftu_task**)
+fnptr dftu_io.read dftu_status (*)(dftu_ctx*, void*, int64_t, void*, uint64_t, int64_t*, dftu_task**)
+fnptr dftu_io.readv dftu_status (*)(dftu_ctx*, void*, int64_t, const dftu_buffer*, int32_t, int64_t*, dftu_task**)
+fnptr dftu_io.recv dftu_status (*)(dftu_ctx*, void*, int64_t, void*, uint64_t, dftu_message_flags, int64_t*, dftu_task**)
+fnptr dftu_io.recvmsg dftu_status (*)(dftu_ctx*, void*, int64_t, struct msghdr*, int32_t, int64_t*, dftu_task**)
 fnptr dftu_io.rename dftu_status (*)(dftu_ctx*, void*, const char*, const char*, dftu_task**)
 fnptr dftu_io.rmdir dftu_status (*)(dftu_ctx*, void*, const char*, dftu_task**)
-fnptr dftu_io.send dftu_status (*)(dftu_ctx*, void*, int32_t, const void*, uint64_t, int32_t, int64_t*, dftu_task**)
-fnptr dftu_io.sendfile dftu_status (*)(dftu_ctx*, void*, int32_t, int32_t, uint64_t, uint64_t, int64_t*, dftu_task**)
-fnptr dftu_io.sendmsg dftu_status (*)(dftu_ctx*, void*, int32_t, const struct msghdr*, int32_t, int64_t*, dftu_task**)
+fnptr dftu_io.send dftu_status (*)(dftu_ctx*, void*, int64_t, const void*, uint64_t, dftu_message_flags, int64_t*, dftu_task**)
+fnptr dftu_io.sendfile dftu_status (*)(dftu_ctx*, void*, int64_t, int64_t, uint64_t, uint64_t, int64_t*, dftu_task**)
+fnptr dftu_io.sendmsg dftu_status (*)(dftu_ctx*, void*, int64_t, const struct msghdr*, int32_t, int64_t*, dftu_task**)
+fnptr dftu_io.sendv dftu_status (*)(dftu_ctx*, void*, int64_t, const dftu_buffer*, int32_t, dftu_message_flags, int64_t*, dftu_task**)
 fnptr dftu_io.setxattr dftu_status (*)(dftu_ctx*, void*, const char*, const char*, const void*, uint64_t, int32_t, dftu_task**)
-fnptr dftu_io.shutdown dftu_status (*)(dftu_ctx*, void*, int32_t, int32_t, dftu_task**)
-fnptr dftu_io.socket dftu_status (*)(dftu_ctx*, void*, int32_t, int32_t, int32_t, int32_t*, dftu_task**)
-fnptr dftu_io.splice dftu_status (*)(dftu_ctx*, void*, int32_t, int64_t*, int32_t, int64_t*, uint64_t, uint32_t, int64_t*, dftu_task**)
-fnptr dftu_io.statx dftu_status (*)(dftu_ctx*, void*, int32_t, const char*, int32_t, uint32_t, dftu_statx*, dftu_task**)
-fnptr dftu_io.symlinkat dftu_status (*)(dftu_ctx*, void*, const char*, int32_t, const char*, dftu_task**)
-fnptr dftu_io.sync_file_range dftu_status (*)(dftu_ctx*, void*, int32_t, uint64_t, uint64_t, uint32_t, dftu_task**)
-fnptr dftu_io.tee dftu_status (*)(dftu_ctx*, void*, int32_t, int32_t, uint64_t, uint32_t, int64_t*, dftu_task**)
+fnptr dftu_io.shutdown dftu_status (*)(dftu_ctx*, void*, int64_t, dftu_shutdown_side, dftu_task**)
+fnptr dftu_io.socket dftu_status (*)(dftu_ctx*, void*, dftu_socket_family, dftu_socket_kind, int64_t*, dftu_task**)
+fnptr dftu_io.splice dftu_status (*)(dftu_ctx*, void*, int64_t, int64_t*, int64_t, int64_t*, uint64_t, uint32_t, int64_t*, dftu_task**)
+fnptr dftu_io.statx dftu_status (*)(dftu_ctx*, void*, int64_t, const char*, int32_t, uint32_t, dftu_statx*, dftu_task**)
+fnptr dftu_io.symlinkat dftu_status (*)(dftu_ctx*, void*, const char*, int64_t, const char*, dftu_task**)
+fnptr dftu_io.sync_file_range dftu_status (*)(dftu_ctx*, void*, int64_t, uint64_t, uint64_t, uint32_t, dftu_task**)
+fnptr dftu_io.tee dftu_status (*)(dftu_ctx*, void*, int64_t, int64_t, uint64_t, uint32_t, int64_t*, dftu_task**)
 fnptr dftu_io.unlink dftu_status (*)(dftu_ctx*, void*, const char*, dftu_task**)
-fnptr dftu_io.write dftu_status (*)(dftu_ctx*, void*, int32_t, const void*, uint64_t, int64_t*, dftu_task**)
-fnptr dftu_io.writev dftu_status (*)(dftu_ctx*, void*, int32_t, const struct iovec*, int32_t, int64_t*, dftu_task**)
+fnptr dftu_io.write dftu_status (*)(dftu_ctx*, void*, int64_t, const void*, uint64_t, int64_t*, dftu_task**)
+fnptr dftu_io.writev dftu_status (*)(dftu_ctx*, void*, int64_t, const dftu_buffer*, int32_t, int64_t*, dftu_task**)
 fnptr dftu_job_desc.free_state void (*)(void*)
 fnptr dftu_job_fn dftu_status (*)(dftu_ctx*, void*, const void*, void*, dftu_task**)
 fnptr dftu_node_vt.destroy void (*)(void*)
@@ -1379,6 +1415,7 @@ struct dftu_apply_result size 24 align 8
 struct dftu_apply_sort_args size 24 align 8
 struct dftu_apply_tail_args size 8 align 8
 struct dftu_apply_topn_args size 32 align 8
+struct dftu_buffer size 16 align 8
 struct dftu_bytes size 32 align 8
 struct dftu_channel_desc size 32 align 8
 struct dftu_chunk_stats size 16 align 8
@@ -1397,7 +1434,7 @@ struct dftu_gz_summary size 40 align 8
 struct dftu_index_extension size 112 align 8
 struct dftu_index_leaf size 40 align 8
 struct dftu_index_out size 24 align 8
-struct dftu_io size 360 align 8
+struct dftu_io size 376 align 8
 struct dftu_job_desc size 48 align 8
 struct dftu_job_items size 16 align 8
 struct dftu_job_slots size 16 align 8
@@ -1409,6 +1446,7 @@ struct dftu_op_arg size 112 align 8
 struct dftu_op_desc size 24 align 8
 struct dftu_op_val size 16 align 8
 struct dftu_open_how size 24 align 8
+struct dftu_open_options size 20 align 4
 struct dftu_path_entry size 32 align 8
 struct dftu_plan_duql size 40 align 8
 struct dftu_plan_result size 40 align 8
@@ -1420,6 +1458,7 @@ struct dftu_result_value size 24 align 8
 struct dftu_scalar size 16 align 8
 struct dftu_scan_request size 56 align 8
 struct dftu_sink_vt size 48 align 8
+struct dftu_socket_address size 136 align 8
 struct dftu_source_vt size 72 align 8
 struct dftu_stat size 24 align 8
 struct dftu_state_desc size 80 align 8
@@ -1446,13 +1485,16 @@ struct dftu_udaf_desc size 128 align 8
 struct dftu_udf_desc size 56 align 8
 struct dftu_value size 16 align 8
 struct dftu_window_spec size 80 align 8
+typedef dftu_access int32_t
 typedef dftu_agg struct dftu_agg
 typedef dftu_apply_kind int32_t
 typedef dftu_apply_status int32_t
 typedef dftu_asof_direction int32_t
+typedef dftu_caching int32_t
 typedef dftu_chunk_reader struct dftu_chunk_reader
 typedef dftu_cmp_op int32_t
 typedef dftu_concat_how int32_t
+typedef dftu_creation int32_t
 typedef dftu_ctx struct dftu_ctx
 typedef dftu_cut_flag int32_t
 typedef dftu_dataframe struct dftu_dataframe
@@ -1478,6 +1520,7 @@ typedef dftu_line_reader struct dftu_line_reader
 typedef dftu_log_level int32_t
 typedef dftu_logical_op int32_t
 typedef dftu_merge_op int32_t
+typedef dftu_message_flags int32_t
 typedef dftu_norm_form int32_t
 typedef dftu_op_arg struct dftu_op_arg
 typedef dftu_op_desc struct dftu_op_desc
@@ -1502,7 +1545,10 @@ typedef dftu_scalar struct dftu_scalar
 typedef dftu_scalar_tag int32_t
 typedef dftu_schema struct dftu_schema
 typedef dftu_series struct dftu_series
+typedef dftu_shutdown_side int32_t
 typedef dftu_sketch struct dftu_sketch
+typedef dftu_socket_family int32_t
+typedef dftu_socket_kind int32_t
 typedef dftu_status int32_t
 typedef dftu_str uint32_t
 typedef dftu_str_case int32_t

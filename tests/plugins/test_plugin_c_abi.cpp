@@ -495,7 +495,7 @@ TEST_CASE("C ABI: dftu_io write/read round-trips from C") {
     dstd::Path path = env.dir() / "io_c.bin";
     dstd::String data = "hello-io";
     char buf[16] = {0};
-    int fd = -1;
+    std::int64_t fd = -1;
     std::int64_t wn = 0, rn = 0;
     ::dftu_task* t = nullptr;
 
@@ -525,7 +525,7 @@ TEST_CASE("C ABI: dftu_io open of a missing file fails with NOT_FOUND") {
     HostFixture fx;
     Ctx c;
     dstd::Path path = env.dir() / "does_not_exist.bin";
-    int fd = 123;
+    std::int64_t fd = 123;
     ::dftu_task* t = nullptr;
     REQUIRE(dftu_test_io_open_existing(c.get(), &fx.host(), path.c_str(), &fd,
                                        &t) >= 0);
@@ -542,6 +542,20 @@ TEST_CASE("C ABI: dftu_io file system ops succeed and fail from C") {
 
 TEST_CASE("C ABI: dftu_io socket ops succeed and fail from C") {
     run_harness(dftu_test_io_socket_ops);
+}
+
+TEST_CASE("C ABI: dftu_io open takes each creation mode from C") {
+    dftu_utils_test::TestEnvironment env(0);
+    run_harness(dftu_test_io_open_modes, env.dir().c_str());
+}
+
+TEST_CASE("C ABI: dftu_io carries portable messages over a socket from C") {
+    run_harness(dftu_test_io_messages);
+}
+
+TEST_CASE("C ABI: dftu_io refuses bad input with no task and no leak from C") {
+    dftu_utils_test::TestEnvironment env(0);
+    run_harness(dftu_test_io_refusals, env.dir().c_str());
 }
 
 TEST_CASE("C ABI: dftu_io Linux-only ops work on Linux and refuse elsewhere") {

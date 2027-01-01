@@ -25,7 +25,6 @@
 #include <dftracer/utils/trace/views/fold.h>
 #include <dftracer/utils/trace/views/fold_event.h>
 #include <doctest/doctest.h>
-#include <fcntl.h>
 #include <plugins/fold_harness.h>
 #include <plugins/host_fixture.h>
 #include <plugins/test_abi_ctx.h>
@@ -66,8 +65,9 @@ dftracer::utils::plugins::Task read_probe(dftracer::utils::plugins::Host h,
                                           dstd::String path,
                                           std::int64_t* bytes) {
     dftracer::utils::plugins::Io io = h.io();
-    int fd = -1;
-    co_await io.open(path, O_RDONLY, 0, &fd);
+    std::int64_t fd = -1;
+    const dstd::OpenOptions to_read;
+    co_await io.open(path, to_read, &fd);
     if (fd < 0) co_return;
     char buf[128];
     std::int64_t n = 0;

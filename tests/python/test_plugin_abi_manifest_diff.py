@@ -3,7 +3,8 @@
 held in memory, so the rule is tested without a git tag to compare against.
 
 An added manifest line passes; a removed or changed one fails unless the abi
-major in VERSION moved past the one the baseline tag published."""
+major in VERSION moved past the one the baseline tag published, or that one is
+0."""
 
 import importlib.util
 import pathlib
@@ -63,7 +64,7 @@ def fixture_module():
 
 def test_added_line_passes(module):
     report = module.compare(
-        OLD_MANIFEST, ADDED_MANIFEST, module.parse_abi(_version("0.1.0")), (0, 1, 0)
+        OLD_MANIFEST, ADDED_MANIFEST, module.parse_abi(_version("1.1.0")), (1, 1, 0)
     )
     assert report.added == ["field dftu_bytes.ud offset 16 size 8"]
     assert report.problems == []
@@ -71,7 +72,7 @@ def test_added_line_passes(module):
 
 def test_removed_line_fails(module):
     report = module.compare(
-        OLD_MANIFEST, REMOVED_MANIFEST, module.parse_abi(_version("0.1.0")), (0, 1, 0)
+        OLD_MANIFEST, REMOVED_MANIFEST, module.parse_abi(_version("1.1.0")), (1, 1, 0)
     )
     assert report.removed == ["field dftu_bytes.len offset 8 size 8"]
     assert report.problems == report.removed
@@ -79,7 +80,7 @@ def test_removed_line_fails(module):
 
 def test_changed_line_fails(module):
     report = module.compare(
-        OLD_MANIFEST, CHANGED_MANIFEST, module.parse_abi(_version("0.1.0")), (0, 1, 0)
+        OLD_MANIFEST, CHANGED_MANIFEST, module.parse_abi(_version("1.1.0")), (1, 1, 0)
     )
     assert report.changed == [
         ("field dftu_bytes.len offset 8 size 8", "field dftu_bytes.len offset 4 size 8")
@@ -89,28 +90,40 @@ def test_changed_line_fails(module):
 
 def test_a_minor_bump_does_not_excuse_a_removal(module):
     report = module.compare(
-        OLD_MANIFEST, REMOVED_MANIFEST, module.parse_abi(_version("0.1.0")), (0, 2, 0)
+        OLD_MANIFEST, REMOVED_MANIFEST, module.parse_abi(_version("1.1.0")), (1, 2, 0)
     )
     assert report.problems
 
 
 def test_a_major_bump_allows_a_removal(module):
     report = module.compare(
-        OLD_MANIFEST, REMOVED_MANIFEST, module.parse_abi(_version("0.1.0")), (1, 0, 0)
+        OLD_MANIFEST, REMOVED_MANIFEST, module.parse_abi(_version("1.1.0")), (2, 0, 0)
     )
     assert report.removed
     assert report.problems == []
 
 
+@pytest.mark.parametrize("manifest", [CHANGED_MANIFEST, REMOVED_MANIFEST])
+def test_abi_major_zero_promises_nothing(module, manifest):
+    report = module.compare(OLD_MANIFEST, manifest, (0, 0, 0), (0, 0, 0))
+    assert report.changed or report.removed
+    assert report.problems == []
+
+
+def test_a_lower_major_does_not_excuse_a_removal(module):
+    report = module.compare(OLD_MANIFEST, REMOVED_MANIFEST, (1, 0, 0), (0, 0, 0))
+    assert report.problems == report.removed
+
+
 def test_a_patch_bump_does_not_excuse_a_change(module):
     report = module.compare(
-        OLD_MANIFEST, CHANGED_MANIFEST, module.parse_abi(_version("0.1.0")), (0, 1, 1)
+        OLD_MANIFEST, CHANGED_MANIFEST, module.parse_abi(_version("1.1.0")), (1, 1, 1)
     )
     assert report.problems == report.changed
 
 
 def test_appended_field_with_a_grown_size_line_passes(module):
-    report = module.compare(OLD_MANIFEST, APPENDED_MANIFEST, (0, 1, 0), (0, 1, 0))
+    report = module.compare(OLD_MANIFEST, APPENDED_MANIFEST, (1, 1, 0), (1, 1, 0))
     assert report.added == ["field dftu_bytes.ud offset 16 size 8"]
     assert report.grown == [
         ("struct dftu_bytes size 16 align 8", "struct dftu_bytes size 24 align 8")
@@ -122,7 +135,7 @@ def test_shrunk_struct_fails(module):
     shrunk = OLD_MANIFEST.replace(
         "struct dftu_bytes size 16 align 8", "struct dftu_bytes size 12 align 8"
     )
-    report = module.compare(OLD_MANIFEST, shrunk, (0, 1, 0), (0, 1, 0))
+    report = module.compare(OLD_MANIFEST, shrunk, (1, 1, 0), (1, 1, 0))
     assert report.grown == []
     assert report.changed == [
         ("struct dftu_bytes size 16 align 8", "struct dftu_bytes size 12 align 8")
@@ -134,7 +147,7 @@ def test_a_growth_that_moves_a_field_fails(module):
     both = APPENDED_MANIFEST.replace(
         "field dftu_bytes.len offset 8 size 8", "field dftu_bytes.len offset 4 size 8"
     )
-    report = module.compare(OLD_MANIFEST, both, (0, 1, 0), (0, 1, 0))
+    report = module.compare(OLD_MANIFEST, both, (1, 1, 0), (1, 1, 0))
     assert report.grown == []
     assert len(report.changed) == 2
     assert report.problems
@@ -144,7 +157,7 @@ def test_a_growth_that_changes_the_alignment_fails(module):
     moved = OLD_MANIFEST.replace(
         "struct dftu_bytes size 16 align 8", "struct dftu_bytes size 32 align 4"
     )
-    report = module.compare(OLD_MANIFEST, moved, (0, 1, 0), (0, 1, 0))
+    report = module.compare(OLD_MANIFEST, moved, (1, 1, 0), (1, 1, 0))
     assert report.grown == []
     assert report.problems
 

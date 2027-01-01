@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/file_lock.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/runtime/io/io_sendfile.h>
+#include <dftracer/utils/runtime/io/system_types.h>
 #include <dftracer/utils/runtime/io/thread_pool_file_ops.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -21,6 +23,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 
@@ -35,6 +38,7 @@ bool is_file_op(IoOpKind kind) {
         case IoOpKind::Send:
         case IoOpKind::Connect:
         case IoOpKind::Sendmsg:
+        case IoOpKind::Sendv:
         case IoOpKind::Recvmsg:
         case IoOpKind::Splice:
         case IoOpKind::Tee:
@@ -76,24 +80,33 @@ long futex_operation(long operation, int futex_flags) {
 // Operations whose syscall can block on a peer for ever, so cancel_pending()
 // has to be able to interrupt their wait. File writes are left out: they do
 // not wait for a peer and the extra poll would slow every sequential write.
-bool waits_for_peer(const IoOp& op, short& events) {
+bool waits_for_peer(const IoOp& op, int& fd, short& events) {
+    events = POLLIN;
     switch (op.kind) {
         case IoOpKind::Read:
         case IoOpKind::Readv:
-        case IoOpKind::Recv:
-        case IoOpKind::Recvmsg:
-        case IoOpKind::Accept:
         case IoOpKind::Splice:
         case IoOpKind::Tee:
         case IoOpKind::EpollWait:
-            events = POLLIN;
-            return true;
-        case IoOpKind::Send:
-        case IoOpKind::Sendmsg:
-            events = POLLOUT;
+            fd = op.handle;
             return true;
         case IoOpKind::PollAdd:
+            fd = op.handle;
             events = static_cast<short>(op.flags);
+            return true;
+        case IoOpKind::Recv:
+        case IoOpKind::Recvmsg:
+        case IoOpKind::Accept:
+            fd = op.socket;
+            return true;
+        case IoOpKind::Sendv:
+            // The call refuses these at once, so it must not wait first.
+            if (op.buffer_count > IOV_MAX) return false;
+            [[fallthrough]];
+        case IoOpKind::Send:
+        case IoOpKind::Sendmsg:
+            fd = op.socket;
+            events = POLLOUT;
             return true;
         default:
             return false;
@@ -122,12 +135,6 @@ bool is_regular_file(int fd) {
     return kind == FD_REGULAR;
 }
 
-void forget_fd_kind(int fd) {
-    if (fd >= 0 && fd < FD_KIND_SLOTS) {
-        g_fd_kind[fd].store(FD_UNKNOWN, std::memory_order_relaxed);
-    }
-}
-
 // False when the pool was cancelled before the descriptor became ready. An
 // error or hang-up counts as ready: the syscall then reports it.
 bool wait_ready(int fd, short events, int out_fd, const IoThreadPool& pool) {
@@ -145,6 +152,32 @@ bool wait_ready(int fd, short events, int out_fd, const IoThreadPool& pool) {
     }
     return false;
 }
+
+void forget_fd_kind(int fd) noexcept {
+    if (fd >= 0 && fd < FD_KIND_SLOTS) {
+        g_fd_kind[fd].store(FD_UNKNOWN, std::memory_order_relaxed);
+    }
+}
+
+// Forgets the descriptor that `op` closed or made.
+void forget_fd_of(const IoOp& op, std::int64_t result) noexcept {
+    const bool is_made = result == 0;
+    switch (op.kind) {
+        case IoOpKind::Close:
+            return forget_fd_kind(op.handle);
+        case IoOpKind::CloseSocket:
+            return forget_fd_kind(op.socket);
+        case IoOpKind::Open:
+        case IoOpKind::Openat2:
+            return forget_fd_kind(is_made ? op.handle : -1);
+        case IoOpKind::Socket:
+            return forget_fd_kind(is_made ? op.socket : -1);
+        case IoOpKind::Accept:
+            return forget_fd_kind(is_made ? op.accepted : -1);
+        default:
+            return;
+    }
+}
 }  // namespace
 
 ThreadPoolFileOps::ThreadPoolFileOps(std::size_t pool_size,
@@ -157,15 +190,8 @@ void ThreadPoolFileOps::submit(IoOp& op) {
     pool_.submit([this, &op] { execute(op); });
 }
 
-// A ring send never raises SIGPIPE, so a pool send must not either.
-#ifdef MSG_NOSIGNAL
-constexpr int SEND_FLAGS = MSG_NOSIGNAL;
-#else
-constexpr int SEND_FLAGS = 0;
-#endif
-
-ssize_t run_blocking(const IoOp& op) noexcept {
-    ssize_t result = 0;
+std::int64_t run_blocking(IoOp& op) noexcept {
+    std::int64_t result = 0;
     const auto length = [&op] {
         return std::min<std::size_t>(op.length, dstd::File::MAX_IO_BYTES);
     };
@@ -183,10 +209,17 @@ ssize_t run_blocking(const IoOp& op) noexcept {
             result = ::pwrite(op.handle, op.buffer, length(), op.offset);
             break;
         case IoOpKind::Open:
-            result = ::open(op.path, op.flags, op.mode);
+            result = system_open_flags(op.open);
+            if (result < 0) return result;
+            result =
+                store_descriptor(op, ::open(op.path, static_cast<int>(result),
+                                            static_cast<mode_t>(op.open.mode)));
             break;
         case IoOpKind::Close:
             result = dstd::internal::close_file(op.handle);
+            break;
+        case IoOpKind::CloseSocket:
+            result = ::close(op.socket);
             break;
         case IoOpKind::Fsync:
             result = ::fsync(op.handle);
@@ -194,51 +227,46 @@ ssize_t run_blocking(const IoOp& op) noexcept {
         case IoOpKind::Ftruncate:
             result = ::ftruncate(op.handle, op.offset);
             break;
-        case IoOpKind::Fstat:
-            result = ::fstat(op.handle, op.stat_out);
+        case IoOpKind::Fstat: {
+            struct stat found;
+            result = ::fstat(op.handle, &found);
+            if (result == 0) *op.stat = dstd::internal::make_file_stat(found);
             break;
+        }
         case IoOpKind::Call:
             result = op.call(op.call_context);
             break;
         case IoOpKind::Accept:
-#ifdef __linux__
-            result = ::accept4(op.handle, op.addr, op.addrlen,
-                               SOCK_NONBLOCK | SOCK_CLOEXEC);
-#else
-            result = ::accept(op.handle, op.addr, op.addrlen);
-            if (result >= 0) {
-                int fd = static_cast<int>(result);
-                int fl = ::fcntl(fd, F_GETFL, 0);
-                ::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-                ::fcntl(fd, F_SETFD, FD_CLOEXEC);
-            }
-#endif
+            result = store_descriptor(op, accept_socket(op));
             break;
         case IoOpKind::Recv:
-            result = ::recv(op.handle, op.buffer, op.length, op.flags);
+            result = ::recv(op.socket, op.buffer, op.length,
+                            system_flags(op.message_flags));
             break;
         case IoOpKind::Send:
-            result =
-                ::send(op.handle, op.buffer, op.length, op.flags | SEND_FLAGS);
+            result = ::send(op.socket, op.buffer, op.length,
+                            system_flags(op.message_flags) | NO_SIGNAL_FLAG);
             break;
         case IoOpKind::Readv:
-            result = ::readv(op.handle, op.iov, op.iov_count);
+            result = ::readv(op.handle, system_buffers(op), op.buffer_count);
             break;
         case IoOpKind::Writev:
-            result = ::writev(op.handle, op.iov, op.iov_count);
+            result = ::writev(op.handle, system_buffers(op), op.buffer_count);
             break;
         case IoOpKind::Preadv:
-            result = ::preadv(op.handle, op.iov, op.iov_count, op.offset);
+            result = ::preadv(op.handle, system_buffers(op), op.buffer_count,
+                              op.offset);
             break;
         case IoOpKind::Pwritev:
-            result = ::pwritev(op.handle, op.iov, op.iov_count, op.offset);
+            result = ::pwritev(op.handle, system_buffers(op), op.buffer_count,
+                               op.offset);
             break;
         case IoOpKind::Lseek:
             result = ::lseek(op.handle, op.offset, op.whence);
             break;
         case IoOpKind::Sendfile:
-            result = platform_sendfile(op.out_handle, op.handle, op.offset,
-                                       op.length);
+            result =
+                platform_sendfile(op.out_fd, op.handle, op.offset, op.length);
             break;
         case IoOpKind::Statx:
 #ifdef __linux__
@@ -250,13 +278,16 @@ ssize_t run_blocking(const IoOp& op) noexcept {
 #endif
             break;
         case IoOpKind::Unlink:
-            result = ::unlinkat(AT_FDCWD, op.path, op.flags);
+            result = ::unlink(op.path);
+            break;
+        case IoOpKind::Rmdir:
+            result = ::rmdir(op.path);
             break;
         case IoOpKind::Rename:
             result = ::rename(op.path, op.path2);
             break;
         case IoOpKind::Mkdir:
-            result = ::mkdir(op.path, op.mode);
+            result = ::mkdir(op.path, static_cast<mode_t>(op.mode));
             break;
         case IoOpKind::Fallocate:
 #ifdef __linux__
@@ -289,10 +320,10 @@ ssize_t run_blocking(const IoOp& op) noexcept {
 #ifdef __linux__
             loff_t in_offset = op.offset;
             loff_t out_offset = op.out_offset;
-            result = ::splice(op.handle, op.offset < 0 ? nullptr : &in_offset,
-                              op.out_handle,
-                              op.out_offset < 0 ? nullptr : &out_offset,
-                              op.length, static_cast<unsigned>(op.flags));
+            result =
+                ::splice(op.handle, op.offset < 0 ? nullptr : &in_offset,
+                         op.out_fd, op.out_offset < 0 ? nullptr : &out_offset,
+                         op.length, static_cast<unsigned>(op.flags));
 #else
             errno = ENOSYS;
             result = -1;
@@ -301,42 +332,47 @@ ssize_t run_blocking(const IoOp& op) noexcept {
         }
         case IoOpKind::Linkat:
             result =
-                ::linkat(op.handle, op.path, op.out_handle, op.path2, op.flags);
+                ::linkat(op.handle, op.path, op.out_fd, op.path2, op.flags);
             break;
         case IoOpKind::Symlinkat:
             result = ::symlinkat(op.path, op.handle, op.path2);
             break;
         case IoOpKind::Socket:
-            result = ::socket(op.handle, static_cast<int>(op.offset), op.flags);
+            result =
+                store_descriptor(op, make_socket(op.family, op.socket_kind));
             break;
         case IoOpKind::Connect:
-            result = ::connect(op.handle, op.addr,
-                               static_cast<socklen_t>(op.length));
+            result = ::connect(op.socket, system_address(op), op.address->size);
             break;
         case IoOpKind::Bind:
-            result =
-                ::bind(op.handle, op.addr, static_cast<socklen_t>(op.length));
+            result = ::bind(op.socket, system_address(op), op.address->size);
             break;
         case IoOpKind::Listen:
-            result = ::listen(op.handle, op.flags);
+            result = ::listen(op.socket, op.flags);
             break;
         case IoOpKind::Shutdown:
-            result = ::shutdown(op.handle, op.flags);
+            result = ::shutdown(op.socket, system_side(op.side));
             break;
         case IoOpKind::Sendmsg:
-            result = ::sendmsg(op.handle, op.msg, op.flags | SEND_FLAGS);
+            result = ::sendmsg(op.socket, op.msg, op.flags | NO_SIGNAL_FLAG);
             break;
+        case IoOpKind::Sendv: {
+            const struct msghdr message = system_message(op);
+            result = ::sendmsg(op.socket, &message,
+                               system_flags(op.message_flags) | NO_SIGNAL_FLAG);
+            break;
+        }
         case IoOpKind::Recvmsg:
-            result = ::recvmsg(op.handle, op.msg, op.flags);
+            result = ::recvmsg(op.socket, op.msg, op.flags);
             break;
         case IoOpKind::Madvise:
             result = ::madvise(op.buffer, op.length, op.flags);
             break;
         case IoOpKind::Waitid:
             do {
-                result =
-                    ::waitid(static_cast<idtype_t>(op.idtype),
-                             static_cast<id_t>(op.handle), op.info, op.flags);
+                result = ::waitid(static_cast<idtype_t>(op.idtype),
+                                  static_cast<id_t>(op.handle),
+                                  static_cast<siginfo_t*>(op.info), op.flags);
             } while (result < 0 && errno == EINTR);
             break;
         case IoOpKind::PollAdd: {
@@ -359,8 +395,9 @@ ssize_t run_blocking(const IoOp& op) noexcept {
         }
 #ifdef __linux__
         case IoOpKind::Openat2:
-            result = ::syscall(SYSCALL_OPENAT2, op.handle, op.path, op.how,
-                               sizeof(OpenHow));
+            result = store_descriptor(
+                op, ::syscall(SYSCALL_OPENAT2, op.handle, op.path, op.how,
+                              sizeof(OpenHow)));
             break;
         case IoOpKind::Getxattr:
             result = ::getxattr(op.path, op.xattr->name, op.xattr->value,
@@ -379,7 +416,7 @@ ssize_t run_blocking(const IoOp& op) noexcept {
                                  op.xattr->size, op.xattr->flags);
             break;
         case IoOpKind::Tee:
-            result = ::tee(op.handle, op.out_handle, op.length,
+            result = ::tee(op.handle, op.out_fd, op.length,
                            static_cast<unsigned>(op.flags));
             break;
         case IoOpKind::Pipe:
@@ -451,26 +488,21 @@ ssize_t run_blocking(const IoOp& op) noexcept {
 }
 
 void ThreadPoolFileOps::execute(IoOp& op) noexcept {
-    ssize_t result = 0;
+    std::int64_t result = 0;
+    int fd = -1;
     short events = 0;
     const bool may_wait =
-        waits_for_peer(op, events) &&
+        waits_for_peer(op, fd, events) &&
         !((op.kind == IoOpKind::Read || op.kind == IoOpKind::Readv) &&
-          is_regular_file(op.handle));
+          is_regular_file(fd));
     const bool has_two_ends =
         op.kind == IoOpKind::Splice || op.kind == IoOpKind::Tee;
-    if (may_wait && !wait_ready(op.handle, events,
-                                has_two_ends ? op.out_handle : -1, pool_)) {
+    if (may_wait &&
+        !wait_ready(fd, events, has_two_ends ? op.out_fd : -1, pool_)) {
         result = -ECANCELED;
     } else {
         result = run_blocking(op);
-        if (op.kind == IoOpKind::Close) {
-            forget_fd_kind(op.handle);
-        } else if ((op.kind == IoOpKind::Open || op.kind == IoOpKind::Openat2 ||
-                    op.kind == IoOpKind::Socket) &&
-                   result >= 0) {
-            forget_fd_kind(static_cast<int>(result));
-        }
+        forget_fd_of(op, result);
     }
 
     const bool tracked = is_file_op(op.kind);

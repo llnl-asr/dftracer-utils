@@ -13,7 +13,6 @@
 
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/plugins/abi.h>
-#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -758,7 +757,7 @@ typedef struct {
     dftu_task* last;
     ref_svc_id stage;
 
-    int fd;
+    int64_t fd;
     int64_t io_wn, io_rn;
     char io_buf[32];
 
@@ -947,12 +946,17 @@ static dftu_status finalize_step(dftu_ctx* ctx, void* self, dftu_task** wait,
             const dftu_io* io =
                 (const dftu_io*)ref_get_service(host, REF_SVC_IO);
             if (!io) break;
+            dftu_open_options options;
+            memset(&options, 0, sizeof(options));
+            options.struct_size = sizeof(options);
+            options.access = DFTU_ACCESS_READ_WRITE;
+            options.creation = DFTU_CREATION_ALWAYS_NEW;
+            options.mode = 0644;
             fc->stage = REF_SVC_IO;
             snprintf(path, sizeof(path), "%s/reference_io.bin", workdir);
             {
                 const dftu_status started =
-                    io->open(ctx, host->h, path, O_CREAT | O_RDWR | O_TRUNC,
-                             0644, &fc->fd, &t);
+                    io->open(ctx, host->h, path, &options, &fc->fd, &t);
                 if (started < 0) return started;
             }
             return wait_for(fc, t, wait, n_wait);

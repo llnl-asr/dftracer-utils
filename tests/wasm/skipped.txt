@@ -230,13 +230,21 @@ domains/server/test_http_connection: an answer larger than the socket buffer arr
 domains/server/test_http_connection: pipelined keep-alive requests are served
 domains/server/test_http_connection: two keep-alive requests in one write are both answered
 domains/server/test_tcp_listener: a signal ends an idle connection before the scope is joined
+runtime/io/test_async_io: AsyncIO - sync fallback: accept without executor
 runtime/io/test_socket: a connection gets every byte in both directions
 runtime/io/test_socket: a listener names a wrong address and a taken port
 runtime/io/test_socket: a listener that another thread ends stops the wait
+runtime/io/test_socket: a probe sees that the peer left and takes no bytes
 runtime/io/test_socket: a send on a socket of the caller raises no signal
 runtime/io/test_socket: a send to a closed peer is an error and no signal
 runtime/io/test_socket: an empty address listens on every one
+runtime/io/test_socket: an interrupt ends a receive that waits, and the socket stays open
+runtime/test_io_op: io op: a new file or socket that nobody takes is closed
+runtime/test_io_op: io op: a send to a peer that left gives EPIPE, not a signal
 runtime/test_io_op: io op: a socket connects, sends, receives and sees a shutdown
+runtime/test_io_op: io op: an accept that a cancel meets loses no socket
+runtime/test_io_op: io op: one accept operation takes two connections in turn
+runtime/test_io_op: io op: sendv sends its pieces in order, and recv keeps its flags
 
 # A file time in nanoseconds: Node keeps milliseconds
 dstd/test_fs: set_mtime_ns sets the time that mtime_ns reports
@@ -255,6 +263,9 @@ fileio/test_gzip_line_writer: a write follows its directory to another name
 fileio/test_gzip_line_writer: a write that fails keeps a pipe or a link and removes a file
 runtime/test_io_op: io op: madvise gives zero, and -EINVAL for an advice it lacks
 trace/index/test_schema_registry: a schema file that is slow to read holds up no other load
+
+# A file that closes when a program starts: wasm starts none and drops the flag
+runtime/test_io_op: io op: open takes the options of a file
 
 # The error text of glibc and macOS: musl says "I/O error"
 fileio/lines/sources/test_async_streaming_gz_line_generator: a missing file is an Io error

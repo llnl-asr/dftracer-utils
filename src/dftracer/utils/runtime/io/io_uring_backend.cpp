@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/runtime/io/io_uring_backend.h>
+#include <dftracer/utils/runtime/io/system_types.h>
 #include <fcntl.h>
 #include <sched.h>
 #include <sys/eventfd.h>
@@ -22,6 +23,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cstring>
 #include <limits>
 #include <thread>
@@ -461,8 +463,6 @@ void Ring::cqe_seen() {
 
 namespace {
 
-constexpr unsigned RING_ENTRIES = 256;
-
 // One per worker that does I/O, so its size counts against the memory budget.
 // A burst past it waits in the worker's backlog.
 constexpr unsigned WORKER_RING_ENTRIES = 64;
@@ -480,6 +480,16 @@ void* const WAKE_TAG = reinterpret_cast<void*>(std::uintptr_t{1});
 void* const CANCEL_TAG = reinterpret_cast<void*>(std::uintptr_t{2});
 void* const TIMEOUT_TAG = reinterpret_cast<void*>(std::uintptr_t{3});
 
+// Set in the address of an operation whose completion gives a descriptor.
+constexpr std::uintptr_t DESCRIPTOR_TAG = 4;
+constexpr std::uintptr_t TAG_BITS = 7;
+static_assert(alignof(IoOp) > TAG_BITS);
+
+void* descriptor_request(IoOp& op) noexcept {
+    return reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(&op) |
+                                   DESCRIPTOR_TAG);
+}
+
 // The most bytes one read or write moves, as read(2) and write(2) define it.
 constexpr std::size_t MAX_RW_BYTES = 0x7ffff000;
 
@@ -495,6 +505,7 @@ constexpr struct {
     {IoOpKind::Ftruncate, uring::OP_FTRUNCATE},
     {IoOpKind::Statx, uring::OP_STATX},
     {IoOpKind::Unlink, uring::OP_UNLINKAT},
+    {IoOpKind::Rmdir, uring::OP_UNLINKAT},
     {IoOpKind::Rename, uring::OP_RENAMEAT},
     {IoOpKind::Mkdir, uring::OP_MKDIRAT},
     {IoOpKind::Fallocate, uring::OP_FALLOCATE},
@@ -514,6 +525,7 @@ constexpr struct {
     {IoOpKind::Listen, uring::OP_LISTEN},
     {IoOpKind::Shutdown, uring::OP_SHUTDOWN},
     {IoOpKind::Sendmsg, uring::OP_SENDMSG},
+    {IoOpKind::Sendv, uring::OP_SENDMSG},
     {IoOpKind::Recvmsg, uring::OP_RECVMSG},
     {IoOpKind::Tee, uring::OP_TEE},
     {IoOpKind::Pipe, uring::OP_PIPE},
@@ -531,9 +543,15 @@ constexpr std::uint64_t kind_bit(IoOpKind kind) noexcept {
     return std::uint64_t{1} << static_cast<unsigned>(kind);
 }
 
-// The SQE holds a 32 bit length.
+// The SQE holds a 32 bit length. An SQE cannot be given back, so an open with
+// wrong options fails on the pool. So does a send of too many pieces, for which
+// the ring has an errno of its own.
 bool can_fit_request(const IoOp& op) noexcept {
     switch (op.kind) {
+        case IoOpKind::Open:
+            return system_open_flags(op.open) >= 0;
+        case IoOpKind::Sendv:
+            return op.buffer_count <= IOV_MAX;
         case IoOpKind::Fadvise:
         case IoOpKind::SyncFileRange:
         case IoOpKind::Madvise:
@@ -558,6 +576,7 @@ bool can_wait_for_peer(IoOpKind kind) noexcept {
         case IoOpKind::Splice:
         case IoOpKind::Connect:
         case IoOpKind::Sendmsg:
+        case IoOpKind::Sendv:
         case IoOpKind::Recvmsg:
         case IoOpKind::PollAdd:
         case IoOpKind::Waitid:
@@ -572,7 +591,9 @@ bool can_wait_for_peer(IoOpKind kind) noexcept {
 }
 
 // These end by themselves, so a worker can always drain them before it exits. A
-// sequential read or write may be on a pipe, and an open may be on a FIFO.
+// sequential read or write may be on a pipe, and an open may be on a FIFO. An
+// operation that makes a descriptor stays out too, because only the owner's
+// ring looks for one in a completion.
 bool runs_on_worker_ring(IoOpKind kind) noexcept {
     switch (kind) {
         case IoOpKind::Pread:
@@ -580,10 +601,12 @@ bool runs_on_worker_ring(IoOpKind kind) noexcept {
         case IoOpKind::Preadv:
         case IoOpKind::Pwritev:
         case IoOpKind::Close:
+        case IoOpKind::CloseSocket:
         case IoOpKind::Fsync:
         case IoOpKind::Ftruncate:
         case IoOpKind::Statx:
         case IoOpKind::Unlink:
+        case IoOpKind::Rmdir:
         case IoOpKind::Rename:
         case IoOpKind::Mkdir:
         case IoOpKind::Fallocate:
@@ -595,7 +618,6 @@ bool runs_on_worker_ring(IoOpKind kind) noexcept {
         case IoOpKind::Setxattr:
         case IoOpKind::Fgetxattr:
         case IoOpKind::Fsetxattr:
-        case IoOpKind::Socket:
         case IoOpKind::Bind:
         case IoOpKind::Listen:
         case IoOpKind::Shutdown:
@@ -649,7 +671,9 @@ bool moves_file_position(const IoOp& op) noexcept {
     }
 }
 
-void prepare(struct io_uring_sqe* sqe, IoOp& op) noexcept {
+// `send_header` must live until the kernel takes the request.
+void prepare(struct io_uring_sqe* sqe, IoOp& op,
+             struct msghdr* send_header) noexcept {
     // Offset -1 uses the current file position.
     switch (op.kind) {
         case IoOpKind::Read:
@@ -667,41 +691,50 @@ void prepare(struct io_uring_sqe* sqe, IoOp& op) noexcept {
                               op.offset);
             break;
         case IoOpKind::Open:
-            uring::prep_openat(sqe, AT_FDCWD, op.path, op.flags, op.mode);
-            break;
+            uring::prep_openat(sqe, AT_FDCWD, op.path,
+                               system_open_flags(op.open),
+                               static_cast<mode_t>(op.open.mode));
+            uring::sqe_set_data(sqe, descriptor_request(op));
+            return;
         case IoOpKind::Close:
             uring::prep_close(sqe, op.handle);
+            break;
+        case IoOpKind::CloseSocket:
+            uring::prep_close(sqe, op.socket);
             break;
         case IoOpKind::Fsync:
             uring::prep_fsync(sqe, op.handle, 0);
             break;
         case IoOpKind::Accept:
-            uring::prep_accept(sqe, op.handle, op.addr, op.addrlen,
-                               SOCK_NONBLOCK | SOCK_CLOEXEC);
-            break;
+            uring::prep_accept(sqe, op.socket, system_address(op),
+                               offer_address_room(op), SOCK_CLOEXEC);
+            uring::sqe_set_data(sqe, descriptor_request(op));
+            return;
         case IoOpKind::Recv:
-            uring::prep_recv(sqe, op.handle, op.buffer, rw_length(op),
-                             op.flags);
+            uring::prep_recv(sqe, op.socket, op.buffer, rw_length(op),
+                             system_flags(op.message_flags));
             break;
         case IoOpKind::Send:
-            uring::prep_send(sqe, op.handle, op.buffer, rw_length(op),
-                             op.flags);
+            uring::prep_send(sqe, op.socket, op.buffer, rw_length(op),
+                             system_flags(op.message_flags));
             break;
         case IoOpKind::Readv:
-            uring::prep_readv(sqe, op.handle, op.iov,
-                              static_cast<unsigned>(op.iov_count), -1);
+            uring::prep_readv(sqe, op.handle, system_buffers(op),
+                              static_cast<unsigned>(op.buffer_count), -1);
             break;
         case IoOpKind::Writev:
-            uring::prep_writev(sqe, op.handle, op.iov,
-                               static_cast<unsigned>(op.iov_count), -1);
+            uring::prep_writev(sqe, op.handle, system_buffers(op),
+                               static_cast<unsigned>(op.buffer_count), -1);
             break;
         case IoOpKind::Preadv:
-            uring::prep_readv(sqe, op.handle, op.iov,
-                              static_cast<unsigned>(op.iov_count), op.offset);
+            uring::prep_readv(sqe, op.handle, system_buffers(op),
+                              static_cast<unsigned>(op.buffer_count),
+                              op.offset);
             break;
         case IoOpKind::Pwritev:
-            uring::prep_writev(sqe, op.handle, op.iov,
-                               static_cast<unsigned>(op.iov_count), op.offset);
+            uring::prep_writev(sqe, op.handle, system_buffers(op),
+                               static_cast<unsigned>(op.buffer_count),
+                               op.offset);
             break;
         case IoOpKind::Ftruncate:
             uring::prep_ftruncate(sqe, op.handle, op.offset);
@@ -711,7 +744,10 @@ void prepare(struct io_uring_sqe* sqe, IoOp& op) noexcept {
                               op.statx_out);
             break;
         case IoOpKind::Unlink:
-            uring::prep_unlinkat(sqe, AT_FDCWD, op.path, op.flags);
+            uring::prep_unlinkat(sqe, AT_FDCWD, op.path, 0);
+            break;
+        case IoOpKind::Rmdir:
+            uring::prep_unlinkat(sqe, AT_FDCWD, op.path, AT_REMOVEDIR);
             break;
         case IoOpKind::Rename:
             uring::prep_renameat(sqe, AT_FDCWD, op.path, AT_FDCWD, op.path2, 0);
@@ -735,16 +771,17 @@ void prepare(struct io_uring_sqe* sqe, IoOp& op) noexcept {
                 static_cast<std::uint64_t>(op.offset), op.flags);
             break;
         case IoOpKind::Splice:
-            uring::prep_splice(sqe, op.handle, op.offset, op.out_handle,
+            uring::prep_splice(sqe, op.handle, op.offset, op.out_fd,
                                op.out_offset, rw_length(op),
                                static_cast<unsigned>(op.flags));
             break;
         case IoOpKind::Openat2:
             uring::prep_openat2(sqe, op.handle, op.path, op.how,
                                 sizeof(OpenHow));
-            break;
+            uring::sqe_set_data(sqe, descriptor_request(op));
+            return;
         case IoOpKind::Linkat:
-            uring::prep_linkat(sqe, op.handle, op.path, op.out_handle, op.path2,
+            uring::prep_linkat(sqe, op.handle, op.path, op.out_fd, op.path2,
                                op.flags);
             break;
         case IoOpKind::Symlinkat:
@@ -773,33 +810,41 @@ void prepare(struct io_uring_sqe* sqe, IoOp& op) noexcept {
                                   static_cast<unsigned>(op.xattr->size));
             break;
         case IoOpKind::Socket:
-            uring::prep_socket(sqe, op.handle, static_cast<int>(op.offset),
-                               op.flags, 0);
-            break;
+            uring::prep_socket(sqe, system_family(op.family),
+                               system_kind(op.socket_kind) | SOCK_CLOEXEC, 0,
+                               0);
+            uring::sqe_set_data(sqe, descriptor_request(op));
+            return;
         case IoOpKind::Connect:
-            uring::prep_connect(sqe, op.handle, op.addr,
-                                static_cast<socklen_t>(op.length));
+            uring::prep_connect(sqe, op.socket, system_address(op),
+                                op.address->size);
             break;
         case IoOpKind::Bind:
-            uring::prep_bind(sqe, op.handle, op.addr,
-                             static_cast<socklen_t>(op.length));
+            uring::prep_bind(sqe, op.socket, system_address(op),
+                             op.address->size);
             break;
         case IoOpKind::Listen:
-            uring::prep_listen(sqe, op.handle, op.flags);
+            uring::prep_listen(sqe, op.socket, op.flags);
             break;
         case IoOpKind::Shutdown:
-            uring::prep_shutdown(sqe, op.handle, op.flags);
+            uring::prep_shutdown(sqe, op.socket, system_side(op.side));
             break;
         case IoOpKind::Sendmsg:
-            uring::prep_sendmsg(sqe, op.handle, op.msg,
+            uring::prep_sendmsg(sqe, op.socket, op.msg,
                                 static_cast<unsigned>(op.flags));
             break;
+        case IoOpKind::Sendv:
+            *send_header = system_message(op);
+            uring::prep_sendmsg(
+                sqe, op.socket, send_header,
+                static_cast<unsigned>(system_flags(op.message_flags)));
+            break;
         case IoOpKind::Recvmsg:
-            uring::prep_recvmsg(sqe, op.handle, op.msg,
+            uring::prep_recvmsg(sqe, op.socket, op.msg,
                                 static_cast<unsigned>(op.flags));
             break;
         case IoOpKind::Tee:
-            uring::prep_tee(sqe, op.handle, op.out_handle, rw_length(op),
+            uring::prep_tee(sqe, op.handle, op.out_fd, rw_length(op),
                             static_cast<unsigned>(op.flags));
             break;
         case IoOpKind::Pipe:
@@ -952,6 +997,7 @@ bool IoUringBackend::has_opcode(IoOpKind kind) const noexcept {
         case IoOpKind::Pwrite:
         case IoOpKind::Open:
         case IoOpKind::Close:
+        case IoOpKind::CloseSocket:
         case IoOpKind::Fsync:
         case IoOpKind::Accept:
         case IoOpKind::Recv:
@@ -1137,7 +1183,7 @@ void IoUringBackend::fill_worker(WorkerRing& worker) noexcept {
         IoOp& op = *worker.backlog_head;
         worker.backlog_head = op.next;
         if (worker.backlog_head == nullptr) worker.backlog_tail = nullptr;
-        prepare(sqe, op);
+        prepare(sqe, op, nullptr);
         // A thief completes it, ordered only through the kernel.
         DFTRACER_UTILS_TSAN_RELEASE(&op);
         worker.in_ring.fetch_add(1, std::memory_order_relaxed);
@@ -1448,7 +1494,7 @@ void IoUringBackend::take_incoming() noexcept {
     }
 }
 
-void IoUringBackend::fail(IoOp& op, ssize_t result) noexcept {
+void IoUringBackend::fail(IoOp& op, std::int64_t result) noexcept {
     op.result = result;
     op.complete(op);
     in_flight_.fetch_sub(1, std::memory_order_acq_rel);
@@ -1481,7 +1527,7 @@ void IoUringBackend::fill_ring() noexcept {
         if (sqe == nullptr) return;
         backlog_head_ = op.next;
         if (backlog_head_ == nullptr) backlog_tail_ = nullptr;
-        prepare(sqe, op);
+        prepare(sqe, op, send_headers_ + ring_.slot_of(sqe));
         if (!peer) {
             ++in_ring_;
         } else {
@@ -1496,27 +1542,28 @@ void IoUringBackend::fill_ring() noexcept {
 std::size_t IoUringBackend::reap() noexcept {
     std::size_t reaped = 0;
     while (struct io_uring_cqe* cqe = ring_.peek_cqe()) {
-        void* const data = reinterpret_cast<void*>(cqe->user_data);
-        const ssize_t res = cqe->res;
+        const auto data = static_cast<std::uintptr_t>(cqe->user_data);
+        std::int64_t result = cqe->res;
         ring_.cqe_seen();
         ++reaped;
-        if (data == WAKE_TAG) {
-            --in_ring_;
-            wake_armed_ = false;
-            continue;
+        auto* const target = reinterpret_cast<IoOp*>(data & ~TAG_BITS);
+        if ((data & TAG_BITS) != 0) {
+            void* const tag = reinterpret_cast<void*>(data);
+            if (tag == WAKE_TAG || tag == CANCEL_TAG) {
+                --in_ring_;
+                if (tag == WAKE_TAG) wake_armed_ = false;
+                continue;
+            }
+            result = store_descriptor(*target, result);
         }
-        if (data == CANCEL_TAG) {
-            --in_ring_;
-            continue;
-        }
-        auto& op = *static_cast<IoOp*>(data);
+        IoOp& op = *target;
         if (can_wait_for_peer(op.kind)) {
             // A cancelled op has left the list and points at itself.
             if (op.prev != &op) unlink_waiting(op);
         } else {
             --in_ring_;
         }
-        op.result = res;
+        op.result = result;
         op.complete(op);
         in_flight_.fetch_sub(1, std::memory_order_acq_rel);
     }
@@ -1543,7 +1590,9 @@ void IoUringBackend::cancel_waiting() noexcept {
         }
         IoOp& op = *waiting_head_;
         unlink_waiting(op);
-        uring::prep_cancel(sqe, &op);
+        // The kernel finds the request by its user_data.
+        uring::prep_cancel(
+            sqe, op.kind == IoOpKind::Accept ? descriptor_request(op) : &op);
         uring::sqe_set_data(sqe, CANCEL_TAG);
         ++in_ring_;
     }

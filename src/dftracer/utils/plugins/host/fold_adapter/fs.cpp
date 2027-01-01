@@ -323,11 +323,12 @@ dftu_status fs_find_all(::dftu_ctx* ctx, void*, const char* root,
     given.recursive = 1;
     given.with_stat = 1;
     if (options != nullptr &&
-        !common::copy_struct(&given, sizeof(given), options,
-                             options->struct_size,
-                             offsetof(dftu_find_options, patterns))) {
+        (options->struct_size > sizeof(given) ||
+         !common::copy_struct(&given, sizeof(given), options,
+                              options->struct_size,
+                              offsetof(dftu_find_options, patterns)))) {
         return host_fail(ctx, DFTU_E_INVALID,
-                         "find_all: the options struct is too small");
+                         "find_all: the options have a wrong struct_size");
     }
     runtime::fs::FindOptions find;
     find.patterns = given.patterns

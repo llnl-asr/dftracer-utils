@@ -5,12 +5,10 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/file.h>
+#include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/runtime/io/awaitable.h>
-#include <fcntl.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/uio.h>
 
 #include <csignal>
 #include <cstddef>
@@ -36,9 +34,11 @@ IoAwaitable pread(dstd::NativeHandle fd, void* buf, std::size_t len,
 IoAwaitable pwrite(dstd::NativeHandle fd, const void* buf, std::size_t len,
                    std::uint64_t offset) noexcept;
 
-/// Asynchronous open. Returns fd (>= 0) or negative errno.
-IoAwaitable open(dstd::CStringView path, int flags,
-                 mode_t mode = 0644) noexcept;
+/// Asynchronous open. Gives the file or an errno. EINVAL, with nothing
+/// submitted, for options that @ref dstd::File::open refuses and for
+/// @ref dstd::Caching::Bypass. @p path must stay valid until the await ends.
+FileAwaitable open(dstd::CStringView path,
+                   dstd::OpenOptions options = {}) noexcept;
 
 /// Asynchronous open of a file as a @ref dstd::File. The error has the shape
 /// @ref dstd::File::open reports. @p path need not end with a NUL byte and
@@ -59,8 +59,8 @@ IoAwaitable fsync(dstd::NativeHandle fd) noexcept;
 /// Asynchronous ftruncate.
 IoAwaitable ftruncate(dstd::NativeHandle fd, std::uint64_t length) noexcept;
 
-/// Asynchronous fstat.
-IoAwaitable fstat(dstd::NativeHandle fd, struct stat* buf) noexcept;
+/// Asynchronous fstat. @p out must stay valid until the await ends.
+IoAwaitable fstat(dstd::NativeHandle fd, dstd::fs::FileStat* out) noexcept;
 
 /// Asynchronous unlink of a file or symlink. @p path must stay valid until the
 /// await ends.
@@ -74,47 +74,50 @@ IoAwaitable rmdir(dstd::CStringView path) noexcept;
 IoAwaitable rename(dstd::CStringView from, dstd::CStringView to) noexcept;
 
 /// Asynchronous mkdir. @p path must stay valid until the await ends.
-IoAwaitable mkdir(dstd::CStringView path, mode_t mode = 0777) noexcept;
+IoAwaitable mkdir(dstd::CStringView path, std::uint32_t mode = 0777) noexcept;
 
 /// Asynchronous posix_fadvise. Gives 0 where the platform has none.
 IoAwaitable fadvise(dstd::NativeHandle fd, std::uint64_t offset,
                     std::uint64_t length, int advice) noexcept;
 
 /// Asynchronous linkat. @p from and @p to must stay valid until the await ends.
-IoAwaitable linkat(dstd::NativeHandle from_dirfd, dstd::CStringView from,
-                   dstd::NativeHandle to_dirfd, dstd::CStringView to,
-                   int flags) noexcept;
+IoAwaitable linkat(int from_dirfd, dstd::CStringView from, int to_dirfd,
+                   dstd::CStringView to, int flags) noexcept;
 
 /// Asynchronous symlinkat. @p target and @p link must stay valid until the
 /// await ends.
 IoAwaitable symlinkat(dstd::CStringView target, dstd::NativeHandle dirfd,
                       dstd::CStringView link) noexcept;
 
-/// Asynchronous socket. Gives the descriptor.
-IoAwaitable socket(int domain, int type, int protocol) noexcept;
+/// Asynchronous socket, with the default protocol of its family and kind. Gives
+/// a socket that blocks and that no child process inherits, or an errno.
+SocketAwaitable socket(SocketFamily family, SocketKind kind) noexcept;
 
-/// Asynchronous connect. @p addr must stay valid until the await ends.
-IoAwaitable connect(dstd::NativeHandle fd, const struct sockaddr* addr,
-                    socklen_t addrlen) noexcept;
+/// Asynchronous close of a socket.
+IoAwaitable close_socket(dstd::NativeSocket socket) noexcept;
 
-/// Asynchronous bind. @p addr must stay valid until the await ends.
-IoAwaitable bind(dstd::NativeHandle fd, const struct sockaddr* addr,
-                 socklen_t addrlen) noexcept;
+/// Asynchronous connect. @p address must stay valid until the await ends.
+IoAwaitable connect(dstd::NativeSocket socket,
+                    const SocketAddress& address) noexcept;
+
+/// Asynchronous bind. @p address must stay valid until the await ends.
+IoAwaitable bind(dstd::NativeSocket socket,
+                 const SocketAddress& address) noexcept;
 
 /// Asynchronous listen.
-IoAwaitable listen(dstd::NativeHandle fd, int backlog) noexcept;
+IoAwaitable listen(dstd::NativeSocket socket, int backlog) noexcept;
 
 /// Asynchronous shutdown of one or both directions of a socket.
-IoAwaitable shutdown(dstd::NativeHandle fd, int how) noexcept;
+IoAwaitable shutdown(dstd::NativeSocket socket, ShutdownSide side) noexcept;
 
 /// Asynchronous sendmsg. @p msg, and what it points at, must stay valid until
 /// the await ends.
-IoAwaitable sendmsg(dstd::NativeHandle fd, const struct msghdr* msg,
+IoAwaitable sendmsg(dstd::NativeSocket socket, const struct msghdr* msg,
                     int flags = 0) noexcept;
 
 /// Asynchronous recvmsg. @p msg, and what it points at, must stay valid until
 /// the await ends.
-IoAwaitable recvmsg(dstd::NativeHandle fd, struct msghdr* msg,
+IoAwaitable recvmsg(dstd::NativeSocket socket, struct msghdr* msg,
                     int flags = 0) noexcept;
 
 /// Asynchronous madvise.
@@ -151,10 +154,10 @@ IoAwaitable splice(dstd::NativeHandle in_fd, std::int64_t in_offset,
                    dstd::NativeHandle out_fd, std::int64_t out_offset,
                    std::size_t length, unsigned flags) noexcept;
 
-/// Asynchronous openat2. Gives the descriptor. @p path and @p how must stay
-/// valid until the await ends.
-IoAwaitable openat2(dstd::NativeHandle dirfd, dstd::CStringView path,
-                    const OpenHow& how) noexcept;
+/// Asynchronous openat2. Gives the file or an errno. @p path and @p how must
+/// stay valid until the await ends.
+FileAwaitable openat2(int dirfd, dstd::CStringView path,
+                      const OpenHow& how) noexcept;
 
 /// Asynchronous getxattr. Gives the size of the value. @p path and @p args,
 /// and what it names, must stay valid until the await ends.
@@ -220,34 +223,45 @@ IoAwaitable epoll_wait(dstd::NativeHandle epfd, struct epoll_event* events,
 /// stay valid until the await ends.
 IoAwaitable call(BlockingFn fn, void* context) noexcept;
 
-/// Accept a connection on a listening socket. Returns client fd.
-IoAwaitable accept(dstd::NativeHandle listen_fd,
-                   struct sockaddr* addr = nullptr,
-                   socklen_t* addrlen = nullptr) noexcept;
+/// Accepts a connection of a listening socket. Gives the new socket, which
+/// blocks as one of @ref socket does and no child process inherits, or an
+/// errno. @p peer, when given, receives the address of the peer, or size 0
+/// after an error, and must stay valid until the await ends.
+SocketAwaitable accept(dstd::NativeSocket listener,
+                       SocketAddress* peer = nullptr) noexcept;
 
 /// Receive data from a connected socket. Returns bytes received.
-IoAwaitable recv(dstd::NativeHandle fd, void* buf, std::size_t len,
-                 int flags = 0) noexcept;
+IoAwaitable recv(dstd::NativeSocket socket, void* buf, std::size_t len,
+                 MessageFlags flags = MessageFlags::None) noexcept;
 
-/// Send data to a connected socket. Returns bytes sent.
-IoAwaitable send(dstd::NativeHandle fd, const void* buf, std::size_t len,
-                 int flags = 0) noexcept;
+/// Send data to a connected socket. Returns bytes sent. A closed peer gives
+/// -EPIPE and no signal, on macOS only for a socket that @ref socket or
+/// @ref accept made.
+IoAwaitable send(dstd::NativeSocket socket, const void* buf, std::size_t len,
+                 MessageFlags flags = MessageFlags::None) noexcept;
 
-/// Scatter-gather sequential read. Works on any fd type.
-IoAwaitable readv(dstd::NativeHandle fd, const struct iovec* iov,
-                  int iovcnt) noexcept;
+/// Sends @p buffers in order as one message, as @ref send does. May send fewer
+/// bytes than they hold on a stream, and gives -EMSGSIZE for more pieces than
+/// the system takes. The pieces must stay valid until the await ends.
+IoAwaitable sendv(dstd::NativeSocket socket, dstd::Span<const Buffer> buffers,
+                  MessageFlags flags = MessageFlags::None) noexcept;
+
+/// Scatter-gather sequential read. Works on any fd type. For this call and the
+/// three below @p buffers must stay valid until the await ends.
+IoAwaitable readv(dstd::NativeHandle fd,
+                  dstd::Span<const Buffer> buffers) noexcept;
 
 /// Scatter-gather sequential write. Works on any fd type. Like writev(2), it
 /// accepts at most IOV_MAX entries and may write fewer bytes than requested.
-IoAwaitable writev(dstd::NativeHandle fd, const struct iovec* iov,
-                   int iovcnt) noexcept;
+IoAwaitable writev(dstd::NativeHandle fd,
+                   dstd::Span<const Buffer> buffers) noexcept;
 
 /// Scatter-gather positional read. Only works on seekable fds.
-IoAwaitable preadv(dstd::NativeHandle fd, const struct iovec* iov, int iovcnt,
+IoAwaitable preadv(dstd::NativeHandle fd, dstd::Span<const Buffer> buffers,
                    std::uint64_t offset) noexcept;
 
 /// Scatter-gather positional write. Only works on seekable fds.
-IoAwaitable pwritev(dstd::NativeHandle fd, const struct iovec* iov, int iovcnt,
+IoAwaitable pwritev(dstd::NativeHandle fd, dstd::Span<const Buffer> buffers,
                     std::uint64_t offset) noexcept;
 
 /// Reposition file offset. Returns new offset or negative errno.

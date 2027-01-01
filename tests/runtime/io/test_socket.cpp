@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/io/socket.h>
 #include <doctest/doctest.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <testing_runtime.h>
@@ -84,7 +85,7 @@ TEST_CASE("a listener that another thread ends stops the wait") {
     dstd::Thread closer([&] {
         waiting.wait(false);
         ::usleep(100000);
-        ::shutdown(socket, SHUT_RDWR);
+        io::interrupt(socket);
         listener->reset();
     });
     bool failed = false;
@@ -182,4 +183,67 @@ TEST_CASE("a send on a socket of the caller raises no signal") {
         failed = !sent.has_value();
     });
     CHECK(failed);
+}
+
+TEST_CASE("an interrupt ends a receive that waits, and the socket stays open") {
+    int pair[2];
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    const dstd::ScopedFd one(pair[0]);
+    const dstd::ScopedFd other(pair[1]);
+    std::atomic<bool> waiting{false};
+    dstd::Thread stopper([&] {
+        waiting.wait(false);
+        ::usleep(50000);
+        io::interrupt(one.get());
+    });
+    std::size_t received = 1;
+    dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
+        waiting.store(true);
+        waiting.notify_one();
+        char byte[1];
+        auto got = co_await io::receive(one.get(), byte);
+        if (got) received = *got;
+    });
+    stopper.join();
+    CHECK(received == 0);
+    CHECK(::fcntl(one.get(), F_GETFD) != -1);
+    CHECK(io::peer_has_closed(other.get()));
+}
+
+TEST_CASE("a probe sees that the peer left and takes no bytes") {
+    int pair[2];
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0);
+    const dstd::ScopedFd one(pair[0]);
+    dstd::ScopedFd other(pair[1]);
+    CHECK_FALSE(io::peer_has_closed(one.get()));
+    REQUIRE(::write(other.get(), "x", 1) == 1);
+    CHECK_FALSE(io::peer_has_closed(one.get()));
+    other.reset();
+    // The byte that the peer sent before is still there.
+    CHECK_FALSE(io::peer_has_closed(one.get()));
+    char byte = 0;
+    CHECK(::read(one.get(), &byte, 1) == 1);
+    CHECK(byte == 'x');
+    CHECK(io::peer_has_closed(one.get()));
+}
+
+TEST_CASE("only the text of an IPv4 address is one") {
+    for (const dstd::StringView good :
+         {dstd::StringView("127.0.0.1"), dstd::StringView("255.255.255.255")})
+        CHECK(io::is_ipv4_address(good));
+    for (const dstd::StringView bad :
+         {dstd::StringView(""), dstd::StringView("localhost"),
+          dstd::StringView("256.0.0.1"), dstd::StringView("1.2.3"),
+          dstd::StringView("::1"), dstd::StringView("127.0.0.1\0", 10),
+          dstd::StringView("127.0.0.1.127.0.0.1")})
+        CHECK_FALSE(io::is_ipv4_address(bad));
+}
+
+TEST_CASE("the names of the machine hold the host name and its first part") {
+    char host[256] = {};
+    REQUIRE(::gethostname(host, sizeof(host) - 1) == 0);
+    const auto names = io::machine_names(false);
+    REQUIRE(names.size() == 2);
+    CHECK(names[0] == host);
+    CHECK(names[1] == names[0].substr(0, names[0].find('.')));
 }

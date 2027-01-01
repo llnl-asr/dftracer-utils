@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 
@@ -13,9 +14,6 @@
 #include <cstdint>
 
 namespace dftracer::utils::dstd {
-
-/// The operating system's handle of an open file: a file descriptor here.
-using NativeHandle = int;
 
 /// Append opens for writing at the end only: @ref File::append writes, and the
 /// positional writes must not be used on that File.
@@ -207,7 +205,7 @@ class File {
 
     Expected<void, Error> sync(SyncMode mode = SyncMode::Data) const;
 
-    bool is_open() const noexcept { return handle_ >= 0; }
+    bool is_open() const noexcept { return handle_ != INVALID_HANDLE; }
 
     /// The handle stays owned by this File and is valid until it closes.
     NativeHandle native_handle() const noexcept { return handle_; }
@@ -216,14 +214,14 @@ class File {
     /// @ref unlock first: WebAssembly keeps a lock past a plain close().
     NativeHandle release() noexcept {
         const NativeHandle handle = handle_;
-        handle_ = -1;
+        handle_ = INVALID_HANDLE;
         return handle;
     }
 
    private:
     explicit File(NativeHandle handle) noexcept : handle_(handle) {}
 
-    NativeHandle handle_ = -1;
+    NativeHandle handle_ = INVALID_HANDLE;
 };
 
 }  // namespace dftracer::utils::dstd

@@ -21,7 +21,7 @@ namespace dftracer::utils::domains::server {
 
 namespace {
 
-coro::CoroTask<bool> send_text(int fd, dstd::StringView text) {
+coro::CoroTask<bool> send_text(dstd::NativeSocket fd, dstd::StringView text) {
     auto sent = co_await runtime::io::send_all(
         fd, dstd::Span<const dstd::StringView>(&text, 1));
     co_return sent.has_value();
@@ -29,7 +29,8 @@ coro::CoroTask<bool> send_text(int fd, dstd::StringView text) {
 
 }  // namespace
 
-coro::CoroTask<void> handle_connection(int client_fd, Router& router) {
+coro::CoroTask<void> handle_connection(dstd::NativeSocket client_fd,
+                                       Router& router) {
     // 8 KiB receive buffer. For HTTP/1.1 GET requests this is plenty.
     // Requests larger than this are rejected as "too large".
     constexpr std::size_t BUF_SIZE = 8192;

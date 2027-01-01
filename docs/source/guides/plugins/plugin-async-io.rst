@@ -74,7 +74,10 @@ The last ``release`` frees it.
       - ``open`` / ``close`` / ``read`` / ``write`` / ``pread`` / ``pwrite`` / ``fsync`` / ``ftruncate`` / ``fstat``
       - The vectored ``readv`` / ``writev`` / ``preadv`` / ``pwritev``
       - ``lseek`` and ``sendfile``
-      - The socket ops ``accept`` / ``recv`` / ``send``
+      - The socket ops ``socket`` / ``connect`` / ``bind`` / ``listen`` / ``accept`` / ``recv`` / ``send`` / ``sendv`` / ``shutdown`` / ``close_socket``
+
+      A file or a socket is a ``std::int64_t``, and -1 is none.
+      Close a file with ``close`` and a socket with ``close_socket``.
 
       Run and compose tasks:
 
@@ -98,32 +101,39 @@ The last ``release`` frees it.
       .. code-block:: cpp
 
          #include <dftracer/utils/plugins/plugin.h>
-         #include <fcntl.h>
 
+         using namespace dftracer::utils;
          using namespace dftracer::utils::plugins;
 
-         struct Writer {
-             explicit Writer(const Config&) {}
+         struct Note {
+             explicit Note(const Config&) {}
              void step(const Batch&, Host) {}
-             void merge(Writer&) {}
+             void merge(Note&) {}
 
              Task on_finalize(Host h) {
-                 int fd = -1;
-                 co_await h.io().open("/tmp/out.bin",
-                                      O_WRONLY | O_CREAT | O_TRUNC, 0644, &fd);
+                 std::int64_t file = -1;
+                 dstd::OpenOptions options;
+                 options.access = dstd::Access::Write;
+                 options.creation = dstd::Creation::AlwaysNew;
+                 co_await h.io().open("/tmp/out.bin", options, &file);
                  std::int64_t n = 0;
                  const char msg[] = "done";
-                 co_await h.io().write(fd, dstd::ByteView(msg, sizeof(msg) - 1),
-                                      &n);
-                 co_await h.io().close(fd);
+                 // A failed write must not skip the close.
+                 auto wrote = co_await h.io()
+                                  .write(file,
+                                         dstd::ByteView(msg, sizeof(msg) - 1),
+                                         &n)
+                                  .expected();
+                 co_await h.io().close(file);
+                 co_await std::move(wrote);
              }
          };
 
-         DFTU_PLUGIN("writer", "1.0",
+         DFTU_PLUGIN("note", "1.0",
                      [](PluginBuilder& p, const Config& config)
                          -> dstd::Result<void> {
                          (void)config;
-                         p.fold<Writer>();
+                         p.fold<Note>();
                          return {};
                      })
 
@@ -142,28 +152,45 @@ The last ``release`` frees it.
 
       .. code-block:: c
 
-         static int fd = -1;
+         static int64_t file = -1;
 
          static dftu_status on_finalize(dftu_ctx* ctx, void* slice,
                                         const dftu_plugin_host* host,
                                         dftu_task** pending) {
              (void)slice;
-             const dftu_svc_io* io =
-                 (const dftu_svc_io*)host->get_service(host->h, DFTU_SVC_IO);
+             const dftu_io* io =
+                 (const dftu_io*)host->get_service(host->h, DFTU_SVC_IO);
+             dftu_open_options options = {0};
              if (!io) return dftu_fail(ctx, DFTU_E_UNSUPPORTED, "no io service");
-             /* the task the host awaits; its status is the open's status */
-             return io->open(ctx, host->h, "/tmp/out.bin",
-                             O_WRONLY | O_CREAT | O_TRUNC, 0644, &fd, pending);
+             /* the task the host awaits; its status is the open's status. A task
+                that follows it writes to the file and closes it. */
+             options.struct_size = sizeof(options);
+             options.access = DFTU_ACCESS_WRITE;
+             options.creation = DFTU_CREATION_ALWAYS_NEW;
+             options.mode = 0644;
+             return io->open(ctx, host->h, "/tmp/out.bin", &options, &file,
+                             pending);
          }
 
 ``DFTU_SVC_IO`` also has these calls:
 
 - ``unlink``, ``rmdir``, ``rename``, ``mkdir``, ``linkat``, ``symlinkat`` and ``fadvise``
-- ``socket``, ``connect``, ``bind``, ``listen``, ``shutdown``, ``sendmsg``, ``recvmsg`` and ``poll_add``
+- ``sendmsg``, ``recvmsg`` and ``poll_add``
 - ``statx``, ``fallocate``, ``sync_file_range``, ``splice``, ``openat2``, the four ``xattr`` calls, ``tee`` and ``pipe``
 
-The host copies each path, name and socket address when called.
-A buffer, message header or result slot stays valid until the task finishes.
+The host copies each path, name, socket address and options struct when called.
+A buffer, a buffer array, a message header or a result slot stays valid until the task finishes.
+The files, sockets, buffers, addresses and flags are types of the plugin interface, not of the system, so a plugin that uses only them compiles on every system.
+
+The call returns ``DFTU_E_INVALID`` and starts no task for these inputs:
+
+- A NULL path, name, address, ``msg`` or ``how``, or a NULL slot for the task or for a new file or socket.
+- A wrong ``struct_size`` of the options, or an address of more than 128 bytes.
+- A position of more than ``INT64_MAX`` in ``pread``, ``pwrite``, ``preadv`` and ``pwritev``.
+- A negative buffer count, or a NULL buffer array with a count over 0.
+- An enum value or a message flag that the host does not know.
+
+``readv``, ``writev``, ``lseek``, ``sendfile``, ``fadvise``, ``linkat``, ``symlinkat``, ``sendmsg``, ``recvmsg`` and ``poll_add`` need Unix.
 ``statx``, ``fallocate``, ``sync_file_range``, ``splice``, ``openat2``, the ``xattr`` calls, ``tee`` and ``pipe`` need Linux.
 Elsewhere the call returns ``DFTU_E_UNSUPPORTED`` and starts no task.
 
@@ -181,6 +208,15 @@ From C++ the SDK spells these types:
      - ``dstd::ByteView``
    * - A buffer out
      - ``dstd::MutableByteView``
+   * - The pieces of a vectored call
+     - A span of ``Buffer`` for a write or a send, each made from a ``dstd::ByteView``.
+       A span of ``MutableBuffer`` for a read, each made from a ``dstd::MutableByteView``
+   * - The ``open`` options
+     - ``dstd::OpenOptions``
+   * - A socket address
+     - ``SocketAddress``, made from the bytes of a ``sockaddr_in`` or another
+   * - The socket choices
+     - ``SocketFamily``, ``SocketKind``, ``ShutdownSide`` and ``MessageFlags``
    * - The ``openat2`` arguments
      - ``OpenHow``
    * - The two stat results

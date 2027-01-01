@@ -86,13 +86,12 @@ coro::CoroTask<void> writer(Shared& shared, std::size_t rounds,
 
 coro::CoroTask<void> opener(Shared& shared, std::size_t rounds, std::size_t) {
     for (std::size_t i = 0; i < rounds; ++i) {
-        const ssize_t fd = co_await runtime::io::open(shared.path, O_RDONLY);
-        if (fd < 0) {
+        auto opened = co_await runtime::io::open(shared.path);
+        if (!opened) {
             shared.failures.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
-        const ssize_t closed =
-            co_await runtime::io::close(static_cast<int>(fd));
+        const ssize_t closed = co_await runtime::io::close(opened->release());
         if (closed != 0) {
             shared.failures.fetch_add(1, std::memory_order_relaxed);
         }
@@ -111,7 +110,7 @@ coro::CoroTask<void> stat_op_task(Shared& shared, std::size_t rounds,
 }
 #endif
 
-ssize_t blocking_stat(void* context) noexcept {
+std::int64_t blocking_stat(void* context) noexcept {
     struct stat info;
     return ::stat(static_cast<const char*>(context), &info);
 }
@@ -141,11 +140,11 @@ coro::CoroTask<void> mkdir_op_task(Shared& shared, std::size_t rounds,
     }
 }
 
-ssize_t blocking_mkdir(void* context) noexcept {
+std::int64_t blocking_mkdir(void* context) noexcept {
     return ::mkdir(static_cast<const char*>(context), 0777);
 }
 
-ssize_t blocking_rmdir(void* context) noexcept {
+std::int64_t blocking_rmdir(void* context) noexcept {
     return ::rmdir(static_cast<const char*>(context));
 }
 

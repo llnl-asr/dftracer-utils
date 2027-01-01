@@ -31,6 +31,9 @@ any plugin code and refuses a plugin that has none, whose ABI major differs from
 the host's, or whose ABI minor is newer than the host's. ``dftracer_plugin`` is
 the factory.
 
+While the ABI major is 0, any release may change a record or a service and keep
+the version. Build your plugins again for each release.
+
 Every record a plugin hands the host starts with ``struct_size``.
 The host accepts a size from the size of that record before its trailing optional
 callbacks up to the host's own ``sizeof``.
@@ -182,7 +185,7 @@ rounds for a fan-in whose count is known only at run time.
 .. doxygenfile:: dftracer/utils/plugins/abi/task.h
    :project: dftracer-utils
 
-``dftu.svc.io``, ``dftu.svc.fileio``, ``dftu.svc.trace``:
+``dftu.svc.async_io``, ``dftu.svc.fileio``, ``dftu.svc.trace``:
 files, the file readers and writers (line and chunk readers over plain and gzip
 files, the gzip line writer, the parallel writer, whole-file gzip and the file
 helpers) and trace files.

@@ -6,12 +6,13 @@
 #include <dftracer/utils/runtime/io/io_thread_pool.h>
 
 #include <cstddef>
+#include <cstdint>
 
 namespace dftracer::utils::runtime::io {
 
-/// Runs the system call of @p op on the calling thread. Gives its value or a
-/// negative errno.
-ssize_t run_blocking(const IoOp& op) noexcept;
+/// Runs the system call of @p op on the calling thread. Gives the value for
+/// @ref IoOp::result and stores a new handle in @p op.
+std::int64_t run_blocking(IoOp& op) noexcept;
 
 /// Runs each operation as a blocking call on a thread pool. The thread pool
 /// backends add their reactor bits to it (start, stop, name, event loop).

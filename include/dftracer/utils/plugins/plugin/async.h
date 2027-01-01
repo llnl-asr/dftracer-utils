@@ -5,8 +5,10 @@
 #include <dftracer/utils/dataframe/plugin_error.h>
 #include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/plugins/abi.h>
 #include <dftracer/utils/plugins/plugin/types.h>
@@ -527,97 +529,97 @@ struct OpenHow {
 /// Thin typed wrapper over the io service; each call starts the operation and
 /// returns an @ref AsyncOp to `co_await`. A call the host refuses, or a host
 /// without the io group, gives an AsyncOp that fails when awaited, as does a
-/// failed operation: DFTU_E_NOT_FOUND for a missing file, DFTU_E_IO or
-/// DFTU_E_INVALID otherwise, with the system message.
+/// failed operation: DFTU_E_NOT_FOUND for a missing file, DFTU_E_UNSUPPORTED
+/// for what the system does not have, DFTU_E_IO or DFTU_E_INVALID otherwise,
+/// with the system message.
 ///
-/// A path or a name is copied when the call is made. A buffer, a result slot or
-/// an out struct the call names must stay valid until the await ends.
+/// The caller closes each file it gets with @ref close and each socket with
+/// @ref close_socket; -1 is neither. A path, a name or a socket address is
+/// copied when the call is made. A buffer, a result slot or an out struct the
+/// call names must stay valid until the await ends. A call marked Unix or Linux
+/// fails with DFTU_E_UNSUPPORTED elsewhere.
 class Io : private detail::TaskService<dftu_io> {
    public:
-    AsyncOp open(dstd::CStringView path, int flags, int mode,
-                 int* out_fd) const {
-        return start(&dftu_io::open, path.c_str(), flags, mode, out_fd);
+    /// Fails with DFTU_E_INVALID for options that @ref dstd::File::open refuses
+    /// and for @ref dstd::Caching "Caching::Bypass".
+    AsyncOp open(dstd::CStringView path, dstd::OpenOptions options,
+                 std::int64_t* out_file) const {
+        const dftu_open_options raw{
+            static_cast<std::uint32_t>(sizeof(dftu_open_options)),
+            static_cast<dftu_access>(options.access),
+            static_cast<dftu_creation>(options.creation),
+            static_cast<dftu_caching>(options.caching), options.mode};
+        return start(&dftu_io::open, path.c_str(), &raw, out_file);
     }
-    AsyncOp close(int fd) const { return start(&dftu_io::close, fd); }
-    AsyncOp read(int fd, dstd::MutableByteView buf, std::int64_t* out_n) const {
-        return start(&dftu_io::read, fd, buf.data(), buf.size(), out_n);
+    AsyncOp close(std::int64_t file) const {
+        return start(&dftu_io::close, file);
     }
-    AsyncOp write(int fd, dstd::ByteView buf, std::int64_t* out_n) const {
-        return start(&dftu_io::write, fd, buf.data(), buf.size(), out_n);
+    AsyncOp read(std::int64_t file, dstd::MutableByteView buf,
+                 std::int64_t* out_n) const {
+        return start(&dftu_io::read, file, buf.data(), buf.size(), out_n);
     }
-    AsyncOp pread(int fd, dstd::MutableByteView buf, std::uint64_t off,
+    AsyncOp write(std::int64_t file, dstd::ByteView buf,
                   std::int64_t* out_n) const {
-        return start(&dftu_io::pread, fd, buf.data(), buf.size(), off, out_n);
+        return start(&dftu_io::write, file, buf.data(), buf.size(), out_n);
     }
-    AsyncOp pwrite(int fd, dstd::ByteView buf, std::uint64_t off,
+    AsyncOp pread(std::int64_t file, dstd::MutableByteView buf,
+                  std::uint64_t off, std::int64_t* out_n) const {
+        return start(&dftu_io::pread, file, buf.data(), buf.size(), off, out_n);
+    }
+    AsyncOp pwrite(std::int64_t file, dstd::ByteView buf, std::uint64_t off,
                    std::int64_t* out_n) const {
-        return start(&dftu_io::pwrite, fd, buf.data(), buf.size(), off, out_n);
+        return start(&dftu_io::pwrite, file, buf.data(), buf.size(), off,
+                     out_n);
     }
-    AsyncOp fsync(int fd) const { return start(&dftu_io::fsync, fd); }
-    AsyncOp ftruncate(int fd, std::uint64_t len) const {
-        return start(&dftu_io::ftruncate, fd, len);
+    AsyncOp fsync(std::int64_t file) const {
+        return start(&dftu_io::fsync, file);
     }
-    AsyncOp fstat(int fd, Stat& out) const {
-        return start(&dftu_io::fstat, fd, detail::StatAccess::raw(out));
+    AsyncOp ftruncate(std::int64_t file, std::uint64_t len) const {
+        return start(&dftu_io::ftruncate, file, len);
     }
-    /// Scatter-gather sequential read; `iov` is borrowed for the await.
-    AsyncOp readv(int fd, dstd::Span<const struct iovec> iov,
+    AsyncOp fstat(std::int64_t file, Stat& out) const {
+        return start(&dftu_io::fstat, file, detail::StatAccess::raw(out));
+    }
+    /// Unix. Scatter-gather sequential read.
+    AsyncOp readv(std::int64_t file, dstd::Span<const MutableBuffer> buffers,
                   std::int64_t* out_n) const {
-        return start(&dftu_io::readv, fd, iov.data(),
-                     static_cast<int>(iov.size()), out_n);
+        return start(&dftu_io::readv, file, detail::BufferAccess::raw(buffers),
+                     detail::BufferAccess::count(buffers), out_n);
     }
-    /// Scatter-gather sequential write; `iov` is borrowed for the await.
-    AsyncOp writev(int fd, dstd::Span<const struct iovec> iov,
+    /// Unix. Scatter-gather sequential write.
+    AsyncOp writev(std::int64_t file, dstd::Span<const Buffer> buffers,
                    std::int64_t* out_n) const {
-        return start(&dftu_io::writev, fd, iov.data(),
-                     static_cast<int>(iov.size()), out_n);
+        return start(&dftu_io::writev, file, detail::BufferAccess::raw(buffers),
+                     detail::BufferAccess::count(buffers), out_n);
     }
-    /// Scatter-gather positional read (seekable fds only).
-    AsyncOp preadv(int fd, dstd::Span<const struct iovec> iov,
+    /// Scatter-gather positional read (seekable files only).
+    AsyncOp preadv(std::int64_t file, dstd::Span<const MutableBuffer> buffers,
                    std::uint64_t off, std::int64_t* out_n) const {
-        return start(&dftu_io::preadv, fd, iov.data(),
-                     static_cast<int>(iov.size()), off, out_n);
+        return start(&dftu_io::preadv, file, detail::BufferAccess::raw(buffers),
+                     detail::BufferAccess::count(buffers), off, out_n);
     }
-    /// Scatter-gather positional write (seekable fds only).
-    AsyncOp pwritev(int fd, dstd::Span<const struct iovec> iov,
+    /// Scatter-gather positional write (seekable files only).
+    AsyncOp pwritev(std::int64_t file, dstd::Span<const Buffer> buffers,
                     std::uint64_t off, std::int64_t* out_n) const {
-        return start(&dftu_io::pwritev, fd, iov.data(),
-                     static_cast<int>(iov.size()), off, out_n);
+        return start(&dftu_io::pwritev, file,
+                     detail::BufferAccess::raw(buffers),
+                     detail::BufferAccess::count(buffers), off, out_n);
     }
-    /// Reposition the file offset; `whence` is SEEK_SET/CUR/END. `out_off`
-    /// receives the resulting absolute offset.
-    AsyncOp lseek(int fd, std::int64_t off, int whence,
+    /// Unix. Reposition the file offset; `whence` is SEEK_SET/CUR/END.
+    /// `out_off` receives the resulting absolute offset.
+    AsyncOp lseek(std::int64_t file, std::int64_t off, int whence,
                   std::int64_t* out_off) const {
-        return start(&dftu_io::lseek, fd, off, whence, out_off);
+        return start(&dftu_io::lseek, file, off, whence, out_off);
     }
-    /// Zero-copy transfer of `count` bytes from `in_fd` (a regular file) to
-    /// `out_fd` starting at `off`; `out_n` receives the bytes sent.
-    AsyncOp sendfile(int out_fd, int in_fd, std::uint64_t off,
-                     std::uint64_t count, std::int64_t* out_n) const {
-        return start(&dftu_io::sendfile, out_fd, in_fd, off, count, out_n);
-    }
-    /// Accept a connection on a listening socket; `addr`/`addrlen` may be null.
-    /// `out_fd` receives the client fd.
-    AsyncOp accept(int fd, struct sockaddr* addr, socklen_t* addrlen,
-                   int* out_fd) const {
-        return start(&dftu_io::accept, fd, addr, addrlen, out_fd);
-    }
-    /// Socket receive; `flags` are the recv(2) flags.
-    AsyncOp recv(int fd, dstd::MutableByteView buf, int flags,
-                 std::int64_t* out_n) const {
-        return start(&dftu_io::recv, fd, buf.data(), buf.size(), flags, out_n);
-    }
-    /// Socket send; `flags` are the send(2) flags.
-    AsyncOp send(int fd, dstd::ByteView buf, int flags,
-                 std::int64_t* out_n) const {
-        return start(&dftu_io::send, fd, buf.data(), buf.size(), flags, out_n);
+    /// Unix. Zero-copy transfer of `count` bytes from `in_file` (a regular
+    /// file) to `out_file` (a file or a socket) starting at `off`; `out_n`
+    /// receives the bytes sent.
+    AsyncOp sendfile(std::int64_t out_file, std::int64_t in_file,
+                     std::uint64_t off, std::uint64_t count,
+                     std::int64_t* out_n) const {
+        return start(&dftu_io::sendfile, out_file, in_file, off, count, out_n);
     }
 
-    /// The calls below follow the table in abi/io.h: paths, names and socket
-    /// addresses are copied when called; buffers and result slots stay valid
-    /// until the await ends. statx, fallocate, sync_file_range, splice,
-    /// openat2, the xattr calls, tee and pipe fail with DFTU_E_UNSUPPORTED off
-    /// Linux.
     AsyncOp unlink(dstd::CStringView path) const {
         return start(&dftu_io::unlink, path.c_str());
     }
@@ -630,97 +632,150 @@ class Io : private detail::TaskService<dftu_io> {
     AsyncOp mkdir(dstd::CStringView path, int mode) const {
         return start(&dftu_io::mkdir, path.c_str(), mode);
     }
-    AsyncOp fadvise(int fd, std::uint64_t off, std::uint64_t len,
+    /// Unix.
+    AsyncOp fadvise(std::int64_t file, std::uint64_t off, std::uint64_t len,
                     int advice) const {
-        return start(&dftu_io::fadvise, fd, off, len, advice);
+        return start(&dftu_io::fadvise, file, off, len, advice);
     }
-    AsyncOp linkat(int from_dirfd, dstd::CStringView from, int to_dirfd,
-                   dstd::CStringView to, int flags) const {
-        return start(&dftu_io::linkat, from_dirfd, from.c_str(), to_dirfd,
+    /// Unix.
+    AsyncOp linkat(std::int64_t from_dir, dstd::CStringView from,
+                   std::int64_t to_dir, dstd::CStringView to, int flags) const {
+        return start(&dftu_io::linkat, from_dir, from.c_str(), to_dir,
                      to.c_str(), flags);
     }
-    AsyncOp symlinkat(dstd::CStringView target, int dirfd,
+    /// Unix.
+    AsyncOp symlinkat(dstd::CStringView target, std::int64_t dir,
                       dstd::CStringView link) const {
-        return start(&dftu_io::symlinkat, target.c_str(), dirfd, link.c_str());
+        return start(&dftu_io::symlinkat, target.c_str(), dir, link.c_str());
     }
-    AsyncOp socket(int domain, int type, int protocol, int* out_fd) const {
-        return start(&dftu_io::socket, domain, type, protocol, out_fd);
+
+    /// A socket with the default protocol of its family and kind.
+    AsyncOp socket(SocketFamily family, SocketKind kind,
+                   std::int64_t* out_socket) const {
+        return start(&dftu_io::socket, static_cast<dftu_socket_family>(family),
+                     static_cast<dftu_socket_kind>(kind), out_socket);
     }
-    AsyncOp connect(int fd, const struct sockaddr* addr,
-                    socklen_t addrlen) const {
-        return start(&dftu_io::connect, fd, addr, addrlen);
+    AsyncOp close_socket(std::int64_t socket) const {
+        return start(&dftu_io::close_socket, socket);
     }
-    AsyncOp bind(int fd, const struct sockaddr* addr, socklen_t addrlen) const {
-        return start(&dftu_io::bind, fd, addr, addrlen);
+    AsyncOp connect(std::int64_t socket, const SocketAddress& address) const {
+        return start(&dftu_io::connect, socket,
+                     detail::SocketAddressAccess::raw(address));
     }
-    AsyncOp listen(int fd, int backlog) const {
-        return start(&dftu_io::listen, fd, backlog);
+    AsyncOp bind(std::int64_t socket, const SocketAddress& address) const {
+        return start(&dftu_io::bind, socket,
+                     detail::SocketAddressAccess::raw(address));
     }
-    AsyncOp shutdown(int fd, int how) const {
-        return start(&dftu_io::shutdown, fd, how);
+    AsyncOp listen(std::int64_t socket, int backlog) const {
+        return start(&dftu_io::listen, socket, backlog);
     }
-    AsyncOp sendmsg(int fd, const struct msghdr* msg, int flags,
+    /// Accept a connection on a listening socket. `out_socket` receives the new
+    /// socket and `out_peer`, which may be null, the address of the peer.
+    AsyncOp accept(std::int64_t listener, SocketAddress* out_peer,
+                   std::int64_t* out_socket) const {
+        return start(&dftu_io::accept, listener,
+                     detail::SocketAddressAccess::raw(out_peer), out_socket);
+    }
+    AsyncOp shutdown(std::int64_t socket, ShutdownSide side) const {
+        return start(&dftu_io::shutdown, socket,
+                     static_cast<dftu_shutdown_side>(side));
+    }
+    AsyncOp recv(std::int64_t socket, dstd::MutableByteView buf,
+                 MessageFlags flags, std::int64_t* out_n) const {
+        return start(&dftu_io::recv, socket, buf.data(), buf.size(),
+                     static_cast<dftu_message_flags>(flags), out_n);
+    }
+    AsyncOp send(std::int64_t socket, dstd::ByteView buf, MessageFlags flags,
+                 std::int64_t* out_n) const {
+        return start(&dftu_io::send, socket, buf.data(), buf.size(),
+                     static_cast<dftu_message_flags>(flags), out_n);
+    }
+    /// Sends the buffers in order as one message, as @ref send does.
+    AsyncOp sendv(std::int64_t socket, dstd::Span<const Buffer> buffers,
+                  MessageFlags flags, std::int64_t* out_n) const {
+        return start(&dftu_io::sendv, socket,
+                     detail::BufferAccess::raw(buffers),
+                     detail::BufferAccess::count(buffers),
+                     static_cast<dftu_message_flags>(flags), out_n);
+    }
+    /// Unix. `flags` are those of sendmsg(2).
+    AsyncOp sendmsg(std::int64_t socket, const struct msghdr* msg, int flags,
                     std::int64_t* out_n) const {
-        return start(&dftu_io::sendmsg, fd, msg, flags, out_n);
+        return start(&dftu_io::sendmsg, socket, msg, flags, out_n);
     }
-    AsyncOp recvmsg(int fd, struct msghdr* msg, int flags,
+    /// Unix. `flags` are those of recvmsg(2).
+    AsyncOp recvmsg(std::int64_t socket, struct msghdr* msg, int flags,
                     std::int64_t* out_n) const {
-        return start(&dftu_io::recvmsg, fd, msg, flags, out_n);
+        return start(&dftu_io::recvmsg, socket, msg, flags, out_n);
     }
-    AsyncOp poll_add(int fd, std::uint32_t events,
+    /// Unix. `file` may be a socket.
+    AsyncOp poll_add(std::int64_t file, std::uint32_t events,
                      std::uint32_t* out_events) const {
-        return start(&dftu_io::poll_add, fd, events, out_events);
+        return start(&dftu_io::poll_add, file, events, out_events);
     }
-    AsyncOp statx(int dirfd, dstd::CStringView path, int flags,
+
+    /// Linux.
+    AsyncOp statx(std::int64_t dir, dstd::CStringView path, int flags,
                   std::uint32_t mask, Statx& out) const {
-        return start(&dftu_io::statx, dirfd, path.c_str(), flags, mask,
+        return start(&dftu_io::statx, dir, path.c_str(), flags, mask,
                      detail::StatxAccess::raw(out));
     }
-    AsyncOp fallocate(int fd, int mode, std::uint64_t off,
+    /// Linux.
+    AsyncOp fallocate(std::int64_t file, int mode, std::uint64_t off,
                       std::uint64_t len) const {
-        return start(&dftu_io::fallocate, fd, mode, off, len);
+        return start(&dftu_io::fallocate, file, mode, off, len);
     }
-    AsyncOp sync_file_range(int fd, std::uint64_t off, std::uint64_t len,
-                            std::uint32_t flags) const {
-        return start(&dftu_io::sync_file_range, fd, off, len, flags);
+    /// Linux.
+    AsyncOp sync_file_range(std::int64_t file, std::uint64_t off,
+                            std::uint64_t len, std::uint32_t flags) const {
+        return start(&dftu_io::sync_file_range, file, off, len, flags);
     }
-    AsyncOp splice(int in_fd, std::int64_t* in_off, int out_fd,
-                   std::int64_t* out_off, std::uint64_t len,
-                   std::uint32_t flags, std::int64_t* out_n) const {
-        return start(&dftu_io::splice, in_fd, in_off, out_fd, out_off, len,
+    /// Linux.
+    AsyncOp splice(std::int64_t in_file, std::int64_t* in_off,
+                   std::int64_t out_file, std::int64_t* out_off,
+                   std::uint64_t len, std::uint32_t flags,
+                   std::int64_t* out_n) const {
+        return start(&dftu_io::splice, in_file, in_off, out_file, out_off, len,
                      flags, out_n);
     }
-    AsyncOp openat2(int dirfd, dstd::CStringView path, const OpenHow& how,
-                    int* out_fd) const {
+    /// Linux.
+    AsyncOp openat2(std::int64_t dir, dstd::CStringView path,
+                    const OpenHow& how, std::int64_t* out_file) const {
         const dftu_open_how raw{how.flags, how.mode, how.resolve};
-        return start(&dftu_io::openat2, dirfd, path.c_str(), &raw, out_fd);
+        return start(&dftu_io::openat2, dir, path.c_str(), &raw, out_file);
     }
+    /// Linux.
     AsyncOp getxattr(dstd::CStringView path, dstd::CStringView name,
                      dstd::MutableByteView value, std::int64_t* out_n) const {
         return start(&dftu_io::getxattr, path.c_str(), name.c_str(),
                      value.data(), value.size(), out_n);
     }
+    /// Linux.
     AsyncOp setxattr(dstd::CStringView path, dstd::CStringView name,
                      dstd::ByteView value, int flags) const {
         return start(&dftu_io::setxattr, path.c_str(), name.c_str(),
                      value.data(), value.size(), flags);
     }
-    AsyncOp fgetxattr(int fd, dstd::CStringView name,
+    /// Linux.
+    AsyncOp fgetxattr(std::int64_t file, dstd::CStringView name,
                       dstd::MutableByteView value, std::int64_t* out_n) const {
-        return start(&dftu_io::fgetxattr, fd, name.c_str(), value.data(),
+        return start(&dftu_io::fgetxattr, file, name.c_str(), value.data(),
                      value.size(), out_n);
     }
-    AsyncOp fsetxattr(int fd, dstd::CStringView name, dstd::ByteView value,
-                      int flags) const {
-        return start(&dftu_io::fsetxattr, fd, name.c_str(), value.data(),
+    /// Linux.
+    AsyncOp fsetxattr(std::int64_t file, dstd::CStringView name,
+                      dstd::ByteView value, int flags) const {
+        return start(&dftu_io::fsetxattr, file, name.c_str(), value.data(),
                      value.size(), flags);
     }
-    AsyncOp tee(int in_fd, int out_fd, std::uint64_t len, std::uint32_t flags,
-                std::int64_t* out_n) const {
-        return start(&dftu_io::tee, in_fd, out_fd, len, flags, out_n);
+    /// Linux.
+    AsyncOp tee(std::int64_t in_file, std::int64_t out_file, std::uint64_t len,
+                std::uint32_t flags, std::int64_t* out_n) const {
+        return start(&dftu_io::tee, in_file, out_file, len, flags, out_n);
     }
-    AsyncOp pipe(int fds[2], int flags) const {
-        return start(&dftu_io::pipe, fds, flags);
+    /// Linux. `files` receives the read end and then the write end.
+    AsyncOp pipe(std::int64_t files[2], int flags) const {
+        return start(&dftu_io::pipe, files, flags);
     }
 
    private:

@@ -18,7 +18,9 @@ comparison here is against the last state a release published:
   * a removed or changed line fails, because a plugin built against the tag
     reads a field that is gone or at a new offset,
   * unless the abi major in VERSION is greater than at that tag, which is how
-    a release says the plugin ABI is not compatible any more.
+    a release says the plugin ABI is not compatible any more,
+  * and unless that tag has abi major 0, which promises nothing to a plugin.
+    The lines are still printed.
 
 Until a release tag carries the file there is no baseline, and the job says so
 and passes. ctest still guards every commit.
@@ -51,14 +53,12 @@ class Report:
         self.grown = []
         self.changed = []
         self.removed = []
-        self.major_bumped = False
+        self.is_promised = True
 
     @property
     def problems(self):
         """The lines a release with this ABI major may not remove or change."""
-        if self.major_bumped:
-            return []
-        return self.removed + self.changed
+        return self.removed + self.changed if self.is_promised else []
 
 
 def parse_abi(version_text):
@@ -123,7 +123,7 @@ def is_compatible_growth(old_line, new_line):
 def compare(old_text, new_text, old_abi, new_abi):
     """The report of new_text against old_text, given the abi versions of each."""
     report = Report()
-    report.major_bumped = new_abi[0] > old_abi[0]
+    report.is_promised = old_abi[0] > 0 and new_abi[0] <= old_abi[0]
     old = entries(old_text)
     new = entries(new_text)
     grown = []

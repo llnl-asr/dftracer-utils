@@ -9,12 +9,13 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/io/io.h>
 #include <dftracer/utils/runtime/io/io_backend.h>
+#include <dftracer/utils/runtime/io/socket.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
 #include <small_files.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/uio.h>
 #include <task_result.h>
 #include <testing_runtime.h>
 #include <unistd.h>
@@ -65,22 +66,14 @@ static dstd::File open_for_read(dstd::PathView path) {
     return std::move(*opened);
 }
 
-struct IovecPair {
-    struct iovec iov[2];
+// The pieces that writev and pwritev write are the text of `first` and
+// `second`, which this only borrows.
+struct TwoPieces {
+    runtime::io::Buffer pieces[2];
 
-    IovecPair(void* first, std::size_t first_size, void* second,
-              std::size_t second_size) {
-        iov[0].iov_base = first;
-        iov[0].iov_len = first_size;
-        iov[1].iov_base = second;
-        iov[1].iov_len = second_size;
-    }
-
-    // The two parts of the vector as written by writev and pwritev are the
-    // text of `first` and `second`, which this only borrows.
-    IovecPair(dstd::StringView first, dstd::StringView second)
-        : IovecPair(const_cast<char*>(first.data()), first.size(),
-                    const_cast<char*>(second.data()), second.size()) {}
+    TwoPieces(dstd::StringView first, dstd::StringView second)
+        : pieces{{const_cast<char*>(first.data()), first.size()},
+                 {const_cast<char*>(second.data()), second.size()}} {}
 };
 
 static void check_pipe_holds_and_close(int (&pipefd)[2],
@@ -117,10 +110,10 @@ static coro::CoroTask<void> open_pread_close(dstd::PathView path,
                                              std::atomic<bool>& success) {
     // The op keeps the raw pointer until it completes.
     const dstd::String path_text(path.str());
-    auto opening = runtime::io::open(path_text.c_str(), O_RDONLY);
-    ssize_t fd_result = co_await opening;
-    REQUIRE(fd_result >= 0);
-    int fd = static_cast<int>(fd_result);
+    auto opening = runtime::io::open(path_text.c_str());
+    auto opened = co_await opening;
+    REQUIRE(opened.has_value());
+    const int fd = opened->release();
 
     char buf[128] = {};
     ssize_t n = co_await runtime::io::pread(fd, buf, length, 0);
@@ -177,11 +170,12 @@ TEST_CASE("AsyncIO - sync fallback: open/close without executor") {
     dstd::String data = "open test";
     auto path = create_temp_file(data);
 
-    auto open_result = runtime::io::open(path.c_str(), O_RDONLY);
+    auto open_result = runtime::io::open(path.c_str());
     CHECK(open_result.await_ready());
-    CHECK(open_result.result >= 0);
+    auto opened = open_result.await_resume();
+    REQUIRE(opened.has_value());
 
-    int fd = static_cast<int>(open_result.result);
+    const int fd = opened->release();
     auto close_result = runtime::io::close(fd);
     // The call starts with the await, so a task stopped before it closed
     // nothing.
@@ -236,6 +230,26 @@ TEST_CASE("AsyncIO - a stop before close_file leaves the file to its owner") {
 // ============================================================================
 // Sync fallback tests, positional runtime::io::pread / runtime::io::pwrite
 // ============================================================================
+
+TEST_CASE("AsyncIO - sync fallback: accept without executor") {
+    auto listener = runtime::io::listen_tcp("127.0.0.1", 0);
+    REQUIRE(listener.has_value());
+    struct sockaddr_storage name;
+    socklen_t size = sizeof(name);
+    auto* const address = reinterpret_cast<struct sockaddr*>(&name);
+    REQUIRE(::getsockname(listener->get(), address, &size) == 0);
+    const dstd::ScopedSocket client(::socket(AF_INET, SOCK_STREAM, 0));
+    REQUIRE(::connect(client.get(), address, size) == 0);
+
+    runtime::io::SocketAddress peer;
+    auto accepting = runtime::io::accept(listener->get(), &peer);
+    CHECK(accepting.await_ready());
+    auto accepted = accepting.await_resume();
+    REQUIRE(accepted.has_value());
+    CHECK(peer.size == size);
+    CHECK((::fcntl(accepted->get(), F_GETFD) & FD_CLOEXEC) != 0);
+    CHECK((::fcntl(accepted->get(), F_GETFL) & O_NONBLOCK) == 0);
+}
 
 TEST_CASE("AsyncIO - sync fallback: pread without executor") {
     dstd::String data = "Hello, positional I/O!";
@@ -377,9 +391,9 @@ TEST_CASE(
             while (written < 10) {
                 char* const from = text.data() + written;
                 const auto left = static_cast<std::size_t>(10 - written);
-                struct iovec iov{from, left};
+                const runtime::io::Buffer part[] = {{from, left}};
                 last = is_vectored
-                           ? co_await runtime::io::writev(fd, &iov, 1)
+                           ? co_await runtime::io::writev(fd, part)
                            : co_await runtime::io::write(fd, from, left);
                 if (last <= 0) break;
                 written += last;
@@ -886,10 +900,9 @@ TEST_CASE("AsyncIO - sync fallback: writev without executor") {
 
     dstd::String p1 = "Hello, ";
     dstd::String p2 = "World!";
-    IovecPair iov_pair(p1, p2);
-    struct iovec* iov = iov_pair.iov;
+    const TwoPieces parts(p1, p2);
 
-    auto awaitable = runtime::io::writev(fd, iov, 2);
+    auto awaitable = runtime::io::writev(fd, parts.pieces);
     CHECK(awaitable.await_ready());
     CHECK(awaitable.result == static_cast<ssize_t>(p1.size() + p2.size()));
 
@@ -908,10 +921,9 @@ TEST_CASE("AsyncIO - sync fallback: readv without executor") {
 
     char buf1[5] = {};
     char buf2[5] = {};
-    IovecPair iov_pair(buf1, 5, buf2, 5);
-    struct iovec* iov = iov_pair.iov;
+    const runtime::io::Buffer parts[] = {{buf1, 5}, {buf2, 5}};
 
-    auto awaitable = runtime::io::readv(fd, iov, 2);
+    auto awaitable = runtime::io::readv(fd, parts);
     CHECK(awaitable.await_ready());
     CHECK(awaitable.result == 10);
     CHECK(dstd::String(buf1, 5) == "ABCDE");
@@ -931,10 +943,9 @@ TEST_CASE("AsyncIO - sync fallback: pwritev without executor") {
 
     dstd::String p1 = "BB";
     dstd::String p2 = "CC";
-    IovecPair iov_pair(p1, p2);
-    struct iovec* iov = iov_pair.iov;
+    const TwoPieces parts(p1, p2);
 
-    auto awaitable = runtime::io::pwritev(fd, iov, 2, 3);
+    auto awaitable = runtime::io::pwritev(fd, parts.pieces, 3);
     CHECK(awaitable.await_ready());
     CHECK(awaitable.result == 4);
 
@@ -952,10 +963,9 @@ TEST_CASE("AsyncIO - sync fallback: preadv without executor") {
 
     char buf1[3] = {};
     char buf2[4] = {};
-    IovecPair iov_pair(buf1, 3, buf2, 4);
-    struct iovec* iov = iov_pair.iov;
+    const runtime::io::Buffer parts[] = {{buf1, 3}, {buf2, 4}};
 
-    auto awaitable = runtime::io::preadv(fd, iov, 2, 2);
+    auto awaitable = runtime::io::preadv(fd, parts, 2);
     CHECK(awaitable.await_ready());
     CHECK(awaitable.result == 7);
     CHECK(dstd::String(buf1, 3) == "CDE");
@@ -975,10 +985,9 @@ TEST_CASE("AsyncIO - writev to pipe (non-seekable fd)") {
 
     dstd::String p1 = "pipe ";
     dstd::String p2 = "scatter";
-    IovecPair iov_pair(p1, p2);
-    struct iovec* iov = iov_pair.iov;
+    const TwoPieces parts(p1, p2);
 
-    auto awaitable = runtime::io::writev(pipefd[1], iov, 2);
+    auto awaitable = runtime::io::writev(pipefd[1], parts.pieces);
     CHECK(awaitable.await_ready());
     CHECK(awaitable.result == static_cast<ssize_t>(p1.size() + p2.size()));
 
@@ -1117,25 +1126,17 @@ TEST_CASE("AsyncIO - async readv/writev with executor") {
         // writev
         dstd::String p1 = "Hello, ";
         dstd::String p2 = "World!";
-        struct iovec wv[2];
-        wv[0].iov_base = const_cast<char*>(p1.data());
-        wv[0].iov_len = p1.size();
-        wv[1].iov_base = const_cast<char*>(p2.data());
-        wv[1].iov_len = p2.size();
+        const TwoPieces parts(p1, p2);
 
-        ssize_t wn = co_await runtime::io::writev(fd, wv, 2);
+        ssize_t wn = co_await runtime::io::writev(fd, parts.pieces);
         REQUIRE(wn == static_cast<ssize_t>(p1.size() + p2.size()));
 
         // preadv at offset 0
         char b1[7] = {};
         char b2[6] = {};
-        struct iovec rv[2];
-        rv[0].iov_base = b1;
-        rv[0].iov_len = 7;
-        rv[1].iov_base = b2;
-        rv[1].iov_len = 6;
+        const runtime::io::Buffer room[] = {{b1, 7}, {b2, 6}};
 
-        ssize_t rn = co_await runtime::io::preadv(fd, rv, 2, 0);
+        ssize_t rn = co_await runtime::io::preadv(fd, room, 0);
         if (rn == 13 && dstd::String(b1, 7) == "Hello, " &&
             dstd::String(b2, 6) == "World!") {
             success.store(true);

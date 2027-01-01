@@ -1,26 +1,26 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/domains/server/signal_handler.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#include <dftracer/utils/dstd/scoped_socket.h>
+#include <dftracer/utils/runtime/io/socket.h>
 
+#include <cerrno>
 #include <csignal>
 #include <cstring>
 
 namespace dftracer::utils::domains::server {
 
 std::atomic<bool> g_shutdown_requested{false};
-std::atomic<int> g_listen_fd{-1};
+std::atomic<dstd::NativeSocket> g_listen_fd{dstd::INVALID_SOCKET_HANDLE};
 
 static void signal_handler(int /*sig*/) {
     g_shutdown_requested.store(true, std::memory_order_release);
-    int fd = g_listen_fd.exchange(-1, std::memory_order_acq_rel);
-    if (fd >= 0) {
-        // shutdown() interrupts a blocked accept() on Linux.
-        // close() interrupts a blocked accept() on macOS.
-        // Both are async-signal-safe.  Use both for portability.
-        ::shutdown(fd, SHUT_RDWR);
-        ::close(fd);
-    }
+    const int interrupted_errno = errno;
+    // Its close, which macOS needs to end the accept, is async-signal-safe.
+    dstd::ScopedSocket listener(g_listen_fd.exchange(
+        dstd::INVALID_SOCKET_HANDLE, std::memory_order_acq_rel));
+    if (listener.valid()) runtime::io::interrupt(listener.get());
+    listener.reset();
+    errno = interrupted_errno;
 }
 
 void install_signal_handlers() {

@@ -1,15 +1,12 @@
 // SPDX-License-Identifier: MIT
-#include <arpa/inet.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/domains/server/origin_policy.h>
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/fmt.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#include <dftracer/utils/runtime/io/socket.h>
 
 #include <algorithm>
+#include <utility>
 
 namespace dftracer::utils::domains::server {
 
@@ -57,18 +54,8 @@ dstd::Result<void> OriginPolicy::allow(dstd::StringView pattern) {
 }
 
 void OriginPolicy::allow_machine_names(bool full_name) {
-    char name[256] = {};
-    if (::gethostname(name, sizeof(name) - 1) != 0) return;
-    const dstd::StringView own = name;
-    allow_host_name(dstd::String(own));
-    allow_host_name(dstd::String(own.substr(0, own.find('.'))));
-    if (!full_name) return;
-    struct addrinfo hints{};
-    hints.ai_flags = AI_CANONNAME;
-    struct addrinfo* found = nullptr;
-    if (::getaddrinfo(name, nullptr, &hints, &found) != 0) return;
-    if (found->ai_canonname) allow_host_name(found->ai_canonname);
-    ::freeaddrinfo(found);
+    for (dstd::String& name : runtime::io::machine_names(full_name))
+        allow_host_name(std::move(name));
 }
 
 bool OriginPolicy::allows_origin(dstd::StringView origin,
@@ -84,9 +71,8 @@ bool OriginPolicy::allows_origin(dstd::StringView origin,
 bool OriginPolicy::allows_host(dstd::StringView host) const {
     // An IPv6 address is in brackets, and no name starts with one.
     if (host.starts_with('[')) return true;
-    const dstd::String name(name_of(host));
-    struct in_addr address{};
-    if (::inet_pton(AF_INET, name.c_str(), &address) == 1) return true;
+    const dstd::StringView name = name_of(host);
+    if (runtime::io::is_ipv4_address(name)) return true;
     if (matches("localhost", name) || matches("*.localhost", name)) return true;
     return std::any_of(host_names_.begin(), host_names_.end(),
                        [&](dstd::StringView h) { return matches(h, name); });

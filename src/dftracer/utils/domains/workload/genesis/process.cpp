@@ -37,7 +37,6 @@
 #include <dftracer/utils/trace/schema.h>
 #include <fcntl.h>
 #include <simdjson.h>
-#include <sys/stat.h>
 
 #include <algorithm>
 #include <cmath>
@@ -1361,19 +1360,19 @@ coro::CoroTask<ReaderSize> reader_size(dstd::Path file) {
     auto opened = co_await runtime::io::open_file(file, {});
     if (!opened) co_return out;
     const dstd::File guard = std::move(*opened);
-    struct stat st{};
-    const ssize_t stat_result =
+    dstd::fs::FileStat st;
+    const std::int64_t stat_result =
         co_await runtime::io::fstat(guard.native_handle(), &st);
     if (stat_result != 0) co_return out;
-    out.file_bytes = static_cast<std::uint64_t>(st.st_size);
-    if (st.st_size < 18) {
+    out.file_bytes = st.size;
+    if (st.size < 18) {
         out.slots = 1;
         co_return out;
     }
     unsigned char trailer[4];
-    const auto trailer_read = co_await runtime::io::pread(
-        guard.native_handle(), trailer, sizeof trailer,
-        static_cast<std::uint64_t>(st.st_size) - sizeof trailer);
+    const auto trailer_read =
+        co_await runtime::io::pread(guard.native_handle(), trailer,
+                                    sizeof trailer, st.size - sizeof trailer);
     if (trailer_read != static_cast<ssize_t>(sizeof trailer)) co_return out;
     const std::uint64_t isize = static_cast<std::uint64_t>(trailer[0]) |
                                 static_cast<std::uint64_t>(trailer[1]) << 8 |

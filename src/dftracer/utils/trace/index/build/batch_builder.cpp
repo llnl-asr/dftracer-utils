@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
@@ -20,6 +21,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/memory/budget.h>
+#include <dftracer/utils/runtime/fs/fs.h>
 #include <dftracer/utils/runtime/io/ops.h>
 #include <dftracer/utils/trace/index/build/aggregation_run.h>
 #include <dftracer/utils/trace/index/build/batch_builder.h>
@@ -41,9 +43,6 @@
 #include <dftracer/utils/trace/index/store/root_layout.h>
 #include <dftracer/utils/trace/index/tables.h>
 #include <dftracer/utils/trace/internal/utils.h>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -267,7 +266,7 @@ static coro::CoroTask<void> parse_and_write_worker(
         for (std::size_t idx = block_begin; idx < block_end; ++idx) {
             auto& pf = (*prepared_ptr)[idx];
             dstd::SharedPtr<dstd::File> input_fd = std::move(pf.input_fd);
-            struct stat input_stat{};
+            dstd::fs::FileStat input_stat;
             FileAdmission::Ticket ticket;
             bool admitted = false;
             dstd::String admit_error;
@@ -297,8 +296,9 @@ static coro::CoroTask<void> parse_and_write_worker(
             if (fd >= 0)
                 stat_result = co_await runtime::io::fstat(fd, &input_stat);
             if (stat_result == 0) {
-                pf.file_size = static_cast<std::uint64_t>(input_stat.st_size);
-                pf.file_mtime_ns = common::stat_mtime_ns(input_stat);
+                const auto found = common::input_stat_of(input_stat);
+                pf.file_size = found.size;
+                pf.file_mtime_ns = found.mtime_ns;
             }
             if (!admitted) {
                 auto got = co_await admission->files.admit(

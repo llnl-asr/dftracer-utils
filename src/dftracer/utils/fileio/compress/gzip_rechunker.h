@@ -13,8 +13,6 @@
 #include <dftracer/utils/fileio/compress/gzip_stream_inflater.h>
 #include <dftracer/utils/fileio/gzip_line_writer.h>
 #include <dftracer/utils/runtime/io/io.h>
-#include <fcntl.h>
-#include <sys/stat.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -150,14 +148,14 @@ inline coro::CoroTask<dstd::Result<void>> gzip_rechunk_to_members(
     const dstd::File in_file = std::move(*opened);
     const int in_fd = in_file.native_handle();
 
-    struct stat st;
-    const ssize_t stat_result = co_await runtime::io::fstat(in_fd, &st);
+    dstd::fs::FileStat st;
+    const std::int64_t stat_result = co_await runtime::io::fstat(in_fd, &st);
     if (stat_result != 0) {
         co_return common::make_error<"Cannot stat file: {}">(
             common::ErrorCode::Io, in_path.str())
             .error();
     }
-    const auto file_size = static_cast<std::uint64_t>(st.st_size);
+    const std::uint64_t file_size = st.size;
     unsigned char magic[2] = {0, 0};
     const auto read_error = [&] {
         return common::make_error<"Cannot read file: {}">(common::ErrorCode::Io,

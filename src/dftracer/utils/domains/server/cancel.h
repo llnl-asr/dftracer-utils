@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/string.h>
 
 #include <atomic>
@@ -17,7 +18,7 @@ namespace dftracer::utils::domains::server {
 /// running handler can notice a client disconnect.
 struct CancelState {
     std::atomic<bool> flag{false};
-    int peer_fd = -1;
+    dstd::NativeSocket peer_fd = dstd::INVALID_SOCKET_HANDLE;
     std::atomic<std::uint32_t> probe_tick{0};
 };
 
@@ -51,9 +52,10 @@ class CancelRegistry {
     static CancelRegistry& instance();
 
     /// An empty id yields an unregistered token, still usable for
-    /// disconnect-driven cancellation. `peer_fd` (>= 0) enables the disconnect
+    /// disconnect-driven cancellation. A `peer_fd` enables the disconnect
     /// probe.
-    CancelToken create(dstd::String id, int peer_fd = -1);
+    CancelToken create(dstd::String id, dstd::NativeSocket peer_fd =
+                                            dstd::INVALID_SOCKET_HANDLE);
     void remove(dstd::StringView id);
     bool cancel(dstd::StringView id);
     std::size_t size() const;

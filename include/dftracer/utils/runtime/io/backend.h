@@ -3,24 +3,26 @@
 #define DFTRACER_UTILS_RUNTIME_IO_BACKEND_H
 
 #include <dftracer/utils/dstd/file.h>
+#include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <sys/uio.h>
 
-#include <csignal>
 #include <cstddef>
 #include <cstdint>
 
+struct msghdr;
 struct epoll_event;
 
 namespace dftracer::utils::runtime::io {
 
-/// Every operation a backend runs.
+/// Every operation a backend runs. A kind that names Unix or Linux exists only
+/// there. A backend that lacks a kind ends the operation with -ENOSYS.
 enum class IoOpKind : std::uint8_t {
+    /// At the file position. Works on a pipe, a socket and a terminal too.
     Read,
+    /// At the file position, or at the end of a file opened with
+    /// @ref dstd::Access::Append.
     Write,
     Pread,
     Pwrite,
@@ -32,46 +34,119 @@ enum class IoOpKind : std::uint8_t {
     Accept,
     Recv,
     Send,
+    /// Unix.
     Readv,
+    /// Unix.
     Writev,
     Preadv,
     Pwritev,
+    /// Unix.
     Lseek,
+    /// Unix.
     Sendfile,
     Call,
+    /// Linux.
     Statx,
     Unlink,
     Rename,
     Mkdir,
+    /// Linux.
     Fallocate,
+    /// Unix. Does nothing on macOS.
     Fadvise,
+    /// Linux.
     SyncFileRange,
+    /// Linux.
     Splice,
+    /// Linux.
     Openat2,
+    /// Unix.
     Linkat,
+    /// Unix.
     Symlinkat,
+    /// Linux.
     Getxattr,
+    /// Linux.
     Setxattr,
+    /// Linux.
     Fgetxattr,
+    /// Linux.
     Fsetxattr,
     Socket,
     Connect,
     Bind,
     Listen,
     Shutdown,
+    /// Unix.
     Sendmsg,
+    /// Unix.
     Recvmsg,
+    /// Linux.
     Tee,
+    /// Linux.
     Pipe,
+    /// Unix.
     Madvise,
+    /// Unix.
     Waitid,
+    /// Linux.
     FutexWait,
+    /// Linux.
     FutexWake,
+    /// Linux.
     FutexWaitv,
+    /// Linux.
     EpollCtl,
+    /// Linux.
     EpollWait,
-    PollAdd
+    /// Unix.
+    PollAdd,
+    /// Removes an empty directory.
+    Rmdir,
+    CloseSocket,
+    /// Sends several pieces as one message, with the flags of @ref Send.
+    Sendv
 };
+
+/// Bytes for a vectored operation. It has the layout of struct iovec on Unix.
+struct Buffer {
+    void* data;
+    std::size_t size;
+};
+
+/// Room for any socket address, as the system lays it out. `size` counts the
+/// bytes in use, and 0 is no address.
+struct SocketAddress {
+    alignas(8) std::byte bytes[128];
+    std::uint32_t size = 0;
+};
+
+enum class SocketFamily : std::uint8_t { Ipv4, Ipv6, Unix };
+
+enum class SocketKind : std::uint8_t { Stream, Datagram };
+
+/// The direction that @ref IoOpKind::Shutdown ends.
+enum class ShutdownSide : std::uint8_t { Receive, Send, Both };
+
+/// A mask for the calls that send and receive.
+enum class MessageFlags : std::uint8_t {
+    None = 0,
+    /// Leaves the bytes in the socket.
+    Peek = 1,
+    /// Waits until the whole buffer is full.
+    WaitAll = 2
+};
+
+constexpr MessageFlags operator|(MessageFlags a, MessageFlags b) noexcept {
+    return static_cast<MessageFlags>(static_cast<std::uint8_t>(a) |
+                                     static_cast<std::uint8_t>(b));
+}
+
+/// Whether @p flags holds @p flag.
+constexpr bool has_flag(MessageFlags flags, MessageFlags flag) noexcept {
+    return (static_cast<std::uint8_t>(flags) &
+            static_cast<std::uint8_t>(flag)) != 0;
+}
 
 /// The kernel's statx time, whatever the C library names it.
 struct StatxTimestamp {
@@ -157,31 +232,37 @@ using IoCompleteFn = void (*)(IoOp& op) noexcept;
 
 /// A blocking call for @ref IoOpKind::Call to run. It must not throw. A failure
 /// returns a negative result with errno set, as a system call does.
-using BlockingFn = ssize_t (*)(void* context) noexcept;
+using BlockingFn = std::int64_t (*)(void* context) noexcept;
 
 /**
  * @brief One I/O operation. The submitter owns it, so a submit allocates
  * nothing.
  *
  * It stays valid and in place from @ref IoBackend::submit until @ref complete
- * runs. A backend reads the fields of its kind, sets @ref result to the value
- * the system call gives or to a negative errno, calls @ref complete once from
- * any thread and does not touch the operation again.
+ * runs. A backend reads the fields of its kind, sets @ref result, calls
+ * @ref complete once from any thread and does not touch the operation again.
  */
 struct IoOp {
+    // GCC 12 deletes the implicit one, as OpenOptions has initial values.
+    IoOp() noexcept {}
+
     union {
         void* buffer = nullptr;
-        const struct iovec* iov;
+        /// The pieces of a vectored operation, @ref buffer_count of them.
+        const Buffer* buffers;
         const char* path;
         /// The second offset for @ref IoOpKind::Splice.
         std::int64_t out_offset;
-        struct stat* stat_out;
-        struct sockaddr* addr;
+        /// Where @ref IoOpKind::Fstat stores what it finds.
+        dstd::fs::FileStat* stat;
+        /// The address for @ref IoOpKind::Connect and @ref IoOpKind::Bind, and
+        /// where @ref IoOpKind::Accept stores the one of the peer, or null.
+        SocketAddress* address;
         BlockingFn call;
         /// The message of @ref IoOpKind::Sendmsg and @ref IoOpKind::Recvmsg.
         struct msghdr* msg;
-        /// The result of @ref IoOpKind::Waitid.
-        siginfo_t* info;
+        /// The siginfo_t that @ref IoOpKind::Waitid fills.
+        void* info;
         /// The events of @ref IoOpKind::EpollCtl and @ref IoOpKind::EpollWait.
         struct epoll_event* epoll_events;
         /// The two descriptors that @ref IoOpKind::Pipe fills.
@@ -192,10 +273,8 @@ struct IoOp {
         const FutexWaitv* futex_waitv;
     };
     union {
-        /// For @ref IoOpKind::Connect and @ref IoOpKind::Bind the size of the
-        /// address, for @ref IoOpKind::FutexWaitv the futex count.
+        /// For @ref IoOpKind::FutexWaitv the futex count.
         std::size_t length = 0;
-        socklen_t* addrlen;
         void* call_context;
         /// The new name for @ref IoOpKind::Rename.
         const char* path2;
@@ -207,49 +286,79 @@ struct IoOp {
         /// The mask of @ref IoOpKind::FutexWait and @ref IoOpKind::FutexWake.
         std::uint64_t futex_mask;
     };
-    /// The position for a positional operation, the seek distance for
-    /// @ref IoOpKind::Lseek and the new size for @ref IoOpKind::Ftruncate. -1
-    /// for @ref IoOpKind::Splice uses the file position. The type for
-    /// @ref IoOpKind::Socket, the expected value for @ref IoOpKind::FutexWait
-    /// and the count for @ref IoOpKind::FutexWake, the descriptor for
-    /// @ref IoOpKind::EpollCtl.
-    std::int64_t offset = 0;
+    union {
+        /// The position for a positional operation, the seek distance for
+        /// @ref IoOpKind::Lseek and the new size for @ref IoOpKind::Ftruncate.
+        /// -1 for @ref IoOpKind::Splice uses the file position. The expected
+        /// value for @ref IoOpKind::FutexWait, the count for
+        /// @ref IoOpKind::FutexWake and the descriptor for
+        /// @ref IoOpKind::EpollCtl.
+        std::int64_t offset = 0;
+        /// How @ref IoOpKind::Open opens the file. A combination that
+        /// @ref dstd::File::open refuses, and @ref dstd::Caching::Bypass, give
+        /// -EINVAL. Fill it with std::construct_at.
+        dstd::OpenOptions open;
+        /// Where @ref IoOpKind::Accept stores the new socket, which blocks and
+        /// is the submitter's to close.
+        dstd::NativeSocket accepted;
+    };
     IoCompleteFn complete = nullptr;
     void* context = nullptr;
-    ssize_t result = 0;
+    /// A count or 0, else a negative errno. Never a handle or a socket: those
+    /// go to @ref handle, @ref socket and @ref accepted, only on success.
+    std::int64_t result = 0;
     /// For the backend, while it holds the operation.
     IoOp* next = nullptr;
     IoOp* prev = nullptr;
-    /// The source file for @ref IoOpKind::Sendfile, @ref IoOpKind::Splice and
-    /// @ref IoOpKind::Tee, the directory for @ref IoOpKind::Statx,
-    /// @ref IoOpKind::Openat2, @ref IoOpKind::Linkat and
-    /// @ref IoOpKind::Symlinkat, the domain for @ref IoOpKind::Socket and the
-    /// id for @ref IoOpKind::Waitid.
-    dstd::NativeHandle handle = -1;
-    /// For @ref IoOpKind::Unlink the flags of unlinkat, for
-    /// @ref IoOpKind::Fallocate the mode, for @ref IoOpKind::Fadvise and
-    /// @ref IoOpKind::Madvise the advice, for @ref IoOpKind::Socket the
-    /// protocol, for @ref IoOpKind::Listen the backlog, for
-    /// @ref IoOpKind::Shutdown the direction, for @ref IoOpKind::Waitid the
-    /// options, for @ref IoOpKind::FutexWait and @ref IoOpKind::FutexWake the
-    /// futex flags, for @ref IoOpKind::EpollCtl the operation, for
-    /// @ref IoOpKind::EpollWait the most events and for @ref IoOpKind::PollAdd
-    /// the events.
     union {
-        int flags = 0;
-        int iov_count;
-        int whence;
+        /// The file. @ref IoOpKind::Open and @ref IoOpKind::Openat2 store the
+        /// new one here, which is the submitter's to close. The source file for
+        /// @ref IoOpKind::Sendfile, @ref IoOpKind::Splice and
+        /// @ref IoOpKind::Tee, the directory for @ref IoOpKind::Statx,
+        /// @ref IoOpKind::Openat2, @ref IoOpKind::Linkat and
+        /// @ref IoOpKind::Symlinkat and the id for @ref IoOpKind::Waitid.
+        dstd::NativeHandle handle = dstd::INVALID_HANDLE;
+        /// The socket of a socket operation. @ref IoOpKind::Socket stores the
+        /// new one here, which is the submitter's to close.
+        dstd::NativeSocket socket;
     };
-    /// The destination for @ref IoOpKind::Sendfile, @ref IoOpKind::Splice and
-    /// @ref IoOpKind::Tee, the field mask for @ref IoOpKind::Statx, the new
-    /// directory for @ref IoOpKind::Linkat.
     union {
-        mode_t mode = 0;
-        dstd::NativeHandle out_handle;
+        /// For @ref IoOpKind::Fallocate the mode, for @ref IoOpKind::Fadvise
+        /// and @ref IoOpKind::Madvise the advice, for @ref IoOpKind::Listen the
+        /// backlog, for @ref IoOpKind::Waitid the options, for
+        /// @ref IoOpKind::FutexWait and @ref IoOpKind::FutexWake the futex
+        /// flags, for @ref IoOpKind::EpollCtl the operation, for
+        /// @ref IoOpKind::EpollWait the most events, for @ref IoOpKind::PollAdd
+        /// the events and for @ref IoOpKind::Sendmsg and
+        /// @ref IoOpKind::Recvmsg the flags of the system.
+        int flags = 0;
+        int buffer_count;
+        int whence;
+        SocketFamily family;
+        ShutdownSide side;
+    };
+    union {
+        /// The permission bits for @ref IoOpKind::Mkdir.
+        std::uint32_t mode = 0;
+        /// The destination for @ref IoOpKind::Sendfile, @ref IoOpKind::Splice
+        /// and @ref IoOpKind::Tee, the new directory for
+        /// @ref IoOpKind::Linkat.
+        int out_fd;
+        /// The field mask for @ref IoOpKind::Statx.
         std::uint32_t statx_mask;
+        SocketKind socket_kind;
+        /// For @ref IoOpKind::Recv, @ref IoOpKind::Send and
+        /// @ref IoOpKind::Sendv.
+        MessageFlags message_flags;
     };
     IoOpKind kind = IoOpKind::Read;
+#ifdef _WIN32
+    /// The kernel's request block (OVERLAPPED), for the backend only.
+    alignas(8) std::byte request[32] = {};
+#endif
 };
+static_assert(sizeof(dstd::OpenOptions) == 8,
+              "the open options fit the field of the offset");
 
 /**
  * @brief How operations run: on threads, on a kernel ring or anything else.

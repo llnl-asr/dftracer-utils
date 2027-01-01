@@ -21,7 +21,7 @@ def _write(path: Path, head: str) -> None:
     with gzip.open(path, "wt") as f:
         f.write(head)
         for i in range(ROWS):
-            args = {"k": i, "n": i} if i % 3 == 0 else {"k": i}
+            args = {"k": i, "l": [i, i + 1], **({} if i % 3 else {"n": i})}
             row = {
                 "id": i,
                 "name": "r",
@@ -150,6 +150,29 @@ def _rows(plan: LazyFrame) -> list[str]:
     return sorted(repr(list(zip(names, row, strict=True))) for row in zip(*values, strict=True))
 
 
+# Each step keeps the columns of its input, those it cannot name too.
+KEEPS_COLUMNS: dict[str, Callable[[LazyFrame], LazyFrame]] = {
+    "explode": lambda p: p.explode("args.l"),
+    "unnest": lambda p: p.unnest("args.l"),
+    "with_row_index": lambda p: p.with_row_index("i"),
+    "rename": lambda p: p.rename({"name": "nm"}),
+    "drop": lambda p: p.drop("name"),
+    "fill_null": lambda p: p.fill_null(0),
+    "drop_nulls": lambda p: p.drop_nulls(),
+    "fill_nan": lambda p: p.fill_nan(0),
+    "drop_nans": lambda p: p.drop_nans(),
+    "shift": lambda p: p.shift(0),
+    "cum_sum": lambda p: p.with_column("c", col("ts").cum_sum()),
+    "set_index": lambda p: p.set_index("ts"),
+    "gather_every": lambda p: p.gather_every(2),
+    "head": lambda p: p.sort("ts").head(9),
+    "tail": lambda p: p.sort("ts").tail(9),
+    "reverse": lambda p: p.reverse(),
+    "unique": lambda p: p.unique(["ts"]),
+    "topk": lambda p: p.topk("ts", 9),
+    "explode, filter": lambda p: p.explode("args.l").filter(col("args.n") > 10),
+}
+
 # Each chain reads `args.n` after an op that does not name it.
 LATE_READS: dict[str, Callable[[LazyFrame], LazyFrame]] = {
     "replaced column, filter": lambda p: p.with_column("ts", col("ts") + 1).filter(
@@ -169,6 +192,12 @@ LATE_READS: dict[str, Callable[[LazyFrame], LazyFrame]] = {
     ),
     "sort": lambda p: p.sort("args.n"),
     "group_by": lambda p: p.group_by("args.n").agg(col("args.k").sum()),
+    **{
+        f"{name}, group_by": lambda p, step=step: (
+            step(p).group_by("args.n").agg(col("args.k").sum())
+        )
+        for name, step in KEEPS_COLUMNS.items()
+    },
 }
 
 

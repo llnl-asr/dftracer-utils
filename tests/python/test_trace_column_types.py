@@ -516,10 +516,10 @@ BOOL_TESTS = {
 def test_a_filter_reads_a_boolean_as_its_column_does(tmp_path, values, scanned):
     path = write(tmp_path / "t.pfw.gz", [values[:2], values[2:]])
     whole = plan(path, True).sort("r").collect()
-    for name, test in BOOL_TESTS.items():
+    for i, (name, test) in enumerate(BOOL_TESTS.items()):
         want = whole.filter(test(col("v")))["r"].to_list()
         # A new file of the same rows has no index.
-        fresh = write(tmp_path / f"{name}.pfw.gz", [values[:2], values[2:]])
+        fresh = write(tmp_path / f"{i}.pfw.gz", [values[:2], values[2:]])
         if scanned:
             TraceViewer(fresh).collect()
         # The scan takes a filter that comes before the select.

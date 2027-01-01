@@ -93,7 +93,7 @@ def test_a_plugin_path_that_does_not_load_is_an_error_that_names_it(tmp_path):
 def test_a_path_named_twice_and_empty_items_load_once(tmp_path):
     rows = tmp_path / "rows.toy"
     rows.write_text(_TOY_ROWS)
-    result = _run(_SCAN.format(path=str(rows)), f"{_TOY}::{_TOY}:")
+    result = _run(_SCAN.format(path=str(rows)), os.pathsep.join([_TOY, "", _TOY, ""]))
     assert result.returncode == 0, result.stderr
 
 

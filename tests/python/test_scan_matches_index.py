@@ -15,6 +15,8 @@ from dftracer.utils import col, collect_all, index, schemas
 from dftracer.utils.errors import DFTUtilsNotFoundError
 from dftracer.utils.trace import TraceViewer
 
+from .common import open_file_count
+
 ROWS = 300
 MEMBER = 25  # records per gzip member, one index chunk each
 ODD = 140  # the one record that differs from the others
@@ -507,7 +509,9 @@ def test_same_second_rewrite(tmp_path):
     for dur in (1, 2):
         with gzip.open(path, "wt", compresslevel=0) as out:
             out.write(json.dumps({**event(0), "dur": dur}) + "\n")
-        os.utime(path, ns=(10**18 + dur,) * 2)
+        # Windows keeps a file time in steps of 100 ns.
+        step = 100 if sys.platform == "win32" else 1
+        os.utime(path, ns=(10**18 + dur * step,) * 2)
         if dur == 1:
             with index.Indexer([str(path)], index_dir=root) as builder:
                 builder.ensure()
@@ -524,8 +528,7 @@ def test_materialize_releases_closed_roots(tmp_path):
         root = str(path.parent / "index")
         TraceViewer(str(path), index_dir=root).group_by("name").agg("sum:dur").materialize()
         index.close_index_root(root)
-        # The runtime opens io_uring and eventfd descriptors as workers start.
-        held.append(sum(os.path.isfile(int(fd)) for fd in os.listdir("/dev/fd")))
+        held.append(open_file_count())
     assert max(held[6:]) <= held[5]
 
 

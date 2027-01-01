@@ -894,7 +894,7 @@ def test_a_trace_sink_refuses_a_null_with_the_row_and_the_field(tmp_path, field)
     viewer = dftu.trace.TraceViewer(str(path))
     out = tmp_path / "out"
     with pytest.raises(dftu.errors.DFTUtilsError, match=f"row {FIRST_ODD}: .* {field} is null"):
-        viewer.duql(f'from data | sink trace "{out}"').collect()
+        viewer.duql(f'from data | sink trace "{out.as_posix()}"').collect()
 
 
 @pytest.mark.parametrize("state", STATES)

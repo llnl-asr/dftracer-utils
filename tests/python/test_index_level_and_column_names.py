@@ -388,20 +388,16 @@ def _changed(change):
 
 
 def _in_file(write, read):
-    """What ``read`` finds in the file that ``write`` made."""
+    """What ``read`` finds in the bytes of the file that ``write`` made."""
 
     def run(f):
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, "f")
             write(f, path)
-            return read(path)
+            with open(path, "rb") as file:
+                return read(file.read())
 
     return run
-
-
-def _bytes_of(path):
-    with open(path, "rb") as file:
-        return file.read()
 
 
 def _collected(got):
@@ -556,9 +552,9 @@ BY_NUMBER = {
     "with_columns_seq": lambda f: f.with_columns_seq(w=f["c"]),
     "with_index": lambda f: f.with_index(["c"]),
     "xs": lambda f: _two_levels(f).xs("x"),
-    "write_ipc": _in_file(DataFrame.write_ipc, lambda p: pa.ipc.open_stream(p).read_all()),
-    "write_csv": _in_file(DataFrame.write_csv, _bytes_of),
-    "to_feather": _in_file(DataFrame.to_feather, lambda p: pa.ipc.open_file(p).read_all()),
+    "write_ipc": _in_file(DataFrame.write_ipc, lambda raw: pa.ipc.open_stream(raw).read_all()),
+    "write_csv": _in_file(DataFrame.write_csv, bytes),
+    "to_feather": _in_file(DataFrame.to_feather, lambda raw: pa.ipc.open_file(raw).read_all()),
     "__arrow_c_array__": pa.record_batch,
     "__contains__": lambda f: ("a" in f, "w" in f),
     "__repr__": repr,

@@ -255,6 +255,7 @@ trace/index/test_big_member_reads: an indexed stream reads and checks exactly on
 domains/server/test_cancel: connected peer with no data is not cancelled
 domains/server/test_cancel: token detects peer disconnect via socket probe
 domains/server/test_http_connection: Connection: close ends the connection after the first response
+domains/server/test_http_connection: a body is sent when a copy of it gets no memory
 domains/server/test_http_connection: a stream that cannot be sent ends the connection
 domains/server/test_http_connection: an answer larger than the socket buffer arrives whole
 domains/server/test_http_connection: pipelined keep-alive requests are served

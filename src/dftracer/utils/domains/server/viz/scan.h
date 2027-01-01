@@ -228,13 +228,14 @@ inline dstd::String viz_cache_key(const HttpRequest& req,
     return dstd::fmt<"{}?{}">(req.path, params.canonical_key());
 }
 
-/// `body` as the response. It is cached unless the request was cancelled, which
-/// can leave it incomplete.
+/// `body` as the response, or its error. It is cached unless the request was
+/// cancelled, which can leave it incomplete.
 inline HttpResponse cached_ok(const HttpRequest& req, TraceIndex& index,
-                              dstd::StringView key, dstd::String body) {
-    if (!req.cancel_token.cancelled())
-        index.viz_cache().put(dstd::String(key), body);
-    return HttpResponse::ok(std::move(body));
+                              dstd::StringView key,
+                              dstd::Result<dstd::String> body) {
+    if (body && !req.cancel_token.cancelled())
+        index.viz_cache().put(dstd::String(key), *body);
+    return HttpResponse::from_body(std::move(body));
 }
 
 /// A process and thread, as a hash key.

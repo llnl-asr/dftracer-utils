@@ -7,6 +7,7 @@
 #include <dftracer/utils/coro/channel.h>
 #include <dftracer/utils/coro/named.h>
 #include <dftracer/utils/coro/scope.h>
+#include <dftracer/utils/domains/server/answer_room.h>
 #include <dftracer/utils/domains/server/router.h>
 #include <dftracer/utils/domains/server/trace_index.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -1422,8 +1423,11 @@ dstd::Vector<dstd::Optional<dstd::String>> TraceIndex::load_viz_results(
     for (std::size_t i = 0; i < found->size(); ++i) {
         if (!(*found)[i]) continue;
         const dstd::ByteView bytes = (*(*found)[i]).bytes();
-        out[i] = dstd::String(reinterpret_cast<const char*>(bytes.data()),
-                              bytes.size());
+        auto body = try_copy(
+            dstd::StringView(reinterpret_cast<const char*>(bytes.data()),
+                             bytes.size()),
+            "viz result store");
+        if (body) out[i] = std::move(*body);
     }
     return out;
 }

@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_TESTS_DOMAINS_SERVER_VIZ_SERVE_H
 #define DFTRACER_UTILS_TESTS_DOMAINS_SERVER_VIZ_SERVE_H
 
+#include <dataframe/cap_guard.h>
 #include <dftracer/utils/coro/detail/coro.h>
 #include <dftracer/utils/domains/server/http_request.h>
 #include <dftracer/utils/domains/server/http_response.h>
@@ -20,6 +21,8 @@
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <trace/gzip_member_helpers.h>
+
+#include <cstddef>
 
 namespace dftracer::utils::domains::server::viz_test {
 
@@ -121,6 +124,27 @@ inline dstd::UniquePtr<Served> serve(dstd::StringView name,
 
 inline dstd::String get(Served& s, dstd::StringView target) {
     return get_body(s.router, target);
+}
+
+/// Checks that `target` answers an error that names `step` while the hard limit
+/// leaves `room` bytes, that a small request is answered under that limit, and
+/// `target` after it. `s` has the trace routes.
+inline void check_refused(Served& s, dstd::StringView target, std::size_t room,
+                          dstd::StringView step) {
+    // A budget far below the limit says nothing about the room that is left.
+    for (const bool is_low : {false, true}) {
+        CAPTURE(is_low);
+        memory::detail::trim(memory::detail::Mode::All);
+        const std::size_t cap = cap_for(memory::detail::backed_total() + room);
+        const ConfigGuard limit(
+            CapGuard::with(cap, is_low ? std::size_t{32} << 20 : cap));
+        const HttpResponse big = respond(s.router, target);
+        CHECK(big.status_code == 500);
+        CHECK_MESSAGE(big.body.starts_with(step), big.body);
+        CHECK(big.body.find("no memory") != dstd::String::npos);
+        CHECK(get(s, "/api/files").find("\"count\":1") != dstd::String::npos);
+    }
+    CHECK(get(s, target).size() > room / 2);
 }
 
 /// The groups the blocks of a density body carry, "" for none.

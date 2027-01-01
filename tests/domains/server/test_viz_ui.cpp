@@ -120,3 +120,40 @@ TEST_CASE("the pages answer with HTML") {
                                   : viz_index_html()));
     }
 }
+
+TEST_CASE("a long text is escaped whole") {
+    dstd::String summary;
+    for (int i = 0; i < 9000; ++i) summary += dstd::fmt<"{}\"\\\n\x01">(i);
+    Router router;
+    register_viz_ui(router);
+    router.get(
+        "/long",
+        [](const HttpRequest&, const QueryParams&)
+            -> coro::CoroTask<HttpResponse> { co_return HttpResponse::ok(); },
+        RouteDoc{summary, "Meta", {}, ""});
+    const dstd::String body = get_body(router, "/api/openapi.json");
+    simdjson::dom::parser parser;
+    simdjson::dom::element root;
+    REQUIRE(parser.parse(simdjson::padded_string(body)).get(root) ==
+            simdjson::SUCCESS);
+    CHECK(text(root["paths"]["/long"]["get"]["summary"]) == summary);
+}
+
+TEST_CASE("an answer text that gets no memory is an error") {
+    constexpr std::size_t MIB = std::size_t{1} << 20;
+    auto s = serve("viz_ui_memory", make_trace(10), /*with_trace_api=*/true);
+    register_viz_ui(s->router);
+    for (int i = 0; i < 16; ++i) {
+        RouteDoc doc;
+        doc.summary = "large";
+        doc.response_example = '"' + dstd::String(MIB, 'x') + '"';
+        s->router.get(
+            "/large/" + dstd::to_string(i),
+            [](const HttpRequest&,
+               const QueryParams&) -> coro::CoroTask<HttpResponse> {
+                co_return HttpResponse::ok();
+            },
+            std::move(doc));
+    }
+    check_refused(*s, "/api/openapi.json", 8 * MIB, "json answer");
+}

@@ -246,7 +246,7 @@ PlainForm make_plain(json::Value& root, dstd::String& out) {
         b.append_raw(value.raw());
     });
     b.end_object();
-    out.assign(json_view(b));
+    out.assign(record_text(b));
     return PlainForm::Rewritten;
 }
 

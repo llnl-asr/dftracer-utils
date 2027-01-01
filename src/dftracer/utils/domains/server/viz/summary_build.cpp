@@ -1330,9 +1330,11 @@ static coro::CoroTask<dstd::Result<bool>> build_viz_summary_once(
                                saturate_i64(narg(ee, "num_events")));
             jb.end_object();
             jb.end_object();
+            auto text = json_string(jb);
+            if (!text) co_return text.error();
             summary->app_spans.push_back(
                 {start_ts, end_ts, pid, tid,
-                 std::numeric_limits<std::uint32_t>::max(), json_string(jb)});
+                 std::numeric_limits<std::uint32_t>::max(), std::move(*text)});
         }
     }
 

@@ -8,8 +8,8 @@
 // server.
 
 #include <dftracer/utils/common/column_name.h>
-#include <dftracer/utils/domains/server/json_builder.h>
 #include <dftracer/utils/domains/server/viz/event_whole.h>
+#include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -180,6 +180,13 @@ class EventReader {
     dstd::String plain_;
 };
 
+// The text of one record in `b`, for a fold that cannot give an error.
+inline dstd::StringView record_text(simdjson::builder::string_builder& b) {
+    dstd::StringView text;
+    if (b.view().get(text)) dstd::fatal("viz: json builder out of memory");
+    return text;
+}
+
 // Where each trace field of the served records lives. dftracer traces keep
 // their own names; a path schema maps them to its roles and a label field.
 struct TraceFields {
@@ -270,7 +277,7 @@ struct TraceFields {
         b.append_colon();
         b.append_raw(raw);
         b.end_object();
-        out.assign(json_view(b));
+        out.assign(record_text(b));
         return true;
     }
 

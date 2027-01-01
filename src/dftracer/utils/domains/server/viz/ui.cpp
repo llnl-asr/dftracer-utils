@@ -20,7 +20,7 @@ namespace {
 // OpenAPI 3.1 generated from the routes' RouteDoc metadata, serialized with
 // simdjson's builder (correct escaping; examples are inlined raw as they are
 // already valid JSON).
-dstd::String openapi_json(const Router& router) {
+dstd::Result<dstd::String> openapi_json(const Router& router) {
     auto& b = scratch_json_builder();
     b.start_object();
     b.append_key_value("openapi", "3.1.0");
@@ -151,7 +151,7 @@ void register_viz_ui(Router& router) {
         "/api/openapi.json",
         [r](const HttpRequest&,
             const QueryParams&) -> coro::CoroTask<HttpResponse> {
-            co_return HttpResponse::ok(openapi_json(*r), "application/json");
+            co_return HttpResponse::from_body(openapi_json(*r));
         },
         RouteDoc{"OpenAPI 3.1 specification for this server.", "Meta", {}, ""});
 }

@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -73,6 +74,11 @@ HttpResponse HttpResponse::ok(dstd::String body, dstd::String content_type) {
                         .status_text = "OK",
                         .headers = {{"Content-Type", std::move(content_type)}},
                         .body = std::move(body)};
+}
+
+HttpResponse HttpResponse::from_body(dstd::Result<dstd::String> body) {
+    if (!body) return from_error(body.error());
+    return ok(std::move(*body));
 }
 
 static HttpResponse plain_text(int code, dstd::String status,

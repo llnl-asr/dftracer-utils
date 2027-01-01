@@ -21,9 +21,11 @@ namespace dftracer::utils::domains::server {
 
 namespace {
 
-coro::CoroTask<bool> send_text(dstd::NativeSocket fd, dstd::StringView text) {
+coro::CoroTask<bool> send_text(dstd::NativeSocket fd, dstd::StringView text,
+                               dstd::StringView rest = {}) {
+    const dstd::StringView pieces[] = {text, rest};
     auto sent = co_await runtime::io::send_all(
-        fd, dstd::Span<const dstd::StringView>(&text, 1));
+        fd, dstd::Span<const dstd::StringView>(pieces, 2));
     co_return sent.has_value();
 }
 
@@ -128,8 +130,8 @@ coro::CoroTask<void> handle_connection(dstd::NativeSocket client_fd,
                 break;
             }
         } else {
-            auto out = resp.serialize();
-            const bool sent = co_await send_text(client_fd, out);
+            const auto head = resp.serialize_headers();
+            const bool sent = co_await send_text(client_fd, head, resp.body);
             if (!sent) break;
         }
 

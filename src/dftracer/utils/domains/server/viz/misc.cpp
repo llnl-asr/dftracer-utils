@@ -153,7 +153,7 @@ coro::CoroTask<HttpResponse> handle_viz_columns(const HttpRequest& /*req*/,
     b.append_comma();
     b.append_key_value("ready", true);
     b.end_object();
-    co_return HttpResponse::ok(json_string(b));
+    co_return HttpResponse::from_body(json_string(b));
 }
 
 // Data events that start before `begin` or after `end` (raw), such as records
@@ -317,8 +317,7 @@ coro::CoroTask<HttpResponse> handle_viz_breaks(const HttpRequest& req,
         b.append_key_value("outside", outside);
     }
     b.end_object();
-    dstd::String body = json_string(b);
-    co_return cached_ok(req, index, cache_key, std::move(body));
+    co_return cached_ok(req, index, cache_key, json_string(b));
 }
 
 }  // namespace dftracer::utils::domains::server

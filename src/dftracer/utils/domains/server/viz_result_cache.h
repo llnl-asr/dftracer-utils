@@ -5,6 +5,7 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/list.h>
+#include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -30,7 +31,8 @@ class VizResultCache {
     /// cache.
     VizResultCache(std::size_t max_bytes, TraceIndex* index);
 
-    /// The body of `key`, or nothing. A key missing from memory and from the
+    /// The body of `key`, or nothing, also when a copy of it gets no memory. A
+    /// key missing from memory and from the
     /// store is counted as a compute.
     dstd::Optional<dstd::String> get(dstd::StringView key);
 
@@ -40,18 +42,19 @@ class VizResultCache {
     dstd::Vector<dstd::Optional<dstd::String>> get_many(
         dstd::Span<const dstd::String> keys);
 
-    /// Keeps `body` for `key` in memory at once, then hands it to the folder's
-    /// store write. The request does not wait for the store; a store failure
-    /// is logged and leaves the memory copy in place.
-    void put(dstd::String key, dstd::String body);
+    /// Keeps a copy of `body` for `key` in memory at once, then hands another
+    /// to the folder's store write. The request does not wait for the store; a
+    /// store failure is logged and leaves the memory copy in place. A copy that
+    /// gets no memory is left out.
+    void put(dstd::String key, dstd::StringView body);
 
    private:
     struct Entry {
-        dstd::String body;
+        dstd::SharedPtr<const dstd::String> body;
         dstd::List<dstd::String>::iterator pos;
     };
 
-    void put_memory(dstd::String key, dstd::String body);
+    void put_memory(dstd::String key, dstd::String text);
     /// Drops from the old end until at most `most` bytes stay. Allocates
     /// nothing.
     void evict(std::size_t most);

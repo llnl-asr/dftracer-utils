@@ -53,3 +53,24 @@ TEST_CASE("a request that the hard cap refuses takes the oldest bodies") {
     cache.put("1", "again");
     CHECK(cache.get("1") == dstd::String("again"));
 }
+
+TEST_CASE("a copy of a body that gets no memory is left out") {
+    VizResultCache cache(256 * MIB, nullptr);
+    const dstd::String body(16 * MIB, 'b');
+    const auto cap_now = [] {
+        memory::detail::trim(memory::detail::Mode::All);
+        return cap_for(memory::detail::backed_total() + 4 * MIB);
+    };
+    {
+        const CapGuard cap(cap_now());
+        cache.put("body", body);
+        CHECK_FALSE(cache.get("body").has_value());
+    }
+    cache.put("body", body);
+    {
+        const CapGuard cap(cap_now());
+        CHECK_FALSE(cache.get("body").has_value());
+    }
+    cache.put("body", body);
+    CHECK(cache.get("body") == body);
+}

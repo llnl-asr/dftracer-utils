@@ -249,12 +249,12 @@ class ViewArgParse : public cli::ArgParse {
 
         parser()
             .option(params, {"--param"},
-                    "Bind a --duql parameter: name=value, the value a duql "
+                    "Bind a --query parameter: name=value, the value a duql "
                     "literal such as 5, 1.5, \"read\" or true (repeatable)")
             .append();
 
         parser().flag(explain, {"--explain"},
-                      "Print the plan of --duql and exit without scanning");
+                      "Print the plan of --query and exit without scanning");
 
         parser().option(time_scale, {"--time-scale"},
                         "Scale timestamps/durations by this ns-per-unit ratio "
@@ -967,7 +967,7 @@ dstd::Optional<int> ViewRun::probe_duql() {
         probe = probe.record_schema(dstd::String(cli->record_schema));
     auto explained = probe.explain_duql(duql_str, duql_params);
     if (!explained) {
-        DFTRACER_UTILS_LOG_ERROR("Invalid --duql: {}",
+        DFTRACER_UTILS_LOG_ERROR("Invalid --query: {}",
                                  explained.error().c_str());
         return 1;
     }
@@ -1505,7 +1505,7 @@ static coro::CoroTask<int> run_view_body(const ViewArgParse* cli, ViewRun& run,
     if (!run.duql_str.empty() && !save_recipe.empty()) {
         DFTRACER_UTILS_LOG_ERROR(
             "{}",
-            "--save-recipe does not store --duql; write the filter "
+            "--save-recipe does not store --query; write the filter "
             "into the recipe instead.");
         co_return 1;
     }
@@ -1542,7 +1542,7 @@ static coro::CoroTask<int> run_view_body(const ViewArgParse* cli, ViewRun& run,
         !run.ct_mode && !run.fg_mode) {
         DFTRACER_UTILS_LOG_ERROR(
             "{}",
-            "Nothing to do. Use --preset, --recipe, --duql, --time-range, "
+            "Nothing to do. Use --preset, --recipe, --query, --time-range, "
             "--merge, --call-tree, --flamegraph, or --group-by/--agg.");
         co_return 1;
     }
@@ -1626,7 +1626,7 @@ static coro::CoroTask<int> run_view_body(const ViewArgParse* cli, ViewRun& run,
          run.ct_mode || run.fg_mode || run.merge)) {
         DFTRACER_UTILS_LOG_ERROR(
             "{}",
-            "--duql stages after the scan do not combine with "
+            "--query stages after the scan do not combine with "
             "aggregation, counters, index-records, materialize, call-tree, "
             "flamegraph or merge output.");
         co_return 1;

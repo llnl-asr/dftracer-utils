@@ -108,7 +108,7 @@ Other flags:
    * - ``--no-auto-index``
      - Refuses to build a missing index instead of doing it implicitly.
 
-It shares the directory/files, ``--index-dir``, ``--duql``, and
+It shares the directory/files, ``--index-dir``, ``--query``, and
 executor-thread flags common to the other CLI tools.
 Run ``dftracer_stats --help`` for the full list.
 

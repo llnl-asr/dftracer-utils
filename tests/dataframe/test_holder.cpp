@@ -2,10 +2,12 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/cap_guard.h>
 #include <dftracer/utils/common/constants.h>
+#include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/memory_config.h>
 #include <dftracer/utils/dataframe/internal/governor.h>
 #include <dftracer/utils/dataframe/internal/holder.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
+#include <dftracer/utils/dataframe/internal/step_loop.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
@@ -744,4 +746,103 @@ TEST_CASE("a run with a promise is cut where its rows find no room") {
     }
     CHECK(rows == ROWS);
     CHECK(morsels > 1);
+}
+
+namespace {
+
+// Data that one spill frees.
+struct Kept final : Offer {
+    Holder::Room held() const noexcept override { return {data, data, 0}; }
+    bool is_settled() const noexcept override { return false; }
+    std::uint64_t next_spill() const noexcept override { return data; }
+    dstd::Result<void> spill() override {
+        ++spills;
+        if (is_broken)
+            return common::make_error(common::ErrorCode::InvalidArgument,
+                                      "broken");
+        data = 0;
+        return {};
+    }
+
+    std::uint64_t data = 0;
+    int spills = 0;
+    bool is_broken = false;
+};
+
+using Price = dstd::Result<dstd::Optional<StepLoop::Ask>>;
+
+}  // namespace
+
+TEST_CASE("a step that spills asks for its new price") {
+    Query query(16 * MIB);
+    Kept kept;
+    StepLoop loop("op", 16 * MIB, kept, false, on_disk);
+    kept.data = 15 * MIB;
+    loop.hold();
+    int asks = 0;
+    const auto price = [&]() -> Price {
+        ++asks;
+        const std::uint64_t bytes = kept.data != 0 ? 4 * MIB : MIB;
+        return dstd::Optional<StepLoop::Ask>({bytes, bytes, "work"});
+    };
+    SUBCASE("with what the spill left") {
+        const auto got = loop.step(price, false);
+        REQUIRE(got);
+        REQUIRE(*got);
+        CHECK(**got == MIB);
+        CHECK(asks == 2);
+        CHECK(kept.spills == 1);
+    }
+    SUBCASE("and ends with the error of the spill") {
+        kept.is_broken = true;
+        const auto got = loop.step(price, false);
+        REQUIRE_FALSE(got);
+        CHECK(got.error().is(dstd::Condition::InvalidArgument));
+        CHECK(asks == 1);
+    }
+    SUBCASE("and ends when no step is left") {
+        const auto got = loop.step(
+            [&]() -> Price {
+                return kept.data == 0 ? Price(dstd::nullopt) : price();
+            },
+            false);
+        REQUIRE(got);
+        CHECK_FALSE(*got);
+        CHECK(asks == 1);
+        CHECK(kept.spills == 1);
+    }
+}
+
+TEST_CASE("room that a loop gave is counted until its rows are held") {
+    Query query(64 * MIB);
+    Kept kept;
+    StepLoop loop("op", 64 * MIB, kept, false, on_disk);
+    const auto got = loop.room(MIB, 8 * MIB, "rows", false);
+    REQUIRE(got);
+    REQUIRE(*got);
+    CHECK(**got == 8 * MIB);
+    CHECK(loop.given() == 8 * MIB);
+    kept.data = 8 * MIB;
+    loop.hold();
+    CHECK(loop.given() == 0);
+    CHECK(loop.bytes() >= 8 * MIB);
+    CHECK(kept.spills == 0);
+}
+
+TEST_CASE("a loop answers the request of another holder one time") {
+    Query query(64 * MIB, 64 * MIB);
+    Kept kept;
+    StepLoop loop("op", 64 * MIB, kept, false, on_disk);
+    kept.data = 48 * MIB;
+    loop.hold();
+    REQUIRE(loop.answer_request());
+    CHECK(kept.spills == 0);
+    Holder other("other", 64 * MIB, on_disk);
+    static_cast<void>(other.ask(56 * MIB, 56 * MIB));
+    CHECK(loop.has_request());
+    REQUIRE(loop.answer_request());
+    CHECK(kept.spills == 1);
+    CHECK_FALSE(loop.has_request());
+    REQUIRE(loop.answer_request());
+    CHECK(kept.spills == 1);
 }

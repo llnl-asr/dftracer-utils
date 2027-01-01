@@ -3,16 +3,15 @@
 #define DFTRACER_UTILS_DATAFRAME_OPS_GROUP_BY_H
 
 #include <dftracer/utils/common/external_sort.h>
-#include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg/computed.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/internal/holder.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
+#include <dftracer/utils/dataframe/internal/step_loop.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/deque.h>
-#include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
@@ -123,40 +122,24 @@ struct GroupWork {
 
 /// What a group-by holds in memory, or the two of a dynamic one together, as
 /// one operation that asks for it. For one thread at a time.
-class GroupMemory {
+class GroupMemory final : private Offer {
    public:
-    /// `budget` and `can_spill` are as for @ref Holder. Who gives `can_wait`
-    /// awaits @ref wait after Answer::Wait.
+    /// As for @ref StepLoop.
     GroupMemory(std::uint64_t budget, bool can_wait,
-                Holder::CanSpill can_spill = common::detail::has_spill_disk);
+                Holder::CanSpill can_spill = common::detail::has_spill_disk)
+        : loop_("group_by", budget, *this, can_wait, can_spill) {}
 
     /// Raises the budget to what the group-bys need together at least.
     void add(GroupByOp& op);
     void remove(const GroupByOp& op);
 
-    /// The room of a write.
-    const memory::Reservation& promise() noexcept { return holder_.promise(); }
-    /// Whether the promise covers the write of the states.
-    bool pays_writes() const noexcept { return !holder_.knows_no_disk(); }
+    StepLoop& loop() noexcept { return loop_; }
+    /// What to ask for before `work`.
+    StepLoop::Ask ask_for(const GroupWork& work);
 
-    /// Asks for the bytes of `work`. Yes: do it, with at least its least bytes,
-    /// then @ref hold. Spill: states went to disk, or no disk was found, so the
-    /// work has another price. Wait: await @ref wait and ask for the same
-    /// again. When `has_waited` it is an error to wait once more.
-    dstd::Result<Reply> step(const GroupWork& work, bool has_waited);
-    /// Asks for room for rows that are copied next, `least` of the `want` bytes
-    /// once no state can go to disk for more. Gives what it got, and none when
-    /// it must wait, as for @ref step.
-    dstd::Result<dstd::Optional<std::uint64_t>> room(std::uint64_t least,
-                                                     std::uint64_t want,
-                                                     dstd::StringView what,
-                                                     bool has_waited);
-    /// Calls `go_on(has_waited)` until that is true, and waits after each false
-    /// until other queries leave room for the last step.
-    coro::CoroTask<dstd::Result<void>> run(
-        dstd::Function<dstd::Result<bool>(bool)> go_on);
     /// Says how many bytes of rows the caller holds, beside those that it gave
-    /// a group-by. What @ref room gave for them is then theirs, or free.
+    /// a group-by. What @ref StepLoop::room gave for them is then theirs, or
+    /// free.
     void keep(std::uint64_t bytes) noexcept {
         kept_ = bytes;
         hold();
@@ -166,19 +149,16 @@ class GroupMemory {
     /// waits for these states ends the batch.
     bool has_room(std::uint64_t rows, std::uint64_t partials,
                   std::uint64_t next) noexcept;
-    std::uint64_t bound() const noexcept { return holder_.bound(); }
-    /// The bytes that a step waits for while a write makes room.
-    std::uint64_t waiting() const noexcept { return least_; }
     /// The part of the promise that is for the write of `op` alone.
     std::uint64_t write_room(const GroupByOp& op) const noexcept;
-    /// Whether another query waits for these states.
-    bool has_request() noexcept { return holder_.has_request(); }
 
-    /// Tells the bytes that the group-bys hold now, with `beside` more that no
-    /// write frees.
-    void hold(std::uint64_t beside = 0) noexcept;
-
-    std::uint64_t bytes() const { return holder_.bytes(); }
+    // As in the loop.
+    void hold() noexcept { loop_.hold(); }
+    const memory::Reservation& promise() noexcept { return loop_.promise(); }
+    bool pays_writes() const noexcept { return loop_.pays_writes(); }
+    std::uint64_t bound() const noexcept { return loop_.bound(); }
+    std::uint64_t bytes() const noexcept { return loop_.bytes(); }
+    std::uint64_t waiting() const noexcept { return loop_.waiting(); }
 
 #if DFTRACER_UTILS_TEST_PROBES
     /// Call it after a fold: whether a test wants the states on disk then.
@@ -187,22 +167,18 @@ class GroupMemory {
 
    private:
     GroupByOp* largest_on_offer() const noexcept;
+    Holder::Room held() const noexcept override;
+    bool is_settled() const noexcept override;
+    std::uint64_t next_spill() const noexcept override;
+    dstd::Result<void> spill() override;
 #if DFTRACER_UTILS_TEST_PROBES
-    dstd::Optional<dstd::Result<Reply>> refused_by_test(const GroupWork& work);
     std::uint64_t folds_ = 0;
     std::uint64_t asks_ = 0;
 #endif
 
-    Holder holder_;
+    StepLoop loop_;
     dstd::Vector<GroupByOp*> ops_;
-    // The part of the promise that is for a write, and the least of the last
-    // step.
-    std::uint64_t write_work_ = 0;
-    std::uint64_t least_ = 0;
-    // What room() gave since the last hold().
-    std::uint64_t copies_ = 0;
     std::uint64_t kept_ = 0;
-    bool can_wait_;
 };
 
 /// The group-by of a morsel stream. With nothing on disk the groups come in the
@@ -242,7 +218,7 @@ class GroupByOp final {
     bool take(Morsel m);
     /// Folds the rows in hand, writes the state to disk when it must, and then
     /// closes groups for @ref close_through. False when it waits for other
-    /// queries: call it as GroupMemory::run() does.
+    /// queries: call it as StepLoop::run() does.
     dstd::Result<bool> advance(bool has_waited);
     bool has_rows() const { return !rows_.empty(); }
 
@@ -256,7 +232,7 @@ class GroupByOp final {
     /// @ref take_piece. With nothing on disk and room for all groups there is
     /// one. For a reader of `rows` groups no more are made once there are as
     /// many. False when it waits for other queries: call it as
-    /// GroupMemory::run() does.
+    /// StepLoop::run() does.
     dstd::Result<bool> make_piece(std::int64_t rows, bool has_waited);
     /// The next piece, nullopt after the last one.
     dstd::Result<dstd::Optional<DataFrame>> take_piece();

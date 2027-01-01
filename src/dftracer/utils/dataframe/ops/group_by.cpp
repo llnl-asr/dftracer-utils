@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/agg/lower.h>
 #include <dftracer/utils/dataframe/exec/parts.h>
@@ -170,15 +169,11 @@ GroupByProbe& group_by_probe() {
 }
 #endif
 
-GroupMemory::GroupMemory(std::uint64_t budget, bool can_wait,
-                         Holder::CanSpill can_spill)
-    : holder_("group_by", budget, can_spill), can_wait_(can_wait) {}
-
 void GroupMemory::add(GroupByOp& op) {
     ops_.push_back(&op);
     std::uint64_t least = 0;
     for (const GroupByOp* each : ops_) least += each->least_budget();
-    holder_.raise_budget(least);
+    loop_.raise_budget(least);
 }
 
 void GroupMemory::remove(const GroupByOp& op) {
@@ -186,9 +181,8 @@ void GroupMemory::remove(const GroupByOp& op) {
     hold();
 }
 
-void GroupMemory::hold(std::uint64_t beside) noexcept {
-    Holder::Room now{beside, 0, 0};
-    write_work_ = copies_ = 0;
+Holder::Room GroupMemory::held() const noexcept {
+    Holder::Room now;
     // No write makes the rows in hand fewer. When they alone fill the bound,
     // the states still get their share of it, or each fold writes a few groups.
     std::uint64_t rows = kept_;
@@ -196,23 +190,23 @@ void GroupMemory::hold(std::uint64_t beside) noexcept {
         rows += op->row_bytes();
         now.resident += op->held_bytes();
         if (op->can_write()) now.spillable += op->held_bytes();
-        if (pays_writes())
-            write_work_ = std::max(write_work_, op->write_work());
+        if (pays_writes()) now.work = std::max(now.work, op->write_work());
     }
     now.resident += std::min(rows, bound() / share::SPILL_STATE);
-    now.work = write_work_;
-    holder_.settle(!ops_.empty() &&
-                   std::all_of(ops_.begin(), ops_.end(), [](const auto* op) {
-                       return op->is_leaving();
-                   }));
-    holder_.hold(now);
+    return now;
+}
+
+bool GroupMemory::is_settled() const noexcept {
+    return !ops_.empty() &&
+           std::all_of(ops_.begin(), ops_.end(),
+                       [](const auto* op) { return op->is_leaving(); });
 }
 
 std::uint64_t GroupMemory::write_room(const GroupByOp& op) const noexcept {
     std::uint64_t others = 0;
     for (const GroupByOp* other : ops_)
         if (other != &op) others = std::max(others, other->write_work());
-    return dstd::bits::sub_sat<std::uint64_t>(write_work_, others);
+    return dstd::bits::sub_sat<std::uint64_t>(loop_.kept_work(), others);
 }
 
 GroupByOp* GroupMemory::largest_on_offer() const noexcept {
@@ -224,125 +218,63 @@ GroupByOp* GroupMemory::largest_on_offer() const noexcept {
     return largest;
 }
 
-dstd::Result<Reply> GroupMemory::step(const GroupWork& work, bool has_waited) {
-#if DFTRACER_UTILS_TEST_PROBES
-    if (auto refused = refused_by_test(work)) return std::move(*refused);
-#endif
-    // States that came out larger than foreseen leave a write short of room.
-    const std::uint64_t lack = dstd::bits::sub_sat<std::uint64_t>(
-        write_work_, holder_.promise().bytes());
-    least_ = dstd::bits::add_sat(work.least, lack);
-    const bool knew = holder_.knows_no_disk();
-    const Reply got = holder_.ask(least_, dstd::bits::add_sat(work.want, lack));
-    if (got.answer == Answer::Yes) {
-        least_ = 0;
-        return got;
-    }
-    // With no disk the price has no room for a write.
-    holder_.can_spill();
-    if (!knew && holder_.knows_no_disk()) {
-        hold();
-        return Reply{Answer::Spill, 0};
-    }
-    GroupByOp* const largest = largest_on_offer();
-    if (got.answer == Answer::Spill && largest) {
-        auto wrote = largest->spill();
-        if (!wrote.has_value()) return wrote.error();
-#if DFTRACER_UTILS_TEST_PROBES
-        group_by_probe().spills.fetch_add(*wrote ? 1 : 0);
-#endif
-        hold();
-        return got;
-    }
-    if (got.answer == Answer::Wait && can_wait_ && !has_waited) return got;
-    return holder_.refused(work.what, least_);
+std::uint64_t GroupMemory::next_spill() const noexcept {
+    const GroupByOp* const largest = largest_on_offer();
+    return largest ? largest->held_bytes() : 0;
 }
 
-dstd::Result<dstd::Optional<std::uint64_t>> GroupMemory::room(
-    std::uint64_t least, std::uint64_t want, dstd::StringView what,
-    bool has_waited) {
-    using Room = dstd::Optional<std::uint64_t>;
-    while (true) {
-        const GroupByOp* const largest = largest_on_offer();
-        // A write is worth its files when it gives more room than there is.
-        const std::uint64_t some =
-            largest && pays_writes() ? std::clamp(largest->held_bytes(), least,
-                                                  std::max(least, want))
-                                     : least;
-        const auto got = step({some, want, what}, has_waited);
-        if (!got) return got.error();
-        if (got->answer == Answer::Wait) return Room{};
-        has_waited = false;
-        if (got->answer == Answer::Spill) continue;
-        copies_ += got->bytes;
-        return Room{got->bytes};
-    }
-}
-
-coro::CoroTask<dstd::Result<void>> GroupMemory::run(
-    dstd::Function<dstd::Result<bool>(bool)> go_on) {
-    bool has_waited = false;
-    while (true) {
-        const auto done = go_on(has_waited);
-        if (!done.has_value()) co_return done.error();
-        if (*done) co_return dstd::Result<void>{};
-        auto waiting = holder_.wait(least_, least_);
-        const WaitEnd end = co_await std::move(waiting);
-        if (end == WaitEnd::Ending) co_await coro::stop_here();
-        if (end == WaitEnd::Stopped) co_return holder_.refused("go on");
-        has_waited = true;
-    }
+dstd::Result<void> GroupMemory::spill() {
+    const auto wrote = largest_on_offer()->spill();
+    if (!wrote.has_value()) return wrote.error();
+#if DFTRACER_UTILS_TEST_PROBES
+    group_by_probe().spills.fetch_add(*wrote ? 1 : 0);
+#endif
+    return {};
 }
 
 bool GroupMemory::has_room(std::uint64_t rows, std::uint64_t partials,
                            std::uint64_t next) noexcept {
     using dstd::bits::add_sat;
-    if (holder_.has_request() ||
-        add_sat(
-            add_sat(dstd::bits::sub_sat<std::uint64_t>(bytes(), copies_), rows),
-            add_sat(partials, next)) > bound())
+    const std::uint64_t held =
+        dstd::bits::sub_sat<std::uint64_t>(bytes(), loop_.given());
+    if (loop_.has_request() ||
+        add_sat(add_sat(held, rows), add_sat(partials, next)) > bound())
         return false;
     // The source asks for the room of the next morsel, up to twice its bytes.
     return PoolAccess::free_room(memory::detail::AdmitMode::PastBudget) / 2 >=
            next;
 }
 
+StepLoop::Ask GroupMemory::ask_for(const GroupWork& work) {
+    StepLoop::Ask ask{work.least, work.want, work.what};
 #if DFTRACER_UTILS_TEST_PROBES
-dstd::Optional<dstd::Result<Reply>> GroupMemory::refused_by_test(
-    const GroupWork& work) {
     GroupByProbe& probe = group_by_probe();
     if (work.kind == GroupWork::Kind::Output) {
-        const std::uint64_t most =
-            dstd::bits::add_sat(work.least, probe.output_room.load());
-        if (probe.refused_outputs <= 0 && probe.output_room != 0 &&
-            most < work.want)
-            return step({work.least, most, work.what}, false);
-        if (probe.refused_outputs <= 0) return dstd::nullopt;
+        if (probe.refused_outputs <= 0) {
+            if (const std::uint64_t most = probe.output_room; most != 0)
+                ask.want =
+                    std::min(ask.want, dstd::bits::add_sat(ask.least, most));
+            return ask;
+        }
         --probe.refused_outputs;
     } else if (work.kind == GroupWork::Kind::Merge) {
-        if (probe.refused_merges <= 0) return dstd::nullopt;
+        if (probe.refused_merges <= 0) return ask;
         --probe.refused_merges;
     } else if (work.kind == GroupWork::Kind::Fold) {
         probe.most_asks = std::max(probe.most_asks.load(), ++asks_);
         if (!is_chosen(probe.refuse_at, folds_) || asks_ > probe.refusals)
-            return dstd::nullopt;
+            return ask;
     } else {
-        return dstd::nullopt;
+        return ask;
     }
-    if (GroupByOp* const largest = largest_on_offer()) {
-        auto wrote = largest->spill();
-        if (!wrote.has_value()) return dstd::Result<Reply>(wrote.error());
-        probe.spills.fetch_add(1);
-        hold();
-        return dstd::Result<Reply>(Reply{Answer::Spill, 0});
-    }
-    if (probe.refusals == GroupByProbe::ALWAYS)
-        return dstd::Result<Reply>(holder_.refused(work.what, work.least));
-    const Reply got = holder_.ask(work.least, work.least);
-    if (got.answer != Answer::Yes) return dstd::nullopt;
-    return dstd::Result<Reply>(got);
+    ask.refusal = probe.refusals == GroupByProbe::ALWAYS
+                      ? StepLoop::Ask::Refusal::Always
+                      : StepLoop::Ask::Refusal::Once;
+#endif
+    return ask;
 }
 
+#if DFTRACER_UTILS_TEST_PROBES
 bool GroupMemory::ends_fold_with_spill() {
     asks_ = 0;
     return is_chosen(group_by_probe().spill_at, folds_++);
@@ -1787,7 +1719,7 @@ bool GroupByOp::take(Morsel m) {
     if (m.rows == 0) {
         if (!any_morsel_ && rows_.empty()) typed_ = std::move(m);
         // A source can go on for long with no row.
-        return !can_write() || !memory_->has_request();
+        return !can_write() || !memory_->loop().has_request();
     }
     // A value wraps a sum one time at most, so a few rows need no look at
     // theirs.
@@ -1832,15 +1764,19 @@ dstd::Result<bool> GroupByOp::advance(bool has_waited) {
     bool should_spill = false;
 #endif
     while (true) {
-        DFTRACER_UTILS_TRY(const dstd::Optional<GroupWork> work, next_work());
-        if (!work) break;
-        const auto got = memory_->step(*work, has_waited);
+        dstd::Optional<GroupWork> work;
+        const auto price =
+            [&]() -> dstd::Result<dstd::Optional<StepLoop::Ask>> {
+            DFTRACER_UTILS_TRY(work, next_work());
+            if (!work) return dstd::Optional<StepLoop::Ask>();
+            return dstd::Optional<StepLoop::Ask>(memory_->ask_for(*work));
+        };
+        const auto got = memory_->loop().step(price, has_waited);
         if (!got) return got.error();
-        if (got->answer == Answer::Wait) return false;
+        if (!work) break;
+        if (!*got) return false;
         has_waited = false;
-        // The states or the disk changed, so the work has another price.
-        if (got->answer == Answer::Spill) continue;
-        if (auto done = do_work(*work, got->bytes); !done) return done.error();
+        if (auto done = do_work(*work, **got); !done) return done.error();
         memory_->hold();
         if (work->kind == GroupWork::Kind::Output) return true;
 #if DFTRACER_UTILS_TEST_PROBES
@@ -1854,10 +1790,7 @@ dstd::Result<bool> GroupByOp::advance(bool has_waited) {
         }
 #endif
     }
-    if (can_write() && memory_->has_request()) {
-        const auto wrote = memory_->step({}, true);
-        if (!wrote) return wrote.error();
-    }
+    if (can_write()) DFTRACER_UTILS_TRY_VOID(memory_->loop().answer_request());
     return true;
 }
 
@@ -2015,7 +1948,8 @@ class ColumnRows {
     // The next `n` rows, with a place for each value.
     dstd::Result<Morsel> take(std::int64_t n) {
         if (const std::size_t bytes = n > 0 ? copy_bytes(n) : 0; bytes != 0) {
-            const auto room = memory_.room(bytes, bytes, "copy rows", false);
+            const auto room =
+                memory_.loop().room(bytes, bytes, "copy rows", false);
             if (!room) return room.error();
         }
         Morsel out;
@@ -2077,7 +2011,8 @@ dstd::Result<DataFrame> group_columns(dstd::Span<const Series* const> keys,
     const auto memory = dstd::make_shared<GroupMemory>(budget, false);
     // The lists and the empty states are made with no way to fail, each at
     // worst on a heap page of its own.
-    const auto start = memory->room(WORKER_BYTES, WORKER_BYTES, "start", false);
+    const auto start =
+        memory->loop().room(WORKER_BYTES, WORKER_BYTES, "start", false);
     if (!start) return start.error();
     auto bound = GroupByOp::bind(key_names, values.size() + (in_order ? 1 : 0),
                                  std::move(specs), budget, memory);

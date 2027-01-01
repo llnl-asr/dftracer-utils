@@ -353,6 +353,9 @@ TEST_CASE("number columns under a hard cap" * doctest::skip()) {
     one_part.parts = 1;
     dstd::Vector<std::size_t> rooms;
     for (std::size_t mib = 2; mib <= 24; ++mib) rooms.push_back(mib * MIB);
+    // Each new thread takes some of the room, so the last steps leave plenty.
+    rooms.push_back(48 * MIB);
+    rooms.push_back(96 * MIB);
     check_swept(cap_sweep::run(
         rooms,
         [&](dstd::PathView) -> dstd::Result<void> {

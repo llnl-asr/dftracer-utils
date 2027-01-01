@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -21,7 +22,8 @@ class FakeCgroup {
    public:
     explicit FakeCgroup(std::string_view listing)
         : base_(std::filesystem::current_path() /
-                ("budget_cgroup_" + std::to_string(::getpid()))) {
+                ("budget_cgroup_" + std::to_string(::getpid()) + "_" +
+                 std::to_string(next_id()))) {
         std::filesystem::remove_all(base_);
         file("proc", listing);
     }
@@ -40,6 +42,10 @@ class FakeCgroup {
     }
 
    private:
+    static int next_id() {
+        static int id = 0;
+        return id++;
+    }
     std::filesystem::path base_;
 };
 
@@ -84,6 +90,44 @@ TEST_CASE("a full group has no room and a group with no limit has no answer") {
     group.file("sys/memory.max", "1000000\n");
     group.file("sys/memory.current", "1000001\n");
     CHECK(group.room() == 0);
+}
+
+TEST_CASE("a limit past 1 TiB counts and the v1 mark of no limit does not") {
+    FakeCgroup big("0::/job\n");
+    big.file("sys/job/memory.max", "2199023255552\n");
+    big.file("sys/job/memory.current", "2199023255552\n");
+    CHECK(big.room() == 0);
+
+    FakeCgroup none("4:memory:/job\n");
+    none.file("sys/memory/job/memory.limit_in_bytes", "9223372036854771712\n");
+    none.file("sys/memory/job/memory.usage_in_bytes", "5\n");
+    CHECK_FALSE(none.room().has_value());
+}
+
+TEST_CASE("a container that sees only its own group reads the root") {
+    FakeCgroup group("0::/docker/abc\n");
+    group.file("sys/memory.max", "1000000\n");
+    group.file("sys/memory.current", "300000\n");
+    CHECK(group.room() == 700000);
+    // The cache can be read larger than the usage, which moves.
+    group.file("sys/memory.stat", "inactive_file 400000\n");
+    CHECK(group.room() == 1000000);
+}
+
+TEST_CASE("a group whose usage cannot be read gives no answer") {
+    FakeCgroup group("0::/job\n");
+    group.file("sys/job/memory.max", "1000000\n");
+    CHECK_FALSE(group.room().has_value());
+}
+
+TEST_CASE("available memory is the smaller of the machine and the group") {
+    using memory::detail::available_within;
+    CHECK(available_within(500, 700) == 500);
+    CHECK(available_within(700, 500) == 500);
+    CHECK(available_within(700, std::nullopt) == 700);
+    CHECK(available_within(std::nullopt, 32ULL << 30) == 32ULL << 30);
+    CHECK(available_within(700, 0) == 1);
+    CHECK(available_within(std::nullopt, std::nullopt) == 1ULL << 30);
 }
 
 TEST_CASE("detection returns a nonzero value") {

@@ -21,7 +21,6 @@ namespace {
 
 constexpr const char* CGROUP_ROOT = "/sys/fs/cgroup";
 constexpr std::size_t PATH_BYTES = 1024;
-constexpr std::uint64_t NO_LIMIT = std::uint64_t{1} << 60;
 
 enum class Version : std::uint8_t { None, V1, V2 };
 
@@ -199,7 +198,7 @@ std::size_t read_process_limit() noexcept {
     std::size_t base_size = std::strlen(cg.base);
     while (true) {
         std::uint64_t limit = read_number(cg.dir, file);
-        if (limit > 0 && limit < NO_LIMIT) {
+        if (limit > 0 && limit < CGROUP_NO_LIMIT) {
             return static_cast<std::size_t>(limit);
         }
         std::size_t size = std::strlen(cg.dir);

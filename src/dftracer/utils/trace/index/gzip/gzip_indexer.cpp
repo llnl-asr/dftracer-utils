@@ -1323,6 +1323,9 @@ static dftracer::utils::coro::CoroTask<dstd::Result<bool>> parallel_dispatcher(
     std::uint64_t recorded_end = member_c_start;
 
     std::uint64_t total_chunks_received = 0;
+    // The record that holds the end of an open line.
+    std::uint64_t open_line_member = 0;
+    bool has_dropped_tail = false;
 
     auto process_msg = [&](ParallelInflateMsg& msg)
         -> dftracer::utils::coro::CoroTask<dstd::Result<void>> {
@@ -1339,6 +1342,7 @@ static dftracer::utils::coro::CoroTask<dstd::Result<bool>> parallel_dispatcher(
         const std::size_t data_size = static_cast<std::size_t>(msg.data_size);
         ++total_chunks_received;
         if (msg.drop_tail > 0) {
+            has_dropped_tail = true;
             // The partial line is first in the text no record holds yet.
             std::uint64_t left = msg.drop_tail;
             const std::uint64_t pending =
@@ -1370,8 +1374,10 @@ static dftracer::utils::coro::CoroTask<dstd::Result<bool>> parallel_dispatcher(
         }
 
         // An empty member leaves the line before it as it is.
-        if (msg.member_ended && global_uc > member_text_start)
+        if (msg.member_ended && global_uc > member_text_start) {
             has_open_line = msg.has_open_line;
+            open_line_member = member_idx;
+        }
         if (msg.member_ended || msg.restart) {
             GzipRecordKind kind = piece_kind;
             if (msg.restart && kind == GzipRecordKind::Member)
@@ -1553,7 +1559,15 @@ static dftracer::utils::coro::CoroTask<dstd::Result<bool>> parallel_dispatcher(
     }
 
     if (has_visitors) {
+        // Visitors take whole lines, so the last one of a file gets the newline
+        // that it lacks. After a cut they hold text that the records do not.
+        const bool closes_line =
+            has_open_line && !has_dropped_tail && !plan->extend_last;
         for (auto& v : visitors) {
+            if (closes_line) {
+                auto seen = co_await v.get().on_chunk("\n", open_line_member);
+                if (!seen) co_return seen.error();
+            }
             auto flushed = co_await v.get().flush();
             if (!flushed) co_return flushed.error();
         }

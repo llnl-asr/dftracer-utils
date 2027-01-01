@@ -171,7 +171,8 @@ void shut_down_at_first_use(Probe point) noexcept {
     dstd::shutdown();
 }
 
-#ifndef DFTRACER_UTILS_TSAN_ENABLED
+#if !defined(DFTRACER_UTILS_TSAN_ENABLED) && \
+    !defined(DFTRACER_UTILS_MEMORY_ASAN)
 std::atomic<bool> g_fork_waits{false};
 
 // The first use goes on once the other thread's fork waits for it.
@@ -241,7 +242,10 @@ TEST_SUITE("ProcessTimers") {
         CHECK(code == Ok);
     }
 
-#ifndef DFTRACER_UTILS_TSAN_ENABLED
+// The fork meets a thread start, and a lock of ASan that the start holds stays
+// held in the child.
+#if !defined(DFTRACER_UTILS_TSAN_ENABLED) && \
+    !defined(DFTRACER_UTILS_MEMORY_ASAN)
     TEST_CASE("a fork beside the first use leaves the child its own timers") {
         const int code = in_child([]() -> int {
             coro::TimerService::set_probe(hold_first_use);

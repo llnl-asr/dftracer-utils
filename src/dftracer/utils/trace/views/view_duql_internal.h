@@ -227,6 +227,10 @@ dataframe::TypeId observed_type(dstd::StringView type);
 // One null row of `type`.
 dataframe::Series null_cell(const dataframe::DataType& type);
 
+// Whether nothing tells the type of `c`: a step that has no value to go by
+// gives nulls with that mark, or of Bool, which no scan reads.
+bool is_guess(const dataframe::Series& c);
+
 inline constexpr const char* HIT_COLUMN = "[duql]hit";
 
 // `resolved.` columns are gone; an arrow into a row set of the source reads
@@ -447,9 +451,10 @@ struct Joined {
 bool sets_columns(const duql::PipelineStage& stage);
 
 // `p` as a View over its input: its build step, when it reads lookups, then
-// its scan filter and projection, then its stages. The `main` plan owns the
-// sides. `in_union`: what the later stages read, when `p` is the other side of
-// a union; there a bare name reads the arg column that these rows show.
+// its scan filter and projection, then its stages. The `main` plan, with the
+// other sides of its unions, owns the sides. `in_union`: what the later stages
+// read, when `p` is the other side of a union; there a bare name reads the arg
+// column that these rows show.
 dstd::Result<Built> build(const Ctx& ctx, const duql::Pipeline& p,
                           dstd::Vector<dstd::String>& lines, bool main = false,
                           bool ordered = false,
@@ -490,6 +495,9 @@ class Applier {
     // The scan applied a select, so its columns are fixed.
     void selected_at_scan() { scan_selected_ = true; }
 
+    // The stages are those of the other side of a union.
+    void set_in_union() { in_union_ = true; }
+
     // The last error a catalog or column read met, else the error of the View
     // the stages built.
     Status status() const;
@@ -502,6 +510,7 @@ class Applier {
     // which owns the sides.
     dstd::Vector<std::size_t> collected_;
     bool main_;
+    bool in_union_ = false;
     View v_;
     // The source that view_schema() read last.
     dstd::SharedPtr<const dataframe::Source> columns_source_;

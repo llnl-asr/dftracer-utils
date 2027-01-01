@@ -85,6 +85,7 @@ set(TRACE_TEST_SOURCES
     index/extensions/test_catalog_fold.cpp
     index/extensions/test_extension_registry.cpp
     views/test_raw_gzip_fuse.cpp
+    views/test_recorded_queries.cpp
     views/test_restart_scan.cpp
     views/test_event_source.cpp
     views/test_sharded_view.cpp
@@ -175,7 +176,7 @@ foreach(test_file ${TRACE_TEST_SOURCES})
                        WORKING_DIRECTORY "${test_working_directory}")
   # Hundreds of queries over several traces, which is slower still under
   # coverage.
-  if(bin_exec STREQUAL "views/test_view_duql")
+  if(bin_exec MATCHES "^views/test_(view_duql|recorded_queries)$")
     set(duql_timeout 600)
     if(DFTRACER_UTILS_COVERAGE OR DFTRACER_UTILS_ENABLE_TSAN
        OR DFTRACER_UTILS_ENABLE_ASAN)
@@ -184,6 +185,9 @@ foreach(test_file ${TRACE_TEST_SOURCES})
     set_tests_properties(trace/${bin_exec} PROPERTIES TIMEOUT ${duql_timeout})
   endif()
 endforeach()
+
+target_compile_definitions(trace_views_test_recorded_queries PRIVATE
+  DFTRACER_UTILS_RECORDED_QUERIES_PATH="${CMAKE_CURRENT_SOURCE_DIR}/views/recorded_queries.jsonl")
 
 # duql joins give the same rows on any number of workers.
 foreach(threads 1 2 8)

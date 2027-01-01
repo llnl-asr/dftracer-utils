@@ -99,6 +99,11 @@ bool is_column_call(duql::Fn fn);
 /// max of one operand, a computed array index or a list literal.
 bool is_column_term(const duql::Term& t);
 
+/// The type of `t` for each input, also one that gives no value: int, float,
+/// string, index_of, join, parse_json, keys and split. Nullopt when the
+/// arguments decide it.
+dstd::Optional<dataframe::DataType> own_type(const duql::Term& t);
+
 /// The type call_column() gives `t` over arguments of `args` types; for keys
 /// and values, the types of the object's fields. For a computed index the
 /// arguments are the array and the index, for a list literal its items; an

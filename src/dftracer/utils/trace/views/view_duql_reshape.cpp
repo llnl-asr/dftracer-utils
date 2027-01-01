@@ -219,7 +219,7 @@ Status Applier::stage(const duql::PipelineCall& c) {
 }
 
 Status Applier::stage(const duql::PipelineSink& s) {
-    if (!main_)
+    if (!main_ || in_union_)
         return refuse<"'sink {}' is only allowed in the main pipeline">(s.name);
     leave_scan("sink");
     if (auto done = finish_columns(); !done) return done;

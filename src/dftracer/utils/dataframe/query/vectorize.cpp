@@ -1021,8 +1021,11 @@ class Vectorizer {
                                                 v.e),
                         i ? K::Int : K::Float};
             }
-            case duql::Fn::String:
-                return text(arg(c, 0));
+            case duql::Fn::String: {
+                const V v = text(arg(c, 0));
+                if (v.k != K::Nul) return v;
+                return {dataframe::expr_lit_null(type_of(K::Str)), K::Str};
+            }
             case duql::Fn::Slice:
             case duql::Fn::Flatten:
             case duql::Fn::Keys:
@@ -1852,6 +1855,27 @@ bool is_column_term(const duql::Term& t) {
            std::holds_alternative<duql::TList>(t.node);
 }
 
+dstd::Optional<dataframe::DataType> own_type(const duql::Term& t) {
+    const auto* c = std::get_if<duql::TCall>(&t.node);
+    if (!c) return dstd::nullopt;
+    switch (c->fn) {
+        case duql::Fn::IndexOf:
+        case duql::Fn::Int:
+            return dataframe::scalar(TypeId::Int64);
+        case duql::Fn::Float:
+            return dataframe::scalar(TypeId::Float64);
+        case duql::Fn::Join:
+        case duql::Fn::ParseJson:
+        case duql::Fn::String:
+            return dataframe::scalar(TypeId::String);
+        case duql::Fn::Keys:
+        case duql::Fn::Split:
+            return dataframe::list_of(dataframe::scalar(TypeId::String));
+        default:
+            return dstd::nullopt;
+    }
+}
+
 namespace {
 
 // call_type() with the error in `error` (set only when it returns nullopt).
@@ -1907,7 +1931,7 @@ dstd::Optional<dataframe::DataType> call_type_of(
         }
         case duql::Fn::Keys:
             if (args.empty()) return dstd::nullopt;
-            return dataframe::list_of(dataframe::scalar(TypeId::String));
+            return own_type(t);
         case duql::Fn::Values: {
             dstd::Vector<dataframe::DataType> fields(args.begin(), args.end());
             if (args.size() == 1 && args[0].id == TypeId::Struct) {
@@ -1941,17 +1965,17 @@ dstd::Optional<dataframe::DataType> call_type_of(
         }
         case duql::Fn::ParseJson:
             if (kind_of(args[0].id) != K::Str) return dstd::nullopt;
-            return dataframe::scalar(TypeId::String);
+            return own_type(t);
         case duql::Fn::Split:
             if (kind_of(args[0].id) != K::Str || kind_of(args[1].id) != K::Str)
                 return dstd::nullopt;
-            return dataframe::list_of(dataframe::scalar(TypeId::String));
+            return own_type(t);
         case duql::Fn::IndexOf:
             if (!is_list_type(args[0]) ||
                 !scalar_kind(kind_of(args[0].fields.front().type.id)) ||
                 !scalar_kind(kind_of(args[1].id)))
                 return dstd::nullopt;
-            return dataframe::scalar(TypeId::Int64);
+            return own_type(t);
         case duql::Fn::Sort:
         case duql::Fn::Unique:
             if (!is_list_type(args[0])) return dstd::nullopt;
@@ -1971,7 +1995,7 @@ dstd::Optional<dataframe::DataType> call_type_of(
         case duql::Fn::Join:
             if (!is_list_type(args[0]) || kind_of(args[1].id) != K::Str)
                 return dstd::nullopt;
-            return dataframe::scalar(TypeId::String);
+            return own_type(t);
         default:
             return dstd::nullopt;
     }

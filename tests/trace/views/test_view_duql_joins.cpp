@@ -985,6 +985,54 @@ TEST_SUITE("View duql joins") {
                   {"'y'", "union"}));
     }
 
+    TEST_CASE("an asof key with no value keeps its type with no index") {
+        TestEnvironment env(10);
+        const dstd::Path pfw = env.dir() / "k.pfw";
+        dftu_utils_test::FileOut(pfw) << R"({"n":"a","s":"a,b","t":1})" << "\n";
+        const View v = view_of(test_view_common::gzip_pfw(pfw.str()));
+        CHECK(has(error_of([&] {
+                      return v.duql(
+                          "let s = from data | select k = index_of(split(s, "
+                          "\",\"), \"z\"), t, v = t; from data | lookup s on n "
+                          "== k asof t == t");
+                  }),
+                  {"key 'k' is string in the rows and int64 in 's'"}));
+    }
+
+    TEST_CASE("each side of a union can hold a lookup, also with no index") {
+        TestEnvironment env(10);
+        int files = 0;
+        const auto fresh = [&] {
+            const dstd::Path pfw = env.dir() / dstd::fmt<"u{}.pfw">(files++);
+            dftu_utils_test::FileOut(pfw) << R"({"x":1})" << "\n"
+                                          << R"({"x":2})" << "\n";
+            return view_of(test_view_common::gzip_pfw(pfw.str()));
+        };
+        const dstd::String one = "select x";
+        const dstd::String all =
+            "select x | lookup (from data | where x == 2 | select k = x, "
+            "w = x) on x == k into m";
+        const auto sizes = [&](dstd::StringView left, dstd::StringView right) {
+            return column_texts(
+                flat_frame(fresh().duql(
+                    dstd::fmt<"{} | union (from data | {}) | derive n = len(m) "
+                              "| select x, n">(left, right))),
+                "n");
+        };
+        CHECK(sizes(all, one) ==
+              dstd::Vector<dstd::String>{"0", "1", "null", "null"});
+        CHECK(sizes(one, all) ==
+              dstd::Vector<dstd::String>{"null", "null", "0", "1"});
+        CHECK(sizes(all, all) ==
+              dstd::Vector<dstd::String>{"0", "1", "0", "1"});
+        CHECK(has(error_of([&] {
+                      return fresh().duql(
+                          "select x | union (from data | select x | "
+                          "sink trace \"out.pfw\")");
+                  }),
+                  {"sink", "main pipeline"}));
+    }
+
     TEST_CASE("caps fail loudly, only when the query runs") {
         TestEnvironment env(10);
         dstd::Vector<dstd::String> lines;

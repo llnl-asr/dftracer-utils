@@ -2916,6 +2916,110 @@ TEST_SUITE("View duql array indexes and lists") {
                 .find("call [duql]c_") != dstd::String::npos);
     }
 
+    TEST_CASE("a call that finds nothing keeps its type") {
+        TestEnvironment env(10);
+        const View v =
+            view_of_lines(env, {event(0, R"("x":1,"s":"a")", 1),
+                                event(1, R"("x":null,"s":null)", 1)});
+        for (const char* last : {"", "where args.x is null | "}) {
+            INFO(last);
+            const dataframe::DataFrame f = frame(v.duql(
+                dstd::String(last) +
+                R"(select a = index_of([args.x], 5), b = index_of(name, 5),)"
+                R"( c = join(split(args.s, "a"), "-"), d = parse_json(args.x))"));
+            REQUIRE(f.columns.size() == 4);
+            for (std::size_t i = 0; i < 4; ++i) {
+                CAPTURE(i);
+                CHECK(f.columns[i].type() == (i < 2
+                                                  ? dataframe::TypeId::Int64
+                                                  : dataframe::TypeId::String));
+                CHECK(f.columns[i].is_null(f.num_rows() - 1));
+            }
+        }
+    }
+
+    TEST_CASE("a call of one type refuses another type beside it") {
+        TestEnvironment env(10);
+        const View none = view_of_lines(
+            env, {event(0, R"("x":1)", 1), event(1, R"("x":null)", 1)});
+        const View lists = view_of_lines(
+            env, {event(0, R"("x":[1])", 1), event(1, R"("x":[2])", 1)});
+        const dstd::Pair<const char*, const char*> refused[] = {
+            {"index_of(args.x, 5) ?? \"a\"", "different types"},
+            {"[index_of(args.x, 5), \"a\"]", "one type"},
+            {"join(args.x, \"-\") ?? 1", "different types"},
+            {"string(parse_json(args.x))", "a json value"}};
+        for (const View* v : {&none, &lists})
+            for (const auto& [call, why] : refused) {
+                CAPTURE(call);
+                const dstd::String what = failure_of([&] {
+                    return v->duql(dstd::String("select a = ") + call);
+                });
+                CAPTURE(what);
+                CHECK(what.find(why) != dstd::String::npos);
+            }
+        const dataframe::DataFrame f = frame(
+            none.duql("select a = split(args.x, \",\"), b = len(split(args.x,"
+                      " \",\")), c = index_of(args.x, 5) ?? 0"));
+        CHECK(f.columns[0].type() == dataframe::TypeId::List);
+        CHECK(f.columns[1].type() == dataframe::TypeId::Int64);
+        CHECK(bnum(f, 1, "c") == 0);
+    }
+
+    TEST_CASE("an index past the end keeps the type of the items") {
+        TestEnvironment env(10);
+        const auto check = [&](dstd::StringView file, dstd::StringView picks) {
+            const dstd::Path pfw = env.dir() / file;
+            dftu_utils_test::FileOut(pfw) << R"({"i":9,"s":"a,b"})" << "\n";
+            const dstd::Path gz = test_view_common::gzip_pfw(pfw.str());
+            const View v = view_of(gz).duql(
+                dstd::fmt<"derive l = split(\"a\", \",\"), m = split(s, \",\") "
+                          "| select {}">(picks));
+            const bool is_indexed = dftu_utils_test::ok(
+                dstd::fs::exists(trace::internal::determine_index_path(gz)));
+            const dataframe::DataFrame f = frame(v);
+            for (const auto& c : f.columns)
+                CHECK(c.type() == dataframe::TypeId::String);
+            return is_indexed;
+        };
+        CHECK(!check("a.pfw", "a = l[i], b = m[i]"));
+        CHECK(check("b.pfw", "a = min(slice(l, i))"));
+    }
+
+    TEST_CASE("a call of one type keeps it in the next step with no index") {
+        TestEnvironment env(10);
+        int files = 0;
+        for (
+            const char* q :
+            {R"(derive l = split(x, ",") | select y = l[0] ?? 1)",
+             R"(select k = keys(x) | select y = first(k) ?? 1)",
+             R"(select k = string(n) | union (from data | select k = 1))",
+             R"(select k = int(n) | union (from data | select k = "a"))",
+             R"(select k = index_of(x, 5) | union (from data | select k = "a"))",
+             R"(select k = join(x, "-") | union (from data | select k = 1))"}) {
+            CAPTURE(q);
+            const dstd::Path pfw = env.dir() / dstd::fmt<"o{}.pfw">(files++);
+            dftu_utils_test::FileOut(pfw) << R"({"x":1,"n":null})" << "\n";
+            const View v = view_of(test_view_common::gzip_pfw(pfw.str()));
+            const dstd::String what = failure_of([&] { return v.duql(q); });
+            CAPTURE(what);
+            const bool is_refused =
+                what.find("values of different types") != dstd::String::npos ||
+                what.find("'union' gives column") != dstd::String::npos;
+            CHECK(is_refused);
+        }
+    }
+
+    TEST_CASE("string() of no value is text") {
+        TestEnvironment env(10);
+        const View v = arrays_view(env);
+        const dataframe::DataFrame f = frame(v.duql(
+            "select a = string(nosuch), b = string(null), c = int(null)"));
+        CHECK(f.columns[0].type() == dataframe::TypeId::String);
+        CHECK(f.columns[1].type() == dataframe::TypeId::String);
+        CHECK(f.columns[2].type() == dataframe::TypeId::Int64);
+    }
+
     TEST_CASE("each form in the scan filter and after it") {
         TestEnvironment env(10);
         const View v = arrays_view(env);

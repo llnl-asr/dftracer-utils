@@ -367,10 +367,15 @@ dstd::String number_text(double v);
 /// as `null`.
 dstd::String pivot_name(const TConst& c);
 
-/// Calls `fn` with `t` and every term under it.
+/// Calls `fn` with `t` and every term under it. An `fn` that returns false
+/// skips the terms under the one it got.
 template <class F>
 void for_each_term(const Term& t, F&& fn) {
-    fn(t);
+    if constexpr (std::is_same_v<std::invoke_result_t<F&, const Term&>, bool>) {
+        if (!fn(t)) return;
+    } else {
+        fn(t);
+    }
     std::visit(
         [&](const auto& n) {
             using T = std::decay_t<decltype(n)>;

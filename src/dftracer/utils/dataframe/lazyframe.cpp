@@ -10301,6 +10301,21 @@ coro::CoroTask<NoRowsResult> run_without_rows(
             frame = std::move(*typed);
             continue;
         }
+        // The values of the sides give these types, and no rows have none: the
+        // frames tell them.
+        if (const auto* concatenation = std::get_if<ConcatOp>(&op->node);
+            concatenation && mixes_types(*concatenation)) {
+            const LazyFrame& other = concatenation->other;
+            auto running = run_without_rows(PlanAccess::source_ptr(other),
+                                            PlanAccess::ops(other));
+            auto ran = co_await std::move(running);
+            if (!ran || !*ran) co_return ran;
+            const DataFrame* const both[] = {&frame, &**ran};
+            auto joined = concat(both, ConcatHow::Diagonal);
+            if (!joined) co_return joined.error();
+            frame = std::move(*joined);
+            continue;
+        }
         dstd::Vector<LazyFrame> sides;
         for (const LazyFrame* side : operands_of(*op)) {
             auto running = run_without_rows(PlanAccess::source_ptr(*side),

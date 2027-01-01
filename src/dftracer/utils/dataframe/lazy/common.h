@@ -480,6 +480,13 @@ inline std::uint64_t output_share(std::uint64_t budget) {
                            : memory::NO_SPILL_BUDGET;
 }
 
+// The least of it that a join starts with.
+inline std::uint64_t least_output_piece(std::uint64_t budget) {
+    return std::min({spill::spool_write_bytes(),
+                     std::max<std::uint64_t>(budget / 32, 1),
+                     output_share(budget)});
+}
+
 // How many rows of `bytes_per_row` bytes fit `byte_share`, between 1 and
 // `max_rows`. A row wider than the share still gets one row.
 inline std::int64_t rows_within(std::uint64_t byte_share,

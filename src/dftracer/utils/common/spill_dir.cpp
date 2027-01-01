@@ -663,6 +663,9 @@ dstd::Unexpected<dstd::Error> no_spill_dir(dstd::Span<const SpillTry> tried) {
 }  // namespace
 
 bool has_spill_disk() {
+#if DFTRACER_UTILS_TEST_PROBES
+    if (g_no_spill_disk.load(std::memory_order_relaxed)) return false;
+#endif
     const auto all = spill_dirs();
     // The first spill gives the error of the settings.
     return !all || all->is_named ||

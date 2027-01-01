@@ -46,12 +46,9 @@ class Governor final : public memory::detail::Reclaimer {
     // zero, the state is reserved but never offered, and the call returns
     // nonzero only when the grow is refused, once for each refusal. While a
     // refusal stands, each quarter of growth that still does not fit orders a
-    // spill of what can leave. A nonzero charge_limit bounds the rounded
-    // charge, including any growth ahead of the resident bytes.
-    std::uint64_t check(std::uint64_t resident, std::uint64_t spillable,
-                        std::uint64_t charge_limit = 0) noexcept {
-        if (charge_limit && memory::detail::quantize(resident) > charge_limit)
-            return resident;
+    // spill of what can leave.
+    std::uint64_t check(std::uint64_t resident,
+                        std::uint64_t spillable) noexcept {
         if (!slot_) return 0;
         offer(resident, spillable, reservation_.bytes());
         // An order that no spill followed is dropped.
@@ -62,8 +59,7 @@ class Governor final : public memory::detail::Reclaimer {
         denied_at_ = std::min(denied_at_, resident);
         // The spill for a request comes first; the next check grows.
         if (asked != 0 || resident <= reservation_.bytes()) return asked;
-        const std::uint64_t refused =
-            grow_to(resident, spillable, charge_limit);
+        const std::uint64_t refused = grow_to(resident, spillable);
         offer(resident, spillable, reservation_.bytes());
         return refused;
     }
@@ -107,10 +103,6 @@ class Governor final : public memory::detail::Reclaimer {
     }
 
     std::uint64_t reserved() const noexcept { return reservation_.bytes(); }
-    /// For a step that counts its memory against what is reserved here.
-    const memory::Reservation& reservation() const noexcept {
-        return reservation_;
-    }
     /// The Scratch pool, for state that never leaves the cursor. Null when
     /// the pool table was full.
     memory::Pool* pool() const noexcept { return pool_.get(); }
@@ -124,8 +116,8 @@ class Governor final : public memory::detail::Reclaimer {
    private:
     // Reserves all of `resident`. Returns zero, or `resident` when the caller
     // must spill.
-    std::uint64_t grow_to(std::uint64_t resident, std::uint64_t spillable,
-                          std::uint64_t charge_limit) noexcept {
+    std::uint64_t grow_to(std::uint64_t resident,
+                          std::uint64_t spillable) noexcept {
         const std::uint64_t need = resident - reservation_.bytes();
         if (denied_at_ != 0) {
             // A failed try can trim the heap, so a refused grow is tried again
@@ -150,11 +142,7 @@ class Governor final : public memory::detail::Reclaimer {
         // reserves once per quarter, not once per morsel. Only the exact need
         // below asks other holders to spill.
         if (grew_a_quarter(resident, step_denied_at_)) {
-            if ((!charge_limit ||
-                 memory::detail::quantize(resident + resident / 4) <=
-                     charge_limit) &&
-                try_grow(need + resident / 4))
-                return 0;
+            if (try_grow(need + resident / 4)) return 0;
             step_denied_at_ = resident;
         }
         // Read before and after the grow: bytes given back while it is refused,

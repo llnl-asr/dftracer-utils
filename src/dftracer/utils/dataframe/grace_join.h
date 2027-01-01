@@ -18,6 +18,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <limits>
@@ -51,8 +52,6 @@ extern std::atomic<std::uint64_t> g_grace_disk_part_count;
 /// The partitions that were split again, and the indexes made of right rows.
 extern std::atomic<std::uint64_t> g_grace_split_count;
 extern std::atomic<std::uint64_t> g_grace_index_count;
-/// Refuses the ask of this number from now on, and is 0 once it came.
-extern std::atomic<std::int64_t> g_grace_refused_ask;
 #endif
 
 /// A join whose right side does not fit the memory budget. Both sides are split
@@ -63,18 +62,21 @@ extern std::atomic<std::int64_t> g_grace_refused_ask;
 /// Call add_right() for every right morsel, add_left() for every left one,
 /// start(), then next() until it gives nothing. Not thread-safe, and not for a
 /// cross join, which has no key.
-class GraceJoin final : private Offer {
+class GraceJoin final : public Offer {
    public:
     /// Gives an @ref ErrorCode::InvalidArgument error for an uneven or empty
     /// key list and an @ref ErrorCode::NotFound error for a key column that
     /// a side lacks. `right_bytes` is the size of the right side when that is
-    /// known, else 0: the number of parts follows it.
+    /// known, else 0: the number of parts follows it. All that the join holds
+    /// asks `loop`, whose offer has to add what this one holds and must outlive
+    /// it. With none it has a loop of its own.
     static dstd::Result<dstd::UniquePtr<GraceJoin>> make(
         dstd::Vector<dstd::String> left_names,
         dstd::Vector<dstd::String> right_names,
         dstd::Vector<dstd::String> left_on, dstd::Vector<dstd::String> right_on,
         JoinHow how, dstd::String suffix, std::uint64_t budget,
-        bool nulls_equal = false, std::uint64_t right_bytes = 0);
+        bool nulls_equal = false, std::uint64_t right_bytes = 0,
+        StepLoop* loop = nullptr);
 
     /// Use @ref make; the key positions are those it resolved.
     GraceJoin(dstd::Vector<dstd::String> left_names,
@@ -83,7 +85,7 @@ class GraceJoin final : private Offer {
               dstd::Vector<dstd::String> right_on, JoinHow how,
               dstd::String suffix, std::uint64_t budget, bool nulls_equal,
               std::uint64_t right_bytes, dstd::Vector<std::size_t> left_key,
-              dstd::Vector<std::size_t> right_key);
+              dstd::Vector<std::size_t> right_key, StepLoop* loop);
 
     /// Gives an @ref ErrorCode::InvalidArgument error when the column names
     /// differ from those of the first right morsel. After an error of an add
@@ -101,8 +103,15 @@ class GraceJoin final : private Offer {
     std::uint64_t waiting_bytes() const noexcept;
     /// Writes them. After start() the first reader of a part does it.
     dstd::Result<void> write_waiting();
-    /// What counts for this join, in memory and promised.
+    /// What its loop counts, in memory and promised.
     std::uint64_t resident_bytes() const noexcept { return loop_.bytes(); }
+
+    Holder::Room held() const noexcept override;
+    bool is_settled() const noexcept override { return top_.empty(); }
+    std::uint64_t next_spill() const noexcept override {
+        return waiting_bytes();
+    }
+    dstd::Result<void> spill() override;
 
     /// `left_templates` gives one column per left name, read for its type,
     /// for the unmatched right rows of a right or outer join.
@@ -210,23 +219,12 @@ class GraceJoin final : private Offer {
 
     using Parts = dstd::Vector<dstd::UniquePtr<Part>>;
 
-    Holder::Room held() const noexcept override;
-    bool is_settled() const noexcept override { return top_.empty(); }
-    std::uint64_t next_spill() const noexcept override {
-        return waiting_bytes();
-    }
-    dstd::Result<void> spill() override;
-
     // Keeps the first error and frees all else.
     void fail(const dstd::Error& error) noexcept;
-    // StepLoop::room(), and the same that waits.
-    dstd::Result<dstd::Optional<std::uint64_t>> ask(std::uint64_t least,
-                                                    std::uint64_t want,
-                                                    dstd::StringView what,
-                                                    bool has_waited);
-    coro::CoroTask<dstd::Result<std::uint64_t>> room(std::uint64_t least,
-                                                     std::uint64_t want,
-                                                     dstd::StringView what);
+    // Its own budget, or the less that the loop has.
+    std::uint64_t bound() const noexcept {
+        return std::min(loop_.bound(), budget_);
+    }
     // What the holder gives to an operation alone, also past a tiny budget.
     std::uint64_t most_room() const noexcept;
     // What all steps hold from here on: `in_hand` bytes of rows and indexes,
@@ -281,7 +279,6 @@ class GraceJoin final : private Offer {
     coro::CoroTask<dstd::Result<bool>> next_unmatched(std::int64_t max_rows);
     coro::CoroTask<dstd::Result<bool>> next_block(std::int64_t max_rows);
     std::uint64_t probe_share() const;
-    std::uint64_t least_piece() const;
     void drop_join() noexcept;
     coro::CoroTask<dstd::Result<bool>> build(dstd::Vector<DataFrame> parts,
                                              bool can_cut);
@@ -305,8 +302,10 @@ class GraceJoin final : private Offer {
     dstd::String suffix_;
     bool nulls_equal_ = false;
     std::uint64_t right_bytes_ = 0;
+    std::uint64_t budget_;
     // All that is held asks here, so it goes last.
-    StepLoop loop_;
+    dstd::Optional<StepLoop> own_loop_;
+    StepLoop& loop_;
     std::uint64_t in_hand_ = 0;
     std::uint64_t frame_bytes_ = 0;  // of the morsel that next_frame() gave
     std::uint64_t work_ = 0;

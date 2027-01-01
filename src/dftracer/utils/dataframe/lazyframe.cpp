@@ -2987,7 +2987,7 @@ struct SpooledFrames {
 // 0 when the size is not known before the plan runs.
 std::uint64_t resident_frame_bytes(const LazyFrame& plan);
 
-class JoinCursor : public EndingCursor {
+class JoinCursor : public EndingCursor, private Offer {
    public:
     JoinCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<dstd::String> sch,
                dstd::Vector<Field> left_fields, LazyFrame other,
@@ -2997,7 +2997,8 @@ class JoinCursor : public EndingCursor {
                std::uint64_t budget, bool nulls_equal, bool suffix_extras,
                dstd::SharedPtr<const dstd::Vector<dstd::String>> left_held = {},
                RowPick pick = RowPick::Any)
-        : in_(std::move(in)),
+        : loop_("join", budget, *this, true),
+          in_(std::move(in)),
           sch_(std::move(sch)),
           left_fields_(std::move(left_fields)),
           other_(std::move(other)),
@@ -3020,9 +3021,7 @@ class JoinCursor : public EndingCursor {
           ordered_(!is_shown(pick)),
           left_in_order_(join_adds_rows(how) || pick >= RowPick::ByPlace) {}
 
-    std::uint64_t resident_bytes() const override {
-        return governor_.reserved() + (grace_ ? grace_->resident_bytes() : 0);
-    }
+    std::uint64_t resident_bytes() const override { return loop_.bytes(); }
 
    protected:
     coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
@@ -3041,12 +3040,15 @@ class JoinCursor : public EndingCursor {
         // and stops when the share is full. The next pull goes on from there.
         while (in_) {
             if (!part_) {
+                // The steps before this one can use the room.
+                if (feed_.remaining() == 0) hold_left(0, 0);
                 auto fill_task = feed_.fill(*in_, max_rows);
                 const auto fill_ok = co_await std::move(fill_task).or_fail();
                 if (!fill_ok) {
                     in_.reset();
                     break;
                 }
+                hold_left(spill::columns_bytes(feed_.current().columns), 0);
                 auto taken = feed_.try_take(gov_.rows(max_rows));
                 if (!taken) co_return taken.error();
                 Morsel part = std::move(*taken);
@@ -3058,21 +3060,24 @@ class JoinCursor : public EndingCursor {
                     for (const Series& c : part_->columns)
                         templates_.push_back(c.share());
             }
+            if (needs_piece()) {
+                auto asking = take_piece();
+                const auto asked = co_await std::move(asking);
+                if (!asked) co_return asked.error();
+            }
             const std::int64_t from = place_.left;
-            auto probed = join_->probe_some(*part_, place_, probe_share_);
-            if (!probed) co_return probed.error();
-            DataFrame out = std::move(*probed);
-            const std::int64_t through = place_.left - from;
+            auto out = probe_piece(*join_);
+            if (!out) co_return out.error();
             if (place_.left >= part_->num_rows()) part_.reset();
-            gov_.observe(std::max<std::int64_t>(through, 1), out.num_rows(),
-                         flat_frame_bytes(out));
-            if (out.num_rows() > 0) {
-                auto done = finish_morsel(std::move(out));
+            if (out->num_rows() > 0) {
+                auto done = finish_morsel(std::move(*out));
                 if (done && *done) place(**done, from);
+                hold_left(left_bytes_, 0);
                 co_return done;
             }
         }
         if (flush_.empty()) {
+            hold_left(0, 0);
             if (!keeps_unmatched_right(how_))
                 co_return MorselResult(dstd::nullopt);
             if (templates_.empty())
@@ -3083,8 +3088,13 @@ class JoinCursor : public EndingCursor {
                 if (!made) co_return made.error();
                 templates_ = std::move(*made);
             }
+            if (needs_piece()) {
+                auto asking = take_piece();
+                const auto asked = co_await std::move(asking);
+                if (!asked) co_return asked.error();
+            }
             auto rest = join_->flush_some(sch_names_, templates_, flushed_,
-                                          probe_share_);
+                                          piece_bytes());
             if (!rest) co_return rest.error();
             if (rest->num_rows() == 0) co_return MorselResult(dstd::nullopt);
             auto done = finish_morsel(std::move(*rest));
@@ -3105,7 +3115,6 @@ class JoinCursor : public EndingCursor {
         sorted_.reset();
         grace_.reset();
         pair_.reset();
-        piece_.release();
         right_reader_.reset();
         cross_right_.reset();
         block_.reset();
@@ -3113,7 +3122,9 @@ class JoinCursor : public EndingCursor {
         feed_ = MorselFeed();
         flush_ = ResultChunks();
         templates_ = dstd::Vector<Series>();
-        governor_.spilled(0);
+        is_right_on_offer_ = false;
+        right_bytes_ = 0;
+        hold_left(0, 0);
     }
 
    private:
@@ -3130,10 +3141,104 @@ class JoinCursor : public EndingCursor {
         if (join_adds_rows(how_)) out.set_place(out.place());
     }
 
-    // For what the join makes: the governor has the right side and its index.
-    // Without a budget nothing is promised.
-    const memory::Reservation* promise() const {
-        return has_cap(budget_) ? &governor_.reservation() : nullptr;
+    // The rows that the cursor has in hand, and all that a join on disk holds.
+    Holder::Room held() const noexcept override {
+        Holder::Room all = grace_ ? grace_->held() : Holder::Room{};
+        all.resident += right_bytes_ + left_bytes_;
+        if (is_right_on_offer_) all.spillable += right_bytes_;
+        all.work += work_;
+        return all;
+    }
+    bool is_settled() const noexcept override {
+        return !is_right_on_offer_ && (!grace_ || grace_->is_settled());
+    }
+    std::uint64_t next_spill() const noexcept override {
+        if (is_right_on_offer_) return right_bytes_;
+        return grace_ ? grace_->next_spill() : 0;
+    }
+    // The split of the right rows waits for room, so it is left to build().
+    dstd::Result<void> spill() override {
+        if (!is_right_on_offer_) return grace_->spill();
+        is_right_on_offer_ = false;
+        return {};
+    }
+
+    void hold_right(std::uint64_t bytes) noexcept {
+        right_bytes_ = bytes;
+        loop_.hold();
+    }
+    void hold_left(std::uint64_t bytes, std::uint64_t work) noexcept {
+        left_bytes_ = bytes;
+        work_ = work;
+        loop_.hold();
+    }
+
+    // For what the join makes. Without a budget nothing is promised.
+    const memory::Reservation* promise() noexcept {
+        return has_cap(budget_) ? &loop_.promise() : nullptr;
+    }
+
+    // Whether take_piece() goes first. Without a budget nothing is asked.
+    bool needs_piece() const noexcept { return work_ == 0 && has_cap(budget_); }
+    coro::CoroTask<dstd::Result<void>> take_piece() {
+        auto asking = loop_.take(least_output_piece(loop_.bound()),
+                                 probe_share_, "make its rows");
+        const auto got = co_await std::move(asking);
+        if (!got) co_return got.error();
+        work_ = *got;
+        co_return dstd::Result<void>{};
+    }
+    // The bytes that an output piece may have.
+    std::uint64_t piece_bytes() const noexcept {
+        return has_cap(budget_) ? work_ : probe_share_;
+    }
+    // The rows of `part_` from `place_` on, as many as fit an output piece.
+    dstd::Result<DataFrame> probe_piece(HashJoin& join) {
+        const std::int64_t from = place_.left;
+        auto out = join.probe_some(*part_, place_, piece_bytes());
+        if (out)
+            gov_.observe(std::max<std::int64_t>(place_.left - from, 1),
+                         out->num_rows(), flat_frame_bytes(*out));
+        return out;
+    }
+
+    // Room for the join of the right rows in hand, which takes `peak` bytes
+    // with them. Less will do while more of them come. When it does not fit, or
+    // another query asks for a spill, they are off offer and the caller splits
+    // them.
+    coro::CoroTask<dstd::Result<void>> take_price(std::uint64_t peak,
+                                                  bool is_last) {
+        if (peak > build_bound() && loop_.can_spill())
+            is_right_on_offer_ = false;
+        const std::uint64_t need = dstd::bits::sub_sat(peak, right_bytes_) +
+                                   least_output_piece(loop_.bound());
+        const auto price =
+            [&]() -> dstd::Result<dstd::Optional<StepLoop::Ask>> {
+            if (!is_right_on_offer_) return dstd::Optional<StepLoop::Ask>{};
+            const std::uint64_t want =
+                std::max<std::uint64_t>(dstd::bits::sub_sat(need, work_), 1);
+            const bool is_all = is_last || !loop_.pays_writes();
+            return dstd::Optional<StepLoop::Ask>(
+                {is_all ? want : 1, want, "join its right rows"});
+        };
+        const auto ask = [&](bool has_waited) -> dstd::Result<bool> {
+            DFTRACER_UTILS_TRY(const auto got, loop_.step(price, has_waited));
+            work_ += got.value_or(0);
+            return got || !is_right_on_offer_;
+        };
+        auto asking = loop_.run(ask);
+        co_return co_await std::move(asking);
+    }
+
+    // The most that the right side and its index can take. They stay through
+    // the probe, so an output piece fits beside them, and a limit of the query
+    // leaves a whole share, or even a single group on the left can never get
+    // room.
+    std::uint64_t build_bound() const noexcept {
+        const std::uint64_t bound = loop_.bound();
+        const std::uint64_t limit = run_.limit();
+        return std::min(dstd::bits::sub_sat(bound, least_output_piece(bound)),
+                        limit == 0 ? bound : limit - output_share(limit));
     }
 
     // The right plan's frames. With a right rest column they keep it, as
@@ -3156,7 +3261,7 @@ class JoinCursor : public EndingCursor {
     // right field gets the join suffix when the left can carry undeclared
     // columns (any batch may hold one of that name), else when a left plan
     // column has its name; a name that is still taken is an error.
-    MorselResult finish_morsel(DataFrame f) const {
+    MorselResult finish_morsel(DataFrame f) {
         auto done = finish(std::move(f));
         if (!done) return done.error();
         // The right side is text of the narrow type once its morsels are
@@ -3218,22 +3323,38 @@ class JoinCursor : public EndingCursor {
     }
 
     // The right side held in memory as `parts`, or of no rows when there are
-    // none.
+    // none. With a `price` they can still be split.
     coro::CoroTask<dstd::Result<void>> start_from_parts(
-        dstd::Vector<DataFrame> parts, dstd::Optional<JoinIndex> index = {}) {
+        dstd::Vector<DataFrame> parts,
+        dstd::Optional<JoinBuildPrice> price = {}) {
         if (parts.empty()) {
             auto empty = empty_right();
             if (!empty) co_return empty.error();
             parts.push_back(std::move(*empty));
         }
-        // The right side stays in memory from here on. Under a hard cap the
-        // heap already counts it, so its reservation would count it twice.
-        if (memory::explicit_hard_cap() != 0) governor_.spilled(0);
+        dstd::Optional<JoinIndex> index;
+        std::uint64_t kept_bytes = 0;
+        if (price) {
+            index = price->index();
+            kept_bytes = price->kept_bytes();
+            // It shares the first part.
+            price.reset();
+        }
         auto merged = merge_morsels(parts);
-        if (!merged) co_return merged.error();
-        parts.clear();
-        auto starting = start_in_memory(std::move(*merged), index);
-        co_return co_await std::move(starting);
+        if (merged) {
+            parts.clear();
+            auto starting = start_in_memory(std::move(*merged), index);
+            auto started = co_await std::move(starting);
+            if (!started || grace_) co_return started;
+            hold_left(0, 0);
+            hold_right(spill::columns_bytes(join_->right().columns) +
+                       kept_bytes);
+            co_return started;
+        }
+        if (!index || !merged.error().is(dstd::Condition::OutOfMemory))
+            co_return merged.error();
+        auto spilling = spill_right(std::move(parts));
+        co_return co_await std::move(spilling);
     }
 
     dstd::Result<void> start_spill(dstd::Span<const dstd::SharedString> names) {
@@ -3245,7 +3366,7 @@ class JoinCursor : public EndingCursor {
         auto made = GraceJoin::make(
             std::move(left_names), std::move(right_names), left_on_, right_on_,
             how_, suffix_, ordered_ ? share::chained_sort(budget_) : budget_,
-            nulls_equal_, resident_frame_bytes(*other_));
+            nulls_equal_, resident_frame_bytes(*other_), &loop_);
         if (!made) return made.error();
         grace_ = std::move(*made);
         return {};
@@ -3262,30 +3383,17 @@ class JoinCursor : public EndingCursor {
         }
         const auto shape = shapes.common();
         if (!shape) co_return shape.error();
-        std::uint64_t left = governor_.reserved();
+        is_right_on_offer_ = false;
+        work_ = 0;
         for (DataFrame& p : parts) {
-            // From here on the join counts them.
-            left = dstd::bits::sub_sat<std::uint64_t>(
-                left, spill::columns_bytes(p.columns));
-            governor_.spilled(left);
+            const std::uint64_t bytes = spill::columns_bytes(p.columns);
             auto adding = add_aligned(std::move(p), *shape);
             auto added = co_await std::move(adding);
             if (!added) co_return added;
+            hold_right(dstd::bits::sub_sat(right_bytes_, bytes));
         }
-        governor_.spilled(0);
+        right_bytes_ = 0;
         co_return grace_->write_waiting();
-    }
-
-    // Nothing of it is on offer.
-    void hold_spooled(const SpooledFrames& frames) {
-        spooled_bytes_ = frames.resident_bytes();
-        governor_.check(spooled_bytes_, 0);
-    }
-
-    dstd::Result<void> write_waiting() {
-        auto wrote = grace_->write_waiting();
-        if (wrote) governor_.spilled(spooled_bytes_, 0);
-        return wrote;
     }
 
     coro::CoroTask<dstd::Result<void>> add_aligned(DataFrame f,
@@ -3306,10 +3414,18 @@ class JoinCursor : public EndingCursor {
         if (!shape) co_return shape.error();
         auto reader = frames.spool.reader();
         if (!reader) co_return reader.error();
+        // The stored bytes of a morsel stay beside the columns made of them.
+        const std::uint64_t need = 2 * frames.spool.largest_bytes();
         for (const auto& run : frames.runs) {
             for (std::int64_t rows = run.second; rows > 0;) {
+                hold_right(frames.resident_bytes());
+                auto asking =
+                    loop_.take(need, need, "read its right rows from disk");
+                const auto asked = co_await std::move(asking);
+                if (!asked) co_return asked.error();
                 auto reading = (*reader)->next(max_rows);
                 auto m = co_await std::move(reading).or_fail();
+                hold_right(frames.resident_bytes() + need);
                 if (!m) dstd::fatal("join: a spooled right frame is missing");
                 rows -= m->rows;
                 DataFrame rows_read{frames.shapes.kinds[run.first].names,
@@ -3335,24 +3451,25 @@ class JoinCursor : public EndingCursor {
             auto crossing = build_cross(max_rows);
             co_return co_await std::move(crossing);
         }
-        const bool spill =
-            budget_ != memory::NO_SPILL_BUDGET && how_ != JoinHow::Cross;
-        // The build stays resident through the probe. Leave its output share
-        // free, or even a single group on the left can never get room.
-        const std::uint64_t limit = run_.limit();
-        const std::uint64_t build_limit =
-            limit == 0 ? 0 : limit - output_share(limit);
+        const bool spill = has_cap(budget_) && how_ != JoinHow::Cross;
         if (!spill && !right_rest_ && is_shown(right_pick_)) {
             auto collecting = collect_side(*other_, right_pick_, run_);
-            DataFrame right = co_await std::move(collecting).or_fail();
-            auto starting = start_in_memory(std::move(right));
+            dstd::Vector<DataFrame> parts;
+            parts.push_back(co_await std::move(collecting).or_fail());
+            auto starting = start_from_parts(std::move(parts));
             co_return co_await std::move(starting);
         }
         // A nested list needs the union of fields before the first split.
         const bool should_align =
             spill && how_ == JoinHow::Nest && can_carry_rest(*other_);
         SpooledFrames spooled;
+        spooled.spool.set_promise(&loop_.promise());
         dstd::Vector<DataFrame> parts;
+        dstd::Optional<JoinBuildPrice> price;
+        if (spill)
+            price.emplace(left_fields_, left_on_, right_on_, how_,
+                          nulls_equal_);
+        is_right_on_offer_ = spill;
         spill::BufferExtents seen;
         std::size_t bytes = 0;
         auto gen = right_frames(max_rows);
@@ -3375,23 +3492,27 @@ class JoinCursor : public EndingCursor {
             if (!spooled.runs.empty()) {
                 auto added = spooled.add(std::move(*df));
                 if (!added) co_return added;
-                hold_spooled(spooled);
+                hold_right(spooled.resident_bytes());
                 continue;
             }
-            if (spill)
-                bytes = dstd::bits::add_sat(
-                    bytes, spill::new_buffer_bytes(df->columns, seen));
+            bytes = dstd::bits::add_sat(
+                bytes, spill::new_buffer_bytes(df->columns, seen));
+            if (price) price->add(*df);
             parts.push_back(std::move(*df));
-            if (!spill || (bytes <= budget_ &&
-                           governor_.check(bytes, bytes, build_limit) == 0))
-                continue;
+            hold_right(bytes);
+            if (!price) continue;
+            auto pricing = take_price(price->peak(bytes), false);
+            const auto priced = co_await std::move(pricing);
+            if (!priced) co_return priced;
+            if (is_right_on_offer_) continue;
+            price.reset();
             if (should_align) {
                 for (DataFrame& p : parts) {
                     auto added = spooled.add(std::move(p));
                     if (!added) co_return added;
                 }
-                governor_.spilled(0);
-                hold_spooled(spooled);
+                hold_left(0, 0);
+                hold_right(spooled.resident_bytes());
             } else {
                 auto spilling = spill_right(std::move(parts));
                 auto spilled = co_await std::move(spilling);
@@ -3404,23 +3525,23 @@ class JoinCursor : public EndingCursor {
             auto splitting = split_spooled(spooled, max_rows);
             auto split = co_await std::move(splitting);
             if (!split) co_return split;
-            spooled_bytes_ = 0;
+            right_bytes_ = 0;
         }
         // No more right rows come, and the left side needs the memory.
-        if (grace_) co_return write_waiting();
-        dstd::Optional<JoinIndex> index;
-        if (spill && !parts.empty()) {
-            const auto peak =
-                join_build_peak(parts, bytes, left_fields_, left_on_, right_on_,
-                                how_, nulls_equal_, index.emplace());
-            if (peak > budget_ ||
-                governor_.check(peak, peak, build_limit) != 0) {
+        if (grace_) co_return grace_->write_waiting();
+        if (parts.empty()) price.reset();
+        if (price) {
+            auto pricing = take_price(price->peak(bytes), true);
+            const auto priced = co_await std::move(pricing);
+            if (!priced) co_return priced;
+            if (!is_right_on_offer_) {
+                price.reset();
                 auto spilling = spill_right(std::move(parts));
                 co_return co_await std::move(spilling);
             }
         }
-        governor_.settle();
-        auto starting = start_from_parts(std::move(parts), index);
+        is_right_on_offer_ = false;
+        auto starting = start_from_parts(std::move(parts), std::move(price));
         co_return co_await std::move(starting);
     }
 
@@ -3484,6 +3605,7 @@ class JoinCursor : public EndingCursor {
             bytes += flat_frame_bytes(*df);
             rows += df->num_rows();
             if (!cross_) {
+                hold_right(right_bytes_ + spill::columns_bytes(df->columns));
                 parts.push_back(std::move(*df));
                 if (bytes <= chunk_bytes) continue;
                 cross_ = true;
@@ -3492,6 +3614,7 @@ class JoinCursor : public EndingCursor {
                     std::max<std::uint64_t>(budget_ / share::SMALL, 1);
                 cross_names_ = parts.front().names;
                 cross_right_ = dstd::make_unique<spill::Spool>(chunk_bytes);
+                cross_right_->set_promise(promise());
                 for (DataFrame& p : parts) {
                     g_cross_spooled_rows.fetch_add(p.num_rows(),
                                                    std::memory_order_relaxed);
@@ -3499,12 +3622,14 @@ class JoinCursor : public EndingCursor {
                     if (!added) co_return added;
                 }
                 parts.clear();
+                hold_right(cross_right_->resident_bytes());
                 continue;
             }
             g_cross_spooled_rows.fetch_add(df->num_rows(),
                                            std::memory_order_relaxed);
             auto added = spool_right(*df);
             if (!added) co_return added;
+            hold_right(cross_right_->resident_bytes());
         }
         if (!cross_) {
             auto starting = start_from_parts(std::move(parts));
@@ -3560,6 +3685,7 @@ class JoinCursor : public EndingCursor {
         if (!merged) co_return merged.error();
         block_ = std::move(*merged);
         block_at_ = 0;
+        hold_left(spill::columns_bytes(block_->columns), 0);
         co_return true;
     }
 
@@ -3575,33 +3701,42 @@ class JoinCursor : public EndingCursor {
                     part_ = std::move(*part);
                     place_ = {};
                 }
-                const std::int64_t from = place_.left;
-                auto probed = pair_->probe_some(*part_, place_, probe_share_);
-                if (!probed) co_return probed.error();
-                DataFrame out = std::move(*probed);
-                gov_.observe(std::max<std::int64_t>(place_.left - from, 1),
-                             out.num_rows(), flat_frame_bytes(out));
+                if (needs_piece()) {
+                    auto asking = take_piece();
+                    const auto asked = co_await std::move(asking);
+                    if (!asked) co_return asked.error();
+                }
+                auto out = probe_piece(*pair_);
+                if (!out) co_return out.error();
                 if (place_.left >= part_->num_rows()) {
                     block_at_ += part_->num_rows();
                     part_.reset();
                 }
-                if (out.num_rows() > 0) co_return finish_morsel(std::move(out));
+                // The room stays for the next piece of the block, as the pieces
+                // are many.
+                if (out->num_rows() > 0)
+                    co_return finish_morsel(std::move(*out));
                 continue;
             }
             // The block is through with this chunk: the next chunk, or, past
             // the last one, the next block.
             if (block_ && right_reader_) {
+                pair_.reset();
+                hold_right(cross_right_->resident_bytes());
                 auto chunk_task = next_right_chunk(max_rows);
                 dstd::Optional<DataFrame> chunk =
                     co_await std::move(chunk_task).or_fail();
                 if (chunk) {
-                    // Most pieces then ask for nothing. Without it each asks.
-                    if (has_cap(budget_) && !piece_)
-                        if (auto room = room_beside(&piece_, probe_share_))
-                            piece_ = std::move(*room);
-                    auto pair = HashJoin::make(
-                        std::move(*chunk), left_on_, right_on_, how_, suffix_,
-                        nulls_equal_, {}, has_cap(budget_) ? &piece_ : nullptr);
+                    hold_right(right_bytes_ +
+                               spill::columns_bytes(chunk->columns));
+                    if (needs_piece()) {
+                        auto asking = take_piece();
+                        const auto asked = co_await std::move(asking);
+                        if (!asked) co_return asked.error();
+                    }
+                    auto pair = HashJoin::make(std::move(*chunk), left_on_,
+                                               right_on_, how_, suffix_,
+                                               nulls_equal_, {}, promise());
                     if (!pair) co_return pair.error();
                     pair_.emplace(std::move(*pair));
                     block_at_ = 0;
@@ -3609,6 +3744,8 @@ class JoinCursor : public EndingCursor {
                 }
             }
             pair_.reset();
+            block_.reset();
+            hold_left(0, 0);
             auto block_task = next_left_block(max_rows);
             const auto next_left_block_ok = co_await std::move(block_task);
             if (!next_left_block_ok.has_value())
@@ -3802,7 +3939,7 @@ class JoinCursor : public EndingCursor {
             }
             dstd::Vector<Series> shared;
             for (const Series& t : templates_) shared.push_back(t.share());
-            auto wrote = write_waiting();
+            auto wrote = grace_->write_waiting();
             if (!wrote) co_return wrote.error();
             grace_->start(std::move(shared));
             started_ = true;
@@ -3826,7 +3963,7 @@ class JoinCursor : public EndingCursor {
     // build keys leave out their nulls, and a left row with a null key must
     // still reach the probe.
     dstd::Result<dstd::Optional<Expr>> build_side_predicate(
-        const DataFrame& right) const {
+        const DataFrame& right) {
         if (nulls_equal_ || (how_ != JoinHow::Inner && how_ != JoinHow::Right &&
                              how_ != JoinHow::Semi))
             return dstd::Optional<Expr>(dstd::nullopt);
@@ -3845,8 +3982,8 @@ class JoinCursor : public EndingCursor {
                 right
                     .columns[static_cast<std::size_t>(r - right.names.begin())];
             // The filter is optional. Its copies and table must fit too.
-            memory::Reservation room;
-            if (has_cap(budget_) || memory::explicit_hard_cap() != 0) {
+            dstd::Optional<memory::Reservation> room;
+            if (asks_room(promise())) {
                 const auto need = dstd::bits::add_sat(
                     dstd::bits::mul_sat<std::size_t>(2,
                                                      spill::flat_bytes(keys)),
@@ -3856,10 +3993,8 @@ class JoinCursor : public EndingCursor {
                     if (need > remaining) continue;
                     remaining -= need;
                 }
-                if (memory::explicit_hard_cap() != 0) {
-                    room = memory::detail::current_pool().try_reserve(need);
-                    if (!room) continue;
-                }
+                room = room_beside(promise(), need);
+                if (!room) continue;
             }
             const Expr col =
                 expr_col(static_cast<std::int32_t>(l - sch_.begin()));
@@ -3911,6 +4046,8 @@ class JoinCursor : public EndingCursor {
         return out;
     }
 
+    // What the rest holds counts against its promise, so it goes last.
+    StepLoop loop_;
     dstd::UniquePtr<Cursor> in_;
     dstd::Vector<dstd::String> sch_;
     dstd::Vector<dstd::SharedString> sch_names_ =
@@ -3932,9 +4069,13 @@ class JoinCursor : public EndingCursor {
     std::uint64_t probe_share_;
     ExpansionGovernor gov_;
     memory::Pool& run_ = memory::detail::current_pool();
-    Governor governor_{"join"};
-    // Of the governor: what the right frames on disk still hold.
-    std::uint64_t spooled_bytes_ = 0;
+    // The rows in hand of each side, and the index of the right ones.
+    std::uint64_t right_bytes_ = 0;
+    std::uint64_t left_bytes_ = 0;
+    // The room for the index or the output piece that is made next.
+    std::uint64_t work_ = 0;
+    // Whether all right rows are in memory and can still be split.
+    bool is_right_on_offer_ = false;
     MorselFeed feed_;
     // A piece of the unmatched right rows, and where the next one starts.
     ResultChunks flush_;
@@ -3955,8 +4096,6 @@ class JoinCursor : public EndingCursor {
     std::uint64_t cross_block_bytes_ = 0;
     dstd::Optional<DataFrame> block_;
     std::int64_t block_at_ = 0;
-    // The bytes of one output piece of `pair_`.
-    memory::Reservation piece_;
     dstd::Optional<HashJoin> pair_;
     dstd::Vector<Series> templates_;
     bool started_ = false;

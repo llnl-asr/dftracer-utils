@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_DATAFRAME_INTERNAL_STEP_LOOP_H
 #define DFTRACER_UTILS_DATAFRAME_INTERNAL_STEP_LOOP_H
 
+#include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/internal/holder.h>
 #include <dftracer/utils/dstd/function.h>
@@ -11,9 +12,15 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/memory/pool.h>
 
+#include <atomic>
 #include <cstdint>
 
 namespace dftracer::utils::dataframe {
+
+#if DFTRACER_UTILS_TEST_PROBES
+/// Refuses the ask of this number from now on, and is 0 once it came.
+extern std::atomic<std::int64_t> g_refused_ask;
+#endif
 
 /// What an operation holds in memory and can write to disk for a @ref StepLoop.
 class Offer {
@@ -23,7 +30,8 @@ class Offer {
     virtual bool is_settled() const noexcept = 0;
     /// What the next @ref spill frees, and 0 when there is nothing to write.
     virtual std::uint64_t next_spill() const noexcept = 0;
-    /// Called only when next_spill() is not 0.
+    /// Called only when next_spill() is not 0. An offer whose write waits for
+    /// room takes the data off offer here, and its price then gives none.
     virtual dstd::Result<void> spill() = 0;
 
    protected:
@@ -74,6 +82,10 @@ class StepLoop {
                                                      std::uint64_t want,
                                                      dstd::StringView what,
                                                      bool has_waited);
+    /// The same for a caller that can wait. Gives what it got.
+    coro::CoroTask<dstd::Result<std::uint64_t>> take(std::uint64_t least,
+                                                     std::uint64_t want,
+                                                     dstd::StringView what);
     /// Calls `go_on(has_waited)` until that is true, and waits after each false
     /// until other queries leave room for the last step.
     coro::CoroTask<dstd::Result<void>> run(
@@ -93,6 +105,8 @@ class StepLoop {
     const memory::Reservation& promise() noexcept { return holder_.promise(); }
     /// Whether the promise covers the write of what is on offer.
     bool pays_writes() const noexcept { return !holder_.knows_no_disk(); }
+    /// Whether a spill can leave memory. The first call looks for a disk.
+    bool can_spill() noexcept { return holder_.can_spill(); }
     std::uint64_t bound() const noexcept { return holder_.bound(); }
     std::uint64_t bytes() const noexcept { return holder_.bytes(); }
     /// The bytes that a step waits for while a spill makes room.

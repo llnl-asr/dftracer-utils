@@ -10,9 +10,11 @@
 #include <dataframe/morsel_stream.h>
 #include <dataframe/refuse_steps.h>
 #include <dftracer/utils/common/spill_dir.h>
+#include <dftracer/utils/common/spill_dir_internal.h>
 #include <dftracer/utils/dataframe/exec/parts.h>
 #include <dftracer/utils/dataframe/grace_join.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
+#include <dftracer/utils/dataframe/internal/step_loop.h>
 #include <dftracer/utils/dataframe/join.h>
 #include <dftracer/utils/dataframe/kernels/dictionary.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
@@ -29,6 +31,7 @@
 #include <doctest/doctest.h>
 #include <runtime/cap_wait.h>
 #include <task_result.h>
+#include <testing_runtime.h>
 #include <testing_utilities.h>
 
 #include <algorithm>
@@ -113,12 +116,10 @@ std::size_t price(const DataFrame& right, const Series& left, JoinHow how,
                   std::int64_t part_rows) {
     const dstd::String on[] = {dstd::String("k")};
     const Field key{"k", left.data_type(), true};
-    dstd::Vector<DataFrame> parts;
+    JoinBuildPrice all({&key, 1}, on, on, how, false);
     for (std::int64_t at = 0; at < right.num_rows(); at += part_rows)
-        parts.push_back(right.slice(at, part_rows));
-    JoinIndex index;
-    return join_build_peak(parts, spill::columns_bytes(right.columns),
-                           {&key, 1}, on, on, how, false, index);
+        all.add(right.slice(at, part_rows));
+    return all.peak(spill::columns_bytes(right.columns));
 }
 
 HashJoin make_join(const DataFrame& right, JoinHow how,
@@ -635,9 +636,9 @@ TEST_CASE("the first rows of a join from disk are asked for") {
         for (int nth = 1;; ++nth) {
             CAPTURE(nth);
             const auto join = on_disk(in.left, in.right, how, 1 << 16);
-            g_grace_refused_ask = nth;
+            g_refused_ask = nth;
             auto got = all_of(*join);
-            if (g_grace_refused_ask.exchange(0) != 0) {
+            if (g_refused_ask.exchange(0) != 0) {
                 CHECK(has_rows(ok(std::move(got)), want));
                 break;
             }
@@ -791,14 +792,14 @@ TEST_CASE("a join from disk that is refused room loses no row and no file") {
                             dstd::to_strings(c.left.names),
                             dstd::to_strings(c.right.names), {"k"}, {"k"}, how,
                             "_right", budget));
-                        g_grace_refused_ask = what == Refused::Ask ? nth : 0;
+                        g_refused_ask = what == Refused::Ask ? nth : 0;
                         const RefuseNth hook(
                             what == Refused::Request ? nth : INT_MAX);
                         const auto seen = dstd::defer([&] {
                             was_refused = what == Refused::Ask
-                                              ? g_grace_refused_ask == 0
+                                              ? g_refused_ask == 0
                                               : hook.was_refused();
-                            g_grace_refused_ask = 0;
+                            g_refused_ask = 0;
                         });
                         DFTRACER_UTILS_TRY_VOID(join->add_right(c.right));
                         DFTRACER_UTILS_TRY_VOID(join->add_left(c.left));
@@ -879,4 +880,109 @@ TEST_CASE("a split makes a dictionary FLAT a piece at a time") {
         CHECK(has_rows(ok(all_of(*join)),
                        joined_rows(left, right, JoinHow::Inner)));
     }
+}
+
+TEST_CASE("a join with no disk takes the memory that it needs") {
+    constexpr std::int64_t ROWS = 1 << 17;
+    constexpr std::uint64_t BUDGET = 256 << 10;
+    // A plan starts with 3 MiB, and the index takes more than 6.
+    constexpr std::size_t LITTLE = 4 * cap_wait::MIB;
+    constexpr std::size_t ENOUGH = 64 * cap_wait::MIB;
+    common::detail::g_no_spill_disk = true;
+    const auto end =
+        dstd::defer([] { common::detail::g_no_spill_disk = false; });
+    const Spelling keys = std::move(spellings(ROWS, 4096)[0]);
+    const DataFrame left = numbered(keys.same, "l");
+    const DataFrame right = numbered(keys.right, "r");
+    const dstd::String on[] = {dstd::String("k")};
+    const std::uint64_t written = common::spill_bytes().written;
+    for (const JoinHow how : HOWS) {
+        CAPTURE(static_cast<int>(how));
+        const auto want = joined_rows(left, right, how);
+        const auto lazy = [&] {
+            return dftu_utils_test::run_here(
+                scan_of(left)
+                    .memory_budget(BUDGET)
+                    .join(scan_of(right), {"k"}, how)
+                    .collect(4096));
+        };
+        const auto eager = [&] { return left.join(right, on, how); };
+        // The result is over the budget too.
+        CHECK(has_rows({{ok(lazy())}}, want));
+        const auto check_refused = [](const dstd::Result<DataFrame>& got) {
+            REQUIRE_FALSE(got);
+            CHECK(got.error().is(dstd::Condition::OutOfMemory));
+            const dstd::StringView text = got.error().c_str();
+            CAPTURE(text);
+            CHECK(text.starts_with("join: "));
+        };
+        const auto within = [](auto join, std::size_t room) {
+            const cap_wait::CapRoom cap(room);
+            return join();
+        };
+        check_refused(within(lazy, LITTLE));
+        check_refused(within(eager, LITTLE));
+        CHECK(has_rows({{ok(within(lazy, ENOUGH))}}, want));
+        CHECK(has_rows({{ok(within(eager, ENOUGH))}}, want));
+    }
+    CHECK(common::spill_bytes().written == written);
+}
+
+TEST_CASE("a join of a plan that is refused room loses no row and no file") {
+    const dftu_utils_test::SpillDir folder;
+    constexpr std::int64_t ROWS = 1 << 12;
+    const Spelling keys = std::move(spellings(ROWS, 200)[0]);
+    const DataFrame left = numbered(keys.same, "l");
+    const DataFrame right = numbered(keys.right, "r");
+    enum class Side { InMemory, OnDisk, Crossed };
+    for (const Side side : {Side::InMemory, Side::OnDisk, Side::Crossed}) {
+        CAPTURE(static_cast<int>(side));
+        int split = 0;
+        int failed = 0;
+        for (const JoinHow how : HOWS) {
+            const bool is_cross = side == Side::Crossed;
+            if (is_cross && how != JoinHow::Inner) break;
+            CAPTURE(static_cast<int>(how));
+            const std::uint64_t whole =
+                price(right, left.columns[0], how, 1024);
+            const auto joined = [&](std::uint64_t budget) {
+                const LazyFrame in = scan_of(left).memory_budget(budget);
+                return dftu_utils_test::run_here(
+                    (is_cross ? in.slice(0, 20).join(scan_of(right), {},
+                                                     JoinHow::Cross)
+                              : in.join(scan_of(right), {"k"}, how))
+                        .collect(1024));
+            };
+            const auto want =
+                sorted_rows({{ok(joined(memory::NO_SPILL_BUDGET))}});
+            const std::uint64_t budget =
+                side == Side::InMemory ? 4 * whole : whole / 8;
+            for (int nth = 1;; nth += 1 + nth / 8) {
+                CAPTURE(nth);
+                const std::uint64_t written = common::spill_bytes().written;
+                g_refused_ask = nth;
+                auto got = joined(budget);
+                const bool was_refused = g_refused_ask.exchange(0) == 0;
+                if (got) {
+                    CHECK(has_rows({&*got, 1}, want));
+                    // It can be on disk itself.
+                    *got = {};
+                    split += was_refused && side == Side::InMemory &&
+                             common::spill_bytes().written > written;
+                } else {
+                    const dstd::StringView text = got.error().c_str();
+                    CAPTURE(text);
+                    CHECK(got.error().is(dstd::Condition::OutOfMemory));
+                    CHECK(text.starts_with("join: no memory for "));
+                    ++failed;
+                }
+                CHECK(common::spill_bytes().live == 0);
+                if (!was_refused) break;
+            }
+        }
+        CHECK(failed > 0);
+        // All right rows are on offer until the index is made.
+        if (side == Side::InMemory) CHECK(split >= 2 * std::size(HOWS));
+    }
+    CHECK(dftu_utils_test::list_dir(folder.dir.path()).empty());
 }

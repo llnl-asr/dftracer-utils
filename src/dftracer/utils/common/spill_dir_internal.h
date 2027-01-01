@@ -231,6 +231,8 @@ std::uint64_t spill_room(std::uint64_t free_at_start, std::uint64_t free_now,
 /// Stands in for the free bytes of a spill directory: -1 reads the real ones
 /// and -2 is a read that fails.
 inline std::atomic<std::int64_t> g_spill_free{-1};
+/// Acts as a system with no disk for spill files.
+inline std::atomic<bool> g_no_spill_disk{false};
 /// How often the free bytes were read.
 inline std::atomic<std::uint64_t> g_spill_free_reads{0};
 /// Answers in place of the system, by the spill directory. Null asks it.

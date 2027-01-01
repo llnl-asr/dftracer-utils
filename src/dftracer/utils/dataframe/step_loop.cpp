@@ -8,6 +8,10 @@
 
 namespace dftracer::utils::dataframe {
 
+#if DFTRACER_UTILS_TEST_PROBES
+std::atomic<std::int64_t> g_refused_ask{0};
+#endif
+
 void StepLoop::hold() noexcept {
     const Holder::Room now = offer_.held();
     work_ = now.work;
@@ -56,9 +60,16 @@ dstd::Result<Reply> StepLoop::ask_once(const Ask& ask, bool has_waited) {
 dstd::Result<dstd::Optional<std::uint64_t>> StepLoop::step(Price price,
                                                            bool has_waited) {
     using Got = dstd::Optional<std::uint64_t>;
+#if DFTRACER_UTILS_TEST_PROBES
+    const bool is_refused =
+        g_refused_ask.load() > 0 && g_refused_ask.fetch_sub(1) == 1;
+#endif
     while (true) {
-        DFTRACER_UTILS_TRY(const dstd::Optional<Ask> ask, price());
+        DFTRACER_UTILS_TRY(dstd::Optional<Ask> ask, price());
         if (!ask) return Got{};
+#if DFTRACER_UTILS_TEST_PROBES
+        if (is_refused) ask->refusal = Ask::Refusal::Always;
+#endif
         DFTRACER_UTILS_TRY(const Reply got, ask_once(*ask, has_waited));
         if (got.answer == Answer::Wait) return Got{};
         if (got.answer == Answer::Yes) return Got{got.bytes};
@@ -80,6 +91,20 @@ dstd::Result<dstd::Optional<std::uint64_t>> StepLoop::room(
     DFTRACER_UTILS_TRY(const auto got, step(price, has_waited));
     given_ += got.value_or(0);
     return got;
+}
+
+coro::CoroTask<dstd::Result<std::uint64_t>> StepLoop::take(
+    std::uint64_t least, std::uint64_t want, dstd::StringView what) {
+    std::uint64_t given = 0;
+    const auto ask = [&](bool has_waited) -> dstd::Result<bool> {
+        DFTRACER_UTILS_TRY(const auto got, room(least, want, what, has_waited));
+        given = got.value_or(0);
+        return got.has_value();
+    };
+    auto asking = run(ask);
+    const auto asked = co_await std::move(asking);
+    if (!asked) co_return asked.error();
+    co_return given;
 }
 
 coro::CoroTask<dstd::Result<void>> StepLoop::run(

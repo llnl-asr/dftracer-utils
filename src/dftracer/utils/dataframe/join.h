@@ -207,16 +207,76 @@ struct JoinIndex {
     std::size_t slots = 0;
 };
 
-/// What a join of `parts` holds at most before its first probe ends: the right
-/// rows, their index, and a second one when a declared left key needs it. With
-/// `frees_columns` the parts lose each column once it is joined.
-std::size_t join_build_peak(dstd::Span<const DataFrame> parts,
-                            std::size_t column_bytes,
-                            dstd::Span<const Field> left_fields,
-                            dstd::Span<const dstd::String> left_on,
-                            dstd::Span<const dstd::String> right_on,
-                            JoinHow how, bool nulls_equal, JoinIndex& index,
-                            bool frees_columns = false);
+/// The least and the most of one integer key of some right parts, for an index
+/// by its value.
+class JoinKeySpan {
+   public:
+    void add(const DataFrame& part, dstd::Span<const dstd::String> keys);
+    /// The index of their `rows` rows: the hash map when the keys are far apart
+    /// or none came.
+    JoinIndex index(std::size_t rows) const;
+
+   private:
+    bool is_dense_ = true;
+    TypeId type_ = TypeId::Unknown;
+    std::uint64_t least_ = ~std::uint64_t{0};
+    std::uint64_t most_ = 0;
+};
+
+/// What a join of some right parts holds at most before its first probe ends:
+/// the rows, their index, and a second one when a declared left key needs it.
+/// With `frees_columns` the parts lose each column once it is joined. What it
+/// is made of must outlive it.
+class JoinBuildPrice {
+   public:
+    JoinBuildPrice(dstd::Span<const Field> left_fields,
+                   dstd::Span<const dstd::String> left_on,
+                   dstd::Span<const dstd::String> right_on, JoinHow how,
+                   bool nulls_equal, bool frees_columns = false)
+        : left_fields_(left_fields),
+          left_on_(left_on),
+          right_on_(right_on),
+          how_(how),
+          nulls_equal_(nulls_equal),
+          frees_columns_(frees_columns) {}
+
+    void add(const DataFrame& part);
+    /// What the parts take at most, when their columns have `column_bytes`.
+    std::size_t peak(std::size_t column_bytes) const;
+    /// What stays beside the joined rows.
+    std::size_t kept_bytes() const;
+    JoinIndex index() const { return span_.index(rows_); }
+
+   private:
+    struct Merge {
+        std::size_t bytes = 0;
+        std::size_t codes = 0;
+        // Whether every part has the dictionary of the first one.
+        bool keeps_codes = false;
+    };
+    void add_merge(const DataFrame& part);
+
+    dstd::Span<const Field> left_fields_;
+    dstd::Span<const dstd::String> left_on_;
+    dstd::Span<const dstd::String> right_on_;
+    JoinHow how_;
+    bool nulls_equal_;
+    bool frees_columns_;
+    bool has_value_index_ = false;
+    bool has_typed_overlap_ = false;
+    bool has_second_index_ = false;
+    dstd::Optional<DataFrame> first_;
+    std::size_t part_count_ = 0;
+    std::size_t rows_ = 0;
+    std::size_t copies_ = 0;
+    // The views of a key that only a join of one part makes.
+    std::size_t lone_views_ = 0;
+    std::size_t views_ = 0;
+    std::size_t value_keys_ = 0;
+    std::size_t second_keys_ = 0;
+    dstd::Vector<Merge> merges_;
+    JoinKeySpan span_;
+};
 
 /// The build side of a hash join, probed by one or more left chunks. The
 /// right frame is hashed once on `right_on`; each probe() joins one left chunk

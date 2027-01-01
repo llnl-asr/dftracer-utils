@@ -11,6 +11,7 @@
 #include <dataframe/hooked_source.h>
 #include <dataframe/query_waits.h>
 #include <dftracer/utils/common/memory_config.h>
+#include <dftracer/utils/common/spill_dir.h>
 #include <dftracer/utils/coro/async_event.h>
 #include <dftracer/utils/coro/async_generator.h>
 #include <dftracer/utils/coro/executor.h>
@@ -737,6 +738,90 @@ TEST_CASE("windows that wait leave their one worker to the others") {
     const Series sums = got->columns[1].materialize();
     CHECK(sums.data<std::int64_t>()[0] == 1);
     CHECK(sums.data<std::int64_t>()[ROWS / 2] == ROWS + 1);
+}
+
+namespace {
+
+// Where the queries of a test wait until the last of them is there.
+struct Meeting {
+    explicit Meeting(int of) : missing(of) {}
+    int missing;
+    coro::AsyncEvent all{};
+    dstd::Function<void()> then;
+};
+
+// The number of rows of `plan`, whose rows are those of scan_rows(), or -1 when
+// one is wrong or came twice. It comes to `meeting` with its first rows.
+coro::CoroTask<dstd::Result<std::int64_t>> count_rows(LazyFrame plan,
+                                                      Meeting* meeting) {
+    dstd::Vector<std::uint8_t> has_come(static_cast<std::size_t>(ROWS), 0);
+    std::int64_t count = 0;
+    auto stream = plan.stream(MORSEL);
+    while (true) {
+        auto part = co_await stream.next();
+        if (!part) co_return count;
+        if (!*part) co_return part->error();
+        const DataFrame& rows = **part;
+        const Series k = rows.columns[0].materialize();
+        const Series v = rows.columns[1].materialize();
+        for (std::int64_t i = 0; i < rows.num_rows(); ++i) {
+            const std::int64_t key = k.data<std::int64_t>()[i];
+            if (key_of(v.data<std::int64_t>()[i]) != key ||
+                std::exchange(has_come[static_cast<std::size_t>(key)], 1) != 0)
+                co_return std::int64_t{-1};
+        }
+        count += rows.num_rows();
+        if (Meeting* const at = std::exchange(meeting, nullptr)) {
+            if (--at->missing == 0) {
+                at->then();
+                at->all.set();
+            }
+            auto meeting_end = at->all.wait();
+            co_await meeting_end;
+        }
+    }
+}
+
+}  // namespace
+
+TEST_CASE("two joins on disk with one worker both end when memory is short") {
+    const Times times(times_of(300));
+    const CapGuard cap(cap_with(256 * MIB));
+    // Bytes of no query, so there is nobody to stop for them.
+    Grabber grabber(memory::detail::Manager::get().root());
+    const auto joined = [] {
+        return scan_rows(nullptr)
+            .memory_budget(8 * MIB)
+            .join(scan_rows(nullptr), {"k"}, JoinHow::Inner)
+            .select({"k", "v"});
+    };
+    // Both have a part of their rows in memory then.
+    Meeting meeting(2);
+    meeting.then = [&] { grabber.start(); };
+    const std::size_t before = wait_count();
+    const std::uint64_t written = common::spill_bytes().written;
+    Runtime rt(1);
+    const auto start = dstd::steady_now();
+    auto first = rt.submit(count_rows(joined(), &meeting));
+    auto second = rt.submit(count_rows(joined(), &meeting));
+    const bool has_waited = has_begun(before);
+    // It keeps all but what the two still have.
+    grabber.stop();
+    for (auto* task : {&first, &second}) {
+        const auto got = task->get();
+        if (got) {
+            CHECK(*got == ROWS);
+        } else {
+            CAPTURE(got.error().c_str());
+            CHECK(got.error().is(dstd::Condition::OutOfMemory));
+        }
+    }
+    CHECK(dstd::steady_now() - start < MOST_WAIT);
+    CHECK(has_waited);
+    CHECK(common::spill_bytes().written > written);
+    grabber.give_back();
+    auto again = rt.submit(count_rows(joined(), nullptr));
+    CHECK(dftu_utils_test::ok(again.get()) == ROWS);
 }
 
 namespace {

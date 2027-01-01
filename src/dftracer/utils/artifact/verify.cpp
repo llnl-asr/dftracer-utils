@@ -19,6 +19,7 @@
 #include <dftracer/utils/dstd/function_ref.h>
 #include <dftracer/utils/dstd/hash/value_hash.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/memory/detail/pool_access.h>
 #include <dftracer/utils/runtime/runtime.h>
 
 #include <algorithm>
@@ -224,14 +225,23 @@ class Checker {
     }
 
    private:
+    /// The memory that the jobs can take now. What they ask for goes past a
+    /// full budget, so only the hard limit makes it less.
+    std::uint64_t free_memory() const {
+        return std::min<std::uint64_t>(
+            budget_, memory::detail::PoolAccess::free_room(
+                         memory::detail::AdmitMode::PastBudget));
+    }
+
     /// Runs @p job for each number below @p count on so many threads that jobs
-    /// of @p most bytes stay below @p budget together, and at least on one. The
-    /// first error ends it.
+    /// of @p most bytes stay below @p budget and half of @ref free_memory
+    /// together, and at least on one. The first error ends it.
     dstd::Result<void> for_each_job(
         std::size_t count, std::uint64_t most, std::uint64_t budget,
         dstd::FunctionRef<dstd::Result<void>(std::size_t)> job) {
+        const std::uint64_t room = std::min(budget, free_memory() / 2);
         const auto workers = static_cast<std::size_t>(std::clamp<std::uint64_t>(
-            budget / std::max<std::uint64_t>(most, 1), 1,
+            room / std::max<std::uint64_t>(most, 1), 1,
             std::min(threads_, std::max<std::size_t>(count, 1))));
         std::atomic<std::size_t> next{0};
         std::atomic<bool> is_ended{false};
@@ -296,12 +306,13 @@ class Checker {
     dstd::Result<void> check_tables(
         std::size_t count,
         dstd::FunctionRef<std::uint64_t(std::size_t, OpenTable&)> start) {
-        const std::uint64_t open_budget = budget_ / 4;
-        const std::uint64_t part_budget = budget_ / 2;
-        const std::uint64_t small =
-            std::min(SMALL_TABLE, part_budget / threads_);
         std::size_t next = 0;
         while (next < count) {
+            const std::uint64_t budget = free_memory();
+            const std::uint64_t open_budget = budget / 4;
+            const std::uint64_t part_budget = budget / 2;
+            const std::uint64_t small =
+                std::min(SMALL_TABLE, part_budget / threads_);
             dstd::Vector<OpenTable> open;
             std::uint64_t most = 0;
             std::uint64_t sum = 0;
@@ -332,7 +343,7 @@ class Checker {
             for (OpenTable& t : open)
                 if (t.table != nullptr && t.all_bytes > small)
                     DFTRACER_UTILS_TRY_VOID(check_rows(
-                        t, part_budget, std::min(HELD_SLICES, budget_ / 4)));
+                        t, part_budget, std::min(HELD_SLICES, budget / 4)));
         }
         return {};
     }

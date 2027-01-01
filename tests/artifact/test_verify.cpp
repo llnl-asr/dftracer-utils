@@ -1146,7 +1146,7 @@ TEST_CASE("a small budget and a stop") {
     CHECK(artifact::detail::io_counters().reads - before < 60);
 }
 
-// Last, because it starts the threads of the runtime.
+// The last two start the threads of the runtime.
 TEST_CASE("a table larger than memory is checked") {
     ScopedTestDir dir("artifact_verify_large");
     const dstd::Path path = dir.file("a.dfa");
@@ -1160,5 +1160,27 @@ TEST_CASE("a table larger than memory is checked") {
     CHECK(load(path, "t").error().is(Condition::OutOfMemory));
     // The threads of the pool can still hold what the failed load took.
     heap_base();
+    check_good(path);
+}
+
+TEST_CASE("the memory that the process holds is not free") {
+    ScopedTestDir dir("artifact_verify_held");
+    const dstd::Path path = dir.file("a.dfa");
+    const std::size_t threads =
+        std::max<std::size_t>(default_runtime().threads(), 4);
+    // A part for each thread, of 16384 rows that take almost 4 MiB.
+    constexpr std::size_t FIELDS = 30;
+    const Series numbers =
+        numbers_column(dstd::Vector<std::int64_t>(threads * 16384, 7));
+    dstd::Vector<dstd::String> names;
+    dstd::Vector<Series> fields;
+    for (std::size_t f = 0; f < FIELDS; ++f) {
+        names.push_back(dstd::fmt<"f{}">(f));
+        fields.push_back(numbers.share());
+    }
+    save(path, "t", one("c", Series::structs(names, std::move(fields))));
+    const std::size_t room = threads * (std::size_t{2} << 20);
+    const dstd::Vector<std::uint8_t> held(4 * room, 1);
+    const CapGuard small(cap_with(room));
     check_good(path);
 }

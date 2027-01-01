@@ -237,3 +237,83 @@ def test_a_scan_op_over_a_repeated_name_writes_the_last_column_at_every_batch(
         assert got[0] == "ok" and got[2] == base[2] and got[3] is not None, (how, got)
         assert got[3][0] == first, (how, got)
         assert got[3][1] == base[3][1], (how, got, base)
+
+
+def _values(frame):
+    table = frame.to_arrow()
+    return [(n, table.column(i).to_pylist()) for i, n in enumerate(table.column_names)]
+
+
+@pytest.mark.parametrize(
+    "op, want",
+    [
+        (lambda f: f.drop("c"), "xy"),
+        (lambda f: f.drop("a"), "c"),
+        (lambda f: f.set_index("c").reset_index(), "cxy"),
+        (lambda f: f.set_index("c").reset_index(drop=True), "xy"),
+        (lambda f: f.filter(like="a"), "xy"),
+        (lambda f: f.filter(regex="^a"), "xy"),
+    ],
+    ids=["drop", "drop both", "reset_index", "reset_index drop", "like", "regex"],
+)
+def test_each_column_of_a_repeated_name_stays_itself(op, want):
+    held = {"x": ("a", [1, 2]), "y": ("a", [3, 4]), "c": ("c", [5, 6])}
+    frame = DataFrame({"a": [1, 2], "b": [3, 4], "c": [5, 6]}).rename({"b": "a"})
+    assert _values(op(frame)) == [held[key] for key in want]
+
+
+def _by_place(frame):
+    """The index names, the columns and the values of each column by its place."""
+    table = frame.to_arrow()
+    values = [column.to_pylist() for column in table.columns]
+    return list(frame.index_names()), frame.columns, list(zip(table.column_names, values))
+
+
+LEVEL, DATA, OTHER = ("i", [1, 2]), ("i", [2, 1]), ("z", [3, 4])
+
+
+@pytest.mark.parametrize(
+    ("step", "index", "columns"),
+    [
+        (lambda f: f, ["i"], [LEVEL, DATA, OTHER]),
+        (lambda f: f.reset_index(drop=True), [], [DATA, OTHER]),
+        (lambda f: f.set_index("z"), ["z"], [DATA, OTHER]),
+        (lambda f: f.set_index("i"), ["i"], [DATA, OTHER]),
+        (lambda f: f.filter(items=["i"]), ["i"], [LEVEL, DATA]),
+        (lambda f: f.filter(like="i"), ["i"], [LEVEL, DATA]),
+        (lambda f: f.filter(regex="^i"), ["i"], [LEVEL, DATA]),
+        (lambda f: f.filter(like="z"), ["i"], [OTHER, LEVEL]),
+        (lambda f: f[["z", "i"]], ["i"], [LEVEL, OTHER, DATA]),
+        (lambda f: f.drop(columns=["i"]), ["i"], [LEVEL, OTHER]),
+        (lambda f: f.drop(columns=["z"]), ["i"], [LEVEL, DATA]),
+        (lambda f: f.fillna(0), ["i"], [LEVEL, DATA, OTHER]),
+        (lambda f: f.reduce("sum"), [], [("i", [3]), ("z", [7])]),
+    ],
+)
+@pytest.mark.parametrize("order", [["i", "v", "z"], ["v", "i", "z"]])
+def test_an_index_level_is_not_the_data_column_of_its_name(step, index, columns, order):
+    data = {"i": [1, 2], "v": [2, 1], "z": [3, 4]}
+    frame = DataFrame({name: data[name] for name in order}).set_index("i").rename({"v": "i"})
+    got = step(frame)
+    shown = [name for name, _ in columns[:]]
+    for name in index:
+        shown.remove(name)
+    assert _by_place(got) == (index, shown, columns)
+
+
+def test_the_data_column_of_a_level_name_is_the_one_that_shows():
+    frame = DataFrame({"i": [1, 2, 3], "v": [7, 7, 8], "z": [3, 3, 4]})
+    frame = frame.set_index("i").rename({"v": "i"})
+    assert frame["i"].to_list() == [7, 7, 8]
+    assert frame.duplicated().to_list() == [False, True, False]
+    assert frame.groupby("z").sum()["i"].to_list() == [14, 8]
+    with pytest.raises(ValueError, match="cannot insert i, already exists"):
+        frame.reset_index()
+
+
+@pytest.mark.parametrize(
+    "keywords", [{"items": ["a"]}, {"items": ["no", "a"]}, {"like": "a"}, {"regex": "^a$"}]
+)
+def test_a_filter_by_name_gives_each_column_of_the_name(keywords):
+    frame = DataFrame({"a": [1], "b": [2], "c": [3]}).rename({"b": "a"})
+    assert _by_place(frame.filter(**keywords)) == ([], ["a", "a"], [("a", [1]), ("a", [2])])

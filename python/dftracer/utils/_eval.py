@@ -41,6 +41,7 @@ from ._expr import (
     emit_ast,
 )
 from ._series import Series
+from ._series_index import refuse_repeats
 
 if TYPE_CHECKING:
     import pyarrow as pa
@@ -190,6 +191,8 @@ def _first_column(source: Source) -> dict[str, Series]:
     when the source has no column)."""
     native = source
     names = list(native)[:1] if isinstance(native, dict) else list(native.column_names)[:1]
+    if names and isinstance(native, _ext.DataFrame):
+        source = _ext.DataFrame._select_at(native, [0])  # another column can have the name
     return _import_vec_columns(names, source) if names else {}
 
 
@@ -215,6 +218,8 @@ def _import_vec_columns(names: list[str], source: Source) -> dict[str, Series]:
     if isinstance(source, dict):
         return {name: source[name] for name in names}
     if isinstance(source, _ext.DataFrame):
+        if _ext.DataFrame._names_repeat(source):
+            refuse_repeats("expression", _ext.DataFrame.keys(source), names)
         return {name: _ext.DataFrame.__getitem__(source, name) for name in names}
     # A pyarrow Table: only the named columns, each read through its stream
     # at the boundary, so their chunks are shared.

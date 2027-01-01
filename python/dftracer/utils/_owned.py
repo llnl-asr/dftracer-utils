@@ -41,6 +41,7 @@ _NODES = _ids(
 )
 _class_name = vars(type)["__name__"].__get__
 _row_values = vars(Row)["_values"].__get__
+_row_pairs = vars(Row)["_pairs"].__get__
 # Arrays of a fixed width, whose dtype is rebuilt from its string. An object
 # array (and a NumPy 2 ``StringDType`` one, which has no such string) is
 # copied by element.
@@ -101,6 +102,12 @@ def owned(label: str, value: object, plans: bool = False) -> Any:  # noqa: ANN40
             owned(label, bounds.stop, plans),
             owned(label, bounds.step, plans),
         )
+    if kind is Row and (pairs := _row_pairs(value)) is not None:
+        if type(pairs) is not list or any(
+            type(p) is not tuple or len(p) != 2 or type(p[0]) is not str for p in pairs
+        ):
+            raise _unplain(label, "a Row that does not hold pairs of a str and a value")
+        return Row.of([name for name, _ in pairs], [owned(label, v, plans) for _, v in pairs])
     if kind is dict or kind is Row:
         items = value if kind is dict else _row_values(value)
         if type(items) is not dict:

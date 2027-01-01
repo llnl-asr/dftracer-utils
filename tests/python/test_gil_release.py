@@ -51,8 +51,11 @@ def _min_times(fn, reps, rounds=10):
     reason="coverage counters are shared memory written on every loop step, so two threads contend",
 )
 def test_two_threads_run_sum_in_parallel():
-    s = dft.Series(np.arange(ROWS, dtype=np.int64))
-    expected = int(np.arange(ROWS, dtype=np.int64).sum())
+    # A sum of floats takes long beside the two switches of the GIL per call; a
+    # sum of integers does not.
+    values = np.arange(ROWS, dtype=np.float64)
+    s = dft.Series(values)
+    expected = values.sum()
     assert s.sum() == expected
     t0 = time.perf_counter()
     s.sum()

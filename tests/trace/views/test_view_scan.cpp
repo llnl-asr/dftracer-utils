@@ -7,8 +7,10 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
+#include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -17,6 +19,7 @@
 #include <dftracer/utils/fileio/gzip_line_writer.h>
 #include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/views/native_row_fold.h>
+#include <dftracer/utils/trace/views/view_scan.h>
 #include <doctest/doctest.h>
 #include <span_list.h>
 #include <task_result.h>
@@ -271,6 +274,150 @@ TEST_SUITE("View") {
         CHECK(rstats.events_matched == static_cast<std::uint64_t>(n));
         CHECK(sink.lines().size() == static_cast<std::size_t>(n));
     }
+
+#if DFTRACER_UTILS_TEST_PROBES
+    // The first member ends after some of those behind it. The second one has
+    // no event that matches the query, which its index cannot tell, and the
+    // third one gives more than one batch.
+    TEST_CASE("View - sink_trace writes the events in the order of the trace") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        constexpr std::size_t MEMBERS = 40;
+        constexpr std::size_t FIRST_EVENTS = 5000;
+        constexpr std::size_t THIRD_EVENTS = 80000;
+        dstd::Vector<std::uint8_t> bytes;
+        dstd::String all;
+        dstd::Vector<dstd::String> matching;
+        int ts = 0;
+        for (std::size_t member = 0; member < MEMBERS; ++member) {
+            const std::size_t from = all.size();
+            const std::size_t count = member == 0   ? FIRST_EVENTS
+                                      : member == 2 ? THIRD_EVENTS
+                                                    : 3;
+            for (std::size_t i = 0; i < count; ++i, ++ts) {
+                const std::size_t pid = member == 1 ? i % 2 : 1;
+                const std::size_t tid = member == 1 ? 1 - i % 2 : 1;
+                const dstd::String line = dstd::fmt<
+                    R"({"id":{},"name":"e","cat":"C","pid":{},"tid":{},)"
+                    R"("ts":{},"dur":1,"ph":"X"})"
+                    "\n">(ts, pid, tid, ts);
+                all.append(line);
+                if (member != 1) matching.push_back(line);
+            }
+            const auto text = dstd::StringView(all).substr(from);
+            append_gzip_member(bytes, text);
+            if (member == 2)
+                REQUIRE(text.size() > ViewScannerInput{}.batch_size);
+        }
+        const dstd::Path gz = env.dir() / "late.pfw.gz";
+        dftu_utils_test::ok(dstd::fs::write_file(
+            gz, dstd::StringView(reinterpret_cast<const char*>(bytes.data()),
+                                 bytes.size())));
+        const View view = View::from_file(gz, determine_index_path(gz));
+        const View some = view.duql("pid == 1 and tid == 1");
+        const auto lines = [&](std::size_t first, std::size_t count) {
+            dstd::String text;
+            for (std::size_t i = first; i < first + count; ++i)
+                text.append(matching[i]);
+            return text;
+        };
+        TraceWriteOptions opts;
+        opts.output_path = (env.dir() / "out.pfw").str();
+        opts.compress = false;
+        opts.build_index = false;
+        const auto written = [&](const View& v) {
+            dftu_utils_test::ok(v.sink_trace(opts).get());
+            return read_text(opts.output_path);
+        };
+        const auto check_order = [&](auto&& write) {
+            CHECK(write(view) == all);
+            CHECK(write(some) == lines(0, matching.size()));
+            CHECK(write(some.head(5)) == lines(0, 5));
+            CHECK(write(some.slice(FIRST_EVENTS - 10, THIRD_EVENTS)) ==
+                  lines(FIRST_EVENTS - 10, THIRD_EVENTS));
+            const View picked = some.select({"id"});
+            const auto part = [text = write(picked)](std::size_t first,
+                                                     std::size_t count) {
+                std::size_t from = 0;
+                for (; first > 0; --first) from = text.find('\n', from) + 1;
+                std::size_t to = from;
+                for (; count > 0; --count) to = text.find('\n', to) + 1;
+                return text.substr(from, to - from);
+            };
+            CHECK(write(picked.head(5)) == part(0, 5));
+            CHECK(write(picked.slice(FIRST_EVENTS - 10, THIRD_EVENTS)) ==
+                  part(FIRST_EVENTS - 10, THIRD_EVENTS));
+        };
+
+        static std::atomic<int> sealed_units;
+        static std::atomic<bool> was_late;
+        const auto reset = dstd::defer(
+            [] { trace::views::detail::g_scan_unit_probe = nullptr; });
+        SUBCASE("with a slow first unit") {
+            check_order([&](const View& v) {
+                sealed_units = 0;
+                was_late = false;
+                trace::views::detail::g_scan_unit_probe =
+                    [](const trace::views::detail::ScanUnit& unit,
+                       bool sealed) {
+                        constexpr int LATER_UNITS = 2;
+                        if (sealed) {
+                            ++sealed_units;
+                        } else if (unit.seq == 0 && !was_late) {
+                            was_late = wait_at_most_5s(
+                                [] { return sealed_units >= LATER_UNITS; });
+                        }
+                    };
+                dstd::String text = written(v);
+                CHECK(was_late);
+                return text;
+            });
+        }
+        SUBCASE("with room for one unit") {
+            const auto small = [&](const View& v) {
+                return written(v.memory_budget(1));
+            };
+            check_order(small);
+            const auto stats = dftu_utils_test::ok(
+                view.memory_budget(1).head(1).sink_trace(opts).get());
+            CHECK(stats.truncated);
+            CHECK(stats.chunks_scanned == 1);
+            CHECK(stats.events_scanned <= FIRST_EVENTS);
+        }
+        SUBCASE("an empty window has no events") {
+            for (const View& v : {view.head(0), some.slice(5, 0)}) {
+                CHECK(written(v).empty());
+                StringSink sink;
+                dftu_utils_test::ok(v.sink_json(sink).get());
+                CHECK(sink.lines().empty());
+            }
+            CHECK(written(view) == all);
+            StringSink none;
+            StringSink every;
+            (void)run(dataframe::collect_all(view.head(0).sink_json(none, LAZY),
+                                             view.sink_json(every, LAZY)));
+            CHECK(none.lines().empty());
+            CHECK(every.lines().size() == static_cast<std::size_t>(ts));
+        }
+        SUBCASE("a cancel leaves no file") {
+            trace::views::detail::g_scan_unit_probe =
+                [](const trace::views::detail::ScanUnit&, bool sealed) {
+                    if (sealed) ++sealed_units;
+                };
+            for (const int after : {1, 3, 20}) {
+                CAPTURE(after);
+                sealed_units = 0;
+                const auto got =
+                    view.cancel_when([after] { return sealed_units >= after; })
+                        .sink_trace(opts)
+                        .get();
+                CHECK(!got.has_value());
+                CHECK(!dftu_utils_test::ok(
+                    dstd::fs::exists(dstd::Path(opts.output_path))));
+            }
+        }
+    }
+#endif
 
     // A write that cannot open its output fails before any scan starts.
     TEST_CASE("View - an indexed sink_trace to an unwritable path fails") {

@@ -8,7 +8,9 @@ baseline, attach resolved names to an aggregate, or intersect two result sets.
 The join is a hash join keyed by name: ``on`` names the key column(s) both
 frames carry, or ``left_on`` / ``right_on`` name each side's keys when they
 differ. Keys compare exactly, each pair must share a type, and a null key never
-matches (SQL semantics). ``string`` and ``large_string`` count as one type here,
+matches (SQL semantics). A JSON key, such as a trace field that holds numbers
+and text, matches a text key by its text: ``x`` and the JSON string ``"x"`` are
+equal. ``string`` and ``large_string`` count as one type here,
 and so do ``binary`` and ``large_binary``.
 
 The output is the left frame's columns, then the right frame's, except a right
@@ -16,7 +18,8 @@ key that shares its left key's name (emitted once, in the type of the left key).
 Any other right column whose
 name collides with a left column gets a suffix (``_right`` by default). Matched
 rows keep the left frame's order; ``right`` / ``outer`` append the unmatched
-right rows at the end. ``semi`` / ``anti`` return the left frame's columns only,
+right rows at the end. A lazy join that goes to disk gives its rows in no set
+order, unless a later step reads rows by their place. ``semi`` / ``anti`` return the left frame's columns only,
 one row per left row with / without a match. ``cross`` pairs every left row with
 every right row and takes no keys.
 
@@ -190,6 +193,8 @@ A column name on both sides needs ``suffixes``.
    * - The wrong keyword
      - ``suffixes`` is only for a join on row labels, and ``suffix`` is only for a keyed join.
        Passing the wrong one raises ``TypeError``.
+   * - An index level with the name of a column
+     - Gets no suffix, and the result has both.
    * - A keyed join
      - Keeps its defaults, ``how="inner"`` and ``suffix="_right"``.
 

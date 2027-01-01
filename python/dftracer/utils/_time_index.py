@@ -21,14 +21,13 @@ from ._convert import _like, timedelta_nanos
 from ._enums import UNIT_NS, DType, rule_to_units, unit_letters
 from ._levels import pick_levels
 from ._series_index import (
-    column_series as _column,
-)
-from ._series_index import (
     drop_levels,
+    frame_under,
     levels_of,
     names_of,
     positions,
     public_name,
+    repeat_error,
     with_levels,
 )
 
@@ -40,13 +39,12 @@ if TYPE_CHECKING:
     from ._series import Series
 
 Frameish = Union["Series", "DataFrame"]
-_Spec = Tuple[str, Optional[str], str]
+_Spec = Tuple[str, Optional[int], str]
 LevelArg = Union[int, str, None]
 
 _EPOCH_ORDINAL = datetime.date(1970, 1, 1).toordinal()
-_BIN = "__dftu_bin__"
-_TICK = "__dftu_tick__"
-_VALUE = "__dftu_value__"
+_BIN = "bin"
+_TICK = "tick"
 _WEEKDAYS = {d: i for i, d in enumerate(("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"))}
 _MONTHS = {
     m: i
@@ -146,8 +144,8 @@ def _levels(obj: Frameish) -> tuple[list[str], list[Series]]:
 
     if isinstance(obj, Series):
         return names_of(obj), levels_of(obj)
-    names = list(obj.index_names())
-    return names, [_ext.DataFrame.__getitem__(obj, n) for n in names]
+    names = obj.index_names()
+    return names, obj.index_levels() if names else []
 
 
 def _level_of(names: list[str], level: LevelArg) -> int:
@@ -563,103 +561,113 @@ _SIMPLE = {
 _OHLC = (("open", "first"), ("high", "max"), ("low", "min"), ("close", "last"))
 
 
-def _spec(func: str, column: str | None, out: str) -> Agg:
+def _spec(func: str, column: int | None, out: str) -> Agg:
     from ._expr import Agg, Col
 
     if func == "size":
         return Agg("count", None, out)
-    return cast("Agg", getattr(Col(cast(str, column)), _SIMPLE[func])().alias(out))
+    return cast("Agg", getattr(Col(f"c{column}"), _SIMPLE[func])().alias(out))
 
 
 class TimeResampler:
     """``obj.resample(rule, ...)`` over a Timestamp index level or ``on``
-    column: the aggregations of a pandas ``Resampler``."""
+    column: the aggregations of a pandas ``Resampler``. The columns go by number, so
+    their names can repeat."""
 
-    __slots__ = ("_data", "_bins", "_name", "_label", "_is_series", "_columns")
+    __slots__ = ("_columns", "_data", "_bins", "_name", "_label", "_is_series")
 
     def __init__(
         self,
-        data: dict[str, Series],
+        columns: Sequence[tuple[str, Series]],
         bins: _Bins,
         name: str,
         label: str | None,
         is_series: bool,
     ) -> None:
-        self._data = data
+        self._columns = [name for name, _ in columns]
+        self._data = [column for _, column in columns]
         self._bins = bins
         self._name = name
         self._label = label
         self._is_series = is_series
-        self._columns = list(data)
+
+    def _places(self, name: str, missing: str) -> list[int]:
+        """The number of each column ``name``; ``KeyError`` with none."""
+        places = [i for i, c in enumerate(self._columns) if c == name]
+        if not places:
+            raise KeyError(missing.format(name))
+        return places
+
+    def _place(self, name: str, missing: str) -> int:
+        places = self._places(name, missing)
+        if len(places) > 1:
+            raise repeat_error("resample", name)
+        return places[0]
 
     def __getitem__(self, columns: str | Sequence[str]) -> TimeResampler:
-        picked = [columns] if isinstance(columns, str) else list(columns)
-        for c in picked:
-            if c not in self._data:
-                raise KeyError(f"Column not found: {c}")
+        missing = "Column not found: {}"
         single = isinstance(columns, str)
+        if isinstance(columns, str):
+            places = [self._place(columns, missing)]
+        else:
+            places = [i for c in columns for i in self._places(c, missing)]
         return TimeResampler(
-            {c: self._data[c] for c in picked},
+            [(self._columns[i], self._data[i]) for i in places],
             self._bins,
             self._name,
-            picked[0] if single else None,
+            columns if isinstance(columns, str) else None,
             single,
         )
 
-    def _frame(self, ordered: bool, bin_: str, tick: str) -> DataFrame:
-        """The rows with their bin (column ``bin_``); ``ordered`` puts them in
-        time order (a stable sort, through column ``tick``), which ``first`` and
-        ``last`` read."""
+    def _frame(self, specs: list[_Spec]) -> DataFrame:
+        """The rows of the columns that ``specs`` read, with their bin, in time
+        order (a stable sort) when a ``first`` or ``last`` reads it."""
         from ._dataframe import DataFrame
 
-        ids = self._bins.ids
-        frame = DataFrame.from_dict({**self._data, bin_: ids})
-        ticks = self._bins.ticks
-        if ordered and not ticks.is_sorted():
-            frame = frame.with_column(tick, ticks)
-        keep = ids.is_not_null() if ids.null_count else None
-        frame = frame if keep is None else frame.filter(keep)
-        return frame.sort_by(tick) if tick in frame else frame
+        ids, ticks = self._bins.ids, self._bins.ticks
+        read = dict.fromkeys(i for _, i, _ in specs if i is not None)
+        frame = DataFrame.from_dict({**{f"c{i}": self._data[i] for i in read}, _BIN: ids})
+        ordered = any(f in ("first", "last") for _, _, f in specs) and not ticks.is_sorted()
+        if ordered:
+            frame = frame.with_column(_TICK, ticks)
+        if ids.null_count:
+            frame = frame.filter(ids.is_not_null())
+        return frame.sort_by(_TICK) if ordered else frame
 
     def _run(self, specs: list[_Spec], as_series: bool = False) -> Series | DataFrame:
         """The aggregates ``(out, column, func)`` per bin, empty bins listed."""
-        from ._agg import free_names
-        from ._dataframe import DataFrame
+        from ._dataframe import DataFrame, _bound
         from ._groupby import GroupBy
 
-        bin_, tick = free_names((_BIN, _TICK), [*self._data, self._name, *(o for o, _, _ in specs)])
-        frame = self._frame(any(f in ("first", "last") for _, _, f in specs), bin_, tick)
-        plain = [_spec(f, c, o) for o, c, f in specs if f != "nunique"]
-        grouped = GroupBy(frame, [bin_])
+        frame = self._frame(specs)
+        outs = [f"o{i}" for i in range(len(specs))]
+        plain = [_spec(f, c, o) for o, (_, c, f) in zip(outs, specs) if f != "nunique"]
+        grouped = GroupBy(frame, [_BIN])
         if plain:
             counted = grouped.agg(*plain)
         else:
             sized = grouped.size()
             if not isinstance(sized, DataFrame):
                 raise TypeError("group size is not a frame")
-            counted = sized.select(bin_)
-        for out, source, func in specs:
+            counted = sized.select(_BIN)
+        for out, (_, source, func) in zip(outs, specs):
             if func == "nunique":
-                distinct = GroupBy(frame.select(bin_, cast(str, source)), [bin_]).nunique()
-                counted = counted.join(
-                    distinct.rename({cast(str, source): out}), on=bin_, how="left"
-                )
+                distinct = GroupBy(frame.select(_BIN, f"c{source}"), [_BIN]).nunique()
+                counted = counted.join(distinct.rename({f"c{source}": out}), on=_BIN, how="left")
         count = self._bins.count
         grid = DataFrame(
-            {bin_: positions(count) if count else _series().from_list([], DType.INT64)}
+            {_BIN: positions(count) if count else _series().from_list([], DType.INT64)}
         )
-        full = grid.join(counted, on=bin_, how="left")
-        for out, _, func in specs:
+        full = grid.join(counted, on=_BIN, how="left")
+        columns = [_ext.DataFrame.__getitem__(full, out) for out in outs]
+        for i, (_, _, func) in enumerate(specs):
             if func in _ZERO or func == "prod":
-                filled = _ext.DataFrame.__getitem__(full, out).fill_null(1 if func == "prod" else 0)
-                full = full.with_column(out, filled)
-        outs = [o for o, _, _ in specs]
-        out_frame = full.with_column(self._name, self._bins.labels).select(*outs, self._name)
-        out_frame = out_frame.set_index([self._name])
+                columns[i] = columns[i].fill_null(1 if func == "prod" else 0)
+        labels = [self._bins.labels]
         if as_series:
-            series = _ext.DataFrame.__getitem__(out_frame, outs[0])
-            return series.rename(self._label)
-        return out_frame
+            return with_levels(columns[0], [self._name], labels).rename(self._label)
+        data = _bound(_ext._dataframe_from_columns([o for o, _, _ in specs], columns))
+        return frame_under(data, [self._name], labels)
 
     def _simple(self, func: str) -> Series | DataFrame:
         return self._run(self._simple_specs(func), self._is_series)
@@ -711,10 +719,10 @@ class TimeResampler:
         bin; a frame gets ``<column>_open`` and so on in place of the pandas
         column levels."""
         if self._is_series:
-            return cast("DataFrame", self._run([(o, self._columns[0], f) for o, f in _OHLC]))
+            return cast("DataFrame", self._run([(o, 0, f) for o, f in _OHLC]))
         return cast(
             "DataFrame",
-            self._run([(f"{c}_{o}", c, f) for c in self._columns for o, f in _OHLC]),
+            self._run([(f"{c}_{o}", i, f) for i, c in enumerate(self._columns) for o, f in _OHLC]),
         )
 
     def agg(self, func: object = None, *args: object, **named: object) -> Series | DataFrame:
@@ -730,6 +738,7 @@ class TimeResampler:
     aggregate = agg
 
     def _agg_specs(self, func: object, named: dict[str, object]) -> list[_Spec]:
+        missing = "Column(s) ['{}'] do not exist"
         if named:
             if func is not None:
                 raise TypeError("agg takes a function or keyword aggregations, not both")
@@ -737,25 +746,24 @@ class TimeResampler:
             for out, pair in named.items():
                 if not (isinstance(pair, tuple) and len(pair) == 2):
                     raise TypeError(f"{out}: a named aggregation is (column, function)")
-                specs.append((out, str(pair[0]), _func_name(pair[1])))
+                specs.append((out, self._place(str(pair[0]), missing), _func_name(pair[1])))
             return specs
         if isinstance(func, str):
             return self._simple_specs(func)
         if isinstance(func, (list, tuple)):
             names = [_func_name(f) for f in func]
-            listed: list[_Spec] = [(f, self._columns[0], f) for f in names]
+            listed: list[_Spec] = [(f, 0, f) for f in names]
             if not self._is_series:
-                listed = [(f"{c}_{f}", c, f) for c in self._columns for f in names]
+                listed = [(f"{c}_{f}", i, f) for i, c in enumerate(self._columns) for f in names]
             return listed
         if isinstance(func, dict):
             specs = []
             for column, f in func.items():
-                if column not in self._data:
-                    raise KeyError(f"Column(s) ['{column}'] do not exist")
-                if isinstance(f, (list, tuple)):
-                    specs += [(f"{column}_{_func_name(g)}", column, _func_name(g)) for g in f]
-                else:
-                    specs.append((column, column, _func_name(f)))
+                for i in self._places(column, missing):
+                    if isinstance(f, (list, tuple)):
+                        specs += [(f"{column}_{_func_name(g)}", i, _func_name(g)) for g in f]
+                    else:
+                        specs.append((column, i, _func_name(f)))
             return specs
         raise TypeError("agg takes a function name, a list, a dict or keyword aggregations")
 
@@ -763,7 +771,7 @@ class TimeResampler:
         func = _func_name(name)
         if func == "size":
             return [("size", None, "size")]
-        listed: list[_Spec] = [(c, c, func) for c in self._columns]
+        listed: list[_Spec] = [(c, i, func) for i, c in enumerate(self._columns)]
         return listed
 
 
@@ -798,16 +806,15 @@ def resample(
     span = _origin_ns(origin, "ns")
     shift = 0 if offset is None else _timedelta_ns(offset, "offset")
     if on is not None:
-        frame = obj if not isinstance(obj, Series) else None
-        if frame is None or on not in frame.columns:
+        if isinstance(obj, Series) or on not in obj.columns:
             raise KeyError(on)
         if level is not None:
             raise ValueError("The Grouper cannot specify both a key and a level!")
-        key = _column(frame, on)
+        key = obj._read("resample", on)
         if not is_timestamp(key):
             raise _kind_error("Index")
         label_name = on
-        data = {c: _column(frame, c) for c in frame.columns if c != on}
+        data = [(c, s) for c, s in obj.items() if c != on]
     else:
         what = (
             "Only valid with DatetimeIndex, TimedeltaIndex or PeriodIndex, "
@@ -815,10 +822,7 @@ def resample(
         )
         at, key = index_level(obj, level, what)
         label_name = _levels(obj)[0][at]
-        if isinstance(obj, Series):
-            data = {_VALUE: drop_levels(obj)}
-        else:
-            data = {c: _column(obj, c) for c in obj.columns}
+        data = [("", drop_levels(obj))] if isinstance(obj, Series) else list(obj.items())
     parsed = parse_rule(rule, unit_name(key), key.timezone != "")
     aware = _origin_aware(origin)
     if parsed.calendar is None and aware is not None and aware != (key.timezone != ""):

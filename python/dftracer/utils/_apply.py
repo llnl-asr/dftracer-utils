@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import ast
 import copy
-from typing import TYPE_CHECKING, Callable, Iterator, Mapping, Sequence, cast
+from typing import TYPE_CHECKING, Callable, ItemsView, Iterator, Mapping, Sequence, ValuesView, cast
 
 from . import dftracer_utils_ext as _ext
 from ._agg import _operands
@@ -52,6 +52,7 @@ from ._expr import (
 )
 from ._series import Series
 from ._series_index import column_series as _column
+from ._series_index import refuse_repeats
 
 if TYPE_CHECKING:
     from typing_extensions import TypeGuard
@@ -425,34 +426,77 @@ class _RowTrace:
         return name in self._columns
 
 
+class _Pairs(ItemsView[str, object]):
+    """The columns and values of a :class:`Row` whose columns repeat a name."""
+
+    __slots__ = ("_row_pairs",)
+
+    def __init__(self, row: Row, pairs: Sequence[tuple[str, object]]) -> None:
+        super().__init__(row)
+        self._row_pairs = pairs
+
+    def __iter__(self) -> Iterator[tuple[str, object]]:
+        return iter(self._row_pairs)
+
+
 class Row(Mapping[str, object]):
     """One row on the Python fallback tier: a read-only mapping of column name
-    to value, with attribute access (``row.dur``) like a pandas row."""
+    to value, with attribute access (``row.dur``) like a pandas row. A repeated
+    name is a ``ValueError``; ``items``, ``values``, ``len`` and iteration give
+    every column."""
 
-    __slots__ = ("_values",)
+    # ``_pairs`` is None when no name repeats.
+    __slots__ = ("_values", "_pairs")
+    _pairs: Sequence[tuple[str, object]] | None
 
     def __init__(self, values: dict[str, object]) -> None:
         self._values = values
+        self._pairs = None
+
+    @classmethod
+    def of(cls, names: Sequence[str], cells: Sequence[object]) -> Row:
+        """The row of ``cells`` under the column ``names``, which can repeat."""
+        row = cls(dict(zip(names, cells)))
+        if len(row._values) != len(names):
+            row._pairs = list(zip(names, cells))
+        return row
 
     def __getitem__(self, name: str) -> object:
+        if self._pairs is not None:
+            refuse_repeats("row", (held for held, _ in self._pairs), [name])
         return self._values[name]
 
     def __getattr__(self, name: str) -> object:
         if name.startswith("_"):
             raise AttributeError(name)
         try:
-            return self._values[name]
+            return self[name]
         except KeyError:
             raise AttributeError(name) from None
 
     def __iter__(self) -> Iterator[str]:
-        return iter(self._values)
+        return iter(self._values if self._pairs is None else [name for name, _ in self._pairs])
 
     def __len__(self) -> int:
-        return len(self._values)
+        return len(self._values if self._pairs is None else self._pairs)
+
+    def items(self) -> ItemsView[str, object]:
+        return self._values.items() if self._pairs is None else _Pairs(self, self._pairs)
+
+    def values(self) -> ValuesView[object]:
+        if self._pairs is None:
+            return self._values.values()
+        return dict(enumerate(value for _, value in self._pairs)).values()
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, Row) and (self._pairs or other._pairs):
+            return list(self.items()) == list(other.items())
+        return super().__eq__(other)
 
     def __repr__(self) -> str:
-        return f"Row({self._values!r})"
+        if self._pairs is None:
+            return f"Row({self._values!r})"
+        return "Row({" + ", ".join(f"{name!r}: {value!r}" for name, value in self._pairs) + "})"
 
 
 def apply_rows(frame: DataFrame, func: Callable[..., object], what: str) -> Series:
@@ -471,10 +515,9 @@ def apply_rows(frame: DataFrame, func: Callable[..., object], what: str) -> Seri
     ):
         expr, reason = None, _BY_ZERO
     if expr is not None:
-        return _eval_expr(expr, source)
+        return expr.apply(frame)
 
     warn_fallback(what, func, reason)
-    lists = {name: _column(frame, name).to_list() for name in columns}
-    n = frame.height
-    values = [func(Row({name: lists[name][i] for name in columns})) for i in range(n)]
+    lists = [s.to_list() for _, s in frame.items()]
+    values = [func(Row.of(columns, [c[i] for c in lists])) for i in range(frame.height)]
     return _from_python(values)

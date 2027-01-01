@@ -407,6 +407,25 @@ TEST_CASE("the fields of a struct in any layout are read in place") {
     CHECK(joined.like().data_type() == one.data_type());
 }
 
+TEST_CASE("a flat part of text beside a part of views leaves in views") {
+    const Series flat = make_string({"a", "a text of more than twelve bytes"});
+    const Series views = make_joined_views<TypeId::String>(
+        Cells{"b", "another text of more than twelve bytes"});
+    REQUIRE(views.encoding() == Encoding::View);
+    for (const bool is_flat_first : {false, true}) {
+        CAPTURE(is_flat_first);
+        JoinedColumn joined("k");
+        joined.add(is_flat_first ? flat : views);
+        CHECK_FALSE(joined.varies());
+        joined.add(is_flat_first ? views : flat);
+        CHECK(joined.varies());
+        const Series cells = ok(joined.cells(flat));
+        CHECK(cells.encoding() == Encoding::View);
+        CHECK(cells.string_at(1) == flat.string_at(1));
+        CHECK(ok(joined.cells(views)).encoding() == Encoding::View);
+    }
+}
+
 TEST_CASE("only the rows of a view say what a column holds") {
     // Row 1 is a null with no items, row 2 a null over one, which no row shows.
     const Series list = with_nulls(

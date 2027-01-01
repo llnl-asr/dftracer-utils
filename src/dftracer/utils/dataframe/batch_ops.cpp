@@ -26,7 +26,9 @@
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/internal/string_reader.h>
 #include <dftracer/utils/dataframe/internal/temporal_arith.h>
+#include <dftracer/utils/dataframe/internal/text_writer.h>
 #include <dftracer/utils/dataframe/internal/value_ids.h>
+#include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
 #include <dftracer/utils/dataframe/internal/view_builder.h>
 #include <dftracer/utils/dataframe/internal/wrapping.h>
 #include <dftracer/utils/dataframe/join.h>  // gathered_bytes
@@ -55,6 +57,8 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/json/fmt.h>
 #include <dftracer/utils/json/json_escape.h>
+#include <dftracer/utils/json/line.h>
+#include <dftracer/utils/json/value_access.h>
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/manager.h>
@@ -232,18 +236,15 @@ Series null_column_like(const Series& like, std::int64_t n) {
         out->encoding = Encoding::Flat;
         out->length = n;
         if (n == 0) return out;
-        out->validity = new_buffer(static_cast<std::size_t>((n + 7) / 8));
-        std::memset(writable(out->validity), 0, out->validity.size());
+        out->validity = zero_buffer(static_cast<std::size_t>((n + 7) / 8));
         out->null_count = n;
         return out;
     };
     if (t == TypeId::FixedSizeBinary) {
         auto* out = new dftu_series();
         adopt_type_from(*out, h);
-        const std::size_t bytes = static_cast<std::size_t>(n) *
-                                  static_cast<std::size_t>(h.fixed_size());
-        out->data = new_buffer(bytes);
-        std::memset(writable(out->data), 0, bytes);
+        out->data = zero_buffer(static_cast<std::size_t>(n) *
+                                static_cast<std::size_t>(h.fixed_size()));
         return Series{with_null_rows(out)};
     }
     if (t == TypeId::List || t == TypeId::LargeList || t == TypeId::Map ||
@@ -256,14 +257,7 @@ Series null_column_like(const Series& like, std::int64_t n) {
         if (!child.valid()) return Series{};
         auto* out = new dftu_series();
         adopt_type_from(*out, h);
-        if (!fixed) {
-            const std::size_t bytes =
-                static_cast<std::size_t>(n + 1) * (t == TypeId::LargeList
-                                                       ? sizeof(std::int64_t)
-                                                       : sizeof(std::int32_t));
-            out->offsets = new_buffer(bytes);
-            std::memset(writable(out->offsets), 0, bytes);
-        }
+        if (!fixed) out->offsets = zero_buffer(offsets_bytes(t, n));
         out->set_child(adopt_series(child.release()));
         return Series{with_null_rows(out)};
     }
@@ -599,25 +593,47 @@ static dstd::Result<DataFrame> rename_raw(
     return out;
 }
 
-static dstd::Result<DataFrame> with_column_raw(const DataFrame& b,
-                                               dstd::StringView name,
-                                               const Series& col) {
-    const std::int64_t i = index_of(b, name);
-    const std::size_t others = b.columns.size() - (i >= 0 ? 1 : 0);
+// Whether `col` can stand as `name` beside `others` columns of `b`.
+static dstd::Result<void> check_length(const DataFrame& b,
+                                       dstd::StringView name, const Series& col,
+                                       std::size_t others) {
     if (others > 0 && col.length() != b.num_rows())
         return invalid_argument<
             "with_column: column {} has length {} but the frame has {} "
             "rows">(name, col.length(), b.num_rows());
+    return {};
+}
+
+static dstd::Result<DataFrame> with_columns_at_raw(
+    const DataFrame& b, dstd::Span<const std::int64_t> places,
+    dstd::Span<const Series> columns) {
     DataFrame out;
     out.names = b.names;
-    out.columns.reserve(b.columns.size() + 1);
+    out.columns.reserve(b.columns.size());
     for (const Series& c : b.columns) out.columns.push_back(c.share());
-    if (i >= 0) {
-        out.columns[static_cast<std::size_t>(i)] = col.share();
-    } else {
-        out.names.push_back(dstd::SharedString{name});
-        out.columns.push_back(col.share());
+    for (std::size_t k = 0; k < places.size(); ++k) {
+        if (places[k] < 0 || places[k] >= std::ssize(b.columns))
+            return invalid_argument<"with_column: no column at place {}">(
+                places[k]);
+        const auto place = static_cast<std::size_t>(places[k]);
+        auto fits =
+            check_length(b, b.names[place], columns[k], b.columns.size() - 1);
+        if (!fits) return fits.error();
+        out.columns[place] = columns[k].share();
     }
+    return out;
+}
+
+static dstd::Result<DataFrame> with_column_raw(const DataFrame& b,
+                                               dstd::StringView name,
+                                               const Series& col) {
+    const std::int64_t i = index_of(b, name);
+    if (i >= 0) return with_columns_at_raw(b, {&i, 1}, {&col, 1});
+    auto fits = check_length(b, name, col, b.columns.size());
+    if (!fits) return fits.error();
+    DataFrame out = b.share();
+    out.names.push_back(dstd::SharedString{name});
+    out.columns.push_back(col.share());
     return out;
 }
 
@@ -1092,8 +1108,19 @@ dstd::Result<Series> concat_parts(dstd::Span<const Series* const> parts,
                                   bool child,
                                   JoinLabels labels = JoinLabels::Always);
 
-dstd::Optional<DataType> concat_type(DataType a, const DataType& b) {
-    if (!is_nested(a.id) && a == b) return a;
+bool is_open_type(const DataType& t) {
+    return t.id == TypeId::Unknown ||
+           std::any_of(t.fields.begin(), t.fields.end(),
+                       [](const Field& f) { return is_open_type(f.type); });
+}
+
+namespace {
+
+// What two types meet in when one of them has no fields.
+dstd::Optional<DataType> meet_flat_types(DataType a, const DataType& b) {
+    if (a == b) return a;
+    if (a.id == TypeId::Unknown || b.id == TypeId::Unknown)
+        return a.id == TypeId::Unknown ? b : std::move(a);
     const auto unit = finer_unit(a.time_unit(), b.time_unit());
     const auto is_time = [](TypeId t) {
         return t == TypeId::Time32 || t == TypeId::Time64;
@@ -1116,19 +1143,38 @@ dstd::Optional<DataType> concat_type(DataType a, const DataType& b) {
                                  limit, std::max(digits(a), digits(b)))),
                              scale);
     }
-    if (!is_nested(a.id) || a.fixed_size() != b.fixed_size() ||
-        a.fields.size() != b.fields.size())
+    return dstd::nullopt;
+}
+
+// `is_open` when no cast makes the column one type: a member then has a type of
+// its own only when both sides have that type.
+dstd::Optional<DataType> meet_types(DataType a, const DataType& b,
+                                    bool is_open) {
+    if (!is_nested(a.id) || a.id != b.id) {
+        const bool is_same = a == b;
+        auto met = meet_flat_types(std::move(a), b);
+        if (met && is_open && !is_same) return scalar(TypeId::Unknown);
+        return met;
+    }
+    if (a.fixed_size() != b.fixed_size() || a.fields.size() != b.fields.size())
         return dstd::nullopt;
     for (std::size_t i = 0; i < a.fields.size(); ++i) {
         auto& f = a.fields[i];
         if (f.name != b.fields[i].name) return dstd::nullopt;
-        auto child = concat_type(std::move(f.type), b.fields[i].type);
+        auto child = meet_types(std::move(f.type), b.fields[i].type, is_open);
         if (!child) return dstd::nullopt;
         // Series::data_type() cannot preserve Arrow's required field flag.
         f.nullable = true;
         f.type = std::move(*child);
     }
     return a;
+}
+
+}  // namespace
+
+dstd::Optional<DataType> concat_type(DataType a, const DataType& b) {
+    const bool is_open = is_open_type(a) || is_open_type(b);
+    return meet_types(std::move(a), b, is_open);
 }
 
 namespace {
@@ -2764,6 +2810,28 @@ dstd::Result<Series> to_json_series(const Series& s) {
     return text->as_json();
 }
 
+Series to_plain_text(const Series& s) {
+    std::size_t total = 0;
+    for (std::int64_t i = 0; i < s.length(); ++i)
+        if (!s.is_null(i)) total += s.string_at(i).size();
+    // The text of a JSON string is shorter than the string.
+    TextWriter out(s.type(), static_cast<std::size_t>(s.length()), total);
+    for (std::int64_t i = 0; i < s.length(); ++i) {
+        if (!s.is_null(i)) {
+            const dstd::StringView cell = json::trim_space(s.string_at(i));
+            if (const auto size = json::detail::write_string(cell, out.next()))
+                out.wrote(*size);
+            else
+                out.append(cell);
+        }
+        out.end_row();
+    }
+    Series column = std::move(out).finish();
+    column.handle()->validity = s.handle()->validity;
+    column.handle()->null_count = s.handle()->null_count;
+    return column;
+}
+
 namespace {
 
 struct DiagonalSchema {
@@ -2833,13 +2901,15 @@ dstd::Result<DiagonalSchema> diagonal_schema(
     const dstd::Vector<std::int64_t>* rows = nullptr) {
     dstd::Vector<KindJoin> joins;
     dstd::Vector<std::size_t> clashes;
+    dstd::Vector<std::size_t> last_part;
     DiagonalSchema out;
     dstd::HashMap<dstd::SharedString, std::size_t> idx;
     const auto say = [&](const Series& col) {
         if (col.length() == 0) return rows ? Say::NoRows : Say::Values;
         return say_of(col);
     };
-    for (const DataFrame* p : parts)
+    for (std::size_t part = 0; part < parts.size(); ++part) {
+        const DataFrame* p = parts[part];
         for (std::size_t c = 0; c < p->names.size(); ++c) {
             const Series& col = p->columns[c];
             const auto [it, is_new] =
@@ -2847,11 +2917,18 @@ dstd::Result<DiagonalSchema> diagonal_schema(
             if (is_new) {
                 out.names.push_back(p->names[c]);
                 joins.emplace_back();
+                last_part.push_back(parts.size());
             }
+            if (last_part[it->second] == part && !rows)
+                return invalid_argument<
+                    "concat(diagonal): a part has more than one column '{}'; "
+                    "rename one first">(p->names[c].view());
+            last_part[it->second] = part;
             KindJoin& join = joins[it->second];
             join.add({col.type(), col.is_json()}, say(col));
             if (join.is_clash()) clashes.push_back(it->second);
         }
+    }
     for (const std::size_t at : clashes)
         if (joins[at].is_clash())
             return invalid_argument<
@@ -3443,6 +3520,10 @@ bool JoinedColumn::add(const Series& part) {
     has_untyped_ |= is_untyped;
     has_typed_values_ |= !is_untyped && has_values(part);
     has_typed_nulls_ |= !is_untyped && !has_values(part);
+    has_views_ |=
+        part.encoding() == Encoding::View && !part.handle()->view_of_plain();
+    has_flat_ |= part.is_flat() && !part.is_json() &&
+                 (type.id == TypeId::String || type.id == TypeId::Binary);
     if (has_values(part)) {
         if (valued_.id == TypeId::Unknown)
             valued_ = std::move(type);
@@ -3489,6 +3570,12 @@ dstd::Result<Series> JoinedColumn::cells(const Series& part) const {
     auto out = varies_ ? join_->cells(part) : part.share();
     if (out && is_typed())
         out->handle()->params.set_untyped(out->type(), false);
+    if (out && has_views_ && out->is_flat())
+        if (Series views = text_views(*out); views.valid()) {
+            // An Arrow stream has the layout of its first batch.
+            views.handle()->params.set_view_of_plain(views.type(), false);
+            return views;
+        }
     if (out || !out.error().is(dstd::Condition::InvalidArgument)) return out;
     return invalid_argument<
         "column '{}' cannot join its parts, cast it to one type: {}">(
@@ -3556,13 +3643,13 @@ static dstd::Result<DataFrame> concat_raw(
     if (how == ConcatHow::Vertical && first.row_index)
         for (const DataFrame*& p : aligned) {
             if (p->names == first.names ||
-                !index_same(p->index_names(), first.index_names()) ||
-                !same_beside_index<dstd::SharedString, dstd::SharedString>(
-                    p->names, first.names, first.index_names()))
+                !index_same(p->index_names(), first.index_names()))
                 continue;
-            const dstd::Vector<dstd::String> names(first.names.begin(),
-                                                   first.names.end());
-            DFTRACER_UTILS_TRY(DataFrame same, p->select(names));
+            const auto places =
+                places_beside_index<dstd::SharedString, dstd::SharedString>(
+                    p->names, first.names, first.index_names());
+            if (!places) continue;
+            DFTRACER_UTILS_TRY(DataFrame same, select_at(*p, *places));
             p = &moved.emplace_back(std::move(same));
         }
     const dstd::Result<ConcatPlan> plan = ConcatPlan::make(aligned, how);
@@ -3802,7 +3889,8 @@ static dstd::Result<dstd::Vector<std::int64_t>> unique_positions(
         for (const dstd::String& s : subset) {
             const dstd::Result<std::int64_t> k = require_index(b, s, "unique");
             if (!k) return k.error();
-            cols.push_back(&b.columns[static_cast<std::size_t>(*k)]);
+            for (auto i = static_cast<std::size_t>(*k); i < b.names.size(); ++i)
+                if (b.names[i] == s) cols.push_back(&b.columns[i]);
         }
     }
     dstd::Vector<std::int64_t> idx;
@@ -5424,6 +5512,22 @@ dstd::Result<DataFrame> select(const DataFrame& b,
     return out;
 }
 
+dstd::Result<DataFrame> select_at(const DataFrame& b,
+                                  dstd::Span<const std::int64_t> places) {
+    DataFrame out;
+    out.names.reserve(places.size());
+    out.columns.reserve(places.size());
+    for (const std::int64_t place : places) {
+        if (place < 0 || place >= std::ssize(b.columns))
+            return invalid_argument<"select: no column at place {}">(place);
+        out.names.push_back(b.names[static_cast<std::size_t>(place)]);
+        out.columns.push_back(
+            b.columns[static_cast<std::size_t>(place)].share());
+    }
+    index_keep<"select">(b, out);
+    return out;
+}
+
 dstd::Result<DataFrame> rename(const DataFrame& b,
                                dstd::Span<const dstd::String> new_names) {
     dstd::Result<DataFrame> out = rename_raw(b, new_names);
@@ -5434,6 +5538,14 @@ dstd::Result<DataFrame> rename(const DataFrame& b,
 dstd::Result<DataFrame> with_column(const DataFrame& b, dstd::StringView name,
                                     const Series& col) {
     dstd::Result<DataFrame> out = with_column_raw(b, name, col);
+    if (out) index_keep<"with_column">(b, *out);
+    return out;
+}
+
+dstd::Result<DataFrame> with_columns_at(const DataFrame& b,
+                                        dstd::Span<const std::int64_t> places,
+                                        dstd::Span<const Series> columns) {
+    dstd::Result<DataFrame> out = with_columns_at_raw(b, places, columns);
     if (out) index_keep<"with_column">(b, *out);
     return out;
 }

@@ -299,6 +299,9 @@ struct PipelinePivot {
     dstd::Vector<PipelineAgg> aggs;
 };
 
+/// The columns that the listed values of `p` give, in aggregate-major order.
+dstd::Vector<dstd::String> pivot_columns(const PipelinePivot& p);
+
 /// `unpivot fields as key, value`.
 struct PipelineUnpivot {
     dstd::Vector<dstd::String> fields;

@@ -2509,8 +2509,8 @@ TEST_SUITE("View - answers with no rows") {
             const auto tap = dstd::make_shared<dataframe::detail::Tap>();
             tap->open = [shown] {
                 dataframe::detail::TapRun run;
-                run.rows =
-                    [shown](const dataframe::DataFrame&) -> dstd::Result<void> {
+                run.rows = [shown](const dataframe::DataFrame&,
+                                   std::int64_t) -> dstd::Result<void> {
                     ++*shown;
                     return {};
                 };

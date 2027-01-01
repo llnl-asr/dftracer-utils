@@ -611,3 +611,11 @@ TEST_CASE("the C ABI filter refuses a mask that is not one flag per row") {
     CHECK(dftu_dataframe_filter(empty, mask(1).handle()) == nullptr);
     dftu_dataframe_free(empty);
 }
+
+TEST_CASE("unique by a name that two columns have compares each of them") {
+    const DataFrame twins = test_types::frame({"a", "a", "c"}, i64s({1, 1, 1}),
+                                              i64s({5, 6, 5}), i64s({7, 8, 9}));
+    const dstd::Vector<dstd::String> subset = {"a"};
+    CHECK(ok(twins.unique(subset)).num_rows() == 2);
+    CHECK(run(twins.lazy().unique(subset).collect()).num_rows() == 2);
+}

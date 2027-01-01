@@ -337,7 +337,8 @@ Materialized views
 ``.materialize(checkpoint_size, part_size)`` saves the result of a query.
 A row query saves a filtered trace, and an aggregation saves a rollup.
 A later query that matches reads the saved result and does not scan the trace again.
-A saved row view holds whole records, also after a ``.select``, so it serves each later query on the same or fewer rows.
+A saved row view holds whole records, also after a ``.select``, so it serves each later aggregation of the same or fewer rows.
+A query that gives rows reads the trace itself, because its rows come in the order of the trace.
 Unless ``.phase`` names one phase, it holds the metadata records too and serves reads with and without them.
 A view of a part of the rows, after ``.head`` or a skip, is refused with an error.
 A Dask save waits for another save of the same view, but on a file system with no file locks it cannot, so save a view from one process at a time there.

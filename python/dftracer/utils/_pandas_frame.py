@@ -47,6 +47,7 @@ from ._series_index import (
     column_series,
     default_name,
     drop_levels,
+    frame_under,
     internal_name,
     positions,
     public_name,
@@ -88,6 +89,15 @@ def is_numeric_series(s: Series) -> bool:
     return s.dtype.is_numeric or s.dtype.is_float or s.dtype == DType.BOOL
 
 
+def named_table(names: Sequence[str], columns: Sequence[Sequence[object]]) -> DataFrame:
+    """A frame of ``columns`` under ``names``, which can repeat."""
+    from ._dataframe import DataFrame
+
+    if len(set(names)) == len(names):
+        return DataFrame(dict(zip(names, columns)))
+    return DataFrame({str(i): c for i, c in enumerate(columns)})._renamed({}, names)
+
+
 def _group(frame: DataFrame, keys: Sequence[str]) -> GroupBy:
     from ._groupby import GroupBy
 
@@ -111,75 +121,100 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
     def _col(self, name: str) -> Series:
         return _ext.DataFrame.__getitem__(self, name)
 
-    def _rebuild(self, columns: dict[str, Series], keep_others: bool = True) -> DataFrame:
-        """A frame with ``columns`` replacing (or, with ``keep_others`` off,
-        being) this frame's columns, in this frame's order."""
-
-        out: DataFrame = self._frame()
-        names = self.columns if keep_others else [c for c in self.columns if c in columns]
+    def _rebuild(self, columns: dict[int, Series], keep_others: bool = True) -> DataFrame:
+        """A frame with ``columns``, by their number in :attr:`columns`, in place
+        of (or, with ``keep_others`` off, as all of) this frame's columns."""
+        frame = self._frame()
         if not keep_others:
-            out = _ext.DataFrame.select(out, *names, *_ext.DataFrame.index_names(self))
-        for name in names:
-            if name in columns:
-                out = _ext.DataFrame.with_column(out, name, columns[name])
+            frame = frame._columns_at(list(columns))
+            columns = dict(enumerate(columns.values()))
+        out = frame._replaced(columns)
         return _ext.DataFrame.share(out) if out is self else out
+
+    def _numeric(self) -> list[tuple[str, Series]]:
+        """The name and the values of each numeric column."""
+        return [(name, s) for name, s in self.items() if is_numeric_series(s)]
 
     def _map_columns(
         self, fn: Callable[[Series], Series], numeric_only: bool = True, keep_others: bool = True
     ) -> DataFrame:
         """``fn`` over each (numeric) column; other columns kept or dropped."""
-        out: dict[str, Series] = {}
-        for name in self.columns:
-            s = self._col(name)
-            if numeric_only and not is_numeric_series(s):
-                continue
-            out[name] = fn(s)
+        out = {
+            i: fn(s)
+            for i, (_, s) in enumerate(self.items())
+            if not numeric_only or is_numeric_series(s)
+        }
         return self._rebuild(out, keep_others)
 
-    def _operand(self, other: Operand, name: str) -> int | float | Series:
-        """The right-hand side for column ``name``: a scalar, a row-aligned
-        Series (positional), or the same-named column of a frame."""
+    def _filled(self, fn: Callable[[Series], Series]) -> DataFrame:
+        """``fn``, which fills or moves cells, over each column."""
+        from ._dataframe import _filled_marks
+
+        return _filled_marks(self._frame(), self._map_columns(fn, numeric_only=False))
+
+    def _partners(self, other: DataFrame) -> dict[int, Series]:
+        """The column of ``other`` that each column of this frame meets, by its
+        number here: the one at the same place when both have the same columns,
+        else the one of its name. ``ValueError`` for a name that ``other`` has more
+        than once."""
+        columns = self.columns
+        if other.columns == columns:
+            return dict(enumerate(s for _, s in other.items()))
+        out: dict[int, Series] = {}
+        for i, name in enumerate(columns):
+            at = _ext.DataFrame._data_places(other, name)
+            if len(at) > 1:
+                raise ValueError(f"the other frame has more than one column named {name!r}")
+            if at:
+                out[i] = _ext.DataFrame._data_column(other, at[0])
+        return out
+
+    def _operands(self, other: Operand) -> Mapping[int, int | float | Series]:
+        """The right-hand side for each column, by its number: a scalar, a
+        row-aligned Series (positional), or the same-named column of a frame,
+        which can lack one."""
         from ._dataframe import DataFrame
 
         if isinstance(other, DataFrame):
-            if name not in other:
-                raise KeyError(f"no column named {name!r} in the other frame")
-            return column_series(other, name)
+            return self._partners(other)
+        value: int | float | Series
         if isinstance(other, Series):
             if len(other) != len(self._frame()):
                 raise ValueError(
                     f"the Series has {len(other)} rows; the frame has {len(self._frame())}"
                 )
-            return other
-        if isinstance(other, bool) or type(other).__name__ in ("bool", "bool_"):
-            return bool(other)
-        if isinstance(other, numbers.Integral):
-            return int(other)
-        if isinstance(other, numbers.Real):
-            return float(other)
-        raise TypeError(f"expected a number, a Series or a DataFrame, not {type(other).__name__}")
+            value = other
+        elif isinstance(other, bool) or type(other).__name__ in ("bool", "bool_"):
+            value = bool(other)
+        elif isinstance(other, numbers.Integral):
+            value = int(other)
+        elif isinstance(other, numbers.Real):
+            value = float(other)
+        else:
+            raise TypeError(
+                f"expected a number, a Series or a DataFrame, not {type(other).__name__}"
+            )
+        return dict.fromkeys(range(len(self.columns)), value)
 
     def _binary(self, other: Operand, op: str, reverse: bool = False) -> DataFrame:
-        from ._dataframe import DataFrame
-
-        names = [c for c in self.columns if is_numeric_series(self._col(c))]
-        if not names and self.columns:
+        cells = {i: s for i, (_, s) in enumerate(self.items()) if is_numeric_series(s)}
+        if not cells and self.columns:
             raise TypeError(f"{op}: the frame has no numeric column")
-        if isinstance(other, DataFrame):
-            names = [c for c in names if c in other]
-        out: dict[str, Series] = {}
-        for name in names:
-            s = self._col(name)
-            rhs = self._operand(other, name)
+        operands = self._operands(other)
+        out: dict[int, Series] = {}
+        for i, s in cells.items():
+            if i not in operands:
+                continue
+            rhs = operands[i]
             if reverse:
                 if isinstance(rhs, Series):
-                    out[name] = getattr(rhs, op)(s)
+                    out[i] = getattr(rhs, op)(s)
                 else:
                     # The reflected Series op, so a scalar meets the column as in
                     # `rhs + s` (a bound check included).
-                    out[name] = getattr(s, _REFLECTED[op])(rhs)
+                    out[i] = getattr(s, _REFLECTED[op])(rhs)
             else:
-                out[name] = getattr(s, op)(rhs)
+                out[i] = getattr(s, op)(rhs)
         return self._rebuild(out, keep_others=False)
 
     # -- arithmetic (positional; join first for label alignment) ---------------
@@ -275,35 +310,33 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
 
     # -- comparisons: a Bool frame ---------------------------------------------
     def _compare(self, other: Operand, op: str) -> DataFrame:
-        from ._dataframe import DataFrame
-
-        out: dict[str, Series] = {}
-        for name in self.columns:
-            s = self._col(name)
-            if isinstance(other, DataFrame) and name not in other:
-                continue
+        operands = {} if isinstance(other, str) else self._operands(other)
+        out: dict[int, Series] = {}
+        for i, (_, s) in enumerate(self.items()):
             if isinstance(other, str):
                 # A string label matches String columns only; a numeric
                 # column is never equal to it.
                 if s.dtype in _STRING:
                     mask = s.str_eq(other)
-                    out[name] = mask if op == "eq" else mask.logical_not()
+                    out[i] = mask if op == "eq" else mask.logical_not()
                 elif op in ("eq", "ne"):
-                    out[name] = Series.from_list([op == "ne"] * len(s))
+                    out[i] = Series.from_list([op == "ne"] * len(s))
                 continue
-            rhs = self._operand(other, name)
+            if i not in operands:
+                continue
+            rhs = operands[i]
             if isinstance(rhs, Series):
                 # Column against column: numeric only (a - b <op> 0).
                 if not is_numeric_series(s) or not is_numeric_series(rhs):
                     continue
-                out[name] = getattr(s - rhs, op)(0)
+                out[i] = getattr(s - rhs, op)(0)
             elif s.dtype in _STRING:
                 if op not in ("eq", "ne"):
                     raise TypeError(f"{op}: a String column compares with == / != only")
                 mask = s.str_eq(str(rhs))
-                out[name] = mask if op == "eq" else mask.logical_not()
+                out[i] = mask if op == "eq" else mask.logical_not()
             else:
-                out[name] = getattr(s, op)(rhs)
+                out[i] = getattr(s, op)(rhs)
         return self._rebuild(out, keep_others=False)
 
     def eq(self, other: Operand) -> DataFrame:
@@ -340,11 +373,11 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
         """``fn`` over each numeric and each temporal column (``fn`` raises
         ``TypeError`` for a temporal type it does not take); a text column is
         kept as it is."""
-        out: dict[str, Series] = {}
-        for name in self.columns:
-            s = self._col(name)
-            if is_numeric_series(s) or s.dtype.is_temporal:
-                out[name] = fn(s)
+        out = {
+            i: fn(s)
+            for i, (_, s) in enumerate(self.items())
+            if is_numeric_series(s) or s.dtype.is_temporal
+        }
         return self._rebuild(out)
 
     def cumsum(self) -> DataFrame:
@@ -379,21 +412,20 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
         the kernel does not take it (pandas gives object or ZeroDivisionError
         on Bool). A text column is kept as it is, as ``diff`` and ``cumsum``
         keep it."""
-        out: dict[str, Series] = {}
-        for name in self.columns:
-            s = self._col(name)
+        out: dict[int, Series] = {}
+        for i, (name, s) in enumerate(self.items()):
             kind = s.dtype
             if kind == DType.BOOL or (kind.is_temporal and kind != DType.DURATION):
                 raise TypeError(f"pct_change takes no {kind.name.lower()} column ({name!r})")
             if is_numeric_series(s) or kind == DType.DURATION:
-                out[name] = s.pct_change()
+                out[i] = s.pct_change()
         return self._rebuild(out)
 
     def shift(self, n: int = 1, *, periods: int | None = None) -> DataFrame:
         """Every column shifted by ``n`` rows (negative looks ahead);
         ``periods`` is the pandas keyword."""
         rows = n if periods is None else periods
-        return self._map_columns(lambda s: s.shift(rows), numeric_only=False)
+        return self._filled(lambda s: s.shift(rows))
 
     def rank(
         self,
@@ -434,10 +466,10 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
     def ffill(self) -> DataFrame:
         """Nulls and NaNs in every column filled from the nearest present value
         before them (``pad``); ``bfill`` / ``backfill`` from after."""
-        return self._map_columns(lambda s: s.ffill(), numeric_only=False)
+        return self._filled(lambda s: s.ffill())
 
     def bfill(self) -> DataFrame:
-        return self._map_columns(lambda s: s.bfill(), numeric_only=False)
+        return self._filled(lambda s: s.bfill())
 
     def isna(self) -> DataFrame:
         """A Bool frame: true where a value is null (``isnull`` / ``notna`` /
@@ -461,8 +493,10 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
         old value matches but whose new value it cannot hold raises ``TypeError``
         naming the column."""
         pairs = replace_pairs(to_replace, value)
-        out = {name: replace_in(self._col(name), pairs, name, False) for name in self.columns}
-        return self._rebuild(out, True)
+        cells = {i: replace_in(s, pairs, name, False) for i, (name, s) in enumerate(self.items())}
+        from ._dataframe import _filled_marks
+
+        return _filled_marks(self._frame(), self._rebuild(cells))
 
     def applymap(self, func: Callable[[Scalar], Scalar]) -> DataFrame:
         """``func`` over every element, column by column (:meth:`Series.apply`
@@ -480,15 +514,8 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
     def _reduce_scalar(
         self, fn: Callable[[Series], object], numeric_only: bool = True
     ) -> DataFrame:
-        from ._dataframe import DataFrame
-
-        out: dict[str, list[object]] = {}
-        for name in self.columns:
-            s = self._col(name)
-            if numeric_only and not is_numeric_series(s):
-                continue
-            out[name] = [fn(s)]
-        return DataFrame(out)
+        cells = self._numeric() if numeric_only else list(self.items())
+        return named_table([name for name, _ in cells], [[fn(s)] for _, s in cells])
 
     def median(self) -> DataFrame:
         """One row of each numeric column's median (exact: the Series
@@ -539,8 +566,7 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
 
     def _positions(self, fn: Callable[[Series], int]) -> DataFrame:
         names = self.index_names()
-        labels = names[0] if len(names) == 1 else None
-        index = self._col(labels) if labels else None
+        index = _ext.DataFrame._index_level(self, 0) if len(names) == 1 else None
 
         def one(s: Series) -> object:
             pos = fn(s)
@@ -568,24 +594,22 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
         from ._dataframe import DataFrame
         from ._expr import Agg, Col
 
-        names = [c for c in self.columns if is_numeric_series(self._col(c))]
-        specs = [Agg(agg, Col(b), f"{a}__{b}", by=Col(a)) for a in names for b in names]
+        cells = {i: (n, s) for i, (n, s) in enumerate(self.items()) if is_numeric_series(s)}
+        names = [name for name, _ in cells.values()]
+        specs = [Agg(agg, Col(f"{b}"), f"{a}__{b}", by=Col(f"{a}")) for a in cells for b in cells]
         if not specs:
             return DataFrame({"column": []})
-        row = _group(self._frame(), []).agg(*specs).to_dict()
-        table: dict[str, list[object]] = {"column": list(names)}
-        for b in names:
-            table[b] = [row[f"{a}__{b}"][0] for a in names]
+        row = _group(self._frame()._numbered(), []).agg(*specs).to_dict()
+        table = {b: [row[f"{a}__{b}"][0] for a in cells] for b in cells}
         if agg == "corr":
             # The aggregate reads 0 for a column with no spread; pandas gives
             # NaN. An exact 0 is re-read through Series.corr, which tells them
             # apart over the complete pairs.
-            for b in names:
-                table[b] = [
-                    self._col(a).corr(self._col(b)) if v == 0.0 else v
-                    for a, v in zip(names, table[b])
-                ]
-        return DataFrame(table)
+            table = {
+                b: [cells[a][1].corr(cells[b][1]) if v == 0.0 else v for a, v in zip(cells, column)]
+                for b, column in table.items()
+            }
+        return named_table(["column", *names], [names, *table.values()])
 
     def value_counts(
         self,
@@ -601,8 +625,14 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
         ``proportion``; ``sort=False`` keeps the order of first appearance and
         ``ascending`` flips the count order, ties keeping that order.
         ``dropna=False`` keeps the rows with a null key."""
-        keys = list(subset) if subset else self.columns
-        return frame_value_counts(self._frame(), keys, normalize, sort, ascending, dropna)
+        cells = (
+            [(name, s) for name in subset for s in self._frame()._columns_named(name)]
+            if subset
+            else list(self.items())
+        )
+        names = [name for name, _ in cells]
+        self._frame()._refuse_repeats("value_counts", held=names)
+        return frame_value_counts(cells, normalize, sort, ascending, dropna)
 
     def stack(
         self,
@@ -670,7 +700,7 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
     def to_numpy(self) -> npt.NDArray[np.generic]:
         import numpy as np
 
-        return np.column_stack([self._col(c).to_numpy() for c in self.columns])
+        return np.column_stack([s.to_numpy() for _, s in self.items()])
 
     @property
     def T(self) -> DataFrame:
@@ -681,16 +711,15 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
         as pandas does."""
         from ._dataframe import DataFrame
 
-        rows = self._frame().to_dict()
-        names = self.columns
         n = len(self._frame())
-        mixed = not all(is_numeric_series(self._col(c)) for c in names)
+        mixed = len(self._numeric()) != len(self.columns)
+        cells = [s.to_list() for _, s in self.items()]
 
         def cell(v: object) -> object:
             return v if v is None or not mixed else str(v)
 
         return DataFrame(
-            {"column": names, **{str(i): [cell(rows[c][i]) for c in names] for i in range(n)}}
+            {"column": self.columns, **{str(i): [cell(c[i]) for c in cells] for i in range(n)}}
         )
 
     def copy(self, deep: bool = True) -> Self:
@@ -708,14 +737,11 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
         convert_floating: bool = True,
     ) -> DataFrame:
         """:meth:`Series.convert_dtypes` on every column."""
-        f = self._frame()
-        out = f.copy()
-        for name in f.columns:
-            converted = column_series(f, name).convert_dtypes(
+        return self._filled(
+            lambda s: s.convert_dtypes(
                 infer_objects, convert_string, convert_integer, convert_boolean, convert_floating
             )
-            out = out.with_column(name, converted)
-        return out
+        )
 
     def infer_objects(self) -> DataFrame:
         """:meth:`copy`: an engine column is already typed."""
@@ -730,8 +756,8 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
 
     def iter_columns(self) -> Iterator[Series]:
         """Each column as a Series, in order (polars ``iter_columns``)."""
-        for name in self._frame().columns:
-            yield self._col(name)
+        for _, s in self.items():
+            yield s
 
     def pipe(
         self,
@@ -743,21 +769,22 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
         return func(self._frame(), *args, **kwargs)
 
     def items(self) -> Iterator[tuple[str, Series]]:
-        for name in self.columns:
-            yield name, self._col(name)
+        for i, name in enumerate(self.columns):
+            yield name, _ext.DataFrame._data_column(self, i)
 
     def iterrows(self) -> Iterator[tuple[object, Row]]:
         """``(label, Row)`` per row; the label is the index value or the
         position."""
         from ._apply import Row
 
-        cols = {c: self._col(c).to_list() for c in self.columns}
+        names_shown = self.columns
+        cells = [s.to_list() for _, s in self.items()]
         labels: Sequence[object] = list(range(len(self._frame())))
         names = self.index_names()
         if len(names) == 1:
-            labels = column_series(self._frame(), names[0]).to_list()
+            labels = _ext.DataFrame._index_level(self, 0).to_list()
         for i in range(len(self._frame())):
-            yield labels[i], Row({c: cols[c][i] for c in self.columns})
+            yield labels[i], Row.of(names_shown, [c[i] for c in cells])
 
     def itertuples(
         self, index: bool = True, name: str | None = "Row"
@@ -765,52 +792,49 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
         from collections import namedtuple
 
         fields = (["Index"] if index else []) + list(self.columns)
-        cols = {c: self._col(c).to_list() for c in self.columns}
+        cols = [_ext.DataFrame._data_column(self, i).to_list() for i in range(len(self.columns))]
         labels: Sequence[object] = list(range(len(self._frame())))
         names = self.index_names()
         if index and len(names) == 1:
-            labels = self._col(names[0]).to_list()
+            labels = _ext.DataFrame._index_level(self, 0).to_list()
         make_tuple: Callable[..., Callable[..., tuple[Scalar, ...]]] = namedtuple
         Tup = make_tuple(name or "Row", fields, rename=True)
         for i in range(len(self._frame())):
-            row = ([labels[i]] if index else []) + [cols[c][i] for c in self.columns]
+            row = ([labels[i]] if index else []) + [c[i] for c in cols]
             yield Tup(*row)
 
     def get(self, key: str, default: object = None) -> object:
         return self._col(key) if key in self._frame() else default
 
-    def pop(self, name: str) -> Series:
-        """Remove ``name`` from this handle and return it."""
+    def pop(self, name: str) -> Series | DataFrame:
+        """Remove ``name`` from this handle and return it: a Series, or the frame
+        of the columns when more than one has the name, as pandas."""
         from ._loc import rebind
 
-        out = self._col(name)
-        rebind(
-            self._frame(),
-            _ext.DataFrame.select(self, *[c for c in self._frame()._names() if c != name]),
-        )
+        frame = self._frame()
+        at = _ext.DataFrame._data_places(frame, name)
+        out = frame._columns_at(at) if len(at) > 1 else self._col(name)
+        rebind(frame, frame.drop(columns=name) if name in self.columns else frame.drop(name))
         return out
 
     def insert(self, loc: int, column: str, value: Series | int | float | str) -> None:
         """Put ``column`` at position ``loc`` (this handle is rebound)."""
-        if column in self._frame():
+        if column in self.columns:
             raise ValueError(f"insert: column {column!r} already exists")
         from ._loc import Rows, assign_rows, rebind
 
+        order = list(range(len(self.columns)))
+        order.insert(loc, len(order))
         assign_rows(self._frame(), Rows.all(), [column], value)
-        order = [c for c in self._frame()._names() if c != column]
-        order.insert(loc, column)
-        rebind(self._frame(), _ext.DataFrame.select(self, *order))
+        rebind(self._frame(), self._frame()._columns_at(order))
 
     def _level_names(self) -> list[str]:
         return list(_ext.DataFrame.index_names(self))
 
     def _keep_levels(self, order: list[int]) -> DataFrame:
-        names = self._level_names()
-        keep = [names[i] for i in order]
-        gone = {n for n in names if n not in keep}
-        frame = self._frame()
-        out = _ext.DataFrame.select(frame, *[c for c in frame._names() if c not in gone])
-        return _ext.DataFrame.with_index(out, keep)
+        names, levels, data, places = self._frame()._apart()
+        at = [*(places[i] for i in order), *places[len(names) :]]
+        return frame_under(data, [names[i] for i in order], [levels[i] for i in order], at)
 
     def _axis_is_rows(self, axis: object) -> bool:
         if axis in (0, "index", "rows"):
@@ -826,24 +850,19 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
         the positions as labels)."""
         if axis is not None and self._axis_is_rows(axis):
             return self._text_labels(prefix, "")
-        return self._frame().rename({c: prefix + c for c in self.columns})
+        return self._frame().rename(columns={c: prefix + c for c in self.columns})
 
     def add_suffix(self, suffix: str, axis: int | str | None = None) -> DataFrame:
         """As :meth:`add_prefix`, with ``suffix`` after the name or the label."""
         if axis is not None and self._axis_is_rows(axis):
             return self._text_labels("", suffix)
-        return self._frame().rename({c: c + suffix for c in self.columns})
+        return self._frame().rename(columns={c: c + suffix for c in self.columns})
 
     def _text_labels(self, prefix: str, suffix: str) -> DataFrame:
-        frame = self._frame()
-        names = self._level_names()
-        if not names:
-            names = [default_name(0)]
-            frame = frame.with_column(names[0], positions(len(frame)))
-        for name in names:
-            level = column_series(frame, name)
-            frame = frame.with_column(name, label_text(level, prefix, suffix))
-        return _ext.DataFrame.with_index(frame, names)
+        frame = self._frame()._labelled()
+        names, levels, data, places = frame._apart()
+        texts = [label_text(level, prefix, suffix) for level in levels]
+        return frame_under(data, names, texts, places)
 
     def reindex(
         self,
@@ -888,7 +907,9 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
         names = list(labels)
         if len(names) != len(self.columns):
             raise ValueError(f"set_axis: {len(names)} names for {len(self.columns)} columns")
-        return self._frame().rename(dict(zip(self.columns, names)))
+        if len(set(self.columns)) == len(names):
+            return self._frame().rename(columns=dict(zip(self.columns, names)))
+        return self._frame()._renamed({}, names)
 
     def equals(self, other: object) -> bool:
         from ._dataframe import DataFrame
@@ -896,13 +917,14 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
         if not isinstance(other, DataFrame) or self.columns != other.columns:
             return False
         return len(self._frame()) == len(other) and all(
-            self._col(c).equals(column_series(other, c)) for c in self.columns
+            _ext.DataFrame._data_column(self, i).equals(_ext.DataFrame._data_column(other, i))
+            for i in range(len(self.columns))
         )
 
     def squeeze(self) -> object:
         """A one-column frame as its Series, a one-cell frame as the value."""
         if len(self.columns) == 1:
-            s = self._col(self.columns[0])
+            s = _ext.DataFrame._data_column(self, 0)
             return s[0] if len(s) == 1 else s
         return self
 
@@ -964,8 +986,12 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
         frame = self._frame()
         keys = list(self.index_names())
         if not self._axis_is_rows(axis):
-            rest = sorted((c for c in self.columns if c not in keys), reverse=not ascending)
-            return frame.select(*keys, *rest)
+            shown = self.columns
+            across = sorted(range(len(shown)), key=shown.__getitem__, reverse=not ascending)
+            names, levels, data, _ = frame._apart()
+            return frame_under(
+                data._columns_at(across), names, levels, range(len(names) + len(shown))
+            )
         if not keys and key is None:
             _, flags, _ = sort_plan([default_name(0)], level, ascending, sort_remaining)
             if flags[0]:
@@ -974,10 +1000,10 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
             keys = [default_name(0)]
             frame = frame.with_column(keys[0], positions(len(frame))).set_index(keys)
         picked, flags, keyed = sort_plan(keys, level, ascending, sort_remaining)
-        if key is None:
+        if key is None and set(keys).isdisjoint(self.columns):
             out = frame._sort_values([keys[i] for i in picked], flags, na_position)
         else:
-            levels = [column_series(frame, keys[i]) for i in picked]
+            levels = [_ext.DataFrame._index_level(frame, i) for i in picked]
             order = sorted_positions(
                 [keys[i] for i in picked], levels, flags, na_position, key, keyed
             )
@@ -993,7 +1019,7 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
         return self._valid_edge(first=False)
 
     def _valid_edge(self, first: bool) -> object | None:
-        edges = [present_edge(self._col(name), first) for name in self.columns]
+        edges = [present_edge(s, first) for _, s in self.items()]
         found = [p for p in edges if p is not None]
         if not found:
             return None
@@ -1024,12 +1050,10 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
             exclude = [exclude]
         inc = set().union(*(group(s) for s in include)) if include else None
         exc = set().union(*(group(s) for s in exclude)) if exclude else set()
-        keep = [
-            c
-            for c in self.columns
-            if (inc is None or self._col(c).dtype in inc) and self._col(c).dtype not in exc
-        ]
-        return self._frame().select(*keep)
+        kinds = self._frame().dtypes
+        return self._frame()._columns_at(
+            [i for i, d in enumerate(kinds) if (inc is None or d in inc) and d not in exc]
+        )
 
     def memory_usage(self, index: bool = True, deep: bool = False) -> Series[int]:
         """The bytes each column's buffers hold, labelled by column, as pandas.
@@ -1039,21 +1063,18 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
         from ._series import Series
 
         names = list(self.columns)
-        sizes = [int(self._col(c).nbytes) for c in names]
+        sizes = [int(s.nbytes) for _, s in self.items()]
         if index:
-            shown = set(names)
-            labels = [c for c in self._frame()._names() if c not in shown]
             names.insert(0, "Index")
-            sizes.insert(0, sum(int(self._col(c).nbytes) for c in labels))
+            sizes.insert(0, sum(int(s.nbytes) for s in self._frame()._apart()[1]))
         return cast("Series[int]", Series.from_list(sizes, DType.INT64).set_axis(names))
 
     def isin(self, values: Sequence[object] | Series | Mapping[str, Sequence[object]]) -> DataFrame:
         """A Bool frame: each cell's membership in ``values`` (a list or
         Series for every column, or ``{column: values}`` for some, the rest
         false), pandas ``DataFrame.isin``."""
-        out: dict[str, Series] = {}
-        for name in self.columns:
-            s = self._col(name)
+        out: dict[int, Series] = {}
+        for i, (name, s) in enumerate(self.items()):
             chosen: Sequence[object] | None
             if isinstance(values, Mapping):
                 chosen = values.get(name)
@@ -1070,16 +1091,14 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
                 and (isinstance(v, str) if text else isinstance(v, (int, float)))
                 and not isinstance(v, bool)
             ]
-            out[name] = s.is_in(fit)
+            out[i] = s.is_in(fit)
         return self._rebuild(out)
 
     def combine(self, other: DataFrame, func: Callable[[Series, Series], Series]) -> DataFrame:
         """``func(this column, other's same-named column)`` for every column
         both hold (positional), pandas ``DataFrame.combine``."""
-        out: dict[str, Series] = {}
-        for name in self.columns:
-            if name in other:
-                out[name] = func(self._col(name), column_series(other, name))
+        partners = self._partners(other)
+        out = {i: func(s, partners[i]) for i, (_, s) in enumerate(self.items()) if i in partners}
         return self._rebuild(out, keep_others=False)
 
     def compare(self, other: DataFrame) -> DataFrame:
@@ -1095,8 +1114,8 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
         cols: list[str] = []
         mine: list[str | None] = []
         theirs: list[str | None] = []
-        for name in self.columns:
-            diff = drop_levels(self._col(name)).compare(drop_levels(column_series(other, name)))
+        for (name, a), (_, b) in zip(self.items(), other.items()):
+            diff = drop_levels(a).compare(drop_levels(b))
             plain = diff.to_dict()
             for i, va, vb in zip(diff.index_levels()[0].to_list(), plain["self"], plain["other"]):
                 assert isinstance(i, int)
@@ -1116,14 +1135,13 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
     def corrwith(self, other: DataFrame) -> DataFrame:
         """One row: each numeric column's Pearson correlation with ``other``'s
         same-named column (positional), pandas ``DataFrame.corrwith``."""
-        from ._dataframe import DataFrame
-
-        out: dict[str, list[float]] = {}
-        for name in self.columns:
-            s = self._col(name)
-            if name in other and is_numeric_series(s):
-                out[name] = [s.corr(column_series(other, name))]
-        return DataFrame(out)
+        partners = self._partners(other)
+        cells = [
+            (name, s, partners[i])
+            for i, (name, s) in enumerate(self.items())
+            if i in partners and is_numeric_series(s)
+        ]
+        return named_table([name for name, _, _ in cells], [[a.corr(b)] for _, a, b in cells])
 
     def info(self) -> str:
         """A text summary, pandas ``DataFrame.info``: the row count, each
@@ -1131,8 +1149,7 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
         n = len(self._frame())
         lines = [f"DataFrame: {n} rows, {len(self.columns)} columns"]
         total = 0
-        for name in self.columns:
-            s = self._col(name)
+        for name, s in self.items():
             nbytes = int(s.nbytes)
             total += nbytes
             lines.append(
@@ -1154,9 +1171,9 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
         """The pandas ``rename_axis`` on the row labels: a scalar or ``None``
         names a single level, a list names every level, and with ``index=`` a
         dict or a function maps the current names. A frame with no index gains
-        its positions as the index under the name. ``ValueError`` when a name is
-        already a column or repeats (pandas allows it); the column axis has no
-        name here, so ``columns=`` other than ``None`` raises
+        its positions as the index under the name. A level can have the name of a
+        column. ``ValueError`` when a level name repeats (pandas allows it); the
+        column axis has no name here, so ``columns=`` other than ``None`` raises
         ``NotImplementedError``."""
         if inplace:
             raise ValueError("rename_axis: a DataFrame is immutable; use the result")
@@ -1177,11 +1194,10 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
         if fresh:
             if new == [default_name(0)]:
                 return frame
-            frame = frame.with_column(new[0], positions(len(frame))).set_index(new)
-            return frame
-        if len(set(new)) != len(new) or any(n in self.columns for n in new):
-            raise ValueError("rename_axis: an index level cannot take the name of a column")
-        return frame.rename({a: b for a, b in zip(current, new) if a != b})
+            return frame_under(frame, new, [positions(len(frame))])
+        if len(set(new)) != len(new):
+            raise ValueError("rename_axis: a level name repeats")
+        return frame._renamed(dict(zip(current, new)), self.columns)
 
     # -- the pandas Index surface of what ``index`` returns ---------------------------
     @property
@@ -1224,14 +1240,16 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
                 new[i] = internal_name(v, i)
         if len(set(new)) != len(new):
             raise ValueError("set_names: a level name repeats")
-        return self._frame().rename(dict(zip(current, new)))
+        names_held, _, _, places = self._frame()._apart()
+        moved = [new[at] for at in places]
+        return self._frame()._renamed(dict(zip(names_held, moved)), moved[len(names_held) :])
 
     def kurtosis(self, fisher: bool = True, bias: bool = True) -> DataFrame:
         """The polars ``kurtosis`` of every numeric column, one row (see
         :meth:`Series.kurtosis`); ``kurt`` is the pandas estimator."""
-        frame = self._frame()
-        names = frame.reduce("kurt").columns
-        return type(frame)({n: [frame[n].kurtosis(fisher, bias)] for n in names})
+        numeric = {int(n) for n in self._frame()._numbered().reduce("kurt").columns}
+        cells = [c for i, c in enumerate(self.items()) if i in numeric]
+        return named_table([n for n, _ in cells], [[s.kurtosis(fisher, bias)] for _, s in cells])
 
     def swapaxes(self, axis1: object = 0, axis2: object = 1) -> DataFrame:
         """pandas ``swapaxes``: the transpose (a frame has the two axes)."""
@@ -1240,24 +1258,43 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
     def combine_first(self, other: DataFrame) -> DataFrame:
         """The pandas ``combine_first``: both frames on the union of their row
         labels and columns, with this frame's value where it has one and
-        ``other``'s elsewhere."""
+        ``other``'s elsewhere. ``ValueError`` when a column name repeats and the
+        frames do not have the same columns, as pandas."""
+        from ._dataframe import _category_marks, _owned_marks
         from ._pandas_series import kept_type, present_or, realigned
 
         frame = self._frame()
-        mine, theirs = frame.align(other, join="outer")
+        shown = frame.columns
+        if len({*shown}) != len(shown) or len({*other.columns}) != len(other.columns):
+            if shown != other.columns:
+                raise ValueError("cannot reindex on an axis with duplicate labels")
+            numbers = [str(i) for i in range(len(shown))]
+            told_apart = frame._renamed({}, numbers).combine_first(other._renamed({}, numbers))
+            return told_apart._renamed({}, shown)
+        mine, theirs = frame.align(other, join="outer", axis=0)
         theirs = cast("DataFrame", theirs)
-        names = [*frame.columns, *(n for n in other.columns if n not in frame)]
-        mine = mine[names]
-        out: dict[str, Series] = {}
-        for name in names:
-            if name not in other:
-                out[name] = realigned(column_series(mine, name), column_series(frame, name))
-            elif name not in frame:
-                out[name] = realigned(column_series(theirs, name), column_series(other, name))
+        # The names of each frame are unique here.
+        given = {name: (moved, s) for (name, s), (_, moved) in zip(other.items(), theirs.items())}
+        out: dict[int, Series] = {}
+        for i, ((name, s), (_, moved)) in enumerate(zip(frame.items(), mine.items())):
+            if name in given:
+                late, theirs_s = given.pop(name)
+                out[i] = present_or(moved, late, kept_type(s, theirs_s))
             else:
-                kept = kept_type(column_series(frame, name), column_series(other, name))
-                out[name] = present_or(column_series(mine, name), column_series(theirs, name), kept)
-        return mine._rebuild(out)
+                out[i] = realigned(moved, s)
+        wide = mine._rebuild(out)
+        for name, (late, s) in given.items():
+            wide = wide._appended(name, realigned(late, s))
+        ours, given_marks = _category_marks(frame), _category_marks(other)
+        single = {*shown} ^ {*other.columns}
+        kept = {
+            name: ours.get(name) or given_marks.get(name)
+            for name in wide.columns
+            if name in single or ours.get(name) == given_marks.get(name)
+        }
+        for name in wide.index_names():
+            kept[name] = ours.get(name) if ours.get(name) == given_marks.get(name) else None
+        return _owned_marks(wide, kept.items())
 
     def update(self, other: DataFrame) -> None:
         """The pandas ``update``: ``other`` on this frame's row labels, and its
@@ -1270,12 +1307,12 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
             raise ValueError("Update not allowed with duplicate indexes on other.")
         mine, theirs = frame.align(other, join="left", axis=0)
         theirs = cast("DataFrame", theirs)
-        out: dict[str, Series] = {}
-        for name in mine.columns:
-            s = column_series(mine, name)
-            if name in theirs:
-                s = kept_by_update(present_or(column_series(theirs, name), s), s.dtype)
-            out[name] = s
+        partners = mine._partners(theirs)
+        out = {
+            i: kept_by_update(present_or(partners[i], s), s.dtype)
+            for i, (_, s) in enumerate(mine.items())
+            if i in partners
+        }
         from ._loc import rebind
 
         rebind(self._frame(), mine._rebuild(out))
@@ -1283,14 +1320,11 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
     def dot(self, other: Series | DataFrame) -> Series | DataFrame:
         """Matrix product with a Series (one value per column) or a frame
         (each column of ``other`` against each of ours)."""
-        from ._dataframe import DataFrame
 
-        names = [c for c in self.columns if is_numeric_series(self._col(c))]
+        cells = [s for _, s in self._numeric()]
         if isinstance(other, Series):
-            return Series.from_list([self._col(c).dot(other) for c in names])
-        return DataFrame(
-            {o: [self._col(c).dot(column_series(other, o)) for c in names] for o in other.columns}
-        )
+            return Series.from_list([s.dot(other) for s in cells])
+        return named_table(other.columns, [[s.dot(o) for s in cells] for _, o in other.items()])
 
     @classmethod
     def from_records(
@@ -1299,29 +1333,30 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
         columns: Sequence[str] | None = None,
     ) -> DataFrame:
         """A frame from row dicts or row tuples (with ``columns``)."""
-        from ._dataframe import DataFrame
-
         rows = list(records)
         if not rows:
-            return DataFrame({c: [] for c in (columns or [])})
+            return named_table(columns or [], [[] for _ in columns or []])
         first = rows[0]
         if isinstance(first, dict):
             dicts = [r for r in rows if isinstance(r, dict)]
             names = list(columns) if columns else list(first.keys())
-            return DataFrame({c: [r.get(c) for r in dicts] for c in names})
+            return named_table(names, [[r.get(c) for r in dicts] for c in names])
         if not columns:
             raise ValueError("from_records: row tuples need columns=")
         tuples = [list(r) for r in rows if not isinstance(r, dict)]
-        return DataFrame({c: [r[i] for r in tuples] for i, c in enumerate(columns)})
+        return named_table(columns, [[r[i] for r in tuples] for i in range(len(columns))])
 
     # -- the datetime-index methods, over the one index column (or `on`) ------
-    def _time_column(self, on: str | None, op: str) -> tuple[str, Series]:
+    def _time_column(self, on: str | None, op: str) -> Series:
         from ._dataframe import single_index
 
-        name = on if on is not None else single_index(self.index_names(), op)
-        if name not in self._frame():
-            raise KeyError(f"{op}: no column named {name!r}")
-        return name, self._col(name)
+        frame = self._frame()
+        if on is None:
+            single_index(frame.index_names(), op)
+            return frame.index_levels()[0]
+        if on not in frame:
+            raise KeyError(f"{op}: no column named {on!r}")
+        return frame._read(op, on)
 
     @staticmethod
     def _unit_of(s: Series) -> str:
@@ -1334,13 +1369,13 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
         """The rows within ``offset`` (``"3s"``, ``"1min"``, or a count of the
         column's units) of the earliest time (pandas ``first``); ``last``
         takes the latest."""
-        _, s = self._time_column(on, "first")
+        s = self._time_column(on, "first")
         span = rule_to_units(offset, self._unit_of(s))
         ticks = s.astype("int64")
         return self._frame().filter(ticks < int(cast(int, ticks.min())) + span)
 
     def last(self, offset: int | str, on: str | None = None) -> DataFrame:
-        _, s = self._time_column(on, "last")
+        s = self._time_column(on, "last")
         span = rule_to_units(offset, self._unit_of(s))
         ticks = s.astype("int64")
         return self._frame().filter(ticks > int(cast(int, ticks.max())) - span)
@@ -1358,6 +1393,8 @@ class FramePandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin, _ext.DataFr
         return to_csv(path, index=self._writes_index(index), **kwargs)
 
     def to_json(self, path: str | None = None, **kwargs: object) -> str | None:
+        if kwargs.get("orient", "columns") not in ("split", "values"):
+            self._frame()._refuse_repeats("to_json")
         to_json = cast("Callable[..., str | None]", self._frame().to_pandas().to_json)
         return to_json(path, **kwargs)
 

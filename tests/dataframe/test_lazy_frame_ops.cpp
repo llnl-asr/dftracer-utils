@@ -296,17 +296,19 @@ LazyFrame with_series_op(const DataFrame& df, dstd::StringView column,
 }  // namespace
 
 TEST_SUITE("lazy frame ops") {
-    TEST_CASE("a step after an unnest of unknown type cannot name columns") {
-        const auto got =
-            default_runtime()
-                .submit(LazyFrame::scan(dstd::make_shared<UnknownListSource>())
-                            .unnest("tk")
-                            .head(10)
-                            .collect(8))
-                .get();
-        REQUIRE_FALSE(got.has_value());
-        CHECK(got.error().message().find("lists no column name") !=
-              dstd::String::npos);
+    TEST_CASE("a step after an unnest of unknown type keeps the names") {
+        const LazyFrame plan =
+            LazyFrame::scan(dstd::make_shared<UnknownListSource>())
+                .unnest("tk");
+        const dstd::Vector<dstd::String> names{"value", "count", "pid"};
+        const DataFrame first = run(plan.head(2).collect(8));
+        CHECK(first.num_rows() == 2);
+        CHECK(dstd::to_strings(first.names) == names);
+        const dstd::Vector<I> pids = i64_col(run(plan.collect()), "pid");
+        REQUIRE(pids.size() > 2);
+        CHECK(i64_col(first, "pid") == dstd::Vector<I>{pids[0], pids[1]});
+        CHECK(i64_col(run(plan.sort_by({"pid"}).collect(1)), "pid").size() ==
+              pids.size());
     }
 
     TEST_CASE("an unnest of unknown type names the fields of no rows") {

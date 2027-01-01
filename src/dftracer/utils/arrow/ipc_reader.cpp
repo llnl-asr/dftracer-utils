@@ -91,6 +91,7 @@ struct Reader::Impl {
     dstd::Vector<ArrowIpcFileBlock> blocks;
     std::size_t index = 0;
     std::size_t pos = 0;
+    std::int64_t rows = 0;
 
     Impl() = default;
     Impl(const Impl&) = delete;
@@ -271,7 +272,7 @@ dstd::Result<dstd::Optional<DataFrame>> Reader::Impl::next_batch() {
         return common::make_error<"arrow ipc read: bad batch body: {}">(
             common::ErrorCode::Parse, nano_error.message);
     dstd::Result<DataFrame> read =
-        detail::import_frame(&schema, &decoded, keep);
+        detail::import_frame(&schema, &decoded, keep, rows);
     if (decoded.release != nullptr) decoded.release(&decoded);
     if (!read) return read.error();
     DataFrame& frame = *read;
@@ -284,6 +285,7 @@ dstd::Result<dstd::Optional<DataFrame>> Reader::Impl::next_batch() {
             "arrow ipc read: an Arrow type the engine cannot hold in column "
             "'{}'">(common::ErrorCode::NotFound, frame.names[i]);
     }
+    rows += frame.num_rows();
     return dstd::Optional<DataFrame>(std::move(frame));
 }
 

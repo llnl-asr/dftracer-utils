@@ -5,6 +5,7 @@
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/types.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 
@@ -18,6 +19,23 @@ namespace dftracer::utils::dataframe {
 // only in the width of their offsets.
 constexpr bool same_offset_family(TypeId a, TypeId b) noexcept {
     return a != b && narrow_varwidth_type(a) == narrow_varwidth_type(b);
+}
+
+/// The bytes of the offsets of `n` rows of a text or a list of `type`.
+constexpr std::size_t offsets_bytes(TypeId type, std::int64_t n) noexcept {
+    return (static_cast<std::size_t>(n) + 1) * (is_wide_offset_type(type)
+                                                    ? sizeof(std::int64_t)
+                                                    : sizeof(std::int32_t));
+}
+
+/// The bytes of @ref Series::nulls of `n` rows of the flat type `type`.
+constexpr std::size_t nulls_bytes(const DataType& type,
+                                  std::int64_t n) noexcept {
+    const std::size_t cells =
+        type.id == TypeId::Bool ? buffer_bytes(type.id, n)
+        : byte_width(type) ? static_cast<std::size_t>(n) * *byte_width(type)
+                           : offsets_bytes(type.id, n);
+    return cells + static_cast<std::size_t>((n + 7) / 8);
 }
 
 /// The offsets buffer of `c`, read at width `Off`.

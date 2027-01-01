@@ -346,15 +346,16 @@ def test_set_names_on_the_index():
         ours.set_names(["a", "a"])
 
 
-def test_a_level_name_that_clashes_with_a_column_is_refused():
-    # pandas lets a level and a column share a name; a frame here cannot
+def test_a_level_can_take_the_name_of_a_column_and_levels_cannot_share_one():
     pf = FRAMES["two"]
     ours = DataFrame.from_pandas(pf)
-    pf.rename_axis(index={"g": "v"})
-    with pytest.raises(ValueError):
-        ours.rename_axis(index={"g": "v"})
-    with pytest.raises(ValueError):
-        ours.rename_axis(["v", "n"])
+    pd.testing.assert_frame_equal(
+        ours.rename_axis(index={"g": "v"}).to_pandas(), pf.rename_axis(index={"g": "v"})
+    )
+    pd.testing.assert_frame_equal(
+        ours.rename_axis(["v", "n"]).to_pandas(), pf.rename_axis(["v", "n"])
+    )
+    # pandas lets two levels share a name; a frame here cannot
     with pytest.raises(ValueError):
         ours.rename_axis(["a", "a"])
     with pytest.raises(ValueError):

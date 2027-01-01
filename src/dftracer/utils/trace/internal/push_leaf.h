@@ -67,10 +67,11 @@ inline dstd::Optional<duql::LiteralNode> literal_of(
 
 /// The duql literals of the values of an is_in; none when one of them is null,
 /// has no literal (see literal_of) or is above the int64 range, which duql text
-/// cannot hold.
+/// cannot hold, and for JSON, whose text is not the value.
 inline dstd::Optional<dstd::Vector<duql::LiteralNode>> literals_of(
     const dataframe::Series& column) {
     using dataframe::TypeId;
+    if (column.is_json()) return dstd::nullopt;
     TypeId type = column.type();
     if (dataframe::is_signed_int_id(type))
         type = TypeId::Int64;

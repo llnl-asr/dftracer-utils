@@ -10,6 +10,7 @@
 #include <dataframe/heap_room.h>
 #include <dataframe/hooked_source.h>
 #include <dataframe/morsel_stream.h>
+#include <dataframe/out_of_order.h>
 #include <dataframe/peak_sampler.h>
 #include <dataframe/selection_over.h>
 #include <dataframe/series_reprs.h>
@@ -63,6 +64,10 @@ using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
 
 namespace {
+
+using test_types::out_of_order;
+using test_types::PartsWithIds;
+using test_types::texts_of;
 
 struct Rng {
     std::uint64_t x;
@@ -296,22 +301,6 @@ dstd::String error_of(const DataFrame& l, const DataFrame& r, JoinHow how,
     return result.error().c_str();
 }
 
-// Every row of `parts` as text, in the order they came.
-dstd::Vector<dstd::String> texts_of(dstd::Span<const DataFrame> parts) {
-    dstd::Vector<dstd::String> out;
-    for (const DataFrame& f : parts) {
-        dstd::Vector<dstd::Vector<dstd::String>> columns;
-        for (const Series& c : f.columns) columns.push_back(cell_texts(c));
-        for (std::int64_t r = 0; r < f.num_rows(); ++r) {
-            dstd::String row;
-            for (const auto& c : columns)
-                dstd::fmt_append<"{}|">(row, c[static_cast<std::size_t>(r)]);
-            out.push_back(std::move(row));
-        }
-    }
-    return out;
-}
-
 dstd::Vector<dstd::String> sorted_texts_of(const DataFrame& f) {
     auto out = texts_of({&f, 1});
     std::sort(out.begin(), out.end());
@@ -479,72 +468,6 @@ class ListParts : public UndeclaredParts {
 
     std::int64_t parts_;
 };
-
-// Gives each frame as one morsel, its row id from `ids`, or none for -1. A
-// scan that asks for the order gets the frames by their ids when each has one,
-// and raises `ordered`.
-class PartsWithIds : public Source {
-   public:
-    PartsWithIds(dstd::Vector<DataFrame> parts, dstd::Vector<std::int64_t> ids,
-                 dstd::SharedPtr<std::atomic<int>> ordered = nullptr)
-        : parts_(dstd::make_shared<const dstd::Vector<DataFrame>>(
-              std::move(parts))),
-          ids_(std::move(ids)),
-          ordered_(std::move(ordered)) {}
-    Schema schema() const override {
-        const DataFrame& f = parts_->front();
-        Schema s;
-        for (std::size_t c = 0; c < f.columns.size(); ++c)
-            s.fields.push_back(Field{dstd::String(f.names[c].view()),
-                                     f.columns[c].data_type(), true});
-        return s;
-    }
-    dstd::Result<ScanResult> scan(const ScanRequest& req) const override {
-        ScanResult r;
-        r.cursor =
-            dstd::make_unique<test_types::FramePartsCursor>(parts_, ids_);
-        if (req.ordered && ordered_) ++*ordered_;
-        if (req.ordered && *std::min_element(ids_.begin(), ids_.end()) >= 0) {
-            dstd::Vector<std::size_t> at(ids_.size());
-            std::iota(at.begin(), at.end(), std::size_t{0});
-            std::sort(at.begin(), at.end(), [&](std::size_t a, std::size_t b) {
-                return ids_[a] < ids_[b];
-            });
-            dstd::Vector<DataFrame> parts;
-            dstd::Vector<std::int64_t> ids;
-            for (const std::size_t i : at) {
-                parts.push_back((*parts_)[i].slice(0, (*parts_)[i].num_rows()));
-                ids.push_back(ids_[i]);
-            }
-            r.cursor = dstd::make_unique<test_types::FramePartsCursor>(
-                dstd::make_shared<const dstd::Vector<DataFrame>>(
-                    std::move(parts)),
-                std::move(ids));
-        }
-        r.filters.assign(req.filters.size(), Pushed::No);
-        return r;
-    }
-
-   private:
-    dstd::SharedPtr<const dstd::Vector<DataFrame>> parts_;
-    dstd::Vector<std::int64_t> ids_;
-    dstd::SharedPtr<std::atomic<int>> ordered_;
-};
-
-// The rows of `f` in parts of `size` rows that arrive from the last one to the
-// first, two at a time, each with the id of its place in `f`.
-LazyFrame out_of_order(const DataFrame& f, std::int64_t size,
-                       dstd::SharedPtr<std::atomic<int>> ordered = nullptr) {
-    dstd::Vector<std::int64_t> ids;
-    for (std::int64_t at = 0; at < f.num_rows(); at += size) ids.push_back(at);
-    std::reverse(ids.begin(), ids.end());
-    for (std::size_t i = 0; i + 1 < ids.size(); i += 2)
-        std::swap(ids[i], ids[i + 1]);
-    dstd::Vector<DataFrame> parts;
-    for (const std::int64_t at : ids) parts.push_back(f.slice(at, size));
-    return LazyFrame::scan(dstd::make_shared<PartsWithIds>(
-        std::move(parts), std::move(ids), std::move(ordered)));
-}
 
 // `rows` rows of `key`, a small group `group` and the place `at` of the row.
 DataFrame placed_rows(std::int64_t rows, dstd::StringView group,
@@ -2221,6 +2144,41 @@ TEST_SUITE("join spill") {
         }
     }
 
+    TEST_CASE("short JSON keys beside text under a hard cap never abort") {
+        constexpr std::int64_t ROWS = 2'000'000;
+        const dstd::Vector<dstd::StringView> cells(
+            static_cast<std::size_t>(ROWS), "\"a\"");
+        const DataFrame many = test_types::frame(
+            {"k"}, Series::strings(dstd::Span<const dstd::StringView>(cells))
+                       .as_json());
+        const DataFrame one =
+            test_types::frame({"k"}, test_types::make_string({"b"}));
+        for (const bool is_left : {false, true}) {
+            CAPTURE(is_left);
+            const DataFrame& left = is_left ? many : one;
+            int fitted = 0;
+            int refused = 0;
+            for (std::size_t mib = 4; mib < 260; mib += 12) {
+                CAPTURE(mib);
+                const CapGuard cap(cap_with(mib * MIB));
+                auto join = HashJoin::make((is_left ? one : many).share(),
+                                           {"k"}, {"k"}, JoinHow::Inner, "");
+                const auto out =
+                    join ? join->probe(left) : dstd::Unexpected(join.error());
+                if (out.has_value()) {
+                    ++fitted;
+                    CHECK(out->num_rows() == 0);
+                } else {
+                    ++refused;
+                    dftu_utils_test::expect_condition(
+                        out, dstd::Condition::OutOfMemory);
+                }
+            }
+            CHECK(fitted > 0);
+            CHECK(refused > 0);
+        }
+    }
+
     TEST_CASE("a spilled join in order under a tight hard cap never aborts") {
         constexpr std::int64_t ROWS = 1'000'000;
         constexpr std::size_t STEP = 8 * MIB;
@@ -3650,6 +3608,171 @@ TEST_SUITE("join spill") {
             const DataFrame out = dftu_utils_test::ok(join.probe(others));
             CHECK(out.num_rows() == 2);
             CHECK(rows() == before);
+        }
+    }
+
+    TEST_CASE("a JSON key with white space around it matches the same key") {
+        const DataFrame spaced = test_types::frame(
+            {"k", "v"},
+            test_types::make_string({" \"x\" ", "\n5", "\t[1]", "true "})
+                .as_json(),
+            row_numbers(4, 0));
+        const Series plain = test_types::make_string({"x", "5", "[1]", "true"});
+        for (const JoinHow how : {JoinHow::Inner, JoinHow::Lookup}) {
+            CAPTURE(static_cast<int>(how));
+            const auto rows = [&](const DataFrame& left,
+                                  const DataFrame& right) {
+                HashJoin join = dftu_utils_test::ok(
+                    HashJoin::make(right.share(), {"k"}, {"k"}, how, "_right"));
+                const DataFrame out = dftu_utils_test::ok(join.probe(left));
+                return out.num_rows() - out.columns.back().null_count();
+            };
+            const DataFrame text =
+                test_types::frame({"k", "w"}, plain.share(), row_numbers(4, 0));
+            CHECK(rows(text, spaced) == 4);
+            CHECK(rows(spaced, text) == 4);
+        }
+        const LazyFrame plan =
+            test_types::frame({"k", "w"}, plain.share(), row_numbers(4, 0))
+                .lazy()
+                .join(spaced.lazy(), {"k"}, JoinHow::Inner);
+        for (const std::uint64_t budget : {std::uint64_t{0}, std::uint64_t{64}})
+            CHECK(dftu_utils_test::ok(
+                      default_runtime()
+                          .submit(plan.memory_budget(budget).collect(1))
+                          .get())
+                      .num_rows() == 4);
+    }
+
+#if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("one quoted text as large as the room is decoded in its place") {
+        constexpr std::size_t SIZE = 128 * MIB;
+        dstd::String quoted(SIZE, 'x');
+        quoted.front() = quoted.back() = '"';
+        quoted[1] = '\\';
+        quoted[2] = 'n';
+        const dstd::StringView cells[] = {quoted};
+        const Series json =
+            Series::strings(dstd::Span<const dstd::StringView>(cells))
+                .as_json();
+        const CapGuard cap(cap_with(144 * MIB));
+        const Series text = to_plain_text(json);
+        REQUIRE(text.string_at(0).size() == SIZE - 3);
+        CHECK(text.string_at(0).starts_with("\nx"));
+    }
+
+    TEST_CASE("the null keys of a right join take one buffer") {
+        // The larger key and its bits are 97.5 MiB. A second copy of them is
+        // more than the heap keeps back.
+        constexpr std::int64_t ROWS = 12 * 1024 * 1024;
+        const auto check = [](Series left, TypeId nulls) {
+            HashJoin join = dftu_utils_test::ok(HashJoin::make(
+                test_types::frame({"k", "v"}, untyped_nulls(ROWS, nulls),
+                                  Series::nulls(TypeId::Bool, ROWS)),
+                {"k"}, {"k"}, JoinHow::Right, "_right"));
+            const CapGuard cap(cap_with(104 * MIB));
+            const auto got =
+                join.probe(test_types::frame({"k"}, std::move(left)));
+            if (!got) CHECK(got.error().is(dstd::Condition::OutOfMemory));
+        };
+        check(test_types::make_string({"x"}), TypeId::Int64);
+        check(row_numbers(1, 0), TypeId::String);
+    }
+
+    TEST_CASE("a right join that found no room gives its error or its rows") {
+        constexpr std::int64_t ROWS = 2'000'000;
+        const DataFrame right =
+            test_types::frame({"k", "v"}, untyped_nulls(ROWS, TypeId::String),
+                              row_numbers(ROWS, 0));
+        const DataFrame left = test_types::frame({"k"}, row_numbers(1, 0));
+        std::int64_t given_up = 0;
+        for (std::size_t room = 4 * MIB; room <= 64 * MIB; room += 4 * MIB) {
+            CAPTURE(room);
+            HashJoin join = dftu_utils_test::ok(HashJoin::make(
+                right.share(), {"k"}, {"k"}, JoinHow::Right, "_right"));
+            {
+                const CapGuard cap(cap_with(room));
+                if (join.probe(left)) break;
+            }
+            const auto rest = join.flush(left.names, left.columns);
+            if (rest) {
+                CHECK(rest->num_rows() == ROWS);
+                CHECK(join.probe(left));
+            } else {
+                CHECK(rest.error().is(dstd::Condition::OutOfMemory));
+                CHECK_FALSE(join.probe(left));
+                ++given_up;
+            }
+        }
+        CHECK(given_up > 0);
+    }
+#endif
+
+    TEST_CASE("a text key matches the text in a JSON string") {
+        const Series json =
+            test_types::make_string({"\"a\"", "\"b \\\"c\\\"\"", "5", "[1]"})
+                .as_json();
+        const Series text =
+            test_types::make_string({"a", "b \"c\"", "5", "[1]"});
+        const auto side = [](dstd::StringView key, const Series& cells,
+                             dstd::StringView value) {
+            return test_types::frame({dstd::String(key), dstd::String(value)},
+                                     cells.share(), row_numbers(4, 0));
+        };
+        for (const bool is_wide : {false, true}) {
+            CAPTURE(is_wide);
+            const Series plain =
+                is_wide ? text.cast(TypeId::LargeString) : text.share();
+            for (const JoinHow how :
+                 {JoinHow::Inner, JoinHow::Lookup, JoinHow::Nest})
+                for (const Series* right : {&json, &plain}) {
+                    CAPTURE(static_cast<int>(how));
+                    CAPTURE(right == &json);
+                    HashJoin join = dftu_utils_test::ok(
+                        HashJoin::make(side("rk", *right, "rv"), {"lk"}, {"rk"},
+                                       how, how == JoinHow::Nest ? "m" : ""));
+                    // No left chunk changes what a later one matches.
+                    for (const Series* left : {&json, &plain, &json, &plain}) {
+                        const DataFrame out = dftu_utils_test::ok(
+                            join.probe(side("lk", *left, "lv")));
+                        REQUIRE(out.num_rows() == 4);
+                        // A nest has the right rows in the child of its lists.
+                        Series got = out.columns.back().materialize();
+                        if (how == JoinHow::Nest)
+                            got = got.child(0).child(1).materialize();
+                        REQUIRE(got.length() == 4);
+                        for (std::int64_t r = 0; r < 4; ++r)
+                            CHECK(got.data<std::int64_t>()[r] == r);
+                    }
+                }
+        }
+    }
+
+    TEST_CASE("a key of nulls beside a key in another form keeps its rows") {
+        const auto side = [](Series a, Series b) {
+            return test_types::frame({"a", "b"}, std::move(a), std::move(b));
+        };
+        const double halves[] = {0.5, 1.5, 2.5};
+        const Series nulls = untyped_nulls(3);
+        REQUIRE(nulls.data_type().is_untyped());
+        for (const JoinHow how : {JoinHow::Right, JoinHow::Outer}) {
+            CAPTURE(static_cast<int>(how));
+            const DataFrame left =
+                side(test_types::make_string({"x", "y", "z"}),
+                     Series::flat_f64(halves, 3));
+            HashJoin join = dftu_utils_test::ok(
+                HashJoin::make(side(nulls.share(), row_numbers(3, 7)),
+                               {"a", "b"}, {"a", "b"}, how, ""));
+            CHECK(dftu_utils_test::ok(join.probe(left)).num_rows() ==
+                  (how == JoinHow::Outer ? 3 : 0));
+            const DataFrame rest =
+                dftu_utils_test::ok(join.flush(left.names, left.columns));
+            REQUIRE(rest.num_rows() == 3);
+            CHECK(rest.columns[0].null_count() == 3);
+            const Series b = rest.columns[1].materialize();
+            REQUIRE(b.type() == TypeId::Int64);
+            for (std::int64_t r = 0; r < 3; ++r)
+                CHECK(b.data<std::int64_t>()[r] == r + 7);
         }
     }
 

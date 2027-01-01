@@ -413,18 +413,25 @@ TEST_CASE("store: a trace read for its metadata alone is no second root") {
     add_file(0, 10, false);
     add_file(1, 1000, true);
     add_file(2, 10, false);
-    // The status of the store call of a plugin that reads `own`, beside a read
-    // of the metadata records there or `alone`, and what the scans read.
+    // The status of the store call of a plugin that reads `own`, beside another
+    // read of it, and what the scans read. An `early` plugin wants the events
+    // before 20 alone, and `narrows` when it offers that to the scan.
+    enum class Beside { Metadata, Rows, Nothing };
     std::uint64_t events_read = 0;
-    const auto store_status = [&events_read](const View& own,
-                                             bool alone = false,
-                                             bool early = false) {
+    std::int64_t rows = 0;
+    const auto store_status = [&](const View& own,
+                                  Beside beside = Beside::Metadata,
+                                  bool early = false, bool narrows = false) {
         dftu_plugin* plugin = plugins::make_plugin<NoopSlice>(nullptr);
         if (early) plugin->plan_duql = [](void*) { return "ts < 20"; };
         plugins::host::PluginFold* attached = nullptr;
         dftu_status status = DFTU_E_INVALID;
         test_plugin_common::Ctx ctx;
         const dataframe::LazyFrame plugged = own.branch([&](ViewSession& run) {
+            dstd::SharedPtr<const duql::Query> wants;
+            if (narrows)
+                wants = dstd::make_shared<const duql::Query>(
+                    dftu_utils_test::ok(duql::Query::from_string("ts < 20")));
             run.attach_fold_factory(
                 [&](dstd::StringIntern& intern)
                     -> dstd::UniquePtr<trace::views::detail::Fold> {
@@ -438,21 +445,24 @@ TEST_CASE("store: a trace read for its metadata alone is no second root") {
                     dftu_store_t* store = nullptr;
                     status = attached->store_for(ctx.get(), &store);
                     return dstd::Result<void>{};
-                });
+                },
+                std::move(wants));
             return dstd::Function<void(const ExportStats&)>(
                 [&](const ExportStats& st) {
                     events_read = st.events_scanned;
                 });
         });
         dstd::Vector<dataframe::LazyFrame> plans{plugged};
-        if (!alone)
+        if (beside == Beside::Metadata)
             plans.push_back(own.phase(Phase::Metadata)
                                 .group_by({GroupKey::name()})
                                 .agg({{AggOp::Count, "", "n"}})
                                 .lazy());
+        if (beside == Beside::Rows) plans.push_back(own.lazy().select({"ts"}));
         const auto got = dftu_utils_test::ok(
             default_runtime().block_on(dataframe::collect_all(plans)));
-        if (!alone) CHECK(got.back().num_rows() == 1);
+        rows = got.back().num_rows();
+        if (beside == Beside::Metadata) CHECK(rows == 1);
         INFO(ctx.message());
         if (plugin->destroy) plugin->destroy(plugin->self);
         return status;
@@ -461,8 +471,8 @@ TEST_CASE("store: a trace read for its metadata alone is no second root") {
               View::from_files({files[0], files[1]}).time_range(1, 20)) ==
           DFTU_OK);
     // The plugin's own filter does not choose between two roots of events.
-    CHECK(store_status(View::from_files({files[0], files[1]}), true, true) ==
-          DFTU_E_INVALID);
+    CHECK(store_status(View::from_files({files[0], files[1]}), Beside::Nothing,
+                       true) == DFTU_E_INVALID);
     const View odd = View::from_files({files[1]}).time_range(1, 20);
     CHECK(store_status(odd) == DFTU_OK);
     // A plugin that reads the metadata records has the root of their trace.
@@ -520,9 +530,9 @@ TEST_CASE("store: a trace read for its metadata alone is no second root") {
             .views_root(dstd::PathView(files[0].file_path).parent() / "views")
             .duql("name != \"write\"");
     };
-    const auto saved_apart = [&](const ViewFile& first,
+    const auto saved_apart = [&](const auto& view_of, const ViewFile& first,
                                  const ViewFile& second) {
-        const View both = reads({first, second});
+        const View both = view_of({first, second});
         const dstd::Path apart =
             dftu_utils_test::ok(both.saved_records().materialize_dir());
         int rank = 0;
@@ -532,19 +542,36 @@ TEST_CASE("store: a trace read for its metadata alone is no second root") {
             write.output_path = write.index_dir / "part.pfw.gz";
             REQUIRE(dstd::fs::create_directories(write.index_dir).has_value());
             dftu_utils_test::ok(
-                reads({file}).saved_records().sink_trace(write).get());
+                view_of({file}).saved_records().sink_trace(write).get());
         }
         dftu_utils_test::ok(
             indexed_files_helpers::register_parts(both.saved_records(), apart));
         REQUIRE(dftu_utils_test::ok(both.mv_source()).size() == 2);
         return both;
     };
-    CHECK(store_status(saved_apart(files[3], files[4]), true) == DFTU_OK);
+    CHECK(store_status(saved_apart(reads, files[3], files[4]),
+                       Beside::Nothing) == DFTU_OK);
+
+    // The filter of a plugin takes no row from a read beside it, and it still
+    // chooses the rank that the plugin reads.
+    const auto windows = [&](dstd::Vector<ViewFile> of) {
+        return View::from_files(std::move(of))
+            .views_root(dstd::PathView(files[0].file_path).parent() / "views")
+            .time_range(1, 9000);
+    };
+    // A save has to leave something out to be read: the event at 0.
+    add_file(5, 10, false, 1);
+    add_file(6, 1000, false, 1);
+    const View both = saved_apart(windows, files[5], files[6]);
+    CHECK(store_status(both, Beside::Nothing, true, true) == DFTU_OK);
+    CHECK(store_status(both, Beside::Rows, true, true) == DFTU_OK);
+    CHECK(rows == 10);
+    CHECK(store_status(both, Beside::Rows, true) == DFTU_E_INVALID);
 
     // The index bounds no fractional time, and the plugin gets these events.
-    add_file(5, 10, true, 0, ".5");
-    CHECK(store_status(saved_apart(files[3], files[5]), true) ==
-          DFTU_E_INVALID);
+    add_file(7, 10, true, 0, ".5");
+    CHECK(store_status(saved_apart(reads, files[3], files[7]),
+                       Beside::Nothing) == DFTU_E_INVALID);
 }
 
 namespace {

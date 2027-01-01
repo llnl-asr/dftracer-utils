@@ -119,3 +119,8 @@ def norm_window_spec(spec: Sequence[Any]) -> WindowTuple:
     if not isinstance(name, str):
         raise ValueError(f"window: output name must be a str: {spec!r}")
     return (func, value, offset, name, time, threshold, counter, pre, post, end, span, range_frame)
+
+
+def read_by(specs: Sequence[WindowTuple]) -> list[str]:
+    """The columns that the normalized ``specs`` read: the value, time and end ones."""
+    return [name for s in specs for name in (s[1], s[4], s[9]) if name is not None]

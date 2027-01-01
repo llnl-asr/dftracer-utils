@@ -219,7 +219,7 @@ class CompareAggCursor : public EndingCursor {
         const LazyFrame& other = *other_;
         dstd::Vector<dstd::String> rnames;
         dstd::Vector<DataType> rtypes;
-        auto gen = stream_typed(other, max_rows);
+        auto gen = stream_unordered(other, max_rows, true);
         for (;;) {
             auto next_df = co_await gen.next();
             if (!next_df) break;

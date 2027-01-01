@@ -55,7 +55,8 @@ dstd::Optional<std::int64_t> id_of_unit(std::size_t seq, bool& failed) {
     };
     REQUIRE(default_runtime().submit(drain()).get().has_value());
     dataframe::Morsel m;
-    if (channel->try_receive(m) && m.numbered) id = m.row_id();
+    if (channel->try_receive(m) && m.ids == dataframe::RowIds::Rows)
+        id = m.row_id();
     return id;
 }
 

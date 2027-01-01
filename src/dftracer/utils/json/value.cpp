@@ -250,6 +250,22 @@ dstd::Optional<dstd::StringView> read_string(dstd::StringView token,
     return decode_string(token.substr(1, token.size() - 2), arena);
 }
 
+dstd::Optional<std::size_t> write_string(dstd::StringView token, char* dst) {
+    if (token.size() < 2 || token.front() != '"' || token.back() != '"' ||
+        skip_string(token) != token.size())
+        return dstd::nullopt;
+    const dstd::StringView text = token.substr(1, token.size() - 2);
+    const auto is_control = [](char c) {
+        return static_cast<unsigned char>(c) < 0x20;
+    };
+    if (std::ranges::any_of(text, is_control) ||
+        !simdjson::validate_utf8(text.data(), text.size()))
+        return dstd::nullopt;
+    std::size_t length = 0;
+    if (!unescape(text, dst, length)) return dstd::nullopt;
+    return length;
+}
+
 dstd::Optional<dstd::StringView> read_key(
     simdjson::ondemand::raw_json_string key, dstd::StringView line,
     dstd::StringArena& arena) {

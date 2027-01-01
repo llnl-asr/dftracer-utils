@@ -549,4 +549,22 @@ TEST_SUITE("dataframe join") {
         dftu_dataframe_free(rh);
         dftu_dataframe_free(lh);
     }
+
+    TEST_CASE("a second column with the name of a key is no key") {
+        const dstd::Vector<dstd::String> on{"k"};
+        const DataFrame one = frame({"k", "v"}, i64s({1, 2}), i64s({10, 20}));
+        const DataFrame two = frame({"k", "k"}, i64s({2, 3}), i64s({200, 300}));
+        const DataFrame right_twice = dftu_utils_test::ok(
+            dataframe::join(one, two, on, on, JoinHow::Inner, "_r"));
+        CHECK(right_twice.names[2].view() == "k_r");
+        CHECK(cells<std::int64_t>(right_twice.columns[2].materialize()) ==
+              dstd::Vector<I>{200});
+
+        const DataFrame left_twice = dftu_utils_test::ok(
+            dataframe::join(two, one, on, on, JoinHow::Outer, "_r"));
+        CHECK(cells<std::int64_t>(left_twice.columns[0].materialize()) ==
+              dstd::Vector<I>{2, 3, 1});
+        CHECK(cells<std::int64_t>(left_twice.columns[1].materialize()) ==
+              dstd::Vector<I>{200, 300, dstd::nullopt});
+    }
 }

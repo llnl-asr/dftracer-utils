@@ -175,11 +175,16 @@ dstd::Result<OutputOptions> options_of(
 }
 
 coro::CoroTask<dstd::Result<OutputSummary>> write_frames(
-    const LazyFrame& plan, OutputWriter& out, bool is_table,
+    const LazyFrame& plan, OutputWriter& out, OutputRows rows,
     std::int64_t* batches) {
-    // The header of a table gives each column one type.
-    auto stream = is_table ? dataframe::lazy_internal::stream_typed(plan)
-                           : plan.stream(0);
+    // The header of a table comes first and names the columns of every frame.
+    // An event column that the plan lists with no type can hold lists in some
+    // blocks, which only the whole column settles.
+    auto stream =
+        rows == OutputRows::Records || dataframe::lazy_internal::is_untyped(
+                                           plan.output_schema().fields)
+            ? dataframe::lazy_internal::stream_typed(plan)
+            : plan.stream(0);
     for (;;) {
         auto pulling = stream.next();
         auto frame = co_await std::move(pulling);
@@ -188,16 +193,16 @@ coro::CoroTask<dstd::Result<OutputSummary>> write_frames(
         auto writing = out.write(**frame);
         auto written = co_await std::move(writing);
         if (!written) co_return written.error();
-        if (batches != nullptr) ++*batches;
+        if (batches != nullptr && (*frame)->num_rows() > 0) ++*batches;
     }
     auto closing = out.close();
     co_return co_await std::move(closing);
 }
 
 coro::CoroTask<dstd::Result<OutputSummary>> write_or_abort(
-    const LazyFrame& plan, OutputWriter& out, bool is_table,
+    const LazyFrame& plan, OutputWriter& out, OutputRows rows,
     std::int64_t* batches) {
-    auto writing = write_frames(plan, out, is_table, batches);
+    auto writing = write_frames(plan, out, rows, batches);
     auto settled = co_await coro::settle(std::move(writing));
     if (settled.error || settled.stopped || !*settled.value) {
         auto aborting = out.abort();
@@ -294,14 +299,14 @@ coro::CoroTask<dstd::Result<OutputSummary>> write_plan(LazyFrame plan,
                                                        std::int64_t* batches) {
     options.memory_budget = memory::resolve_spill_budget(options.memory_budget);
     plan = plan.memory_budget(split_sink_budget(options.memory_budget).scan);
-    const bool is_table = options.rows == OutputRows::Records;
+    const OutputRows rows = options.rows;
     auto opening = OutputWriter::open(std::move(options));
     if (!opening) co_return opening.error();
     // The tasks of the scope read the writer, so it goes after the join.
     OutputWriter out = std::move(*opening);
     const auto body = [&](coro::Scope& scope) {
         out.bind_scope(scope);
-        return write_or_abort(plan, out, is_table, batches);
+        return write_or_abort(plan, out, rows, batches);
     };
     auto running = coro::with_scope(body);
     co_return co_await std::move(running);

@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/cap_guard.h>
+#include <dataframe/heap_room.h>
 #include <dataframe/peak_sampler.h>
 #include <dftracer/utils/coro/async_event.h>
+#include <dftracer/utils/coro/async_generator.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/stop_token.h>
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
+#include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -14,6 +19,7 @@
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/tuple.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -33,6 +39,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <fstream>
 #include <memory>
 #include <thread>
@@ -251,9 +259,114 @@ int column_index(const ViewSource& src, dstd::StringView name) {
     return found;
 }
 
+#if DFTRACER_UTILS_TEST_PROBES
+constexpr int HELD_UNIT_ROWS = 800;
+
+// Data and metadata records by turns, `i` counting them, over many units, each
+// `ts_step` after the one before it.
+dstd::Path create_metadata_trace(TestEnvironment& env, int ts_step = 1) {
+    const dstd::Path pfw = env.dir() / "metadata.pfw";
+    dftu_utils_test::FileOut ofs(pfw);
+    for (int i = 0; i < HELD_UNIT_ROWS; ++i)
+        ofs << R"({"ph":)" << (i % 2 ? 4 : 1)
+            << R"(,"name":"n","cat":"POSIX","pid":1,"tid":1,"ts":)"
+            << 1000 + i * ts_step << R"(,"dur":1,"args":{"i":)" << i << "}}\n";
+    ofs.close();
+    const dstd::Path gz = dftu_utils_test::with_suffix(pfw, ".gz");
+    dftu_utils_test::compress_file_to_gzip_multimember(pfw.str(), gz, 512);
+    dstd::fs::remove(pfw).discard();
+    REQUIRE(dftu_utils_test::build_index(gz, "", /*checkpoint_size=*/256));
+    return gz;
+}
+
+std::atomic<int> g_sealed_units;
+std::atomic<bool> g_is_unit_held;
+std::atomic<bool> g_was_unit_late;
+
+// What `collect` gives when one worker holds unit 1 while the others seal
+// unit 0 and units after it.
+template <class F>
+dataframe::DataFrame with_unit_1_late(F&& collect) {
+    // The first read also learns the fields, so it can scan more than once.
+    collect();
+    g_sealed_units = 0;
+    g_is_unit_held = false;
+    g_was_unit_late = false;
+    views::detail::g_scan_unit_probe = [](const views::detail::ScanUnit& unit,
+                                          bool sealed) {
+        // An ordered scan reads few units past the first one not done.
+        constexpr int OTHER_UNITS = 3;
+        if (sealed) {
+            ++g_sealed_units;
+        } else if (unit.seq == 1) {
+            g_is_unit_held = true;
+            if (wait_at_most_5s([] { return g_sealed_units >= OTHER_UNITS; }))
+                g_was_unit_late = true;
+        } else if (unit.seq == 0) {
+            wait_at_most_5s([] { return g_is_unit_held.load(); });
+        }
+    };
+    const auto reset =
+        dstd::defer([] { views::detail::g_scan_unit_probe = nullptr; });
+    auto got = collect();
+    CHECK(g_was_unit_late);
+    return got;
+}
+
+// Every frame of `frames` as one.
+coro::CoroTask<dstd::Result<dataframe::DataFrame>> drained(
+    coro::AsyncGenerator<dstd::Result<dataframe::DataFrame>> frames) {
+    dstd::Vector<dataframe::DataFrame> parts;
+    for (;;) {
+        auto part = co_await frames.next();
+        if (!part) break;
+        if (!*part) co_return part->error();
+        parts.push_back(std::move(**part));
+    }
+    dstd::Vector<const dataframe::DataFrame*> views;
+    for (const dataframe::DataFrame& part : parts) views.push_back(&part);
+    co_return dataframe::concat(views, dataframe::ConcatHow::Diagonal);
+}
+
+// Fails unless `args.i` is first, first + step, ... over `rows` rows.
+void check_counts_up(const dataframe::DataFrame& df, std::int64_t rows,
+                     int first, int step) {
+    REQUIRE(df.num_rows() == rows);
+    std::int64_t wrong = 0;
+    for (std::int64_t i = 0; i < rows; ++i)
+        wrong += bnum(df, i, "args.i") != static_cast<double>(first + i * step);
+    CHECK(wrong == 0);
+}
+#endif
+
 }  // namespace
 
 TEST_SUITE("trace scan - streaming row query") {
+    TEST_CASE("a row fold builds the units of its workers in order") {
+        dstd::StringIntern intern;
+        views::detail::NativeRowFold fold(intern, {"ts"});
+        const auto step = [](views::detail::Fold& f, std::size_t seq,
+                             std::uint64_t ts) {
+            views::detail::FoldEvent ev;
+            ev.phase = RecordPhase::Complete;
+            ev.ts = ts;
+            views::detail::ScanUnit unit;
+            unit.seq = seq;
+            ok(f.step(views::detail::FoldBatch{{&ev, 1}, unit}));
+        };
+        const auto other = fold.slice();
+        step(fold, 0, 0);
+        step(fold, 0, 1);
+        step(fold, 2, 4);
+        step(*other, 1, 2);
+        step(*other, 1, 3);
+        step(*other, 3, 5);
+        ok(fold.merge(*other));
+        const auto df = fold.build();
+        REQUIRE(df.num_rows() == 6);
+        for (std::int64_t i = 0; i < 6; ++i) CHECK(bnum(df, i, "ts") == i);
+    }
+
     TEST_CASE("an unrestricted pull returns the rest of a sliced batch") {
         ViewSource source(shared_plan());
         dataframe::ScanRequest req;
@@ -318,6 +431,277 @@ TEST_SUITE("trace scan - streaming row query") {
         const auto result =
             default_runtime().submit(scan.cursor->next(1)).get();
         expect_refused(result, file.str(), common::ErrorCode::Io);
+    }
+
+    TEST_CASE("a buffered read gives its rows in the order of the trace") {
+        TestEnvironment env(200);
+        const View view = view_of(create_metadata_trace(env));
+        SUBCASE("metadata rows") {
+            check_counts_up(with_unit_1_late([&] {
+                                return flat_frame(view.phase(Phase::Metadata));
+                            }),
+                            HELD_UNIT_ROWS / 2, 1, 2);
+        }
+        SUBCASE("from all") {
+            check_counts_up(with_unit_1_late([&] {
+                                return flat_frame(view.duql("from all"));
+                            }),
+                            HELD_UNIT_ROWS, 0, 1);
+        }
+        SUBCASE("from all | take n") {
+            check_counts_up(
+                with_unit_1_late([&] {
+                    return flat_frame(view.duql("from all | take 700"));
+                }),
+                700, 0, 1);
+        }
+    }
+
+    TEST_CASE("a stream gives its rows in the order of the trace") {
+        TestEnvironment env(200);
+        const auto rows = view_of(create_metadata_trace(env)).lazy();
+        SUBCASE("stream") {
+            check_counts_up(with_unit_1_late(
+                                [&] { return run(drained(rows.stream(100))); }),
+                            HELD_UNIT_ROWS / 2, 0, 2);
+        }
+        SUBCASE("a plan that has to run first") {
+            check_counts_up(with_unit_1_late([&] {
+                                return run(drained(
+                                    rows.concat(rows.head(0).to_dummies("name"))
+                                        .stream(100)));
+                            }),
+                            HELD_UNIT_ROWS / 2, 0, 2);
+        }
+        SUBCASE("a collect of new rows without a place") {
+            check_counts_up(with_unit_1_late([&] {
+                                return run(rows.to_dummies("name").collect());
+                            }),
+                            HELD_UNIT_ROWS / 2, 0, 2);
+        }
+    }
+
+    TEST_CASE("a collect gives its rows in the order of the trace") {
+        TestEnvironment env(200);
+        const auto counter = dstd::make_shared<ScanCounter>();
+        const auto rows = View::from_file(create_metadata_trace(env))
+                              .count_scans(counter)
+                              .lazy();
+        SUBCASE("collect") {
+            check_counts_up(
+                with_unit_1_late([&] { return run(rows.collect()); }),
+                HELD_UNIT_ROWS / 2, 0, 2);
+        }
+        SUBCASE("collect_all") {
+            run(rows.collect());
+            counter->chunks_scanned = 0;
+            run(rows.collect());
+            const auto one_scan = counter->chunks_scanned.load();
+            dstd::Vector<dataframe::DataFrame> got;
+            with_unit_1_late([&] {
+                counter->chunks_scanned = 0;
+                got = run(
+                    dataframe::collect_all({rows, rows.select({"args.i"})}));
+                return got[0].share();
+            });
+            CHECK(counter->chunks_scanned == one_scan);
+            REQUIRE(got.size() == 2);
+            check_counts_up(got[0], HELD_UNIT_ROWS / 2, 0, 2);
+            check_counts_up(got[1], HELD_UNIT_ROWS / 2, 0, 2);
+        }
+        SUBCASE("collect_all beside rows without a place") {
+            dstd::Vector<dataframe::DataFrame> got;
+            with_unit_1_late([&] {
+                got = run(
+                    dataframe::collect_all({rows, rows.to_dummies("name")}));
+                return got[0].share();
+            });
+            REQUIRE(got.size() == 2);
+            check_counts_up(got[0], HELD_UNIT_ROWS / 2, 0, 2);
+            check_counts_up(got[1], HELD_UNIT_ROWS / 2, 0, 2);
+        }
+    }
+
+    TEST_CASE("a kept lookup side holds its rows in the order of the trace") {
+        TestEnvironment env(200);
+        const View v = view_of(create_metadata_trace(env, 0));
+        const dstd::String side =
+            "let s = from data | where args.i >= 0 | select args.i, cat, ts, "
+            "dur; from data | where args.i < 2 | select cat, ts, dur | lookup "
+            "s on cat ";
+        with_unit_1_late([&, is_first = true]() mutable {
+            // The side is kept by the first query that reads it.
+            const dstd::String query =
+                is_first ? dstd::String("from data") : side + "anti";
+            is_first = false;
+            return run(v.duql(query).collect());
+        });
+        CHECK(ok(v.explain_duql(side + "anti")).find("cached, 400 rows") !=
+              dstd::String::npos);
+        const auto got = run(v.duql(side + "overlap").collect());
+        REQUIRE(got.num_rows() == HELD_UNIT_ROWS / 2);
+        std::int64_t wrong = 0;
+        for (std::int64_t i = 0; i < got.num_rows(); ++i)
+            wrong += bnum(got, i, "args.i") != static_cast<double>(2 * i);
+        CHECK(wrong == 0);
+    }
+
+    TEST_CASE("a trace of files in reverse gives them as they were given") {
+        TestEnvironment env(200);
+        const dstd::Path all = create_metadata_trace(env);
+        const dstd::Path few = create_mixed_trace(env, 5, 0);
+        const auto first_name = [](const dataframe::DataFrame& df) {
+            return bstr(df, 0, "name");
+        };
+        const auto rows_of = [](const dstd::Path& a, const dstd::Path& b) {
+            return View::from_files({ViewFile{a, determine_index_path(a)},
+                                     ViewFile{b, determine_index_path(b)}})
+                .lazy();
+        };
+        const auto small_first = rows_of(few, all);
+        const auto large_first = rows_of(all, few);
+        for (int i = 0; i < 10; ++i) {
+            CHECK(first_name(run(drained(small_first.stream(7)))) == "read");
+            CHECK(first_name(run(drained(large_first.stream(7)))) == "n");
+            CHECK(first_name(run(small_first.collect())) == "read");
+            CHECK(first_name(run(large_first.collect())) == "n");
+        }
+    }
+
+    TEST_CASE("a join stream under a hard cap outlives a slow first unit") {
+        TestEnvironment env(200);
+        const auto left = views::detail::scan::collect(wide_plan(env));
+        const auto right = views::detail::scan::collect(wide_plan(env, 1))
+                               .select({"ts", "tid"});
+        const auto joined = left.join(right, {"ts"}, dataframe::JoinHow::Left)
+                                .select({"ts", "tid_right"});
+        run(joined.collect());
+        // The reads may not take the room of the join and its batches.
+        const ConfigGuard cap(CapGuard::with(cap_with(std::size_t{64} << 20),
+                                             std::size_t{44} << 20));
+        static std::atomic<bool> is_right_read;
+        static std::atomic<int> early_reads;
+        is_right_read = false;
+        early_reads = 0;
+        g_sealed_units = 0;
+        g_was_unit_late = false;
+        views::detail::g_scan_unit_probe =
+            [](const views::detail::ScanUnit& unit, bool sealed) {
+                // The right side is one unit, read before the left starts.
+                if (!is_right_read) {
+                    if (unit.seq > 0) {
+                        ++early_reads;
+                    } else if (sealed) {
+                        is_right_read = true;
+                    } else {
+                        // Long enough for a left scan to read a first unit.
+                        const auto end =
+                            dstd::steady_now() + std::chrono::milliseconds(100);
+                        while (early_reads == 0 && dstd::steady_now() < end)
+                            std::this_thread::yield();
+                    }
+                } else if (sealed) {
+                    if (unit.seq > 0) ++g_sealed_units;
+                } else if (unit.seq == 0 &&
+                           wait_at_most_5s([] { return g_sealed_units > 0; })) {
+                    g_was_unit_late = true;
+                }
+            };
+        const auto reset =
+            dstd::defer([] { views::detail::g_scan_unit_probe = nullptr; });
+        const auto got = run(drained(joined.stream(4096)));
+        CHECK(early_reads == 0);
+        CHECK(g_was_unit_late);
+        REQUIRE(got.num_rows() == 16 * 8192);
+        std::int64_t wrong = 0;
+        for (std::int64_t i = 0; i < got.num_rows(); ++i)
+            wrong += bnum(got, i, "ts") !=
+                     static_cast<double>(1000 + i % 8192 * 100);
+        CHECK(wrong == 0);
+    }
+
+    TEST_CASE("a stream gives no row past a unit without its end") {
+        static std::atomic<bool> is_to_stop;
+        static std::atomic<bool> has_stopped;
+        is_to_stop = false;
+        has_stopped = false;
+        TestEnvironment env(200);
+        // More than one read of 4 MiB.
+        const dstd::Path bad = create_mixed_trace(env, 120000, 0);
+        const dstd::Path good = create_metadata_trace(env);
+        const auto rows =
+            View::from_files({ViewFile{bad, determine_index_path(bad)},
+                              ViewFile{good, determine_index_path(good)}})
+                .cancel_when([] { return has_stopped.load(); })
+                .lazy();
+        REQUIRE(run(rows.collect()).num_rows() > 120000);
+        SUBCASE("it failed") {
+            // A wrong checksum that the index does not know of.
+            const auto written = ok(dstd::fs::mtime_ns(bad));
+            dstd::String bytes = ok(dstd::fs::read_file(bad));
+            std::fill_n(bytes.end() - 8, 4, '\0');
+            ok(dstd::fs::write_file(bad, bytes));
+            ok(dstd::fs::set_mtime_ns(bad, written));
+        }
+        SUBCASE("it was stopped") { is_to_stop = true; }
+        g_sealed_units = 0;
+        g_was_unit_late = false;
+        views::detail::g_scan_unit_probe =
+            [](const views::detail::ScanUnit& unit, bool sealed) {
+                if (sealed)
+                    ++g_sealed_units;
+                else if (unit.seq == 0 &&
+                         wait_at_most_5s([] { return g_sealed_units > 0; })) {
+                    g_was_unit_late = true;
+                    has_stopped = is_to_stop.load();
+                }
+            };
+        const auto reset =
+            dstd::defer([] { views::detail::g_scan_unit_probe = nullptr; });
+        const auto read =
+            [](dataframe::LazyFrame lf, std::int64_t& bad_rows,
+               std::int64_t& good_rows) -> coro::CoroTask<dstd::Result<void>> {
+            auto frames = lf.stream(4096);
+            for (;;) {
+                auto part = co_await frames.next();
+                if (!part) co_return dstd::Result<void>{};
+                if (!*part) co_return part->error();
+                for (std::int64_t i = 0; i < (*part)->num_rows(); ++i)
+                    ++(bstr(**part, i, "name") == "n" ? good_rows : bad_rows);
+            }
+        };
+        std::int64_t bad_rows = 0;
+        std::int64_t good_rows = 0;
+        const auto ended =
+            default_runtime().submit(read(rows, bad_rows, good_rows)).get();
+        // A stop is no error: the stream ends with the rows so far.
+        REQUIRE(ended.has_value() == is_to_stop);
+        if (!is_to_stop)
+            CHECK(ended.error().message().find("gzip decode failed") !=
+                  dstd::StringView::npos);
+        CHECK(g_was_unit_late);
+        CHECK(is_to_stop == (bad_rows == 0));
+        CHECK(good_rows == 0);
+    }
+
+    TEST_CASE("an ordered stream reads nothing before its first pull") {
+        TestEnvironment env(200);
+        static std::atomic<int> read_units;
+        const auto rows = view_of(create_metadata_trace(env)).lazy();
+        REQUIRE(run(rows.collect()).num_rows() == HELD_UNIT_ROWS / 2);
+        read_units = 0;
+        views::detail::g_scan_unit_probe = [](const views::detail::ScanUnit&,
+                                              bool) { ++read_units; };
+        const auto reset =
+            dstd::defer([] { views::detail::g_scan_unit_probe = nullptr; });
+        const auto cursor = ok(rows.open_cursor());
+        // Long enough for a scan of this trace to read its first units.
+        const auto end = dstd::steady_now() + std::chrono::milliseconds(100);
+        while (read_units == 0 && dstd::steady_now() < end)
+            std::this_thread::yield();
+        CHECK(read_units == 0);
+        CHECK(run(cursor->next(10)));
+        CHECK(read_units > 0);
     }
 
     TEST_CASE("a stop during a same-trace join releases both scans") {

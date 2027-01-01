@@ -124,6 +124,11 @@ class ViewSource : public dftracer::utils::dataframe::Source {
     /// A source over `plan`, made from this one's, that absorbed as much.
     dstd::SharedPtr<ViewSource> over(detail::ScanPlan plan) const;
 
+    /// This source with the columns that `read`, a source of the same columns,
+    /// gave so far. A plan made from them finds each at its place, also when
+    /// an index built since then lists more.
+    dstd::SharedPtr<ViewSource> with_columns_of(const ViewSource& read) const;
+
     /// The smaller of `bytes` and the budget of the view holds.
     dstd::SharedPtr<const dftracer::utils::dataframe::Source>
     with_memory_budget(std::uint64_t bytes) const override;

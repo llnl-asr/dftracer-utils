@@ -39,6 +39,12 @@ Query conjoin(const Query& a, const Query& b) {
                         clone(detail::QueryAccess::root(b))}));
 }
 
+Query disjoin(const Query& a, const Query& b) {
+    return detail::QueryAccess::from_node(
+        detail::make_node(detail::OrNode{clone(detail::QueryAccess::root(a)),
+                                         clone(detail::QueryAccess::root(b))}));
+}
+
 dftracer::utils::dstd::Expected<Query, DuqlError> Query::from_string(
     dstd::StringView input) {
     auto result = parse(input);

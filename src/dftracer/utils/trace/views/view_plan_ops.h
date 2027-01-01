@@ -127,7 +127,9 @@ ScanPlan select(const ScanPlan& plan, dstd::Vector<dstd::String> cols);
 ScanPlan name_columns(const ScanPlan& plan,
                       dstd::Vector<dataframe::Field> columns,
                       dstd::Vector<dstd::String> scalar);
+/// Zero is no limit; @ref empty_window is the plan that gives no events.
 ScanPlan limit(const ScanPlan& plan, std::uint64_t n);
+ScanPlan empty_window(const ScanPlan& plan);
 ScanPlan offset(const ScanPlan& plan, std::uint64_t n);
 ScanPlan sort_by(const ScanPlan& plan, dstd::String column,
                  bool descending = false);

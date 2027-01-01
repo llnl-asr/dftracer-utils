@@ -2,6 +2,7 @@
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/expr.h>
+#include <dftracer/utils/dataframe/internal/lazy_plan.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/query/overlap.h>
 #include <dftracer/utils/dataframe/query/vectorize.h>
@@ -487,7 +488,7 @@ Status Applier::asof_lookup(
                               "dftu.frame.asof)">(
         l.name, keys_text, a.time.text,
         DIRECTIONS[static_cast<std::size_t>(a.direction)],
-        a.tolerance ? dstd::fmt<" within {}">(number_text(*a.tolerance))
+        a.tolerance ? dstd::fmt<" within {}">(duql::number_text(*a.tolerance))
                     : dstd::String()));
     v_ = v_.with_lazy(v_.lazy().frame_op("dftu.frame.asof", args,
                                          {std::move(side)}, std_strs(out)));
@@ -701,16 +702,15 @@ Status Applier::overlap_lookup(
 dstd::Result<dataframe::DataType> Applier::unify(dstd::StringView name,
                                                  const dataframe::DataType& a,
                                                  const dataframe::DataType& b) {
+    using dataframe::TypeId;
     // The values of both sides tell the type of an open column.
-    if (a.id == dataframe::TypeId::Unknown)
-        return dataframe::is_nested(b.id) ? b : a;
-    if (b.id == dataframe::TypeId::Unknown)
-        return dataframe::is_nested(a.id) ? a : b;
+    if (a.id == TypeId::Unknown) return dataframe::is_nested(b.id) ? b : a;
+    if (b.id == TypeId::Unknown) return dataframe::is_nested(a.id) ? a : b;
     if (a == b) return a;
-    if (is_number(a.id) && is_number(b.id))
-        return dataframe::scalar(is_integer(a.id) && is_integer(b.id)
-                                     ? dataframe::TypeId::Int64
-                                     : dataframe::TypeId::Float64);
+    if (is_number(a.id) && is_number(b.id)) {
+        const TypeId both[] = {a.id, b.id};
+        return dataframe::scalar(shared_number(both));
+    }
     return refuse<
         "'union' gives column '{}' as {} and {}; convert one with int(), "
         "float() or string()">(name, dataframe::type_name(a.id),
@@ -719,22 +719,30 @@ dstd::Result<dataframe::DataType> Applier::unify(dstd::StringView name,
 
 namespace {
 
-// `c` as a column of `type` when one is known, a list or object of another type
-// as null.
+// `c` as a column that meets others in one of `type`, a list or object of
+// another type as null.
 dstd::Result<dataframe::Series> as_type(const dataframe::Series& c,
                                         const dataframe::DataType& type) {
-    if (type.id == dataframe::TypeId::Unknown || c.data_type() == type)
+    const dataframe::TypeId to = meeting_type(c.type(), type.id);
+    if (to == c.type() &&
+        (type.id == dataframe::TypeId::Unknown || c.data_type() == type))
         return c.share();
-    if (dataframe::is_nested(c.type()) || dataframe::is_nested(type.id))
+    if (dataframe::is_nested(c.type()) || dataframe::is_nested(to))
         return null_cell(type).take(dstd::Vector<std::int64_t>(
             static_cast<std::size_t>(c.length()), 0));
     const dataframe::Expr in = dataframe::expr_col(0);
     const dataframe::Series* inputs[] = {&c};
     return dataframe::eval(
-        type.id == dataframe::TypeId::String
+        to == dataframe::TypeId::String
             ? dataframe::expr_convert(dataframe::ConvertOp::String, in)
-            : dataframe::expr_cast(type.id, in),
+            : dataframe::expr_cast(to, in),
         inputs);
+}
+
+bool has_null_literal(dataframe::TypeId t) {
+    using dataframe::TypeId;
+    return is_number(t) || t == TypeId::Bool || t == TypeId::String ||
+           t == TypeId::Binary;
 }
 
 }  // namespace
@@ -777,46 +785,51 @@ View Applier::align(View v, dstd::Vector<dataframe::query::VectorColumn> cols,
                 : dataframe::expr_cast(w.type.id, c));
         it->type = w.type;
     }
-    if (by_batch.empty()) return v.with_lazy(v.lazy().select(std_strs(order)));
+    const auto names = std_strs(order);
+    if (by_batch.empty()) return v.with_lazy(v.lazy().select(names));
     dataframe::Schema schema;
     for (const auto& w : want)
         schema.fields.push_back(dataframe::Field{w.name, w.type, true});
-    return v.with_lazy(map_source(
-        v.lazy(), std::move(schema),
-        [by_batch = std::move(by_batch), order = std::move(order)](
-            dataframe::DataFrame f) -> dstd::Result<dataframe::DataFrame> {
-            const std::int64_t n = f.num_rows();
-            dataframe::DataFrame out;
-            for (const dstd::String& name : order) {
-                const std::int64_t at = f.column_index(name);
-                const auto typed = std::find_if(
-                    by_batch.begin(), by_batch.end(),
-                    [&](const auto& b) { return b.first == name; });
-                out.names.emplace_back(name);
-                if (typed == by_batch.end() && at >= 0) {
-                    out.columns.push_back(
-                        f.columns[static_cast<std::size_t>(at)].share());
-                    continue;
+    // A map can give more columns than its schema, and the select ends that.
+    return v.with_lazy(
+        map_source(
+            v.lazy(), std::move(schema),
+            [by_batch = std::move(by_batch), order = std::move(order)](
+                dataframe::DataFrame f) -> dstd::Result<dataframe::DataFrame> {
+                const std::int64_t n = f.num_rows();
+                dataframe::DataFrame out;
+                for (const dstd::String& name : order) {
+                    const std::int64_t at = f.column_index(name);
+                    const auto typed = std::find_if(
+                        by_batch.begin(), by_batch.end(),
+                        [&](const auto& b) { return b.first == name; });
+                    out.names.emplace_back(name);
+                    if (typed == by_batch.end() && at >= 0) {
+                        out.columns.push_back(
+                            f.columns[static_cast<std::size_t>(at)].share());
+                        continue;
+                    }
+                    const dataframe::DataType type =
+                        typed == by_batch.end()
+                            ? dataframe::scalar(dataframe::TypeId::Unknown)
+                            : typed->second;
+                    if (at < 0) {
+                        out.columns.push_back(
+                            type.id == dataframe::TypeId::Unknown
+                                ? dataframe::untyped_nulls(n)
+                                : null_cell(type).take(
+                                      dstd::Vector<std::int64_t>(
+                                          static_cast<std::size_t>(n), 0)));
+                        continue;
+                    }
+                    auto column =
+                        as_type(f.columns[static_cast<std::size_t>(at)], type);
+                    if (!column) return column.error();
+                    out.columns.push_back(std::move(*column));
                 }
-                const dataframe::DataType type =
-                    typed == by_batch.end()
-                        ? dataframe::scalar(dataframe::TypeId::Unknown)
-                        : typed->second;
-                if (at < 0) {
-                    out.columns.push_back(
-                        type.id == dataframe::TypeId::Unknown
-                            ? dataframe::untyped_nulls(n)
-                            : null_cell(type).take(dstd::Vector<std::int64_t>(
-                                  static_cast<std::size_t>(n), 0)));
-                    continue;
-                }
-                auto column =
-                    as_type(f.columns[static_cast<std::size_t>(at)], type);
-                if (!column) return column.error();
-                out.columns.push_back(std::move(*column));
-            }
-            return out;
-        }));
+                return out;
+            })
+            .select(names));
 }
 
 void Applier::show_named(
@@ -970,9 +983,15 @@ Status Applier::stage(const duql::PipelineUnion& u) {
                 it->type = c.type;
         }
     }
+    // The rows that have the column give a type that no null literal has.
+    for (auto& w : want)
+        if (!has_null_literal(w.type.id) && !dataframe::is_nested(w.type.id) &&
+            (!index(w.name) || theirs_at(w.name) == other.cols.end()))
+            w.type = dataframe::scalar(dataframe::TypeId::Unknown);
     View mine = align(v_, cols_, want);
     View theirs = align(other.view, other.cols, want);
-    v_ = v_.with_lazy(mine.lazy().concat(theirs.lazy()));
+    v_ = v_.with_lazy(
+        dataframe::detail::concat_by_values(mine.lazy(), theirs.lazy()));
     cols_ = std::move(want);
     return {};
 }

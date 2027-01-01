@@ -9,16 +9,17 @@ then puts the label side's index and the key column as pandas does."""
 from __future__ import annotations
 
 from collections import Counter
-from typing import TYPE_CHECKING, NamedTuple, Optional, Sequence, Tuple, cast
+from typing import TYPE_CHECKING, Iterable, NamedTuple, Optional, Sequence, Tuple, cast
 
 from . import dftracer_utils_ext as _ext
 from ._agg import free_names
 from ._enums import DType
+from ._reindex import align_rows
 from ._series import Series
-from ._series_index import default_name, public_name
+from ._series_index import default_name, frame_under, public_name
 
 if TYPE_CHECKING:
-    from ._dataframe import DataFrame
+    from ._dataframe import DataFrame, _Origin
 
 Suffixes = Tuple[Optional[str], Optional[str]]
 
@@ -95,15 +96,15 @@ def suffix_maps(
     if len(suffixes) != 2:
         raise ValueError("suffixes must be a pair of two strings or None")
     lsuf, rsuf = (s or "" for s in suffixes)
-    seen = set(right)
-    clash = [c for c in left if c in seen]
+    mine, theirs = set(left), set(right)
+    clash = [c for c in left if c in theirs]
     if not clash:
         return {}, {}
     if not lsuf and not rsuf:
         raise ValueError(f"columns overlap but no suffix specified: {clash}")
     lmap = {c: c + lsuf for c in clash} if lsuf else {}
-    rmap = {c: c + rsuf for c in clash} if rsuf else {}
-    names = [lmap.get(c, c) for c in left] + [rmap.get(c, c) for c in right]
+    rmap = {c: c + rsuf for c in right if c in mine} if rsuf else {}
+    names = [lmap.get(c, c) for c in mine] + [rmap.get(c, c) for c in theirs]
     repeated = sorted(n for n, count in Counter(names).items() if count > 1)
     if repeated:
         raise ValueError(
@@ -130,25 +131,49 @@ def label_join(left: DataFrame, right: DataFrame, how: str, suffixes: Suffixes) 
     if _same_labels(left, right):
         return _named_levels_join(left, right, how, suffixes, positional=True)
     lmap, rmap = suffix_maps(left.columns, right.columns, suffixes)
-    a, b = _ext.DataFrame._align_rows(left, right, _CODES[how], None)
-    out = _frame(_ext.DataFrame.rename(a, lmap) if lmap else a)
-    other = _frame(b)
-    if how == "right":
-        have = list(out.index_names())
-        want = list(right.index_names()) or [default_name(i) for i in range(len(have))]
-        if have != want:
-            clash = [n for n in want if n in out.columns]
-            if clash:
-                raise ValueError(f"join: the index level {clash[0]!r} is also a column name")
-            renamed = _ext.DataFrame.rename(out, dict(zip(have, want)))
-            out = _frame(_ext.DataFrame.with_index(renamed, want))
-    taken = set(out.index_names())
-    for name in other.columns:
-        shown = rmap.get(name, name)
-        if shown in taken:
-            raise ValueError(f"join: the column {shown!r} is also an index level name")
-        out = out.with_column(shown, other[name])
-    return out
+    a, b = align_rows(left, right, _CODES[how], None)
+    _, levels, mine, places = a._apart()
+    theirs = b._data_only()
+    names = (right if how == "right" else left).index_names()
+    names = names or [default_name(i) for i in range(len(levels))]
+    data = _from_columns(
+        [*(lmap.get(c, c) for c in left.columns), *(rmap.get(c, c) for c in right.columns)],
+        [column for part in (mine, theirs) for _, column in part.items()],
+    )
+    at = [*places, *range(len(places), len(places) + len(right.columns))]
+    out = frame_under(data, names, levels, at)
+    return _marked(out, left, right, how, zip(_index_of(left), _index_of(right)))
+
+
+def _from_columns(names: Sequence[str], columns: Sequence[Series]) -> DataFrame:
+    return _frame(_ext._dataframe_from_columns(names, columns))
+
+
+def _marked(
+    out: DataFrame,
+    left: DataFrame,
+    right: DataFrame,
+    how: str,
+    levels: Iterable[_Origin],
+    columns: Iterable[_Origin] | None = None,
+) -> DataFrame:
+    """``out``, a join of both frames, with the ordered category of each index level and
+    each column, by place, from where it came: all of ``left``, then all of ``right``,
+    unless ``columns`` says it. A key column has an order only when both sides have it."""
+    from ._dataframe import _side_marks
+
+    held = _origins(left, right) if columns is None else columns
+    out = _side_marks(out, left, right, how, zip(out.index_names(), levels))
+    return _side_marks(out, left, right, "inner", zip(out.columns, held))
+
+
+def _index_of(frame: DataFrame) -> list[str]:
+    """The index levels of ``frame``, or the name of its row numbers."""
+    return frame.index_names() or [default_name(0)]
+
+
+def _origins(left: DataFrame, right: DataFrame) -> list[_Origin]:
+    return [*((c, None) for c in left.columns), *((None, c) for c in right.columns)]
 
 
 def _named_levels_join(
@@ -180,17 +205,17 @@ def _named_levels_join(
         *(n for n in (*lpub, *rpub) if n is not None),
     ]
     tmp = _temp_names((len(lint), len(rint)), len(pairs), taken)
-    ltag, rtag = dict(zip(lint, tmp.ltag)), dict(zip(rint, tmp.rtag))
-    lside = [(n, ltag[i]) for n, i in zip(lpub, lint)] if lint else [(None, tmp.lid)]
-    rside = [(n, rtag[i]) for n, i in zip(rpub, rint)] if rint else [(None, tmp.rid)]
+    lside = list(zip(lpub, tmp.ltag or [tmp.lid]))
+    rside = list(zip(rpub, tmp.rtag or [tmp.rid]))
 
-    def flat(frame: DataFrame, mapping: dict[str, str]) -> _ext.DataFrame:
-        columns = frame._names()
-        plain = _ext.DataFrame.with_index(_ext.DataFrame.select(frame, *columns), [])
-        return _ext.DataFrame.rename(plain, mapping)
+    def flat(frame: DataFrame, tags: list[str], mapping: dict[str, str]) -> _ext.DataFrame:
+        _, levels, data, _ = frame._apart()
+        columns = dict(data.items())
+        names = [*tags, *(mapping.get(c, c) for c in columns)]
+        return _from_columns(names, [*levels, *columns.values()])
 
-    lf = _ext.DataFrame.with_row_index(flat(left, {**lmap, **ltag}), tmp.lid)
-    rf = _ext.DataFrame.with_row_index(flat(right, {**rmap, **rtag}), tmp.rid)
+    lf = _ext.DataFrame.with_row_index(flat(left, tmp.ltag, lmap), tmp.lid)
+    rf = _ext.DataFrame.with_row_index(flat(right, tmp.rtag, rmap), tmp.rid)
     ltmp = [lside[i][1] for i, _ in pairs]
     rtmp = [rside[j][1] for _, j in pairs]
     retype: dict[int, DType] = {}
@@ -236,18 +261,21 @@ def _named_levels_join(
         levels = first + [e for e in second if e[2] is None]
     names_out = [lmap.get(c, c) for c in left.columns] + [rmap.get(c, c) for c in right.columns]
     final = [n if n is not None else default_name(p) for p, (n, _, _) in enumerate(levels)]
-    clash = [n for n in final if n in names_out]
-    if clash:
-        raise ValueError(f"join: the index level {clash[0]!r} is also a column name")
     out = joined
-    for name, (_, tag, k) in zip(final, levels):
-        out = out.with_column(name, joined[tag] if k is None else keys[k])
+    for _, tag, k in levels:
+        if k is not None:
+            out = out.with_column(tag, keys[k])
     if how in ("outer", "full") and keys:
         for k in keys:
             out = out.with_column(tmp.sk[k], keys[k])
         out = out.sort_by_multi([tmp.sk[k] for k in keys], nulls_last=True)
-    picked = _ext.DataFrame.select(out, *names_out, *final)
-    return _frame(_ext.DataFrame.with_index(picked, final))
+    data = _frame(_ext.DataFrame.select(out, *names_out))
+    out = frame_under(data, final, [out._col(tag) for _, tag, _ in levels])
+    origin: dict[str, _Origin] = {tag: (n, None) for (_, tag), n in zip(lside, _index_of(left))}
+    origin.update((tag, (None, n)) for (_, tag), n in zip(rside, _index_of(right)))
+    for i, j in pairs:
+        origin[lside[i][1]] = origin[rside[j][1]] = (_index_of(left)[i], _index_of(right)[j])
+    return _marked(out, left, right, how, [origin[tag] for _, tag, _ in levels])
 
 
 def _same_labels(left: DataFrame, right: DataFrame) -> bool:
@@ -296,8 +324,7 @@ def _keyed_join(
 
 def _plain(frame: DataFrame, mapping: dict[str, str]) -> _ext.DataFrame:
     """The data columns of ``frame``, renamed, with no index."""
-    cols = frame.columns
-    out = _ext.DataFrame.with_index(_ext.DataFrame.select(frame, *cols), [])
+    out = frame._data_only()
     return _ext.DataFrame.rename(out, mapping) if mapping else out
 
 
@@ -332,7 +359,7 @@ def index_merge(
         )
     names_out = [lmap.get(c, c) for c in lcols] + [rmap.get(c, c) for c in rcols]
     tmp = _temp_names(
-        (0, 0),
+        (len(left.index_names()) or 1, len(right.index_names()) or 1),
         len(lkeys),
         [*names_out, *names, *left.index_names(), *right.index_names()],
     )
@@ -349,6 +376,9 @@ def index_merge(
     lhas = lid.notna()
     replaced: dict[str, Series] = {}
     inserted: list[tuple[int, str, Series]] = []
+    origins = _origins(left, right)
+    from_left = left_on or _index_of(left)
+    from_right = right_on or _index_of(right)
     for i, name in enumerate(names):
         lkey, rkey = joined[ltmp[i]], joined[rtmp[i]]
         if name in names_out:
@@ -357,17 +387,16 @@ def index_merge(
                     replaced[name] = joined[name].where(lhas, rkey)
             elif rid.null_count:
                 replaced[name] = lkey.where(lhas, joined[name])
+            origins[names_out.index(name)] = (from_left[i], from_right[i])
         else:
             inserted.append((i, name, lkey.where(lhas, rkey)))
 
     labels, from_id = (right, rid) if left_on is None else (left, lid)
-    level_names = labels.index_names() or [default_name(0)]
+    level_names = _index_of(labels)
+    tags = tmp.rtag if left_on is None else tmp.ltag
     key_levels = lkeys if left_on is None else rkeys
     wraps = len(key_levels) > 1 and len(labels) > 0
     take = from_id.fill_null(len(labels) - 1 if wraps else -1)
-    clash = [n for n in level_names if n in names_out or any(n == k for _, k, _ in inserted)]
-    if clash:
-        raise ValueError(f"merge: the index level {clash[0]!r} is also a column name")
     out = joined
     if how in ("outer", "full"):
         sort_keys = tmp.sk
@@ -375,12 +404,16 @@ def index_merge(
             out = out.with_column(sort_name, joined[ltmp[i]].where(lhas, joined[rtmp[i]]))
     for name, series in {**replaced, **{k: s for _, k, s in inserted}}.items():
         out = out.with_column(name, series)
-    for name, level in zip(level_names, labels.index_levels()):
+    for name, level in zip(tags, labels.index_levels()):
         out = out.with_column(name, level.gather(take))
     if how in ("outer", "full"):
         out = out.sort_by_multi(sort_keys, nulls_last=True)
     order = list(names_out)
     for i, name, _ in inserted:
         order.insert(i, name)
-    picked = _ext.DataFrame.select(out, *order, *level_names)
-    return _frame(_ext.DataFrame.with_index(picked, level_names))
+        origins.insert(i, (from_left[i], from_right[i]))
+    data = _frame(_ext.DataFrame.select(out, *order))
+    out = frame_under(data, level_names, [out._col(tag) for tag in tags])
+    own = labels is left
+    levels = [(n, None) if own else (None, n) for n in labels.index_names()]
+    return _marked(out, left, right, how, levels, origins)

@@ -4,6 +4,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/json/dom_form.h>
+#include <dftracer/utils/json/line.h>
 #include <doctest/doctest.h>
 #include <simdjson.h>
 
@@ -103,6 +104,60 @@ TEST_CASE("a line that cannot be read in full gives false and no text") {
     CHECK_FALSE(json::dom_form(R"({"a":tru,"b":1})", out));
     CHECK(out.empty());
     CHECK_FALSE(json::dom_form("", out));
+}
+
+TEST_CASE("a JSON value is one by the grammar, whatever its size or depth") {
+    simdjson::dom::parser parser;
+    const auto is_value = [&](dstd::StringView text) {
+        const auto out = json::is_json_value(parser, text, "a test");
+        REQUIRE(out.has_value());
+        return *out;
+    };
+    const dstd::String digits(400, '7');
+    dstd::String deep(3000, '[');
+    deep.append(3000, ']');
+    const dstd::StringView good[] = {"1",
+                                     "-0.5e-3",
+                                     "1e400",
+                                     "{\"a\":[1e+999,-1E400]}",
+                                     " \"x\" ",
+                                     "null",
+                                     "true",
+                                     "[]",
+                                     "{\n  \"a\": 1\r\n}",
+                                     "\"\\ud800\"",
+                                     "\"\\ud83d\\ude00\"",
+                                     "[1e400,\"\\\\ud8\",\"1e400\"]",
+                                     digits,
+                                     deep};
+    for (const dstd::StringView text : good) {
+        CAPTURE(text.substr(0, 40));
+        CHECK(is_value(text));
+    }
+    const dstd::StringView bad[] = {
+        "",        " ",          "oops",     "nul",     "1 2", "01",
+        "1e",      "1e400x",     "[1e400",   "+1",      "\"a", "\"a\tb\"",
+        "\"\\q\"", "\"\\ud80\"", "[1e400,]", "{\"a\"}", "'a'", "\"\\ud800\" 1",
+        "-",       "1e400-3",    "\"\xff\""};
+    for (const dstd::StringView text : bad) {
+        CAPTURE(text);
+        CHECK_FALSE(is_value(text));
+    }
+    deep.pop_back();
+    CHECK_FALSE(is_value(deep));
+}
+
+TEST_CASE("a value on one line keeps the white space in its strings") {
+    const auto one_line = [](dstd::StringView text) {
+        dstd::String out(text.size(), '\0');
+        out.resize(json::write_one_line(text, out.data()));
+        return out;
+    };
+    CHECK(one_line(" {\n \"a b\" : [ 1 ,\r\n 2 ] }\t") == "{\"a b\":[1,2]}");
+    CHECK(one_line("\"a \\\" b\\\\\" ") == "\"a \\\" b\\\\\"");
+    CHECK(json::needs_one_line(" 1"));
+    CHECK(json::needs_one_line("[1,\n2]"));
+    CHECK_FALSE(json::needs_one_line("[1, 2]"));
 }
 
 TEST_CASE("the tail of a cut line is not a line") {

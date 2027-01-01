@@ -73,6 +73,7 @@ The verb chooses what is written.
 
 A ``TraceViewer.sink_trace`` of the viewer's own events (no column op, select, row window or ``partition_by``) writes each event line as the trace holds it.
 So a key that no column carries stays.
+Any other plan writes each value of an ``args.<key>`` column with its JSON type, so 5 stays 5 and "5" stays "5".
 
 Options:
 

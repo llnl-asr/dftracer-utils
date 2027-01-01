@@ -16,6 +16,7 @@
 #include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/lookup.h>
+#include <dftracer/utils/json/line.h>
 #include <dftracer/utils/memory/config.h>
 
 #include <algorithm>
@@ -122,9 +123,8 @@ std::size_t flat_key_bytes(const DataFrame& f,
 
 // Whether `text` can be a JSON string, number or bool, by how it starts.
 bool starts_as_scalar(dstd::StringView text) {
-    const std::size_t at = text.find_first_not_of(" \t\n\r");
-    if (at == dstd::StringView::npos) return false;
-    const dstd::StringView from = text.substr(at);
+    const dstd::StringView from = json::trim_space(text);
+    if (from.empty()) return false;
     return from[0] == '"' || from[0] == '-' ||
            (from[0] >= '0' && from[0] <= '9') || from.starts_with("true") ||
            from.starts_with("false");
@@ -147,7 +147,8 @@ void append_text_key(dstd::String& out, dstd::StringView cell) {
         held.assign(*text);
         cell = held;
     }
-    duql::append_string_key(out, cell);
+    // A probe reads the text of a JSON cell without the white space around it.
+    duql::append_string_key(out, json::trim_space(cell));
 }
 
 // The keys of a side's rows, equal where a probe finds two rows equal: a probe

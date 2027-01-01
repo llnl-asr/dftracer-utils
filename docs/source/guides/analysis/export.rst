@@ -219,6 +219,9 @@ A dictionary-encoded column keeps its nulls.
 ``to_list``, ``to_numpy`` and pandas string columns decode each dictionary value once, not once per row.
 
 ``from_arrow`` holds ``string`` and ``binary`` text as 16-byte views into the Arrow buffers, as polars does, and ``to_arrow`` copies it back into that type.
+A column with the ``arrow.json`` extension is checked once when it comes in.
+A cell that is not JSON is an error with the column and the row.
+A value with a line break or white space around it is stored on one line.
 A column that came in as ``string_view`` or ``binary_view`` exports as a view array with zero copy on pyarrow 16 or later.
 ``large_string`` and ``large_binary`` stay as they came in.
 ``to_polars`` reads the native Arrow stream through polars' own Arrow import on polars 1.3 or later without pyarrow.
@@ -364,6 +367,7 @@ Write a new trace
 To export matching events back out as a re-indexable ``.pfw.gz`` trace rather than a table, use the trace query's own export path.
 Use ``sink_json`` in C++ for newline-delimited events.
 Use ``sink_trace`` in C++ or ``TraceViewer.sink_trace(path)`` in Python for the parallel multi-member writer.
+``sink_trace`` keeps the events in the order of the trace, and ``sink_json`` writes them as the scan finishes them.
 See :doc:`../../api/trace_viewer`.
 
 A worked round trip

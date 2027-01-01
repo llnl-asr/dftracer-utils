@@ -289,6 +289,7 @@ Nulls, NaN and sort order
    * - Every sort
      - Stable in every mode.
        Equal values and nulls keep their input order, also with ``descending=True`` and nulls first.
+       A lazy sort over a trace gives equal values in no set order, and the duql ``sort`` stage keeps their order.
        The engine sort takes ``nulls_last`` itself, per key for a frame.
    * - Lazy sort with nulls first
      - Not pushed into a source that sorts, because such a source orders nulls last.

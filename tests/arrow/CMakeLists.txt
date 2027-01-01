@@ -12,6 +12,7 @@ set(ARROW_TEST_SOURCES
     test_arrow_index.cpp
     test_arrow_ipc_reader.cpp
     test_arrow_ipc_writer.cpp
+    test_arrow_json.cpp
     test_arrow_stream.cpp
     test_schema_reconcile.cpp
     test_arrow.cpp

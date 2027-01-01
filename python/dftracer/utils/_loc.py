@@ -16,7 +16,7 @@ from __future__ import annotations
 import builtins
 import datetime
 import sys
-from typing import TYPE_CHECKING, Any, Sequence, cast
+from typing import TYPE_CHECKING, Any, Sequence, TypeVar, cast
 
 from . import dftracer_utils_ext as _ext
 from ._agg import AggForm, AggKeyword, AggTuple, free_name, reduce_tuples
@@ -24,7 +24,9 @@ from ._apply import Row
 from ._convert import temporal_from_values, values_like
 from ._enums import DType, unit_letters
 from ._expr import Expr, col, collect_columns, lit, when
+from ._groupby import can_free, freed, keys_shown
 from ._series import Series
+from ._series_index import frame_under
 
 if TYPE_CHECKING:
     import numpy as np
@@ -34,6 +36,7 @@ if TYPE_CHECKING:
     from ._expr import Expr
     from ._lazyframe import LazyFrame
 
+_C = TypeVar("_C")
 _ROW = "__dftu_loc_row__"
 # A plan has no length until it runs; an open slice end / a position bound.
 _LAZY_END = 2**62
@@ -181,7 +184,7 @@ class Labels:
         if not self.names:
             return None
         if self.frame is not None:
-            return _ext.DataFrame.__getitem__(self.frame, self.names[i])
+            return _ext.DataFrame._index_level(self.frame, i)
         assert self.series is not None
         return self.series._index_level(i)
 
@@ -452,7 +455,9 @@ def rows_by_level(labels: Labels, level: object, key: object) -> Rows:
     return Rows.take(rows.positions, drop=(at,))
 
 
-def columns_by_position(names: list[str], key: object) -> tuple[list[str], bool]:
+def columns_by_position(names: Sequence[_C], key: object) -> tuple[list[_C], bool]:
+    """The ``names`` that an ``iloc`` key picks, and whether it picks one. A
+    frame gives the numbers of its columns, as a name can repeat."""
     if _is_all(key):
         return list(names), False
     if isinstance(key, bool):
@@ -466,6 +471,26 @@ def columns_by_position(names: list[str], key: object) -> tuple[list[str], bool]
     if isinstance(key, (list, tuple, range)):
         return [names[int(k)] for k in key], False
     raise TypeError(f"iloc: cannot select columns with {type(key).__name__}")
+
+
+def places_by_name(names: list[str], key: object) -> tuple[list[int], bool]:
+    """As :func:`columns_by_name`, the numbers of the columns: a list or a slice
+    takes each column of a repeated name, a name the first."""
+    if _is_all(key):
+        return list(range(len(names))), False
+    if isinstance(key, builtins.slice) and key.stop is not None:
+        columns_by_name(names, key)
+        lo = 0 if key.start is None else names.index(key.start)
+        return list(range(lo, len(names) - names[::-1].index(key.stop))), False
+    picked, one = columns_by_name(names, key)
+    if one:
+        return [names.index(picked[0])], True
+    if isinstance(key, builtins.slice):
+        return list(range(len(names) - len(picked), len(names))), False
+    places: dict[str, list[int]] = {}
+    for i, name in enumerate(names):
+        places.setdefault(name, []).append(i)
+    return [i for name in picked for i in places[name]], False
 
 
 def columns_by_name(names: list[str], key: object, new_ok: bool = False) -> tuple[list[str], bool]:
@@ -623,14 +648,14 @@ def _per_column(value: object) -> list[Series] | None:
     from ._dataframe import DataFrame
 
     if isinstance(value, DataFrame):
-        return [value[c] for c in value.columns]
+        return [column for _, column in value.items()]
     if isinstance(value, (list, tuple)) and value and all(isinstance(v, Series) for v in value):
         return list(value)
     return None
 
 
 def _check_per_column(
-    columns: list[str], series: list[Series], n: int, mask: Series | None
+    columns: Sequence[str], series: list[Series], n: int, mask: Series | None
 ) -> None:
     """The counts and row counts of a multi-column assignment, before any write."""
     if len(columns) != len(series):
@@ -644,10 +669,11 @@ def _check_per_column(
             raise ValueError(f"assign: column {name!r} gets {len(s)} rows; {what} {selected}")
 
 
-def assign_rows(df: DataFrame, rows: Rows, columns: list[str], value: object) -> None:
+def assign_rows(df: DataFrame, rows: Rows, columns: Sequence[str | int], value: object) -> None:
     """``df.loc[rows, columns] = value``: each column rebuilt where the rows
     select, the handle rebound to the new frame. A frame or a list of Series
-    gives each target column the value at the same position."""
+    gives each target column the value at the same position. A name writes each
+    column of that name, a number the one column of ``df.columns``."""
     if isinstance(value, dict):
         for name, v in value.items():
             assign_rows(df, rows, [str(name)], v)
@@ -656,12 +682,18 @@ def assign_rows(df: DataFrame, rows: Rows, columns: list[str], value: object) ->
     mask = _mask_of(df, rows)
     per_column = _per_column(value)
     if per_column is not None:
-        _check_per_column(columns, per_column, n, mask)
+        placed: list[str | int] = []
+        for key in columns:
+            at = _ext.DataFrame._data_places(df, key) if isinstance(key, str) else [key]
+            placed += at or [key]
+        columns = placed
+        names = [df.columns[key] if isinstance(key, int) else key for key in columns]
+        _check_per_column(names, per_column, n, mask)
         before = _ext.DataFrame.share(df)
         marks = getattr(df, "_marks", None)
         try:
-            for name, series in zip(columns, per_column):
-                assign_rows(df, rows, [name], series)
+            for key, series in zip(columns, per_column):
+                assign_rows(df, rows, [key], series)
         except BaseException:
             rebind(df, before)
             if marks is not None:
@@ -671,25 +703,38 @@ def assign_rows(df: DataFrame, rows: Rows, columns: list[str], value: object) ->
     if mask is not None:
         value = _scatter(value, mask, n)
     native: DataFrame = df
-    for name in columns:
-        existing = _ext.DataFrame.__getitem__(native, name) if name in df else None
-        try:
-            new = _broadcast(value, n, existing)
-        except Exception as e:
-            if type(e) in (TypeError, ValueError):
-                raise
-            # A conversion error: the value does not fit the column.
-            raise TypeError(f"cannot assign {value!r} to column {name!r}: {e}") from None
-        if mask is not None:
-            if existing is None:
-                blank = _fill(None, n, new)
-                new = blank.mask(mask.fill_null(False), new)
-            else:
-                if existing.dtype != new.dtype:
-                    new = new.astype(existing.dtype)
-                new = existing.mask(mask.fill_null(False), new)
-        native = _ext.DataFrame.with_column(native, name, new)
-    rebind(df, native, columns)
+    names = []
+    for key in columns:
+        if isinstance(key, str):
+            name, places = key, _ext.DataFrame._data_places(native, key)
+        else:
+            name, places = native.columns[key], [key]
+        names.append(name)
+        held = {i: _ext.DataFrame._data_column(native, i) for i in places}
+        native = native._replaced({i: _written(value, mask, n, name, c) for i, c in held.items()})
+        if not places:
+            native = native._appended(name, _written(value, mask, n, name, None))
+    rebind(df, native, names)
+
+
+def _written(
+    value: object, mask: Series | None, n: int, name: str, existing: Series | None
+) -> Series:
+    """The column ``name`` after ``value`` is written on the rows of ``mask``."""
+    try:
+        new = _broadcast(value, n, existing)
+    except Exception as e:
+        if type(e) in (TypeError, ValueError):
+            raise
+        # A conversion error: the value does not fit the column.
+        raise TypeError(f"cannot assign {value!r} to column {name!r}: {e}") from None
+    if mask is None:
+        return new
+    if existing is None:
+        return _fill(None, n, new).mask(mask.fill_null(False), new)
+    if existing.dtype != new.dtype:
+        new = new.astype(existing.dtype)
+    return existing.mask(mask.fill_null(False), new)
 
 
 def rebind(df: DataFrame, new: _ext.DataFrame, written: Sequence[str] = ()) -> None:
@@ -709,6 +754,15 @@ def rebind(df: DataFrame, new: _ext.DataFrame, written: Sequence[str] = ()) -> N
         del df._marks
 
 
+def _column_at(df: DataFrame, place: int) -> Series:
+    """The column number ``place`` of ``df.columns``; read by name when the name
+    is its own, which keeps the kind pandas held it with."""
+    names = df.columns
+    if names.count(names[place]) == 1:
+        return df[names[place]]
+    return _ext.DataFrame._data_column(df, place)
+
+
 class ILoc:
     """``df.iloc``: rows and columns by position."""
 
@@ -717,45 +771,44 @@ class ILoc:
     def __init__(self, df: DataFrame) -> None:
         self._df = df
 
-    def _read(self, key: object) -> tuple[DataFrame, list[str], object, bool, bool]:
+    def _read(self, key: object) -> tuple[DataFrame, list[int], object, bool, bool]:
         df = self._df
         rk, ck = _split(key)
         rows, one_row = rows_by_position(len(df), rk)
-        cols, one_col = columns_by_position(df.columns, ck)
+        cols, one_col = columns_by_position(range(len(df.columns)), ck)
         return _apply_rows(df, rows), cols, ck, one_row, one_col
 
     def frame(self, key: object) -> DataFrame:
         """The rows and columns of ``key`` as a frame, whatever their number:
         what a plan, which is always a frame, gives for the key."""
         out, cols, ck, _, _ = self._read(key)
-        return out.select(*cols, *out.index_names()) if ck is not None else out
+        return out._columns_at(cols) if ck is not None else out
 
     def __getitem__(self, key: object) -> object:
         out, cols, ck, one_row, one_col = self._read(key)
         if one_row and one_col:
-            return out[cols[0]].item(0)
+            return _column_at(out, cols[0]).item(0)
         if one_row:
-            return Row({c: out[c].item(0) for c in cols})
+            names = out.columns
+            return Row.of([names[c] for c in cols], [_column_at(out, c).item(0) for c in cols])
         if one_col:
-            return out[cols[0]]
-        return out.select(*cols, *out.index_names()) if ck is not None else out
+            return _column_at(out, cols[0])
+        return out._columns_at(cols) if ck is not None else out
 
     def __setitem__(self, key: object, value: object) -> None:
         df = self._df
         rk, ck = _split(key)
         rows, _ = rows_by_position(len(df), rk)
-        cols, _ = columns_by_position(df.columns, ck)
+        cols, _ = columns_by_position(range(len(df.columns)), ck)
         assign_rows(df, rows, cols, value)
 
 
 def drop_index_levels(out: DataFrame, names: list[str], drop: tuple[int, ...]) -> DataFrame:
     """``out`` without the index levels ``drop`` (positions in ``names``): the
-    columns leave the frame, the others stay its index."""
+    levels leave the frame, the others stay its index."""
     if not drop:
         return out
-    gone = {names[i] for i in drop}
-    kept = [c for c in out._names() if c not in gone]
-    return out.select(*kept)
+    return out._keep_levels([i for i in range(len(names)) if i not in drop])
 
 
 class Loc:
@@ -772,12 +825,12 @@ class Loc:
         rk, ck = _split(key, labels.depth, df.columns)
         return rows_by_label(labels, rk), ck, labels
 
-    def _read(self, key: object) -> tuple[DataFrame, list[str], object, object, Rows, bool]:
+    def _read(self, key: object) -> tuple[DataFrame, list[int], object, object, Rows, bool]:
         df = self._df
         labels = Labels(df)
         rk, ck = _split(key, labels.depth, df.columns)
         rows = rows_by_label(labels, rk)
-        cols, one_col = columns_by_name(df.columns, ck)
+        cols, one_col = places_by_name(df.columns, ck)
         out = drop_index_levels(_apply_rows(df, rows), labels.names, rows.drop)
         return out, cols, ck, rk, rows, one_col
 
@@ -785,7 +838,7 @@ class Loc:
         """The rows and columns of ``key`` as a frame, whatever their number:
         what a plan, which is always a frame, gives for the key."""
         out, cols, ck, _, _, _ = self._read(key)
-        return out.select(*cols, *out.index_names()) if ck is not None else out
+        return out._columns_at(cols) if ck is not None else out
 
     def __getitem__(self, key: object) -> object:
         out, cols, ck, rk, rows, one_col = self._read(key)
@@ -794,11 +847,11 @@ class Loc:
         # gives its rows.
         if rows.one and len(out) == 1:
             if one_col:
-                return out[cols[0]].item(0)
+                return _column_at(out, cols[0]).item(0)
             return _row_series(out, cols, rk)
         if one_col:
-            return out[cols[0]]
-        return out.select(*cols, *out.index_names()) if ck is not None else out
+            return _column_at(out, cols[0])
+        return out._columns_at(cols) if ck is not None else out
 
     def __setitem__(self, key: object, value: object) -> None:
         df = self._df
@@ -808,25 +861,31 @@ class Loc:
             label, ck = _split(key, Labels(df).depth, df.columns)
             if not _is_one_label(label, Labels(df).depth):
                 raise
-            columns, _ = columns_by_name(df.columns, ck)
-            enlarge(df, label, columns, value)
+            places, _ = places_by_name(df.columns, [ck] if isinstance(ck, str) else ck)
+            enlarge(df, label, places, value)
             return
-        cols, _ = columns_by_name(df.columns, ck, new_ok=True)
+        cols: Sequence[str | int]
+        if _is_all(ck) or isinstance(ck, builtins.slice):
+            cols, _ = places_by_name(df.columns, ck)
+        else:
+            cols, _ = columns_by_name(df.columns, ck, new_ok=True)
         assign_rows(df, rows, cols, value)
 
 
-def _row_series(out: DataFrame, cols: list[str], label: object) -> Series | Row:
+def _row_series(out: DataFrame, places: list[int], label: object) -> Series | Row:
     """The one row of ``out`` as a Series of its values under the column names
     (the pandas row of ``loc``), named by the label when that is text. A row
     whose columns share no type has no Series in this engine (no object
     dtype) and comes back as a :class:`Row`."""
     from ._series_index import default_name, with_levels
 
-    values = [out[c].item(0) for c in cols]
+    shown = out.columns
+    cols = [shown[i] for i in places]
+    values = [_column_at(out, i).item(0) for i in places]
     try:
         row = Series.from_list(values)
     except ValueError:
-        return Row(dict(zip(cols, values)))
+        return Row.of(cols, values)
     named = with_levels(row, [default_name(0)], [Series.from_list(cols)])
     return named.rename(label if isinstance(label, str) else None)
 
@@ -841,14 +900,18 @@ def _is_one_label(key: object, depth: int) -> bool:
     return depth == 1 and not isinstance(key, (list, dict, Series, Expr, builtins.slice))
 
 
-def _row_values(columns: list[str], value: object) -> dict[str, object]:
-    """What each of ``columns`` gets of the ``value`` of a new row: a mapping
-    by name, a list or tuple by position, any other value for all of them."""
+def _row_values(names: list[str], places: list[int], value: object) -> dict[int, object]:
+    """What each of the columns at ``places`` in ``names`` gets of the ``value``
+    of a new row: a mapping by name, a list or tuple by position, any other value
+    for all of them."""
+    columns = [names[i] for i in places]
+    if isinstance(value, Row) and list(value) == columns:
+        value = list(value.values())
     if isinstance(value, dict) or isinstance(value, Row):
         unknown = [str(n) for n in value if n not in columns]
         if unknown:
             raise KeyError(f"{unknown} are not among the columns {columns}")
-        return {n: value[n] for n in columns if n in value}
+        return {i: value[names[i]] for i in places if names[i] in value}
     if isinstance(value, Series):
         value = value.to_list()
     if isinstance(value, (list, tuple)):
@@ -857,37 +920,34 @@ def _row_values(columns: list[str], value: object) -> dict[str, object]:
                 f"cannot set a row with mismatched columns: {len(value)} values "
                 f"for {len(columns)} columns"
             )
-        return dict(zip(columns, value))
-    return {n: value for n in columns}
+        return dict(zip(places, value))
+    return dict.fromkeys(places, value)
 
 
-def enlarge(df: DataFrame, label: object, columns: list[str], value: object) -> None:
-    """``df.loc[label, columns] = value`` for a label the index does not have
+def enlarge(df: DataFrame, label: object, columns: list[int], value: object) -> None:
+    """``df.loc[label, columns] = value``, the columns by their number, for a label the index does not have
     (pandas' setting with enlargement): one row at the end, the label in the
     index columns, ``value`` in ``columns`` and null in the rest. A frame with
     no index is labelled by its positions first, so the label must fit an
     Int64. The handle is rebound to the new frame."""
-    from ._dataframe import DataFrame
-
     base = df._labelled()
-    names = _ext.DataFrame.index_names(base)
-    given = _row_values(columns, value)
+    names, levels, data, places = base._apart()
+    shown = data._names()
+    given = _row_values(shown, columns, value)
     parts = list(label) if isinstance(label, tuple) else [label]
-    at_index = dict(zip(names, parts))
-    cells: dict[str, Series] = {}
-    for name in base.column_names:
-        existing = _ext.DataFrame.__getitem__(base, name)
-        if name in at_index:
-            try:
-                cells[name] = _broadcast(at_index[name], 1, existing)
-            except (TypeError, ValueError) as e:
-                raise TypeError(
-                    f"cannot add the label {label!r} to an index of "
-                    f"{existing.dtype.name.lower()} values: {e}"
-                ) from None
-        else:
-            cells[name] = _broadcast(given.get(name), 1, existing)
-    row = _ext.DataFrame.with_index(DataFrame.from_dict(cells), names)
+    labels: list[Series] = []
+    for part, level in zip(parts, levels):
+        try:
+            labels.append(_broadcast(part, 1, level))
+        except (TypeError, ValueError) as e:
+            raise TypeError(
+                f"cannot add the label {label!r} to an index of "
+                f"{level.dtype.name.lower()} values: {e}"
+            ) from None
+    cells = [
+        _broadcast(given.get(i), 1, _ext.DataFrame._data_column(data, i)) for i in range(len(shown))
+    ]
+    row = frame_under(_ext._dataframe_from_columns(shown, cells), names, labels, places)
     joined = _ext.DataFrame.concat(base, row)
     rebind(df, joined)
 
@@ -913,7 +973,7 @@ def set_series_label(s: Series, key: object, value: object) -> None:
     else:
         raise TypeError(_IMMUTABLE)
     frame = to_frame(s, _VALUE)
-    enlarge(frame, key, [_VALUE], value)
+    enlarge(frame, key, [0], value)
     grown = _ext.DataFrame.__getitem__(frame, _VALUE).rename(s.name)
     _ext.Series._replace(s, grown)
 
@@ -927,13 +987,14 @@ class At:
         self._df = df
         self._by_position = by_position
 
-    def _cell(self, key: object) -> tuple[Rows, str]:
+    def _cell(self, key: object) -> tuple[Rows, str | int]:
         if not isinstance(key, tuple) or len(key) != 2:
             raise TypeError("at / iat take [row, column]")
         rk, ck = key
+        cols: Sequence[str | int]
         if self._by_position:
             rows, _ = rows_by_position(len(self._df), rk)
-            cols, _ = columns_by_position(self._df.columns, ck)
+            cols, _ = columns_by_position(range(len(self._df.columns)), ck)
         else:
             rows = rows_by_label(Labels(self._df), rk)
             if not rows.one:
@@ -944,17 +1005,16 @@ class At:
         return rows, cols[0]
 
     def __getitem__(self, key: object) -> object:
-        rows, name = self._cell(key)
+        rows, picked = self._cell(key)
         out = _apply_rows(self._df, rows)
-        if self._by_position:
-            return out[name].item(0)
+        column = _column_at(out, picked) if isinstance(picked, int) else out[picked]
         # As pandas: the value of the one row, the Series of the column over
         # every row a repeated label has.
-        return out[name].item(0) if len(out) == 1 else out[name]
+        return column.item(0) if self._by_position or len(out) == 1 else column
 
     def __setitem__(self, key: object, value: object) -> None:
-        rows, name = self._cell(key)
-        assign_rows(self._df, rows, [name], value)
+        rows, picked = self._cell(key)
+        assign_rows(self._df, rows, [picked], value)
 
 
 def series_by_label(
@@ -1221,9 +1281,21 @@ class _LazyAccessor:
         return self._lf._later_frame(self._NAME, _eager_read, (self._NAME, key))
 
     def _set_later(self, key: object, value: object) -> None:
-        step = self._lf._later_frame(self._NAME, _eager_write, (self._NAME, key, value))
+        self._become(self._lf._later_frame(self._NAME, _eager_write, (self._NAME, key, value)))
+
+    def _become(self, step: LazyFrame) -> None:
         _ext.LazyFrame._replace(self._lf, step)
         self._lf._marks = step._marks
+
+    def _get_apart(self, key: object, read: Sequence[str]) -> LazyFrame:
+        """The access to a plan that has one name twice (see ``_apart``)."""
+        plan, shown = freed(self._lf, self._NAME, read)
+        return keys_shown(cast("LazyFrame", getattr(plan, self._NAME)[key]), shown)
+
+    def _set_apart(self, key: object, value: object, read: Sequence[str]) -> None:
+        plan, shown = freed(self._lf, self._NAME, read)
+        getattr(plan, self._NAME)[key] = value
+        self._become(keys_shown(plan, shown))
 
 
 class LazyILoc(_LazyAccessor):
@@ -1234,6 +1306,8 @@ class LazyILoc(_LazyAccessor):
         lf = self._lf
         if _holds_packed(lf):
             return self._get_later(key)
+        if can_free(lf):
+            return self._get_apart(key, ())
         rk, ck = _split(key)
         out = _lazy_rows(lf, lazy_rows_by_position(rk))
         if ck is None:
@@ -1246,6 +1320,9 @@ class LazyILoc(_LazyAccessor):
         if _holds_packed(lf):
             self._set_later(key, value)
             return
+        if can_free(lf):
+            self._set_apart(key, value, ())
+            return
         rk, ck = _split(key)
         cols, _ = columns_by_position(lf.columns, ck)
         lazy_assign_rows(lf, lazy_rows_by_position(rk), cols, value)
@@ -1254,6 +1331,12 @@ class LazyILoc(_LazyAccessor):
 class LazyLoc(_LazyAccessor):
     __slots__ = ()
     _NAME = "loc"
+
+    def _named(self, key: object, index: Sequence[str]) -> list[str]:
+        """The columns that ``key`` names."""
+        rk, ck = _split(key, len(index) or 1, self._lf.columns)
+        read = collect_columns(rk) if isinstance(rk, Expr) else []
+        return read if _is_all(ck) else [*read, *columns_by_name(self._lf.columns, ck, True)[0]]
 
     def _rows(self, key: object, index: Sequence[str]) -> tuple[Rows, object]:
         lf = self._lf
@@ -1265,6 +1348,8 @@ class LazyLoc(_LazyAccessor):
         index = lf._index_unless_waiting()
         if index is None:
             return self._get_later(key)
+        if can_free(lf):
+            return self._get_apart(key, self._named(key, index))
         rows, ck = self._rows(key, index)
         cols, _ = columns_by_name(lf.columns, ck)
         # With no index column the labels are row positions: a hidden row
@@ -1280,6 +1365,9 @@ class LazyLoc(_LazyAccessor):
         if index is None:
             self._set_later(key, value)
             return
+        if can_free(lf):
+            self._set_apart(key, value, self._named(key, index))
+            return
         rows, ck = self._rows(key, index)
         cols, _ = columns_by_name(lf.columns, ck, new_ok=True)
         lazy_assign_rows(lf, rows, cols, value)
@@ -1291,21 +1379,27 @@ class LazyLoc(_LazyAccessor):
 class Resampler:
     """``df.resample(rule, on=...)``: a tumbling time window over the index
     (or ``on``) column, with the ``group_by`` aggregate family. Each call is
-    one ``group_by_dynamic`` over the frame (or plan) sorted by time."""
+    one ``group_by_dynamic`` over the frame (or plan) sorted by time. A column with
+    the name of the time level gives ``time`` a free name, and a result shows
+    ``name``."""
 
-    __slots__ = ("_frame", "_time", "_every")
+    __slots__ = ("_frame", "_time", "_every", "_name")
 
-    def __init__(self, frame: DataFrame | LazyFrame, time: str, every: int) -> None:
+    def __init__(
+        self, frame: DataFrame | LazyFrame, time: str, every: int, name: str | None = None
+    ) -> None:
         self._frame = frame
         self._time = time
         self._every = every
+        self._name = time if name is None else name
 
     def _run(
         self, specs: Sequence[str | AggTuple | tuple[str, str, list[str]]]
     ) -> DataFrame | LazyFrame:
-        return self._frame.sort_by(self._time).group_by_dynamic(
-            self._time, self._every, None, specs
-        )
+        out = self._frame.sort_by(self._time).group_by_dynamic(self._time, self._every, None, specs)
+        from ._groupby import keys_shown
+
+        return keys_shown(out, {self._time: self._name})
 
     def agg(self, *specs: AggForm, **named: AggKeyword) -> DataFrame | LazyFrame:
         from ._lazyframe import agg_spec_strings

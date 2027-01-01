@@ -504,15 +504,18 @@ class ViewSession {
     }
 
     /// Attach an externally-built Fold to the shared scan. `make` constructs it
-    /// with the scan's @ref dstd::StringIntern so ids agree and per-worker
-    /// slices merge; `finalize` runs after the scan while the fold is still
-    /// alive; its error result ends execute(). Forces a scan (a plugin cannot
-    /// be served from a rollup). The fold sees the metadata records that
-    /// another branch reads, and skips them itself.
+    /// with the scan's @ref dstd::StringIntern; `finalize` runs after the scan
+    /// while the fold is still alive, and its error ends execute(). Forces a
+    /// scan (a plugin cannot be served from a rollup). `wants` names the events
+    /// that the fold uses: when every branch is such a fold, execute() reads
+    /// only the events that one of them wants. Folds that share the object add
+    /// it one time. The fold skips by itself the other events and the metadata
+    /// records that another branch reads.
     void attach_fold_factory(dstd::Function<dstd::UniquePtr<detail::Fold>(
                                  dftracer::utils::dstd::StringIntern&)>
                                  make,
-                             dstd::Function<dstd::Result<void>()> finalize);
+                             dstd::Function<dstd::Result<void>()> finalize,
+                             dstd::SharedPtr<const Query> wants = nullptr);
 
     /// Run `pre` at the start of execute(), before any scan, with the session's
     /// base scan plan; an error it returns ends execute() with it. For work
@@ -520,13 +523,6 @@ class ViewSession {
     void attach_pre_scan(dstd::Function<coro::CoroTask<dstd::Result<void>>(
                              const detail::ScanPlan&)>
                              pre);
-
-    /// Offer `q` as a narrowing of this session's shared scan, so the index can
-    /// skip chunks the attached fold does not want. APPLIED ONLY when no other
-    /// branch is registered: the scan feeds every branch, so narrowing it for
-    /// one would starve the rest. execute() decides, because branches may be
-    /// added after this call and only it knows the final set.
-    void propose_base_prune(Query q);
 
     /// Scan the base once and run every attached branch, resolving every
     /// Deferred handle returned above. The first error of a registration, a
@@ -901,6 +897,10 @@ class View : public dataframe::LazyOps<View> {
     View record_schema(dstd::String id) const;
     View rollup_root(dstd::Path dir) const;
     View views_root(dstd::Path dir) const;
+    /// Stops a run once `pred` gives true. @ref sink_trace then ends with a
+    /// Cancelled error and leaves no file; @ref sink_json ends as a success
+    /// with the events written so far. The threads of the run ask `pred` many
+    /// times. It must keep giving true until the run ends.
     View cancel_when(dstd::Function<bool()> pred) const;
     /// Spill budget for both the trace aggregation and the @ref
     /// dftracer::utils::dataframe::LazyFrame "LazyFrame" ops.

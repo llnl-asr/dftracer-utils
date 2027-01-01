@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/json/fmt.h>
+#include <dftracer/utils/json/line.h>
 #include <dftracer/utils/json/value_access.h>
 
 #include <algorithm>
@@ -66,6 +67,7 @@ NumberKey number_key(std::uint64_t v) {
 
 JsonCell read_json_cell(dstd::StringView cell, dstd::String& scratch) {
     using Kind = JsonCell::Kind;
+    cell = json::trim_space(cell);
     if (cell.empty()) return {Kind::Other, cell, {}};
     const char c = cell.front();
     if (c == '"') {
@@ -112,7 +114,7 @@ void append_value_key(dstd::String& key, dstd::StringView cell, bool is_json) {
             append_value_key(key, v.number);
             break;
         case JsonCell::Kind::Other:
-            append_text(key, 'j', cell);
+            append_text(key, 'j', v.text);
             break;
     }
 }

@@ -901,7 +901,7 @@ TEST_SUITE("run_first") {
         counter->open = [&] {
             ++runs;
             return dataframe::detail::TapRun{
-                [&](const DataFrame& df) -> dstd::Result<void> {
+                [&](const DataFrame& df, std::int64_t) -> dstd::Result<void> {
                     rows += df.num_rows();
                     return {};
                 },

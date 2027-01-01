@@ -258,6 +258,58 @@ TEST_SUITE("View") {
         REQUIRE(cat.num_rows() == 2);
     }
 
+    TEST_CASE("View - attached folds read the events that one of them wants") {
+        MixedTrace mixed(30, 20);
+        const View base = View::from_file(mixed.gz, mixed.idx);
+        using Wants = dstd::SharedPtr<const Query>;
+        const auto filter = [](dstd::StringView text) {
+            return Wants(dstd::make_shared<const Query>(
+                Query::from_string(text).value()));
+        };
+        const Wants posix = filter(R"(cat == "POSIX")");
+        using Counts = dstd::Pair<std::uint64_t, std::uint64_t>;
+        // The events that reach each of two folds that ride one scan.
+        const auto seen = [&](const Wants& first, const Wants& second) {
+            dstd::Vector<dstd::SharedPtr<std::atomic<std::uint64_t>>> totals;
+            dstd::Vector<dataframe::LazyFrame> plans;
+            for (const Wants& wants : {first, second}) {
+                auto total = dstd::make_shared<std::atomic<std::uint64_t>>(0);
+                plans.push_back(base.branch([total, wants](ViewSession& s) {
+                    s.attach_fold_factory(
+                        [total](dstd::StringIntern&)
+                            -> dstd::UniquePtr<trace::views::detail::Fold> {
+                            return dstd::make_unique<CountFold>(total);
+                        },
+                        []() { return dstd::Result<void>{}; }, wants);
+                    return dstd::Function<void(const ExportStats&)>(
+                        [](const ExportStats&) {});
+                }));
+                totals.push_back(std::move(total));
+            }
+            dftu_utils_test::ok(
+                default_runtime().block_on(dataframe::collect_all(plans)));
+            return Counts(totals[0]->load(), totals[1]->load());
+        };
+        CHECK(seen(posix, posix) == Counts(30, 30));
+        CHECK(seen(posix, filter(R"(cat == "POSIX")")) == Counts(30, 30));
+        CHECK(seen(posix, filter(R"(cat == "NONE")")) == Counts(30, 30));
+        CHECK(seen(posix, filter(R"(cat == "STDIO")")) == Counts(50, 50));
+        CHECK(seen(posix, nullptr) == Counts(50, 50));
+        CHECK(seen(nullptr, posix) == Counts(50, 50));
+        // One text, and only the second filter keeps the events.
+        const auto joined = [](dstd::StringView text) {
+            return Wants(dstd::make_shared<const Query>(
+                duql::conjoin(Query::from_string(text).value(),
+                              Query::from_string("dur >= 0").value())));
+        };
+        const Wants computed = joined("xs[(0)] is missing");
+        const Wants plain = joined("xs[0] is missing");
+        REQUIRE(computed->source() == plain->source());
+        CHECK(seen(computed, computed) == Counts(0, 0));
+        CHECK(seen(plain, plain) == Counts(50, 50));
+        CHECK(seen(computed, plain) == Counts(50, 50));
+    }
+
     TEST_CASE(
         "View - session join/compare combine two branches over the one scan") {
         MixedTrace mixed(30, 20);  // posix=30, stdio=20

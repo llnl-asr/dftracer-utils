@@ -1093,8 +1093,14 @@ HashJoin::HashJoin(DataFrame right, dstd::Vector<dstd::String> left_on,
       right_on_(std::move(right_on)),
       how_(how),
       suffix_(suffix.empty() ? DEFAULT_SUFFIX : suffix),
-      nulls_equal_(nulls_equal),
-      as_double_(right_on_.size()) {}
+      nulls_equal_(nulls_equal) {
+    index_.forms.resize(right_on_.size());
+}
+
+const Series& HashJoin::right_key(std::size_t p) const {
+    return right_.columns[static_cast<std::size_t>(
+        index_of<dstd::SharedString>(right_.names, right_on_[p]))];
+}
 
 dstd::Result<void> HashJoin::build_index(JoinIndex index) {
     const std::int64_t n = right_.num_rows();
@@ -1103,22 +1109,31 @@ dstd::Result<void> HashJoin::build_index(JoinIndex index) {
     memory::Reservation room;
     if (memory::explicit_hard_cap() != 0) {
         RowSizer copied;
-        for (const dstd::String& k : right_on_) {
-            const Series c = view_rows(right_.columns[static_cast<std::size_t>(
-                index_of<dstd::SharedString>(right_.names, k))]);
+        for (std::size_t p = 0; p < right_on_.size(); ++p) {
+            const Series c = view_rows(right_key(p));
             if (!reads_flat(c)) copied.add(c);
+            // The FLAT key is there until its other form is made.
+            if (index_.forms[p] == KeyForm::Text) copied.add(c);
+            if (index_.forms[p] == KeyForm::Double)
+                copied.fixed += sizeof(double);
         }
         const auto need = dstd::bits::add_sat(
             copied.spread(n).total, build_row_bytes(rows, how_, index));
         if (!admit(room, need)) return no_index_room(need);
     }
-    right_keys_.reserve(right_on_.size());
-    for (const dstd::String& k : right_on_) {
-        const std::int64_t ri = index_of<dstd::SharedString>(right_.names, k);
-        right_keys_.push_back(
-            flat(right_.columns[static_cast<std::size_t>(ri)]));
-        if (as_double_[right_keys_.size() - 1] != 0)
-            right_keys_.back() = right_keys_.back().cast(TypeId::Float64);
+    index_.keys.reserve(right_on_.size());
+    for (std::size_t p = 0; p < right_on_.size(); ++p) {
+        Series& key = index_.keys.emplace_back(flat(right_key(p)));
+        switch (index_.forms[p]) {
+            case KeyForm::Own:
+                break;
+            case KeyForm::Double:
+                key = key.cast(TypeId::Float64);
+                break;
+            case KeyForm::Text:
+                key = to_plain_text(key);
+                break;
+        }
     }
 
     if (keeps_unmatched_right(how_) && !right_matched_) {
@@ -1128,15 +1143,15 @@ dstd::Result<void> HashJoin::build_index(JoinIndex index) {
     }
     if (how_ == JoinHow::Cross) return dstd::Result<void>{};
 
-    const dstd::Vector<KeyView> views = key_views(right_keys_, nulls_equal_);
-    next_.assign(rows, -1);
+    const dstd::Vector<KeyView> views = key_views(index_.keys, nulls_equal_);
+    index_.next.assign(rows, -1);
     if (can_skip_hashes(index, how_)) {
-        direct_base_ = index.base;
-        direct_.assign(1, -1);
+        index_.direct_base = index.base;
+        index_.direct.assign(1, -1);
         for (std::int64_t i = n - 1; i >= 0; --i)
             if (!views[0].is_null(i))
-                next_[static_cast<std::size_t>(i)] =
-                    std::exchange(direct_[0], i);
+                index_.next[static_cast<std::size_t>(i)] =
+                    std::exchange(index_.direct[0], i);
         return {};
     }
     dstd::Vector<std::uint8_t> null_row;
@@ -1151,25 +1166,25 @@ dstd::Result<void> HashJoin::build_index(JoinIndex index) {
         if (!admit(room, map_bytes)) return no_index_room(map_bytes);
     }
     if (index.slots) {
-        direct_base_ = index.base;
-        direct_.assign(index.slots, -1);
+        index_.direct_base = index.base;
+        index_.direct.assign(index.slots, -1);
         for (std::int64_t i = n - 1; i >= 0; --i) {
             if (null_row[static_cast<std::size_t>(i)]) continue;
-            std::int64_t& slot = direct_[static_cast<std::size_t>(
-                hashes[static_cast<std::size_t>(i)] - direct_base_)];
-            if (slot >= 0) next_[static_cast<std::size_t>(i)] = slot;
+            std::int64_t& slot = index_.direct[static_cast<std::size_t>(
+                hashes[static_cast<std::size_t>(i)] - index_.direct_base)];
+            if (slot >= 0) index_.next[static_cast<std::size_t>(i)] = slot;
             slot = i;
         }
     } else {
-        first_.reserve(rows);
+        index_.first.reserve(rows);
         // Insert back to front so each chain lists its rows in ascending
         // order.
         for (std::int64_t i = n - 1; i >= 0; --i) {
             if (null_row[static_cast<std::size_t>(i)]) continue;
-            auto [it, inserted] =
-                first_.try_emplace(hashes[static_cast<std::size_t>(i)], i);
+            auto [it, inserted] = index_.first.try_emplace(
+                hashes[static_cast<std::size_t>(i)], i);
             if (!inserted) {
-                next_[static_cast<std::size_t>(i)] = it->second;
+                index_.next[static_cast<std::size_t>(i)] = it->second;
                 it->second = i;
             }
         }
@@ -1178,9 +1193,13 @@ dstd::Result<void> HashJoin::build_index(JoinIndex index) {
         // The list takes less than these two.
         hashes = dstd::Vector<std::uint64_t>{};
         null_row = dstd::Vector<std::uint8_t>{};
-        const std::size_t need = rows * sizeof(std::int64_t);
+        // Those that a caller gave need the first row of each key beside it.
+        const std::size_t need =
+            rows * sizeof(std::int64_t) * (given_conflicts_.empty() ? 1 : 2);
         if (!admit(room, need)) return no_index_room(need);
-        find_conflicts(true, conflicts_);
+        find_conflicts(true, index_.conflicts);
+        if (!given_conflicts_.empty())
+            add_conflicts(true, given_conflicts_, index_.conflicts);
     }
     return dstd::Result<void>{};
 }
@@ -1198,12 +1217,24 @@ dstd::Result<dstd::Vector<std::int64_t>> HashJoin::left_key_indices(
     return idx;
 }
 
+namespace {
+
+// A key is the first column of its name.
+template <class Name>
+bool is_first_of_name(dstd::Span<const Name> names, std::size_t at) {
+    return index_of(names, names[at]) == static_cast<std::int64_t>(at);
+}
+
+}  // namespace
+
 template <class Name>
 std::int64_t HashJoin::shared_key_of(dstd::Span<const Name> left_names,
                                      std::size_t li) const {
     for (std::size_t p = 0; p < left_on_.size(); ++p)
         if (dstd::StringView{left_on_[p]} == dstd::StringView{left_names[li]} &&
-            dstd::StringView{right_on_[p]} == dstd::StringView{left_names[li]})
+            dstd::StringView{right_on_[p]} ==
+                dstd::StringView{left_names[li]} &&
+            is_first_of_name(left_names, li))
             return static_cast<std::int64_t>(p);
     return -1;
 }
@@ -1235,7 +1266,8 @@ JoinRightLayout right_layout(dstd::Span<const LeftName> left_names,
     if (how == JoinHow::Lookup) {
         for (std::size_t ri = 0; ri < right_names.size(); ++ri) {
             if (std::find(right_on.begin(), right_on.end(), right_names[ri]) !=
-                right_on.end())
+                    right_on.end() &&
+                is_first_of_name(right_names, ri))
                 continue;
             out.keep.push_back(ri);
             out.names.push_back(shared_name(right_names[ri]));
@@ -1250,7 +1282,7 @@ JoinRightLayout right_layout(dstd::Span<const LeftName> left_names,
         bool shared_key = false;
         for (std::size_t p = 0; p < right_on.size(); ++p)
             if (right_on[p] == name && left_on[p] == name) shared_key = true;
-        if (shared_key) continue;
+        if (shared_key && is_first_of_name(right_names, ri)) continue;
         out.keep.push_back(ri);
         if (index_of(left_names, name) >= 0) {
             dstd::String named{name};
@@ -1408,6 +1440,7 @@ const RowSpread& HashJoin::right_spread(
 dstd::Result<DataFrame> HashJoin::probe_some(
     const DataFrame& left, ProbePlace& at, std::uint64_t bytes,
     dstd::Vector<std::uint8_t>* left_matched, std::int64_t left_base) {
+    if (failed_) return *failed_;
     bytes = capped_share(bytes);
     auto indices = left_key_indices<dstd::SharedString>(left.names);
     if (!indices) return indices.error();
@@ -1415,7 +1448,7 @@ dstd::Result<DataFrame> HashJoin::probe_some(
     // A key view strides both sides by the left width.
     for (std::size_t p = 0; p < key_idx.size(); ++p) {
         const Series& lc = left.columns[static_cast<std::size_t>(key_idx[p])];
-        const Series& rc = right_keys_[p];
+        const Series& rc = right_key(p);
         const std::int32_t lw = lc.handle()->fixed_size();
         const std::int32_t rw = rc.handle()->fixed_size();
         if (lc.type() == rc.type() && lw != rw)
@@ -1435,7 +1468,7 @@ dstd::Result<DataFrame> HashJoin::probe_some(
     if (auto met = meet_keys(left_keys); !met) return met.error();
     for (std::size_t p = 0; p < key_idx.size(); ++p) {
         const Series& lc = left_keys[p];
-        const Series& rc = right_keys_[p];
+        const Series& rc = index_.keys[p];
         // Rows read back from a spill have the narrow type of a wide text.
         if (narrow_varwidth_type(lc.type()) != narrow_varwidth_type(rc.type()))
             return invalid_argument<
@@ -1500,7 +1533,7 @@ dstd::Result<DataFrame> HashJoin::probe_some(
                                      dstd::Vector<Idx>& right_idx) {
         const dstd::Vector<KeyView> lviews = key_views(left_keys, nulls_equal_);
         const dstd::Vector<KeyView> rviews =
-            key_views(right_keys_, nulls_equal_);
+            key_views(index_.keys, nulls_equal_);
         constexpr std::int64_t GRAIN = PROBE_GRAIN;
         const std::int64_t rows = to - from;
         const auto chunk_most = static_cast<std::size_t>(
@@ -1581,7 +1614,7 @@ dstd::Result<DataFrame> HashJoin::probe_some(
                             // The first chain row whose key really equals; the
                             // rest of the chain is walked below the same way.
                             while (r >= 0 && !equal(i, r))
-                                r = next_[static_cast<std::size_t>(r)];
+                                r = index_.next[static_cast<std::size_t>(r)];
                         }
                         if (r < 0 && !emits_unmatched) continue;
                         if (r >= 0 && matched) matched[i] = 1;
@@ -1598,7 +1631,8 @@ dstd::Result<DataFrame> HashJoin::probe_some(
                         }
                         if (anti) continue;
                         bool met = false;
-                        for (; r >= 0; r = next_[static_cast<std::size_t>(r)]) {
+                        for (; r >= 0;
+                             r = index_.next[static_cast<std::size_t>(r)]) {
                             if (!equal(i, r)) continue;
                             if (out.n == out.held && !out.grow()) {
                                 stops[chunk] = {i, r};
@@ -1634,21 +1668,22 @@ dstd::Result<DataFrame> HashJoin::probe_some(
                     return lv && !((lv[i >> 3] >> (i & 7)) & 1);
                 },
                 [&](std::int64_t i) {
-                    auto it = first_.find(canonical_f64_bits(lk[i]));
-                    return it != first_.end() ? it->second : std::int64_t{-1};
+                    auto it = index_.first.find(canonical_f64_bits(lk[i]));
+                    return it != index_.first.end() ? it->second
+                                                    : std::int64_t{-1};
                 },
                 // The table is keyed by the whole canonical word, so a chain
                 // holds only rows that equal it.
                 [&](std::int64_t, std::int64_t) { return true; });
-        } else if (one_word && !direct_.empty()) {
+        } else if (one_word && !index_.direct.empty()) {
             const auto* lk =
                 reinterpret_cast<const std::uint64_t*>(lviews[0].data);
             const auto* rk =
                 reinterpret_cast<const std::uint64_t*>(rviews[0].data);
             const std::uint8_t* lv = lviews[0].validity;
-            const std::uint64_t base = direct_base_;
-            const std::uint64_t span = direct_.size();
-            const std::int64_t* direct = direct_.data();
+            const std::uint64_t base = index_.direct_base;
+            const std::uint64_t span = index_.direct.size();
+            const std::int64_t* direct = index_.direct.data();
             run(
                 [&](std::int64_t i) {
                     return lv && !((lv[i >> 3] >> (i & 7)) & 1);
@@ -1669,22 +1704,25 @@ dstd::Result<DataFrame> HashJoin::probe_some(
                     return lv && !((lv[i >> 3] >> (i & 7)) & 1);
                 },
                 [&](std::int64_t i) {
-                    auto it = first_.find(lk[i]);
-                    return it != first_.end() ? it->second : std::int64_t{-1};
+                    auto it = index_.first.find(lk[i]);
+                    return it != index_.first.end() ? it->second
+                                                    : std::int64_t{-1};
                 },
                 [&](std::int64_t i, std::int64_t r) { return lk[i] == rk[r]; });
         } else {
             run([&](std::int64_t i) { return any_null(lviews, i); },
                 [&](std::int64_t i) {
                     const std::uint64_t h = row_hash(lviews, i);
-                    if (!direct_.empty()) {
-                        const std::uint64_t slot = h - direct_base_;
-                        return slot < direct_.size()
-                                   ? direct_[static_cast<std::size_t>(slot)]
+                    if (!index_.direct.empty()) {
+                        const std::uint64_t slot = h - index_.direct_base;
+                        return slot < index_.direct.size()
+                                   ? index_
+                                         .direct[static_cast<std::size_t>(slot)]
                                    : std::int64_t{-1};
                     }
-                    auto it = first_.find(h);
-                    return it != first_.end() ? it->second : std::int64_t{-1};
+                    auto it = index_.first.find(h);
+                    return it != index_.first.end() ? it->second
+                                                    : std::int64_t{-1};
                 },
                 [&](std::int64_t i, std::int64_t r) {
                     return rows_equal(lviews, i, rviews, r);
@@ -1852,36 +1890,38 @@ dstd::Result<DataFrame> HashJoin::probe_some(
 }
 
 dstd::Result<void> HashJoin::build_value_index() {
-    if (value_index_) return dstd::Result<void>{};
+    if (index_.has_values) return dstd::Result<void>{};
     // This index then serves every left row, unless a key column has values
     // with no value key: left rows of its own type still need the typed one.
-    if (std::all_of(right_keys_.begin(), right_keys_.end(), has_value_key)) {
-        typed_index_ = false;
-        first_ = dstd::HashMap<std::uint64_t, std::int64_t>{};
-        direct_ = dstd::Vector<std::int64_t>{};
-        next_ = dstd::Vector<std::int64_t>{};
+    if (std::all_of(index_.keys.begin(), index_.keys.end(), has_value_key)) {
+        index_.is_typed = false;
+        index_.first = dstd::HashMap<std::uint64_t, std::int64_t>{};
+        index_.direct = dstd::Vector<std::int64_t>{};
+        index_.next = dstd::Vector<std::int64_t>{};
     }
     const std::int64_t n = right_.num_rows();
     if (memory::explicit_hard_cap() == 0) {
         dstd::String key;
         for (std::int64_t r = 0; r < n; ++r)
-            if (value_key(key, right_keys_, r)) by_value_[key].push_back(r);
+            if (value_key(key, index_.keys, r))
+                index_.by_value[key].push_back(r);
     } else {
-        auto index = rows_by_key_in_room(right_keys_, n);
+        auto index = rows_by_key_in_room(index_.keys, n);
         if (!index) return index.error();
-        by_value_ = std::move(*index);
+        index_.by_value = std::move(*index);
     }
-    if (how_ == JoinHow::Lookup && (typed_index_ || !conflicts_given_)) {
+    if (how_ == JoinHow::Lookup && (index_.is_typed || !conflicts_given_)) {
         memory::Reservation room;
         const std::size_t need = static_cast<std::size_t>(n) *
                                  sizeof(std::int64_t) *
                                  (conflicts_given_ ? 2 : 1);
-        if (typed_index_ && !admit(room, need)) return no_index_room(need);
-        find_conflicts(false, typed_index_ ? value_conflicts_ : conflicts_);
+        if (index_.is_typed && !admit(room, need)) return no_index_room(need);
+        find_conflicts(
+            false, index_.is_typed ? index_.value_conflicts : index_.conflicts);
         if (conflicts_given_)
-            add_conflicts(false, conflicts_, value_conflicts_);
+            add_conflicts(false, index_.conflicts, index_.value_conflicts);
     }
-    value_index_ = true;
+    index_.has_values = true;
     return dstd::Result<void>{};
 }
 
@@ -1889,13 +1929,18 @@ void HashJoin::set_lookup_conflicts(dstd::Vector<std::int64_t> per_row) {
     if (how_ != JoinHow::Lookup ||
         per_row.size() != static_cast<std::size_t>(right_.num_rows()))
         dstd::fatal("join: lookup conflicts do not match the right rows");
-    add_conflicts(true, per_row, conflicts_);
+    add_conflicts(true, per_row, index_.conflicts);
     conflicts_given_ = true;
+    // A JSON key can be indexed once more, as plain text.
+    bool has_json = false;
+    for (std::size_t p = 0; p < right_on_.size(); ++p)
+        has_json = has_json || right_key(p).is_json();
+    if (has_json) given_conflicts_ = std::move(per_row);
 }
 
 void HashJoin::add_conflicts(bool typed, dstd::Span<const std::int64_t> given,
                              dstd::Vector<std::int64_t>& out) const {
-    const dstd::Vector<std::int64_t> firsts = heads(right_keys_, typed);
+    const dstd::Vector<std::int64_t> firsts = heads(index_.keys, typed);
     for (std::size_t r = 0; r < firsts.size(); ++r) {
         if (firsts[r] < 0 || given[r] < 0) continue;
         std::int64_t& slot = out[static_cast<std::size_t>(firsts[r])];
@@ -1922,23 +1967,24 @@ void HashJoin::find_conflicts(bool typed, dstd::Vector<std::int64_t>& out) {
             }
     };
     if (!typed) {
-        for (const auto& [key, rows] : by_value_)
+        for (const auto& [key, rows] : index_.by_value)
             for (std::size_t i = 1; i < rows.size(); ++i)
                 check(rows.front(), rows[i]);
         return;
     }
-    const dstd::Vector<KeyView> views = key_views(right_keys_);
+    const dstd::Vector<KeyView> views = key_views(index_.keys);
     for (std::int64_t r = 0; r < n; ++r) {
         if (any_null(views, r)) continue;
         std::int64_t head = -1;
         const std::uint64_t h = row_hash(views, r);
-        if (!direct_.empty()) {
-            head = direct_[static_cast<std::size_t>(h - direct_base_)];
-        } else if (auto it = first_.find(h); it != first_.end()) {
+        if (!index_.direct.empty()) {
+            head =
+                index_.direct[static_cast<std::size_t>(h - index_.direct_base)];
+        } else if (auto it = index_.first.find(h); it != index_.first.end()) {
             head = it->second;
         }
         while (head >= 0 && !rows_equal(views, r, views, head))
-            head = next_[static_cast<std::size_t>(head)];
+            head = index_.next[static_cast<std::size_t>(head)];
         if (head >= 0 && head != r) check(head, r);
     }
 }
@@ -1953,27 +1999,29 @@ dstd::Vector<std::int64_t> HashJoin::heads(dstd::Span<const Series> left_keys,
             dstd::String key;
             for (std::int64_t i = b; i < e; ++i)
                 if (value_key(key, left_keys, i))
-                    if (auto it = by_value_.find(key); it != by_value_.end())
+                    if (auto it = index_.by_value.find(key);
+                        it != index_.by_value.end())
                         out[static_cast<std::size_t>(i)] = it->second.front();
         });
         return out;
     }
     const dstd::Vector<KeyView> lviews = key_views(left_keys);
-    const dstd::Vector<KeyView> rviews = key_views(right_keys_);
+    const dstd::Vector<KeyView> rviews = key_views(index_.keys);
     parallel_for(n, GRAIN, [&](std::int64_t b, std::int64_t e) {
         for (std::int64_t i = b; i < e; ++i) {
             if (any_null(lviews, i)) continue;
             const std::uint64_t h = row_hash(lviews, i);
             std::int64_t r = -1;
-            if (!direct_.empty()) {
-                const std::uint64_t at = h - direct_base_;
-                if (at < direct_.size())
-                    r = direct_[static_cast<std::size_t>(at)];
-            } else if (auto it = first_.find(h); it != first_.end()) {
+            if (!index_.direct.empty()) {
+                const std::uint64_t at = h - index_.direct_base;
+                if (at < index_.direct.size())
+                    r = index_.direct[static_cast<std::size_t>(at)];
+            } else if (auto it = index_.first.find(h);
+                       it != index_.first.end()) {
                 r = it->second;
             }
             while (r >= 0 && !rows_equal(lviews, i, rviews, r))
-                r = next_[static_cast<std::size_t>(r)];
+                r = index_.next[static_cast<std::size_t>(r)];
             out[static_cast<std::size_t>(i)] = r;
         }
     });
@@ -1984,15 +2032,15 @@ std::size_t HashJoin::members(std::int64_t head, bool typed,
                               dstd::Vector<std::int64_t>* out) const {
     if (!typed) {
         dstd::String key;
-        value_key(key, right_keys_, head);
-        const auto& rows = by_value_.find(key)->second;
+        value_key(key, index_.keys, head);
+        const auto& rows = index_.by_value.find(key)->second;
         if (out) out->insert(out->end(), rows.begin(), rows.end());
         return rows.size();
     }
-    const dstd::Vector<KeyView> views = key_views(right_keys_);
+    const dstd::Vector<KeyView> views = key_views(index_.keys);
     auto each = [&](auto&& take_row) {
         for (std::int64_t r = head; r >= 0;
-             r = next_[static_cast<std::size_t>(r)])
+             r = index_.next[static_cast<std::size_t>(r)])
             if (rows_equal(views, head, views, r)) take_row(r);
     };
     std::size_t count = 0;
@@ -2044,35 +2092,44 @@ static std::uint64_t absent_word(const Series& c) {
 static Series as_other_int(const Series& c, TypeId type, std::uint64_t absent) {
     const auto n = static_cast<std::size_t>(c.length());
     const auto* words = c.data<std::uint64_t>();
-    dstd::Vector<std::uint64_t> out(n);
-    dstd::Vector<std::uint8_t> valid((n + 7) / 8);
-    for (std::size_t i = 0; i < n; ++i) {
-        out[i] = words[i] >> 63 != 0 ? absent : words[i];
-        if (!c.is_null(static_cast<std::int64_t>(i)))
-            valid[i / 8] |= static_cast<std::uint8_t>(1u << i % 8);
-    }
-    return Series::flat(type, out.data(), c.length(), valid.data());
+    dftu_series* out =
+        new_flat_like(*c.handle(), type, n * sizeof(std::uint64_t));
+    auto* cells = reinterpret_cast<std::uint64_t*>(writable(out->data));
+    for (std::size_t i = 0; i < n; ++i)
+        cells[i] = words[i] >> 63 != 0 ? absent : words[i];
+    return Series{out};
 }
 
 bool HashJoin::has_own_keys() const {
-    return std::ranges::count(as_double_, 0) == std::ranges::ssize(as_double_);
+    return std::ranges::count(index_.forms, KeyForm::Own) ==
+           std::ranges::ssize(index_.forms);
 }
 
-void HashJoin::swap_form() {
-    std::swap(as_double_, spare_.as_double);
-    std::swap(right_keys_, spare_.keys);
-    std::swap(first_, spare_.first);
-    std::swap(direct_, spare_.direct);
-    std::swap(direct_base_, spare_.direct_base);
-    std::swap(next_, spare_.next);
+dstd::Result<void> HashJoin::index_as(dstd::Vector<KeyForm> forms) {
+    index_ = {};
+    index_.forms = std::move(forms);
+    auto built = build_index({});
+    if (!built) {
+        // A later probe can have the room, and it must not read this one.
+        index_ = {};
+        std::swap(index_, spare_);
+        if (index_.forms.empty()) failed_ = built.error();
+    }
+    return built;
 }
 
 namespace {
 
 // A key with no value on one side still needs the type of the other side.
 dstd::Result<Series> null_key_of(const Series& like, std::int64_t rows) {
-    return lazy_internal::null_column_of(Field{"key", like.data_type(), true},
-                                         rows, "join", "a side has only nulls");
+    const DataType type = like.data_type();
+    auto room = join_room(
+        type.fields.empty()
+            ? nulls_bytes(type, rows)
+            : spill::null_rows_bytes(like, static_cast<std::size_t>(rows)));
+    if (!room) return room.error();
+    return lazy_internal::null_column_of(Field{"key", type, true}, rows, "join",
+                                         "a side has only nulls");
 }
 
 }  // namespace
@@ -2081,14 +2138,26 @@ dstd::Result<void> HashJoin::meet_keys(dstd::Span<Series> left_keys) {
     const auto is_int = [](TypeId t) {
         return t == TypeId::Int64 || t == TypeId::Uint64;
     };
-    dstd::Vector<std::uint8_t> as_double(left_keys.size());
+    dstd::Vector<KeyForm> forms(left_keys.size());
     bool is_retyped = false;
     for (std::size_t p = 0; p < left_keys.size(); ++p) {
         Series& lc = left_keys[p];
-        const auto at = static_cast<std::size_t>(
-            index_of<dstd::SharedString>(right_.names, right_on_[p]));
-        const Series& rc = right_.columns[at];
-        if (lc.type() == rc.type()) continue;
+        const Series& rc = right_key(p);
+        const bool are_texts =
+            narrow_varwidth_type(lc.type()) == TypeId::String &&
+            narrow_varwidth_type(rc.type()) == TypeId::String;
+        if (are_texts && lc.is_json() != rc.is_json()) {
+            if (rc.is_json()) {
+                forms[p] = KeyForm::Text;
+                continue;
+            }
+            auto room = join_room(spill::flat_bytes(lc));
+            if (!room) return room.error();
+            lc = to_plain_text(lc);
+            continue;
+        }
+        // The value keys of a lookup and a nest meet two types of numbers.
+        if (by_value(how_) || lc.type() == rc.type()) continue;
         // Nulls with no type of their own match no value of any type.
         if (lc.data_type().is_untyped()) {
             auto nulls = null_key_of(rc, lc.length());
@@ -2097,35 +2166,40 @@ dstd::Result<void> HashJoin::meet_keys(dstd::Span<Series> left_keys) {
         } else if (rc.data_type().is_untyped()) {
             auto nulls = null_key_of(lc, rc.length());
             if (!nulls) return nulls.error();
-            right_.columns[at] = std::move(*nulls);
+            right_.columns[static_cast<std::size_t>(
+                index_of<dstd::SharedString>(right_.names, right_on_[p]))] =
+                std::move(*nulls);
             is_retyped = true;
         } else if (is_int(lc.type()) && is_int(rc.type())) {
             if (absent_.empty()) absent_.resize(left_keys.size());
             if (!absent_[p]) absent_[p] = absent_word(flat(rc));
+            auto room = join_room(static_cast<std::size_t>(lc.length()) *
+                                  sizeof(std::uint64_t));
+            if (!room) return room.error();
             lc = as_other_int(lc, rc.type(), *absent_[p]);
         } else if (is_int(lc.type()) && rc.type() == TypeId::Float64) {
+            auto room = join_room(static_cast<std::size_t>(lc.length()) *
+                                  sizeof(double));
+            if (!room) return room.error();
             lc = lc.cast(TypeId::Float64);
         } else if (lc.type() == TypeId::Float64 && is_int(rc.type())) {
-            as_double[p] = 1;
+            forms[p] = KeyForm::Double;
         }
     }
     if (is_retyped) {
         spare_ = {};
-    } else {
-        if (as_double == as_double_) return {};
-        if (as_double == spare_.as_double) {
-            swap_form();
-            return {};
-        }
+        auto built = index_as(dstd::Vector<KeyForm>(forms.size()));
+        if (!built) return built.error();
+    }
+    if (forms == index_.forms) return {};
+    if (forms != spare_.forms) {
         // The keys in their own types stay, so no left chunk indexes them
         // again.
-        if (has_own_keys()) swap_form();
+        if (has_own_keys()) std::swap(index_, spare_);
+        return index_as(std::move(forms));
     }
-    as_double_ = std::move(as_double);
-    right_keys_.clear();
-    first_.clear();
-    direct_.clear();
-    return build_index({});
+    std::swap(index_, spare_);
+    return {};
 }
 
 template <class Idx>
@@ -2243,10 +2317,13 @@ dstd::Result<DataFrame> HashJoin::probe_values(
     const std::int64_t from = at.left;
     const bool bounded = bytes != memory::NO_SPILL_BUDGET;
     const bool capped = bounded && memory::explicit_hard_cap() != 0;
-    bool typed = typed_index_;
+    if (auto kept = keep_keys(left, key_idx, at); !kept) return kept.error();
+    dstd::Vector<Series>& left_keys = at.kept.keys.columns;
+    if (auto met = meet_keys(left_keys); !met) return met.error();
+    bool typed = index_.is_typed;
     for (std::size_t p = 0; p < key_idx.size(); ++p) {
-        const Series& lc = left.columns[static_cast<std::size_t>(key_idx[p])];
-        const Series& rc = right_keys_[p];
+        const Series& lc = left_keys[p];
+        const Series& rc = index_.keys[p];
         typed = typed &&
                 narrow_varwidth_type(lc.type()) ==
                     narrow_varwidth_type(rc.type()) &&
@@ -2257,7 +2334,6 @@ dstd::Result<DataFrame> HashJoin::probe_values(
         if (auto built = build_value_index(); !built) return built.error();
     // The left rows [from, from + taken) leave.
     std::int64_t taken = n - from;
-    if (auto kept = keep_keys(left, key_idx, at); !kept) return kept.error();
     memory::Reservation room;
     if (bounded)
         taken = grown_from(
@@ -2289,7 +2365,7 @@ dstd::Result<DataFrame> HashJoin::probe_values(
     DataFrame some_keys;
     if (taken < n) some_keys = at.kept.keys.slice(from, taken);
     dstd::Vector<std::int64_t> hs =
-        heads(taken < n ? some_keys.columns : at.kept.keys.columns, typed);
+        heads(taken < n ? some_keys.columns : left_keys, typed);
 
     if (how_ == JoinHow::Nest) {
         const std::int64_t nright = right_.num_rows();
@@ -2413,12 +2489,13 @@ dstd::Result<DataFrame> HashJoin::probe_values(
     DataFrame out = left_rows();
 
     const dstd::Vector<std::int64_t>& conflicts =
-        typed || value_conflicts_.empty() ? conflicts_ : value_conflicts_;
+        typed || index_.value_conflicts.empty() ? index_.conflicts
+                                                : index_.value_conflicts;
     for (std::int64_t i = 0; i < taken; ++i) {
         const std::int64_t h = hs[static_cast<std::size_t>(i)];
         if (h < 0 || conflicts[static_cast<std::size_t>(h)] < 0) continue;
         dstd::String key;
-        value_key(key, right_keys_, h);
+        value_key(key, index_.keys, h);
         dstd::String on;
         dstd::fmt_append_join<", ">(on, right_on_);
         return invalid_argument<
@@ -2468,9 +2545,10 @@ dstd::Result<DataFrame> HashJoin::flush_some(
     dstd::Span<const dstd::SharedString> left_names,
     dstd::Span<const Series> left_templates, FlushPlace& at,
     std::uint64_t bytes) {
+    if (failed_) return *failed_;
     DataFrame out;
     if (!keeps_unmatched_right(how_)) return out;
-    if (!has_own_keys()) swap_form();
+    if (!has_own_keys()) std::swap(index_, spare_);
     if (left_templates.size() != left_names.size())
         dstd::fatal("join: left templates do not match the left column count");
     bytes = capped_share(bytes);
@@ -2498,7 +2576,7 @@ dstd::Result<DataFrame> HashJoin::flush_some(
         for (std::size_t li = 0; li < left_names.size(); ++li) {
             const std::int64_t p = shared_key_of(left_names, li);
             if (p >= 0)
-                rights.add(right_keys_[static_cast<std::size_t>(p)]);
+                rights.add(index_.keys[static_cast<std::size_t>(p)]);
             else
                 nulled.add(left_templates[li]);
         }
@@ -2540,7 +2618,7 @@ dstd::Result<DataFrame> HashJoin::flush_some(
     for (std::size_t li = 0; li < left_names.size(); ++li) {
         const std::int64_t p = shared_key_of(left_names, li);
         out.columns.push_back(
-            p >= 0 ? take(right_keys_[static_cast<std::size_t>(p)], right_idx)
+            p >= 0 ? take(index_.keys[static_cast<std::size_t>(p)], right_idx)
                    : take(left_templates[li], nulls));
     }
     for (std::size_t i = 0; i < layout.keep.size(); ++i) {

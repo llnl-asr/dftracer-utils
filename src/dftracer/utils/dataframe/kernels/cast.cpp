@@ -424,13 +424,21 @@ dftu_series* rewidth_offsets(const dftu_series& v, TypeId dst) {
         return out;
     }
     const auto* from = reinterpret_cast<const From*>(v.offsets.data());
+    From base = 0;
     if constexpr (sizeof(To) < sizeof(From)) {
-        if (from[n] > static_cast<From>(std::numeric_limits<To>::max())) {
+        constexpr auto MOST = static_cast<From>(std::numeric_limits<To>::max());
+        // A window of a larger text starts at its first byte.
+        if (from[n] > MOST && v.data.block()) base = from[0];
+        if (from[n] - base > MOST) {
             dftu_series_free(out);
             return nullptr;
         }
+        if (base != 0)
+            out->data = v.data.slice(static_cast<std::size_t>(base),
+                                     static_cast<std::size_t>(from[n] - base));
     }
-    for (std::size_t i = 0; i <= n; ++i) to[i] = static_cast<To>(from[i]);
+    for (std::size_t i = 0; i <= n; ++i)
+        to[i] = static_cast<To>(from[i] - base);
     return out;
 }
 

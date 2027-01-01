@@ -177,6 +177,21 @@ class Computed(NamedTuple):
     hidden: Sequence[str]
 
 
+def columns_read(
+    specs: Iterable[str | Agg | AggTuple | tuple[str, str, list[str]]],
+) -> Iterator[str]:
+    """The columns that ``specs`` read; a tuple is the engine's, or a UDAF's
+    ``(name, out, columns)``."""
+    for spec in specs:
+        if isinstance(spec, tuple):
+            yield from spec[2] if len(spec) == 3 else (n for n in (spec[1], spec[3]) if n)
+            continue
+        agg = to_agg(spec)
+        for value in (agg.value, agg.by, *getattr(agg, "args", ())):
+            if isinstance(value, Expr):
+                yield from collect_columns(value)
+
+
 def lower_computed(
     flat: Sequence[str | Agg | Named], keys: Sequence[str] = ()
 ) -> tuple[list[str | Agg], list[Computed]]:

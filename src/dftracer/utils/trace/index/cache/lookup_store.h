@@ -22,7 +22,8 @@ dstd::Path lookup_cache_path(const trace::views::detail::ViewPlan& plan);
 
 /// A lookup side's identity: a hash of `side_text` (the side's canonical
 /// text), the duql version, the record schema params hash, and each file's
-/// index registry record (content hash, mtime, size). Nullopt when a file is
+/// index registry record (content hash, mtime, size) in the order the files
+/// were given, which is the order of the stored rows. Nullopt when a file is
 /// not fresh in its index, so the side must not be cached. The plan's record
 /// schema must be resolved (plan_record_schema); an unresolved one ends the
 /// process.

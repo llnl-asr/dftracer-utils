@@ -1253,6 +1253,176 @@ TEST_CASE("pipeline - a duration keeps its unit in the columns a stage makes") {
     }
 }
 
+TEST_CASE("pipeline - each stage keeps the unit of the columns it keeps") {
+    duql::Roles roles;
+    roles.time = "ts";
+    roles.duration = "dur";
+    roles.fields.emplace("ts", 1000);
+    roles.fields.emplace("dur", 1000);
+    struct Row {
+        dstd::StringView stages;
+        dstd::StringView timed;
+        dstd::StringView untimed;
+    };
+    // `timed` takes a duration after `stages` and `untimed` does not.
+    const Row rows[] = {
+        {"where pid > 0", "ts", "pid"},
+        {"sort ts | take 3 | skip 1 | sample 10%", "ts", "pid"},
+        {"select t = ts, n = name", "t", "n"},
+        {"select ts = args.r, t = ts", "t", "ts"},
+        {"derive t = ts, u = args.r", "t", "u"},
+        {"derive ts = args.r", "dur", "ts"},
+        {"derive args = 1", "ts", "args.ts"},
+        {"window pid sort ts { a = max(ts), b = count() }", "a", "b"},
+        {"parse name ~ \"(?<ts>x)\"", "dur", "ts"},
+        {"distinct ts, name", "ts", "name"},
+        {"distinct", "ts", "name"},
+        {"group name { t = max(ts), c = count() }", "t", "c"},
+        {"group ts { dur = count() }", "ts", "dur"},
+        {"agg { t = max(ts), c = count() }", "t", "c"},
+        {"bucket 1s as ts | group name { t = max(ts) }", "t", "ts"},
+        {"drop name", "ts", "name"},
+        {"rename t = ts, u = args.r", "t", "u"},
+        {"rename t = ts, ts = args.r", "t", "ts"},
+        {"rename ts = dur, dur = args.r", "ts", "dur"},
+        {"expand args.l as ts", "dur", "ts"},
+        {"expand args.l as e with_index ts", "dur", "ts"},
+        {"session gap 1s as ts", "dur", "ts"},
+        {"unpivot name, cat as k, v", "ts", "v"},
+        {"unpivot ts, dur as ts, v", "", "ts"},
+        {"pivot name in [\"n\"] { args = max(ts) }", "args.n", "args.r"},
+        {"pivot name in [\"n\" as x] { g = max(ts) }", "x", "g.n"},
+        {"pivot name in [\"n\" as x] { g = max(ts), c = count() }", "g_x",
+         "c_x"},
+        {"pivot pid in [1, 1.5, true, null] { g = max(ts) }", "g.1.5", "g.2"},
+        {"pivot name in [\"n\"] { g = max(ts) }", "dur", "g.m"},
+        {"call_tree", "ts", "depth"},
+        {"call_tree", "dur", "args.r"},
+        {"union (from data)", "ts", "name"},
+        {"select t = ts | union (from data | select name)", "t", "name"},
+        {"select ts, dur | union (from data | select ts, dur = args.r)", "ts",
+         "dur"},
+        {"select name | union (from data | select t = ts)", "t", "name"},
+        {"select name, ts | drop ts | union (from data | select ts)", "ts",
+         "name"},
+        {"select name, ts | unpivot ts as k, v | union (from data | select ts)",
+         "ts", "v"},
+        {"drop ts | union (from data | select ts)", "ts", "name"},
+        {"select name | lookup (from data | select k = name, t = ts, "
+         "u = args.r) on name == k",
+         "t", "u"},
+        {"lookup (from data | select k = name, t = ts, ts = args.r) "
+         "on name == k",
+         "t", "ts"},
+        {"select n = name | union (from data | select name) | lookup "
+         "(from data | select k = name, ts = args.r) on name == k",
+         "", "ts"},
+        {"pivot name in [\"n\"] { g = max(ts) } | lookup (from data | "
+         "select k = pid, ts = args.r) on pid == k",
+         "g.n", "ts"},
+        {"lookup (from data | select name, t = ts) on name into m", "ts", "m"},
+        {"lookup (from data | select name, dur = args.r) on name anti", "dur",
+         "name"},
+        {"select name, t = ts | lookup (from data | select k = name, u = ts, "
+         "ts) on name == k asof t == ts",
+         "u", "ts"},
+        {"select name, ts, dur | lookup (from data | select k = name, u = ts, "
+         "ts, dur) on name == k overlap",
+         "u", "k"},
+    };
+    const auto takes = [&](dstd::StringView stages, dstd::StringView column) {
+        const dstd::String text =
+            dstd::fmt<"{} | where {} >= 1us">(stages, column);
+        const auto p = compile_pipeline(text, {}, &roles);
+        if (!p) {
+            INFO(text);
+            CHECK(has(p.error().message, "no time or duration role"));
+        }
+        return p.has_value();
+    };
+    for (const Row& row : rows) {
+        CAPTURE(row.stages);
+        if (!row.timed.empty()) CHECK(takes(row.stages, row.timed));
+        if (!row.untimed.empty()) CHECK_FALSE(takes(row.stages, row.untimed));
+    }
+}
+
+TEST_CASE("pipeline - a union needs the columns of its pivot") {
+    auto open = compile_pipeline(
+        "select name | union (from data | pivot name { g = max(ts) })", {},
+        nullptr);
+    REQUIRE_FALSE(open.has_value());
+    CHECK(has(open.error().message, "pivot k in [...]"));
+    CHECK(compile_pipeline("select name | union (from data | "
+                           "pivot name in [\"n\"] { g = max(ts) })",
+                           {}, nullptr)
+              .has_value());
+}
+
+TEST_CASE("pipeline - a union needs the columns of a pivot that has a name") {
+    // A let is read in its place, a row set of the source by its name.
+    const duql::Roles roles = time_roles();
+    const auto open = [&](dstd::StringView text, dstd::StringView source) {
+        CAPTURE(text);
+        CAPTURE(source);
+        const auto p = duql::compile_program(text, {}, &roles, source);
+        REQUIRE_FALSE(p.has_value());
+        CHECK(has(p.error().message, "pivot k in [...]"));
+    };
+    open(
+        "let p = from data | pivot name { g = max(ts) }; "
+        "from data | select name | union p",
+        {});
+    const dstd::StringView one =
+        "wide = from data | pivot name { g = max(ts) }";
+    const dstd::StringView two =
+        "wide = from data | pivot name { g = max(ts) }; again = from wide";
+    open("from data | select name | union wide", one);
+    open("from data | select name | union (from wide)", one);
+    open("let p = from wide; from data | select name | union p", one);
+    open("from data | select name | union again", two);
+    for (const dstd::StringView keeps :
+         {"distinct", "time_range 0 .. 9", "distinct | take 3"})
+        open(dstd::fmt<"let p = from wide | {}; from data | select name | "
+                       "union p">(keeps),
+             one);
+    CHECK(duql::compile_program("let p = from wide | distinct name, g; "
+                                "from data | select name, ts | union p",
+                                {}, nullptr, one)
+              .has_value());
+    CHECK(duql::compile_program(
+              "from data | select name | union wide", {}, nullptr,
+              "wide = from data | pivot name in [\"n\"] { g = max(ts) }")
+              .has_value());
+}
+
+TEST_CASE("pipeline - the left side of a union needs the columns of a pivot") {
+    const auto compile = [](dstd::StringView text, dstd::StringView source) {
+        return duql::compile_program(text, {}, nullptr, source);
+    };
+    const auto open = [&](dstd::StringView text, dstd::StringView source) {
+        CAPTURE(text);
+        const auto p = compile(text, source);
+        REQUIRE_FALSE(p.has_value());
+        CHECK(has(p.error().message, "pivot k in [...]"));
+    };
+    const dstd::StringView wide =
+        "wide = from data | pivot name { g = max(ts) }; again = from wide";
+    open("from wide | union data", wide);
+    open("from again | union data", wide);
+    open("from wide, data", wide);
+    open("let p = from wide; from p | union data", wide);
+    open("from data | union (from wide | union data)", wide);
+    open("from wide | sort name | take 5 | union data", wide);
+    open("from data | union (from wide | where name == \"n\")", wide);
+    CHECK(compile("from wide | sort name", wide).has_value());
+    CHECK(compile("from wide | select name | union data", wide).has_value());
+    CHECK(compile("from wide", wide).has_value());
+    CHECK(compile("from wide | union data",
+                  "wide = from data | pivot name in [\"n\"] { g = max(ts) }")
+              .has_value());
+}
+
 TEST_CASE("pipeline - session") {
     duql::Roles us;
     us.time = "ts";

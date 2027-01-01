@@ -200,23 +200,7 @@ class Series {
 
     /// An all-null column of `type` and length `n`. FixedSizeBinary gives
     /// an invalid Series because the type id has no byte width.
-    static Series nulls(TypeId type, std::int64_t n) {
-        if (type == TypeId::LargeString || type == TypeId::LargeBinary)
-            return nulls(narrow_varwidth_type(type), n).cast(type);
-        if (n < 0) n = 0;
-        dstd::Vector<std::uint8_t> validity(
-            static_cast<std::size_t>((n + 7) / 8), 0);  // every row null
-        if (type == TypeId::String || type == TypeId::Binary) {
-            dstd::Vector<std::int32_t> offsets(static_cast<std::size_t>(n) + 1,
-                                               0);
-            return Series{dftu_series_new_string(static_cast<dftu_dtype>(type),
-                                                 offsets.data(), "", n,
-                                                 validity.data())};
-        }
-        dstd::Vector<std::uint8_t> data(buffer_bytes(type, n), 0);
-        return Series{dftu_series_new_flat(static_cast<dftu_dtype>(type),
-                                           data.data(), n, validity.data())};
-    }
+    static Series nulls(TypeId type, std::int64_t n);
 
     /// Build a STRUCT column from field `names` and `columns` (each the same
     /// length, aligned to names); takes ownership of the field columns. The

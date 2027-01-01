@@ -17,6 +17,7 @@
 #include <array>
 #include <cassert>
 #include <charconv>
+#include <cmath>
 #include <cstdint>
 #include <type_traits>
 #include <utility>
@@ -1253,6 +1254,32 @@ dstd::String term_text(const Term& t) {
     dstd::String out;
     put_term(out, t);
     return out;
+}
+
+dstd::String number_text(double v) {
+    if (std::trunc(v) == v && std::abs(v) < 9.0e15)
+        return dstd::to_string(static_cast<std::int64_t>(v));
+    char buf[32];
+    return dstd::String(buf,
+                        dstd::to_chars_general(buf, buf + sizeof(buf), v, 17));
+}
+
+dstd::String pivot_name(const TConst& c) {
+    return std::visit(
+        [](const auto& v) -> dstd::String {
+            using T = std::decay_t<decltype(v)>;
+            if constexpr (std::is_same_v<T, TNull>)
+                return "null";
+            else if constexpr (std::is_same_v<T, bool>)
+                return v ? "true" : "false";
+            else if constexpr (std::is_same_v<T, dstd::String>)
+                return dstd::String(v);
+            else if constexpr (std::is_same_v<T, double>)
+                return number_text(v);
+            else
+                return dstd::to_string(v);
+        },
+        c.value);
 }
 
 }  // namespace dftracer::utils::duql

@@ -27,11 +27,15 @@ void set_names(DataFrame& out, IndexNames names, bool is_implicit = false) {
     out.row_index->is_implicit = is_implicit;
 }
 
-// Whether `name` is a label of the row index of `in` that `pred` accepts.
+// Whether column `at` of `frame` is a label of the row index of `in` that
+// `pred` accepts: the first column of the label's name.
 template <class Pred>
-bool is_index_label(const DataFrame& in, dstd::StringView name, Pred pred) {
+bool is_index_label(const DataFrame& in, const DataFrame& frame, std::size_t at,
+                    Pred pred) {
+    const dstd::StringView name = frame.names[at];
     for (const dstd::SharedString& n : in.row_index->names)
-        if (dstd::StringView(n) == name && pred(n)) return true;
+        if (dstd::StringView(n) == name && pred(n))
+            return frame.column_index(name) == static_cast<std::int64_t>(at);
     return false;
 }
 
@@ -71,7 +75,7 @@ void apply_index_drop(const DataFrame& in, DataFrame& out) {
     if (in.row_index) {
         DataFrame kept;
         for (std::size_t i = 0; i < out.names.size(); ++i) {
-            if (is_index_label(in, out.names[i], any_label)) continue;
+            if (is_index_label(in, out, i, any_label)) continue;
             kept.names.push_back(out.names[i]);
             kept.columns.push_back(std::move(out.columns[i]));
         }
@@ -85,7 +89,7 @@ DataFrame without_index_columns(const DataFrame& in,
                                 dstd::Span<const dstd::String> keep) {
     if (!in.row_index) return in.share();
     return columns_unless(in, [&](std::size_t i) {
-        if (!is_index_label(in, in.names[i], any_label)) return false;
+        if (!is_index_label(in, in, i, any_label)) return false;
         for (const dstd::String& k : keep)
             if (dstd::StringView(k) == dstd::StringView(in.names[i]))
                 return false;
@@ -117,7 +121,7 @@ bool is_hidden_index_name(dstd::StringView name) {
 DataFrame without_hidden_index_columns(const DataFrame& in) {
     if (!in.row_index) return in.share();
     return columns_unless(in, [&](std::size_t i) {
-        return is_index_label(in, in.names[i], [](const dstd::SharedString& n) {
+        return is_index_label(in, in, i, [](const dstd::SharedString& n) {
             return is_hidden_index_name(n);
         });
     });

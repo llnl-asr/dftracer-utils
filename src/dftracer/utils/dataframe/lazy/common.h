@@ -31,6 +31,7 @@
 #include <dftracer/utils/dataframe/internal/rest_column.h>
 #include <dftracer/utils/dataframe/internal/schema_types.h>  // dftu_schema
 #include <dftracer/utils/dataframe/internal/spill.h>  // external-merge spill
+#include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
 #include <dftracer/utils/dataframe/join.h>            // HashJoin (join cursor)
 #include <dftracer/utils/dataframe/kernels/field_stat.h>  // field_stat_reduce (SIMD)
 #include <dftracer/utils/dataframe/lazyframe.h>
@@ -200,12 +201,9 @@ inline dstd::Result<Series> null_column_of(const Field& f, std::int64_t rows,
                                            dstd::StringView who,
                                            dstd::StringView why) {
     const DataType& dt = f.type;
-    // A nested type: its empty column, then `rows` null rows taken from it.
     if (dstd::Optional<Series> nested = empty_nested_of(dt)) {
         if (rows == 0) return std::move(*nested);
-        const dstd::Vector<std::int64_t> none(static_cast<std::size_t>(rows),
-                                              -1);
-        return nested->take(none);
+        return null_column_like(*nested, rows);
     }
     const bool list_like = dt.id == TypeId::List ||
                            dt.id == TypeId::LargeList || dt.id == TypeId::Map ||
@@ -219,10 +217,9 @@ inline dstd::Result<Series> null_column_of(const Field& f, std::int64_t rows,
         col->encoding = Encoding::Flat;
         col->length = rows;
         col->params = dt.params;
-        const std::size_t n = static_cast<std::size_t>(rows);
         if (rows > 0) {
-            const dstd::Vector<std::uint8_t> none((n + 7) / 8, 0);
-            col->validity = copy_bitmap(none.data(), rows);
+            col->validity =
+                zero_buffer(static_cast<std::size_t>((rows + 7) / 8));
             col->null_count = rows;
         }
         if (dt.id == TypeId::Struct) {
@@ -238,13 +235,8 @@ inline dstd::Result<Series> null_column_of(const Field& f, std::int64_t rows,
         dstd::Result<Series> c = null_column_of(dt.fields[0], elems, who, why);
         if (!c) return c.error();
         col->set_child(adopt_series(c->release()));
-        if (dt.id != TypeId::FixedSizeList) {
-            const std::size_t width = dt.id == TypeId::LargeList
-                                          ? sizeof(std::int64_t)
-                                          : sizeof(std::int32_t);
-            col->offsets = new_buffer((n + 1) * width);
-            std::memset(writable(col->offsets), 0, col->offsets.size());
-        }
+        if (dt.id != TypeId::FixedSizeList)
+            col->offsets = zero_buffer(offsets_bytes(dt.id, rows));
         return out;
     }
     const bool large =
@@ -261,17 +253,17 @@ inline dstd::Result<Series> null_column_of(const Field& f, std::int64_t rows,
                   why);
     if (fixed) {
         // byte_width has no width for FixedSizeBinary; the type carries it.
-        const std::size_t w = static_cast<std::size_t>(dt.fixed_size());
-        const std::size_t n = static_cast<std::size_t>(rows);
+        const std::size_t bytes = static_cast<std::size_t>(rows) *
+                                  static_cast<std::size_t>(dt.fixed_size());
         auto* col = new dftu_series();
         col->type = dt.id;
         col->encoding = Encoding::Flat;
         col->length = rows;
         col->set_fixed_size(dt.fixed_size());
-        col->data = new_buffer(n * w == 0 ? 1 : n * w);
-        std::memset(writable(col->data), 0, col->data.size());
-        const dstd::Vector<std::uint8_t> none((n + 7) / 8, 0);
-        if (rows > 0) col->validity = copy_bitmap(none.data(), rows);
+        col->data = zero_buffer(bytes == 0 ? 1 : bytes);
+        if (rows > 0)
+            col->validity =
+                zero_buffer(static_cast<std::size_t>((rows + 7) / 8));
         col->null_count = rows;
         return Series{col};
     }
@@ -308,6 +300,12 @@ inline bool is_text_by_ref(const Series& c) {
             c.encoding() == Encoding::View);
 }
 
+// The first place after every row of `m`.
+inline std::int64_t end_place(const Morsel& m) {
+    return m.place() +
+           (m.ids == RowIds::Rows ? std::max<std::int64_t>(m.rows, 1) : 1);
+}
+
 // The rows [off, off + len) of a morsel, also for list and struct columns.
 inline Morsel slice_morsel(const Morsel& m, std::int64_t off,
                            std::int64_t len) {
@@ -317,7 +315,7 @@ inline Morsel slice_morsel(const Morsel& m, std::int64_t off,
     DataFrame s = tmp.slice(off, len);
     Morsel out;
     out.rows = len;
-    if (m.numbered) out.set_row_id(m.row_id() + off);
+    out.take_ids(m, off);
     out.columns.reserve(s.columns.size());
     const bool capped = memory::explicit_hard_cap() != 0;
     for (const Series& c : s.columns) {
@@ -895,6 +893,15 @@ dstd::Optional<DataFrame> frame_of_no_rows(const Schema& schema);
 // Whether a source that `plan` reads, at any level, has open columns.
 bool reads_open_source(const LazyFrame& plan);
 
+// Whether one of `fields` has no type, or has one with a member of none.
+bool is_untyped(dstd::Span<const Field> fields);
+
+// Whether a column of `plan` can have a type in each batch: its plan gives no
+// type for it, or a step or a source below can.
+bool can_vary(const LazyFrame& plan);
+// The same for a caller that has the `fields` of `plan`.
+bool can_vary(const LazyFrame& plan, dstd::Span<const Field> fields);
+
 // Whether a step of `plan` ends its input after some rows.
 bool has_limit(const LazyFrame& plan);
 
@@ -903,6 +910,11 @@ bool has_limit(const LazyFrame& plan);
 // takes `one_type`: each column then has one type in all of them.
 coro::AsyncGenerator<dstd::Result<DataFrame>> stream_typed(
     const LazyFrame& plan, std::int64_t batch_size = 0, bool one_type = true);
+
+// The frames of `plan` as its sources finish them, for a reader of rows in any
+// order; LazyFrame::stream() without `typed`, else stream_typed().
+coro::AsyncGenerator<dstd::Result<DataFrame>> stream_unordered(
+    const LazyFrame& plan, std::int64_t batch_size, bool typed);
 
 // A cursor that lets its state go at its end, as a caller can keep it long
 // after its last row. `pull` gives the rows. Its end or its error runs `close`
@@ -1122,7 +1134,6 @@ inline dstd::Result<void> split_morsel(dstd::Vector<Morsel>& batch,
     for (Morsel* part : {&head, &tail}) {
         if (batch[at].dyn)
             part->dyn = dstd::make_unique<MorselDyn>(*batch[at].dyn);
-        if (!part->numbered) part->batch_index = batch[at].batch_index;
         part->ordering = batch[at].ordering;
         part->ordered_column = batch[at].ordered_column;
         part->ordered_descending = batch[at].ordered_descending;
@@ -1206,7 +1217,7 @@ inline coro::CoroTask<dstd::Result<void>> accumulate_batches(
         row_base.clear();
         std::int64_t batch_rows = 0;
         for (const Morsel& m : batch) {
-            row_base.push_back(m.numbered ? m.row_id() : rows_seen);
+            row_base.push_back(m.ids == RowIds::Rows ? m.row_id() : rows_seen);
             rows_seen = std::max(rows_seen, row_base.back() + m.rows);
             batch_rows += m.rows;
         }

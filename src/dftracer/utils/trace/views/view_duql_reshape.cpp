@@ -301,8 +301,8 @@ Status Applier::stage(const duql::PipelineSession& ss) {
     v_ = v_.sort_by_multi({std_str(pos)}, dstd::Vector<bool>{false});
     lines.push_back(
         dstd::fmt<"session keys {}; time {}; gap {}; max {}; as {}">(
-            keys_text, ss.text, number_text(ss.gap),
-            ss.span > 0 ? number_text(ss.span) : dstd::String("none"),
+            keys_text, ss.text, duql::number_text(ss.gap),
+            ss.span > 0 ? duql::number_text(ss.span) : dstd::String("none"),
             ss.name));
     return keep(std::move(keep_names));
 }
@@ -606,7 +606,7 @@ Status Applier::stage(const duql::PipelinePivot& p) {
     dstd::Vector<dstd::String> listed;
     dstd::Vector<dstd::Optional<dstd::String>> fixed;
     for (const auto& v : p.values) {
-        listed.push_back(pivot_name(v));
+        listed.push_back(duql::pivot_name(v));
         fixed.emplace_back();
         if (!std::holds_alternative<duql::TNull>(v.value))
             fixed.back() = listed.back();
@@ -619,7 +619,7 @@ Status Applier::stage(const duql::PipelinePivot& p) {
     for (const auto& a : p.aggs) aggs.push_back(dstd::String(a.name));
     dstd::Vector<dataframe::query::VectorColumn> next(cols_.begin(),
                                                       cols_.begin() + n_keys);
-    dstd::Vector<dstd::String> columns = pivot_columns(p);
+    dstd::Vector<dstd::String> columns = duql::pivot_columns(p);
     for (std::size_t i = 0; i < columns.size(); ++i)
         next.push_back({columns[i], cols_[n_keys + 1 + i / fixed.size()].type});
     dstd::Vector<dstd::String> given;
@@ -662,7 +662,7 @@ dstd::Result<dataframe::DataFrame> Applier::spread(
             return dstd::to_string(s.slice(r, 1)
                                        .cast(dataframe::TypeId::Int64)
                                        .data<std::int64_t>()[0]);
-        return number_text(
+        return duql::number_text(
             s.slice(r, 1).cast(dataframe::TypeId::Float64).data<double>()[0]);
     };
     const dataframe::Series& pk = f.columns[n_keys];
@@ -755,9 +755,7 @@ Status Applier::stage(const duql::PipelineUnpivot& u) {
     if (unknown) {
         target = dataframe::TypeId::Unknown;
     } else if (!same && numbers) {
-        target = std::all_of(types.begin(), types.end(), is_integer)
-                     ? dataframe::TypeId::Int64
-                     : dataframe::TypeId::Float64;
+        target = shared_number(types);
     } else if (!same) {
         dstd::String what;
         for (std::size_t k = 0; k < u.fields.size(); ++k) {
@@ -773,10 +771,10 @@ Status Applier::stage(const duql::PipelineUnpivot& u) {
     for (std::size_t k = 0; k < at.size(); ++k) {
         const dstd::String name = dstd::fmt<"[duql]value_{}">(k);
         dataframe::Expr e = col(cols_[at[k]].name);
-        if (types[k] != target && !unknown)
-            e = target == dataframe::TypeId::String
+        if (const auto to = meeting_type(types[k], target); types[k] != to)
+            e = to == dataframe::TypeId::String
                     ? dataframe::expr_convert(dataframe::ConvertOp::String, e)
-                    : dataframe::expr_cast(target, e);
+                    : dataframe::expr_cast(to, e);
         if (auto done = with_column(name, e, dstd::String(u.fields[k])); !done)
             return done;
         values.push_back(name);

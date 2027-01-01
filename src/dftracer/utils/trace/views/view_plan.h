@@ -213,6 +213,11 @@ struct ViewPlan {
     /// is scan-order, so a stable page needs a deterministic sort first.
     std::uint64_t limit = 0;
     std::uint64_t offset = 0;
+    /// The events of `head(0)` or an empty slice, which reads nothing.
+    bool is_empty_window = false;
+    bool has_window() const {
+        return offset != 0 || limit != 0 || is_empty_window;
+    }
     /// A streamed row scan hands out rows in file order, then checkpoint
     /// order, instead of the order workers finish them.
     bool ordered = false;

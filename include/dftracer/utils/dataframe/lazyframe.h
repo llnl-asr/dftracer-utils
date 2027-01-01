@@ -19,6 +19,7 @@
 #include <dftracer/utils/dstd/tuple.h>
 #include <dftracer/utils/dstd/vector.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -50,12 +51,19 @@ struct MorselDyn {
     dstd::SharedPtr<const dftracer::utils::dstd::StringIntern> intern;
 };
 
+/// What Morsel::batch_index says of the rows of a morsel.
+enum class RowIds : std::uint8_t {
+    None,   ///< nothing: the rows come after those of the morsel before
+    Place,  ///< the place of all its rows among the other morsels
+    Rows    ///< the row id of row 0, the other rows count on from it
+};
+
 /// A chunk of columns flowing through the lazy pipeline. Carries no names - the
 /// schema lives in the plan. Columns are FLAT.
 struct Morsel {
     dstd::Vector<Series> columns;
     std::int64_t rows = 0;
-    /// -1 when the producer keeps none. With `numbered`, row_id() instead.
+    /// -1 when the producer keeps none. With `ids`, place() instead.
     std::int64_t batch_index = -1;
     /// Null for a positional morsel (the common case).
     dstd::UniquePtr<MorselDyn> dyn;
@@ -64,18 +72,35 @@ struct Morsel {
     Ordering ordering = Ordering::Unordered;
     /// Valid only when `ordering == ByColumn`: an index into `columns`.
     bool ordered_descending = false;
-    /// Whether batch_index holds row_id().
-    bool numbered = false;
+    /// Whether batch_index holds place() or row_id().
+    RowIds ids = RowIds::None;
     std::int32_t ordered_column = -1;
 
     /// The source's row id of row 0, rows numbered in input order with gaps
     /// allowed, so rows that arrive in any order still compare by place; -1
     /// when the producer keeps none. An op that drops rows keeps it, one that
     /// reorders or adds rows resets it.
-    std::int64_t row_id() const { return numbered ? batch_index : -1; }
+    std::int64_t row_id() const {
+        return ids == RowIds::Rows ? batch_index : -1;
+    }
     void set_row_id(std::int64_t id) {
         batch_index = id;
-        numbered = true;
+        ids = RowIds::Rows;
+    }
+    /// Where the rows stand in input order: the morsels of one place in the
+    /// order they arrive, after each one of a lower place. -1 when not known.
+    std::int64_t place() const {
+        return ids == RowIds::None ? -1 : batch_index;
+    }
+    void set_place(std::int64_t at) {
+        batch_index = at;
+        ids = RowIds::Place;
+    }
+    /// The ids of the rows of `from` from `first` on. A place has no rows to
+    /// count, so it stays.
+    void take_ids(const Morsel& from, std::int64_t first = 0) {
+        batch_index = from.batch_index + (from.ids == RowIds::Rows ? first : 0);
+        ids = from.ids;
     }
 
     /// The per-column names, empty for a positional morsel.
@@ -197,8 +222,9 @@ struct ScanRequest {
     /// What Source::plan gave for this request, or none for a source without a
     /// plan. A source that planned scans as planned: its votes are the scan's.
     dstd::Optional<ScanPlan> plan;
-    /// The plan reads a row of each group by its place, such as first(): a
-    /// source that reads in parallel hands the rows out in source order.
+    /// The plan reads rows by their place, such as head(), or gives them on as
+    /// they arrive, such as stream(): a source that reads in parallel hands the
+    /// rows out in source order.
     bool ordered = false;
 };
 
@@ -293,6 +319,11 @@ struct JoinSpec {
 /// the pushed projection/filters, so one Source can back many collect()s.
 /// Implement these two to plug any producer (a file, another engine, a trace
 /// scan) into @ref LazyFrame.
+///
+/// A source whose morsels can arrive out of order gives each one its row id
+/// (@ref Morsel::set_row_id), and honors @ref ScanRequest::ordered. collect()
+/// then returns the rows in source order. Morsels with no row id keep the order
+/// they arrive in, as those of a plugin provider do.
 ///
 /// The apply_* planning hooks let a source absorb the op directly above it at
 /// plan time, before scan(). Each returns dstd::nullopt for "unsupported or no
@@ -536,6 +567,37 @@ enum class SchemaState : std::uint8_t {
     Unknown
 };
 
+/// Whether two columns of a plan's output can have one name.
+enum class NamesState : std::uint8_t {
+    /// No op settled it: they can when two columns of the source do.
+    Source,
+    /// They cannot.
+    Unique,
+    /// Only the schema can say.
+    Unknown
+};
+
+/// The @ref NamesState of a plan. The first look at the schema settles it, also
+/// in a plan that other threads read, and each later step starts from there.
+class NamesCell {
+   public:
+    NamesCell() = default;
+    NamesCell(const NamesCell& other) noexcept : state_(other.load()) {}
+    NamesCell& operator=(const NamesCell& other) noexcept {
+        store(other.load());
+        return *this;
+    }
+    NamesState load() const noexcept {
+        return state_.load(std::memory_order_relaxed);
+    }
+    void store(NamesState state) const noexcept {
+        state_.store(state, std::memory_order_relaxed);
+    }
+
+   private:
+    mutable std::atomic<NamesState> state_{NamesState::Source};
+};
+
 /// What the ops of a plan say about its column names. Each op sets its part
 /// when it is added, so that a builder reads it in constant time and does not
 /// walk the plan.
@@ -561,10 +623,11 @@ struct PlanFlags {
     bool should_run_first = false;
     /// A mask step is in the plan or in a plan it concatenates.
     bool has_mask_step = false;
-    /// A join of the plan, or of a plan it reads, can give a key column in the
-    /// types of both sides.
+    /// A join or concat of the plan, or of a plan it reads, can give a column
+    /// in the types of both sides.
     bool mixes_types = false;
     SchemaState schema = SchemaState::Source;
+    NamesCell names;
 };
 }  // namespace detail
 
@@ -939,6 +1002,10 @@ class LazyFrame {
     /// every value column) cannot choose them from such a plan.
     bool holds_untyped_columns() const;
 
+    /// Whether two columns of the output, those of the index included, have one
+    /// name. Runs no scan: false when the plan does not know its columns yet.
+    bool names_repeat() const;
+
     /// The optimized plan as text (source then one op per line), for
     /// introspection and tests.
     dstd::String explain() const;
@@ -1039,6 +1106,9 @@ class LazyFrame {
           index_(std::move(index)),
           flags_(flags) {}
     LazyFrame with_op(LazyOp op) const;
+    // concat(). With `can_mix`, the values decide the type of a column that
+    // has another one on each side.
+    LazyFrame concat_with(LazyFrame other, bool can_mix) const;
     // The ops over a resident frame, whole-column: an op with an eager form
     // runs it, any other runs its own cursor over the frame as one morsel. With
     // `streams_next`, the caller streams the ops when a group by at their end

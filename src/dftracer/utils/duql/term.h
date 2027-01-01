@@ -360,6 +360,13 @@ struct Term {
 /// a TLookup.
 dstd::String term_text(const Term& t);
 
+/// A whole number without a decimal point, any other with 17 digits.
+dstd::String number_text(double v);
+
+/// A pivot value as the suffix of its column's name: a string as it is, null
+/// as `null`.
+dstd::String pivot_name(const TConst& c);
+
 /// Calls `fn` with `t` and every term under it.
 template <class F>
 void for_each_term(const Term& t, F&& fn) {

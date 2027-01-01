@@ -77,6 +77,7 @@ from ._pandas_series import SeriesPandasMixin, differs
 from ._series_index import (
     default_name,
     drop_levels,
+    frame_under,
     levels_of,
     names_of,
     pandas_index,
@@ -1089,9 +1090,7 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
         labelled = positional(self)
         names = names_of(labelled)
         frame = DataFrame({"self": drop_levels(self), "other": drop_levels(other)})
-        for name, level in zip(names, levels_of(labelled)):
-            frame = frame.with_column(name, level)
-        frame = frame.set_index(names)
+        frame = frame_under(frame, names, levels_of(labelled))
         mask = differs(self, other)
         if not keep_shape:
             frame = frame.filter(mask)

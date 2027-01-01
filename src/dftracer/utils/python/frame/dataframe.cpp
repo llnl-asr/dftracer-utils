@@ -16,8 +16,10 @@
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/frame_ops.h>
+#include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/frame_buffers.h>
 #include <dftracer/utils/dataframe/internal/frame_native.h>
+#include <dftracer/utils/dataframe/internal/lazy_plan.h>
 #include <dftracer/utils/dataframe/kernels/kernels.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/parallel.h>
@@ -30,6 +32,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/errc.h>
+#include <dftracer/utils/duql/fields.h>
 #include <dftracer/utils/duql/query.h>
 #include <dftracer/utils/memory/block.h>
 #include <dftracer/utils/python/core/arrow_helpers.h>
@@ -95,6 +98,7 @@ class NameLookup {
     ~NameLookup() { reset(); }
 
     void reset() noexcept {
+        is_unique_.store(false, std::memory_order_relaxed);
         dftracer::utils::dstd::UniquePtr<Table> old(
             table_.exchange(nullptr, std::memory_order_acq_rel));
     }
@@ -104,16 +108,7 @@ class NameLookup {
             names,
         dftracer::utils::dstd::StringView name) const {
         if (names.size() >= TABLE_MIN) {
-            Table* t = table_.load(std::memory_order_acquire);
-            if (!t) {
-                Table* fresh = build(names);
-                if (table_.compare_exchange_strong(t, fresh,
-                                                   std::memory_order_acq_rel)) {
-                    t = fresh;
-                } else {
-                    dftracer::utils::dstd::UniquePtr<Table> lost(fresh);
-                }
-            }
+            const Table* t = table(names);
             std::size_t h = hash(name) & t->mask;
             while (t->slots[h] != EMPTY_SLOT) {
                 const std::uint32_t pos = t->slots[h];
@@ -128,9 +123,30 @@ class NameLookup {
         return -1;
     }
 
+    // Whether a name can stand for several columns. Only a wide frame, where a
+    // look at every name costs, knows it.
+    bool may_repeat(
+        dftracer::utils::dstd::Span<const dftracer::utils::dstd::SharedString>
+            names) const {
+        return names.size() < TABLE_MIN || table(names)->repeats;
+    }
+
+    bool repeats(
+        dftracer::utils::dstd::Span<const dftracer::utils::dstd::SharedString>
+            names) const {
+        if (names.size() >= TABLE_MIN) return table(names)->repeats;
+        if (is_unique_.load(std::memory_order_relaxed)) return false;
+        for (std::size_t i = 1; i < names.size(); ++i)
+            for (std::size_t k = 0; k < i; ++k)
+                if (names[i] == names[k]) return true;
+        is_unique_.store(true, std::memory_order_relaxed);
+        return false;
+    }
+
    private:
     struct Table {
         std::uint32_t mask = 0;
+        bool repeats = false;
         dftracer::utils::dstd::Vector<std::uint32_t> slots;
     };
     static constexpr std::size_t TABLE_MIN = 64;
@@ -139,6 +155,18 @@ class NameLookup {
     static std::size_t hash(dftracer::utils::dstd::StringView name) {
         return static_cast<std::size_t>(
             dftracer::utils::dstd::hash::xxh3_64(name));
+    }
+
+    const Table* table(
+        dftracer::utils::dstd::Span<const dftracer::utils::dstd::SharedString>
+            names) const {
+        Table* t = table_.load(std::memory_order_acquire);
+        if (t) return t;
+        Table* fresh = build(names);
+        if (table_.compare_exchange_strong(t, fresh, std::memory_order_acq_rel))
+            return fresh;
+        dftracer::utils::dstd::UniquePtr<Table> lost(fresh);
+        return t;
     }
 
     static Table* build(
@@ -161,12 +189,17 @@ class NameLookup {
                 }
                 h = (h + 1) & t->mask;
             }
-            if (!dup) t->slots[h] = static_cast<std::uint32_t>(i);
+            if (dup)
+                t->repeats = true;
+            else
+                t->slots[h] = static_cast<std::uint32_t>(i);
         }
         return t;
     }
 
     mutable std::atomic<Table*> table_{nullptr};
+    // Set when a look at a short list found no repeat.
+    mutable std::atomic<bool> is_unique_{false};
 };
 
 struct DataFrameObject {
@@ -255,6 +288,26 @@ void DataFrame_dealloc(DataFrameObject* self) {
 std::int64_t index_of(const DataFrameObject* self,
                       dftracer::utils::dstd::StringView name) {
     return self->name_lookup.find(self->names, name);
+}
+
+// Whether the column at `at`, the first of its name, is a row index level.
+bool is_level(const DataFrameObject* self, std::int64_t at) {
+    const auto& name = self->names[static_cast<std::size_t>(at)];
+    return std::find(self->index_names.begin(), self->index_names.end(),
+                     name) != self->index_names.end();
+}
+
+// The column a name means: the first data column of the name, else the index
+// level. A level is the first column of its name.
+std::int64_t data_index_of(const DataFrameObject* self,
+                           dftracer::utils::dstd::StringView name) {
+    const std::int64_t first = index_of(self, name);
+    if (first < 0 || self->index_names.empty() || !is_level(self, first))
+        return first;
+    const auto begin = self->names.begin();
+    const auto next =
+        std::find(begin + first + 1, self->names.end(), begin[first]);
+    return next == self->names.end() ? first : next - begin;
 }
 
 // A dataframe::DataFrame view over the struct's children (shared buffers,
@@ -357,6 +410,72 @@ PyObject* batch_count(PyObject* self, PyObject* arg) {
 PyObject* DataFrame_filter(PyObject* self, PyObject* mask);
 PyObject* DataFrame_select(PyObject* self, PyObject* args);
 
+// Adds the place of each data column `name`, or of the index level when no data
+// column has the name. False when no column has it.
+bool add_places(const DataFrameObject* b, dstd::StringView name,
+                dstd::Vector<std::int64_t>& places) {
+    const std::int64_t first = data_index_of(b, name);
+    if (first < 0) return false;
+    places.push_back(first);
+    if (!b->name_lookup.may_repeat(b->names)) return true;
+    for (std::size_t i = static_cast<std::size_t>(first) + 1;
+         i < b->names.size(); ++i)
+        if (dstd::StringView(b->names[i]) == name)
+            places.push_back(static_cast<std::int64_t>(i));
+    return true;
+}
+
+// The places of the columns that the names in the tuple `keys` name. False for
+// a name of no column.
+bool places_of(const DataFrameObject* b, PyObject* keys,
+               dstd::Vector<std::int64_t>& places) {
+    for (Py_ssize_t k = 0; k < PyTuple_GET_SIZE(keys); ++k) {
+        const char* name = as_utf8(PyTuple_GET_ITEM(keys, k));
+        if (!name || !add_places(b, name, places)) return false;
+    }
+    return true;
+}
+
+// The places of the index levels, in rising order.
+dstd::Vector<std::int64_t> level_places(const DataFrameObject* b) {
+    dstd::Vector<std::int64_t> levels;
+    for (const auto& name : b->index_names) levels.push_back(index_of(b, name));
+    std::sort(levels.begin(), levels.end());
+    return levels;
+}
+
+// The place of the column `i` of those that are no index level, -1 when there
+// is none.
+std::int64_t data_place(const DataFrameObject* b,
+                        dstd::Span<const std::int64_t> levels, std::int64_t i) {
+    if (i >= std::ssize(b->names) - std::ssize(levels)) return -1;
+    for (const std::int64_t level : levels)
+        if (level <= i) ++i;
+    return i;
+}
+
+// The column at `at` under the row index of the frame. The labels a column was
+// built with are not the frame's.
+PyObject* labelled_column(const DataFrameObject* b, std::int64_t at) {
+    Series column =
+        b->st.child(at).rename(b->names[static_cast<std::size_t>(at)]);
+    if (column.has_index()) column = column.without_index();
+    if (b->index_names.empty())
+        return dftracer::utils::python::frame::wrap_vec_column(
+            std::move(column));
+    dstd::Vector<dstd::StringView> level_names;
+    dstd::Vector<Series> levels;
+    for (const dstd::SharedString& index_name : b->index_names) {
+        const std::int64_t level = index_of(b, index_name);
+        if (level < 0) continue;
+        level_names.emplace_back(index_name);
+        levels.push_back(b->st.child(level));
+    }
+    Series labelled = column.with_index(level_names, levels);
+    return dftracer::utils::python::frame::wrap_vec_column(
+        labelled.valid() ? std::move(labelled) : std::move(column));
+}
+
 // df["a"] is a column; df[["a", "b"]] a projection and df[mask] the rows where
 // a Bool Series holds (the pandas spellings), both under the frame op index
 // rules.
@@ -366,51 +485,145 @@ PyObject* DataFrame_subscript(PyObject* self, PyObject* key) {
     if (!PyUnicode_Check(key)) {
         if (dftracer::utils::python::frame::unwrap_vec_column(key))
             return DataFrame_filter(self, key);
-        PyObject* names = PySequence_Tuple(key);
-        if (!names) {
+        PyObject* keys = PySequence_Tuple(key);
+        if (!keys) {
             PyErr_SetString(PyExc_TypeError,
                             "DataFrame key must be a column name, a list of "
                             "names or a Bool Series");
             return nullptr;
         }
-        for (Py_ssize_t k = 0; k < PyTuple_GET_SIZE(names); ++k) {
-            PyObject* text = PyObject_Str(PyTuple_GET_ITEM(names, k));
-            if (!text) {
-                Py_DECREF(names);
-                return nullptr;
-            }
-            PyTuple_SET_ITEM(names, k, text);
+        const Py_ssize_t n = PyTuple_GET_SIZE(keys);
+        PyObject* names = PyTuple_New(n);
+        for (Py_ssize_t k = 0; names && k < n; ++k) {
+            PyObject* text = PyObject_Str(PyTuple_GET_ITEM(keys, k));
+            if (text)
+                PyTuple_SET_ITEM(names, k, text);
+            else
+                Py_CLEAR(names);
         }
-        PyObject* out = DataFrame_select(self, names);
+        Py_DECREF(keys);
+        if (!names) return nullptr;
+        dstd::Vector<std::int64_t> places;
+        PyObject* out = nullptr;
+        if (places_of(b, names, places))
+            out = run_batch_op(b, [&](const DataFrame& frame) {
+                return dataframe::select_at(frame, places);
+            });
+        else if (!PyErr_Occurred())
+            out = DataFrame_select(self, names);  // words the error
         Py_DECREF(names);
         return out;
     }
     const char* name = as_utf8(key);
     if (!name) return nullptr;
-    std::int64_t i = index_of(b, name);
+    const std::int64_t i = data_index_of(b, name);
     if (i < 0) {
         PyErr_Format(PyExc_KeyError, "no column named '%s'", name);
         return nullptr;
     }
-    // The labels a column was built with are not the frame's: only its own
-    // row index labels it.
-    Series column = b->st.child(i).rename(name);
-    if (column.has_index()) column = column.without_index();
-    if (b->index_names.empty())
-        return dftracer::utils::python::frame::wrap_vec_column(
-            std::move(column));
-    // The frame's row index travels with the column as its labels.
-    dstd::Vector<dstd::StringView> level_names;
-    dstd::Vector<Series> levels;
-    for (const dstd::SharedString& index_name : b->index_names) {
-        const std::int64_t at = index_of(b, index_name.c_str());
-        if (at < 0) continue;
-        level_names.emplace_back(index_name);
-        levels.push_back(b->st.child(at));
+    return labelled_column(b, i);
+}
+
+// The column at the place that `place` gives for the number `arg`.
+template <class Place>
+PyObject* column_by_number(PyObject* self, PyObject* arg, Place place) {
+    DataFrameObject* b = as_native<DataFrameObject>(self);
+    if (!b) return nullptr;
+    const long long i = PyLong_AsLongLong(arg);
+    if (i == -1 && PyErr_Occurred()) return nullptr;
+    const std::int64_t at = i < 0 ? -1 : place(b, i);
+    if (at < 0) {
+        PyErr_Format(PyExc_IndexError, "no column %lld", i);
+        return nullptr;
     }
-    Series labelled = column.with_index(level_names, levels);
-    return dftracer::utils::python::frame::wrap_vec_column(
-        labelled.valid() ? std::move(labelled) : std::move(column));
+    return guard([&] { return labelled_column(b, at); });
+}
+
+// _index_level(i) -> Series: the row index level `i`.
+PyObject* DataFrame_index_level(PyObject* self, PyObject* arg) {
+    return column_by_number(
+        self, arg, [](const DataFrameObject* b, std::int64_t i) {
+            return i < std::ssize(b->index_names)
+                       ? index_of(b,
+                                  b->index_names[static_cast<std::size_t>(i)])
+                       : -1;
+        });
+}
+
+// _data_column(i) -> Series: the column `i` of those that are no index level.
+PyObject* DataFrame_data_column(PyObject* self, PyObject* arg) {
+    return column_by_number(self, arg,
+                            [](const DataFrameObject* b, std::int64_t i) {
+                                return data_place(b, level_places(b), i);
+                            });
+}
+
+// _data_places(name) -> list[int]: the numbers, as _data_column takes them, of
+// the columns `name` that are no index level.
+PyObject* DataFrame_data_places(PyObject* self, PyObject* arg) {
+    DataFrameObject* b = as_native<DataFrameObject>(self);
+    if (!b) return nullptr;
+    const char* name = as_utf8(arg);
+    if (!name) return nullptr;
+    dstd::Vector<std::int64_t> places;
+    add_places(b, name, places);
+    const dstd::Vector<std::int64_t> levels = level_places(b);
+    PyObject* out = PyList_New(0);
+    if (!out) return nullptr;
+    for (const std::int64_t place : places) {
+        const auto at = std::lower_bound(levels.begin(), levels.end(), place);
+        if (at != levels.end() && *at == place) continue;
+        PyObject* number = PyLong_FromLongLong(place - (at - levels.begin()));
+        const bool added = number && PyList_Append(out, number) == 0;
+        Py_XDECREF(number);
+        if (!added) {
+            Py_DECREF(out);
+            return nullptr;
+        }
+    }
+    return out;
+}
+
+// _names_repeat() -> bool: whether two columns, index levels included, have one
+// name.
+PyObject* DataFrame_names_repeat(PyObject* self, PyObject*) {
+    DataFrameObject* b = as_native<DataFrameObject>(self);
+    if (!b) return nullptr;
+    return PyBool_FromLong(b->name_lookup.repeats(b->names));
+}
+
+// _with_data_columns({i: Series}) -> DataFrame: new values for the columns
+// `i`, numbered as _data_column takes them.
+PyObject* DataFrame_with_data_columns(PyObject* self, PyObject* arg) {
+    DataFrameObject* b = as_native<DataFrameObject>(self);
+    if (!b) return nullptr;
+    if (!PyDict_Check(arg)) {
+        PyErr_SetString(PyExc_TypeError,
+                        "_with_data_columns() expects {int: Series}");
+        return nullptr;
+    }
+    dstd::Vector<std::int64_t> places;
+    dstd::Vector<Series> columns;
+    const dstd::Vector<std::int64_t> levels = level_places(b);
+    PyObject* key = nullptr;
+    PyObject* value = nullptr;
+    Py_ssize_t at = 0;
+    while (PyDict_Next(arg, &at, &key, &value)) {
+        const long long i = PyLong_AsLongLong(key);
+        if (i == -1 && PyErr_Occurred()) return nullptr;
+        const Series* column =
+            dftracer::utils::python::frame::unwrap_vec_column(value);
+        if (!column) {
+            PyErr_SetString(PyExc_TypeError,
+                            "_with_data_columns() expects {int: Series}");
+            return nullptr;
+        }
+        places.push_back(i < 0 ? -1 : data_place(b, levels, i));
+        columns.push_back(column->share());
+    }
+    return run_batch_op(b, [&](const DataFrame& frame) {
+        return dataframe::with_columns_at(frame, places, columns);
+    });
 }
 
 int DataFrame_contains(PyObject* self, PyObject* key) {
@@ -511,13 +724,9 @@ PyObject* column_name_list(PyObject* self, bool hide_index) {
     PyObject* list = PyList_New(0);
     if (!list) return nullptr;
     for (std::size_t i = 0; i < b->names.size(); ++i) {
-        bool is_index = false;
-        if (hide_index)
-            for (const auto& index_name : b->index_names)
-                if (dftracer::utils::dstd::StringView(index_name) ==
-                    dftracer::utils::dstd::StringView(b->names[i]))
-                    is_index = true;
-        if (is_index) continue;
+        const std::int64_t at = static_cast<std::int64_t>(i);
+        if (hide_index && is_level(b, at) && index_of(b, b->names[i]) == at)
+            continue;
         PyObject* s = PyUnicode_FromString(b->names[i].c_str());
         if (!s || PyList_Append(list, s) < 0) {
             Py_XDECREF(s);
@@ -638,6 +847,15 @@ PyObject* DataFrame_query(PyObject* self, PyObject* args, PyObject* kwds) {
                                                  parsed.error().format()});
             q.emplace(std::move(*parsed));
             plan.where = &duql::detail::QueryAccess::root(*q);
+            if (b->name_lookup.repeats(b->names))
+                for (dftracer::utils::dstd::StringView name :
+                     duql::collect_fields(*plan.where))
+                    if (std::count(b->names.begin(), b->names.end(), name) > 1)
+                        throw dftracer::utils::python::core::PyErrorException(
+                            dataframe::invalid_argument<
+                                "query: more than one column has the name "
+                                "'{}', rename one first">(name)
+                                .error());
         }
         if (group_by && *group_by) plan.group_by = group_by;
         if (aggs_obj && aggs_obj != Py_None) {
@@ -695,6 +913,29 @@ PyObject* DataFrame_select(PyObject* self, PyObject* args) {
     });
 }
 
+// The ints of a Python sequence, which `values` views.
+struct IntSequence {
+    Series holder;
+    dstd::Vector<std::int64_t> parsed;
+    dstd::Span<const std::int64_t> values;
+
+    bool read(PyObject* seq, const char* what) {
+        return dftracer::utils::python::frame::row_indices_from_py(
+            seq, what, holder, parsed, values);
+    }
+};
+
+PyObject* DataFrame_select_at(PyObject* self, PyObject* seq) {
+    DataFrameObject* b = as_native<DataFrameObject>(self);
+    if (!b) return nullptr;
+    IntSequence places;
+    if (!places.read(seq, "_select_at() expects a sequence of ints"))
+        return nullptr;
+    return run_batch_op(b, [&](const DataFrame& frame) {
+        return dataframe::select_at(frame, places.values);
+    });
+}
+
 PyObject* DataFrame_rename(PyObject* self, PyObject* mapping) {
     DataFrameObject* b = as_native<DataFrameObject>(self);
     if (!b) return nullptr;
@@ -736,21 +977,24 @@ PyObject* DataFrame_with_column(PyObject* self, PyObject* args) {
                         "with_column() expects (name, Series)");
         return nullptr;
     }
-    const Series col_copy = c->share();
+    dstd::Vector<std::int64_t> places;
+    add_places(b, name, places);
+    dstd::Vector<Series> columns;
+    do columns.push_back(c->share());
+    while (columns.size() < places.size());
     return run_batch_op(b, [&](const DataFrame& frame) {
-        return dataframe::with_column(frame, name, col_copy);
+        return places.empty()
+                   ? dataframe::with_column(frame, name, columns.front())
+                   : dataframe::with_columns_at(frame, places, columns);
     });
 }
 
 PyObject* DataFrame_take(PyObject* self, PyObject* seq) {
     DataFrameObject* b = as_native<DataFrameObject>(self);
     if (!b) return nullptr;
-    Series holder;
-    dstd::Vector<std::int64_t> parsed;
-    dstd::Span<const std::int64_t> idx;
-    if (!dftracer::utils::python::frame::row_indices_from_py(
-            seq, "take() expects a sequence of ints", holder, parsed, idx))
-        return nullptr;
+    IntSequence rows_at;
+    if (!rows_at.read(seq, "take() expects a sequence of ints")) return nullptr;
+    const dstd::Span<const std::int64_t> idx = rows_at.values;
     // A take past the end would read outside the columns.
     const std::int64_t rows = to_dataframe(b).num_rows();
     const std::int64_t top = dataframe::parallel_reduce<std::int64_t>(
@@ -1053,7 +1297,7 @@ PyObject* DataFrame_column_index(PyObject* self, PyObject* arg) {
         PyErr_SetString(PyExc_TypeError, "column_index() expects a str");
         return nullptr;
     }
-    return PyLong_FromLongLong(to_dataframe(b).column_index(name));
+    return PyLong_FromLongLong(data_index_of(b, name));
 }
 
 PyObject* DataFrame_slice(PyObject* self, PyObject* args) {
@@ -1110,7 +1354,24 @@ PyObject* DataFrame_partition_id(PyObject* self, PyObject* args) {
     dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> keys;
     std::int64_t n_parts = 0;
     if (!partition_args(args, keys, n_parts)) return nullptr;
-    auto out = dataframe::partition_id(to_dataframe(b), keys, n_parts);
+    DataFrame frame = to_dataframe(b);
+    if (b->name_lookup.repeats(b->names)) {
+        dstd::Vector<std::int64_t> places;
+        for (const auto& key : keys) {
+            const std::size_t held = places.size();
+            add_places(b, key, places);
+            if (places.size() <= held + 1) continue;
+            dftracer::utils::python::core::set_py_error(
+                dataframe::invalid_argument<
+                    "partition_id: more than one column has the name '{}', "
+                    "rename one first">(key)
+                    .error());
+            return nullptr;
+        }
+        auto picked = dataframe::select_at(frame, places);
+        if (picked && !places.empty()) frame = std::move(*picked);
+    }
+    auto out = dataframe::partition_id(frame, keys, n_parts);
     if (!out) {
         dftracer::utils::python::core::set_py_error(out.error());
         return nullptr;
@@ -1848,8 +2109,10 @@ PyObject* DataFrame_lazy(PyObject* self, PyObject*) {
     DataFrameObject* b = as_native<DataFrameObject>(self);
     if (!b) return nullptr;
     return guard([&] {
-        return dftracer::utils::python::frame::wrap_lazyframe(
-            dataframe::lazy(to_dataframe(b)));
+        dataframe::LazyFrame plan = dataframe::lazy(to_dataframe(b));
+        if (!b->name_lookup.repeats(b->names))
+            dataframe::detail::settle_unique_names(plan);
+        return dftracer::utils::python::frame::wrap_lazyframe(std::move(plan));
     });
 }
 
@@ -1876,6 +2139,9 @@ PyMethodDef DataFrame_methods[] = {
      "filter(mask) -> DataFrame keeping rows where the Bool mask is true."},
     {"select", DataFrame_select, METH_VARARGS,
      "select(*names) -> DataFrame projecting the named columns (zero-copy)."},
+    {"_select_at", DataFrame_select_at, METH_O,
+     "_select_at(places) -> DataFrame of the columns at these places "
+     "(zero-copy)."},
     {"rename", DataFrame_rename, METH_O,
      "rename({old: new}) -> DataFrame with columns renamed (zero-copy)."},
     {"with_column", DataFrame_with_column, METH_VARARGS,
@@ -1896,6 +2162,19 @@ PyMethodDef DataFrame_methods[] = {
     {"_align_rows", DataFrame_align_rows, METH_VARARGS,
      "_align_rows(other, how, fill) -> (left, right): the rows of two frames "
      "on the joined index labels; how is 0 inner, 1 left, 2 right, 3 outer."},
+    {"_index_level", DataFrame_index_level, METH_O,
+     "_index_level(i) -> Series, the row index level `i`."},
+    {"_data_column", DataFrame_data_column, METH_O,
+     "_data_column(i) -> Series, the column `i` of those that are no index "
+     "level."},
+    {"_data_places", DataFrame_data_places, METH_O,
+     "_data_places(name) -> list of the numbers of the columns `name` that are "
+     "no index level."},
+    {"_names_repeat", DataFrame_names_repeat, METH_NOARGS,
+     "_names_repeat() -> whether two columns have one name."},
+    {"_with_data_columns", DataFrame_with_data_columns, METH_O,
+     "_with_data_columns({i: Series}) -> DataFrame with new values for the "
+     "columns `i` of those that are no index level."},
     {"take", DataFrame_take, METH_O,
      "take(indices) -> DataFrame gathered at the given row indices."},
     {"column_index",
@@ -2165,9 +2444,14 @@ PyObject* vec_batch_from_arrow(PyObject* /*self*/, PyObject* args) {
                         : Series{};
         Py_XDECREF(ca);
         if (col.valid() && !col.is_json() &&
-            col.type() == dftracer::utils::dataframe::TypeId::String &&
-            field_is_json(obj, i))
-            col = col.as_json();
+            dftracer::utils::dataframe::narrow_varwidth_type(col.type()) ==
+                dftracer::utils::dataframe::TypeId::String &&
+            field_is_json(obj, i)) {
+            auto cells = dftracer::utils::arrow::detail::import_json(col, s);
+            if (!cells)
+                dftracer::utils::python::core::set_py_error(cells.error());
+            col = cells ? std::move(*cells) : Series{};
+        }
         if (!col.valid()) {
             Py_XDECREF(nm);
             Py_DECREF(names);

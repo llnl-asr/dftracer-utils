@@ -155,39 +155,6 @@ const duql::TField* array_field(const duql::Term& t) {
     return f;
 }
 
-dstd::String pivot_name(const duql::TConst& c) {
-    return std::visit(
-        [](const auto& v) -> dstd::String {
-            using T = std::decay_t<decltype(v)>;
-            if constexpr (std::is_same_v<T, duql::TNull>)
-                return "null";
-            else if constexpr (std::is_same_v<T, bool>)
-                return v ? "true" : "false";
-            else if constexpr (std::is_same_v<T, dstd::String>)
-                return dstd::String(v);
-            else if constexpr (std::is_same_v<T, double>)
-                return number_text(v);
-            else
-                return dstd::to_string(v);
-        },
-        c.value);
-}
-
-dstd::Vector<dstd::String> pivot_columns(const duql::PipelinePivot& p) {
-    dstd::Vector<dstd::String> out;
-    for (const auto& a : p.aggs)
-        for (std::size_t i = 0; i < p.values.size(); ++i) {
-            if (i >= p.labels.size() || p.labels[i].empty())
-                out.push_back(dstd::fmt<"{}.{}">(
-                    a.name, detail::column_name_of(pivot_name(p.values[i]))));
-            else if (p.aggs.size() == 1)
-                out.push_back(dstd::String(p.labels[i]));
-            else
-                out.push_back(dstd::fmt<"{}_{}">(a.name, p.labels[i]));
-        }
-    return out;
-}
-
 Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
                         const dstd::Function<dstd::Vector<dstd::String>(
                             const duql::PipelineStage&)>& adds,
@@ -365,7 +332,7 @@ Reads referenced_fields(dstd::Span<const duql::PipelineStage> stages,
                     if (!s.index.empty())
                         defined.push_back(dstd::String(s.index));
                 } else if constexpr (std::is_same_v<T, duql::PipelinePivot>) {
-                    for (auto& n : pivot_columns(s))
+                    for (auto& n : duql::pivot_columns(s))
                         defined.push_back(std::move(n));
                 } else if constexpr (std::is_same_v<T, duql::PipelineUnpivot>) {
                     for (const auto& f : s.fields) {
@@ -615,14 +582,6 @@ dataframe::Series null_cell(const dataframe::DataType& type) {
                         type.id != dataframe::TypeId::Struct;
     return dataframe::Series::nulls(
         scalar ? type.id : dataframe::TypeId::String, 1);
-}
-
-dstd::String number_text(double v) {
-    if (std::trunc(v) == v && std::abs(v) < 9.0e15)
-        return dstd::to_string(static_cast<std::int64_t>(v));
-    char buf[32];
-    return dstd::String(buf,
-                        dstd::to_chars_general(buf, buf + sizeof(buf), v, 17));
 }
 
 bool is_count(duql::AggFn fn) {
@@ -912,8 +871,9 @@ dstd::Optional<CacheKey> cache_key(const detail::ViewPlan& given,
         key += dstd::fmt<"\n{}\n{}{}">(source, static_cast<int>(plan.phase),
                                        static_cast<int>(plan.all_records));
         if (plan.time_range)
-            key += dstd::fmt<"\n{}..{}">(number_text(plan.time_range->first),
-                                         number_text(plan.time_range->second));
+            key += dstd::fmt<"\n{}..{}">(
+                duql::number_text(plan.time_range->first),
+                duql::number_text(plan.time_range->second));
     }
     const auto sig = trace::index::cache::lookup_signature(plan, key);
     if (!sig) return dstd::nullopt;

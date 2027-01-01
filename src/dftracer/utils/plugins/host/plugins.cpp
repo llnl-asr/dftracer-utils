@@ -1015,10 +1015,9 @@ trace::views::Deferred<PluginRun> Plugins::attach(
         *executed = true;
         return {out, executed};
     }
-    // Offer the same union prune run() applies. The session drops it if any
-    // other branch joins, since the scan they share must stay wide enough for
-    // all of them; only execute() knows the final branch set.
-    if (impl_->prune) session.propose_base_prune(*impl_->prune);
+    // The union that run() applies.
+    const dstd::SharedPtr<const Query> wants =
+        impl_->prune ? dstd::make_shared<const Query>(*impl_->prune) : nullptr;
     const bool seeded =
         std::any_of(impl_->phases.begin(), impl_->phases.end(),
                     [](const PhaseDecl& phase) { return phase.seed != 0; });
@@ -1058,7 +1057,8 @@ trace::views::Deferred<PluginRun> Plugins::attach(
                       return dstd::Result<void>{};
                   })
                 : dstd::Function<dstd::Result<void>()>(
-                      []() { return dstd::Result<void>{}; }));
+                      []() { return dstd::Result<void>{}; }),
+            wants);
     }
     return {out, executed};
 }

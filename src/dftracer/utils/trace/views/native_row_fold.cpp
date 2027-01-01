@@ -8,6 +8,7 @@
 #include <dftracer/utils/dataframe/kernels/dictionary.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/types.h>
+#include <dftracer/utils/dstd/algorithm.h>
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -1818,11 +1819,22 @@ build_dyn_numeric_columns(EventRows evs,
 }
 
 dataframe::DataFrame NativeRowFold::build() {
-    dataframe::DataFrame out =
-        build_row_frame(dstd::Span<const FoldEvent>(events_), *intern_, select_,
-                        time_scale_, by_path_);
-    events_.clear();
-    return out;
+    dstd::stable_sort(
+        units_.begin(), units_.end(),
+        [](const UnitEvents& a, const UnitEvents& b) { return a.seq < b.seq; });
+    std::size_t rows = 0;
+    for (const UnitEvents& unit : units_) rows += unit.events.size();
+    dstd::Vector<FoldEvent> events;
+    events.reserve(rows);
+    for (UnitEvents& unit : units_) {
+        events.insert(events.end(),
+                      std::make_move_iterator(unit.events.begin()),
+                      std::make_move_iterator(unit.events.end()));
+        unit.events = {};
+    }
+    units_.clear();
+    return build_row_frame(dstd::Span<const FoldEvent>(events), *intern_,
+                           select_, time_scale_, by_path_);
 }
 
 }  // namespace dftracer::utils::trace::views::detail

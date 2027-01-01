@@ -10,6 +10,7 @@ from typing import (
     TYPE_CHECKING,
     Callable,
     Collection,
+    Iterable,
     List,
     Mapping,
     Optional,
@@ -29,6 +30,7 @@ from ._agg import (
     AggKeyword,
     agg_tuple,
     check_unique_outputs,
+    columns_read,
     computed_order,
     flatten_agg_specs,
     free_name,
@@ -42,7 +44,7 @@ from ._agg import (
 )
 from ._aliases import install as _install_aliases
 from ._apply import trace_errors, uses_identity_test, warn_fallback
-from ._dataframe import DataFrame, single_index
+from ._dataframe import DataFrame, _filled_marks, single_index
 from ._enums import DType, rule_to_units
 from ._expr import (
     AGG_CODE,
@@ -64,9 +66,18 @@ from ._group_labels import (
     top,
 )
 from ._group_labels import take as labelled_take
-from ._group_transforms import GroupTransforms
+from ._group_transforms import READS_KEYS, GroupTransforms
 from ._series import Series
-from ._series_index import default_name, to_frame, with_levels
+from ._series_index import (
+    all_names,
+    default_name,
+    frame_under,
+    levels_of,
+    names_of,
+    refuse_repeats,
+    to_frame,
+    with_levels,
+)
 from ._series_index import positions as row_positions
 
 if TYPE_CHECKING:
@@ -74,6 +85,7 @@ if TYPE_CHECKING:
     from .dftracer_utils_ext import Scalar
 
 _T = TypeVar("_T")
+_F = TypeVar("_F", "DataFrame", "LazyFrame")
 
 #: The value of a group key: one scalar, or a tuple of them for several keys.
 GroupKey = Union["Scalar", None, Tuple[Union["Scalar", None], ...]]
@@ -107,7 +119,12 @@ class GroupBy(GroupTransforms[DataFrame]):
         return list(self._keys)
 
     def _value_dtypes(self) -> Mapping[str, DType]:
-        return {n: d for n, d in self._batch.schema.items() if n not in self._keys}
+        return {n: d for n, d in self._frame().schema.items() if n not in self._keys}
+
+    def _refuse_repeats(self, names: Iterable[str] | None = None) -> None:
+        """``ValueError`` when more than one column has a name in ``names``, the ones a
+        method reads, or any name for a method that takes every column."""
+        self._batch._refuse_repeats("group_by" if self._as_index is None else "groupby", names)
 
     @overload
     def __getitem__(self, columns: str) -> SeriesGroupBy: ...
@@ -123,6 +140,7 @@ class GroupBy(GroupTransforms[DataFrame]):
         for c in picked:
             if c not in frame:
                 raise KeyError(f"groupby: no column named {c!r}")
+        self._refuse_repeats(picked)
         kind = SeriesGroupBy if isinstance(columns, str) else GroupBy
         out = kind(
             frame.select(self._keys + [c for c in picked if c not in self._keys]), self._keys
@@ -165,6 +183,7 @@ class GroupBy(GroupTransforms[DataFrame]):
         # stripped output names too.
         taken = [*self._keys, *self._strip_single_names(given, specs)]
         flat, computed = lower_computed(given, taken)
+        self._refuse_repeats(columns_read(flat))
         aggs = [to_agg(s) for s in flat]
         check_unique_outputs(aggs)
         for a in aggs:
@@ -191,7 +210,7 @@ class GroupBy(GroupTransforms[DataFrame]):
         if not exact:
             return self._strip_single(self._engine_agg(aggs), specs)
         rest = [a for a in aggs if a.op != NUNIQUE_OP]
-        frame = self._frame()
+        frame = self._batch
         out = (
             self._engine_agg(rest)
             if rest
@@ -309,12 +328,13 @@ class GroupBy(GroupTransforms[DataFrame]):
         each under its own name (the ``.sum()`` family's engine)."""
         native = self._batch
         if not self._keys:
-            return _ext.DataFrame.reduce(native, agg)
-        return self._sorted(
-            _ext.DataFrame.group_by(
-                native, *self._keys, *_ext.DataFrame._reduce_specs(native, agg, self._keys)
-            )
-        )
+            return _ext.DataFrame.reduce(self._frame(), agg)
+        specs = _ext.DataFrame._reduce_specs(native, agg, self._keys)
+        self._refuse_repeats(s[1] for s in specs)
+        out = _ext.DataFrame.group_by(native, *self._keys, *specs)
+        if self._origin is not None:
+            out = self._origin._keys_as_index(native, out, self._keys)
+        return self._sorted(out)
 
     # The pandas ``groupby(...).sum()`` family.
     def sum(self) -> DataFrame:
@@ -390,6 +410,8 @@ class GroupBy(GroupTransforms[DataFrame]):
         ascending: bool = True,
         fill: int | float | str | bool | None = None,
     ) -> DataFrame:
+        if kind not in READS_KEYS:
+            self._refuse_repeats()
         # The engine's row positions ride along as a column.
         pos = free_name("__dftu_pos__", self._batch._names())
         if kind in ("head", "tail", "nth"):
@@ -423,7 +445,7 @@ class GroupBy(GroupTransforms[DataFrame]):
             out = _ext.DataFrame.select(out, *[c for c in out._names() if c != pos])
         out = self._retype(out, kind, fill is not None)
         if self._origin is None:
-            return self._spread(out, fill) if spread else out
+            return _filled_marks(self._batch, self._spread(out, fill) if spread else out)
         return self._labelled(out, None, spread, fill)
 
     def _pick(self, kind: str, n: int, pos: str) -> DataFrame:
@@ -590,17 +612,15 @@ class GroupBy(GroupTransforms[DataFrame]):
             # A frame with no index labels its rows by position: a subset of
             # the rows keeps the positions it had.
             if rows is None or not pandas_named(self):
-                return out
+                return _filled_marks(self._batch, out)
             level = rows if isinstance(rows, Series) else Series.from_list(list(rows))
             out = _ext.DataFrame.with_column(out, default_name(0), level)
-            return _ext.DataFrame.with_index(out, [default_name(0)])
+            return _filled_marks(self._batch, _ext.DataFrame.with_index(out, [default_name(0)]))
         assert origin is not None
-        for name in names:
-            column = _ext.DataFrame.__getitem__(origin, name)
-            out = _ext.DataFrame.with_column(
-                out, name, column if rows is None else column.take(rows)
-            )
-        return _ext.DataFrame.with_index(out, names)
+        levels = origin.index_levels()
+        if rows is not None:
+            levels = [level.take(rows) for level in levels]
+        return frame_under(_filled_marks(self._batch, out)._data_only(), names, levels)
 
     def _labelled_series(self, out: Series) -> Series:
         """``out``, one value per row of the grouped frame in input order, under
@@ -611,10 +631,9 @@ class GroupBy(GroupTransforms[DataFrame]):
         if origin is None or not names:
             return out
         rows = self._rows
-        levels = []
-        for name in names:
-            column = _ext.DataFrame.__getitem__(origin, name)
-            levels.append(column if rows is None else column.gather(rows))
+        levels = origin.index_levels()
+        if rows is not None:
+            levels = [level.gather(rows) for level in levels]
         if len(levels[0]) != len(out):
             return out
         return with_levels(out, names, levels)
@@ -922,10 +941,11 @@ class GroupBy(GroupTransforms[DataFrame]):
         floored to its bucket joins the keys, and the aggregate family
         (``.sum()``, ``.agg(...)``, ``.size()``, ...) is one ``group_by`` over
         keys + bucket, rows by key then time."""
-        frame = self._frame()
+        frame = self._batch
         time = on if on is not None else single_index(frame.index_names(), "resample")
         if time not in frame:
             raise KeyError(f"resample: no column named {time!r}")
+        self._refuse_repeats([time])
         if time in self._keys:
             raise ValueError(f"resample: {time!r} is a group key")
         series = self._col(frame, time)
@@ -936,10 +956,12 @@ class GroupBy(GroupTransforms[DataFrame]):
 
     # -- the rest of the pandas GroupBy surface, as compositions of group_by --
     def _frame(self) -> DataFrame:
+        """The grouped frame, for a method that takes every column by its name."""
+        self._refuse_repeats()
         return self._batch
 
     def _value_columns(self, agg: str = "sum") -> list[str]:
-        return [s[1] for s in reduce_tuples(self._batch, agg, self._keys)]
+        return [s[1] for s in reduce_tuples(self._frame(), agg, self._keys)]
 
     @staticmethod
     def _col(frame: DataFrame, name: str) -> Series:
@@ -956,10 +978,10 @@ class GroupBy(GroupTransforms[DataFrame]):
             raise ValueError("get_group: the group-by has no keys")
         rows = self._group_rows(key)
         if rows is None:
-            out = self._frame().set_index(self._keys).loc[[key], :]
+            out = self._batch.set_index(self._keys).loc[[key], :]
             assert isinstance(out, DataFrame)
             return out.reset_index()
-        return self._labelled(self._frame().gather(rows), rows)
+        return self._labelled(self._batch.gather(rows), rows)
 
     def _group_rows(self, key: GroupKey) -> list[int] | None:
         """The rows (of the kept frame) of the group named ``key``; a missing
@@ -983,7 +1005,7 @@ class GroupBy(GroupTransforms[DataFrame]):
     @property
     def groups(self) -> dict[GroupKey, list[int]]:
         """``{key: [row positions]}`` (``indices`` likewise)."""
-        frame = self._frame()
+        frame = self._batch
         if not self._keys:
             return {(): list(range(len(frame)))}
         if len(frame) == 0:
@@ -1110,11 +1132,11 @@ class GroupBy(GroupTransforms[DataFrame]):
         if dtype != DType.STRING:
             for c in cols:
                 out = out.with_column(c, self._col(out, c).astype(dtype))
-        origin_index = _ext.DataFrame.index_names(self._origin) if self._origin is not None else []
-        if numbered and len(origin_index) == 1:
+        origin = self._origin
+        if numbered and origin is not None and len(_ext.DataFrame.index_names(origin)) == 1:
             # A column selection dropped the index: the positions are rows of
             # the grouped frame, whose labels are the answer.
-            labels = self._col(cast(DataFrame, self._origin), origin_index[0])
+            labels = _ext.DataFrame._index_level(origin, 0)
             for c in cols:
                 at = self._col(out, c)
                 out = out.with_column(
@@ -1605,6 +1627,119 @@ def _series_form(name: str) -> Callable[..., object]:
 
 for _name in _SERIES_FORM:
     setattr(SeriesGroupBy, _name, _series_form(_name))
+
+
+class _ShownKeys:
+    """A group-by, or a window of one, with Series keys that a column has the name
+    of. The engine groups by a free name for each such key; ``shown`` maps it to the
+    name that a result has."""
+
+    __slots__ = ("_grouped", "_shown", "_levels")
+
+    def __init__(self, grouped: object, shown: Mapping[str, str], levels: Collection[str]) -> None:
+        self._grouped = grouped
+        self._shown = shown
+        self._levels = levels
+
+    @property
+    def keys(self) -> list[str]:
+        return [self._shown.get(k, k) for k in cast("GroupBy", self._grouped).keys]
+
+    def __getitem__(self, columns: str | Sequence[str]) -> object:
+        return keys_shown(cast("GroupBy", self._grouped)[columns], self._shown, self._levels)
+
+    def __getattr__(self, name: str) -> object:
+        member = getattr(self._grouped, name)
+        if not callable(member):
+            return keys_shown(member, self._shown, self._levels)
+
+        def call(*args: object, **kwargs: object) -> object:
+            given = [self._on_group(a) for a in args]
+            out = member(*given, **{k: self._on_group(v) for k, v in kwargs.items()})
+            return keys_shown(out, self._shown, self._levels)
+
+        return call
+
+    def _on_group(self, value: object) -> object:
+        if not callable(value) or isinstance(value, Expr):
+            return value
+        return functools.wraps(value)(
+            lambda group: value(keys_shown(group, self._shown, self._levels))
+        )
+
+
+def can_free(plan: _ext.LazyFrame) -> bool:
+    """Whether :func:`freed` gives a column or an index level of ``plan`` a free name."""
+    return plan._names_repeat() and not plan.has_undeclared_columns()
+
+
+def freed(
+    frame: _F,
+    op: str,
+    read: Iterable[str] | None = None,
+    taken: Iterable[str] = (),
+    repeats: bool = True,
+) -> tuple[_F, dict[str, str]]:
+    """``frame``, or a plan, with a free name, none of ``taken``, for each index level
+    that has the name of a column and, with ``repeats``, each column whose name an
+    earlier one has, and the own name of each, which :func:`keys_shown` gives back.
+    ``ValueError`` when more than one column has a name in ``read``, or any name for
+    None. A plan that does not list all its columns yet cannot rename them and stays as
+    it is."""
+    if not frame._names_repeat():
+        return frame, {}
+    names: list[str] = all_names(frame)
+    levels = {names.index(name) for name in frame.index_names()}
+    refuse_repeats(op, (name for i, name in enumerate(names) if i not in levels), read)
+    if isinstance(frame, _ext.LazyFrame) and not can_free(frame):
+        return frame, {}
+    first = {name: i for i, name in reversed([*enumerate(names)]) if i not in levels}
+    clash = [
+        i for i, name in enumerate(names) if first.get(name, i) != i and (repeats or i in levels)
+    ]
+    free = free_names((f"__dftu_{names[i]}__" for i in clash), [*names, *taken])
+    own = dict(zip(free, (names[i] for i in clash)))
+    for i, name in zip(clash, own):
+        names[i] = name
+    if isinstance(frame, _ext.LazyFrame):
+        return frame.rename(names), own
+    return frame.set_names(names), own  # ty: ignore[invalid-explicit-return]
+
+
+def suffixed(own: Mapping[str, str]) -> dict[str, str]:
+    """``own`` of the right frame of an as-of or interval join: the engine gives its
+    suffix to each column whose name an earlier one has."""
+    return {free: f"{name}_right" for free, name in own.items()}
+
+
+def columns_named(frame: DataFrame | LazyFrame, own: Mapping[str, str], name: str) -> list[str]:
+    """The names that :func:`freed` gave the columns ``name``, or ``name`` for a level."""
+    index = frame.index_names()
+    return [c for c in frame.columns if own.get(c, c) == name and c not in index] or [name]
+
+
+def keys_shown(out: _T, shown: Mapping[str, str], levels: Collection[str] = ()) -> _T:
+    """``out``, a frame, a Series, a plan or a group-by, with the names ``shown`` for
+    the columns and levels that have a free name in it. A plan is left with none of
+    ``levels`` that is a column of it now and no index level."""
+    if not shown:
+        return out
+    if isinstance(out, DataFrame):
+        return cast("_T", out._renamed(shown, [shown.get(c, c) for c in out.columns]))
+    if isinstance(out, Series):
+        names = [shown.get(n, n) for n in names_of(out)]
+        return cast("_T", with_levels(out, names, levels_of(out)))
+    if isinstance(out, _ext.LazyFrame):
+        plan = cast("LazyFrame", out)
+        held = plan.columns
+        gone = [n for n in levels if n in held and n not in plan.index_names()]
+        if gone:
+            plan = plan.drop(gone)
+        names = [shown.get(c, c) for c in held if c not in gone]
+        return cast("_T", plan if names == held else plan.rename(names))
+    if isinstance(out, (GroupTransforms, GroupRolling, _GroupSeriesWindow, GroupResample)):
+        return cast("_T", _ShownKeys(out, shown, levels))
+    return out
 
 
 def _windowed(grouped: object, out: DataFrame) -> DataFrame | Series:

@@ -6,6 +6,8 @@
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/frame_native.h>
 #include <dftracer/utils/dataframe/internal/lazy_plan.h>
+#include <dftracer/utils/dataframe/lazy/common.h>
+#include <dftracer/utils/dstd/algorithm.h>
 #include <dftracer/utils/dstd/hash/splitmix64.h>
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -212,7 +214,8 @@ dstd::Result<dstd::SharedPtr<const dataframe::DataFrame>> Sides::distinct(
     const dataframe::LazyFrame plan = views[i]->lazy();
     const Status ran = dftracer::utils::default_runtime().block_on(
         coro::named("duql_key_set", [&]() -> coro::CoroTask<Status> {
-            auto gen = plan.stream();
+            auto gen =
+                dataframe::lazy_internal::stream_unordered(plan, 0, false);
             dstd::String row_key;
             for (;;) {
                 auto f = co_await gen.next();
@@ -426,7 +429,7 @@ dstd::SharedPtr<const dataframe::detail::Tap> side_tap(
             std::uint64_t rows = 0;
             std::uint64_t bytes = 0;
             bool over = false;
-            dstd::Vector<dataframe::DataFrame> parts;
+            dstd::Vector<dstd::Pair<std::int64_t, dataframe::DataFrame>> parts;
         };
         auto state = dstd::make_shared<State>();
         dstd::SharedPtr<Sides> s = strong;
@@ -437,7 +440,8 @@ dstd::SharedPtr<const dataframe::detail::Tap> side_tap(
             else {
                 const dstd::Error error = owned.error();
                 dataframe::detail::TapRun failed;
-                failed.rows = [error](const dataframe::DataFrame&) {
+                failed.rows = [error](const dataframe::DataFrame&,
+                                      std::int64_t) {
                     return dstd::Result<void>(error);
                 };
                 failed.end = [error] { return dstd::Result<void>(error); };
@@ -447,8 +451,9 @@ dstd::SharedPtr<const dataframe::detail::Tap> side_tap(
         const dstd::Optional<CacheKey> key = s->keys[side];
         const LookupCaps caps = LookupCaps::read();
         dataframe::detail::TapRun run;
-        run.rows = [state, key,
-                    caps](const dataframe::DataFrame& f) -> dstd::Result<void> {
+        run.rows = [state, key, caps](
+                       const dataframe::DataFrame& f,
+                       std::int64_t place) -> dstd::Result<void> {
             if (state->over) return {};
             state->rows += static_cast<std::uint64_t>(f.num_rows());
             dataframe::DataFrame part;
@@ -461,11 +466,19 @@ dstd::SharedPtr<const dataframe::detail::Tap> side_tap(
                 state->parts.clear();
                 return {};
             }
-            if (key) state->parts.push_back(std::move(part));
+            if (key) state->parts.emplace_back(place, std::move(part));
             return {};
         };
         run.end = [state, key]() -> dstd::Result<void> {
-            if (key && !state->over) persist(*key, state->parts);
+            if (!key || state->over) return {};
+            dstd::stable_sort(
+                state->parts.begin(), state->parts.end(),
+                [](const auto& a, const auto& b) { return a.first < b.first; });
+            dstd::Vector<dataframe::DataFrame> parts;
+            parts.reserve(state->parts.size());
+            for (auto& [place, part] : state->parts)
+                parts.push_back(std::move(part));
+            persist(*key, parts);
             return {};
         };
         return run;

@@ -634,7 +634,7 @@ class StreamCursor final : public dataframe::Cursor {
                                      columns));
         }
         dstd::Result<DataFrame> read =
-            detail::import_frame(schema_.get(), &array, nullptr);
+            detail::import_frame(schema_.get(), &array, nullptr, rows_);
         if (array.release != nullptr) array.release(&array);
         if (!read) return fail(dstd::Unexpected(std::move(read.error())));
         DataFrame& frame = *read;
@@ -653,6 +653,7 @@ class StreamCursor final : public dataframe::Cursor {
                     common::ErrorCode::InvalidArgument));
         Morsel morsel;
         morsel.rows = frame.num_rows();
+        rows_ += morsel.rows;
         morsel.batch_index = batch_;
         ++batch_;
         morsel.columns.reserve(width);
@@ -670,6 +671,7 @@ class StreamCursor final : public dataframe::Cursor {
     nanoarrow::UniqueSchema schema_;
     dstd::Vector<std::int64_t> pick_;
     std::int64_t batch_ = 0;
+    std::int64_t rows_ = 0;
 };
 
 /// The plan over one Arrow stream: its schema comes from get_schema, and it
@@ -890,16 +892,18 @@ dstd::Result<Series> series_from_arrow_stream(ArrowArrayStream* in) {
     if (in->get_schema(in, schema.get()) != 0)
         return stream_error(in, "series_from_arrow_stream: read the schema");
     dstd::Vector<Series> parts;
+    std::int64_t rows = 0;
     for (;;) {
         ArrowArray array{};
         if (in->get_next(in, &array) != 0)
             return stream_error(in, "series_from_arrow_stream: read a batch");
         if (array.release == nullptr) break;
         dstd::Result<Series> column =
-            detail::import_series(schema.get(), &array, nullptr);
+            detail::import_series(schema.get(), &array, nullptr, rows);
         if (array.release != nullptr) array.release(&array);
         if (!column) return column;
         if (!column->valid()) return series_type_error();
+        rows += column->length();
         parts.push_back(std::move(*column));
     }
     if (parts.empty()) {
@@ -933,6 +937,7 @@ dstd::Result<DataFrame> dataframe_from_arrow_stream(ArrowArrayStream* in,
         return read.error();
     const std::int64_t columns = schema.get()->n_children;
     dstd::Vector<DataFrame> parts;
+    std::int64_t rows = 0;
     for (;;) {
         ArrowArray array{};
         if (in->get_next(in, &array) != 0)
@@ -947,10 +952,11 @@ dstd::Result<DataFrame> dataframe_from_arrow_stream(ArrowArrayStream* in,
                                     columns);
         }
         dstd::Result<DataFrame> frame =
-            detail::import_frame(schema.get(), &array, nullptr);
+            detail::import_frame(schema.get(), &array, nullptr, rows);
         if (array.release != nullptr) array.release(&array);
         if (!frame) return frame;
         if (auto held = check_columns(*frame); !held) return held.error();
+        rows += frame->num_rows();
         parts.push_back(std::move(*frame));
     }
     if (parts.empty()) {

@@ -35,6 +35,7 @@ from ._expr import (
     Lit,
     PandasFill,
     Scalar,
+    collect_columns,
     has_column_op,
     split_column_ops,
 )
@@ -408,6 +409,13 @@ def apply(self: Expr, source: Source) -> Series:
     ``TraceViewer.filter()`` instead. See also :meth:`DataFrame.apply` for
     the frame-first spelling ``df.apply(expr)``."""
     if has_column_op(self):
+        if isinstance(source, _ext.DataFrame) and _ext.DataFrame._names_repeat(source):
+            names = collect_columns(self)
+            frame = cast(DataFrame, source)
+            frame._refuse_repeats("expression", names)
+            source = frame._keyed(
+                [name for name in names if name in frame], free_name("__dftu_row__", names)
+            )
         return eval_with_column_ops(self, source)
     return Columnar(self).apply(source)
 

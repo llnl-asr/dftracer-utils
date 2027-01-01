@@ -23,6 +23,7 @@ from ._levels import Level, LevelArg, pick_levels
 from ._series_index import (
     default_name,
     drop_levels,
+    frame_under,
     levels_of,
     names_of,
     positions,
@@ -111,8 +112,6 @@ def _wide(
     order given, for a tuple). ``None`` names a lone Series, whose columns are
     the labels themselves. One level's labels are sorted; several are in order
     of first appearance, as pandas has them."""
-    from ._dataframe import DataFrame
-
     keep = [i for i in range(len(names)) if i not in picked]
     rows, row_first, row_count = _first_rows([levels[i] for i in keep], sort)
     cols, col_first, col_count = _first_rows([levels[i] for i in picked], sort and len(picked) == 1)
@@ -123,21 +122,21 @@ def _wide(
             raise ValueError(_NOT_UNIQUE) from None
         raise
     labels = _labels([levels[i] for i in picked], col_first)
-    out: dict[str, Series] = {names[i]: _take(levels[i], row_first) for i in keep}
+    kept = [names[i] for i in keep]
+    titles: list[str] = []
+    columns: list[Series] = []
     for column, value in values:
         wide = _ext._unstack_columns(value, cells, row_count)
         seen = None
         if fill_value is not None and value.null_count > 0:
             seen = _ext._unstack_columns(rows.is_not_null(), cells, row_count)
         for j, label in enumerate(labels):
-            title = _text(label if column is None else (column, *_tuple(label)))
-            if title in out:
-                raise ValueError(f"unstack: the column {title!r} is also an index level name")
-            out[title] = _fill(wide[j], fill_value, None if seen is None else seen[j])
-    frame = DataFrame.from_dict(out)
-    if row_count != len(frame):
+            titles.append(_text(label if column is None else (column, *_tuple(label))))
+            columns.append(_fill(wide[j], fill_value, None if seen is None else seen[j]))
+    if any(row_count != len(column) for column in columns):
         raise ValueError("unstack: the native pivot lost rows")
-    return frame.set_index([names[i] for i in keep])
+    frame = _ext._dataframe_from_columns(titles, columns)
+    return frame_under(frame, kept, [_take(levels[i], row_first) for i in keep])
 
 
 def _tuple(label: object) -> tuple[object, ...]:
@@ -203,58 +202,70 @@ def unstack_frame(
     spreads its ``level`` into columns named ``(column, label)``; with one level
     (or none), or with every level named, the result is a Series labelled by the
     column and the old labels."""
+    from ._dataframe import _category_marks, _labels_only
+
     names = frame.index_names()
-    shown = frame.columns
     if isinstance(level, (list, tuple)) and not level:
         return frame
     if len(names) < 2:
         _check_flat(names, level)
-        return _flat(frame, names, list(range(len(names))), shown)
+        return _flat(frame, names, list(range(len(names))))
     picked = _split(names, level)
     if len(picked) == len(names):
-        return _flat(frame, names, picked, shown)
-    levels = [drop_levels(_ext.DataFrame.__getitem__(frame, name)) for name in names]
+        return _flat(frame, names, picked)
+    levels = [drop_levels(level) for level in frame.index_levels()]
     if len(frame) == 0:
         return _empty(names, levels, picked)
-    values: list[tuple[str | None, Series]] = [
-        (c, drop_levels(_ext.DataFrame.__getitem__(frame, c))) for c in shown
-    ]
-    return _wide(names, levels, picked, values, fill_value, sort)
+    values: list[tuple[str | None, Series]] = [(c, drop_levels(s)) for c, s in frame.items()]
+    out = _wide(names, levels, picked, values, fill_value, sort)
+    marks = _category_marks(frame)
+    if marks:
+        titles = out.columns
+        width = len(titles) // max(len(values), 1)
+        owners = [name for name, _ in values for _ in range(width)]
+        out._marks = {t: marks[name] for t, name in zip(titles, owners) if name in marks}
+    return _labels_only(out)
 
 
-def _flat(frame: DataFrame, names: list[str], picked: list[int], shown: list[str]) -> Series:
+def _flat(frame: DataFrame, names: list[str], picked: list[int]) -> Series:
     """The frame read as its transpose stacked: the rows of each column in
     turn, labelled by the column name and the ``picked`` levels (the row
     positions for a frame with no index)."""
     rows = len(frame)
-    old = [drop_levels(_ext.DataFrame.__getitem__(frame, names[i])) for i in picked] or [
-        positions(rows)
-    ]
+    old = [drop_levels(_ext.DataFrame._index_level(frame, i)) for i in picked] or [positions(rows)]
     if rows and _first_rows(old, False)[2] != rows:
         raise ValueError("Columns with duplicate values are not supported in stack")
-    long = _ext.DataFrame.unpivot(_typed(frame, shown), [], shown)
-    variable = drop_levels(_ext.DataFrame.__getitem__(long, "variable"))
-    value = drop_levels(_ext.DataFrame.__getitem__(long, "value"))
+    variable, value = _long(frame)
     again = [_take(lv, positions(len(variable)) % rows) if rows else lv for lv in old]
     kept = [names[i] for i in picked] or [default_name(0)]
     labels = [n if public_name(n) is not None else default_name(i + 1) for i, n in enumerate(kept)]
     return with_levels(value.rename(None), [default_name(0), *labels], [variable, *again])
 
 
-def _typed(frame: DataFrame, shown: list[str]) -> DataFrame:
-    """The shown columns, where a column of only nulls (it has no type of its
+def _long(frame: DataFrame) -> tuple[Series, Series]:
+    """The name of the column and the value of each cell of the shown columns, one
+    column after the other."""
+    data = _typed(frame._numbered())
+    numbers = data.columns
+    long = _ext.DataFrame.unpivot(data, [], numbers)
+    names, values = (_ext.DataFrame.__getitem__(long, n) for n in ("variable", "value"))
+    if numbers:
+        names = names.replace(dict(zip(numbers, frame.columns)))
+    return drop_levels(names), drop_levels(values)
+
+
+def _typed(data: DataFrame) -> DataFrame:
+    """The columns ``data``, where a column of only nulls (it has no type of its
     own, from_pandas makes it text) takes the type of the first column that holds
     a value, so the unpivot sees one type, as pandas stacks it."""
-    from ._dataframe import DataFrame
-
-    columns = {c: drop_levels(_ext.DataFrame.__getitem__(frame, c)) for c in shown}
-    live = [s for s in columns.values() if s.null_count < len(s)]
-    empty = [c for c, s in columns.items() if s.null_count == len(s) and len(s)]
-    if not live or not empty:
-        return _ext.DataFrame.select(frame, *shown)
-    for c in empty:
-        columns[c] = columns[c].cast(live[0].dtype)
-    return DataFrame.from_dict(columns)
+    columns = [s for _, s in data.items()]
+    live = [s for s in columns if s.null_count < len(s)]
+    if not live:
+        return data
+    kind = live[0].dtype
+    return data._replaced(
+        {i: s.cast(kind) for i, s in enumerate(columns) if len(s) and s.null_count == len(s)}
+    )
 
 
 def stack_frame(
@@ -280,21 +291,14 @@ def stack_frame(
                 "pandas. Sort the result using .sort_index instead."
             )
     pick_levels([default_name(0)], level)
-    shown = frame.columns
-    if not shown:
+    width = len(frame.columns)
+    if not width:
         return DataFrame.from_dict({})
     names = frame.index_names()
     rows = len(frame)
-    width = len(shown)
-    levels = (
-        [drop_levels(_ext.DataFrame.__getitem__(frame, name)) for name in names]
-        if names
-        else [positions(rows)]
-    )
+    levels = [drop_levels(level) for level in frame.index_levels()] if names else [positions(rows)]
     names = names or [default_name(0)]
-    long = _ext.DataFrame.unpivot(_typed(frame, shown), [], shown)
-    value = drop_levels(_ext.DataFrame.__getitem__(long, "value"))
-    variable = drop_levels(_ext.DataFrame.__getitem__(long, "variable"))
+    variable, value = _long(frame)
     if rows:
         at = positions(rows * width)
         source = (at % width) * rows + at // width

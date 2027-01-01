@@ -15,9 +15,15 @@
 #include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
+#include <dftracer/utils/dataframe/internal/text_writer.h>
 #include <dftracer/utils/dataframe/internal/view_builder.h>
+#include <dftracer/utils/dataframe/parallel.h>
+#include <dftracer/utils/dstd/buffer_room.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/json/dom_form.h>
+#include <dftracer/utils/json/line.h>
+#include <dftracer/utils/json/record_parser.h>
 #include <nanoarrow/nanoarrow.h>
 
 #include <algorithm>
@@ -1223,6 +1229,14 @@ Series import_dict(const ArrowSchema* schema, const ArrowArray* arr,
     return Series{col};
 }
 
+// The text column `text` as a JSON column, which has 32-bit offsets; an invalid
+// Series when they do not hold its text.
+Series json_of(const Series& text) {
+    return text.type() == TypeId::LargeString
+               ? text.cast(TypeId::String).as_json()
+               : text.as_json();
+}
+
 // Dispatch on the Arrow type: dictionary-encoded via import_dict, List/
 // LargeList/FixedSizeList/Struct/Map nest recursively, everything else (flat
 // fixed-width and variable-width) through import_flat.
@@ -1254,41 +1268,92 @@ Series import_any(const ArrowSchema* schema, const ArrowArray* arr,
     if (view.type == NANOARROW_TYPE_NA)
         return Series::nulls(TypeId::String, arr->length);
     Series out = import_flat(schema, arr, owner);
-    if (detail::is_json_extension(*schema) && out.type() == TypeId::String)
-        return out.as_json();
+    if (!out.valid() || !detail::is_json_extension(*schema)) return out;
+    if (out.type() != TypeId::String && out.type() != TypeId::LargeString)
+        return out;
+    Series cells = json_of(out);
+    if (cells.valid()) return cells;
+    // The mark on a LargeString makes check_cells refuse it.
+    out.handle()->set_json(true);
     return out;
 }
 
-// A nested column of an import and the nested column that holds it.
+std::int64_t code_at(const dftu_series& col, std::int64_t row) {
+    return col.encoding == Encoding::Selection
+               ? reinterpret_cast<const std::int64_t*>(col.data.data())[row]
+               : reinterpret_cast<const std::int32_t*>(col.data.data())[row];
+}
+
+// A nested or dictionary column of an import and the column that holds it.
 struct Holder {
     const dftu_series& col;
     const Holder* above;
 };
 
+// Calls `use(row, begin, end)` for each row of `col` that is not null and that
+// `held` holds, with the rows of the children of `col` in it. Empty `held`:
+// each row.
+template <class Use>
+void for_held_rows(const dftu_series& col, dstd::Span<const std::uint8_t> held,
+                   Use use) {
+    const auto each = [&](auto first_child) {
+        const std::int64_t rows = col.nested.front().series->length;
+        for (std::int64_t i = 0; i < col.length; ++i) {
+            if (!held.empty() && held[static_cast<std::size_t>(i)] == 0)
+                continue;
+            if (!dataframe::own_valid(col, i)) continue;
+            const std::int64_t begin = first_child(i);
+            use(i, begin,
+                is_dict_encoded(col) ? begin + 1
+                                     : std::min(first_child(i + 1), rows));
+        }
+    };
+    if (is_dict_encoded(col))
+        return each([&](std::int64_t i) { return code_at(col, i); });
+    if (col.has_fields()) return each([](std::int64_t i) { return i; });
+    if (col.type == TypeId::FixedSizeList)
+        return each([&](std::int64_t i) { return i * col.fixed_size(); });
+    const std::uint8_t* offsets = col.offsets.data();
+    if (col.wide_offsets())
+        return each([&](std::int64_t i) {
+            return reinterpret_cast<const std::int64_t*>(offsets)[i];
+        });
+    each([&](std::int64_t i) -> std::int64_t {
+        return reinterpret_cast<const std::int32_t*>(offsets)[i];
+    });
+}
+
 // One flag per row of the children of `at`: whether a row that is null at no
 // level above holds it.
 dstd::Vector<std::uint8_t> reached_rows(const Holder& at) {
-    const dftu_series& col = at.col;
     dstd::Vector<std::uint8_t> held;
     if (at.above != nullptr) held = reached_rows(*at.above);
-    const std::int64_t rows = col.nested.front().series->length;
-    dstd::Vector<std::uint8_t> out(static_cast<std::size_t>(rows), 0);
-    auto offset = [&](std::int64_t i) -> std::int64_t {
-        if (col.has_fields()) return i;
-        if (col.type == TypeId::FixedSizeList) return i * col.fixed_size();
-        const std::uint8_t* offsets = col.offsets.data();
-        return col.wide_offsets()
-                   ? reinterpret_cast<const std::int64_t*>(offsets)[i]
-                   : reinterpret_cast<const std::int32_t*>(offsets)[i];
-    };
-    for (std::int64_t i = 0; i < col.length; ++i) {
-        if (!held.empty() && held[static_cast<std::size_t>(i)] == 0) continue;
-        if (!dataframe::own_valid(col, i)) continue;
-        const std::int64_t end = std::min(offset(i + 1), rows);
-        for (std::int64_t k = offset(i); k < end; ++k)
-            out[static_cast<std::size_t>(k)] = 1;
-    }
+    dstd::Vector<std::uint8_t> out(
+        static_cast<std::size_t>(at.col.nested.front().series->length), 0);
+    for_held_rows(at.col, held,
+                  [&](std::int64_t, std::int64_t begin, std::int64_t end) {
+                      for (std::int64_t k = begin; k < end; ++k)
+                          out[static_cast<std::size_t>(k)] = 1;
+                  });
     return out;
+}
+
+// The first row of the whole column that shows a row that `bad` flags, a flag
+// per row of the children of `at`; null `at`: per row of the column.
+std::int64_t first_shown(const Holder* at, dstd::Vector<std::uint8_t> bad) {
+    for (; at != nullptr; at = at->above) {
+        dstd::Vector<std::uint8_t> up(static_cast<std::size_t>(at->col.length),
+                                      0);
+        for_held_rows(
+            at->col, {},
+            [&](std::int64_t i, std::int64_t begin, std::int64_t end) {
+                for (std::int64_t k = begin; k < end; ++k)
+                    up[static_cast<std::size_t>(i)] |=
+                        bad[static_cast<std::size_t>(k)];
+            });
+        bad = std::move(up);
+    }
+    return std::find(bad.begin(), bad.end(), 1) - bad.begin();
 }
 
 // Makes each row of `col` null that `reached` leaves out.
@@ -1306,42 +1371,183 @@ void drop_unreached(dftu_series& col, dstd::Span<const std::uint8_t> reached) {
 }
 
 dstd::Unexpected<dstd::Error> outside_code(const dftu_series& col,
-                                           dstd::StringView label) {
+                                           dstd::StringView label,
+                                           const Holder* above,
+                                           std::int64_t first_row) {
     const std::int64_t entries = col.child()->length;
-    const bool wide = col.encoding == Encoding::Selection;
-    std::int64_t row = 0;
-    std::int64_t code = 0;
-    for (; row < col.length; ++row) {
-        code =
-            wide ? reinterpret_cast<const std::int64_t*>(col.data.data())[row]
-                 : reinterpret_cast<const std::int32_t*>(col.data.data())[row];
-        if (dataframe::own_valid(col, row) && (code < 0 || code >= entries))
-            break;
+    dstd::Vector<std::uint8_t> bad(static_cast<std::size_t>(col.length));
+    for (std::int64_t row = 0; row < col.length; ++row) {
+        const std::int64_t code = code_at(col, row);
+        bad[static_cast<std::size_t>(row)] =
+            dataframe::own_valid(col, row) && (code < 0 || code >= entries);
     }
     return common::make_error<
         "arrow import: {}: the code of row {} is outside its dictionary of {} "
-        "values">(common::ErrorCode::InvalidArgument, label, row, entries);
+        "values">(common::ErrorCode::InvalidArgument, label,
+                  first_row + first_shown(above, std::move(bad)), entries);
 }
 
-// Refuses a dictionary code outside its dictionary, at any depth of `col`: no
-// kernel checks it again. A producer leaves code 0 under a null struct or list
-// row, also over an empty dictionary, so such a row becomes null.
-dstd::Result<void> check_codes(dftu_series& col, dstd::StringView label,
-                               const Holder* above) {
+// What the cells of a JSON column are.
+struct JsonCells {
+    static constexpr std::int64_t NO_ROW =
+        std::numeric_limits<std::int64_t>::max();
+    // The first row whose cell is no JSON value.
+    std::int64_t bad = NO_ROW;
+    bool needs_one_line = false;
+    dstd::Optional<dstd::Error> refused;
+};
+
+constexpr dstd::StringView JSON_STEP = "arrow import: a JSON column";
+
+// Reads the rows of `cells` that are not null and that `shown` holds; empty:
+// each row.
+JsonCells read_json_cells(const Series& cells,
+                          dstd::Span<const std::uint8_t> shown) {
+    constexpr std::int64_t GRAIN = 16384;
+    return dataframe::parallel_reduce(
+        cells.length(), GRAIN, JsonCells{},
+        [&](std::int64_t begin, std::int64_t end) {
+            JsonCells out;
+            json::RecordParser parser;
+            for (std::int64_t i = begin; i < end; ++i) {
+                if (cells.is_null(i) ||
+                    (!shown.empty() && shown[static_cast<std::size_t>(i)] == 0))
+                    continue;
+                const dstd::StringView cell = cells.string_at(i);
+                const auto checked =
+                    json::is_json_value(parser, cell, JSON_STEP);
+                if (!checked.has_value()) {
+                    out.refused = checked.error();
+                    break;
+                }
+                if (!*checked) {
+                    out.bad = i;
+                    break;
+                }
+                out.needs_one_line =
+                    out.needs_one_line || json::needs_one_line(cell);
+            }
+            return out;
+        },
+        [](JsonCells a, JsonCells b) {
+            a.bad = std::min(a.bad, b.bad);
+            a.needs_one_line = a.needs_one_line || b.needs_one_line;
+            if (!a.refused) a.refused = std::move(b.refused);
+            return a;
+        });
+}
+
+dstd::Unexpected<dstd::Error> wide_json(dstd::StringView label) {
+    return common::make_error<
+        "arrow import: {}: the text of a JSON column takes more than {} bytes; "
+        "import it in more than one batch">(
+        common::ErrorCode::InvalidArgument, label,
+        std::numeric_limits<std::int32_t>::max());
+}
+
+// The error of the JSON column `cells`, whose first shown cell that is no JSON
+// is at `bad`. `reached` as `shown` in read_json_cells.
+dstd::Unexpected<dstd::Error> no_json(const Series& cells,
+                                      dstd::StringView label, std::int64_t bad,
+                                      dstd::Span<const std::uint8_t> reached,
+                                      const Holder* above,
+                                      std::int64_t first_row) {
+    std::int64_t row = bad;
+    if (above != nullptr) {
+        // The rows above can show the cells in another order.
+        dstd::Vector<std::uint8_t> flags(
+            static_cast<std::size_t>(cells.length()));
+        flags[static_cast<std::size_t>(bad)] = 1;
+        json::RecordParser parser;
+        for (std::int64_t i = bad + 1; i < cells.length(); ++i) {
+            const auto at = static_cast<std::size_t>(i);
+            if (reached[at] == 0 || cells.is_null(i)) continue;
+            const auto checked =
+                json::is_json_value(parser, cells.string_at(i), JSON_STEP);
+            flags[at] = checked.has_value() && !*checked;
+        }
+        row = first_shown(above, std::move(flags));
+    }
+    return common::make_error<
+        "arrow import: {}: the cell of row {} is not JSON">(
+        common::ErrorCode::InvalidArgument, label, first_row + row);
+}
+
+// `cells` with each value on one line, as a writer of JSON lines needs it.
+dstd::Result<Series> json_on_one_line(const Series& cells) {
+    std::size_t total = 0;
+    for (std::int64_t i = 0; i < cells.length(); ++i)
+        if (!cells.is_null(i)) total += cells.string_at(i).size();
+    if (dataframe::needs_wide_offsets(total))
+        return common::make_error<
+            "arrow import: a JSON column with a line break in a cell holds {} "
+            "bytes, more than one column of JSON does">(
+            common::ErrorCode::InvalidArgument, total);
+    const auto rows = static_cast<std::size_t>(cells.length());
+    memory::Reservation room;
+    if (auto admitted = dstd::admit(
+            room, total + (rows + 1) * sizeof(std::int32_t), JSON_STEP);
+        !admitted)
+        return admitted.error();
+    dataframe::TextWriter out(TypeId::String, rows, total);
+    for (std::int64_t i = 0; i < cells.length(); ++i) {
+        if (!cells.is_null(i)) {
+            const dstd::StringView cell = cells.string_at(i);
+            if (json::needs_one_line(cell))
+                out.wrote(json::write_one_line(cell, out.next()));
+            else
+                out.append(cell);
+        }
+        out.end_row();
+    }
+    Series column = std::move(out).finish().as_json();
+    column.handle()->validity = cells.handle()->validity;
+    column.handle()->null_count = cells.handle()->null_count;
+    return column;
+}
+
+// Refuses a cell of the JSON column `cells` that is no JSON value and that a
+// row shows, and brings each value on one line. The text comes from outside,
+// and no writer or kernel checks it again.
+dstd::Result<void> check_json(dftu_series& cells, dstd::StringView label,
+                              const Holder* above, std::int64_t first_row) {
+    if (cells.type != TypeId::String) return wide_json(label);
+    dstd::Vector<std::uint8_t> reached;
+    if (above != nullptr) reached = reached_rows(*above);
+    const Series column{dftu_series_share(&cells)};
+    const JsonCells read = read_json_cells(column, reached);
+    if (read.bad != JsonCells::NO_ROW)
+        return no_json(column, label, read.bad, reached, above, first_row);
+    if (read.refused) return *read.refused;
+    if (!read.needs_one_line) return {};
+    auto lines = json_on_one_line(column);
+    if (!lines) return lines.error();
+    cells = *lines->handle();
+    return {};
+}
+
+// Refuses a dictionary code outside its dictionary and a cell of a JSON column
+// that is no JSON, at any depth of `col`, in the rows that the column shows. A
+// producer leaves code 0 under a null struct or list row, so such a row becomes
+// null. `first_row` is the row of the whole input that is row 0 of the column.
+dstd::Result<void> check_cells(dftu_series& col, dstd::StringView label,
+                               const Holder* above, std::int64_t first_row) {
     if (is_dict_encoded(col)) {
         if (!dftu_dictionary_codes_in_range(col)) {
             if (above != nullptr) drop_unreached(col, reached_rows(*above));
             if (above == nullptr || !dftu_dictionary_codes_in_range(col))
-                return outside_code(col, label);
+                return outside_code(col, label, above, first_row);
         }
-        return check_codes(*col.child(), label, nullptr);
+    } else if (col.json()) {
+        return check_json(col, label, above, first_row);
     }
     const Holder here{col, above};
     for (dftu_nested& part : col.nested) {
         const dstd::String name =
             col.has_fields() ? dstd::fmt<"{} field '{}'">(label, part.name)
                              : dstd::String(label);
-        if (auto ok = check_codes(*part.series, name, &here); !ok) return ok;
+        if (auto ok = check_cells(*part.series, name, &here, first_row); !ok)
+            return ok;
     }
     return {};
 }
@@ -1351,13 +1557,14 @@ dstd::Result<void> check_codes(dftu_series& col, dstd::StringView label,
 dstd::Result<Series> import_column(const ArrowSchema* schema,
                                    const ArrowArray* array,
                                    const dstd::SharedPtr<void>& owner,
-                                   dstd::Span<const std::uint8_t> held) {
+                                   dstd::Span<const std::uint8_t> held,
+                                   std::int64_t first_row) {
     Series col = import_any(schema, array, owner);
     if (!col.valid()) return col;
     if (!held.empty()) drop_unreached(*col.handle(), held);
     const char* name = schema->name != nullptr ? schema->name : "";
-    if (auto ok =
-            check_codes(*col.handle(), dstd::fmt<"column '{}'">(name), nullptr);
+    if (auto ok = check_cells(*col.handle(), dstd::fmt<"column '{}'">(name),
+                              nullptr, first_row);
         !ok)
         return ok.error();
     return col;
@@ -1390,14 +1597,25 @@ dstd::SharedPtr<ArrayOwner> adopt_array(ArrowArray* array,
 namespace detail {
 
 dstd::Result<Series> import_series(const ArrowSchema* schema, ArrowArray* array,
-                                   dstd::SharedPtr<void> keep) {
+                                   dstd::SharedPtr<void> keep,
+                                   std::int64_t first_row) {
     dstd::SharedPtr<ArrayOwner> owner = adopt_array(array, std::move(keep));
-    return import_column(schema, &owner->array, owner, {});
+    return import_column(schema, &owner->array, owner, {}, first_row);
+}
+
+dstd::Result<Series> import_json(const Series& text, dstd::StringView name) {
+    const dstd::String label = dstd::fmt<"column '{}'">(name);
+    Series col = json_of(text);
+    if (!col.valid()) return wide_json(label);
+    if (auto ok = check_cells(*col.handle(), label, nullptr, 0); !ok)
+        return ok.error();
+    return col;
 }
 
 dstd::Result<DataFrame> import_frame(const ArrowSchema* schema,
                                      ArrowArray* array,
-                                     dstd::SharedPtr<void> keep) {
+                                     dstd::SharedPtr<void> keep,
+                                     std::int64_t first_row) {
     ArrowSchemaView view;
     ArrowError error;
     if (ArrowSchemaViewInit(&view, schema, &error) != NANOARROW_OK)
@@ -1429,7 +1647,8 @@ dstd::Result<DataFrame> import_frame(const ArrowSchema* schema,
             window = child_window(child, root.offset, root.length);
             child = &window;
         }
-        dstd::Result<Series> column = import_column(cs, child, owner, held);
+        dstd::Result<Series> column =
+            import_column(cs, child, owner, held, first_row);
         if (!column) return column.error();
         df.columns.push_back(std::move(*column));
     }
@@ -1483,7 +1702,10 @@ dataframe::DataType field_type(const ArrowSchema* schema) {
         return dataframe::scalar(TypeId::String);
     TypeId id;
     if (!from_arrow_type(view, id)) return type;
+    if (is_json_extension(*schema) && id == TypeId::LargeString)
+        id = TypeId::String;
     type = dataframe::scalar(id);
+    if (id == TypeId::String) type.set_json(is_json_extension(*schema));
     if (id == TypeId::Timestamp || id == TypeId::Time32 ||
         id == TypeId::Time64 || id == TypeId::Duration) {
         type.set_time_unit(from_arrow_time_unit(view.time_unit));

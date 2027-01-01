@@ -12,7 +12,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Sequence, cast
 
 from . import dftracer_utils_ext as _ext
-from ._agg import free_name, free_names
+from ._agg import free_names
 from ._enums import DType
 from ._expr import Agg, Col
 from ._series import Series
@@ -22,6 +22,7 @@ from ._series_index import (
 from ._series_index import (
     default_name,
     drop_levels,
+    frame_under,
     levels_of,
     names_of,
     positions,
@@ -61,7 +62,7 @@ def row_labels(g: GroupBy, positions: Series) -> tuple[list[str], list[Series]]:
         positions = g._rows.gather(positions)
     names = list(_ext.DataFrame.index_names(origin)) if origin is not None else []
     if names and origin is not None:
-        return names, [_column(origin, n).gather(positions) for n in names]
+        return names, [level.gather(positions) for level in origin.index_levels()]
     return [default_name(0)], [positions]
 
 
@@ -77,21 +78,10 @@ def leading_levels(g: GroupBy, positions: Series) -> tuple[list[str], list[Serie
         for j, n in enumerate(label_names)
     ]
     names = [*keys, *names]
-    if len(set(names)) != len(names):
-        raise ValueError("a group key has the name of an index level of the frame")
-    return names, [*[_column(frame, k).gather(positions) for k in keys], *label_levels]
-
-
-def attach(frame: DataFrame, names: Sequence[str], levels: Sequence[Series]) -> DataFrame:
-    """``frame`` indexed by ``levels`` under ``names``; ``ValueError`` when a
-    name is already a column (a frame holds no duplicate names)."""
-    taken = frame._names()
     for name in names:
-        if name in taken:
-            raise ValueError(f"cannot insert {name}, already exists")
-    for name, level in zip(names, levels):
-        frame = _ext.DataFrame.with_column(frame, name, level)
-    return frame.set_index(list(names))
+        if names.count(name) > 1:
+            raise ValueError(f"two index levels of the result have the name {name!r}")
+    return names, [*[_column(frame, k).gather(positions) for k in keys], *label_levels]
 
 
 def first_appearance(g: GroupBy, indexed: DataFrame, row: str, first: str) -> DataFrame:
@@ -137,7 +127,7 @@ def labelled_frame(g: GroupBy, values: DataFrame) -> DataFrame:
     order = group_order(g)
     names, levels = leading_levels(g, order)
     plain = values.select(*values.columns)
-    return attach(plain.gather(order), names, levels)
+    return frame_under(plain.gather(order), names, levels)
 
 
 def group_frame(g: GroupBy, rows: list[int]) -> DataFrame:
@@ -146,7 +136,7 @@ def group_frame(g: GroupBy, rows: list[int]) -> DataFrame:
     inner = g._frame().select(*[c for c in g._frame()._names() if c not in g._keys])
     positions = Series.from_list(rows)
     names, levels = row_labels(g, positions)
-    return attach(inner.gather(rows), names, levels)
+    return frame_under(inner.gather(rows), names, levels)
 
 
 def take(g: GroupBy, indices: Sequence[int]) -> DataFrame:
@@ -175,7 +165,7 @@ def take(g: GroupBy, indices: Sequence[int]) -> DataFrame:
         out = out.join(firsts, on=g._keys)
     out = group_sorted(g, out, first, order)
     names, levels = leading_levels(g, _column(out, row))
-    return attach(out.select(*rest), names, levels)
+    return frame_under(out.select(*rest), names, levels)
 
 
 def top(g: GroupBy, value: str, n: int, largest: bool) -> Series:
@@ -223,51 +213,41 @@ def apply_pieces(g: GroupBy, results: list[tuple[object, object]]) -> DataFrame 
         wide = _wide(g, results)
         if wide is not None:
             return wide
-    pieces: list[DataFrame] = []
-    names: list[str] = []
-    value = free_name(
-        VALUE,
-        [*frame._names(), *(n for _, r in results if isinstance(r, Series) for n in names_of(r))],
-    )
+    bodies: list[DataFrame] = []
+    labels: list[DataFrame] = []
     for label, result in results:
-        body: dict[str, Series]
         if isinstance(result, Series):
             level_names, levels = names_of(result), levels_of(result)
-            body = {value: drop_levels(result)}
-            length = len(result)
+            body = DataFrame({VALUE: drop_levels(result)})
         else:
             assert isinstance(result, DataFrame)
-            level_names = list(_ext.DataFrame.index_names(result))
-            levels = [_column(result, n) for n in level_names]
-            body = {c: _column(result, c) for c in result.columns}
-            length = len(result)
+            level_names, levels, body, _ = result._apart()
+        length = len(result)
         if not level_names:
             level_names, levels = [default_name(0)], [positions(length)]
         parts = label if isinstance(label, tuple) else (label,)
-        key_columns = {
+        columns = {
             k: Series.from_list([v] * length).cast(_column(frame, k).dtype)
             for k, v in zip(keys, parts)
         }
-        labels = {
-            (default_name(len(keys) + j) if public_name(n) is None else n): level
-            for j, (n, level) in enumerate(zip(level_names, levels))
-        }
-        columns = {**key_columns, **labels, **body}
-        if len(columns) != len(keys) + len(labels) + len(body):
-            raise ValueError("a result column has the name of a group key or an index level")
-        pieces.append(DataFrame.from_dict(columns))
-        names = [*keys, *labels]
-    out = pieces[0].concat(*pieces[1:]) if len(pieces) > 1 else pieces[0]
-    out = out.set_index(names)
+        for j, (n, level) in enumerate(zip(level_names, levels)):
+            name = default_name(len(keys) + j) if public_name(n) is None else n
+            if name in columns:
+                raise ValueError(f"two index levels of the result have the name {name!r}")
+            columns[name] = level
+        bodies.append(body)
+        labels.append(DataFrame.from_dict(columns))
+    data, index = (parts[0].concat(*parts[1:]) for parts in (bodies, labels))
+    out = frame_under(data, index._names(), [column for _, column in index.items()])
     if isinstance(first, Series):
-        return out[value].rename(first.name)
+        return out._col(VALUE).rename(first.name)
     return out
 
 
 def _wide(g: GroupBy, results: list[tuple[object, object]]) -> DataFrame | None:
     """One row per group when every result is a Series with the same labels:
     the labels are the columns, the group keys the index."""
-    from ._dataframe import DataFrame
+    from ._pandas_frame import named_table
 
     series = [r for _, r in results]
     if not all(isinstance(s, Series) and names_of(s) for s in series):
@@ -284,18 +264,13 @@ def _wide(g: GroupBy, results: list[tuple[object, object]]) -> DataFrame | None:
     keys = list(g._keys)
     frame = g._frame()
     columns: dict[str, list[object]] = {k: [] for k in keys}
-    cells: dict[str, list[object]] = {str(x): [] for x in labels[0]}
+    cells: list[list[object]] = [[] for _ in labels[0]]
     for label, s in results:
         parts = label if isinstance(label, tuple) else (label,)
         for k, v in zip(keys, parts):
             columns[k].append(v)
         assert isinstance(s, Series)
-        for x, v in zip(labels[0], s.to_list()):
-            cells[str(x)].append(v)
-    if any(c in columns for c in cells):
-        raise ValueError("a result column has the name of a group key")
-    data: dict[str, object] = {
-        k: Series.from_list(v).cast(_column(frame, k).dtype) for k, v in columns.items()
-    }
-    data.update({c: Series.from_list(v) for c, v in cells.items()})
-    return DataFrame.from_dict(data).set_index(keys)
+        for cell, v in zip(cells, s.to_list()):
+            cell.append(v)
+    levels = [Series.from_list(v).cast(_column(frame, k).dtype) for k, v in columns.items()]
+    return frame_under(named_table([str(x) for x in labels[0]], cells), keys, levels)

@@ -33,14 +33,22 @@ class PartHolder {
     explicit PartHolder(std::uint64_t budget)
         : budget_(CAN_MAP_FILES ? budget : memory::NO_SPILL_BUDGET) {}
 
-    dstd::Result<void> add(DataFrame&& df);
-    dstd::Vector<DataFrame> take() { return std::move(parts_); }
+    /// `place` is that of the rows in the result (see Morsel::place), -1 for
+    /// rows that come after those before them. A part of no rows needs none.
+    dstd::Result<void> add(DataFrame&& df, std::int64_t place = -1);
+    /// The parts by their places, or as they came when they have none.
+    dstd::Vector<DataFrame> take();
     /// Whether a part went to the file.
     bool spilled() const { return file_ != nullptr; }
 
    private:
+    struct Part {
+        DataFrame df;
+        std::int64_t place;
+    };
+
     std::uint64_t budget_;
-    dstd::Vector<DataFrame> parts_;
+    dstd::Vector<Part> parts_;
     dstd::UniquePtr<spill::PartFile> file_;
     std::uint64_t held_ = 0;
     spill::BufferExtents seen_;

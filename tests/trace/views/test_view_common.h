@@ -5,6 +5,7 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/internal/cell_ops.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
+#include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
@@ -34,10 +35,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <thread>
 
 namespace test_view_common {
 
@@ -55,6 +58,15 @@ inline void append_gzip_member(dftracer::utils::dstd::Vector<std::uint8_t>& out,
                                dftracer::utils::dstd::StringView text) {
     const auto member = gzip_member_helpers::gzip_member(text);
     out.insert(out.end(), member.begin(), member.end());
+}
+
+// Whether `is_done` came true in time.
+inline bool wait_at_most_5s(auto&& is_done) {
+    const auto end =
+        dftracer::utils::dstd::steady_now() + std::chrono::seconds(5);
+    while (!is_done() && dftracer::utils::dstd::steady_now() < end)
+        std::this_thread::yield();
+    return is_done();
 }
 
 // `pfw` compressed to `<pfw>.gz`, which replaces it, and indexed.

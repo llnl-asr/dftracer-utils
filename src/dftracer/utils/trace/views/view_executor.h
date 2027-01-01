@@ -71,9 +71,10 @@ struct LineExport {
 
 /// Writes the matching event lines, unchanged unless the plan selects fields,
 /// through an output writer opened with `options` (OutputRows::Events, not
-/// partitioned). The plan's offset and limit apply in arrival order. A scan or
-/// write error, or a cancel, leaves nothing at the target. The files that
-/// summary.unindexed lists are for the caller to index.
+/// partitioned), in the order of the trace. The plan's offset and limit count
+/// the lines in that order. A scan or write error, or a cancel, leaves nothing
+/// at the target. The files that summary.unindexed lists are for the caller to
+/// index.
 coro::CoroTask<dstd::Result<LineExport>> run_export_lines(
     const ViewPlan& plan, writer::OutputOptions options,
     const ProgressFn* progress = nullptr);
@@ -296,17 +297,15 @@ void add_stream_branch(
     dstd::SharedPtr<coro::AsyncSemaphore> budget,
     dstd::SharedPtr<const std::atomic<bool>> dropped);
 
-/// Offer `q` as a narrowing of the session's shared scan. execute() applies it
-/// only when no other branch is registered; see ViewSessionState.
-void propose_base_prune(ViewSessionState& state, duql::Query q);
-
 // Attach an externally-built Fold to the session's shared scan: `make`
-// constructs it with the scan's intern, `finalize` runs after the merge.
+// constructs it with the scan's intern, `finalize` runs after the merge and
+// `wants` names the events it uses (null: every event).
 void add_fold_factory(
     ViewSessionState& state,
     dstd::Function<dstd::UniquePtr<Fold>(dftracer::utils::dstd::StringIntern&)>
         make,
-    dstd::Function<dstd::Result<void>()> finalize);
+    dstd::Function<dstd::Result<void>()> finalize,
+    dstd::SharedPtr<const duql::Query> wants);
 
 /// Runs `pre` with the session's base plan at the start of run_session, before
 /// any branch is served or scanned; its error ends the session.

@@ -99,6 +99,8 @@ streams, in parts of ``part_size`` rows when you ask for them. Pass
 ``lazy=True`` to get a :class:`~dftracer.utils.LazyResult` for
 :func:`~dftracer.utils.collect_all`. To write events instead, use
 ``write_trace``, ``sink_trace`` on a plan that keeps the event envelope.
+A table names its columns first, so a trace whose fields no scan has read yet
+is read whole, within the memory budget, before the first row is written.
 
 .. code-block:: python
 

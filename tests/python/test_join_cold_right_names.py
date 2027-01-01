@@ -222,3 +222,35 @@ def test_a_concat_of_joins_names_a_right_only_column(tmp_path: Path, how: str, f
         assert not isinstance(cold, str), (pick, cold)
     cold, _ = _twice(make, ["args.z"])
     assert len(cold) == 2 * files * ROWS and {r["args.z"] for r in cold} == {3}
+
+
+TWO_JOINS = {
+    "unique": lambda p: p.unique("args.k").select("args.k"),
+    "drop_duplicates": lambda p: p.drop_duplicates("args.k").select("args.k"),
+    "loc": lambda p: p.loc[:, ["args.k"]],
+    "reset_index": lambda p: p.set_index("ts").reset_index(drop=True).select("args.k"),
+    "set_index": lambda p: p.set_index("ts").set_index("cat").reset_index().select("args.k"),
+    "filter": lambda p: p.filter(dftu.col("args.z") == 1).select("args.k"),
+}
+
+
+@pytest.mark.parametrize("step", TWO_JOINS)
+def test_a_step_after_two_joins_that_repeat_a_name_reads_its_columns(tmp_path: Path, step: str):
+    dirs = [
+        _fresh(tmp_path, n, b, x, 1)
+        for n, b, x in [("l", 0, {}), ("m", 50, {}), ("r", 100, {"z": 1})]
+    ]
+    for _ in ("cold", "indexed"):
+        plan = _plan(dirs[0]).join(_plan(dirs[1]), on="ts").join(_plan(dirs[2]), on="ts")
+        assert plan._names_repeat()
+        rows = TWO_JOINS[step](plan).collect().to_dicts()
+        assert sorted(r["args.k"] for r in rows) == list(range(ROWS))
+
+
+def test_a_sum_after_two_joins_reads_each_column_of_a_repeated_name(tmp_path: Path):
+    dirs = [_fresh(tmp_path, n, b, {}, 1) for n, b in [("l", 0), ("m", 50), ("r", 100)]]
+    for _ in ("cold", "indexed"):
+        plan = _plan(dirs[0]).join(_plan(dirs[1]), on="ts").join(_plan(dirs[2]), on="ts")
+        table = plan.sum().collect().to_arrow()
+        sums = [c.to_pylist() for n, c in zip(table.column_names, table.columns) if "args.k" in n]
+        assert sums == [[15], [315], [615]]

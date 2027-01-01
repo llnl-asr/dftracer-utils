@@ -282,12 +282,17 @@ class HashJoin {
     const DataFrame& right() const noexcept { return right_; }
 
    private:
+    // How an index reads a right key: as it is, an integer as a double, or
+    // JSON as plain text.
+    enum class KeyForm : std::uint8_t { Own, Double, Text };
+
     HashJoin(DataFrame right, dstd::Vector<dstd::String> left_on,
              dstd::Vector<dstd::String> right_on, JoinHow how,
              dstd::String suffix, bool nulls_equal);
     /// Copies the right keys flat where needed and indexes the right rows.
     /// An OutOfMemory error when a hard cap the caller set has no room.
     dstd::Result<void> build_index(JoinIndex index);
+    const Series& right_key(std::size_t p) const;
     template <class Name>
     dstd::Result<dstd::Vector<std::int64_t>> left_key_indices(
         dstd::Span<const Name> left_names) const;
@@ -302,15 +307,18 @@ class HashJoin {
     dstd::Result<void> keep_keys(const DataFrame& left,
                                  dstd::Span<const std::int64_t> key_idx,
                                  ProbePlace& at) const;
-    /// Gives each left number key the type of its right key: two integers
-    /// match by their exact value, an integer and a float as doubles. The right
-    /// keys are indexed once more for a float beside an integer right key, and
-    /// both indexes stay, so no left chunk changes what a later one matches.
+    /// Gives each left key the type of its right key: two integers match by
+    /// their exact value, an integer and a float as doubles, JSON and text as
+    /// plain text. A lookup and a nest leave numbers of two types to the value
+    /// index. The right keys are indexed once more for a float beside an
+    /// integer right key and for text beside a JSON one, and both indexes stay,
+    /// so no left chunk changes what a later one matches.
     dstd::Result<void> meet_keys(dstd::Span<Series> left_keys);
     /// Whether the index reads the right keys in the types they have.
     bool has_own_keys() const;
-    /// Exchanges the index with the spare one.
-    void swap_form();
+    /// Puts an index of the keys in `forms` in place of `index_`. After an
+    /// error `index_` is the one that was spare, or the join has `failed_`.
+    dstd::Result<void> index_as(dstd::Vector<KeyForm> forms);
     /// What a gather of right rows `idx` makes before it starts: it joins the
     /// chunks of some columns that it reads out of order. One row is always in
     /// order, so a high count cuts an output and refuses no row.
@@ -359,40 +367,42 @@ class HashJoin {
     JoinHow how_;
     dstd::String suffix_;
     bool nulls_equal_ = false;  // a null key matches a null key
-    dstd::Vector<Series> right_keys_;
-    // The 64-bit key hash of each right row to the first row with it; rows
-    // sharing a hash chain through `next_` (ascending), and a probe compares
-    // the key cells exactly along the chain, so a hash collision costs a
-    // compare, never a wrong match.
-    dstd::HashMap<std::uint64_t, std::int64_t> first_;
-    // In place of `first_` for a single integer key over a dense range: the
-    // first row of each key value, indexed by value - direct_base_.
-    dstd::Vector<std::int64_t> direct_;
-    std::uint64_t direct_base_ = 0;
-    dstd::Vector<std::int64_t> next_;
-    // Per key: the index above reads an integer right key as doubles.
-    dstd::Vector<std::uint8_t> as_double_;
-    // The other index. One of the two has the right keys in their own types.
-    struct {
-        dstd::Vector<std::uint8_t> as_double;
+    // The right rows by their keys, each key in one form.
+    struct KeyIndex {
+        dstd::Vector<KeyForm> forms;
         dstd::Vector<Series> keys;
+        // The 64-bit key hash of each right row to the first row with it; rows
+        // sharing a hash chain through `next` (ascending), and a probe compares
+        // the key cells exactly along the chain, so a hash collision costs a
+        // compare, never a wrong match.
         dstd::HashMap<std::uint64_t, std::int64_t> first;
+        // In place of `first` for a single integer key over a dense range: the
+        // first row of each key value, indexed by value - direct_base.
         dstd::Vector<std::int64_t> direct;
         std::uint64_t direct_base = 0;
         dstd::Vector<std::int64_t> next;
-    } spare_;
+        // Whether the index above is there: the one by value takes its place
+        // when it holds every right row with a key.
+        bool is_typed = true;
+        // Lookup and Nest by value: the rows of each value key, in order.
+        dstd::StringViewMap<dstd::Vector<std::int64_t>> by_value;
+        bool has_values = false;
+        dstd::Vector<std::int64_t> conflicts;
+        // Those of the groups by value, while the typed index stays beside
+        // them.
+        dstd::Vector<std::int64_t> value_conflicts;
+    };
+    KeyIndex index_;
+    // Another one, or none. One of the two has the right keys in their own
+    // types.
+    KeyIndex spare_;
+    // The error that left neither of the two. Each later call gives it.
+    dstd::Optional<dstd::Error> failed_;
     // Per key: a word that no right key holds, once a left key needed it.
     dstd::Vector<dstd::Optional<std::uint64_t>> absent_;
-    // Whether the index above is there: the one by value takes its place when
-    // it holds every right row with a key.
-    bool typed_index_ = true;
-    // Lookup and Nest by value: the rows of each value key, in order.
-    dstd::StringViewMap<dstd::Vector<std::int64_t>> by_value_;
-    bool value_index_ = false;
     bool conflicts_given_ = false;
-    dstd::Vector<std::int64_t> conflicts_;
-    // Those of the groups by value, while the typed index stays beside them.
-    dstd::Vector<std::int64_t> value_conflicts_;
+    // What set_lookup_conflicts() got, for a JSON key.
+    dstd::Vector<std::int64_t> given_conflicts_;
     dstd::UniquePtr<std::atomic<std::uint8_t>[]> right_matched_;
     std::size_t right_matched_n_ = 0;
     dstd::Optional<RowSpread> spread_;

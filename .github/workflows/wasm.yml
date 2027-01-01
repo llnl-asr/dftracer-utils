@@ -7,6 +7,10 @@ on:
         description: Leave out the test cases that repeat for a long time.
         type: boolean
         default: false
+      spill-only:
+        description: Build and run only the tests of the spill code.
+        type: boolean
+        default: false
 
 jobs:
   wasm:
@@ -27,6 +31,7 @@ jobs:
       AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
       CPM_SOURCE_CACHE: ${{ github.workspace }}/.cpmsource
       DFTRACER_UTILS_QUICK_TESTS: ${{ inputs.quick && '1' || '' }}
+      WASM_SPILL_ONLY: ${{ inputs.spill-only && '1' || '' }}
     steps:
       - uses: actions/checkout@v7.0.1
 

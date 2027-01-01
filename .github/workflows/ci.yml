@@ -41,6 +41,7 @@ jobs:
       native: ${{ steps.tier.outputs.native }}
       risky: ${{ steps.tier.outputs.risky }}
       wasm: ${{ steps.tier.outputs.wasm }}
+      spill: ${{ steps.tier.outputs.spill }}
       all-wheel-tests: ${{ steps.tier.outputs.all-wheel-tests }}
     steps:
       - uses: actions/checkout@v7.0.1
@@ -96,9 +97,18 @@ jobs:
               - 'include/dftracer/utils/common/platform_compat.h'
               - 'include/dftracer/utils/dstd/{bits,int128}.h'
               - 'src/dftracer/utils/dstd/{rename,file_lock}.*'
+              - 'src/dftracer/utils/dstd/{file,temp_file,thread}.cpp'
+              - 'src/dftracer/utils/common/filesystem_info.cpp'
+              - 'src/dftracer/utils/memory/debug.h'
               - 'src/dftracer/utils/dataframe/exec/parts.h'
+              - 'src/dftracer/utils/store/store.cpp'
+              - 'tests/memory/fresh_process.h'
               - '.github/workflows/wasm.yml'
               - 'scripts/ci/{install_emsdk,start_sccache,jobs/{common,wasm}}.sh'
+            spill:
+              - '{include/dftracer/utils,src/dftracer/utils,tests}/{common,dataframe}/**/*spill*'
+              - 'src/dftracer/utils/dataframe/exec/{op.h,parts.cpp,run.*}'
+              - 'tests/{spill_folders.h,dataframe/test_{group_memory,query_run,spool_gather}.cpp,trace/index/test_spill_publish.cpp}'
             packaging:
               - 'pyproject.toml'
               - 'setup.py'
@@ -142,14 +152,15 @@ jobs:
           NATIVE: ${{ steps.native.outputs.native }}
           RISKY: ${{ steps.filter.outputs.risky }}
           WASM: ${{ steps.filter.outputs.wasm }}
+          SPILL: ${{ steps.filter.outputs.spill }}
           PACKAGING: ${{ steps.filter.outputs.packaging }}
         run: |
           if [ "$LEFT" = true ]; then
-            FULL=false CODE=false WEB=false NATIVE=false RISKY=false WASM=false PACKAGING=false
+            FULL=false CODE=false WEB=false NATIVE=false RISKY=false WASM=false SPILL=false PACKAGING=false
           elif [ "$FULL" = true ]; then
             CODE=true WEB=true NATIVE=true RISKY=true WASM=true
           elif [ "$GITHUB_EVENT_NAME" = push ]; then
-            CODE=true WEB=false NATIVE=false RISKY=false WASM=false
+            CODE=true WEB=false NATIVE=false RISKY=false WASM=false SPILL=false
           elif [ "$CODE" != true ]; then
             NATIVE=false RISKY=false
           fi
@@ -165,6 +176,7 @@ jobs:
             echo "native=$NATIVE"
             echo "risky=$RISKY"
             echo "wasm=$WASM"
+            echo "spill=$SPILL"
             echo "all-wheel-tests=$all_wheel_tests"
           } | tee -a "$GITHUB_OUTPUT"
 
@@ -246,13 +258,14 @@ jobs:
 
   wasm:
     needs: changes
-    if: needs.changes.outputs.wasm == 'true'
+    if: needs.changes.outputs.wasm == 'true' || needs.changes.outputs.spill == 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/wasm.yml
     secrets: inherit
     with:
       quick: ${{ github.event_name == 'pull_request' && needs.changes.outputs.full != 'true' }}
+      spill-only: ${{ needs.changes.outputs.wasm != 'true' }}
 
   web:
     needs: changes

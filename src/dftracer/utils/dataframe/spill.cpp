@@ -620,9 +620,12 @@ namespace {
 
 constexpr std::size_t REGION_ALIGN = 64;
 
-// Small parts share a mapping of this size, since a process has a limited
+// Small parts share a mapping of up to this size, since a process has a limited
 // number of mappings (65530 on Linux).
-constexpr std::size_t SEGMENT_BYTES = std::size_t{4} << 20;
+constexpr std::uint64_t SEGMENT_BYTES = std::uint64_t{4} << 20;
+// The first mapping of a file. Each later one is as large as the file until
+// then, since macOS writes zeros to the disk where a file grows.
+constexpr std::uint64_t FIRST_SEGMENT_BYTES = std::uint64_t{64} << 10;
 
 struct SegmentUse : dftracer::utils::dstd::HeapObject {
     dstd::SharedPtr<const PartFile::Segment> segment;
@@ -630,10 +633,11 @@ struct SegmentUse : dftracer::utils::dstd::HeapObject {
 
 void release_use(void* context) { delete static_cast<SegmentUse*>(context); }
 
-// The end of a segment of SEGMENT_BYTES at `from`, at least `end` and past it
-// no further than the largest file the process may make.
+// The end of the segment at `from` of a file with `end` bytes: at least `end`,
+// and past it no further than the largest file the process may make.
 std::uint64_t segment_end(std::uint64_t from, std::uint64_t end) {
-    std::uint64_t whole = from + SEGMENT_BYTES;
+    std::uint64_t whole =
+        from + std::clamp(end, FIRST_SEGMENT_BYTES, SEGMENT_BYTES);
     rlimit limit{};
     if (::getrlimit(RLIMIT_FSIZE, &limit) != 0) return end;
     if (limit.rlim_cur != RLIM_INFINITY)

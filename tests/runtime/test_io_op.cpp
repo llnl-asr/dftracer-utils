@@ -1756,8 +1756,7 @@ TEST_CASE("io op: wrong open options give EINVAL and submit nothing") {
     std::atomic<int> ops{0};
     Runtime counting(ExecutorConfig{.thread_count = 1,
                                     .io_backend_factory = &make_counting,
-                                    .io_backend_context = &ops},
-                     false);
+                                    .io_backend_context = &ops});
     for (const dstd::OpenOptions options : wrong) {
         int error = 0;
         auto body = [&]() -> coro::CoroTask<void> {

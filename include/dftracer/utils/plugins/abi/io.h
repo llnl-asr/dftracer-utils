@@ -87,7 +87,8 @@ enum {
     DFTU_SHUTDOWN_BOTH = 2
 };
 
-/** A mask for `recv`, `send` and `sendv`. */
+/** A mask for `recv`, `send` and `sendv`. Do not rely on a timeout of the
+ * socket to end one of them. */
 typedef int32_t dftu_message_flags;
 enum {
     DFTU_MESSAGE_NONE = 0,

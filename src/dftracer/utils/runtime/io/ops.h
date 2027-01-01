@@ -230,13 +230,15 @@ IoAwaitable call(BlockingFn fn, void* context) noexcept;
 SocketAwaitable accept(dstd::NativeSocket listener,
                        SocketAddress* peer = nullptr) noexcept;
 
-/// Receive data from a connected socket. Returns bytes received.
+/// Receive data from a connected socket. Returns bytes received. Do not rely on
+/// a timeout of the socket (SO_RCVTIMEO, SO_SNDTIMEO) to end a receive or a
+/// send.
 IoAwaitable recv(dstd::NativeSocket socket, void* buf, std::size_t len,
                  MessageFlags flags = MessageFlags::None) noexcept;
 
 /// Send data to a connected socket. Returns bytes sent. A closed peer gives
 /// -EPIPE and no signal, on macOS only for a socket that @ref socket or
-/// @ref accept made.
+/// @ref accept made. Do not rely on a timeout of the socket, as in @ref recv.
 IoAwaitable send(dstd::NativeSocket socket, const void* buf, std::size_t len,
                  MessageFlags flags = MessageFlags::None) noexcept;
 

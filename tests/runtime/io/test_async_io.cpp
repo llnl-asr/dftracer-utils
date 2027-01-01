@@ -4,6 +4,8 @@
 #include <dftracer/utils/coro/stop_token.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/file.h>
+#include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/scoped_fd.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -13,11 +15,13 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <small_files.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <task_result.h>
 #include <testing_runtime.h>
+#include <testing_utilities.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -323,6 +327,59 @@ TEST_CASE("AsyncIO - sync fallback: read from pipe (non-seekable fd)") {
           data);
 
     ::close(pipefd[0]);
+}
+
+TEST_CASE("AsyncIO - a read of a named pipe ends when its writer leaves") {
+    const dftu_utils_test::ScopedTestDir dir("named_pipe");
+    const dstd::Path pipe = dir.path() / "pipe";
+    REQUIRE(::mkfifo(pipe.c_str(), 0600) == 0);
+    const dstd::ScopedFd reader(::open(pipe.c_str(), O_RDONLY | O_NONBLOCK));
+    REQUIRE(reader.valid());
+    REQUIRE(::fcntl(reader.get(), F_SETFL, 0) == 0);
+    dstd::ScopedFd writer(::open(pipe.c_str(), O_WRONLY));
+    REQUIRE(writer.valid());
+    REQUIRE(::write(writer.get(), "x", 1) == 1);
+    bool leaves_early = false;
+    SUBCASE("before the read") { leaves_early = true; }
+    SUBCASE("during the read") {}
+    if (leaves_early) writer.reset();
+    Runtime rt(ExecutorConfig{.thread_count = 2});
+    std::atomic<bool> is_reading{false};
+    auto drain = [&]() -> coro::CoroTask<ssize_t> {
+        char byte = 0;
+        const ssize_t first =
+            co_await runtime::io::read(reader.get(), &byte, 1);
+        if (first != 1) co_return -1;
+        is_reading.store(true);
+        co_return co_await runtime::io::read(reader.get(), &byte, 1);
+    };
+    auto drained = rt.submit(drain());
+    while (!is_reading.load() && !drained.done()) ::usleep(1000);
+    // Longer than one wait of the thread pool.
+    ::usleep(50000);
+    writer.reset();
+    CHECK(dftu_utils_test::ok(drained.get()) == 0);
+}
+
+TEST_CASE("AsyncIO - a shutdown ends a poll of a named pipe with no writer") {
+    const dftu_utils_test::ScopedTestDir dir("named_pipe_poll");
+    const dstd::Path pipe = dir.path() / "pipe";
+    REQUIRE(::mkfifo(pipe.c_str(), 0600) == 0);
+    const dstd::ScopedFd reader(::open(pipe.c_str(), O_RDONLY | O_NONBLOCK));
+    REQUIRE(reader.valid());
+    // One that came and left would end the poll on Linux.
+    std::atomic<bool> is_polling{false};
+    auto poll = [&]() -> coro::CoroTask<ssize_t> {
+        is_polling.store(true);
+        co_return co_await runtime::io::poll_add(reader.get(), POLLIN);
+    };
+    Runtime rt(ExecutorConfig{.thread_count = 2});
+    auto polled = rt.submit(poll());
+    while (!is_polling.load()) ::usleep(1000);
+    // Longer than one wait of the thread pool.
+    ::usleep(50000);
+    rt.shutdown();
+    CHECK(dftu_utils_test::ok(polled.get()) == -ECANCELED);
 }
 
 TEST_CASE("AsyncIO - pwrite fails on pipe (expected ESPIPE)") {

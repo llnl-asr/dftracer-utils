@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/file_lock.h>
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/runtime/io/io_sendfile.h>
+#include <dftracer/utils/runtime/io/socket_transfer.h>
 #include <dftracer/utils/runtime/io/system_types.h>
 #include <dftracer/utils/runtime/io/thread_pool_file_ops.h>
 #include <fcntl.h>
@@ -21,36 +22,18 @@
 #endif
 
 #include <algorithm>
-#include <atomic>
 #include <cerrno>
-#include <climits>
 #include <cstdint>
 #include <cstdio>
 
 namespace dftracer::utils::runtime::io {
 
 namespace {
-// A call that may wait indefinitely, on a peer or on a wake, is not tracked.
-bool is_file_op(IoOpKind kind) {
-    switch (kind) {
-        case IoOpKind::Accept:
-        case IoOpKind::Recv:
-        case IoOpKind::Send:
-        case IoOpKind::Connect:
-        case IoOpKind::Sendmsg:
-        case IoOpKind::Sendv:
-        case IoOpKind::Recvmsg:
-        case IoOpKind::Splice:
-        case IoOpKind::Tee:
-        case IoOpKind::Waitid:
-        case IoOpKind::FutexWait:
-        case IoOpKind::FutexWaitv:
-        case IoOpKind::EpollWait:
-        case IoOpKind::PollAdd:
-            return false;
-        default:
-            return true;
-    }
+// These block in a call that no cancel ends, so a shutdown must not wait for
+// them.
+bool outlasts_cancel(IoOpKind kind) noexcept {
+    return kind == IoOpKind::Connect || kind == IoOpKind::Waitid ||
+           kind == IoOpKind::FutexWait || kind == IoOpKind::FutexWaitv;
 }
 
 #ifdef __linux__
@@ -78,16 +61,19 @@ long futex_operation(long operation, int futex_flags) {
 #endif
 
 // Operations whose syscall can block on a peer for ever, so cancel_pending()
-// has to be able to interrupt their wait. File writes are left out: they do
-// not wait for a peer and the extra poll would slow every sequential write.
+// has to be able to interrupt their wait. transfer() has its own. File writes
+// are left out: they do not wait for a peer and the extra poll would slow every
+// sequential write.
 bool waits_for_peer(const IoOp& op, int& fd, short& events) {
     events = POLLIN;
     switch (op.kind) {
         case IoOpKind::Read:
         case IoOpKind::Readv:
+#ifdef __linux__
         case IoOpKind::Splice:
         case IoOpKind::Tee:
         case IoOpKind::EpollWait:
+#endif
             fd = op.handle;
             return true;
         case IoOpKind::PollAdd:
@@ -95,88 +81,51 @@ bool waits_for_peer(const IoOp& op, int& fd, short& events) {
             events = static_cast<short>(op.flags);
             return true;
         case IoOpKind::Recv:
-        case IoOpKind::Recvmsg:
         case IoOpKind::Accept:
             fd = op.socket;
             return true;
-        case IoOpKind::Sendv:
-            // The call refuses these at once, so it must not wait first.
-            if (op.buffer_count > IOV_MAX) return false;
-            [[fallthrough]];
-        case IoOpKind::Send:
-        case IoOpKind::Sendmsg:
+        case IoOpKind::Recvmsg:
             fd = op.socket;
-            events = POLLOUT;
-            return true;
+            return (op.flags & MSG_DONTWAIT) == 0;
         default:
             return false;
     }
 }
 
-// A regular file never waits for a peer, so a read of one skips the cancellable
-// wait. The type is looked up once per descriptor. The entry is dropped when
-// the descriptor is closed or opened through this backend. One closed and
-// reused behind its back keeps the old answer.
-constexpr int FD_KIND_SLOTS = 4096;
-constexpr std::uint8_t FD_UNKNOWN = 0;
-constexpr std::uint8_t FD_REGULAR = 1;
-constexpr std::uint8_t FD_OTHER = 2;
-std::atomic<std::uint8_t> g_fd_kind[FD_KIND_SLOTS];
-
-bool is_regular_file(int fd) {
-    if (fd < 0 || fd >= FD_KIND_SLOTS) return false;
-    std::uint8_t kind = g_fd_kind[fd].load(std::memory_order_relaxed);
-    if (kind == FD_UNKNOWN) {
-        struct stat st;
-        kind = (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) ? FD_REGULAR
-                                                              : FD_OTHER;
-        g_fd_kind[fd].store(kind, std::memory_order_relaxed);
-    }
-    return kind == FD_REGULAR;
+// What `fd` is, or 0. Asked on each read, because a descriptor can close behind
+// our back and its number come back as a pipe.
+mode_t type_of(int fd) noexcept {
+#ifdef __linux__
+    // Without a sync, as a network file system would ask its servers.
+    Statx info{};
+    if (::syscall(SYS_statx, fd, "", AT_EMPTY_PATH | AT_STATX_DONT_SYNC,
+                  STATX_TYPE, &info) == 0)
+        return info.mode;
+#endif
+    struct stat st;
+    return ::fstat(fd, &st) == 0 ? st.st_mode : 0;
 }
 
-// False when the pool was cancelled before the descriptor became ready. An
-// error or hang-up counts as ready: the syscall then reports it.
-bool wait_ready(int fd, short events, int out_fd, const IoThreadPool& pool) {
-    // poll() ignores a negative descriptor and would wait out every slice.
-    if (fd < 0) return true;
-    constexpr int SLICE_MS = 20;
-    struct pollfd pfds[2] = {{fd, events, 0}, {out_fd, POLLOUT, 0}};
-    while (!pool.cancelling()) {
-        const int n = ::poll(pfds, 2, SLICE_MS);
-        if (n < 0) return true;
-        for (struct pollfd& pfd : pfds) {
-            if (pfd.revents != 0) pfd.fd = -1;
-        }
-        if (pfds[0].fd < 0 && pfds[1].fd < 0) return true;
+// The events of a PollAdd or an EpollWait, or 0 when none come in time.
+std::int64_t look(const IoOp& op, int timeout_ms) noexcept {
+    int count = 0;
+#ifdef __linux__
+    if (op.kind == IoOpKind::EpollWait) {
+        do {
+            count =
+                ::epoll_wait(op.handle, op.epoll_events, op.flags, timeout_ms);
+        } while (count < 0 && errno == EINTR);
+        return count < 0 ? -errno : count;
     }
-    return false;
-}
-
-void forget_fd_kind(int fd) noexcept {
-    if (fd >= 0 && fd < FD_KIND_SLOTS) {
-        g_fd_kind[fd].store(FD_UNKNOWN, std::memory_order_relaxed);
-    }
-}
-
-// Forgets the descriptor that `op` closed or made.
-void forget_fd_of(const IoOp& op, std::int64_t result) noexcept {
-    const bool is_made = result == 0;
-    switch (op.kind) {
-        case IoOpKind::Close:
-            return forget_fd_kind(op.handle);
-        case IoOpKind::CloseSocket:
-            return forget_fd_kind(op.socket);
-        case IoOpKind::Open:
-        case IoOpKind::Openat2:
-            return forget_fd_kind(is_made ? op.handle : -1);
-        case IoOpKind::Socket:
-            return forget_fd_kind(is_made ? op.socket : -1);
-        case IoOpKind::Accept:
-            return forget_fd_kind(is_made ? op.accepted : -1);
-        default:
-            return;
-    }
+#endif
+    // poll() ignores a negative descriptor.
+    if (op.handle < 0) return -EBADF;
+    struct pollfd pfd{op.handle, static_cast<short>(op.flags), 0};
+    do {
+        count = ::poll(&pfd, 1, timeout_ms);
+    } while (count < 0 && errno == EINTR);
+    if (count <= 0) return count < 0 ? -errno : 0;
+    return (pfd.revents & POLLNVAL) != 0 ? -EBADF : pfd.revents;
 }
 }  // namespace
 
@@ -186,7 +135,7 @@ ThreadPoolFileOps::ThreadPoolFileOps(std::size_t pool_size,
     : pool_(pool_size, batch_threshold, pool_options) {}
 
 void ThreadPoolFileOps::submit(IoOp& op) {
-    if (is_file_op(op.kind)) pool_.begin_tracked();
+    if (!outlasts_cancel(op.kind)) pool_.begin_tracked();
     pool_.submit([this, &op] { execute(op); });
 }
 
@@ -375,24 +324,8 @@ std::int64_t run_blocking(IoOp& op) noexcept {
                                   static_cast<siginfo_t*>(op.info), op.flags);
             } while (result < 0 && errno == EINTR);
             break;
-        case IoOpKind::PollAdd: {
-            struct pollfd pfd{op.handle, static_cast<short>(op.flags), 0};
-            if (op.handle < 0) {
-                errno = EBADF;
-                result = -1;
-                break;
-            }
-            do {
-                result = ::poll(&pfd, 1, -1);
-            } while (result < 0 && errno == EINTR);
-            if (result > 0 && (pfd.revents & POLLNVAL) != 0) {
-                errno = EBADF;
-                result = -1;
-            } else if (result > 0) {
-                result = pfd.revents;
-            }
-            break;
-        }
+        case IoOpKind::PollAdd:
+            return look(op, -1);
 #ifdef __linux__
         case IoOpKind::Openat2:
             result = store_descriptor(
@@ -462,10 +395,7 @@ std::int64_t run_blocking(IoOp& op) noexcept {
                                  static_cast<int>(op.offset), op.epoll_events);
             break;
         case IoOpKind::EpollWait:
-            do {
-                result = ::epoll_wait(op.handle, op.epoll_events, op.flags, -1);
-            } while (result < 0 && errno == EINTR);
-            break;
+            return look(op, -1);
 #else
         case IoOpKind::Openat2:
         case IoOpKind::Getxattr:
@@ -487,25 +417,55 @@ std::int64_t run_blocking(IoOp& op) noexcept {
     return result < 0 ? -errno : result;
 }
 
+namespace {
+// A wait for a peer and then the call, or -ECANCELED when a cancel came first.
+std::int64_t run_when_ready(IoOp& op, int fd, short events,
+                            IoThreadPool& pool) noexcept {
+    const bool is_read =
+        op.kind == IoOpKind::Read || op.kind == IoOpKind::Readv;
+    const bool is_look =
+        op.kind == IoOpKind::PollAdd || op.kind == IoOpKind::EpollWait;
+    const bool has_two_ends =
+        op.kind == IoOpKind::Splice || op.kind == IoOpKind::Tee;
+    const mode_t type =
+        is_read || op.kind == IoOpKind::Splice ? type_of(fd) : 0;
+    // A file or a disk never waits for a peer, and keeps what is read.
+    const bool is_stored = S_ISREG(type) || S_ISBLK(type);
+    if (is_read && is_stored) return run_blocking(op);
+    if (is_read && S_ISSOCK(type)) return transfer(op, pool);
+    while (
+        wait_ready(fd, events, has_two_ends ? op.out_fd : -1, pool, is_read)) {
+        if (is_look) {
+            const std::int64_t found = look(op, 0);
+            if (found != 0) return found;
+        } else if (is_stored) {
+            return run_blocking(op);
+        } else if (pool.begin_take(fd)) {
+            const bool is_left = is_ready(fd, events, 0, is_read);
+            const std::int64_t result = is_left ? run_blocking(op) : 0;
+            pool.end_take(fd);
+            if (is_left) return result;
+        } else {
+            ::poll(nullptr, 0, 1);
+        }
+    }
+    return -ECANCELED;
+}
+}  // namespace
+
 void ThreadPoolFileOps::execute(IoOp& op) noexcept {
     std::int64_t result = 0;
     int fd = -1;
     short events = 0;
-    const bool may_wait =
-        waits_for_peer(op, fd, events) &&
-        !((op.kind == IoOpKind::Read || op.kind == IoOpKind::Readv) &&
-          is_regular_file(fd));
-    const bool has_two_ends =
-        op.kind == IoOpKind::Splice || op.kind == IoOpKind::Tee;
-    if (may_wait &&
-        !wait_ready(fd, events, has_two_ends ? op.out_fd : -1, pool_)) {
-        result = -ECANCELED;
+    if (is_transfer(op)) {
+        result = transfer(op, pool_);
+    } else if (waits_for_peer(op, fd, events)) {
+        result = run_when_ready(op, fd, events, pool_);
     } else {
         result = run_blocking(op);
-        forget_fd_of(op, result);
     }
 
-    const bool tracked = is_file_op(op.kind);
+    const bool tracked = !outlasts_cancel(op.kind);
     op.result = result;
     op.complete(op);
     if (tracked) pool_.end_tracked();

@@ -394,15 +394,20 @@ class IoBackend {
         return false;
     }
 
-    /// File operations still in flight. The executor waits for zero before it
-    /// stops, so a read that finishes after the workers are gone does not
-    /// resume into a destroyed queue.
+    /// Operations still in flight that end by themselves or on
+    /// @ref cancel_pending. The executor waits for zero before it stops, so no
+    /// completion comes after its workers are gone, and none is lost.
     virtual std::size_t in_flight() const { return 0; }
 
     /// Cancel every operation that can wait on a peer and fail any submitted
-    /// later. Each one completes with -ECANCELED, so in_flight() falls to zero
-    /// without waiting for the peer of a pipe or socket. Sticky until stop().
-    /// Called by executor shutdown.
+    /// later. Each one completes with -ECANCELED, or with the byte count of the
+    /// part it moved, so in_flight() falls to zero without waiting for the peer
+    /// of a pipe or socket. A backend that runs blocking calls on threads
+    /// cannot end a connect, a waitid or a futex wait and leaves them out of
+    /// in_flight(). A write to a full pipe stays in it until a reader acts.
+    /// Sticky until stop().
+    /// Called by executor shutdown, which does not end while a task submits
+    /// again after each -ECANCELED.
     virtual void cancel_pending() {}
 
     /// Called on a thread the executor starts, before its first operation, and

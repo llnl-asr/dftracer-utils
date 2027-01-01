@@ -252,7 +252,19 @@ runtime/io/test_socket: a send on a socket of the caller raises no signal
 runtime/io/test_socket: a send to a closed peer is an error and no signal
 runtime/io/test_socket: an empty address listens on every one
 runtime/io/test_socket: an interrupt ends a receive that waits, and the socket stays open
+runtime/test_io_op: io op: a cancel ends a message that also passes a descriptor
+runtime/test_io_op: io op: a cancel ends a send and a recv that want every byte
+runtime/test_io_op: io op: a cancel ends the operation that lost its byte to another
+runtime/test_io_op: io op: a message call that must not wait gives EAGAIN
+runtime/test_io_op: io op: a message with too many buffers sends nothing
 runtime/test_io_op: io op: a new file or socket that nobody takes is closed
+runtime/test_io_op: io op: a read of a socket keeps the rules of read
+runtime/test_io_op: io op: a recv ends when what it still wants is below the low mark
+runtime/test_io_op: io op: a recv that wants every byte takes one datagram
+runtime/test_io_op: io op: a send ends when its tail fits below the low mark
+runtime/test_io_op: io op: a send that finds little room ends short, and then waits
+runtime/test_io_op: io op: a send that need not wait ends at once
+runtime/test_io_op: io op: a send that wants every byte sends them in order
 runtime/test_io_op: io op: a send to a peer that left gives EPIPE, not a signal
 runtime/test_io_op: io op: a socket connects, sends, receives and sees a shutdown
 runtime/test_io_op: io op: an accept that a cancel meets loses no socket
@@ -274,6 +286,8 @@ dstd/test_file: vectored writes cross the batch limit and keep file size on allo
 fileio/test_gzip_line_writer: a merge that fails keeps a pipe or a link and removes a file
 fileio/test_gzip_line_writer: a write follows its directory to another name
 fileio/test_gzip_line_writer: a write that fails keeps a pipe or a link and removes a file
+runtime/io/test_async_io: AsyncIO - a read of a named pipe ends when its writer leaves
+runtime/io/test_async_io: AsyncIO - a shutdown ends a poll of a named pipe with no writer
 runtime/test_io_op: io op: madvise gives zero, and -EINVAL for an advice it lacks
 trace/index/test_schema_registry: a schema file that is slow to read holds up no other load
 

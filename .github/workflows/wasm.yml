@@ -30,22 +30,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
 
-      - name: Install Emscripten
-        run: scripts/ci/install_emsdk.sh "$RUNNER_TEMP/emsdk"
+      - name: Install dependencies
+        run: scripts/ci/jobs/wasm.sh install
 
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@v0.0.11
 
-      # A slow first answer of the remote cache fails the build, so retry here.
       - name: Start sccache
-        run: |
-          for _ in 1 2 3; do
-            if sccache --start-server || sccache --show-stats >/dev/null; then
-              exit 0
-            fi
-            sleep 15
-          done
-          echo "sccache did not start; the build starts it again"
+        run: scripts/ci/start_sccache.sh
 
       - name: Cache CPM dependency sources
         uses: actions/cache@v6.1.0
@@ -55,19 +47,11 @@ jobs:
           restore-keys: |
             cpmsource-lite-v1-
 
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build
-
       - name: Build the tests
-        run: |
-          . "$RUNNER_TEMP/emsdk/emsdk_env.sh"
-          cmake --preset wasm-tests
-          cmake --build --preset wasm-tests
+        run: scripts/ci/jobs/wasm.sh build
 
       - name: Run the tests
-        run: ctest --preset wasm-tests
+        run: scripts/ci/jobs/wasm.sh run
 
       - name: List the tests near the time limit
         if: ${{ !cancelled() }}

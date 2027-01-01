@@ -46,18 +46,8 @@ jobs:
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@v0.0.11
 
-      # The server checks the remote cache when it starts and the client waits
-      # 10 s for it, so a slow first answer fails the build. Start it here and
-      # retry; a server that is already up answers --show-stats.
       - name: Start sccache
-        run: |
-          for _ in 1 2 3; do
-            if sccache --start-server || sccache --show-stats >/dev/null; then
-              exit 0
-            fi
-            sleep 15
-          done
-          echo "sccache did not start; the build starts it again"
+        run: scripts/ci/start_sccache.sh
 
       - name: Restore dependency installs
         run: scripts/ci/deps_cache.sh restore "ci-RelWithDebInfo" "$DFTRACER_UTILS_DEPS_PREFIX"
@@ -120,18 +110,8 @@ jobs:
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@v0.0.11
 
-      # The server checks the remote cache when it starts and the client waits
-      # 10 s for it, so a slow first answer fails the build. Start it here and
-      # retry; a server that is already up answers --show-stats.
       - name: Start sccache
-        run: |
-          for _ in 1 2 3; do
-            if sccache --start-server || sccache --show-stats >/dev/null; then
-              exit 0
-            fi
-            sleep 15
-          done
-          echo "sccache did not start; the build starts it again"
+        run: scripts/ci/start_sccache.sh
 
       - name: Restore dependency installs
         run: scripts/ci/deps_cache.sh restore "ci-RelWithDebInfo" "$DFTRACER_UTILS_DEPS_PREFIX"
@@ -198,18 +178,8 @@ jobs:
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@v0.0.11
 
-      # The server checks the remote cache when it starts and the client waits
-      # 10 s for it, so a slow first answer fails the build. Start it here and
-      # retry; a server that is already up answers --show-stats.
       - name: Start sccache
-        run: |
-          for _ in 1 2 3; do
-            if sccache --start-server || sccache --show-stats >/dev/null; then
-              exit 0
-            fi
-            sleep 15
-          done
-          echo "sccache did not start; the build starts it again"
+        run: scripts/ci/start_sccache.sh
 
       - name: Restore dependency installs
         run: scripts/ci/deps_cache.sh restore "ci-RelWithDebInfo" "$DFTRACER_UTILS_DEPS_PREFIX"
@@ -288,18 +258,8 @@ jobs:
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@v0.0.11
 
-      # The server checks the remote cache when it starts and the client waits
-      # 10 s for it, so a slow first answer fails the build. Start it here and
-      # retry; a server that is already up answers --show-stats.
       - name: Start sccache
-        run: |
-          for _ in 1 2 3; do
-            if sccache --start-server || sccache --show-stats >/dev/null; then
-              exit 0
-            fi
-            sleep 15
-          done
-          echo "sccache did not start; the build starts it again"
+        run: scripts/ci/start_sccache.sh
 
       - name: Restore dependency installs
         run: scripts/ci/deps_cache.sh restore "ci-RelWithDebInfo" "$DFTRACER_UTILS_DEPS_PREFIX"
@@ -373,18 +333,8 @@ jobs:
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@v0.0.11
 
-      # The server checks the remote cache when it starts and the client waits
-      # 10 s for it, so a slow first answer fails the build. Start it here and
-      # retry; a server that is already up answers --show-stats.
       - name: Start sccache
-        run: |
-          for _ in 1 2 3; do
-            if sccache --start-server || sccache --show-stats >/dev/null; then
-              exit 0
-            fi
-            sleep 15
-          done
-          echo "sccache did not start; the build starts it again"
+        run: scripts/ci/start_sccache.sh
 
       - name: Restore dependency installs
         run: scripts/ci/deps_cache.sh restore "ci-RelWithDebInfo" "$DFTRACER_UTILS_DEPS_PREFIX"

@@ -51,6 +51,7 @@ jobs:
       CMAKE_CXX_COMPILER_LAUNCHER: sccache
       CMAKE_ASM_COMPILER_LAUNCHER: sccache
       DFTRACER_UTILS_DEPS_PREFIX: ${{ github.workspace }}/.deps
+      JOB: ${{ matrix.suite }} ${{ inputs.coverage && 'coverage' || '' }} ${{ inputs.clang-mpi && 'clang-mpi' || '' }} ${{ inputs.mixed && 'mixed' || '' }}
       DEPS_KIND: ci-RelWithDebInfo${{ inputs.clang-mpi && matrix.suite == 'cpp' && '-clang' || '' }}
       SCCACHE_BUCKET: ${{ secrets.SCCACHE_BUCKET }}
       SCCACHE_ENDPOINT: ${{ secrets.SCCACHE_ENDPOINT }}
@@ -91,40 +92,8 @@ jobs:
           restore-keys: |
             cpmsource-lite-v1-
 
-      - name: Install dependencies (Ubuntu)
-        if: runner.os == 'Linux'
-        run: |
-          lscpu | grep 'Model name' || true
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake lcov zlib1g-dev libsqlite3-dev pkg-config ninja-build
-          # The project needs GCC 12 or later; Ubuntu 22.04 ships GCC 11.
-          if [ "$(gcc -dumpversion | cut -d. -f1)" -lt 12 ]; then
-            sudo apt-get install -y gcc-12 g++-12
-            echo "CC=gcc-12" >> "$GITHUB_ENV"
-            echo "CXX=g++-12" >> "$GITHUB_ENV"
-          fi
-
-      - name: Install Clang and MPI
-        if: ${{ inputs.clang-mpi && matrix.suite == 'cpp' }}
-        run: |
-          sudo apt-get install -y clang-18 libopenmpi-dev openmpi-bin
-          # Open MPI refuses more ranks than cores without the last one.
-          {
-            echo "CC=clang-18"
-            echo "CXX=clang++-18"
-            echo "OMPI_MCA_rmaps_base_oversubscribe=1"
-          } >> "$GITHUB_ENV"
-
-      - name: Install dependencies (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          for f in cmake zlib sqlite pkg-config ninja; do
-            if brew list --versions "$f" >/dev/null; then
-              echo "$f already installed"
-            else
-              brew install "$f"
-            fi
-          done
+      - name: Install dependencies
+        run: scripts/ci/jobs/test.sh install ${{ env.JOB }}
 
       # Route cores to a known dir (overrides apport/systemd-coredump) so a
       # crash in a test binary or a spawned server yields a gdb-able core.
@@ -145,41 +114,10 @@ jobs:
           sudo chmod 1777 /cores || true
 
       - name: Build
-        if: ${{ !inputs.coverage && matrix.suite == 'cpp' }}
-        run: |
-          cmake --preset tests -DDFTRACER_UTILS_WARNINGS_AS_ERRORS=${{ runner.os == 'Linux' && 'ON' || 'OFF' }} ${{ inputs.clang-mpi && '-DDFTRACER_UTILS_ENABLE_MPI=ON' || '' }}
-          cmake --build --preset tests
-
-      # Without them the Python tests that load a plugin skip.
-      - name: Build the test plugins
-        if: ${{ !inputs.coverage && matrix.suite == 'python' }}
-        run: |
-          cmake --preset tests
-          all=$(ninja -C build/build-tests -t targets all)
-          names=$(sed -nE 's#^((tests|examples)/plugins/[^/:]+\.so): .*#\1#p' <<<"$all")
-          [ -n "$names" ] || { echo "::error::no plugin target"; exit 1; }
-          mapfile -t targets <<<"$names"
-          ninja -C build/build-tests "${targets[@]}"
-
-      - name: Build with coverage
-        if: inputs.coverage
-        run: scripts/coverage.sh --build-only
+        run: scripts/ci/jobs/test.sh build ${{ env.JOB }}
 
       - name: Run the tests
-        env:
-          COVERAGE_SUITE: ${{ inputs.coverage && matrix.suite || '' }}
-        run: |
-          ulimit -c unlimited || true
-          scripts/ci/core_watch.sh "${{ runner.os == 'macOS' && '/cores' || '/tmp/cores' }}" /tmp/backtraces &
-          watch_pid=$!
-          trap 'kill "$watch_pid" 2>/dev/null || true' EXIT
-          if [ -n "$COVERAGE_SUITE" ]; then
-            scripts/coverage.sh --test-only
-          elif [ "${{ matrix.suite }}" = cpp ]; then
-            ctest --preset tests -j "$(getconf _NPROCESSORS_ONLN)" ${{ runner.os == 'Linux' && '-E "^naming$"' || '' }}
-          else
-            make test-py RUN_TY=1 PYTEST_ARGS="${{ inputs.mixed && '--mixed' || '' }}"
-          fi
+        run: scripts/ci/jobs/test.sh run ${{ env.JOB }}
 
       - name: List the tests near the time limit
         if: ${{ !cancelled() && inputs.coverage && matrix.suite == 'cpp' }}

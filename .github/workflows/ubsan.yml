@@ -39,18 +39,8 @@ jobs:
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@v0.0.11
 
-      # The server checks the remote cache when it starts and the client waits
-      # 10 s for it, so a slow first answer fails the build. Start it here and
-      # retry; a server that is already up answers --show-stats.
       - name: Start sccache
-        run: |
-          for _ in 1 2 3; do
-            if sccache --start-server || sccache --show-stats >/dev/null; then
-              exit 0
-            fi
-            sleep 15
-          done
-          echo "sccache did not start; the build starts it again"
+        run: scripts/ci/start_sccache.sh
 
       - name: Restore dependency installs
         run: scripts/ci/deps_cache.sh restore "ci-RelWithDebInfo" "$DFTRACER_UTILS_DEPS_PREFIX"
@@ -64,29 +54,13 @@ jobs:
             cpmsource-lite-v1-
 
       - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build zlib1g-dev libsqlite3-dev pkg-config
+        run: scripts/ci/jobs/sanitizer.sh install ubsan
 
       - name: Build the dataframe and coro tests
-        run: |
-          cmake --preset ubsan -DDFTRACER_UTILS_WARNINGS_AS_ERRORS=ON \
-            -DCMAKE_C_FLAGS=-fno-sanitize-recover=all \
-            -DCMAKE_CXX_FLAGS=-fno-sanitize-recover=all
-          all=$(ninja -C build/build-ubsan -t targets all)
-          names=$(grep -oE '^tests/(dataframe|coro)/test_[a-z0-9_]+:' <<<"$all" | tr -d ':' | sort -u)
-          [ -n "$names" ] || { echo "::error::no dataframe or coro test target"; exit 1; }
-          mapfile -t targets <<<"$names"
-          ninja -C build/build-ubsan "${targets[@]}"
+        run: scripts/ci/jobs/sanitizer.sh build ubsan
 
       - name: Run the tests
-        env:
-          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-          DFTRACER_UTILS_MEMORY_EXIT_CHECK: "1"
-        # The peak-memory bounds hold for an optimized build, not this one.
-        run: |
-          ctest --test-dir build/build-ubsan -R '^(dataframe|coro)/' \
-            -E test_op_peak_memory -j 4 --output-on-failure --timeout 900
+        run: scripts/ci/jobs/sanitizer.sh run ubsan
 
       - name: List the tests near the time limit
         if: ${{ !cancelled() }}

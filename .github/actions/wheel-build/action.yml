@@ -69,11 +69,10 @@ runs:
         mkdir -p .deps
         scripts/ci/deps_cache.sh restore wheel .deps
 
-    - name: Install build tools (macOS)
-      if: runner.os == 'macOS'
+    # On Linux GCC 12, the oldest compiler that plugins support, for the tests.
+    - name: Install build tools
       shell: bash
-      run: |
-        for f in cmake ninja; do brew list --versions "$f" >/dev/null || brew install "$f"; done
+      run: scripts/ci/jobs/wheel.sh install
 
     - name: Set up uv
       uses: astral-sh/setup-uv@v10.4.2
@@ -120,24 +119,11 @@ runs:
 
     - name: Split into the two packages
       shell: bash
-      run: |
-        python3 scripts/ci/packaging.py split wheelhouse/*.whl --native-version "$NATIVE_VERSION" --out dist
-        mkdir dist/main dist/native
-        mv dist/dftracer_utils_native-*.whl dist/native/
-        mv dist/*.whl dist/main/
-
-    - name: Install GCC 12, the oldest compiler that plugins support (Linux)
-      if: runner.os == 'Linux'
-      shell: bash
-      run: |
-        command -v g++-12 >/dev/null || { sudo apt-get update; sudo apt-get install -y gcc-12 g++-12; }
-        printf 'CC=gcc-12\nCXX=g++-12\n' >> "$GITHUB_ENV"
+      run: scripts/ci/jobs/wheel.sh split
 
     - name: Check the two wheels
       shell: bash
-      run: |
-        export DFTRACER_UTILS_WHEEL="$(echo dist/main/*.whl):$(echo dist/native/*.whl)"
-        uv run --no-project --with pytest pytest --noconftest tests/python/test_wheel_contents.py -q
+      run: scripts/ci/jobs/wheel.sh check_files
 
     - name: Name the native package that ships
       shell: bash
@@ -154,22 +140,11 @@ runs:
 
     - name: Check the pair
       shell: bash
-      run: |
-        shopt -s nullglob
-        scripts/ci/check_wheel_pair.sh "${{ inputs.python }}" dist/main/*.whl dist/native/*.whl
+      run: scripts/ci/jobs/wheel.sh check_pair ${{ inputs.python }}
 
     - name: Run the Python tests with the pair
       shell: bash
-      env:
-        DFTRACER_UTILS_SKIP_PYLINT: "1"
-        UV_HTTP_RETRIES: "6"
-      run: |
-        # The tests need the disk that the build tree holds.
-        rm -rf build/ci
-        uv pip install --python .pair/bin/python -r pyproject.toml --extra dev
-        # The type tests check the source tree, which has no version file without a build.
-        cp .pair/lib/python*/site-packages/dftracer/utils/_version.py python/dftracer/utils/
-        .pair/bin/python scripts/run_python_tests.py tests/python -q ${{ inputs.tests != 'all' && '--wheel' || '' }}
+      run: scripts/ci/jobs/wheel.sh run ${{ inputs.python }} ${{ inputs.tests }}
 
     - name: Upload the native wheel
       if: inputs.publish == 'true' && inputs.native == 'build'

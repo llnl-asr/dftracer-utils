@@ -1584,8 +1584,7 @@ dstd::Result<DataFrame> HashJoin::probe_rows(
     }
     std::uint8_t* matched = left_matched.data();
     if (auto kept = keep_keys(left, key_idx, at); !kept) return kept.error();
-    dstd::Vector<Series>& left_keys = at.kept.keys.columns;
-    if (auto met = meet_keys(left_keys); !met) return met.error();
+    const dstd::Vector<Series>& left_keys = at.kept.keys.columns;
     for (std::size_t p = 0; p < key_idx.size(); ++p) {
         const Series& lc = left_keys[p];
         const Series& rc = index_.keys[p];
@@ -2252,8 +2251,9 @@ dstd::Result<void> HashJoin::add_members(dstd::Span<const KeyView> views,
 
 dstd::Result<void> HashJoin::keep_keys(const DataFrame& left,
                                        dstd::Span<const std::int64_t> key_idx,
-                                       ProbePlace& at) const {
-    if (!at.kept.keys.columns.empty()) return dstd::Result<void>{};
+                                       ProbePlace& at) {
+    // Another chunk may have changed the index.
+    if (!at.kept.keys.columns.empty()) return meet_keys(at.kept.keys.columns);
     memory::Reservation room;
     if (asks_room(promise_)) {
         std::size_t need = 0;
@@ -2271,6 +2271,14 @@ dstd::Result<void> HashJoin::keep_keys(const DataFrame& left,
                            flat(left.columns[static_cast<std::size_t>(k)]));
         keys.names.push_back(left.names[static_cast<std::size_t>(k)]);
         keys.columns.push_back(std::move(key));
+    }
+    DFTRACER_UTILS_TRY_VOID(meet_keys(keys.columns));
+    if (promise_) {
+        spill::BufferExtents seen;
+        for (const std::int64_t k : key_idx)
+            spill::new_buffer_bytes(
+                {&left.columns[static_cast<std::size_t>(k)], 1}, seen);
+        at.kept.key_bytes = spill::new_buffer_bytes(keys.columns, seen);
     }
     at.kept.keys = std::move(keys);
     return dstd::Result<void>{};
@@ -2534,8 +2542,7 @@ dstd::Result<DataFrame> HashJoin::probe_values(
     // A probe with no bound asks for all of its rows at once.
     const dstd::StringView asks = bounded ? "" : "join";
     if (auto kept = keep_keys(left, key_idx, at); !kept) return kept.error();
-    dstd::Vector<Series>& left_keys = at.kept.keys.columns;
-    if (auto met = meet_keys(left_keys); !met) return met.error();
+    const dstd::Vector<Series>& left_keys = at.kept.keys.columns;
     bool typed = index_.is_typed;
     for (std::size_t p = 0; p < key_idx.size(); ++p) {
         const Series& lc = left_keys[p];

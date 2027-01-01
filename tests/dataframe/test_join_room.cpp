@@ -3,6 +3,7 @@
 // and what it does when it is refused.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <capture_log.h>
 #include <dataframe/builders_types.h>
 #include <dataframe/disk_room.h>
 #include <dataframe/frame_parts_cursor.h>
@@ -182,6 +183,14 @@ dstd::Vector<dstd::String> unmatched(HashJoin& join, const DataFrame& left) {
 std::size_t promised() { return memory::detail::admitted_reservations(); }
 // That and the data, in whole MiB.
 std::size_t reserved() { return memory::root_pool().reserved(); }
+
+// What the queries hold.
+std::size_t query_bytes() {
+    std::size_t out = 0;
+    for (const memory::detail::PoolStats& p : memory::detail::pool_stats())
+        if (p.path == "root/query/plan") out += p.reserved;
+    return out;
+}
 
 // The most that `read` gives at a request for heap memory.
 class Most {
@@ -612,11 +621,20 @@ TEST_CASE("first rows that do not fit end a join from disk with an error") {
              {JoinHow::Lookup, JoinHow::Semi, JoinHow::Anti}) {
             CAPTURE(is_json);
             CAPTURE(static_cast<int>(how));
-            // They are over the budget, and go on with a warning.
+            // They are over the budget, and go on with one warning.
             const Counts before;
-            const auto rows =
-                ok(all_of(*on_disk(in.left, in.right, how, BUDGET)));
+            dstd::Vector<DataFrame> rows;
+            const dstd::String log = dftu_utils_test::capture_log({}, [&] {
+                const memory::PoolHandle query = memory::root_pool().child(
+                    "query", memory::PoolKind::Results);
+                const memory::detail::Scope scope(*query);
+                rows = ok(all_of(*on_disk(in.left, in.right, how, BUDGET)));
+            });
+            CAPTURE(log);
             CHECK(has_rows(rows, joined_rows(in.left, in.right, how)));
+            const dstd::StringView warning = "past the memory budget";
+            CHECK(log.find(warning) != dstd::String::npos);
+            CHECK(log.find(warning) == log.rfind(warning));
             CHECK(before.since().splits == 0);
             const std::uint64_t reads = before.since().blocks;
             CHECK(reads > 16);
@@ -624,6 +642,8 @@ TEST_CASE("first rows that do not fit end a join from disk with an error") {
             const auto join = on_disk(in.left, in.right, how, BUDGET);
             const auto got = [&] {
                 const cap_wait::CapRoom cap(ROWS * WIDTH / 2);
+                // For the small blocks that cannot be refused.
+                memory::detail::set_fallible_reserve_max(cap_wait::MIB);
                 return all_of(*join);
             }();
             REQUIRE_FALSE(got);
@@ -1067,6 +1087,29 @@ TEST_CASE("left marks that are refused room go to disk and lose no row") {
         }
         join.reset();
         CHECK(is_empty(folder));
+    }
+}
+
+TEST_CASE(
+    "the list of the last probe goes before the left rows with no match") {
+    constexpr std::int64_t ROWS = 1 << 14;
+    const auto keys = one_hash_keys();
+    const DataFrame right =
+        in_turns(dstd::Span<const std::int64_t>(keys).first(9), 4000, "r");
+    const DataFrame left = few_met(keys, 9, ROWS, 61, ROWS / 2);
+    for (const JoinHow how : {JoinHow::Left, JoinHow::Outer}) {
+        CAPTURE(static_cast<int>(how));
+        const memory::PoolHandle pool =
+            memory::root_pool().child("query", memory::PoolKind::Results);
+        const memory::detail::Scope scope(*pool);
+        const auto join = on_disk(left, right, how, 1 << 16);
+        std::int64_t unmatched = 0;
+        each_part(*join, [&](const DataFrame& part) {
+            unmatched += part.columns.back().null_count();
+            const Holder::Room held = join->held();
+            CHECK(pool->reserved() == held.resident + held.work);
+        });
+        CHECK(unmatched > 0);
     }
 }
 
@@ -1610,6 +1653,37 @@ LazyFrame within(const DataFrame& left, const DataFrame& right,
 
 }  // namespace
 
+TEST_CASE("the keys that a probe keeps for its next piece are counted") {
+    // Integers beside real right keys are read as reals, which takes a copy.
+    constexpr std::int64_t LEFTS = 1 << 16;
+    constexpr std::int64_t MATCHES = 32;
+    // With no match in the first rows the next probe takes many at once.
+    constexpr std::int64_t FIRST = 64;
+    dstd::Vector<std::int64_t> lefts(static_cast<std::size_t>(LEFTS), 1);
+    std::fill_n(lefts.begin(), FIRST, 2);
+    const DataFrame right = numbered(
+        i64s(dstd::Vector<std::int64_t>(static_cast<std::size_t>(MATCHES), 1))
+            .cast(TypeId::Float64),
+        "r");
+    const auto most_held = [&](const Series& key) {
+        std::size_t most = 0;
+        std::int64_t rows = 0;
+        ok(dftu_utils_test::run_here(
+            stream_rows(scan_of(numbered(key, "l"))
+                            .memory_budget(std::uint64_t{1} << 23)
+                            .join(scan_of(right), {"k"}),
+                        LEFTS, [&](const DataFrame& part) {
+                            rows += part.num_rows();
+                            most = std::max(most, query_bytes());
+                        })));
+        CHECK(rows == (LEFTS - FIRST) * MATCHES);
+        return most;
+    };
+    const Series key = i64s(lefts);
+    const std::size_t as_is = most_held(key.cast(TypeId::Float64));
+    CHECK(most_held(key) >= as_is + LEFTS / 4 * sizeof(double));
+}
+
 TEST_CASE("an as-of or interval join that is refused room loses no row") {
     const dftu_utils_test::SpillDir folder;
     Timed timed;
@@ -1770,14 +1844,6 @@ struct ProcessBudget {
     ProcessBudget(const ProcessBudget&) = delete;
     ProcessBudget& operator=(const ProcessBudget&) = delete;
 };
-
-// What the queries hold.
-std::size_t query_bytes() {
-    std::size_t out = 0;
-    for (const memory::detail::PoolStats& p : memory::detail::pool_stats())
-        if (p.path == "root/query/plan") out += p.reserved;
-    return out;
-}
 
 // Asks for `more` than the process budget has left, as another query does.
 memory::Status ask_past_budget(std::size_t more) {

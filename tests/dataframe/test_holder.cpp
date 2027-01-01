@@ -832,13 +832,15 @@ struct Kept final : Offer {
         if (is_broken)
             return common::make_error(common::ErrorCode::InvalidArgument,
                                       "broken");
-        data = 0;
+        if (!is_stuck) data = 0;
         return {};
     }
 
     std::uint64_t data = 0;
     int spills = 0;
     bool is_broken = false;
+    // A spill frees nothing.
+    bool is_stuck = false;
 };
 
 using Price = dstd::Result<dstd::Optional<StepLoop::Ask>>;
@@ -917,4 +919,23 @@ TEST_CASE("a loop answers the request of another holder one time") {
     CHECK_FALSE(loop.has_request());
     REQUIRE(loop.answer_request());
     CHECK(kept.spills == 1);
+}
+
+TEST_CASE("a request that no spill can answer ends in an error with a name") {
+    Query query(64 * MIB, 0, 64 * MIB);
+    Kept kept;
+    kept.is_stuck = true;
+    StepLoop loop("op", 64 * MIB, kept, false, on_disk);
+    kept.data = 40 * MIB;
+    loop.hold();
+    dstd::Optional<dstd::Error> error;
+    for (int i = 0; i < 10 && !error; ++i) {
+        Holder other("other", 64 * MIB, on_disk);
+        static_cast<void>(other.ask(32 * MIB, 32 * MIB));
+        const auto got = loop.answer_request();
+        if (!got) error = got.error();
+    }
+    REQUIRE(error);
+    CHECK(dstd::StringView(error->c_str()) ==
+          "op: no memory for 0 bytes to answer another query");
 }

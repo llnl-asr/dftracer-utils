@@ -124,7 +124,9 @@ coro::CoroTask<dstd::Result<void>> StepLoop::run(
 
 dstd::Result<void> StepLoop::answer_request() {
     if (!has_request()) return {};
-    const auto wrote = ask_once({}, true);
+    Ask none;
+    none.what = "answer another query";
+    const auto wrote = ask_once(none, true);
     if (!wrote) return wrote.error();
     return {};
 }

@@ -452,7 +452,8 @@ Holder::Room GraceJoin::held() const noexcept {
         for (const NestRun& run : cur_->runs)
             if (run.rows) resident += run.rows->resident_bytes();
         if (cur_->run.rows) resident += cur_->run.rows->resident_bytes();
-        resident += cur_->marks.resident_bytes() + cur_->matched.capacity();
+        resident += cur_->marks.resident_bytes() + cur_->matched.capacity() +
+                    cur_->place.kept.key_bytes;
     }
     return {resident, waiting_bytes(), work_};
 }
@@ -1593,12 +1594,12 @@ dstd::Result<void> GraceJoin::LeftMarks::write_page() {
 }
 
 dstd::Result<void> GraceJoin::LeftMarks::read_page() {
-    const std::uint64_t n = held_bytes();
-    if (last_->size() == 0) return bits_.try_assign(n, 0);
-    coro::BlockingRegion blocking;
+    // The last page is short, and bits_ keeps the size of a whole one.
     const auto page = static_cast<std::uint64_t>(page_rows_ / 8);
+    if (last_->size() == 0) return bits_.try_assign(page, 0);
+    coro::BlockingRegion blocking;
     return last_->read(static_cast<std::uint64_t>(page_) * page, bits_.data(),
-                       n);
+                       held_bytes());
 }
 
 dstd::Result<void> GraceJoin::LeftMarks::turn_to(std::int64_t row) {
@@ -1749,8 +1750,10 @@ coro::CoroTask<FrameResult> GraceJoin::probe_left(std::int64_t max_rows) {
         }
     }
     const std::int64_t from = c.place.left;
+    const std::uint64_t key_bytes = c.place.kept.key_bytes;
     auto probed = c.join->probe_some(*c.piece, c.place, c.share, c.matched);
     if (!probed) co_return probed.error();
+    if (c.place.kept.key_bytes != key_bytes) loop_.hold();
     DataFrame out = std::move(*probed);
     const std::int64_t k = std::max<std::int64_t>(c.place.left - from, 1);
     if (c.place.left >= c.piece->num_rows()) {
@@ -1810,6 +1813,7 @@ coro::CoroTask<dstd::Result<void>> GraceJoin::start_deferred() {
     cur_->last_pass = true;
     cur_->marks.stop_writing();
     cur_->matched.release();
+    loop_.hold();
     co_return dstd::Result<void>{};
 }
 

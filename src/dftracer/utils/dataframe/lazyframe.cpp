@@ -3119,6 +3119,7 @@ class JoinCursor : public EndingCursor, private Offer {
         cross_right_.reset();
         block_.reset();
         part_.reset();
+        place_ = {};
         feed_ = MorselFeed();
         flush_ = ResultChunks();
         templates_ = dstd::Vector<Series>();
@@ -3144,7 +3145,7 @@ class JoinCursor : public EndingCursor, private Offer {
     // The rows that the cursor has in hand, and all that a join on disk holds.
     Holder::Room held() const noexcept override {
         Holder::Room all = grace_ ? grace_->held() : Holder::Room{};
-        all.resident += right_bytes_ + left_bytes_;
+        all.resident += right_bytes_ + left_bytes_ + place_.kept.key_bytes;
         if (is_right_on_offer_) all.spillable += right_bytes_;
         if (cross_right_) {
             all.resident += cross_right_->resident_bytes();
@@ -4087,7 +4088,7 @@ class JoinCursor : public EndingCursor, private Offer {
         return out;
     }
 
-    // What the rest holds counts against its promise, so it goes last.
+    // Declared first, so it goes after all that counts against it.
     StepLoop loop_;
     dstd::UniquePtr<Cursor> in_;
     dstd::Vector<dstd::String> sch_;

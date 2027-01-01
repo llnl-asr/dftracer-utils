@@ -89,6 +89,9 @@ struct ProbePlace {
     struct Kept {
         std::int64_t gave = 0;
         DataFrame keys;
+        /// Those of `keys` that the left rows do not hold, for a join that
+        /// counts against a promise: the owner of the place counts them.
+        std::uint64_t key_bytes = 0;
         dstd::Optional<std::size_t> mean;
         dstd::Optional<std::size_t> widest;
     } kept;
@@ -405,10 +408,11 @@ class HashJoin {
                                          dstd::Span<std::uint8_t> left_matched);
     const RowSpread& right_spread(
         dstd::Span<const dstd::SharedString> left_names);
-    /// The left key columns FLAT, read once a chunk.
+    /// The left key columns FLAT, read once a chunk, in the types of
+    /// @ref meet_keys.
     dstd::Result<void> keep_keys(const DataFrame& left,
                                  dstd::Span<const std::int64_t> key_idx,
-                                 ProbePlace& at) const;
+                                 ProbePlace& at);
     /// Gives each left key the type of its right key: two integers match by
     /// their exact value, an integer and a float as doubles, JSON and text as
     /// plain text. A lookup and a nest leave numbers of two types to the value

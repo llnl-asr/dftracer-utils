@@ -352,7 +352,7 @@ class GraceJoin final : public Offer {
     bool nulls_equal_ = false;
     std::uint64_t right_bytes_ = 0;
     std::uint64_t budget_;
-    // All that is held asks here, so it goes last.
+    // Declared first, so it goes after all that counts against it.
     dstd::Optional<StepLoop> own_loop_;
     StepLoop& loop_;
     std::uint64_t in_hand_ = 0;

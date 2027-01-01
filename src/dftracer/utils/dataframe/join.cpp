@@ -134,8 +134,6 @@ dstd::SharedString shared_name(dstd::StringView name) {
     return dstd::SharedString{name};
 }
 
-bool is_word(TypeId t) { return t == TypeId::Int64 || t == TypeId::Uint64; }
-
 // How the index reads a right key for left keys of type `left`. The value keys
 // of a lookup and a nest meet two types of numbers.
 KeyForm form_beside(const DataType& left, const Series& right, JoinHow how) {
@@ -144,7 +142,7 @@ KeyForm form_beside(const DataType& left, const Series& right, JoinHow how) {
         return right.is_json() && !left.is_json() ? KeyForm::Text
                                                   : KeyForm::Own;
     const bool are_numbers = left.id == TypeId::Float64 &&
-                             is_word(right.type()) && !left.is_untyped() &&
+                             is_wide_int(right.type()) && !left.is_untyped() &&
                              !right.data_type().is_untyped();
     return are_numbers && !by_value(how) ? KeyForm::Double : KeyForm::Own;
 }
@@ -404,6 +402,24 @@ struct RowSizer {
         for (const Other& o : others)
             total += cell_bytes(*o.column, r).value_or(o.null_bytes);
         return total;
+    }
+    // Each of the rows from `first` on.
+    void list(std::int64_t first, dstd::Span<std::size_t> out) const {
+        const bool is_plain = lists.empty() && others.empty() &&
+                              std::ranges::all_of(text, [](const KeyView& k) {
+                                  return k.kind == KeyView::Str32;
+                              });
+        if (!is_plain) {
+            for (std::size_t i = 0; i < out.size(); ++i)
+                out[i] = at(first + static_cast<std::int64_t>(i));
+            return;
+        }
+        std::ranges::fill(out, fixed);
+        for (const KeyView& k : text) {
+            const std::int32_t* const off = k.off32 + first;
+            for (std::size_t i = 0; i < out.size(); ++i)
+                out[i] += static_cast<std::size_t>(off[i + 1] - off[i]);
+        }
     }
     // The rows [first, last), or nothing when that takes a look at each one.
     dstd::Optional<std::size_t> run_bytes(std::int64_t first,
@@ -893,8 +909,7 @@ RowBytes::RowBytes(dstd::Span<const Series> columns, std::int64_t rows,
     if (!sizer.varies()) return;
     size_rows_ = [sizer = std::move(sizer)](std::int64_t first,
                                             dstd::Span<std::size_t> out) {
-        for (std::size_t i = 0; i < out.size(); ++i)
-            out[i] = sizer.at(first + static_cast<std::int64_t>(i));
+        sizer.list(first, out);
     };
 }
 
@@ -957,13 +972,15 @@ std::size_t join_build_peak(dstd::Span<const DataFrame> parts,
                             dstd::Span<const Field> left_fields,
                             dstd::Span<const dstd::String> left_on,
                             dstd::Span<const dstd::String> right_on,
-                            JoinHow how, bool nulls_equal, JoinIndex& index) {
+                            JoinHow how, bool nulls_equal, JoinIndex& index,
+                            bool frees_columns) {
     using dstd::bits::add_sat;
     using dstd::bits::mul_sat;
     std::size_t rows = 0;
     std::size_t copies = 0;
     std::size_t views = 0;
-    std::size_t merge = 0;
+    dstd::Vector<std::size_t> merges(
+        parts.size() > 1 ? parts[0].columns.size() : 0, 0);
     bool has_value_index = false;
     bool has_typed_overlap = false;
     std::size_t value_keys = 0;
@@ -979,8 +996,10 @@ std::size_t join_build_peak(dstd::Span<const DataFrame> parts,
         const auto n = static_cast<std::size_t>(part.num_rows());
         rows = add_sat(rows, n);
         if (parts.size() > 1) {
+            merges.resize(std::max(merges.size(), part.columns.size()), 0);
             for (std::size_t i = 0; i < part.columns.size(); ++i) {
                 const Series& c = part.columns[i];
+                std::size_t& merge = merges[i];
                 if (is_string_column(*c.handle()) &&
                     c.encoding() != Encoding::Dictionary &&
                     fits_view(*c.handle()))
@@ -1058,6 +1077,10 @@ std::size_t join_build_peak(dstd::Span<const DataFrame> parts,
         peak = add_sat(
             add_sat(peak, second_keys),
             add_sat(build_row_bytes(rows, how, {}), index_bytes({}, rows)));
+    std::size_t merge = 0;
+    for (const std::size_t column : merges)
+        merge =
+            frees_columns ? std::max(merge, column) : add_sat(merge, column);
     // Text views keep the buffers. Fixed-width copies replace their inputs.
     return add_sat(add_sat(column_bytes, views),
                    std::max(merge, add_sat(copies, peak)));
@@ -1070,13 +1093,10 @@ dstd::Result<void> check_join_key(TypeId type) {
         type_name(type));
 }
 
-dstd::Result<HashJoin> HashJoin::make(DataFrame right,
-                                      dstd::Vector<dstd::String> left_on,
-                                      dstd::Vector<dstd::String> right_on,
-                                      JoinHow how, dstd::String suffix,
-                                      bool nulls_equal,
-                                      dstd::Optional<JoinIndex> index,
-                                      const memory::Reservation* promise) {
+dstd::Result<HashJoin> HashJoin::make_unindexed(
+    DataFrame right, dstd::Vector<dstd::String> left_on,
+    dstd::Vector<dstd::String> right_on, JoinHow how, dstd::String suffix,
+    bool nulls_equal, const memory::Reservation* promise) {
     if (!valid_join_how(how))
         return invalid_argument<"join: unknown join kind {}">(
             static_cast<int>(how));
@@ -1105,8 +1125,33 @@ dstd::Result<HashJoin> HashJoin::make(DataFrame right,
         DFTRACER_UTILS_TRY_VOID(
             check_join_key(right.columns[static_cast<std::size_t>(ri)].type()));
     }
-    HashJoin out(std::move(right), std::move(left_on), std::move(right_on), how,
-                 std::move(suffix), nulls_equal, promise);
+    return HashJoin(std::move(right), std::move(left_on), std::move(right_on),
+                    how, std::move(suffix), nulls_equal, promise);
+}
+
+dstd::Result<HashJoin> HashJoin::make_unprobed(
+    DataFrame right, dstd::Vector<dstd::String> left_on,
+    dstd::Vector<dstd::String> right_on, JoinHow how, dstd::String suffix,
+    bool nulls_equal, const memory::Reservation* promise) {
+    DFTRACER_UTILS_TRY(HashJoin out,
+                       make_unindexed(std::move(right), std::move(left_on),
+                                      std::move(right_on), how,
+                                      std::move(suffix), nulls_equal, promise));
+    DFTRACER_UTILS_TRY_VOID(named("join", out.make_marks()));
+    return out;
+}
+
+dstd::Result<HashJoin> HashJoin::make(DataFrame right,
+                                      dstd::Vector<dstd::String> left_on,
+                                      dstd::Vector<dstd::String> right_on,
+                                      JoinHow how, dstd::String suffix,
+                                      bool nulls_equal,
+                                      dstd::Optional<JoinIndex> index,
+                                      const memory::Reservation* promise) {
+    DFTRACER_UTILS_TRY(HashJoin out,
+                       make_unindexed(std::move(right), std::move(left_on),
+                                      std::move(right_on), how,
+                                      std::move(suffix), nulls_equal, promise));
     if (!index)
         index = choose_index({&out.right_, 1}, out.right_on_, nulls_equal,
                              static_cast<std::size_t>(out.right_.num_rows()));
@@ -1175,6 +1220,15 @@ dstd::Result<void> HashJoin::make_keys(std::size_t more,
     return {};
 }
 
+dstd::Result<void> HashJoin::make_marks() {
+    if (!keeps_unmatched_right(how_) || right_matched_.size() != 0) return {};
+    const auto rows = static_cast<std::size_t>(right_.num_rows());
+    DFTRACER_UTILS_TRY(right_matched_,
+                       Scratch<std::atomic<std::uint8_t>>::try_make(rows));
+    std::uninitialized_value_construct_n(right_matched_.data(), rows);
+    return {};
+}
+
 dstd::Result<void> HashJoin::build_index(JoinIndex index) {
     const std::int64_t n = right_.num_rows();
     const auto rows = static_cast<std::size_t>(n);
@@ -1185,11 +1239,7 @@ dstd::Result<void> HashJoin::build_index(JoinIndex index) {
     index_.first = FirstRows{};
     index_.direct.release();
 
-    if (keeps_unmatched_right(how_) && right_matched_.size() == 0) {
-        DFTRACER_UTILS_TRY(right_matched_,
-                           Scratch<std::atomic<std::uint8_t>>::try_make(rows));
-        std::uninitialized_value_construct_n(right_matched_.data(), rows);
-    }
+    DFTRACER_UTILS_TRY_VOID(make_marks());
     index_.is_typed = how_ == JoinHow::Cross;
     if (index_.is_typed) return {};
 
@@ -2317,7 +2367,7 @@ dstd::Result<void> HashJoin::meet_keys(dstd::Span<Series> left_keys) {
             index_.forms.resize(left_keys.size());
             spare_ = {};
             own_ = {};
-        } else if (is_word(lc.type()) && is_word(rc.type())) {
+        } else if (is_wide_int(lc.type()) && is_wide_int(rc.type())) {
             if (absent_.empty()) absent_.resize(left_keys.size());
             if (!absent_[p]) {
                 DFTRACER_UTILS_TRY(const Series right, flat(rc));
@@ -2325,7 +2375,7 @@ dstd::Result<void> HashJoin::meet_keys(dstd::Span<Series> left_keys) {
             }
             DFTRACER_UTILS_TRY_VOID(ask(words()));
             DFTRACER_UTILS_TRY(lc, as_other_int(lc, rc.type(), *absent_[p]));
-        } else if (is_word(lc.type()) && rc.type() == TypeId::Float64) {
+        } else if (is_wide_int(lc.type()) && rc.type() == TypeId::Float64) {
             DFTRACER_UTILS_TRY_VOID(ask(words()));
             DFTRACER_UTILS_TRY(
                 lc, try_series([&] { return lc.cast(TypeId::Float64); }));

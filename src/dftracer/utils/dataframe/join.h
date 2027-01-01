@@ -143,6 +143,8 @@ class RowBytes {
     /// All the columns but the one at `left_out`, if any.
     RowBytes(dstd::Span<const Series> columns, std::int64_t rows,
              dstd::Optional<std::size_t> left_out = {});
+    /// Whether all rows have one size.
+    bool is_fixed() const noexcept { return !size_rows_; }
     std::size_t operator[](std::int64_t row) {
         if (!size_rows_) return fixed_;
         const auto sized = static_cast<std::int64_t>(window_.size());
@@ -206,13 +208,15 @@ struct JoinIndex {
 };
 
 /// What a join of `parts` holds at most before its first probe ends: the right
-/// rows, their index, and a second one when a declared left key needs it.
+/// rows, their index, and a second one when a declared left key needs it. With
+/// `frees_columns` the parts lose each column once it is joined.
 std::size_t join_build_peak(dstd::Span<const DataFrame> parts,
                             std::size_t column_bytes,
                             dstd::Span<const Field> left_fields,
                             dstd::Span<const dstd::String> left_on,
                             dstd::Span<const dstd::String> right_on,
-                            JoinHow how, bool nulls_equal, JoinIndex& index);
+                            JoinHow how, bool nulls_equal, JoinIndex& index,
+                            bool frees_columns = false);
 
 /// The build side of a hash join, probed by one or more left chunks. The
 /// right frame is hashed once on `right_on`; each probe() joins one left chunk
@@ -237,6 +241,13 @@ class HashJoin {
         dstd::Vector<dstd::String> right_on, JoinHow how, dstd::String suffix,
         bool nulls_equal = false, dstd::Optional<JoinIndex> index = {},
         const memory::Reservation* promise = nullptr);
+
+    /// As @ref make for right rows that no left row can match, so without an
+    /// index: call nothing but the flush.
+    static dstd::Result<HashJoin> make_unprobed(
+        DataFrame right, dstd::Vector<dstd::String> left_on,
+        dstd::Vector<dstd::String> right_on, JoinHow how, dstd::String suffix,
+        bool nulls_equal, const memory::Reservation* promise);
 
     /// join_out_names over this build side's column names.
     dstd::Result<dstd::Vector<dstd::String>> out_names(
@@ -303,6 +314,13 @@ class HashJoin {
              dstd::Vector<dstd::String> right_on, JoinHow how,
              dstd::String suffix, bool nulls_equal,
              const memory::Reservation* promise);
+    /// The checks of @ref make.
+    static dstd::Result<HashJoin> make_unindexed(
+        DataFrame right, dstd::Vector<dstd::String> left_on,
+        dstd::Vector<dstd::String> right_on, JoinHow how, dstd::String suffix,
+        bool nulls_equal, const memory::Reservation* promise);
+    /// Marks no right row as matched.
+    dstd::Result<void> make_marks();
     /// @ref probe_some and @ref flush_some without the name in an error.
     dstd::Result<DataFrame> probe_rows(const DataFrame& left, ProbePlace& at,
                                        std::uint64_t bytes,

@@ -3,16 +3,19 @@
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/grace_join.h>
 #include <dftracer/utils/dataframe/internal/budget_share.h>
+#include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/holder.h>
 #include <dftracer/utils/dataframe/internal/key_view.h>
 #include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/radix_dedup.h>
+#include <dftracer/utils/dataframe/internal/step_loop.h>
 #include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/lazy/common.h>
 #include <dftracer/utils/dataframe/lazy/hash_arena.h>
 #include <dftracer/utils/dataframe/query/vectorize.h>
 #include <dftracer/utils/dstd/big_endian.h>
+#include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/hash/partition.h>
 #include <dftracer/utils/dstd/hash/xxh3.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -35,6 +38,9 @@ namespace dftracer::utils::dataframe {
 #if DFTRACER_UTILS_TEST_PROBES
 std::atomic<std::uint64_t> g_grace_rows_read{0};
 std::atomic<std::uint64_t> g_grace_disk_part_count{0};
+std::atomic<std::uint64_t> g_grace_split_count{0};
+std::atomic<std::uint64_t> g_grace_index_count{0};
+std::atomic<std::int64_t> g_grace_refused_ask{0};
 #endif
 
 namespace {
@@ -52,6 +58,11 @@ constexpr std::size_t NEST_BUCKETS = 1024;
 // of wide rows is read again for each group while there are few.
 constexpr std::uint64_t ROW_COST_BYTES = 64;
 constexpr std::uint32_t MOST_REREADS = 20;
+// The columns of a morsel read from disk, and the stored bytes they came from.
+constexpr std::uint64_t READ_COPIES = 2;
+// The work that an error names.
+constexpr dstd::StringView SPLIT_ROWS = "split its rows";
+constexpr dstd::StringView READ_ROWS = "read its rows from disk";
 
 std::atomic<std::uint64_t> g_blocks{0};
 
@@ -161,6 +172,7 @@ class RowKeys {
         : columns_(std::move(columns)), nulls_match_(nulls_match) {
         for (const Series& c : columns_) {
             const TypeId t = c.type();
+            types_.push_back(t);
             const bool is_float = t == TypeId::Float16 ||
                                   t == TypeId::Float32 || t == TypeId::Float64;
             views_.push_back(is_orderable_type(t) && !is_float
@@ -179,14 +191,14 @@ class RowKeys {
         DFTRACER_UTILS_TRY(const bool has_key, put(r, true));
         return has_key ? &text_ : nullptr;
     }
-    // Puts each of the `n` rows in the part that `part_of(hash)` gives.
-    template <class PartOf>
-    dstd::Result<PartRows> split(std::int64_t n, std::size_t parts,
-                                 PartOf&& part_of) {
+    // Puts each of the `n` rows in the part that `part_of(row, hash)` gives.
+    template <class Row = std::int64_t, class PartOf>
+    dstd::Result<PartRowsOf<Row>> split(std::int64_t n, std::size_t parts,
+                                        PartOf&& part_of) {
         TaskRefusals refused;
-        auto out = rows_by_part(n, parts, [&](std::int64_t r) {
+        auto out = rows_by_part<Row>(n, parts, [&](std::int64_t r) {
             const auto key = hash(r);
-            if (key.has_value()) return part_of(*key);
+            if (key.has_value()) return part_of(r, *key);
             refused.keep(key.error());
             return PartRows::NONE;
         });
@@ -200,19 +212,19 @@ class RowKeys {
     dstd::Result<bool> put(std::int64_t r, bool whole) {
         text_.clear();
         for (std::size_t c = 0; c < columns_.size(); ++c) {
-            const TypeId t = columns_[c].type();
+            const TypeId t = types_[c];
+            const auto& view = views_[c];
+            const bool is_null =
+                view ? view->is_null(r) : columns_[c].is_null(r);
             const bool is_text =
-                (t == TypeId::String || t == TypeId::LargeString) &&
-                !columns_[c].is_null(r);
+                (t == TypeId::String || t == TypeId::LargeString) && !is_null;
             if (is_text && !whole) {
-                DFTRACER_UTILS_TRY_VOID(
-                    append_text_key(text_, columns_[c].string_at(r)));
+                DFTRACER_UTILS_TRY_VOID(append_text_key(text_, view->bytes(r)));
                 continue;
             }
             // An integer meets a float as a double, so all integers of one
             // double go to one part, also those in a text.
-            if (!whole && !columns_[c].is_null(r) &&
-                (t == TypeId::Int64 || t == TypeId::Uint64)) {
+            if (!whole && !is_null && is_wide_int(t)) {
                 DFTRACER_UTILS_TRY_VOID(
                     dataframe::query::reserve_key_part(text_, 0));
                 duql::append_double_key(
@@ -231,14 +243,13 @@ class RowKeys {
                                        text_, columns_[c], r));
                 if (has_key) continue;
             }
-            if (nulls_match_ && columns_[c].is_null(r)) {
+            if (nulls_match_ && is_null) {
                 DFTRACER_UTILS_TRY_VOID(
                     dataframe::query::reserve_key_part(text_, 0));
                 text_ += "null:";
                 continue;
             }
-            const auto& view = views_[c];
-            if (!view || view->is_null(r)) return false;
+            if (!view || is_null) return false;
             const bool fixed = view->kind == KeyView::Fixed;
             const dstd::StringView cell =
                 fixed ? dstd::StringView(
@@ -263,6 +274,7 @@ class RowKeys {
     }
 
     dstd::Vector<Series> columns_;
+    dstd::Vector<TypeId> types_;
     bool nulls_match_;
     dstd::Vector<dstd::Optional<KeyView>> views_;
     dstd::String text_;
@@ -314,27 +326,38 @@ dstd::Result<DataFrame> join_rows(dstd::Vector<DataFrame>& parts) {
     return out;
 }
 
-// Reads the rows of `opened`, calls `body(frame)` on each morsel named
-// `names`, and stops at the first error `body` gives.
-template <class Body>
-coro::CoroTask<dstd::Result<void>> for_each_morsel(
-    dstd::Result<dstd::UniquePtr<Cursor>> opened,
-    dstd::Span<const dstd::SharedString> names, std::int64_t max_rows,
-    Body body) {
-    if (!opened) co_return opened.error();
-    auto reader = std::move(*opened);
-    for (;;) {
-        auto task = reader->next(max_rows);
-        auto m = co_await std::move(task).or_fail();
-        if (!m) break;
-#if DFTRACER_UTILS_TEST_PROBES
-        g_grace_rows_read.fetch_add(static_cast<std::uint64_t>(m->rows),
-                                    std::memory_order_relaxed);
-#endif
-        auto each = body(morsel_rows(names, std::move(*m)));
-        if (!each) co_return each.error();
+std::uint64_t bytes_of(dstd::Span<const DataFrame> frames) {
+    std::uint64_t bytes = 0;
+    for (const DataFrame& f : frames) bytes += spill::columns_bytes(f.columns);
+    return bytes;
+}
+
+// `rows` rows of `frames` from row `at` on, shared.
+dstd::Result<dstd::Vector<DataFrame>> rows_from(
+    dstd::Span<const DataFrame> frames, std::int64_t at, std::int64_t rows) {
+    dstd::Vector<DataFrame> out;
+    for (const DataFrame& f : frames) {
+        const std::int64_t n = f.num_rows();
+        if (at < n && rows > 0) {
+            const std::int64_t some = std::min(rows, n - at);
+            DFTRACER_UTILS_TRY(DataFrame part, try_slice("join", f, at, some));
+            out.push_back(std::move(part));
+            rows -= some;
+        }
+        at = std::max<std::int64_t>(at - n, 0);
     }
-    co_return dstd::Result<void>{};
+    return out;
+}
+
+void count_read_rows([[maybe_unused]] std::int64_t rows) {
+#if DFTRACER_UTILS_TEST_PROBES
+    g_grace_rows_read.fetch_add(static_cast<std::uint64_t>(rows),
+                                std::memory_order_relaxed);
+#endif
+}
+
+bool is_no_memory(const dstd::Error& error) {
+    return error.is(dstd::Condition::OutOfMemory);
 }
 
 }  // namespace
@@ -368,9 +391,9 @@ GraceJoin::GraceJoin(dstd::Vector<dstd::String> left_names,
       right_key_(std::move(right_key)),
       how_(how),
       suffix_(std::move(suffix)),
-      budget_(budget),
       nulls_equal_(nulls_equal),
-      right_bytes_(right_bytes) {}
+      right_bytes_(right_bytes),
+      loop_("join", std::max<std::uint64_t>(budget, 1), *this, true) {}
 
 dstd::Result<dstd::UniquePtr<GraceJoin>> GraceJoin::make(
     dstd::Vector<dstd::String> left_names,
@@ -397,12 +420,96 @@ dstd::Result<dstd::UniquePtr<GraceJoin>> GraceJoin::make(
         right_bytes, std::move(left_key), std::move(right_key));
 }
 
-GraceJoin::Parts GraceJoin::make_parts(std::size_t n) const {
-    // One file for all parts, so a join opens one however many it has. The
-    // first morsel of each side stays in memory.
-    const auto files = dstd::make_shared<spill::RunFiles>(
-        std::size_t{1}, std::numeric_limits<std::uint64_t>::max(), budget_,
-        2 * n);
+std::uint64_t GraceJoin::waiting_bytes() const noexcept {
+    std::uint64_t bytes = 0;
+    for (const auto& files : levels_) bytes += files->waiting_bytes();
+    return bytes;
+}
+
+dstd::Result<void> GraceJoin::write_waiting() {
+    if (failure_) return *failure_;
+    auto wrote = named("join", spill());
+    if (!wrote) fail(wrote.error());
+    loop_.hold();
+    return wrote;
+}
+
+dstd::Result<void> GraceJoin::spill() {
+    for (const auto& files : levels_)
+        DFTRACER_UTILS_TRY_VOID(files->write_waiting());
+    return {};
+}
+
+Holder::Room GraceJoin::held() const noexcept {
+    std::uint64_t resident = in_hand_ + frame_bytes_;
+    for (const auto& files : levels_) resident += files->resident_bytes();
+    if (cur_) {
+        for (const NestRun& run : cur_->runs)
+            if (run.rows) resident += run.rows->resident_bytes();
+        if (cur_->run.rows) resident += cur_->run.rows->resident_bytes();
+    }
+    return {resident, waiting_bytes(), work_};
+}
+
+void GraceJoin::keep(std::uint64_t in_hand, std::uint64_t work) noexcept {
+    in_hand_ = in_hand;
+    work_ = work;
+    loop_.hold();
+}
+
+void GraceJoin::fail(const dstd::Error& error) noexcept {
+    failure_ = error;
+    cur_.reset();
+    queue_.clear();
+    top_.clear();
+    levels_.clear();
+    frame_bytes_ = 0;
+    keep(0);
+}
+
+dstd::Result<dstd::Optional<std::uint64_t>> GraceJoin::ask(
+    std::uint64_t least, std::uint64_t want, dstd::StringView what,
+    bool has_waited) {
+#if DFTRACER_UTILS_TEST_PROBES
+    if (g_grace_refused_ask.load() > 0 && g_grace_refused_ask.fetch_sub(1) == 1)
+        return loop_.step(
+            [&]() -> dstd::Result<dstd::Optional<StepLoop::Ask>> {
+                return dstd::Optional<StepLoop::Ask>(StepLoop::Ask{
+                    least, want, what, StepLoop::Ask::Refusal::Always});
+            },
+            has_waited);
+#endif
+    return loop_.room(least, want, what, has_waited);
+}
+
+coro::CoroTask<dstd::Result<std::uint64_t>> GraceJoin::room(
+    std::uint64_t least, std::uint64_t want, dstd::StringView what) {
+    std::uint64_t given = 0;
+    const auto try_ask = [&](bool has_waited) -> dstd::Result<bool> {
+        DFTRACER_UTILS_TRY(const auto got, ask(least, want, what, has_waited));
+        given = got.value_or(0);
+        return got.has_value();
+    };
+    auto asking = loop_.run(try_ask);
+    const auto asked = co_await std::move(asking);
+    if (!asked) co_return asked.error();
+    co_return given;
+}
+
+std::uint64_t GraceJoin::most_room() const noexcept {
+    return std::max(loop_.bound(), Holder::LEAST_FLOOR);
+}
+
+dstd::SharedPtr<spill::RunFiles> GraceJoin::make_files(std::size_t spools) {
+    auto files = dstd::make_shared<spill::RunFiles>(
+        std::size_t{1}, std::uint64_t{0}, loop_.bound(), spools);
+    files->set_promise(&loop_.promise());
+    return levels_.emplace_back(std::move(files));
+}
+
+// One file for all parts, so a split opens one however many it has.
+GraceJoin::Parts GraceJoin::make_parts(std::size_t n) {
+    const auto files = make_files(2 * n);
     Parts out;
     out.reserve(n);
     for (std::size_t i = 0; i < n; ++i)
@@ -410,55 +517,203 @@ GraceJoin::Parts GraceJoin::make_parts(std::size_t n) const {
     return out;
 }
 
-// Splits `rows` by the hash of their value keys into `into`.
-dstd::Result<void> GraceJoin::split(const DataFrame& rows, bool right_side,
-                                    int level, Parts& into) {
-    const std::int64_t n = rows.num_rows();
-    if (n == 0) return {};
-    const dstd::Vector<std::size_t>& key = right_side ? right_key_ : left_key_;
-    dstd::Vector<Series> flats;
-    flats.reserve(rows.columns.size());
-    for (const Series& c : rows.columns) {
-        DFTRACER_UTILS_TRY(Series column, flat(c));
-        flats.push_back(std::move(column));
+// The way of some rows to the spools of their parts. It asks for the list that
+// has the part of each row, then for the rows of one part after the other. Rows
+// that find no room at once go in pieces.
+template <class PartOf, class SpoolOf>
+class GraceJoin::Splitter {
+   public:
+    // `part_of(hash)` gives one of `count` parts or PartRows::NONE, and
+    // `spool_of(part)` the spool of a part. `rows` must outlive it.
+    Splitter(GraceJoin& join, const DataFrame& rows,
+             dstd::Span<const std::size_t> key, bool nulls_equal,
+             std::size_t count, PartOf part_of, SpoolOf spool_of)
+        : join_(join),
+          rows_(rows),
+          key_(key),
+          nulls_equal_(nulls_equal),
+          count_(count),
+          part_of_(std::move(part_of)),
+          spool_of_(std::move(spool_of)),
+          part_(count) {
+        for (const Series& c : rows.columns)
+            if (!c.is_flat()) coded_.push_back(c.share());
+        fit_.emplace(coded_);
     }
-    static_assert(MAX_PARTS + UNMATCHABLE_PARTS < PartRows::NONE);
-    const bool drops_unmatchable = right_side && !keeps_unmatched_right(how_);
-    // The last two first partitions hold the rows that no key matches, one
-    // side in each, so that these rows never meet.
-    const bool is_first = level == 0;
-    const std::size_t hashed_count =
-        is_first ? into.size() - UNMATCHABLE_PARTS : into.size();
-    const std::size_t unmatchable =
-        is_first ? hashed_count + (right_side ? 1 : 0) : 0;
-    dstd::Vector<Series> key_columns;
-    for (const std::size_t k : key) key_columns.push_back(flats[k].share());
-    RowKeys keys(std::move(key_columns), nulls_equal_);
-    DFTRACER_UTILS_TRY(
-        const PartRows picks,
-        keys.split(n, into.size(), [&](dstd::Optional<std::uint64_t> hash) {
-            if (!hash && drops_unmatchable) return PartRows::NONE;
-            return static_cast<std::uint16_t>(
-                hash ? dstd::hash::partition_of(*hash, hashed_count, level)
-                     : unmatchable);
-        }));
-    for (std::size_t p = 0; p < into.size(); ++p) {
-        const auto of_part = picks.of(p);
-        if (of_part.empty()) continue;
-        DFTRACER_UTILS_TRY(dstd::Vector<Series> cols,
-                           take_rows(flats, of_part));
-        const auto count = static_cast<std::int64_t>(of_part.size());
-        if (right_side) {
-            auto added = into[p]->right.add(std::move(cols), count);
-            if (!added) return added;
-            into[p]->right_rows += count;
-        } else {
-            auto added = into[p]->left.add(std::move(cols), count);
-            if (!added) return added;
-            into[p]->left_rows += count;
+
+    // Gives false when it must wait, to go on from there at the next call.
+    dstd::Result<bool> go_on(bool has_waited) {
+        for (;;) {
+            if (part_ < count_) {
+                DFTRACER_UTILS_TRY(const bool is_added, add_some(has_waited));
+                if (!is_added) return false;
+            } else {
+                sizes_ = {};
+                flats_.clear();
+                picks_ = {};
+                join_.keep(join_.in_hand_ - std::exchange(held_, 0),
+                           join_.work_);
+                if (at_ == rows_.num_rows()) return true;
+                DFTRACER_UTILS_TRY(const bool is_listed, list(has_waited));
+                if (!is_listed) return false;
+            }
+            has_waited = false;
         }
     }
-    return {};
+
+   private:
+    // The picked rows, the joined copy of those that wait and the buffer of
+    // their write.
+    static constexpr std::uint64_t COPIES = 3;
+    using Row = std::int32_t;
+    static constexpr std::uint64_t LIST_BYTES =
+        sizeof(std::uint16_t) + sizeof(Row);
+
+    // Makes the next rows FLAT and lists them by part. That leaves a quarter of
+    // the room or more for their copies.
+    dstd::Result<bool> list(bool has_waited) {
+        constexpr auto ALL = std::numeric_limits<std::uint64_t>::max();
+        std::uint64_t left = ALL;
+        fit_->count(at_, at_ + 1, LIST_BYTES, left);
+        const std::uint64_t first = ALL - left;
+        const std::uint64_t most = std::max(
+            join_.most_room() - join_.most_room() / share::CHUNK, first);
+        left = most;
+        std::int64_t n = fit_->count(
+            at_,
+            std::min<std::int64_t>(rows_.num_rows(),
+                                   at_ + std::numeric_limits<Row>::max()),
+            LIST_BYTES, left);
+        const std::uint64_t want = most - left;
+        const std::uint64_t least =
+            std::min(want, std::max(first, spill::spool_write_bytes()));
+        DFTRACER_UTILS_TRY(const auto got,
+                           join_.ask(least, want, SPLIT_ROWS, has_waited));
+        if (!got) return false;
+        if (*got < want) {
+            left = *got;
+            n = std::max<std::int64_t>(
+                fit_->count(at_, at_ + n, LIST_BYTES, left), 1);
+        }
+        DFTRACER_UTILS_TRY(const DataFrame some,
+                           try_slice("join", rows_, at_, n));
+        for (const Series& c : some.columns) {
+            DFTRACER_UTILS_TRY(Series column, flat(c));
+            flats_.push_back(std::move(column));
+        }
+        sizes_ = RowBytes(flats_, n);
+        bytes_.assign(count_, 0);
+        dstd::Vector<Series> key_columns;
+        for (const std::size_t k : key_)
+            key_columns.push_back(flats_[k].share());
+        RowKeys keys(std::move(key_columns), nulls_equal_);
+        const bool varies = !sizes_.is_fixed();
+        DFTRACER_UTILS_TRY(
+            picks_, keys.split<Row>(n, count_,
+                                    [&](std::int64_t r,
+                                        dstd::Optional<std::uint64_t> hash) {
+                                        const std::uint16_t p = part_of_(hash);
+                                        if (varies && p != PartRows::NONE)
+                                            bytes_[p] += sizes_[r];
+                                        return p;
+                                    }));
+        at_ += n;
+        part_ = 0;
+        done_ = 0;
+        held_ = std::min(want, *got);
+        join_.keep(join_.in_hand_ + held_, join_.work_);
+        return true;
+    }
+
+    // Adds the next rows of the current part to its spool.
+    dstd::Result<bool> add_some(bool has_waited) {
+        const auto left = picks_.of(part_).subspan(done_);
+        if (left.empty()) {
+            ++part_;
+            done_ = 0;
+            return true;
+        }
+        const std::uint64_t first = sizes_[left[0]];
+        const std::uint64_t all =
+            sizes_.is_fixed() ? left.size() * first : bytes_[part_];
+        // A reader has a whole morsel beside the index of the part.
+        const std::uint64_t bytes =
+            std::min(all, std::max(first, block_bytes(join_.most_room())));
+        const std::uint64_t least =
+            std::min(bytes, std::max(first, spill::spool_write_bytes()));
+        DFTRACER_UTILS_TRY(
+            const auto got,
+            join_.ask(COPIES * least, COPIES * bytes, SPLIT_ROWS, has_waited));
+        if (!got) return false;
+        std::size_t n = left.size();
+        std::uint64_t room = std::min(bytes, *got / COPIES);
+        if (room < all) {
+            for (n = 0; n < left.size(); ++n) {
+                const std::uint64_t row = sizes_[left[n]];
+                if (n > 0 && row > room) break;
+                room = dstd::bits::sub_sat(room, row);
+                if (!sizes_.is_fixed()) bytes_[part_] -= row;
+            }
+        }
+        DFTRACER_UTILS_TRY(
+            auto columns, try_take_all_ascending(flats_, left.data(),
+                                                 static_cast<std::int64_t>(n)));
+        DFTRACER_UTILS_TRY_VOID(spool_of_(part_).add(
+            std::move(columns), static_cast<std::int64_t>(n)));
+        done_ += n;
+        join_.loop_.hold();
+        return true;
+    }
+
+    GraceJoin& join_;
+    const DataFrame& rows_;
+    dstd::Span<const std::size_t> key_;
+    bool nulls_equal_;
+    std::size_t count_;
+    PartOf part_of_;
+    SpoolOf spool_of_;
+    dstd::Vector<Series> coded_;  // the columns that are not FLAT
+    dstd::Optional<RowsThatFit> fit_;
+    std::int64_t at_ = 0;         // the first row that is not listed
+    std::uint64_t held_ = 0;      // what the list and the FLAT columns take
+    dstd::Vector<Series> flats_;
+    RowBytes sizes_;
+    PartRowsOf<Row> picks_;
+    dstd::Vector<std::uint64_t> bytes_;  // per part, when rows differ
+    std::size_t part_;
+    std::size_t done_ = 0;               // the rows of it that are added
+};
+
+// Splits `rows` by the hash of their value keys into `into`.
+auto GraceJoin::splitter(const DataFrame& rows, bool right_side, int level,
+                         Parts& into) {
+    static_assert(MAX_PARTS + UNMATCHABLE_PARTS < PartRows::NONE);
+    // The last two first partitions hold the rows that no key matches, one
+    // side in each, so that these rows never meet.
+    const std::size_t hashed_count =
+        level == 0 ? into.size() - UNMATCHABLE_PARTS : into.size();
+    const std::size_t unmatchable =
+        level == 0 ? hashed_count + (right_side ? 1 : 0) : 0;
+    const std::uint16_t without_key =
+        right_side && !keeps_unmatched_right(how_)
+            ? PartRows::NONE
+            : static_cast<std::uint16_t>(unmatchable);
+    const auto part_of = [=, &into](dstd::Optional<std::uint64_t> hash) {
+        if (!hash) return without_key;
+        const auto part = static_cast<std::uint16_t>(
+            dstd::hash::partition_of(*hash, hashed_count, level));
+        if (right_side) {
+            Part& p = *into[part];
+            p.least_hash = std::min(p.least_hash, *hash);
+            p.most_hash = std::max(p.most_hash, *hash);
+        }
+        return part;
+    };
+    const auto spool_of = [=, &into](std::size_t part) -> spill::Spool& {
+        return right_side ? into[part]->right : into[part]->left;
+    };
+    return Splitter(*this, rows, right_side ? right_key_ : left_key_,
+                    nulls_equal_, into.size(), part_of, spool_of);
 }
 
 dstd::Result<void> GraceJoin::add_right(const DataFrame& right) {
@@ -469,15 +724,59 @@ dstd::Result<void> GraceJoin::add_left(const DataFrame& left) {
     return add(left, false);
 }
 
-dstd::Result<void> GraceJoin::add(const DataFrame& rows, bool right_side) {
+coro::CoroTask<dstd::Result<void>> GraceJoin::take_right(
+    const DataFrame& right) {
+    return take(right, true);
+}
+
+coro::CoroTask<dstd::Result<void>> GraceJoin::take_left(const DataFrame& left) {
+    return take(left, false);
+}
+
+dstd::Result<void> GraceJoin::start_add(const DataFrame& rows,
+                                        bool right_side) {
     if (failure_) return *failure_;
-    dstd::Result<void> added;
-    if (right_side) added = prepare_right(rows);
-    if (added) added = split(rows, right_side, 0, top_);
+    return right_side ? prepare_right(rows) : check_left(rows);
+}
+
+dstd::Result<void> GraceJoin::end_add(dstd::Result<void> added) {
     added = named("join", std::move(added));
     // The rows are missing, or some parts have theirs.
-    if (!added) failure_ = added.error();
+    if (!added && !failure_) fail(added.error());
     return added;
+}
+
+dstd::Result<void> GraceJoin::add(const DataFrame& rows, bool right_side) {
+    auto started = start_add(rows, right_side);
+    if (!started) return end_add(std::move(started));
+    auto splitting = splitter(rows, right_side, 0, top_);
+    for (;;) {
+        // It cannot wait, so a wait ends in the error of the next call.
+        const auto done = splitting.go_on(true);
+        if (!done.has_value()) return end_add(done.error());
+        if (*done) return end_add({});
+    }
+}
+
+coro::CoroTask<dstd::Result<void>> GraceJoin::take(const DataFrame& rows,
+                                                   bool right_side) {
+    auto added = start_add(rows, right_side);
+    if (added) {
+        auto splitting = split(rows, right_side, 0, top_);
+        added = co_await std::move(splitting);
+    }
+    co_return end_add(std::move(added));
+}
+
+coro::CoroTask<dstd::Result<void>> GraceJoin::split(const DataFrame& rows,
+                                                    bool right_side, int level,
+                                                    Parts& into) {
+    auto rows_to_parts = splitter(rows, right_side, level, into);
+    const auto go_on = [&](bool has_waited) {
+        return rows_to_parts.go_on(has_waited);
+    };
+    auto splitting = loop_.run(go_on);
+    co_return co_await std::move(splitting);
 }
 
 dstd::Result<void> GraceJoin::prepare_right(const DataFrame& right) {
@@ -486,11 +785,14 @@ dstd::Result<void> GraceJoin::prepare_right(const DataFrame& right) {
             "join: a right side whose columns change between morsels cannot "
             "spill">();
     if (top_.empty()) {
-        std::size_t n = most_parts(budget_);
-        // The index and the joined copy of a part take room beside its rows.
-        if (right_bytes_ != 0)
-            n = std::max(MIN_FIRST_PARTS,
-                         parts_for(right_bytes_, budget_ / share::SMALL, n));
+        std::size_t n = most_parts(loop_.bound());
+        const std::uint64_t bytes = spill::columns_bytes(right.columns);
+        if (right_bytes_ != 0 && bytes != 0) {
+            const std::uint64_t rows = dstd::bits::mul_sat(
+                right_bytes_, static_cast<std::uint64_t>(right.num_rows()));
+            DFTRACER_UTILS_TRY(
+                n, part_count(right, rows / bytes, MIN_FIRST_PARTS));
+        }
         top_ = make_parts(n + UNMATCHABLE_PARTS);
     }
     for (const std::size_t k : right_key_)
@@ -509,6 +811,25 @@ dstd::Result<void> GraceJoin::prepare_right(const DataFrame& right) {
     return {};
 }
 
+// An error of the first left rows whose keys cannot meet the right ones. A
+// partition with no row on one side makes no probe that would find it.
+dstd::Result<void> GraceJoin::check_left(const DataFrame& left) {
+    if (!right_template_)
+        return invalid_argument<"join: the left rows came before the right">();
+    dstd::Vector<DataType> types;
+    for (const std::size_t k : left_key_)
+        types.push_back(left.columns[k].data_type());
+    if (types == checked_left_) return {};
+    DFTRACER_UTILS_TRY(DataFrame none, try_slice("join", left, 0, 0));
+    none.names = left_names_;
+    DFTRACER_UTILS_TRY(HashJoin join,
+                       HashJoin::make(empty_right(), left_on_, right_on_, how_,
+                                      suffix_, nulls_equal_));
+    DFTRACER_UTILS_TRY_VOID(join.probe(none));
+    checked_left_ = std::move(types);
+    return {};
+}
+
 void GraceJoin::start(dstd::Vector<Series> left_templates) {
     left_templates_ = std::move(left_templates);
     for (std::size_t i = 0; i < left_key_.size(); ++i)
@@ -522,29 +843,56 @@ void GraceJoin::start(dstd::Vector<Series> left_templates) {
 #endif
     for (auto& p : top_) queue_.push_back(Work{std::move(p), 0});
     top_.clear();
+    loop_.hold();
 }
 
-coro::CoroTask<FrameResult> GraceJoin::right_rows(Part& part,
-                                                  std::int64_t max_rows,
-                                                  JoinIndex& index) {
-    const auto bytes = part.right.total_bytes();
-    if (part.right_rows > 1 && bytes > budget_) co_return dstd::nullopt;
-    dstd::Vector<DataFrame> parts;
-    auto collect = [&](DataFrame f) -> dstd::Result<void> {
-        parts.push_back(std::move(f));
-        return {};
-    };
-    auto reading =
-        for_each_morsel(part.right.reader(), right_names_, max_rows, collect);
-    auto read_ok = co_await std::move(reading);
-    if (!read_ok) co_return read_ok.error();
-    if (parts.empty()) co_return dstd::Optional<DataFrame>(empty_right());
-    const auto peak = join_build_peak(parts, bytes, left_fields_, left_on_,
-                                      right_on_, how_, nulls_equal_, index);
-    if (part.right_rows > 1 && peak > budget_) co_return dstd::nullopt;
-    auto joined = join_rows(parts);
-    if (!joined) co_return joined.error();
-    co_return dstd::Optional<DataFrame>(std::move(*joined));
+std::size_t GraceJoin::build_peak(dstd::Span<const DataFrame> parts,
+                                  std::uint64_t bytes, JoinIndex& index) const {
+    // Until the left side is known, its keys count as the right ones.
+    dstd::Vector<Field> same;
+    for (std::size_t i = 0; left_fields_.empty() && i < right_key_.size(); ++i)
+        same.push_back(Field{
+            left_on_[i], parts[0].columns[right_key_[i]].data_type(), true});
+    return join_build_peak(parts, bytes, same.empty() ? left_fields_ : same,
+                           left_on_, right_on_, how_, nulls_equal_, index,
+                           true);
+}
+
+// The next morsel of `from`, whose morsels have at most `largest` bytes, or
+// none at its end. It counts until the next call.
+coro::CoroTask<FrameResult> GraceJoin::next_frame(
+    Cursor& from, std::uint64_t largest,
+    dstd::Span<const dstd::SharedString> names, std::int64_t max_rows) {
+    frame_bytes_ = 0;
+    loop_.hold();
+    // The stored bytes stay beside the columns made of them.
+    const std::uint64_t need = READ_COPIES * largest;
+    auto asking = room(need, need, READ_ROWS);
+    const auto asked = co_await std::move(asking);
+    if (!asked) co_return asked.error();
+    auto task = from.next(max_rows);
+    auto m = co_await std::move(task).or_fail();
+    frame_bytes_ = m ? need : 0;
+    loop_.hold();
+    if (!m) co_return dstd::nullopt;
+    count_read_rows(m->rows);
+    co_return dstd::Optional<DataFrame>(morsel_rows(names, std::move(*m)));
+}
+
+// All rows of `from`, for which the caller has asked.
+coro::CoroTask<dstd::Result<dstd::Vector<DataFrame>>> GraceJoin::read_right(
+    spill::Spool& from, std::int64_t max_rows) {
+    auto reader = from.reader();
+    if (!reader) co_return reader.error();
+    dstd::Vector<DataFrame> out;
+    for (;;) {
+        auto task = (*reader)->next(max_rows);
+        auto m = co_await std::move(task).or_fail();
+        if (!m) break;
+        count_read_rows(m->rows);
+        out.push_back(morsel_rows(right_names_, std::move(*m)));
+    }
+    co_return out;
 }
 
 DataFrame GraceJoin::empty_right() const {
@@ -555,54 +903,117 @@ DataFrame GraceJoin::empty_right() const {
     return t;
 }
 
-// Splits a partition whose right side is over the budget again, with the
-// seed of the next level, and queues its parts first.
-coro::CoroTask<dstd::Result<void>> GraceJoin::split_part(
-    Work work, std::int64_t max_rows) {
-    const std::size_t n =
-        parts_for(work.part->right.total_bytes(), budget_ / share::SMALL,
-                  most_parts(budget_));
-    Parts subs = make_parts(n);
-    const int level = work.level + 1;
-    auto split_right = [&](DataFrame f) { return split(f, true, level, subs); };
-    auto split_left = [&](DataFrame f) { return split(f, false, level, subs); };
-    auto right_task = for_each_morsel(work.part->right.reader(), right_names_,
-                                      max_rows, split_right);
-    auto right_ok = co_await std::move(right_task);
-    if (!right_ok) co_return right_ok;
-    auto left_task = for_each_morsel(work.part->left.reader(), left_names_,
-                                     max_rows, split_left);
-    auto left_ok = co_await std::move(left_task);
-    if (!left_ok) co_return left_ok;
-    // One key holds the rows when a split leaves them all in one part: that
-    // part goes block by block instead of being split again.
-    const std::int64_t rows = work.part->right_rows;
-    for (auto it = subs.rbegin(); it != subs.rend(); ++it) {
-        const bool uncut = (*it)->right_rows == rows;
-        queue_.push_front(Work{std::move(*it), level, uncut});
+// At least `least` parts for `rows` right rows that are as `some`. Small writes
+// cost less than one more split, so a part that gets its share of the rows fits
+// beside its probe, when as many parts as can be do that.
+dstd::Result<std::size_t> GraceJoin::part_count(const DataFrame& some,
+                                                std::uint64_t rows,
+                                                std::size_t least) const {
+    const auto have = static_cast<std::uint64_t>(some.num_rows());
+    const std::uint64_t bound = loop_.bound();
+    const std::uint64_t bytes = spill::columns_bytes(some.columns);
+    if (have == 0) return least;
+    const std::uint64_t all =
+        dstd::bits::mul_sat(dstd::bits::div_ceil(bytes, have), rows);
+    const std::size_t few = std::max(
+        least, parts_for(all, bound / share::SMALL, most_parts(bound)));
+    JoinIndex index;
+    for (std::size_t n = few; n <= MAX_PARTS; n *= 2) {
+        // No split is even.
+        std::uint64_t each = dstd::bits::div_ceil<std::uint64_t>(rows, n);
+        each += each / 32;
+        // Two morsels, as the price has their joined copy.
+        const auto half = static_cast<std::int64_t>(
+            dstd::bits::div_ceil<std::uint64_t>(std::min(each, have), 2));
+        DFTRACER_UTILS_TRY(DataFrame piece, try_slice("join", some, 0, half));
+        const std::uint64_t half_bytes = spill::columns_bytes(piece.columns);
+        const DataFrame halves[] = {piece.share(), std::move(piece)};
+        const std::uint64_t peak = dstd::bits::mul_sat<std::uint64_t>(
+            build_peak(halves, 2 * half_bytes, index),
+            std::max<std::uint64_t>(
+                each / (2 * static_cast<std::uint64_t>(half)), 1));
+        const std::uint64_t batch = std::min(block_bytes(bound), bytes / n);
+        if (peak + READ_COPIES * batch + least_piece() <= bound) return n;
+    }
+    return few;
+}
+
+// Splits one side of `part` into `into`, whose parts are made from the first
+// rows.
+coro::CoroTask<dstd::Result<void>> GraceJoin::split_side(
+    Part& part, bool right_side, int level, Parts& into,
+    std::int64_t max_rows) {
+    spill::Spool& from = right_side ? part.right : part.left;
+    auto reader = from.reader();
+    if (!reader) co_return reader.error();
+    for (;;) {
+        auto reading =
+            next_frame(**reader, from.largest_bytes(),
+                       right_side ? right_names_ : left_names_, max_rows);
+        const auto frame = co_await std::move(reading).or_fail();
+        if (!frame) break;
+        if (into.empty()) {
+            const auto n = part_count(
+                *frame, static_cast<std::uint64_t>(part.right.rows()),
+                MIN_PARTS);
+            if (!n) co_return n.error();
+            into = make_parts(*n);
+        }
+        auto splitting = split(*frame, right_side, level, into);
+        auto done = co_await std::move(splitting);
+        if (!done) co_return done;
     }
     co_return dstd::Result<void>{};
 }
 
+// Splits a partition that does not fit again, with the seed of the next level,
+// and queues its parts first.
+coro::CoroTask<dstd::Result<void>> GraceJoin::split_part(
+    Work work, std::int64_t max_rows) {
+#if DFTRACER_UTILS_TEST_PROBES
+    g_grace_split_count.fetch_add(1, std::memory_order_relaxed);
+#endif
+    Parts subs;
+    const int level = work.level + 1;
+    for (const bool right_side : {true, false}) {
+        auto splitting =
+            split_side(*work.part, right_side, level, subs, max_rows);
+        auto done = co_await std::move(splitting);
+        if (!done) co_return done;
+    }
+    auto wrote = levels_.back()->write_waiting();
+    if (!wrote) co_return wrote;
+    // One key holds the rows when a split leaves them all in one part: that
+    // part goes block by block instead of being split again.
+    const std::int64_t rows = work.part->right.rows();
+    for (auto it = subs.rbegin(); it != subs.rend(); ++it) {
+        const bool uncut = (*it)->right.rows() == rows;
+        queue_.push_front(Work{std::move(*it), level, uncut});
+    }
+    loop_.hold();
+    co_return dstd::Result<void>{};
+}
+
 // The next block of the right side of the current partition, about a quarter
-// of the budget share; nothing when it is used up.
-coro::CoroTask<FrameResult> GraceJoin::right_block(std::int64_t max_rows) {
+// of the budget share or what there is room for; nothing when it is used up.
+coro::CoroTask<dstd::Result<dstd::Vector<DataFrame>>> GraceJoin::right_block(
+    std::int64_t max_rows) {
+    const std::uint64_t one = READ_COPIES * cur_->part->right.largest_bytes();
+    auto asking = room(one, one + block_bytes(loop_.bound()), READ_ROWS);
+    const auto got = co_await std::move(asking);
+    if (!got) co_return got.error();
+    const std::uint64_t limit = dstd::bits::sub_sat(*got, one);
     dstd::Vector<DataFrame> parts;
     std::uint64_t bytes = 0;
-    const std::uint64_t limit = block_bytes(budget_);
-    while (bytes < limit) {
+    while (parts.empty() || bytes < limit) {
         auto task = cur_->right->next(max_rows);
         auto m = co_await std::move(task).or_fail();
         if (!m) break;
         bytes += spill::columns_bytes(m->columns);
-        DataFrame f = morsel_rows(right_names_, std::move(*m));
-        parts.push_back(std::move(f));
+        parts.push_back(morsel_rows(right_names_, std::move(*m)));
     }
-    if (parts.empty()) co_return dstd::nullopt;
-    g_blocks.fetch_add(1, std::memory_order_relaxed);
-    auto merged = merge_morsels(parts);
-    if (!merged) co_return merged.error();
-    co_return dstd::Optional<DataFrame>(std::move(*merged));
+    if (!parts.empty()) g_blocks.fetch_add(1, std::memory_order_relaxed);
+    co_return parts;
 }
 
 // Whether one right row of each key gives the join.
@@ -611,84 +1022,155 @@ bool GraceJoin::reads_heads() const {
            how_ == JoinHow::Anti;
 }
 
-// For reads_heads(): the first right row of each key, as one frame in order of
-// first appearance, and in `conflicts` per row of it the first value column in
-// which a later row of its key differs (-1 for none), found across blocks as
-// the in-memory join finds it.
-coro::CoroTask<dstd::Result<DataFrame>> GraceJoin::lookup_heads(
-    RowVector& conflicts, std::int64_t max_rows) {
+struct GraceJoin::Heads {
     struct Head {
-        std::size_t part;
+        std::size_t frame;
         std::int64_t row;
     };
-    lazy_internal::HashArena index;
+    // What a key takes besides its text and its row. A list that grows can
+    // have twice the places that it fills.
+    static constexpr std::uint64_t KEY_BYTES =
+        2 * (sizeof(Head) + 2 * sizeof(std::int64_t));
+
+    lazy_internal::HashArena keys;
     dstd::RawBuffer<Head> heads;
+    // Per key: the first value column in which a later row differs from the
+    // first one, as the in-memory join finds it, or -1.
+    RowVector conflicts;
+    dstd::Vector<DataFrame> frames;  // the first rows, by first appearance
+    std::uint64_t frame_bytes = 0;
+
+    std::uint64_t bytes() const {
+        return keys.bytes() + heads.size() * KEY_BYTES + frame_bytes;
+    }
+};
+
+// Adds the first rows and the conflicts of `rows` to `h`.
+coro::CoroTask<dstd::Result<void>> GraceJoin::add_heads(Heads& h,
+                                                        const DataFrame& rows) {
+    auto key_columns = flat_keys(rows, right_key_);
+    if (!key_columns) co_return key_columns.error();
+    RowKeys keys(std::move(*key_columns), nulls_equal_);
+    const std::int64_t n = rows.num_rows();
+    const std::size_t frame = h.frames.size();
     // The refusals of the loops over the rows.
     TaskRefusals refused;
-    dstd::Vector<DataFrame> frames;
-    dstd::Vector<std::size_t> values;
-    for (std::size_t c = 0; c < right_names_.size(); ++c)
-        if (std::find(right_key_.begin(), right_key_.end(), c) ==
-            right_key_.end())
-            values.push_back(c);
-    for (;;) {
-        auto block_task = right_block(max_rows);
-        auto block = co_await std::move(block_task).or_fail();
-        if (!block) break;
-        auto key_columns = flat_keys(*block, right_key_);
-        if (!key_columns) co_return key_columns.error();
-        RowKeys keys(std::move(*key_columns), nulls_equal_);
-        const std::int64_t n = block->num_rows();
-        const std::size_t part = frames.size();
-        RowVector picks;
-        // The head of each row, -1 for a row that no key matches.
-        IdVector at;
-        auto sized = at.try_assign(static_cast<std::size_t>(n), -1);
-        if (!sized) co_return sized.error();
-        for (std::int64_t r = 0; r < n; ++r) {
-            const auto text = keys.text(r);
-            if (!text) co_return text.error();
-            if (*text == nullptr) continue;
-            const dstd::StringView key = **text;
-            std::int32_t id = index.insert(dstd::hash::xxh3_64(key), key);
-            if (id == index.REFUSED) co_return dstd::no_memory(key.size());
-            if (id == index.NEW) {
-                id = static_cast<std::int32_t>(index.size() - 1);
-                const Head head{part, static_cast<std::int64_t>(picks.size())};
-                if (!refused.push(heads, head) || !refused.push(picks, r) ||
-                    !refused.push(conflicts, std::int64_t{-1}))
-                    co_return refused.result().error();
+    RowVector picks;
+    // The head of each row, -1 for a row that no key matches.
+    IdVector at;
+    auto sized = at.try_assign(static_cast<std::size_t>(n), -1);
+    if (!sized) co_return sized.error();
+    RowBytes row_bytes(rows.columns, n);
+    std::uint64_t given = 0;
+    std::int64_t r = 0;
+    // Gives false when it must wait for the room of the key of row `r`.
+    const auto add_keys = [&](bool has_waited) -> dstd::Result<bool> {
+        for (; r < n; ++r) {
+            DFTRACER_UTILS_TRY(const dstd::String* const text, keys.text(r));
+            if (text == nullptr) continue;
+            const dstd::StringView key = *text;
+            const std::uint64_t hash = dstd::hash::xxh3_64(key);
+            std::int32_t id = h.keys.find(hash, key);
+            if (id < 0) {
+                const std::uint64_t need = h.keys.bytes_after(1, key.size()) -
+                                           h.keys.bytes() + Heads::KEY_BYTES +
+                                           row_bytes[r];
+                if (need > given) {
+                    DFTRACER_UTILS_TRY(
+                        const auto got,
+                        ask(need,
+                            std::max<std::uint64_t>(need,
+                                                    spill::spool_write_bytes()),
+                            "keep the first row of each key", has_waited));
+                    if (!got) return false;
+                    has_waited = false;
+                    given += *got;
+                }
+                given = dstd::bits::sub_sat(given, need);
+                if (h.keys.insert(hash, key) != h.keys.NEW)
+                    return dstd::no_memory(key.size());
+                id = static_cast<std::int32_t>(h.keys.size() - 1);
+                const Heads::Head head{frame,
+                                       static_cast<std::int64_t>(picks.size())};
+                if (!refused.push(h.heads, head) || !refused.push(picks, r) ||
+                    !refused.push(h.conflicts, std::int64_t{-1}))
+                    return refused.result().error();
             }
             at[static_cast<std::size_t>(r)] = id;
         }
-        if (!picks.empty()) {
-            DataFrame f;
-            f.names = right_names_;
-            auto rows = take_rows(block->columns, picks);
-            if (!rows) co_return rows.error();
-            f.columns = std::move(*rows);
-            frames.push_back(std::move(f));
-        }
-        for (std::int64_t r = 0; r < n; ++r) {
-            const std::int32_t i = at[static_cast<std::size_t>(r)];
-            if (i < 0 || conflicts[static_cast<std::size_t>(i)] >= 0) continue;
-            const Head& h = heads[static_cast<std::size_t>(i)];
-            if (h.part == part && picks[static_cast<std::size_t>(h.row)] == r)
-                continue;
-            const DataFrame& head = frames[h.part];
-            for (const std::size_t c : values) {
-                const auto is_same = dataframe::query::same_cell(
-                    head.columns[c], h.row, block->columns[c], r);
-                if (!is_same.has_value()) co_return is_same.error();
-                if (*is_same) continue;
-                conflicts[static_cast<std::size_t>(i)] =
-                    static_cast<std::int64_t>(c);
-                break;
-            }
+        return true;
+    };
+    auto adding = loop_.run(add_keys);
+    auto added = co_await std::move(adding);
+    if (!added) co_return added;
+    if (!picks.empty()) {
+        auto first = take_rows(rows.columns, picks);
+        if (!first) co_return first.error();
+        h.frame_bytes += spill::columns_bytes(*first);
+        DataFrame f;
+        f.names = right_names_;
+        f.columns = std::move(*first);
+        h.frames.push_back(std::move(f));
+    }
+    if (how_ != JoinHow::Lookup) co_return dstd::Result<void>{};
+    for (r = 0; r < n; ++r) {
+        const std::int32_t i = at[static_cast<std::size_t>(r)];
+        if (i < 0 || h.conflicts[static_cast<std::size_t>(i)] >= 0) continue;
+        const Heads::Head& head = h.heads[static_cast<std::size_t>(i)];
+        if (head.frame == frame &&
+            picks[static_cast<std::size_t>(head.row)] == r)
+            continue;
+        const DataFrame& first = h.frames[head.frame];
+        for (std::size_t c = 0; c < right_names_.size(); ++c) {
+            if (std::ranges::find(right_key_, c) != right_key_.end()) continue;
+            const auto is_same = dataframe::query::same_cell(
+                first.columns[c], head.row, rows.columns[c], r);
+            if (!is_same.has_value()) co_return is_same.error();
+            if (*is_same) continue;
+            h.conflicts[static_cast<std::size_t>(i)] =
+                static_cast<std::int64_t>(c);
+            break;
         }
     }
-    if (frames.empty()) co_return empty_right();
-    co_return merge_morsels(frames);
+    co_return dstd::Result<void>{};
+}
+
+// For reads_heads(): joins the left part with the first right row of each key,
+// so it gives the rows and the error of the in-memory join. A part that no
+// split cuts has few keys. Their rows can pass the budget, but not the hard
+// limit.
+coro::CoroTask<dstd::Result<void>> GraceJoin::start_heads(
+    std::int64_t max_rows) {
+    auto reader = cur_->part->right.reader();
+    if (!reader) co_return reader.error();
+    cur_->right = std::move(*reader);
+    dstd::Optional<Heads> h;
+    h.emplace();
+    for (;;) {
+        auto reading = right_block(max_rows);
+        const auto block = co_await std::move(reading);
+        if (!block) co_return block.error();
+        if (block->empty()) break;
+        const std::uint64_t bytes = bytes_of(*block);
+        for (const DataFrame& rows : *block) {
+            keep(bytes + h->bytes());
+            auto adding = add_heads(*h, rows);
+            auto added = co_await std::move(adding);
+            if (!added) co_return added;
+        }
+        keep(bytes + h->bytes());
+    }
+    cur_->right.reset();
+    dstd::Vector<DataFrame> frames = std::move(h->frames);
+    const RowVector conflicts = std::move(h->conflicts);
+    const std::uint64_t bytes = h->frame_bytes;
+    h.reset();
+    keep(bytes);
+    auto building = build(std::move(frames), false);
+    const auto built = co_await std::move(building);
+    if (!built.has_value()) co_return built.error();
+    if (how_ != JoinHow::Lookup) co_return dstd::Result<void>{};
+    co_return cur_->join->set_lookup_conflicts(conflicts);
 }
 
 void GraceJoin::NestGroups::reset(int seed) {
@@ -697,6 +1179,7 @@ void GraceJoin::NestGroups::reset(int seed) {
     bytes = 0;
     buckets.assign(NEST_BUCKETS, Bucket{});
     mixed.clear();
+    sizes.clear();
 }
 
 void GraceJoin::NestGroups::add(std::uint64_t hash, std::uint64_t row_bytes) {
@@ -717,26 +1200,28 @@ void GraceJoin::NestGroups::add(std::uint64_t hash, std::uint64_t row_bytes) {
 void GraceJoin::NestGroups::pack(std::uint64_t limit) {
     std::uint32_t open = NONE;
     std::uint64_t used = 0;
-    const auto new_group = [this](bool is_mixed) {
+    const auto new_group = [this](bool is_mixed, std::uint64_t most) {
         mixed.push_back(is_mixed);
+        sizes.push_back(most);
         return count() - 1;
     };
     for (Bucket& b : buckets) {
         std::uint64_t rest = b.bytes;
         if (b.bytes > limit && b.votes >= limit) {
-            b.alone = new_group(false);
+            b.alone = new_group(false, b.bytes);
             rest -= b.votes;
         }
         if (rest == 0) continue;
         if (rest > limit) {
-            b.group = new_group(true);
+            b.group = new_group(true, rest);
             continue;
         }
         if (open == NONE || used + rest > limit) {
-            open = new_group(false);
+            open = new_group(false, 0);
             used = 0;
         }
         used += rest;
+        sizes[open] = used;
         b.group = open;
     }
 }
@@ -754,9 +1239,8 @@ std::uint32_t GraceJoin::NestGroups::of(std::uint64_t hash) const {
     return b.alone != NONE && b.hash == hash ? b.alone : b.group;
 }
 
-dstd::Result<dstd::UniquePtr<Cursor>> GraceJoin::open_run() const {
-    return cur_->run.rows ? cur_->run.rows->reader()
-                          : cur_->part->right.reader();
+spill::Spool& GraceJoin::run_rows() const {
+    return cur_->run.rows ? *cur_->run.rows : cur_->part->right;
 }
 
 // Reads the current run once and packs its keys into groups. A row with a
@@ -766,7 +1250,7 @@ coro::CoroTask<dstd::Result<void>> GraceJoin::assign_groups(
     Current& c = *cur_;
     c.groups.reset(c.run.level);
     c.group = 0;
-    auto add = [&](DataFrame f) -> dstd::Result<void> {
+    const auto add = [&](const DataFrame& f) -> dstd::Result<void> {
         const std::int64_t n = f.num_rows();
         RowBytes bytes(f.columns, n);
         DFTRACER_UTILS_TRY(auto key_columns, flat_keys(f, right_key_));
@@ -777,10 +1261,17 @@ coro::CoroTask<dstd::Result<void>> GraceJoin::assign_groups(
         }
         return {};
     };
-    auto reading = for_each_morsel(open_run(), right_names_, max_rows, add);
-    auto read_ok = co_await std::move(reading);
-    if (!read_ok) co_return read_ok.error();
-    c.groups.pack(block_bytes(budget_));
+    auto reader = run_rows().reader();
+    if (!reader) co_return reader.error();
+    for (;;) {
+        auto reading = next_frame(**reader, run_rows().largest_bytes(),
+                                  right_names_, max_rows);
+        const auto frame = co_await std::move(reading).or_fail();
+        if (!frame) break;
+        auto added = add(*frame);
+        if (!added) co_return added;
+    }
+    c.groups.pack(block_bytes(loop_.bound()));
     co_return dstd::Result<void>{};
 }
 
@@ -791,31 +1282,34 @@ coro::CoroTask<dstd::Result<void>> GraceJoin::write_groups(
     std::int64_t max_rows) {
     Current& c = *cur_;
     const std::size_t groups = c.groups.count();
-    const std::size_t count = std::min(groups, most_parts(budget_));
-    auto out = spill::make_part_spools(count, budget_);
-    auto write = [&](const DataFrame& f) -> dstd::Result<void> {
-        DFTRACER_UTILS_TRY(auto key_columns, flat_keys(f, right_key_));
-        RowKeys keys(std::move(key_columns));
-        DFTRACER_UTILS_TRY(
-            const PartRows picks,
-            keys.split(
-                f.num_rows(), count, [&](dstd::Optional<std::uint64_t> hash) {
-                    if (!hash) return PartRows::NONE;
-                    return static_cast<std::uint16_t>(c.groups.of(*hash) *
-                                                      count / groups);
-                }));
-        for (std::size_t p = 0; p < count; ++p) {
-            const auto of_part = picks.of(p);
-            if (of_part.empty()) continue;
-            DFTRACER_UTILS_TRY(auto rows, take_rows(f.columns, of_part));
-            DFTRACER_UTILS_TRY_VOID(out[p]->add(
-                std::move(rows), static_cast<std::int64_t>(of_part.size())));
-        }
-        return {};
+    const std::size_t count = std::min(groups, most_parts(loop_.bound()));
+    auto out = spill::make_part_spools(count, make_files(count));
+    const auto part_of = [&](dstd::Optional<std::uint64_t> hash) {
+        if (!hash) return PartRows::NONE;
+        return static_cast<std::uint16_t>(c.groups.of(*hash) * count / groups);
     };
-    auto reading = for_each_morsel(open_run(), right_names_, max_rows, write);
-    auto read_ok = co_await std::move(reading);
-    if (!read_ok) co_return read_ok.error();
+    const auto spool_of = [&](std::size_t part) -> spill::Spool& {
+        return *out[part];
+    };
+    auto reader = run_rows().reader();
+    if (!reader) co_return reader.error();
+    for (;;) {
+        auto reading = next_frame(**reader, run_rows().largest_bytes(),
+                                  right_names_, max_rows);
+        const auto frame = co_await std::move(reading).or_fail();
+        if (!frame) break;
+        Splitter splitter(*this, *frame, right_key_, false, count, part_of,
+                          spool_of);
+        const auto go_on = [&](bool has_waited) {
+            return splitter.go_on(has_waited);
+        };
+        auto writing = loop_.run(go_on);
+        auto wrote = co_await std::move(writing);
+        if (!wrote) co_return wrote;
+    }
+    auto wrote = levels_.back()->write_waiting();
+    if (!wrote) co_return wrote;
+    levels_.pop_back();
     std::size_t end = groups;
     for (std::size_t p = count; p-- > 0;) {
         std::size_t first = end;
@@ -824,47 +1318,62 @@ coro::CoroTask<dstd::Result<void>> GraceJoin::write_groups(
         c.runs.push_back(NestRun{std::move(out[p]), c.run.level + 1, is_group});
         end = first;
     }
+    loop_.hold();
     co_return dstd::Result<void>{};
 }
 
 // The rows of `group` of the current run, or all of them for NONE, in right
-// order.
-coro::CoroTask<dstd::Result<DataFrame>> GraceJoin::read_group(
+// order. One key can pass the budget, as a list cell holds all of its rows, but
+// not the hard limit.
+coro::CoroTask<dstd::Result<dstd::Vector<DataFrame>>> GraceJoin::read_group(
     std::uint32_t group, std::int64_t max_rows) {
     const NestGroups& groups = cur_->groups;
+    spill::Spool& run = run_rows();
+    const bool is_all = group == NestGroups::NONE;
+    const std::uint64_t size =
+        is_all ? run.total_bytes() + run.largest_bytes() : groups.sizes[group];
+    auto asking = room(size, size, "gather the lists of a key");
+    const auto asked = co_await std::move(asking);
+    if (!asked) co_return asked.error();
+    if (is_all) {
+        auto reading = read_right(run, max_rows);
+        co_return co_await std::move(reading);
+    }
+    keep(0, size);
     dstd::Vector<DataFrame> parts;
-    auto pick = [&](DataFrame f) -> dstd::Result<void> {
-        if (group == NestGroups::NONE) {
-            parts.push_back(std::move(f));
-            return {};
-        }
-        const std::int64_t n = f.num_rows();
+    const auto pick = [&](DataFrame f) -> dstd::Result<void> {
         DFTRACER_UTILS_TRY(auto key_columns, flat_keys(f, right_key_));
         RowKeys keys(std::move(key_columns));
         DFTRACER_UTILS_TRY(
             const PartRows in_group,
-            keys.split(n, 1, [&](dstd::Optional<std::uint64_t> hash) {
-                const bool is_in = hash && groups.of(*hash) == group;
-                return is_in ? std::uint16_t{0} : PartRows::NONE;
-            }));
+            keys.split(f.num_rows(), 1,
+                       [&](std::int64_t, dstd::Optional<std::uint64_t> hash) {
+                           const bool is_in = hash && groups.of(*hash) == group;
+                           return is_in ? std::uint16_t{0} : PartRows::NONE;
+                       }));
         const auto picks = in_group.of(0);
         if (picks.empty()) return {};
-        if (static_cast<std::int64_t>(picks.size()) == n) {
-            parts.push_back(std::move(f));
-            return {};
-        }
         DFTRACER_UTILS_TRY(f.columns, take_rows(f.columns, picks));
         parts.push_back(std::move(f));
         return {};
     };
-    auto reading = for_each_morsel(open_run(), right_names_, max_rows, pick);
-    auto read_ok = co_await std::move(reading);
-    if (!read_ok) co_return read_ok.error();
-    co_return join_rows(parts);
+    auto reader = run.reader();
+    if (!reader) co_return reader.error();
+    for (;;) {
+        auto reading =
+            next_frame(**reader, run.largest_bytes(), right_names_, max_rows);
+        auto frame = co_await std::move(reading).or_fail();
+        if (!frame) break;
+        auto picked = pick(std::move(*frame));
+        if (!picked) co_return picked.error();
+    }
+    co_return parts;
 }
 
-// The right rows of the next key group of a nest; nothing after the last one.
-coro::CoroTask<FrameResult> GraceJoin::next_group(std::int64_t max_rows) {
+// Reads the right rows of the next key group of a nest into `rows`. False after
+// the last one.
+coro::CoroTask<dstd::Result<bool>> GraceJoin::next_group(
+    dstd::Vector<DataFrame>& rows, std::int64_t max_rows) {
     Current& c = *cur_;
     for (;;) {
         std::uint32_t group = NestGroups::NONE;
@@ -872,7 +1381,7 @@ coro::CoroTask<FrameResult> GraceJoin::next_group(std::int64_t max_rows) {
             group = c.group++;
         } else {
             c.run = {};
-            if (c.runs.empty()) co_return dstd::nullopt;
+            if (c.runs.empty()) co_return false;
             c.run = std::move(c.runs.back());
             c.runs.pop_back();
             c.groups.mixed.clear();
@@ -880,8 +1389,11 @@ coro::CoroTask<FrameResult> GraceJoin::next_group(std::int64_t max_rows) {
         if (group != NestGroups::NONE || c.run.is_group) {
             g_blocks.fetch_add(1, std::memory_order_relaxed);
             auto reading = read_group(group, max_rows);
-            DataFrame rows = co_await std::move(reading).or_fail();
-            co_return dstd::Optional<DataFrame>(std::move(rows));
+            auto read = co_await std::move(reading);
+            if (!read) co_return read.error();
+            rows = std::move(*read);
+            keep(bytes_of(rows));
+            co_return true;
         }
         auto assigning = assign_groups(max_rows);
         auto assigned = co_await std::move(assigning);
@@ -896,52 +1408,165 @@ coro::CoroTask<FrameResult> GraceJoin::next_group(std::int64_t max_rows) {
 }
 
 std::uint64_t GraceJoin::probe_share() const {
-    return lazy_internal::output_share(lazy_internal::within_hard_cap(budget_));
+    return lazy_internal::output_share(loop_.bound());
 }
 
-dstd::Result<void> GraceJoin::start_join(DataFrame right,
-                                         dstd::Optional<JoinIndex> index) {
-    cur_->join.reset();
-    cur_->promise.release();
-    auto joined = HashJoin::make(std::move(right), left_on_, right_on_, how_,
-                                 suffix_, nulls_equal_, index, &cur_->promise);
-    if (!joined) return joined.error();
-    cur_->join.emplace(std::move(*joined));
-    // Most pieces then ask for nothing. Without it each one asks.
-    if (auto piece = room_beside(&cur_->promise, probe_share()))
-        cur_->promise = std::move(*piece);
-    auto left = cur_->part->left.reader();
-    if (!left) return left.error();
-    cur_->left = std::move(*left);
-    cur_->left_rows.reset();
-    cur_->piece.reset();
-    cur_->left_at = 0;
-    cur_->left_base = 0;
-    cur_->flushed = {};
-    return dstd::Result<void>{};
+void GraceJoin::drop_join() noexcept {
+    Current& c = *cur_;
+    c.join.reset();
+    c.left.reset();
+    c.left_rows.reset();
+    c.piece.reset();
+    keep(c.block_at < c.block_end ? bytes_of(c.block) : 0);
 }
 
-// Reads the next block of the right side of a partition joined block by
-// block (for Nest, the next key group) and builds its join; the left
-// partition is then read again from the start. False when the right side is
-// used up.
+// The least output piece that a join starts with.
+std::uint64_t GraceJoin::least_piece() const {
+    return std::min({spill::spool_write_bytes(),
+                     std::max<std::uint64_t>(loop_.bound() / 32, 1),
+                     probe_share()});
+}
+
+// Joins `parts`, which are in hand, once there is room for their index, a left
+// morsel and an output piece. Without that it gives false when `can_cut`, as a
+// smaller form is left, and else an error.
+coro::CoroTask<dstd::Result<bool>> GraceJoin::build(
+    dstd::Vector<DataFrame> parts, bool can_cut) {
+    Current& c = *cur_;
+    if (parts.empty()) parts.push_back(empty_right());
+    const std::uint64_t bytes = bytes_of(parts);
+    JoinIndex index;
+    const std::uint64_t peak = build_peak(parts, bytes, index);
+    const std::uint64_t share = probe_share();
+    const std::uint64_t piece = least_piece();
+    const std::uint64_t batch = READ_COPIES * c.part->left.largest_bytes();
+    const std::uint64_t price =
+        dstd::bits::add_sat(dstd::bits::add_sat(peak, batch), piece);
+    // The joined copy of some parts is made beside the block that they share.
+    const std::uint64_t own = c.block.size() > 1 ? 0 : bytes;
+    const std::uint64_t beside = dstd::bits::sub_sat(in_hand_, own);
+    const std::uint64_t most = dstd::bits::sub_sat(most_room(), beside);
+    if (can_cut && (peak > loop_.bound() || price > most)) co_return false;
+    const std::uint64_t least = dstd::bits::sub_sat(price, own);
+    const std::uint64_t spare = dstd::bits::sub_sat(most, price);
+    auto asking = room(least, least + std::min(spare, share - piece),
+                       "join its right rows");
+    const auto got = co_await std::move(asking);
+    if (!got) {
+        if (!can_cut || !is_no_memory(got.error())) co_return got.error();
+        loop_.hold();
+        co_return false;
+    }
+    c.share = piece + dstd::bits::sub_sat(*got, least);
+    auto rows = join_rows(parts);
+    auto made =
+        rows ? HashJoin::make(std::move(*rows), left_on_, right_on_, how_,
+                              suffix_, nulls_equal_, index, &loop_.promise())
+             : dstd::Result<HashJoin>(rows.error());
+    if (!made) {
+        if (!can_cut || !is_no_memory(made.error())) co_return made.error();
+        loop_.hold();
+        co_return false;
+    }
+#if DFTRACER_UTILS_TEST_PROBES
+    if (made->right().num_rows() != 0)
+        g_grace_index_count.fetch_add(1, std::memory_order_relaxed);
+#endif
+    c.join.emplace(std::move(*made));
+    keep(beside + peak, batch + c.share);
+    auto left = c.part->left.reader();
+    if (!left) co_return left.error();
+    c.left = std::move(*left);
+    c.left_at = 0;
+    c.left_base = 0;
+    c.flushed = {};
+    co_return true;
+}
+
+// Joins the next right rows of a partition joined block by block, as many as
+// find room. False when they are used up.
+coro::CoroTask<dstd::Result<bool>> GraceJoin::next_right_block(
+    std::int64_t max_rows) {
+    Current& c = *cur_;
+    if (c.block_at >= c.block_end) {
+        c.block.clear();
+        auto reading = right_block(max_rows);
+        auto block = co_await std::move(reading);
+        if (!block) co_return block.error();
+        c.block = std::move(*block);
+        if (c.block.empty()) co_return false;
+        c.block_at = 0;
+        c.block_end = 0;
+        for (const DataFrame& f : c.block) c.block_end += f.num_rows();
+        c.block_step = c.block_end;
+        keep(bytes_of(c.block));
+    }
+    std::int64_t rows = std::min(c.block_step, c.block_end - c.block_at);
+    for (;;) {
+        auto parts = rows_from(c.block, c.block_at, rows);
+        if (!parts) co_return parts.error();
+        auto building = build(std::move(*parts), rows > 1);
+        const auto built = co_await std::move(building);
+        if (!built.has_value()) co_return built.error();
+        if (built.value()) break;
+        rows = (rows + 1) / 2;
+    }
+    c.block_at += rows;
+    c.block_step = rows;
+    if (c.block_at >= c.block_end) {
+        const std::uint64_t beside = c.block.size() > 1 ? bytes_of(c.block) : 0;
+        c.block.clear();
+        keep(in_hand_ - beside, work_);
+    }
+    co_return true;
+}
+
+// The next right rows of a partition with no left row, to be given as unmatched
+// without an index. False when they are used up.
+coro::CoroTask<dstd::Result<bool>> GraceJoin::next_unmatched(
+    std::int64_t max_rows) {
+    Current& c = *cur_;
+    auto reading = next_frame(*c.right, c.part->right.largest_bytes(),
+                              right_names_, max_rows);
+    auto rows = co_await std::move(reading).or_fail();
+    if (!rows) co_return false;
+    const auto marks = static_cast<std::uint64_t>(rows->num_rows());
+    auto asking = room(marks + least_piece(), marks + probe_share(),
+                       "give its right rows");
+    const auto got = co_await std::move(asking);
+    if (!got) co_return got.error();
+    c.share = *got - marks;
+    auto made =
+        HashJoin::make_unprobed(std::move(*rows), left_on_, right_on_, how_,
+                                suffix_, nulls_equal_, &loop_.promise());
+    if (!made) co_return made.error();
+    c.join.emplace(std::move(*made));
+    c.flushed = {};
+    keep(marks, c.share);
+    co_return true;
+}
+
+// Joins the next part of the right side of a partition joined block by block;
+// the left partition is then read again from the start. False when the right
+// side is used up.
 coro::CoroTask<dstd::Result<bool>> GraceJoin::next_block(
     std::int64_t max_rows) {
     // The last block is not held while the next one is read.
-    cur_->join.reset();
-    cur_->promise.release();
-    dstd::Optional<DataFrame> block;
-    if (how_ == JoinHow::Nest) {
-        auto group_task = next_group(max_rows);
-        block = co_await std::move(group_task).or_fail();
-    } else {
-        auto block_task = right_block(max_rows);
-        block = co_await std::move(block_task).or_fail();
+    drop_join();
+    if (cur_->right_only) {
+        auto task = next_unmatched(max_rows);
+        co_return co_await std::move(task);
     }
-    if (!block) co_return false;
-    auto started = start_join(std::move(*block));
-    if (!started) co_return started.error();
-    co_return true;
+    if (how_ != JoinHow::Nest) {
+        auto task = next_right_block(max_rows);
+        co_return co_await std::move(task);
+    }
+    dstd::Vector<DataFrame> rows;
+    auto reading = next_group(rows, max_rows);
+    const bool has_group = co_await std::move(reading).or_fail();
+    if (!has_group) co_return false;
+    auto building = build(std::move(rows), false);
+    co_return co_await std::move(building);
 }
 
 // The next probe of the current join: as many left rows as the output share
@@ -961,18 +1586,20 @@ coro::CoroTask<FrameResult> GraceJoin::probe_left(std::int64_t max_rows) {
         c.left_rows = std::move(f);
         c.left_at = 0;
     }
-    const std::uint64_t share = probe_share();
     if (!c.piece) {
         const std::int64_t left = c.left_rows->num_rows() - c.left_at;
-        const std::int64_t k =
-            c.out_row_bytes == 0
-                ? std::min(left, FIRST_PROBE_ROWS)
-                : lazy_internal::rows_within(
-                      share,
-                      static_cast<std::uint64_t>(
-                          static_cast<double>(c.out_row_bytes) *
-                          std::max(c.expansion, 1.0)),
-                      left);
+        std::int64_t k = c.out_row_bytes == 0
+                             ? std::min(left, FIRST_PROBE_ROWS)
+                             : lazy_internal::rows_within(
+                                   c.share,
+                                   static_cast<std::uint64_t>(
+                                       static_cast<double>(c.out_row_bytes) *
+                                       std::max(c.expansion, 1.0)),
+                                   left);
+        // A few rows with many matches each leave a last small piece. Rows for
+        // many shares do so less often, and take no longer list of pairs.
+        if (k < FIRST_PROBE_ROWS && c.expansion > FIRST_PROBE_ROWS)
+            k = lazy_internal::rows_within(c.share, c.out_row_bytes, left);
         auto piece = try_slice("join", *c.left_rows, c.left_at, k);
         if (!piece) co_return piece.error();
         c.piece = std::move(*piece);
@@ -983,7 +1610,7 @@ coro::CoroTask<FrameResult> GraceJoin::probe_left(std::int64_t max_rows) {
     if (c.blocks && defers_left(how_))
         matched = dstd::Span<std::uint8_t>(c.matched).subspan(
             static_cast<std::size_t>(c.left_base + c.left_at));
-    auto probed = c.join->probe_some(*c.piece, c.place, share, matched);
+    auto probed = c.join->probe_some(*c.piece, c.place, c.share, matched);
     if (!probed) co_return probed.error();
     DataFrame out = std::move(*probed);
     const std::int64_t k = std::max<std::int64_t>(c.place.left - from, 1);
@@ -1036,11 +1663,12 @@ coro::CoroTask<FrameResult> GraceJoin::deferred_left(std::int64_t max_rows) {
 
 // An empty right side gives the output layout: every row a probe sees is
 // unmatched.
-dstd::Result<void> GraceJoin::start_deferred() {
-    auto started = start_join(empty_right());
-    if (!started) return started.error();
+coro::CoroTask<dstd::Result<void>> GraceJoin::start_deferred() {
+    auto building = build({}, false);
+    const auto built = co_await std::move(building);
+    if (!built.has_value()) co_return built.error();
     cur_->last_pass = true;
-    return {};
+    co_return dstd::Result<void>{};
 }
 
 coro::CoroTask<FrameResult> GraceJoin::next(std::int64_t max_rows) {
@@ -1048,11 +1676,100 @@ coro::CoroTask<FrameResult> GraceJoin::next(std::int64_t max_rows) {
     auto step = next_rows(max_rows);
     auto made = co_await std::move(step);
     auto out = named("join", std::move(made));
-    if (!out) {
-        failure_ = out.error();
-        cur_.reset();
-    }
+    if (!out) fail(out.error());
     co_return out;
+}
+
+// Whether the join of `part` can have a row.
+bool GraceJoin::gives_rows(const Part& part) const {
+    if (part.left.rows() == 0)
+        return part.right.rows() != 0 && keeps_unmatched_right(how_);
+    return part.right.rows() != 0 ||
+           (how_ != JoinHow::Inner && how_ != JoinHow::Right &&
+            how_ != JoinHow::Semi);
+}
+
+// Joins the current partition at once. False when it does not fit beside its
+// probe and can be cut.
+coro::CoroTask<dstd::Result<bool>> GraceJoin::start_whole(
+    std::int64_t max_rows) {
+    Part& p = *cur_->part;
+    const bool can_cut = p.right.rows() > 1;
+    const std::uint64_t bytes = p.right.total_bytes();
+    // The stored bytes of one morsel are beside the rows.
+    const std::uint64_t need = bytes + p.right.largest_bytes();
+    if (can_cut && (bytes > loop_.bound() || need > most_room()))
+        co_return false;
+    auto asking = room(need, need, READ_ROWS);
+    const auto asked = co_await std::move(asking);
+    dstd::Result<dstd::Vector<DataFrame>> rows;
+    if (asked) {
+        auto reading = read_right(p.right, max_rows);
+        rows = co_await std::move(reading);
+    } else {
+        rows = asked.error();
+    }
+    if (!rows) {
+        if (!can_cut || !is_no_memory(rows.error())) co_return rows.error();
+        keep(0);
+        co_return false;
+    }
+    keep(bytes_of(*rows));
+    auto building = build(std::move(*rows), can_cut);
+    const auto built = co_await std::move(building);
+    if (built.has_value() && !built.value()) keep(0);
+    co_return built;
+}
+
+// Starts the join of a partition, or queues its parts.
+coro::CoroTask<dstd::Result<void>> GraceJoin::start_part(
+    Work work, std::int64_t max_rows) {
+    cur_.emplace();
+    Current& c = *cur_;
+    c.part = std::move(work.part);
+    Part& p = *c.part;
+    c.right_only = p.left.rows() == 0;
+    if (!c.right_only) {
+        auto starting = start_whole(max_rows);
+        const auto fits = co_await std::move(starting);
+        if (!fits.has_value()) co_return fits.error();
+        if (fits.value()) co_return dstd::Result<void>{};
+        // Equal hashes stay together in every split.
+        const bool is_one_hash = p.least_hash == p.most_hash;
+        if (!work.blocks && !is_one_hash && work.level < MAX_LEVEL) {
+            work.part = std::move(c.part);
+            cur_.reset();
+            auto splitting = split_part(std::move(work), max_rows);
+            co_return co_await std::move(splitting);
+        }
+        if (reads_heads()) {
+            auto heads = start_heads(max_rows);
+            co_return co_await std::move(heads);
+        }
+    }
+    c.blocks = true;
+    auto right = p.right.reader();
+    if (!right) co_return right.error();
+    c.right = std::move(*right);
+    if (c.right_only) co_return dstd::Result<void>{};
+    if (defers_left(how_)) {
+        auto sized =
+            c.matched.try_assign(static_cast<std::size_t>(p.left.rows()), 0);
+        if (!sized) co_return sized.error();
+    }
+    if (how_ == JoinHow::Nest)
+        c.runs.push_back(NestRun{{}, MAX_LEVEL + 1, false});
+    co_return dstd::Result<void>{};
+}
+
+// The files of a split go with the last of its parts.
+void GraceJoin::finish_part() noexcept {
+    cur_.reset();
+    levels_.resize(queue_.empty()
+                       ? 0
+                       : static_cast<std::size_t>(queue_.front().level) + 1);
+    frame_bytes_ = 0;
+    keep(0);
 }
 
 coro::CoroTask<FrameResult> GraceJoin::next_rows(std::int64_t max_rows) {
@@ -1061,75 +1778,37 @@ coro::CoroTask<FrameResult> GraceJoin::next_rows(std::int64_t max_rows) {
             if (queue_.empty()) co_return dstd::nullopt;
             Work work = std::move(queue_.front());
             queue_.pop_front();
-            Part& p = *work.part;
-            if (p.right_rows == 0 && p.left_rows == 0) continue;
-            JoinIndex index;
-            auto right_task = right_rows(p, max_rows, index);
-            auto ready = co_await std::move(right_task).or_fail();
-            cur_.emplace(Current{});
-            cur_->part = std::move(work.part);
-            bool over = !ready;
-            if (ready) {
-                auto started = start_join(std::move(*ready), index);
-                // No row has left, so the part can still go on as one that does
-                // not fit.
-                over = !started && cur_->part->right_rows > 1 &&
-                       started.error().is(dstd::Condition::OutOfMemory);
-                if (!started && !over) co_return started.error();
-            }
-            if (over && !work.blocks && work.level < MAX_LEVEL) {
-                work.part = std::move(cur_->part);
-                cur_.reset();
-                auto splitting = split_part(std::move(work), max_rows);
-                auto split_ok = co_await std::move(splitting);
-                if (!split_ok) co_return split_ok.error();
+            if (!gives_rows(*work.part)) {
+                work.part.reset();
+                finish_part();
                 continue;
             }
-            if (over && reads_heads()) {
-                auto right = cur_->part->right.reader();
-                if (!right) co_return right.error();
-                cur_->right = std::move(*right);
-                RowVector conflicts;
-                auto heads_task = lookup_heads(conflicts, max_rows);
-                DataFrame heads = co_await std::move(heads_task).or_fail();
-                auto started = start_join(std::move(heads));
-                if (!started) co_return started.error();
-                if (how_ == JoinHow::Lookup) {
-                    auto held = cur_->join->set_lookup_conflicts(conflicts);
-                    if (!held) co_return held.error();
-                }
-            } else if (over) {
-                cur_->blocks = true;
-                auto right = cur_->part->right.reader();
-                if (!right) co_return right.error();
-                cur_->right = std::move(*right);
-                if (defers_left(how_)) {
-                    const auto rows =
-                        static_cast<std::size_t>(cur_->part->left_rows);
-                    auto sized = cur_->matched.try_assign(rows, 0);
-                    if (!sized) co_return sized.error();
-                }
-                if (how_ == JoinHow::Nest)
-                    cur_->runs.push_back(NestRun{{}, MAX_LEVEL + 1, false});
-                auto block_task = next_block(max_rows);
-                auto next_block_ok = co_await std::move(block_task);
-                if (!next_block_ok.has_value()) co_return next_block_ok.error();
-                if (!next_block_ok.value()) {
-                    auto deferred = start_deferred();
-                    if (!deferred) co_return deferred.error();
-                }
-            }
-        }
-        if (cur_->last_pass) {
-            auto deferred_task = deferred_left(max_rows);
-            auto out = co_await std::move(deferred_task).or_fail();
-            if (out) {
-                co_return dstd::Optional<DataFrame>(std::move(*out));
-            }
-            cur_.reset();
+            auto starting = start_part(std::move(work), max_rows);
+            const auto started = co_await std::move(starting);
+            if (!started) co_return started.error();
             continue;
         }
-        if (cur_->left) {
+        Current& c = *cur_;
+        if (!c.join) {
+            auto block_task = next_block(max_rows);
+            const bool has_block = co_await std::move(block_task).or_fail();
+            if (has_block) continue;
+            if (c.right_only || !defers_left(how_)) {
+                finish_part();
+                continue;
+            }
+            auto starting = start_deferred();
+            const auto started = co_await std::move(starting);
+            if (!started) co_return started.error();
+        }
+        if (c.last_pass) {
+            auto deferred_task = deferred_left(max_rows);
+            auto out = co_await std::move(deferred_task).or_fail();
+            if (out) co_return dstd::Optional<DataFrame>(std::move(*out));
+            finish_part();
+            continue;
+        }
+        if (c.left) {
             auto probe_task = probe_left(max_rows);
             auto out = co_await std::move(probe_task).or_fail();
             if (out) {
@@ -1137,30 +1816,17 @@ coro::CoroTask<FrameResult> GraceJoin::next_rows(std::int64_t max_rows) {
                     co_return dstd::Optional<DataFrame>(std::move(*out));
                 continue;
             }
-            cur_->left.reset();
+            c.left.reset();
         }
-        auto rest = cur_->join->flush_some(left_names_, left_templates_,
-                                           cur_->flushed, probe_share());
+        auto rest = c.join->flush_some(left_names_, left_templates_, c.flushed,
+                                       c.share);
         if (!rest) co_return rest.error();
         if (rest->num_rows() > 0)
             co_return dstd::Optional<DataFrame>(std::move(*rest));
-        bool exhausted = false;
-        if (cur_->blocks) {
-            auto block_task = next_block(max_rows);
-            auto more = co_await std::move(block_task);
-            if (!more.has_value()) co_return more.error();
-            exhausted = !more.value();
-        }
-        if (exhausted) {
-            if (defers_left(how_)) {
-                auto deferred = start_deferred();
-                if (!deferred) co_return deferred.error();
-            } else {
-                cur_.reset();
-            }
-        } else if (!cur_->blocks) {
-            cur_.reset();
-        }
+        if (c.blocks)
+            c.join.reset();
+        else
+            finish_part();
     }
 }
 

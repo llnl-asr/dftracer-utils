@@ -416,6 +416,11 @@ class RunFiles {
 
     /// The memory of the morsels that wait, of every spool.
     std::uint64_t waiting_bytes() const noexcept { return waiting_bytes_; }
+    /// The rows in memory of every spool, those that wait with them, and what
+    /// the spools keep about their files, as @ref Spool::resident_bytes.
+    std::uint64_t resident_bytes() const noexcept {
+        return held_ + waiting_bytes_ + place_bytes_;
+    }
     /// Writes them. No reader may be open.
     dstd::Result<void> write_waiting();
     /// As @ref Writer::set_promise, for the files of all spools here and their
@@ -444,6 +449,7 @@ class RunFiles {
     std::uint64_t waiting_bytes_ = 0;
     dstd::Vector<Spool*> waiting_;  // those with morsels that wait
     std::uint64_t held_ = 0;
+    std::uint64_t place_bytes_ = 0;
     std::size_t taken_ = 0;
     dstd::Vector<File> files_;
     const memory::Reservation* promise_ = nullptr;
@@ -513,6 +519,8 @@ class Spool {
     std::uint64_t total_bytes() const noexcept { return total_bytes_; }
     /// The rows of every morsel added.
     std::int64_t rows() const noexcept { return rows_; }
+    /// The bytes of the largest morsel that a reader gives.
+    std::uint64_t largest_bytes() const noexcept { return largest_bytes_; }
 
    private:
     friend class RunFiles;
@@ -533,6 +541,7 @@ class Spool {
     dstd::Result<void> write_waiting();
     void forget_waiting() noexcept;
     void set_waiting_bytes(std::size_t bytes) noexcept;
+    std::size_t place_bytes() const noexcept;
     dstd::Result<void> open_run();
     dstd::Result<void> close_run();
     // Closes the run and opens a reader on it, or none when nothing spilled.
@@ -541,6 +550,7 @@ class Spool {
     std::uint64_t budget_;
     std::size_t bytes_ = 0;
     std::uint64_t total_bytes_ = 0;
+    std::uint64_t largest_bytes_ = 0;
     std::int64_t rows_ = 0;
     bool spilling_ = false;
     bool read_ = false;  // reader() ran: the spool no longer takes morsels
@@ -564,6 +574,9 @@ class Spool {
 /// the first read, and with a `budget` small morsels are written together.
 dstd::Vector<dstd::UniquePtr<Spool>> make_part_spools(std::size_t count,
                                                       std::uint64_t budget = 0);
+/// The same on `files`.
+dstd::Vector<dstd::UniquePtr<Spool>> make_part_spools(
+    std::size_t count, const dstd::SharedPtr<RunFiles>& files);
 
 }  // namespace dftracer::utils::dataframe::spill
 

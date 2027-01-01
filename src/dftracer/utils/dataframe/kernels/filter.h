@@ -87,6 +87,8 @@ dstd::Result<dstd::Vector<Series>> try_take_all(
 /// positions), so the index list is not scanned at all.
 dstd::Result<dstd::Vector<Series>> try_take_all_ascending(
     dstd::Span<const Series> columns, const std::int64_t* idx, std::int64_t n);
+dstd::Result<dstd::Vector<Series>> try_take_all_ascending(
+    dstd::Span<const Series> columns, const std::int32_t* idx, std::int64_t n);
 /// Every column of a frame of `n` rows filtered by the flat mask `bits`,
 /// whose set rows are the rising `idx` (`count` of them). A FLAT column of
 /// 4- or 8-byte cells is copied from the bits, the rest gathered by `idx`,

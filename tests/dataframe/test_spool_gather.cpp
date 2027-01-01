@@ -387,8 +387,8 @@ TEST_SUITE("spool gather") {
         dstd::Vector<Series> templates;
         for (const Series& c : left.columns) templates.push_back(c.share());
         join->start(std::move(templates));
-        CHECK(join->waiting_bytes() == 0);
         dftu_utils_test::ok(join->write_waiting());
+        CHECK(join->waiting_bytes() == 0);
         std::int64_t rows = 0;
         for (;;) {
             const auto out = dftu_utils_test::ok(

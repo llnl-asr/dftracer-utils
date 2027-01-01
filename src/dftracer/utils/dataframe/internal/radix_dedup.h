@@ -51,24 +51,27 @@ inline dstd::Vector<std::size_t> bucket_starts(dstd::Span<std::size_t> counts,
     return start;
 }
 
-/// The rows of each part, ascending, in one list.
-struct PartRows {
+/// The rows of each part, ascending, in one list of `Row`, an integer type.
+template <class Row>
+struct PartRowsOf {
     /// What a row in no part has.
     static constexpr std::uint16_t NONE =
         std::numeric_limits<std::uint16_t>::max();
 
-    dstd::Span<const std::int64_t> of(std::size_t part) const {
+    dstd::Span<const Row> of(std::size_t part) const {
         return {rows.data() + starts[part], starts[part + 1] - starts[part]};
     }
 
-    Scratch<std::int64_t> rows;
+    Scratch<Row> rows;
     dstd::Vector<std::size_t> starts;
 };
+using PartRows = PartRowsOf<std::int64_t>;
 
 /// Puts each row of [0, n) in the part that `part_of(row)` gives, of `parts`.
-template <class PartOf>
-dstd::Result<PartRows> rows_by_part(std::int64_t n, std::size_t parts,
-                                    PartOf&& part_of) {
+/// `Row` must hold `n`.
+template <class Row = std::int64_t, class PartOf>
+dstd::Result<PartRowsOf<Row>> rows_by_part(std::int64_t n, std::size_t parts,
+                                           PartOf&& part_of) {
     const auto rows = static_cast<std::size_t>(n);
     DFTRACER_UTILS_TRY(auto part, Scratch<std::uint16_t>::try_make(rows));
     dstd::Vector<std::size_t> place(parts, 0);
@@ -77,13 +80,12 @@ dstd::Result<PartRows> rows_by_part(std::int64_t n, std::size_t parts,
             static_cast<std::uint16_t>(part_of(static_cast<std::int64_t>(j)));
         if (part[j] != PartRows::NONE) ++place[part[j]];
     }
-    PartRows out;
+    PartRowsOf<Row> out;
     out.starts = bucket_starts(place, 1, parts);
-    DFTRACER_UTILS_TRY(out.rows,
-                       Scratch<std::int64_t>::try_make(out.starts.back()));
+    DFTRACER_UTILS_TRY(out.rows, Scratch<Row>::try_make(out.starts.back()));
     for (std::size_t j = 0; j < rows; ++j)
         if (part[j] != PartRows::NONE)
-            out.rows[place[part[j]]++] = static_cast<std::int64_t>(j);
+            out.rows[place[part[j]]++] = static_cast<Row>(j);
     return out;
 }
 

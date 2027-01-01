@@ -1991,14 +1991,25 @@ dstd::Vector<Series> take_all(dstd::Span<const Series> columns,
     return or_end([&] { return try_take_all(columns, idx, n); });
 }
 
-dstd::Result<dstd::Vector<Series>> try_take_all_ascending(
-    dstd::Span<const Series> columns, const std::int64_t* idx, std::int64_t n) {
+template <class Idx>
+static dstd::Result<dstd::Vector<Series>> take_ascending(
+    dstd::Span<const Series> columns, const Idx* idx, std::int64_t n) {
     assert(std::adjacent_find(idx, idx + n, std::greater_equal<>()) ==
                idx + n &&
            (n == 0 || idx[0] >= 0));
     const IdxInfo info{n > 0 ? idx[n - 1] : -1, false, true,
                        n > 0 && idx[n - 1] - idx[0] == n - 1};
     return take_known(columns, idx, n, info);
+}
+
+dstd::Result<dstd::Vector<Series>> try_take_all_ascending(
+    dstd::Span<const Series> columns, const std::int64_t* idx, std::int64_t n) {
+    return take_ascending(columns, idx, n);
+}
+
+dstd::Result<dstd::Vector<Series>> try_take_all_ascending(
+    dstd::Span<const Series> columns, const std::int32_t* idx, std::int64_t n) {
+    return take_ascending(columns, idx, n);
 }
 
 namespace {

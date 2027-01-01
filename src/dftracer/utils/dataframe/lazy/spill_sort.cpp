@@ -203,8 +203,6 @@ bool is_varwidth_text(TypeId t) {
     return value_domain(physical_type(t)) == ValueDomain::Bytes;
 }
 
-bool is_wide_int(TypeId t) { return t == TypeId::Int64 || t == TypeId::Uint64; }
-
 // Whether `c` can hold an integer that no double equals.
 bool has_inexact_ints(const Series& c) {
     if (!is_wide_int(c.type())) return false;

@@ -4,6 +4,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
+#include <dataframe/disk_room.h>
 #include <dataframe/frame_parts_cursor.h>
 #include <dataframe/frame_values.h>
 #include <dataframe/morsel_stream.h>
@@ -13,9 +14,11 @@
 #include <dftracer/utils/dataframe/grace_join.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/join.h>
+#include <dftracer/utils/dataframe/kernels/dictionary.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/budget.h>
@@ -26,9 +29,11 @@
 #include <doctest/doctest.h>
 #include <runtime/cap_wait.h>
 #include <task_result.h>
+#include <testing_utilities.h>
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -532,4 +537,346 @@ TEST_CASE("rows that wait on disk for their type count their places") {
     };
     const std::size_t few = most_reserved(2);
     CHECK(most_reserved(PARTS) >= few + PARTS * sizeof(std::int64_t));
+}
+
+namespace {
+
+bool is_empty(const dftu_utils_test::SpillDir& folder) {
+    return dftu_utils_test::list_dir(folder.dir.path()).empty();
+}
+
+// What the counters of the partitions have gained.
+struct Counts {
+    std::uint64_t splits = g_grace_split_count.load();
+    std::uint64_t indexes = g_grace_index_count.load();
+    std::uint64_t blocks = grace_join_blocks();
+    Counts since() const {
+        Counts now;
+        now.splits -= splits;
+        now.indexes -= indexes;
+        now.blocks -= blocks;
+        return now;
+    }
+};
+
+dstd::Vector<dstd::String> joined_rows(const DataFrame& left,
+                                       const DataFrame& right, JoinHow how) {
+    const dstd::String on[] = {dstd::String("k")};
+    return sorted_rows({{ok(left.join(right, on, how))}});
+}
+
+// One key in many texts, and a wide value beside each.
+struct Spelled {
+    DataFrame left;
+    DataFrame right;
+};
+
+Spelled spelled_ones(bool is_json, std::size_t count, std::size_t width) {
+    dstd::Vector<dstd::String> rights;
+    for (std::size_t i = 0; i < count; ++i)
+        rights.push_back("1." + dstd::String(i + 1, '0'));
+    dstd::Vector<dstd::String> lefts{"1.0", "1.000", "2"};
+    const dstd::Vector<dstd::String> wide(count, dstd::String(width, 'w'));
+    Spelled out{
+        frame({"k", "l"}, Series::strings(lefts), i64s({0, 1, 2})),
+        frame({"k", "r"}, Series::strings(rights), Series::strings(wide))};
+    if (is_json) {
+        out.left.columns[0] = out.left.columns[0].as_json();
+        out.right.columns[0] = out.right.columns[0].as_json();
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("first rows that do not fit end a join from disk with an error") {
+    constexpr std::uint64_t BUDGET = std::uint64_t{1} << 20;
+    constexpr std::size_t ROWS = 300;
+    constexpr std::size_t WIDTH = std::size_t{1} << 14;
+    for (const bool is_json : {true, false}) {
+        const Spelled in = spelled_ones(is_json, ROWS, WIDTH);
+        for (const JoinHow how :
+             {JoinHow::Lookup, JoinHow::Semi, JoinHow::Anti}) {
+            CAPTURE(is_json);
+            CAPTURE(static_cast<int>(how));
+            // They are over the budget, and go on with a warning.
+            const Counts before;
+            const auto rows =
+                ok(all_of(*on_disk(in.left, in.right, how, BUDGET)));
+            CHECK(has_rows(rows, joined_rows(in.left, in.right, how)));
+            CHECK(before.since().splits == 0);
+            const std::uint64_t reads = before.since().blocks;
+            CHECK(reads > 16);
+
+            const auto join = on_disk(in.left, in.right, how, BUDGET);
+            const auto got = [&] {
+                const cap_wait::CapRoom cap(ROWS * WIDTH / 2);
+                return all_of(*join);
+            }();
+            REQUIRE_FALSE(got);
+            CHECK(got.error().is(dstd::Condition::OutOfMemory));
+            const dstd::StringView text = got.error().c_str();
+            CAPTURE(text);
+            CHECK(text.starts_with("join: no memory for "));
+            CHECK(before.since().blocks > reads);
+            const auto again = all_of(*join);
+            REQUIRE_FALSE(again);
+            CHECK(again.error().c_str() == text);
+        }
+    }
+}
+
+TEST_CASE("the first rows of a join from disk are asked for") {
+    const Spelled in = spelled_ones(true, 64, 4096);
+    for (const JoinHow how : {JoinHow::Lookup, JoinHow::Semi, JoinHow::Anti}) {
+        CAPTURE(static_cast<int>(how));
+        const auto want = joined_rows(in.left, in.right, how);
+        int of_heads = 0;
+        for (int nth = 1;; ++nth) {
+            CAPTURE(nth);
+            const auto join = on_disk(in.left, in.right, how, 1 << 16);
+            g_grace_refused_ask = nth;
+            auto got = all_of(*join);
+            if (g_grace_refused_ask.exchange(0) != 0) {
+                CHECK(has_rows(ok(std::move(got)), want));
+                break;
+            }
+            if (got) {
+                CHECK(has_rows(*got, want));
+                continue;
+            }
+            const dstd::StringView text = got.error().c_str();
+            CAPTURE(text);
+            CHECK(text.starts_with("join: "));
+            of_heads += text.ends_with("to keep the first row of each key");
+        }
+        CHECK(of_heads > 0);
+    }
+}
+
+TEST_CASE("keys that one double stands for are not split and stay apart") {
+    constexpr std::int64_t TWO_53 = std::int64_t{1} << 53;
+    constexpr std::int64_t ROWS = 1 << 12;
+    dstd::Vector<std::int64_t> keys;
+    for (std::int64_t i = 0; i < ROWS; ++i) keys.push_back(TWO_53 + i % 2);
+    // A lookup takes one value for each key.
+    const DataFrame right = frame({"k", "r"}, i64s(keys), i64s(keys));
+    const DataFrame left =
+        frame({"k", "l"}, i64s({TWO_53, TWO_53 + 1, TWO_53 + 2, 7}),
+              i64s({0, 1, 2, 3}));
+    for (const JoinHow how : HOWS) {
+        CAPTURE(static_cast<int>(how));
+        const Counts before;
+        const auto rows = ok(all_of(*on_disk(
+            left, right, how, price(right, left.columns[0], how, ROWS) / 2)));
+        CHECK(has_rows(rows, joined_rows(left, right, how)));
+        CHECK(before.since().splits == 0);
+        CHECK(before.since().blocks > 0);
+    }
+}
+
+TEST_CASE("a part on disk that fits alone but not beside its probe is split") {
+    constexpr std::int64_t FIRST_PARTS = 32;
+    constexpr std::int64_t ROWS = FIRST_PARTS * 2048;
+    const auto all = spellings(ROWS, ROWS / 2);
+    struct Case {
+        const Spelling& keys;
+        bool has_other;
+        JoinHow how;
+    };
+    const Case cases[] = {{all[0], false, JoinHow::Inner},
+                          {all[0], true, JoinHow::Left},
+                          {all[1], true, JoinHow::Right},
+                          {all[1], true, JoinHow::Lookup}};
+    // The pieces can spell the key in two ways.
+    const auto numbers_of = [](dstd::Vector<DataFrame> parts) {
+        for (DataFrame& f : parts) {
+            f.names.erase(f.names.begin());
+            f.columns.erase(f.columns.begin());
+        }
+        return sorted_rows(parts);
+    };
+    for (const auto& [keys, has_other, how] : cases) {
+        CAPTURE(keys.name);
+        CAPTURE(static_cast<int>(how));
+        const Series& key = has_other ? keys.other : keys.same;
+        const DataFrame right = numbered(keys.right, "r");
+        const DataFrame left = numbered(key, "l");
+        const std::uint64_t part = price(right, key, how, ROWS) / FIRST_PARTS;
+        const dstd::String on[] = {dstd::String("k")};
+        dstd::Vector<DataFrame> whole;
+        whole.push_back(ok(left.join(right, on, how)));
+        const auto want = numbers_of(std::move(whole));
+        const auto splits = [&](std::uint64_t budget) {
+            const Counts before;
+            const bool is_same =
+                numbers_of(ok(all_of(*on_disk(left, right, how, budget)))) ==
+                want;
+            CHECK(is_same);
+            return before.since().splits;
+        };
+        // Parts differ by some rows, so each one fits alone.
+        CHECK(splits(part * 10 / 9) == FIRST_PARTS);
+        CHECK(splits(part * 2) == 0);
+    }
+}
+
+TEST_CASE("a part with no row on one side is not split or indexed") {
+    constexpr std::int64_t ROWS = 1 << 13;
+    constexpr std::uint64_t BUDGET = std::uint64_t{1} << 16;
+    dstd::Vector<std::int64_t> many;
+    dstd::Vector<std::int64_t> ids;
+    // Rows with no key take many budgets, and so does each key of the others.
+    for (std::int64_t i = 0; i < ROWS; ++i) {
+        many.push_back(i % 32 * 100);
+        ids.push_back(i);
+    }
+    const Series keys =
+        i64s(many, dstd::Vector<std::uint8_t>(ROWS / 8, 0b01010101));
+    const DataFrame large_left = frame({"k", "l"}, keys.share(), i64s(ids));
+    const DataFrame large_right = frame({"k", "r"}, keys.share(), i64s(ids));
+    const DataFrame few_left =
+        frame({"k", "l"}, i64s({0, 7}, {0b10}), i64s({0, 1}));
+    const DataFrame few_right =
+        frame({"k", "r"}, i64s({0, 7}, {0b10}), i64s({0, 1}));
+    for (const JoinHow how : HOWS) {
+        CAPTURE(static_cast<int>(how));
+        for (const bool is_right : {true, false}) {
+            CAPTURE(is_right);
+            const DataFrame& left = is_right ? few_left : large_left;
+            const DataFrame& right = is_right ? large_right : few_right;
+            const Counts before;
+            const auto rows = ok(all_of(*on_disk(left, right, how, BUDGET)));
+            CHECK(has_rows(rows, joined_rows(left, right, how)));
+            const Counts seen = before.since();
+            CHECK(seen.splits == 0);
+            CHECK(seen.indexes == 0);
+        }
+    }
+}
+
+TEST_CASE("a join from disk that is refused room loses no row and no file") {
+    const dftu_utils_test::SpillDir folder;
+    constexpr std::int64_t ROWS = 1 << 11;
+    dstd::Vector<std::int64_t> few;
+    for (std::int64_t i = 0; i < ROWS; ++i) few.push_back(i % 2);
+    const auto keys = spellings(ROWS, 200);
+    struct Case {
+        bool is_split;
+        DataFrame left;
+        DataFrame right;
+    };
+    const Case cases[] = {
+        {true, numbered(keys[0].same, "l"), numbered(keys[0].right, "r")},
+        {false, frame({"k", "l"}, i64s({0, 1, 2}), i64s({0, 1, 2})),
+         frame({"k", "r"}, i64s(few), i64s(few))}};
+    enum class Refused { Ask, Request };
+    for (const Case& c : cases) {
+        CAPTURE(c.is_split);
+        for (const JoinHow how : HOWS) {
+            CAPTURE(static_cast<int>(how));
+            const std::uint64_t budget =
+                price(c.right, c.left.columns[0], how, ROWS) / 64;
+            const auto want = joined_rows(c.left, c.right, how);
+            for (const Refused what : {Refused::Ask, Refused::Request}) {
+                CAPTURE(static_cast<int>(what));
+                int recovered = 0;
+                int failed = 0;
+                for (int nth = 1;; nth += 1 + nth / 8) {
+                    CAPTURE(nth);
+                    bool was_refused = false;
+                    const auto got =
+                        [&]() -> dstd::Result<dstd::Vector<DataFrame>> {
+                        auto join = ok(GraceJoin::make(
+                            dstd::to_strings(c.left.names),
+                            dstd::to_strings(c.right.names), {"k"}, {"k"}, how,
+                            "_right", budget));
+                        g_grace_refused_ask = what == Refused::Ask ? nth : 0;
+                        const RefuseNth hook(
+                            what == Refused::Request ? nth : INT_MAX);
+                        const auto seen = dstd::defer([&] {
+                            was_refused = what == Refused::Ask
+                                              ? g_grace_refused_ask == 0
+                                              : hook.was_refused();
+                            g_grace_refused_ask = 0;
+                        });
+                        DFTRACER_UTILS_TRY_VOID(join->add_right(c.right));
+                        DFTRACER_UTILS_TRY_VOID(join->add_left(c.left));
+                        dstd::Vector<Series> templates;
+                        for (const Series& s : c.left.columns)
+                            templates.push_back(s.share());
+                        join->start(std::move(templates));
+                        return all_of(*join);
+                    }();
+                    if (got) {
+                        CHECK(has_rows(*got, want));
+                        recovered += was_refused;
+                    } else {
+                        CHECK(got.error().is(dstd::Condition::OutOfMemory));
+                        ++failed;
+                    }
+                    CHECK(is_empty(folder));
+                    if (!was_refused) break;
+                }
+                // The first rows and the lists of a key have no smaller form.
+                const bool is_whole = is_keys_only(how) ||
+                                      how == JoinHow::Lookup ||
+                                      how == JoinHow::Nest;
+                if (what == Refused::Request || c.is_split || !is_whole)
+                    CHECK(recovered > 0);
+                CHECK(failed > 0);
+            }
+        }
+    }
+}
+
+TEST_CASE("a join from disk that is stopped leaves no file and no promise") {
+    const dftu_utils_test::SpillDir folder;
+    constexpr std::int64_t ROWS = 1 << 15;
+    const auto keys = spellings(ROWS, 300);
+    const DataFrame right = numbered(keys[0].right, "r");
+    const DataFrame left = numbered(keys[0].same, "l");
+    for (const JoinHow how : HOWS) {
+        CAPTURE(static_cast<int>(how));
+        const std::size_t before = promised();
+        auto join = on_disk(left, right, how,
+                            price(right, left.columns[0], how, ROWS) / 64);
+        CHECK(ok(default_runtime().submit(join->next(1)).get()).has_value());
+        CHECK_FALSE(is_empty(folder));
+        CHECK(promised() > before);
+        join.reset();
+        CHECK(is_empty(folder));
+        CHECK(promised() == before);
+    }
+}
+
+TEST_CASE("a split makes a dictionary FLAT a piece at a time") {
+    // Few long texts that many rows share: FLAT they take 32 MiB.
+    constexpr std::int64_t ROWS = 1 << 15;
+    constexpr std::size_t WIDTH = std::size_t{1} << 10;
+    constexpr std::uint64_t MIB = std::uint64_t{1} << 20;
+    dstd::Vector<dstd::String> texts;
+    dstd::Vector<std::int32_t> codes;
+    dstd::Vector<std::int64_t> keys;
+    for (char c = 'a'; c < 'e'; ++c) texts.emplace_back(WIDTH, c);
+    for (std::int64_t i = 0; i < ROWS; ++i) {
+        codes.push_back(static_cast<std::int32_t>(i % 4));
+        keys.push_back(i);
+    }
+    const DataFrame right =
+        frame({"k", "r"}, i64s(keys),
+              dictionary_from_codes(codes, Series::strings(texts), nullptr));
+    const DataFrame left = frame({"k", "l"}, i64s({1, 6, -1}), i64s({0, 1, 2}));
+    const auto join = ok(GraceJoin::make({"k", "l"}, {"k", "r"}, {"k"}, {"k"},
+                                         JoinHow::Inner, "_right", 4 * MIB));
+    {
+        const cap_wait::CapRoom cap(12 * MIB);
+        ok(join->add_right(right));
+        ok(join->add_left(left));
+        dstd::Vector<Series> templates;
+        for (const Series& c : left.columns) templates.push_back(c.share());
+        join->start(std::move(templates));
+        CHECK(has_rows(ok(all_of(*join)),
+                       joined_rows(left, right, JoinHow::Inner)));
+    }
 }

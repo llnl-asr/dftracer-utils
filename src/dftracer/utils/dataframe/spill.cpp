@@ -30,6 +30,7 @@
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/ptr_hash.h>
+#include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/try_reserve.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -1408,6 +1409,7 @@ Spool::Spool(std::uint64_t budget, dstd::SharedPtr<RunFiles> files)
     : budget_(budget), files_(std::move(files)) {}
 
 void Spool::drop() noexcept {
+    if (files_) files_->place_bytes_ -= place_bytes();
     mem_ = dstd::Vector<Morsel>();
     offsets_ = dstd::Vector<std::uint64_t>();
     splits_ = dstd::Vector<dstd::Pair<std::size_t, std::size_t>>();
@@ -1427,15 +1429,25 @@ void Spool::set_promise(const memory::Reservation* promise) noexcept {
     if (prefix_) prefix_->set_promise(promise);
 }
 
+std::size_t Spool::place_bytes() const noexcept {
+    return offsets_.capacity() * sizeof(offsets_[0]) +
+           splits_.capacity() * sizeof(splits_[0]);
+}
+
 std::uint64_t Spool::resident_bytes() const noexcept {
-    return memory_bytes() + offsets_.capacity() * sizeof(offsets_[0]) +
-           splits_.capacity() * sizeof(splits_[0]) +
+    return memory_bytes() + place_bytes() +
            (prefix_ ? prefix_->resident_bytes() : 0);
 }
 
 dstd::Result<void> Spool::write(Writer& writer,
                                 dstd::Span<const Series> columns,
                                 std::int64_t rows) {
+    const std::size_t before = place_bytes();
+    const auto places = dstd::defer([&] {
+        if (files_) files_->place_bytes_ += place_bytes() - before;
+    });
+    largest_bytes_ =
+        std::max<std::uint64_t>(largest_bytes_, columns_bytes(columns));
     std::int64_t piece_rows = rows;
 #if DFTRACER_UTILS_TEST_PROBES
     const auto limit = g_spool_row_limit.load(std::memory_order_relaxed);
@@ -1488,6 +1500,7 @@ dstd::Result<void> Spool::keep(dstd::Vector<Series> columns, std::int64_t rows,
     }
     if (!spilling_) {
         bytes_ += bytes;
+        largest_bytes_ = std::max<std::uint64_t>(largest_bytes_, bytes);
         if (files_) files_->held_ += bytes;
         Morsel m;
         m.rows = rows;
@@ -1766,8 +1779,13 @@ dstd::Result<dstd::UniquePtr<Cursor>> Spool::reverse_reader(Reverse order) {
 
 dstd::Vector<dstd::UniquePtr<Spool>> make_part_spools(std::size_t count,
                                                       std::uint64_t budget) {
-    const auto files = dstd::make_shared<RunFiles>(
-        std::size_t{1}, std::uint64_t{0}, budget, count);
+    return make_part_spools(
+        count, dstd::make_shared<RunFiles>(std::size_t{1}, std::uint64_t{0},
+                                           budget, count));
+}
+
+dstd::Vector<dstd::UniquePtr<Spool>> make_part_spools(
+    std::size_t count, const dstd::SharedPtr<RunFiles>& files) {
     dstd::Vector<dstd::UniquePtr<Spool>> out;
     out.reserve(count);
     for (std::size_t i = 0; i < count; ++i)

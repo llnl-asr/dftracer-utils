@@ -3021,7 +3021,7 @@ class JoinCursor : public EndingCursor {
           left_in_order_(join_adds_rows(how) || pick >= RowPick::ByPlace) {}
 
     std::uint64_t resident_bytes() const override {
-        return governor_.reserved();
+        return governor_.reserved() + (grace_ ? grace_->resident_bytes() : 0);
     }
 
    protected:
@@ -3240,6 +3240,7 @@ class JoinCursor : public EndingCursor {
         dstd::Vector<dstd::String> left_names = sch_;
         dstd::Vector<dstd::String> right_names = dstd::to_strings(names);
         if (ordered_) name_row_numbers(left_names, right_names);
+        memory::detail::Scope scope{run_};
         // The sort of next_sorted runs beside the join.
         auto made = GraceJoin::make(
             std::move(left_names), std::move(right_names), left_on_, right_on_,
@@ -3252,27 +3253,27 @@ class JoinCursor : public EndingCursor {
 
     // The keys of all `parts` get one type before the split, as a partition can
     // hold rows of one part only. The lists of a nest need one type too.
-    dstd::Result<void> spill_right(dstd::Span<DataFrame> parts) {
+    coro::CoroTask<dstd::Result<void>> spill_right(
+        dstd::Vector<DataFrame> parts) {
         Shapes shapes;
-        for (const DataFrame& p : parts) DFTRACER_UTILS_TRY_VOID(shapes.add(p));
-        const auto shape = shapes.common();
-        if (!shape) return shape.error();
-        for (DataFrame& p : parts) {
-            auto added = add_aligned(std::move(p), *shape);
-            if (!added) return added;
+        for (const DataFrame& p : parts) {
+            const auto added = shapes.add(p);
+            if (!added) co_return added.error();
         }
-        return write_waiting();
-    }
-
-    // Reserves the memory of the pieces that wait for a write, and writes them
-    // when it is refused or asked for.
-    dstd::Result<void> charge_waiting() {
-        const std::uint64_t waiting = grace_->waiting_bytes();
-        const std::uint64_t bytes = spooled_bytes_ + waiting;
-        // The parts can have written most of it by themselves.
-        if (bytes < governor_.reserved() / 2) governor_.spilled(bytes, waiting);
-        if (governor_.check(bytes, waiting) == 0) return {};
-        return write_waiting();
+        const auto shape = shapes.common();
+        if (!shape) co_return shape.error();
+        std::uint64_t left = governor_.reserved();
+        for (DataFrame& p : parts) {
+            // From here on the join counts them.
+            left = dstd::bits::sub_sat<std::uint64_t>(
+                left, spill::columns_bytes(p.columns));
+            governor_.spilled(left);
+            auto adding = add_aligned(std::move(p), *shape);
+            auto added = co_await std::move(adding);
+            if (!added) co_return added;
+        }
+        governor_.spilled(0);
+        co_return grace_->write_waiting();
     }
 
     // Nothing of it is on offer.
@@ -3287,14 +3288,16 @@ class JoinCursor : public EndingCursor {
         return wrote;
     }
 
-    dstd::Result<void> add_aligned(DataFrame f, const DataFrame& shape) {
+    coro::CoroTask<dstd::Result<void>> add_aligned(DataFrame f,
+                                                   const DataFrame& shape) {
         auto part = aligned(std::move(f), shape);
-        if (!part) return part.error();
+        if (!part) co_return part.error();
         if (!grace_) {
             auto started = start_spill(part->names);
-            if (!started) return started;
+            if (!started) co_return started;
         }
-        return add_right(std::move(*part));
+        auto adding = add_right(std::move(*part));
+        co_return co_await std::move(adding);
     }
 
     coro::CoroTask<dstd::Result<void>> split_spooled(SpooledFrames& frames,
@@ -3309,11 +3312,10 @@ class JoinCursor : public EndingCursor {
                 auto m = co_await std::move(reading).or_fail();
                 if (!m) dstd::fatal("join: a spooled right frame is missing");
                 rows -= m->rows;
-                auto added =
-                    add_aligned(DataFrame{frames.shapes.kinds[run.first].names,
-                                          std::move(m->columns)},
-                                *shape);
-                if (added) added = charge_waiting();
+                DataFrame rows_read{frames.shapes.kinds[run.first].names,
+                                    std::move(m->columns)};
+                auto adding = add_aligned(std::move(rows_read), *shape);
+                auto added = co_await std::move(adding);
                 if (!added) co_return added;
             }
         }
@@ -3321,7 +3323,8 @@ class JoinCursor : public EndingCursor {
         if (!grace_) {
             auto none = try_slice({}, frames.shapes.kinds.front(), 0, 0);
             if (!none) co_return none.error();
-            co_return add_aligned(std::move(*none), *shape);
+            auto adding = add_aligned(std::move(*none), *shape);
+            co_return co_await std::move(adding);
         }
         co_return dstd::Result<void>{};
     }
@@ -3363,12 +3366,16 @@ class JoinCursor : public EndingCursor {
                 if (!keys) co_return keys.error();
                 *df = std::move(*keys);
             }
-            if (grace_ || !spooled.runs.empty()) {
-                auto added = grace_ ? add_right(std::move(*df))
-                                    : spooled.add(std::move(*df));
-                if (added && grace_) added = charge_waiting();
+            if (grace_) {
+                auto adding = add_right(std::move(*df));
+                auto added = co_await std::move(adding);
                 if (!added) co_return added;
-                if (!grace_) hold_spooled(spooled);
+                continue;
+            }
+            if (!spooled.runs.empty()) {
+                auto added = spooled.add(std::move(*df));
+                if (!added) co_return added;
+                hold_spooled(spooled);
                 continue;
             }
             if (spill)
@@ -3386,8 +3393,9 @@ class JoinCursor : public EndingCursor {
                 governor_.spilled(0);
                 hold_spooled(spooled);
             } else {
-                auto added = spill_right(parts);
-                if (!added) co_return added;
+                auto spilling = spill_right(std::move(parts));
+                auto spilled = co_await std::move(spilling);
+                if (!spilled) co_return spilled;
             }
             parts.clear();
             seen.clear();
@@ -3405,8 +3413,11 @@ class JoinCursor : public EndingCursor {
             const auto peak =
                 join_build_peak(parts, bytes, left_fields_, left_on_, right_on_,
                                 how_, nulls_equal_, index.emplace());
-            if (peak > budget_ || governor_.check(peak, peak, build_limit) != 0)
-                co_return spill_right(parts);
+            if (peak > budget_ ||
+                governor_.check(peak, peak, build_limit) != 0) {
+                auto spilling = spill_right(std::move(parts));
+                co_return co_await std::move(spilling);
+            }
         }
         governor_.settle();
         auto starting = start_from_parts(std::move(parts), index);
@@ -3634,7 +3645,10 @@ class JoinCursor : public EndingCursor {
         // No row has left, so the right side can still be split.
         if (!can_split || !made.error().is(dstd::Condition::OutOfMemory))
             co_return made.error();
-        co_return spill_right({&kept, 1});
+        dstd::Vector<DataFrame> parts;
+        parts.push_back(std::move(kept));
+        auto spilling = spill_right(std::move(parts));
+        co_return co_await std::move(spilling);
     }
 
     // A spilled join gives its rows by partition. When a later op finds rows by
@@ -3682,14 +3696,15 @@ class JoinCursor : public EndingCursor {
         return {};
     }
 
-    dstd::Result<void> add_right(DataFrame f) {
+    coro::CoroTask<dstd::Result<void>> add_right(DataFrame f) {
         if (numbers_right()) {
             const std::int64_t from = right_seen_;
             right_seen_ += f.num_rows();
             auto numbered = append_row_numbers(f, right_row_, from);
-            if (!numbered) return numbered;
+            if (!numbered) co_return numbered;
         }
-        return grace_->add_right(f);
+        auto taking = grace_->take_right(f);
+        co_return co_await std::move(taking);
     }
 
     // The rows of `grace`, `first` before the others.
@@ -3766,9 +3781,9 @@ class JoinCursor : public EndingCursor {
             if (templates_.empty())
                 for (const Series& c : left.columns)
                     templates_.push_back(c.share());
-            auto added = grace_->add_left(left);
-            if (added) added = charge_waiting();
-            if (!added) co_return added.error();
+            auto taking = grace_->take_left(left);
+            const auto taken = co_await std::move(taking);
+            if (!taken) co_return taken.error();
         }
         if (!started_) {
             if (templates_.empty() && !keeps_unmatched_right(how_)) {

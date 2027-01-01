@@ -47,6 +47,9 @@ struct Reply {
  */
 class Holder final : public memory::detail::Reclaimer {
    public:
+    /// What an operation may always take, also past a smaller budget.
+    static constexpr std::uint64_t LEAST_FLOOR = std::uint64_t{64} << 10;
+
     /// Whether a spill can leave memory. Asked once, before the first spill.
     using CanSpill = bool (*)();
 

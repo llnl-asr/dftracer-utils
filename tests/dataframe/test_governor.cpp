@@ -15,6 +15,7 @@
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/exec/parts.h>
 #include <dftracer/utils/dataframe/expr.h>
+#include <dftracer/utils/dataframe/grace_join.h>
 #include <dftracer/utils/dataframe/internal/cell_ops.h>
 #include <dftracer/utils/dataframe/internal/governor.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
@@ -579,38 +580,75 @@ LazyFrame large_right() {
 }  // namespace
 
 TEST_CASE("a request makes a join on disk write the rows that wait") {
-    Budget budget(BUDGET);
-    const LazyFrame right = large_right();
-    const Asked r = run_asked(
-        [&](LazyFrame left) { return left.join(right, {"k"}); }, "plan/join");
-    check_gave_back(r);
+    // So large that more rows wait than a request leaves to an operation.
+    constexpr std::uint64_t LARGE = 64 * MIB;
+    constexpr std::int64_t LEFT_MORSELS = 32;
+    constexpr std::int64_t LEFT_ROWS = 4096;
+    Budget budget(LARGE);
+    DataFrame right;
+    right.names = dstd::make_shared_strings({"k"});
+    dstd::Vector<std::int64_t> keys(static_cast<std::size_t>(KEYS));
+    std::iota(keys.begin(), keys.end(), 0);
+    right.columns.push_back(Series::flat_i64(keys.data(), KEYS));
+    const DataFrame left = Hooked(LEFT_MORSELS, LEFT_ROWS, nullptr).whole();
+    const auto join = dftu_utils_test::ok(
+        GraceJoin::make(dstd::to_strings(left.names), {"k"}, {"k"}, {"k"},
+                        JoinHow::Inner, "_r", LARGE));
+    dftu_utils_test::ok(join->add_right(right));
+    std::uint64_t before = 0;
+    for (std::int64_t i = 0; i < LEFT_MORSELS; ++i) {
+        if (i == LEFT_MORSELS - 1) {
+            before = join->waiting_bytes();
+            CHECK(before > MIB);
+            CHECK(join->resident_bytes() >= before);
+            CHECK(join->resident_bytes() < before * 3 / 2);
+            const std::size_t held =
+                memory::detail::Manager::get().root().reserved();
+            CHECK(hog(LARGE - held / 2) == memory::Status::Pending);
+        }
+        dftu_utils_test::ok(
+            join->add_left(left.slice(i * LEFT_ROWS, LEFT_ROWS)));
+    }
+    CHECK(join->waiting_bytes() < before / 2);
+    dstd::Vector<Series> templates;
+    for (const Series& c : left.columns) templates.push_back(c.share());
+    join->start(std::move(templates));
+    dstd::Vector<std::int64_t> rows;
+    for (;;) {
+        const auto out = dftu_utils_test::ok(
+            dftu_utils_test::run_here(join->next(LEFT_ROWS)));
+        if (!out) break;
+        for (const std::int64_t v : ints(*out, "v")) rows.push_back(v);
+    }
+    std::ranges::sort(rows);
+    const bool is_same = rows == ints(left, "v");
+    CHECK(is_same);
 }
 
-TEST_CASE("a join on disk reserves only the rows that wait") {
+TEST_CASE("the rows of a join on disk that wait count once") {
     Budget budget(16 * BUDGET);
     constexpr std::int64_t LEFTS = 32;
     constexpr std::int64_t LEFT_ROWS = 256;
-    dstd::Vector<std::size_t> reserved;
-    // One key, so one part gets every row: a morsel waits, and the next one
-    // makes a write with it.
+    std::size_t of_cursor = 0;
+    std::size_t most = 0;
     const LazyFrame left =
         LazyFrame::scan(dstd::make_shared<test_types::HookedSource>(
             LEFTS, LEFT_ROWS, std::initializer_list<dstd::StringView>{"k", "l"},
             [](std::int64_t c, std::int64_t row) { return c == 0 ? 0 : row; },
             [&](std::int64_t) {
-                const auto pools = pools_named("plan/join");
-                REQUIRE(pools.size() == 1);
-                reserved.push_back(pools.front().reserved);
+                for (const auto& p : pools_named("plan/join"))
+                    of_cursor += p.reserved;
+                const auto plans = pools_named("root/query/plan");
+                REQUIRE(plans.size() == 1);
+                most = std::max(most, plans.front().reserved);
             }));
     const DataFrame out = dftu_utils_test::ok(dftu_utils_test::run_here(
         left.memory_budget(BUDGET).join(large_right(), {"k"}).collect()));
     CHECK(out.num_rows() == LEFTS * LEFT_ROWS);
-    REQUIRE(reserved.size() == LEFTS);
-    // The right side is written before the left rows come.
-    CHECK(reserved.front() == 0);
-    CHECK(std::ranges::max(reserved) > 0);
-    CHECK(std::count(reserved.begin() + 1, reserved.end(), std::size_t{0}) >=
-          LEFTS / 4);
+    CHECK(of_cursor == 0);
+    CHECK(most > 0);
+    // An eighth for what waits, and the room of the next ask.
+    CHECK(most < BUDGET / 2);
 }
 
 namespace {

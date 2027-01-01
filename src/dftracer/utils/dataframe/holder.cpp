@@ -18,13 +18,12 @@ using memory::detail::PoolAccess;
 
 namespace {
 
-constexpr std::uint64_t KIB = std::uint64_t{1} << 10;
 constexpr std::uint64_t MIB = std::uint64_t{1} << 20;
 // The part of a bound that the state may always take, or pass it by while the
 // others give back.
 constexpr std::uint64_t SMALL_PART = 8;
 // Below this a run is so short that the merges cost more than the memory.
-constexpr std::uint64_t FLOOR_MIN = 64 * KIB;
+constexpr std::uint64_t FLOOR_MIN = Holder::LEAST_FLOOR;
 constexpr std::uint64_t FLOOR_MAX = MIB;
 constexpr std::uint64_t STEP_MIN = MIB;
 constexpr std::uint64_t STEP_MAX = 4 * MIB;

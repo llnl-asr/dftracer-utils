@@ -530,6 +530,30 @@ resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 print("ANSWERS " + json.dumps(answers))
 """
 
+# Reads many folders in turn, twice, where each has its own index.
+_READ_IN_TURN_WITH_FEW_FILES = """
+import json
+import resource
+import sys
+
+from dftracer.utils.trace import TraceViewer
+
+hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+resource.setrlimit(resource.RLIMIT_NOFILE, (256, hard))
+in_use = TraceViewer(sys.argv[1]).lazy().stream(batch_size=1)
+next(in_use)
+rows = [
+    read(TraceViewer(path))
+    for _ in range(2)
+    for path in sys.argv[2:]
+    for read in (
+        lambda view: view.collect().num_rows,
+        lambda view: view.duql("agg { n = count(), s = sum(dur) }").collect()["n"].to_list()[0],
+    )
+]
+print("ANSWERS " + json.dumps([rows, 1 + sum(frame.num_rows for frame in in_use)]))
+"""
+
 # Asks one question while no file can be opened, and again after that.
 _ASK_WITH_NO_FILES = """
 import json
@@ -609,6 +633,16 @@ class TestFewOpenFiles:
                             assert os.path.basename(root) in answer, (state, limit, answers)
                     if limit == enough and has_enough:
                         assert answers == [folders * events] * 3
+
+    def test_folders_read_in_turn_give_back_their_files(self):
+        with Environment() as env:
+            paths = [
+                env.create_dft_trace_file_with_pid(f"f{i}/t.pfw.gz", 1, num_events=5)
+                for i in range(70)
+            ]
+            rows, rows_in_use = self._run(_READ_IN_TURN_WITH_FEW_FILES, *paths)
+            assert rows == [5] * (4 * (len(paths) - 1))
+            assert rows_in_use == 5
 
     @pytest.mark.parametrize("name", ["need_rebuild", "has_bloom", "schema", "output_schema"])
     def test_an_answer_with_no_open_files_left_is_the_cause(self, name):

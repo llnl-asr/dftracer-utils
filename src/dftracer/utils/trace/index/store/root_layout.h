@@ -21,6 +21,8 @@ inline constexpr dstd::StringView VIEWS_DIR = "views";
 inline constexpr dstd::StringView VIEW_PARTS_DIR = "parts";
 // Separate limits for idle index stores and query cache stores.
 inline constexpr std::size_t INDEX_ROOTS_RETAINED = 64;
+// Whether idle roots must close, because the process can open few more files.
+bool is_short_of_files() noexcept;
 // A fork can interrupt a change to a retained list. The child checks the
 // flag before it takes the list, without touching an inherited lock.
 template <class Mutex>

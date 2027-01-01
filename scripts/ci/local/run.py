@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Run the CI jobs of a commit in Linux machines like GitHub's, before you push.
+"""Run the CI jobs of a commit in machines like GitHub's, before you push.
 
   run.sh setup                  check the host and make the base machines
   run.sh list                   the jobs
   run.sh short                  the jobs that find most faults of the changed files
   run.sh full                   every Linux x86 job that runs here
+  run.sh mac                    the C++ tests on macOS and Linux ARM, on a Mac with Tart
   run.sh <job>...               some jobs
   run.sh repeat <test>...       some C++ tests 50 times on busy processors
   run.sh shell <system>         a shell in a new machine, such as ubuntu-22.04
+  run.sh show                   show the results of a pushed commit as checks on GitHub
   run.sh clean                  delete what your ended runs left
 
 Settings:
-  DFTRACER_UTILS_CI_HOME  a new folder for the caches and logs. Needs LXD on this host.
+  DFTRACER_UTILS_CI_HOME  a new folder for the caches and logs, and on a Mac for all of Tart.
   DFTRACER_UTILS_CI_HOST  <ssh host>:<that folder there>, to run on another Linux host.
 
 Each job may write to the caches, so run only commits that you trust.
@@ -24,52 +26,26 @@ import argparse
 import concurrent.futures
 import contextlib
 import fcntl
-import hashlib
-import json
 import os
 import re
 import shlex
-import shutil
 import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
-import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import NamedTuple
 
-HERE = Path(__file__).resolve().parent
-SYSTEMS = {"ubuntu-22.04": "ubuntu:22.04", "ubuntu-24.04": "ubuntu:24.04"}
-WORK = "/home/runner/work/dftracer-utils/dftracer-utils"
-PREFIX = "dftu-ci-"
-MINE = f"{PREFIX}{os.getuid()}-"
-BASE = f"dftu-base-{os.getuid()}-"
-# LVM copies a machine at once, and its ext4 is what GitHub has.
-POOL = "dftu"
-POOL_GB = 200
-BASE_DISK_GB = 10
-CPUS = 4
-MEMORY_GB = 16
-# A build may take more than GitHub gives. The tests never do.
-BUILD_CPUS = 16
-BUILD_MEMORY_GB = 32
-# What a machine takes of the host at a normal moment.
-SLOT_CPUS = 8
-SLOT_MEMORY_GB = 24
-# The machine of a test wins over a build and over other work on the host, or its times mean nothing.
-TEST_WEIGHT = "1000%"
-KEEP_LOG_DAYS = 7
-SPARE_DISK_GB = 10
-CACHE_GB = 10
-CCACHE_GB = 30
+import lxd
+import tart
+from shared import HERE, STOP, delete_old, out, say
 
-NOT_COVERED = (
-    "Not run here: macOS, ARM, the wheels, the package, Valgrind, the lint, naming and plugin ABI "
-    "checks, the checks of the web viewer, and in `full` the two coverage jobs."
-)
+# main() takes `tart` for the jobs of a Mac.
+machines = lxd
+
 PYTHON_PATHS = ("python/", "tests/python/", "pyproject.toml", "scripts/run_python_tests.py")
 PYTHON_CODE = ("src/dftracer/utils/python/", "src/dftracer/utils/dataframe/")
 RISKY = re.compile(
@@ -86,8 +62,14 @@ WASM = re.compile(
 )
 
 
-# Set when this run ends early. No job starts a machine after that.
-STOP = threading.Event()
+# The longest text that GitHub takes for a status.
+DESCRIPTION_SIZE = 140
+PUBLIC = re.compile(
+    r"\d+% tests passed(, \d+ tests failed)? out of \d+"
+    r"|(\d+ (passed|failed|errors?|skipped|deselected|xfailed|xpassed|warnings?|rerun)(, |$))+"
+    r"|red: (\w+(/\w+)*|tests/[\w/]+\.py(::\w+)*)"
+)
+ROW = re.compile(r"([\w-]+)\t([\w ]+)\t(\d+ min)\t([^\t]*)\t(\d+\.\d{3})")
 
 
 class Job(NamedTuple):
@@ -121,14 +103,6 @@ def read_jobs() -> dict[str, Job]:
     return jobs
 
 
-def out(*command: str, cwd: Path | None = None) -> str:
-    return subprocess.run(command, check=True, stdout=subprocess.PIPE, text=True, cwd=cwd).stdout
-
-
-def say(text: str) -> None:
-    print(time.strftime("%H:%M:%S"), text, flush=True)
-
-
 # Which jobs a change needs.
 
 
@@ -148,420 +122,92 @@ def short_jobs(files: list[str], jobs: dict[str, Job]) -> list[str]:
     return [name for name, job in jobs.items() if groups & set(job.groups)]
 
 
-# The machines.
-
-
-def lxc(*args: str, check: bool = True, quiet: bool = True) -> str:
-    done = subprocess.run(
-        ["lxc", *args],
-        check=False,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT if quiet else None,
-        text=True,
-        # Ctrl-C reaches only this script, which then deletes the machines.
-        start_new_session=True,
-    )
-    if check and done.returncode:
-        raise RuntimeError(f"lxc {' '.join(args)}: {done.stdout.strip()}")
-    return done.stdout
-
-
-def machines(prefix: str = PREFIX) -> list[dict]:
-    found = json.loads(lxc("list", "--format", "json", quiet=False))
-    return [machine for machine in found if machine["name"].startswith(prefix)]
-
-
-@contextlib.contextmanager
-def locked(name: str) -> Iterator[None]:
-    """A lock that all users of the host share, because they share the LXD storage."""
-    path = f"/tmp/dftu-ci-{name}.lock"
-    start = time.monotonic()
-    while True:
-        try:
-            # With O_CREAT, Linux refuses the file of another user in /tmp.
-            lock = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-            break
-        except PermissionError:
-            # Its owner makes it readable right after this.
-            if time.monotonic() > start + 5:
-                raise
-            time.sleep(0.1)
-        except FileNotFoundError:
-            with contextlib.suppress(FileExistsError):
-                lock = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_EXCL)
-                os.fchmod(lock, 0o644)
-                break
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(lock)
-
-
-def process(pid: str | int) -> str:
-    """Names one process of this boot, also after its number is used again. Empty when it ended."""
-    try:
-        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        # The name in parentheses may hold spaces. The start time is field 22.
-        start = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[19]
-    except OSError:
-        return ""
-    return f"{pid}:{start}:{boot}"
-
-
-def recipe() -> str:
-    text = (HERE / "provision.sh").read_text() + str(BASE_DISK_GB)
-    return hashlib.sha256(text.encode()).hexdigest()[:12]
-
-
-def base_name(system: str) -> str:
-    return f"{BASE}{system.replace('.', '-')}-{recipe()}"
-
-
-def wait_for_network(machine: str) -> None:
-    for _ in range(60):
-        done = subprocess.run(
-            ["lxc", "exec", machine, "--", "getent", "hosts", "github.com"],
-            check=False,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-        )
-        if done.returncode == 0:
-            return
-        time.sleep(1)
-    raise RuntimeError(
-        f"{machine} has no network. A firewall on the host may block the bridge lxdbr0. "
-        "With firewalld: sudo firewall-cmd --permanent --zone=trusted --add-interface=lxdbr0 "
-        "&& sudo firewall-cmd --reload"
-    )
-
-
-def host_memory_gb() -> float:
-    return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30
-
-
-def free_disk_gb(home: Path) -> float:
-    """What a new machine can write. Call it with the lock `machines`."""
-    space = json.loads(lxc("query", f"/1.0/storage-pools/{POOL}/resources"))["space"]
-    # The storage is a file that grows and never shrinks, so what it once held is free again.
-    old = lxc("storage", "get", POOL, "user.dftu.peak").strip()
-    peak = max(int(old or 0), space["used"])
-    if str(peak) != old:
-        lxc("storage", "set", POOL, f"user.dftu.peak={peak}")
-    disks = [Path("/var/snap/lxd/common"), Path("/var/lib/lxd"), home]
-    disk = shutil.disk_usage(next(disk for disk in disks if disk.exists())).free
-    return min(disk + peak - space["used"], space["total"] - space["used"]) / 2**30
-
-
-def slot_count() -> int:
-    """How many machines the host can run at a time."""
-    slots = min((os.cpu_count() or CPUS) // SLOT_CPUS, int(host_memory_gb() * 0.8 / SLOT_MEMORY_GB))
-    return max(slots, 1)
-
-
-def room_for(home: Path, disk_gb: int) -> bool:
-    """Whether the host can take one more machine, next to all that run now."""
-    running = machines()
-    disk = sum(int(machine["config"].get("user.dftu.disk", 0)) for machine in running)
-    free_disk = free_disk_gb(home)
-    # The caches and logs may be on another disk than the machines.
-    free_home = shutil.disk_usage(home).free / 2**30
-    has_disk = free_disk - disk > disk_gb + SPARE_DISK_GB and free_home > SPARE_DISK_GB
-    if not running and not has_disk:
-        raise RuntimeError(
-            f"needs {disk_gb + SPARE_DISK_GB} GB of free disk for the machine and {SPARE_DISK_GB} GB "
-            f"in {home}, and the host has {free_disk:.0f} GB and {free_home:.0f} GB"
-        )
-    return has_disk and len(running) < slot_count()
-
-
-def delete(name: str) -> None:
-    try:
-        lxc("delete", "--force", name)
-    except RuntimeError as error:
-        # Another thread of this run may delete it too.
-        if "not found" not in str(error).lower():
-            say(f"{name} is still there: {error}")
-            # Each run of this user that waits for room then tries again.
-            try:
-                lxc("config", "set", name, "user.dftu.owner=ended")
-            except RuntimeError:
-                # It keeps its slot until this run ends, so no job may wait for that slot.
-                STOP.set()
-
-
-def ended(prefix: str) -> list[str]:
-    """The machines of these runs whose run ended."""
-    owners = {
-        machine["name"]: machine["config"].get("user.dftu.owner", "")
-        for machine in machines(prefix)
-    }
-    return [
-        name
-        for name, owner in owners.items()
-        if owner and process(owner.partition(":")[0]) != owner
-    ]
-
-
-def delete_ended() -> None:
-    """Deletes your machines whose run ended. Call it with the lock `machines`."""
-    for name in ended(MINE):
-        lxc("delete", "--force", name, check=False)
-
-
-def trim_caches(home: Path) -> None:
-    """Keeps each cache small. ccache has its own limit. Call it with the lock `machines`."""
-    if machines():
-        return
-    shutil.rmtree(home / "cache" / ".tmp", ignore_errors=True)
-    for cache in (home / "cache").iterdir():
-        if (
-            cache.is_dir()
-            and cache.name != "ccache"
-            and int(out("du", "-sk", str(cache)).split()[0]) > CACHE_GB << 20
-        ):
-            say(f"{cache} is over {CACHE_GB} GB, so it starts again")
-            shutil.rmtree(cache)
-            cache.mkdir()
-
-
-def limit_ccache(home: Path) -> None:
-    """Lets the compiler cache grow only into the disk that is free."""
-    folder = home / "cache" / "ccache"
-    used = int(out("du", "-sk", str(folder)).split()[0]) / 2**20
-    free = shutil.disk_usage(home).free / 2**30 - SPARE_DISK_GB
-    limit = max(1, int(min(CCACHE_GB, used + free / 2)))
-    (folder / "ccache.conf").write_text(f"max_size = {limit}G\n")
-
-
-def delete_old(folder: Path) -> None:
-    for old in folder.iterdir():
-        if old.is_dir() and time.time() - old.stat().st_mtime > KEEP_LOG_DAYS * 86400:
-            shutil.rmtree(old, ignore_errors=True)
-
-
-def clean(home: Path) -> None:
-    with locked("machines"):
-        delete_ended()
-        trim_caches(home)
-        # A run of an older version that still waits then stops with the name of its base.
-        for base in machines(BASE):
-            if "user.dftu.owner" in base["config"] and not base["name"].endswith(recipe()):
-                delete(base["name"])
-
-
-def memory_limit(memory_gb: int) -> str:
-    return f"limits.memory={min(memory_gb, int(host_memory_gb() * 0.9))}GiB"
-
-
-def host_cores() -> list[list[int]]:
-    """The processors of each core of the host, one socket after the other. Empty when unknown."""
-    cores = {}
-    try:
-        online = set(processors(Path("/sys/devices/system/cpu/online").read_text()))
-        for number in online:
-            topology = Path(f"/sys/devices/system/cpu/cpu{number}/topology")
-            core = processors((topology / "thread_siblings_list").read_text())
-            socket = int((topology / "physical_package_id").read_text())
-            cores[core[0]] = (socket, [thread for thread in core if thread in online])
-    except (OSError, ValueError):
-        return []
-    return [core for _, core in sorted(cores.values())]
-
-
-def processors(text: str) -> list[int]:
-    """The numbers in a list such as "0-1,48"."""
-    found: list[int] = []
-    for part in text.split(","):
-        first, _, last = part.partition("-")
-        found += range(int(first), int(last or first) + 1)
-    return found
-
-
-def pick_processors(cores: list[list[int]], taken: set[int], count: int) -> list[int]:
-    """At most `count` processors, of whole free cores."""
-    picked: list[int] = []
-    for core in cores:
-        if not taken.intersection(core) and len(picked) + len(core) <= count:
-            picked += core
-    return picked
-
-
-def own_processors() -> str:
-    """Processors that no other machine of these runs has. Call it with the lock `machines`."""
-    count = max(CPUS, min(BUILD_CPUS, (os.cpu_count() or CPUS) // slot_count()))
-    lists = [machine["config"].get("limits.cpu", "") for machine in machines()]
-    taken = {number for text in lists if "," in text for number in processors(text)}
-    picked = pick_processors(host_cores(), taken, count)
-    if len(picked) < CPUS:
-        # The cores of the host are not known or too few, so LXD picks.
-        return str(min(count, os.cpu_count() or CPUS))
-    return ",".join(map(str, picked))
-
-
-def start_tests(machine: str) -> None:
-    """Gives the machine the size of GitHub's, on cores that it already has."""
-    have = processors(lxc("config", "get", machine, "limits.cpu").strip())
-    picked = pick_processors([core for core in host_cores() if set(core) <= set(have)], set(), CPUS)
-    cpus = ",".join(map(str, picked)) if len(picked) == CPUS else str(CPUS)
-    lxc("config", "set", machine, f"limits.cpu={cpus}", memory_limit(MEMORY_GB),
-        f"limits.cpu.allowance={TEST_WEIGHT}")  # fmt: skip
-
-
-def claim_machine(home: Path, command: list[str], disk_gb: int, size_gb: int) -> str:
-    """Waits for room on the host and makes a machine, which then counts as running."""
-    waited = False
-    while not STOP.is_set():
-        with locked("machines"):
-            if STOP.is_set():
-                break
-            delete_ended()
-            if room_for(home, disk_gb):
-                name = f"{MINE}{os.getpid()}-{time.monotonic_ns() % 10**9}"
-                lxc(*command, name, "-s", POOL, "-c", f"user.dftu.owner={process(os.getpid())}",
-                    "-c", f"user.dftu.disk={disk_gb}", "-c", "limits.kernel.nofile=65536",
-                    "-c", "limits.kernel.core=0", "-c", "limits.kernel.nproc=63000",
-                    "-c", f"limits.cpu={own_processors()}", "-c", memory_limit(BUILD_MEMORY_GB),
-                    "-c", "limits.memory.swap=false", "-d", f"root,size={size_gb}GiB")  # fmt: skip
-                return name
-        if not waited:
-            say(f"waiting for disk, memory or a slot for {command[-1]}")
-            # The host may hide the processes of other users, so their machines stay.
-            others = [name for name in ended(PREFIX) if not name.startswith(MINE)]
-            if others:
-                say(
-                    f"the runs of {' '.join(others)} seem to have ended: their user can run `run.sh clean`"
-                )
-            waited = True
-        STOP.wait(20)
-    raise RuntimeError("stopped")
-
-
-def ensure_base(home: Path, system: str) -> None:
-    """Makes the base machine under another name, so one with the name of a base is ready."""
-    base = base_name(system)
-    with locked(base):
-        if machines(base):
-            return
-        name = claim_machine(home, ["init", SYSTEMS[system]], BASE_DISK_GB, BASE_DISK_GB)
-        say(f"making the base machine of {system}, about 5 minutes")
-        try:
-            lxc("start", name)
-            wait_for_network(name)
-            lxc("file", "push", str(HERE / "provision.sh"), f"{name}/root/provision.sh")
-            log = home / "runs" / f"{base}.log"
-            with log.open("w") as output:
-                code = subprocess.run(
-                    ["lxc", "exec", name, "--", "bash", "/root/provision.sh", str(os.getuid()),
-                     str(os.getgid())],
-                    check=False, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                ).returncode  # fmt: skip
-            if code:
-                raise RuntimeError(f"the setup of {system} failed, see {log}")
-            lxc("stop", name)
-            lxc("move", name, base)
-        finally:
-            delete(name)
-
-
-@contextlib.contextmanager
-def new_machine(home: Path, system: str, disk_gb: int) -> Iterator[str]:
-    ensure_base(home, system)
-    name = claim_machine(home, ["copy", base_name(system)], disk_gb, BASE_DISK_GB + disk_gb)
-    try:
-        for device, folder, extra in (
-            ("cache", "cache", []),
-            ("repo", "repo.git", ["readonly=true"]),
-        ):
-            lxc("config", "device", "add", name, device, "disk", f"source={home / folder}",
-                f"path=/{device}", "shift=true", *extra)  # fmt: skip
-        lxc("start", name)
-        wait_for_network(name)
-        yield name
-    finally:
-        delete(name)
-
-
-def stop_all() -> None:
-    """Ends every job of this run: without its machine, its command ends too."""
-    STOP.set()
-    # No machine of this run comes after the lock. A delete is slow, so it holds up nobody else.
-    with locked("machines"):
-        mine = machines(f"{MINE}{os.getpid()}-")
-    for machine in mine:
-        delete(machine["name"])
-
-
-def environment(job: Job) -> dict[str, str]:
-    cache = f"/cache/{job.system}"
+def environment(job: Job, commit: str) -> dict[str, str]:
+    at = machines.folders(job.system)
+    cache = at.cache
     # em++ is a script and new in each machine, so the pinned version stands for the compiler.
     emscripten = {
         "CCACHE_COMPILERCHECK": "content",
-        "CCACHE_EXTRAFILES": f"{WORK}/scripts/ci/install_emsdk.sh",
+        "CCACHE_EXTRAFILES": f"{at.work}/scripts/ci/install_emsdk.sh",
     }
+    brew = "/opt/homebrew/bin:" if job.system.startswith("macos") else ""
     return {
         **(emscripten if job.name == "wasm" else {}),
         "CI": "true",
-        "HOME": "/home/runner",
-        "USER": "runner",
+        "HOME": at.home,
+        "USER": Path(at.home).name,
         "LANG": "C.UTF-8",
-        "PATH": f"/opt/python-{job.python}/bin:/home/runner/.local/bin:/usr/local/sbin:/usr/local/bin"
-        ":/usr/sbin:/usr/bin:/sbin:/bin",
+        "PATH": f"/opt/python-{job.python}/bin:{at.home}/.local/bin:{brew}"
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "CMAKE_POLICY_VERSION_MINIMUM": "3.5",
         **{f"CMAKE_{language}_COMPILER_LAUNCHER": "ccache" for language in ("C", "CXX", "ASM")},
-        "CCACHE_DIR": "/cache/ccache",
-        "DFTRACER_UTILS_DEPS_PREFIX": f"{WORK}/.deps",
-        "CI_DEPS_CACHE": f"{cache}/deps",
-        "UV_CACHE_DIR": "/cache/uv",
-        "PIP_CACHE_DIR": "/cache/pip",
-        "npm_config_cache": "/cache/npm",
+        "CCACHE_DIR": f"{cache}/ccache",
+        "DFTRACER_UTILS_DEPS_PREFIX": f"{at.work}/.deps",
+        "UV_CACHE_DIR": f"{cache}/uv",
+        "PIP_CACHE_DIR": f"{cache}/pip",
+        "npm_config_cache": f"{cache}/npm",
         "UV_HTTP_RETRIES": "6",
         "DEBIAN_FRONTEND": "noninteractive",
         # Git reads each file for the version, which is slow on a busy host.
         "SETUPTOOLS_SCM_SUBPROCESS_TIMEOUT": "600",
+        "CI_WORK": at.work,
+        "CI_REPO": at.repo,
+        "CI_CACHE": cache,
+        "CI_DEPS_CACHE": f"{cache}/{job.system}/deps",
+        "CI_SKIP_TESTS": tart.HEAVY_TESTS if job.system in tart.SYSTEMS else "",
+        "COMMIT": commit,
     }
 
 
-CHECKOUT = f"""set -euo pipefail
-git init -q {WORK}
-cd {WORK}
+CHECKOUT = """set -euo pipefail
+git init -q "$CI_WORK"
+cd "$CI_WORK"
 git config --global --add safe.directory '*'
-echo /repo/objects > .git/objects/info/alternates
-git fetch -q /repo 'refs/tags/*:refs/tags/*'
+echo "$CI_REPO/objects" > .git/objects/info/alternates
+git fetch -q "$CI_REPO" 'refs/tags/*:refs/tags/*'
 git checkout -q --detach "$COMMIT"
-mkdir -p .cpmsource .deps web/dist /cache/cpmsource "$CI_DEPS_CACHE"
-cp -a /cache/cpmsource/. .cpmsource/
-cp -a "$CI_DEPS_CACHE"/. .deps/
+mkdir -p .cpmsource .deps web/dist "$CI_CACHE/cpmsource" "$CI_DEPS_CACHE"
+shopt -s nullglob
+for pack in "$CI_DEPS_CACHE"/*.tar; do tar -xf "$pack" -C .deps; done
+for pack in "$CI_CACHE"/cpmsource/*/*.tar; do
+  folder=".cpmsource/$(basename "$(dirname "$pack")")"
+  mkdir -p "$folder"
+  tar -xf "$pack" -C "$folder"
+done
 """
 
 # Without them the build embeds an empty page and says so only in its log.
 PAGES = """set -euo pipefail
-pages="/cache/web/$(git rev-parse HEAD:web)"
+pages="$CI_CACHE/web/$(git rev-parse HEAD:web)"
 cp "$pages/index.html" "$pages/api.html" web/dist/
 """
 
 # Another machine may save the same folder now or copy it, so a rename makes each one appear at once.
+# Perl has the plain rename of both systems: mv of macOS moves into a folder that is there.
 PUBLISH = """set -euo pipefail
-shopt -s nullglob
-mkdir -p /cache/.tmp
-stage="$(mktemp -d /cache/.tmp/XXXXXX)"
+mkdir -p "$CI_CACHE/.tmp"
+stage="$(mktemp -d "$CI_CACHE/.tmp/XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 publish() {
-  if [[ ! -e "$2" ]]; then
-    mkdir -p "$(dirname "$2")"
-    cp -a "$1" "$stage/new"
-    mv -T "$stage/new" "$2" 2>/dev/null || rm -rf "$stage/new"
-  fi
+  mkdir -p "$(dirname "$2")"
+  perl -e 'exit !rename($ARGV[0], $ARGV[1])' "$1" "$2" || rm -rf "$1"
 }
 """
 
+# One file for each package, as a shared folder of Tart is slow with many small ones.
 SAVE = (
     PUBLISH
     + """
-for path in .deps/*; do publish "$path" "$CI_DEPS_CACHE/$(basename "$path")"; done
-for path in .cpmsource/*/*; do publish "$path" "/cache/cpmsource/${path#.cpmsource/}"; done
+shopt -s nullglob
+export COPYFILE_DISABLE=1
+save() {
+  if [[ ! -e "$2" ]]; then
+    tar --no-xattrs -cf "$stage/new" -C "$(dirname "$1")" "$(basename "$1")"
+    publish "$stage/new" "$2"
+  fi
+}
+for path in .deps/*; do save "$path" "$CI_DEPS_CACHE/$(basename "$path").tar"; done
+for path in .cpmsource/*/*; do save "$path" "$CI_CACHE/cpmsource/${path#.cpmsource/}.tar"; done
 """
 )
 
@@ -574,24 +220,17 @@ npm ci
 npm run build
 mkdir "$stage/pages"
 cp dist/index.html dist/api.html "$stage/pages/"
-publish "$stage/pages" "/cache/web/$tree"
+publish "$stage/pages" "$CI_CACHE/web/$tree"
 """
 )
 
 
-def as_runner(machine: str, job: Job, commit: str, folder: str) -> list[str]:
-    user, group = str(os.getuid()), str(os.getgid())
-    command = ["lxc", "exec", machine, "--user", user, "--group", group, "--cwd", folder]
-    for key, value in {**environment(job), "COMMIT": commit}.items():
-        command += ["--env", f"{key}={value}"]
-    return [*command, "--", "bash"]
-
-
 def execute(machine: str, job: Job, script: str, log: Path, commit: str) -> int:
-    folder = "/home/runner" if script == CHECKOUT else WORK
+    go = 'cd "$HOME"\n' if script == CHECKOUT else 'cd "$CI_WORK"\n'
+    start = machines.command(machine, job.system, environment(job, commit))
     with log.open("a") as output:
         return subprocess.run(
-            [*as_runner(machine, job, commit, folder), "-c", script],
+            [*start, "bash", "-c", go + script],
             check=False,
             stdin=subprocess.DEVNULL,
             stdout=output,
@@ -600,25 +239,26 @@ def execute(machine: str, job: Job, script: str, log: Path, commit: str) -> int:
         ).returncode
 
 
-def add_runner_files(machine: str) -> None:
-    """A commit from before these scripts gets the ones of the runner."""
+def add_runner_files(machine: str, job: Job, log: Path, commit: str) -> None:
+    """A commit from before these scripts gets those of the runner."""
+    # On a Mac also one that cannot leave out the tests that write most.
+    skips = "grep -qs CI_SKIP_TESTS scripts/ci/jobs/test.sh"
+    old = machines is tart and execute(machine, job, skips, log, commit)
     for folder in ("jobs", "local"):
-        target = f"{WORK}/scripts/ci/{folder}"
-        if "yes" not in lxc(
-            "exec", machine, "--", "sh", "-c", f"[ -e {target} ] && echo yes || true"
-        ):
-            lxc("file", "push", "--recursive", "--create-dirs", str(HERE.parent / folder),
-                f"{machine}{WORK}/scripts/ci/")  # fmt: skip
+        if old or execute(machine, job, f"[ -e scripts/ci/{folder} ]", log, commit):
+            at = machines.folders(job.system)
+            machines.push(machine, HERE.parent / folder, f"{at.work}/scripts/ci")
 
 
 def summarize(log: Path) -> str:
     """The counts of ctest and pytest, and the first tests that failed."""
     text = log.read_text(errors="replace")
-    found = re.findall(r"^\d+% tests passed, \d+ tests failed out of \d+", text, re.M)
+    found = re.findall(r"^\d+% tests passed(?:, \d+ tests failed)? out of \d+", text, re.M)
     found += re.findall(r"^=+ (\d+ (?:passed|failed|error|skipped).*?) in [\d.]+s", text, re.M)
+    found += re.findall(r"^written by the tests: .*", text, re.M)
     # The list at the end of ctest. It names a skipped test in the same way.
     failed = re.findall(r"^\s*\d+ - (\S+) \((?!Skipped|Disabled)[^)]*\)", text, re.M)
-    failed += re.findall(r"^(?:FAILED|ERROR) (\S+)", text, re.M)
+    failed += re.findall(r"^(?:FAILED|ERROR) (tests/\S+)", text, re.M)
     return "; ".join(found + [f"red: {name}" for name in list(dict.fromkeys(failed))[:8]])
 
 
@@ -628,13 +268,14 @@ def run_steps(machine: str, job: Job, commit: str, log: Path) -> str:
         return "broken"
     if job.name != "web" and execute(machine, job, PAGES, log, commit):
         return "broken"
-    add_runner_files(machine)
+    add_runner_files(machine, job, log, commit)
     # TSan stops at the random addresses that the kernel of a newer host gives.
-    command = f"setarch -R {job.command}" if " tsan" in job.command else job.command
+    fixed = " tsan" in job.command and not job.system.startswith("macos")
+    command = f"setarch -R {job.command}" if fixed else job.command
     for step in job.steps:
         if step == "run" and job.name != "web":
             execute(machine, job, SAVE, log, commit)
-            start_tests(machine)
+            machines.start_tests(machine)
         with log.open("a") as output:
             output.write(f"\n===== {job.name}: {step}\n")
         if execute(machine, job, command.replace("{}", step), log, commit):
@@ -644,18 +285,22 @@ def run_steps(machine: str, job: Job, commit: str, log: Path) -> str:
     return "green"
 
 
+def row(result: Result) -> str:
+    return f"{result.job}\t{result.state}\t{result.minutes:.0f} min\t{result.summary}"
+
+
 def run_job(home: Path, folder: Path, job: Job, commit: str) -> Result:
     log = folder / f"{job.name}.log"
     log.write_text("")
     start = time.monotonic()
     state = "broken"
     try:
-        with new_machine(home, job.system, job.disk_gb) as machine:
+        with machines.new_machine(home, job.system, job.disk_gb) as machine:
             start = time.monotonic()
             say(f"{job.name}: started")
             state = run_steps(machine, job, commit, log)
             with log.open("a") as output:
-                output.write(lxc("exec", machine, "--", "df", "-h", "/", check=False))
+                output.write(machines.report(machine, job.system))
     except (RuntimeError, OSError) as error:
         with log.open("a") as output:
             output.write(f"\n{error}\n")
@@ -664,6 +309,9 @@ def run_job(home: Path, folder: Path, job: Job, commit: str) -> Result:
     if STOP.is_set():
         state = "stopped"
     result = Result(job.name, state, (time.monotonic() - start) / 60, summarize(log), log)
+    with (folder / "result.tsv").open("a") as results:
+        # A run that was killed may leave a part of a row, so each one starts on its own line.
+        results.write(f"\n{row(result)}\t{time.time():.3f}\n")
     say(f"{job.name}: {state} after {result.minutes:.0f} min. {result.summary}")
     return result
 
@@ -672,22 +320,18 @@ def build_web(home: Path, folder: Path, commit: str) -> None:
     tree = out("git", "rev-parse", f"{commit}:web", cwd=home / "repo.git").strip()
     if (home / "cache" / "web" / tree).is_dir():
         return
-    job = Job("web", "ubuntu-24.04", "3.12", 2, [], ["run"], WEB)
+    job = Job("web", machines.WEB_SYSTEM, "3.12", 2, [], ["run"], WEB)
     result = run_job(home, folder, job, commit)
     if result.state != "green":
         sys.exit(f"the web pages did not build, see {result.log}")
 
 
 def run_here(home: Path, commit: str, jobs: list[Job], note: str) -> int:
-    check_host(home)
-    # One LXD machine per job. A job of 4 processors needs one slot.
+    machines.check_host(home)
     runs = home / "runs"
     for old in (runs, home / "remote"):
         delete_old(old)
-    with locked("machines"):
-        delete_ended()
-        trim_caches(home)
-        limit_ccache(home)
+    machines.begin(home)
     folder = runs / f"{commit[:12]}-{time.strftime('%m%d-%H%M%S')}-{os.getpid()}"
     folder.mkdir()
     say(f"{len(jobs)} jobs on {commit[:12]}, logs in {folder}")
@@ -701,13 +345,11 @@ def run_here(home: Path, commit: str, jobs: list[Job], note: str) -> int:
                 # The pool waits for its threads, and a job ends with its machine.
                 if any(not job.done() for job in running):
                     say("stopping: deleting the machines of this run")
-                    stop_all()
+                    machines.stop_all()
     except KeyboardInterrupt:
-        stop_all()
+        machines.stop_all()
         raise
-    lines = [f"{r.job}\t{r.state}\t{r.minutes:.0f} min\t{r.summary}" for r in results]
-    (folder / "result.tsv").write_text("\n".join(lines) + "\n")
-    print("\n" + "\n".join(lines) + f"\n{note}")
+    print("\n" + "\n".join(row(result) for result in results) + f"\n{note}")
     red = [result for result in results if result.state != "green"]
     words = {job.name: job.again or job.name for job in jobs}
     for result in red:
@@ -716,42 +358,78 @@ def run_here(home: Path, commit: str, jobs: list[Job], note: str) -> int:
     return 1 if red else 0
 
 
-def check_host(home: Path) -> None:
-    if sys.platform != "linux" or not shutil.which("lxc"):
-        sys.exit("The Linux jobs need a Linux host with LXD (sudo snap install lxd). "
-                 "On another system set DFTRACER_UTILS_CI_HOST.")  # fmt: skip
-    if subprocess.run(["lxc", "info"], check=False, capture_output=True).returncode:
-        sys.exit("lxc does not answer. Is your user in the group lxd, and did lxd init run?")
-    for name in ("ccache", "web", "uv", "pip", "npm", *SYSTEMS):
-        (home / "cache" / name).mkdir(parents=True, exist_ok=True)
-    for name in ("runs", "remote"):
-        (home / name).mkdir(exist_ok=True)
-    with locked("machines"):
-        pools = json.loads(lxc("storage", "list", "--format", "json", quiet=False))
-        if POOL not in [pool["name"] for pool in pools]:
-            say(f"making the LXD storage {POOL}, at most {POOL_GB} GB")
-            lxc("storage", "create", POOL, "lvm", f"size={POOL_GB}GiB")
+def public(summary: str) -> str:
+    """The counts and the names of tests in a summary, and no other text of the log."""
+    parts = [part.split("[")[0] for part in summary.split("; ")]
+    return "; ".join(part for part in parts if PUBLIC.fullmatch(part))
+
+
+def statuses(rows: list[str], jobs: dict[str, Job]) -> dict[str, tuple[str, str]]:
+    """The GitHub state and text of each job, from the rows of its runs."""
+    found: dict[str, tuple[str, str]] = {}
+    failures: dict[str, int] = {}
+    whole = [match.groups() for line in rows if (match := ROW.fullmatch(line))]
+    for name, state, minutes, summary, _ in sorted(whole, key=lambda fields: float(fields[4])):
+        # A broken or stopped job says nothing of the commit.
+        if name not in jobs or not state.startswith(("green", "red")):
+            continue
+        earlier = failures.get(name, 0)
+        text = f"{state} after {minutes}"
+        if earlier:
+            text += f" ({earlier} red before)"
+        if state != "green":
+            failures[name] = earlier + 1
+        found[name] = (
+            "success" if state == "green" else "failure",
+            f"{text}. {public(summary)}"[:DESCRIPTION_SIZE].rstrip(),
+        )
+    return found
+
+
+def show(places: list[tuple[list[str], str]], commit: str, jobs: dict[str, Job]) -> int:
+    """Puts the results of a commit on GitHub, from each folder of runs and the shell to it."""
+    rows = []
+    for shell, home in places:
+        script = (
+            f"cd {shlex.quote(home)}/runs && "
+            f"find . -path './{commit[:12]}-*/result.tsv' -user \"$(id -u)\" -exec cat {{}} +"
+        )
+        rows += out(*shell, f"bash -c {shlex.quote(script)}").splitlines()
+    found = statuses(rows, jobs)
+    if not found:
+        sys.exit(f"no job of {commit[:12]} has ended here")
+    api = ["gh", "api", "--silent"]
+    if subprocess.run([*api, f"repos/{{owner}}/{{repo}}/commits/{commit}"], check=False).returncode:
+        sys.exit(f"GitHub did not find {commit[:12]}. Push it first.")
+    for name, (state, text) in found.items():
+        out(*api, f"repos/{{owner}}/{{repo}}/statuses/{commit}", "-f", f"state={state}",
+            "-f", f"context=local/{name}", "-f", f"description={text}")  # fmt: skip
+        say(f"local/{name}: {text}")
+    return 0
 
 
 def setup(home: Path, systems: list[str]) -> None:
-    check_host(home)
-    for system in systems or list(SYSTEMS):
-        ensure_base(home, system)
+    machines.check_host(home)
+    for system in systems or list(machines.SYSTEMS):
+        machines.ensure_base(home, system)
         say(f"{system}: ready")
 
 
 def shell(home: Path, system: str, commit: str) -> int:
-    check_host(home)
+    machines.check_host(home)
     job = Job("shell", system, "3.12", 20, [], [], "")
     log = home / "runs" / f"shell-{os.getpid()}.log"
-    with new_machine(home, system, job.disk_gb) as machine:
+    with machines.new_machine(home, system, job.disk_gb) as machine:
         if execute(machine, job, CHECKOUT, log, commit):
             sys.exit(f"could not check out {commit}, see {log}")
-        add_runner_files(machine)
+        add_runner_files(machine, job, log, commit)
         log.unlink()
         # Ctrl-C is for the commands in the shell.
         signal.signal(signal.SIGINT, lambda *_: None)
-        return subprocess.run(as_runner(machine, job, commit, WORK), check=False).returncode
+        start = machines.command(machine, system, environment(job, commit), tty=True)
+        return subprocess.run(
+            [*start, "bash", "-c", 'cd "$CI_WORK" && exec bash'], check=False
+        ).returncode
 
 
 MARK = "a folder of scripts/ci/local/run.py"
@@ -792,10 +470,12 @@ def under_lock(home: str, script: str) -> str:
 def fetch_commit(repo: Path, commit: str) -> None:
     source = out("git", "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
     with locked_folder(repo.parent):
-        if not repo.is_dir():
+        if not (repo / "HEAD").exists():
             out("git", "init", "-q", "--bare", str(repo))
         out("git", "-c", "gc.auto=0", "fetch", "-q", "--force", source,
-            f"{commit}:refs/ci/{commit}", "refs/tags/*:refs/tags/*", cwd=repo)  # fmt: skip
+            # The tags of the versions. V0.0.8 and v0.0.8 are one file on the disk of a Mac.
+            f"{commit}:refs/ci/{commit}", "refs/tags/v*:refs/tags/v*",
+            "refs/tags/nightly-*:refs/tags/nightly-*", cwd=repo)  # fmt: skip
 
 
 def refs(text: str) -> dict[str, str]:
@@ -889,28 +569,34 @@ def stop_on_signal(number: int, _frame: object) -> None:
 
 
 def check_arguments(parser: argparse.ArgumentParser, what: str, rest: list[str]) -> None:
-    if what in ("list", "short", "full", "clean") and rest:
+    if what in ("list", "short", "full", "mac", "show", "clean") and rest:
         parser.error(f"{what} takes no more names")
     if what == "repeat" and not rest:
         parser.error("repeat needs the name of a C++ test, such as coro/test_monitor")
     if what in ("setup", "shell"):
-        unknown = set(rest) - set(SYSTEMS)
+        systems = [*lxd.SYSTEMS, *tart.SYSTEMS]
+        unknown = set(rest) - set(systems)
         if unknown or (what == "shell" and len(rest) != 1):
-            parser.error(f"{what} takes {' or '.join(SYSTEMS)}")
+            parser.error(f"{what} takes {' or '.join(systems)}")
 
 
 def main() -> int:
+    global machines
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument(
-        "what", nargs="+", help="setup, list, short, full, repeat, shell, clean or jobs"
+        "what", nargs="+", help="setup, list, short, full, mac, repeat, shell, show, clean or jobs"
     )
     parser.add_argument(
         "--commit", default="HEAD", help="a commit, not the changes of the work tree"
     )
     parser.add_argument("--preset", default="tests", help="of repeat, such as tsan")
     parser.add_argument("--count", type=int, default=50, help="of repeat")
+    systems_of_repeat = [*lxd.SYSTEMS, *tart.SYSTEMS]
+    parser.add_argument(
+        "--system", default="ubuntu-24.04", choices=systems_of_repeat, help="of repeat"
+    )
     options = parser.parse_args()
     for number in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, stop_on_signal)
@@ -932,25 +618,46 @@ def main() -> int:
     names = options.what
     if what == "short":
         names = short_jobs(changed_files(commit), jobs)
-    elif what == "full":
-        names = [name for name, job in jobs.items() if "full" in job.groups]
-    if what not in ("setup", "shell", "clean", "repeat"):
+    elif what in ("full", "mac"):
+        names = [name for name, job in jobs.items() if what in job.groups]
+    if what not in ("setup", "shell", "show", "clean", "repeat"):
         unknown = [name for name in names if name not in jobs]
         if unknown:
             sys.exit(f"no job {' '.join(unknown)}, see run.sh list")
 
     remote = os.environ.get("DFTRACER_UTILS_CI_HOST", "")
     home_name = os.environ.get("DFTRACER_UTILS_CI_HOME", "")
-    if remote and not home_name:
+    if what == "show":
+        places = [(["bash", "-c"], home_name)] if home_name else []
+        if remote and (not home_name or sys.platform == "darwin"):
+            host, _, home = remote.partition(":")
+            places.append((["ssh", host], home))
+        return show(places, commit, jobs)
+    systems = {jobs[name].system for name in names if name in jobs} or set(rest)
+    if what == "repeat":
+        systems = {options.system}
+    if systems & set(tart.SYSTEMS) or (
+        sys.platform == "darwin" and home_name and not systems and what in ("setup", "clean")
+    ):
+        if sys.platform != "darwin" or systems - set(tart.SYSTEMS):
+            sys.exit("The macOS and ARM jobs run only on a Mac, and apart from the others.")
+        machines = tart
+        heavy = [test for test in rest if what == "repeat" and re.match(tart.HEAVY_TESTS, test)]
+        if heavy:
+            sys.exit(
+                f"{' '.join(heavy)} writes too much for the SSD of a Mac, so repeat it on Linux"
+            )
+    elif remote and (not home_name or sys.platform == "darwin"):
         host, _, home = remote.partition(":")
         if not home.startswith("/"):
             sys.exit("DFTRACER_UTILS_CI_HOST must be <ssh host>:<absolute path>")
         arguments = [*names, "--preset", options.preset, "--count", str(options.count)]
+        arguments += ["--system", options.system]
         if commit:
             arguments += ["--commit", commit]
         code = over_ssh(host, home, arguments, commit, tty=what == "shell")
         if what in ("short", "full"):
-            print(NOT_COVERED)
+            print(machines.NOT_COVERED)
         return code
     if not home_name:
         sys.exit("Set DFTRACER_UTILS_CI_HOME or DFTRACER_UTILS_CI_HOST, see run.sh --help")
@@ -962,8 +669,8 @@ def main() -> int:
         setup(home, rest)
         return 0
     if what == "clean":
-        check_host(home)
-        clean(home)
+        machines.check_host(home)
+        machines.clean(home)
         return 0
     if not HERE.is_relative_to(home.resolve() / "remote"):
         fetch_commit(home / "repo.git", commit)
@@ -971,20 +678,23 @@ def main() -> int:
         try:
             return shell(home, rest[0], commit)
         except KeyboardInterrupt:
-            stop_all()
+            machines.stop_all()
             raise
     if what == "repeat":
         command = "scripts/ci/local/repeat.sh {} " + shlex.join(
             [options.preset, str(options.count), *rest]
         )
         again = shlex.join(
-            [*options.what, "--preset", options.preset, "--count", str(options.count)]
-        )
+            [*options.what, "--preset", options.preset, "--count", str(options.count),
+             "--system", options.system]
+        )  # fmt: skip
         steps = ["install", "build", "run"]
-        chosen = [Job("repeat", "ubuntu-24.04", "3.12", 8, [], steps, command, again)]
+        chosen = [Job("repeat", options.system, "3.12", 8, [], steps, command, again)]
     else:
         chosen = [jobs[name] for name in names]
-    return run_here(home, commit, chosen, NOT_COVERED if what in ("short", "full") else "")
+    return run_here(
+        home, commit, chosen, machines.NOT_COVERED if what in ("short", "full", "mac") else ""
+    )
 
 
 if __name__ == "__main__":

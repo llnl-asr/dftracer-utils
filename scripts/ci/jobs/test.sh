@@ -24,13 +24,9 @@ else
 fi
 
 install() {
-  if [[ "$(uname)" == Darwin ]]; then
-    brew_install cmake zlib sqlite pkg-config ninja
-    return
-  fi
-  local packages=("${build_packages[@]}" lcov)
+  local packages=(lcov)
   if [[ -n "$clang_mpi" ]]; then packages+=(clang-18 libopenmpi-dev openmpi-bin); fi
-  apt_install "${packages[@]}"
+  install_build_tools "${packages[@]}"
 }
 
 build() {
@@ -59,10 +55,10 @@ run() {
   if [[ -n "$coverage" ]]; then
     COVERAGE_SUITE="$suite" scripts/coverage.sh --test-only
   elif [[ "$suite" == cpp ]]; then
-    local tests=(--preset tests -j "$(getconf _NPROCESSORS_ONLN)")
+    local skip="${CI_SKIP_TESTS:-}"
     # The job `naming` runs it on Linux.
-    if [[ "$(uname)" == Linux ]]; then tests+=(-E '^naming$'); fi
-    ctest "${tests[@]}"
+    if [[ "$(uname)" == Linux ]]; then skip="^naming\$${skip:+|$skip}"; fi
+    ctest --preset tests -j "$(getconf _NPROCESSORS_ONLN)" --no-tests=error ${skip:+-E "$skip"}
   else
     make test-py RUN_TY=1 PYTEST_ARGS="${mixed:+--mixed}"
   fi

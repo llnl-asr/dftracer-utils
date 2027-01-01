@@ -11,7 +11,7 @@ tests=("${@:4}")
 regex="$(IFS='|' && echo "${tests[*]:?a ctest name}")"
 
 install() {
-  apt_install "${build_packages[@]}"
+  install_build_tools
 }
 
 build() {
@@ -29,11 +29,11 @@ run() {
   done
   busy=()
   trap 'kill "${busy[@]}" 2>/dev/null || true' EXIT
-  for _ in $(seq $((2 * $(nproc)))); do
+  for _ in $(seq $((2 * $(nproc 2>/dev/null || sysctl -n hw.ncpu)))); do
     while :; do :; done &
     busy+=($!)
   done
-  ctest --preset "$preset" -R "^($regex)\$" --repeat "until-fail:$count" --no-tests=error
+  ctest --preset "$preset" -R "^($regex)\$" --repeat "until-fail:$count" --no-tests=error ${CI_SKIP_TESTS:+-E "$CI_SKIP_TESTS"}
 }
 
 run_step "$1" install build run

@@ -1,17 +1,22 @@
 # SPDX-License-Identifier: MIT
 """scripts/ci/local/run.py: the jobs it runs are those of CI, and `short` picks by the change."""
 
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
+from types import SimpleNamespace
 
 import pytest
 
 from .ci_scripts import FOLDER, load
 
 run = load("local/run")
+lxd = run.lxd
+tart = run.tart
 JOBS = run.read_jobs()
 LINUX_TESTS = FOLDER.parents[1] / ".github" / "workflows" / "linux-tests.yml"
 
@@ -104,17 +109,17 @@ def test_the_summary_names_the_counts_and_the_red_tests(tmp_path):
 
 
 def test_a_full_disk_stops_the_first_machine_and_holds_the_next(tmp_path, monkeypatch):
-    monkeypatch.setattr(run, "free_disk_gb", lambda _: 35)
-    monkeypatch.setattr(run, "machines", list)
-    monkeypatch.setattr(run, "host_memory_gb", lambda: 100)
-    monkeypatch.setattr(run.os, "cpu_count", lambda: 32)
-    monkeypatch.setattr(run, "SPARE_DISK_GB", 1)
-    assert run.room_for(tmp_path, 33)
+    monkeypatch.setattr(lxd, "free_disk_gb", lambda _: 35)
+    monkeypatch.setattr(lxd, "machines", list)
+    monkeypatch.setattr(lxd, "host_memory_gb", lambda: 100)
+    monkeypatch.setattr(lxd.os, "cpu_count", lambda: 32)
+    monkeypatch.setattr(lxd, "SPARE_DISK_GB", 1)
+    assert lxd.room_for(tmp_path, 33)
     with pytest.raises(RuntimeError, match="needs 36 GB of free disk .* the host has 35 GB"):
-        run.room_for(tmp_path, 35)
-    monkeypatch.setattr(run, "machines", lambda: [{"config": {"user.dftu.disk": "5"}}])
-    assert run.room_for(tmp_path, 28)
-    assert not run.room_for(tmp_path, 30)
+        lxd.room_for(tmp_path, 35)
+    monkeypatch.setattr(lxd, "machines", lambda: [{"config": {"user.dftu.disk": "5"}}])
+    assert lxd.room_for(tmp_path, 28)
+    assert not lxd.room_for(tmp_path, 30)
 
 
 def test_disk_that_the_storage_once_held_is_free_again(tmp_path, monkeypatch):
@@ -123,34 +128,34 @@ def test_disk_that_the_storage_once_held_is_free_again(tmp_path, monkeypatch):
 
     def lxc(what, *args):
         if what == "query":
-            return run.json.dumps({"space": {"total": 200 * gb, "used": used[0]}})
+            return json.dumps({"space": {"total": 200 * gb, "used": used[0]}})
         if args[0] == "set":
             key, _, value = args[2].partition("=")
             settings[key] = value
         return settings.get(args[2], "")
 
-    monkeypatch.setattr(run, "lxc", lxc)
-    usage = run.shutil.disk_usage(tmp_path)._replace(free=30 * gb)
-    monkeypatch.setattr(run.shutil, "disk_usage", lambda _: usage)
-    assert run.free_disk_gb(tmp_path) == 30
+    monkeypatch.setattr(lxd, "lxc", lxc)
+    usage = lxd.shutil.disk_usage(tmp_path)._replace(free=30 * gb)
+    monkeypatch.setattr(lxd.shutil, "disk_usage", lambda _: usage)
+    assert lxd.free_disk_gb(tmp_path) == 30
     used[0] = 20 * gb
-    assert run.free_disk_gb(tmp_path) == 60
+    assert lxd.free_disk_gb(tmp_path) == 60
     used[0] = 190 * gb
-    assert run.free_disk_gb(tmp_path) == 10
+    assert lxd.free_disk_gb(tmp_path) == 10
 
 
 def test_machines_share_no_core_and_tests_keep_their_own(monkeypatch):
     """A host of 32 processors, 2 per core, with room for 3 machines."""
     found, limits = [], {}
-    monkeypatch.setattr(run, "host_cores", lambda: [[n, n + 16] for n in range(16)])
-    monkeypatch.setattr(run, "host_memory_gb", lambda: 96)
-    monkeypatch.setattr(run.os, "cpu_count", lambda: 32)
-    monkeypatch.setattr(run, "machines", lambda: found)
+    monkeypatch.setattr(lxd, "host_cores", lambda: [[n, n + 16] for n in range(16)])
+    monkeypatch.setattr(lxd, "host_memory_gb", lambda: 96)
+    monkeypatch.setattr(lxd.os, "cpu_count", lambda: 32)
+    monkeypatch.setattr(lxd, "machines", lambda: found)
     for number in range(3):
-        cpus = run.own_processors()
-        assert len(run.processors(cpus)) == 10
+        cpus = lxd.own_processors()
+        assert len(lxd.processors(cpus)) == 10
         found.append({"name": f"m{number}", "config": {"limits.cpu": cpus}})
-    used = [n for machine in found for n in run.processors(machine["config"]["limits.cpu"])]
+    used = [n for machine in found for n in lxd.processors(machine["config"]["limits.cpu"])]
     assert len(used) == len(set(used))
 
     def lxc(what, verb, name, *values):
@@ -159,26 +164,26 @@ def test_machines_share_no_core_and_tests_keep_their_own(monkeypatch):
         limits.update(value.split("=") for value in values)
         return ""
 
-    monkeypatch.setattr(run, "lxc", lxc)
-    run.start_tests("m1")
+    monkeypatch.setattr(lxd, "lxc", lxc)
+    lxd.start_tests("m1")
     assert limits["limits.cpu"] == "5,21,6,22"
     assert limits["limits.memory"] == "16GiB"
 
 
 def test_without_the_cores_of_the_host_a_machine_gets_a_count(monkeypatch):
-    monkeypatch.setattr(run, "host_cores", list)
-    monkeypatch.setattr(run, "machines", list)
-    monkeypatch.setattr(run.os, "cpu_count", lambda: 4)
-    assert run.own_processors() == "4"
+    monkeypatch.setattr(lxd, "host_cores", list)
+    monkeypatch.setattr(lxd, "machines", list)
+    monkeypatch.setattr(lxd.os, "cpu_count", lambda: 4)
+    assert lxd.own_processors() == "4"
 
 
 def test_a_list_of_processors_may_hold_ranges():
-    assert run.processors("0-1,48") == [0, 1, 48]
+    assert lxd.processors("0-1,48") == [0, 1, 48]
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")
 def test_only_my_machines_of_ended_runs_are_deleted(monkeypatch):
-    mine = run.process(os.getpid())
+    mine = lxd.process(os.getpid())
     pid, start, boot = mine.split(":")
     owners = {
         "live": mine,
@@ -188,27 +193,26 @@ def test_only_my_machines_of_ended_runs_are_deleted(monkeypatch):
     }
     found = [{"name": name, "config": {"user.dftu.owner": owners[name]}} for name in owners]
     asked, deleted = [], []
-    monkeypatch.setattr(run, "machines", lambda prefix: asked.append(prefix) or found)
-    monkeypatch.setattr(run, "lxc", lambda *args, **_: deleted.append(args[-1]))
-    run.delete_ended()
+    monkeypatch.setattr(lxd, "machines", lambda prefix: asked.append(prefix) or found)
+    monkeypatch.setattr(lxd, "lxc", lambda *args, **_: deleted.append(args[-1]))
+    lxd.delete_ended()
     assert deleted == ["reused", "ended"]
     assert asked == [f"dftu-ci-{os.getuid()}-"]
 
 
 def test_only_old_base_machines_of_these_runs_are_deleted(tmp_path, monkeypatch):
     mine = {"user.dftu.owner": "1:1:x"}
-    old, new = f"{run.BASE}ubuntu-22-04-0", f"{run.BASE}ubuntu-22-04-{run.recipe()}"
+    old, new = f"{lxd.BASE}ubuntu-22-04-0", f"{lxd.BASE}ubuntu-22-04-{lxd.recipe()}"
     found = [
         {"name": old, "config": mine},
         {"name": new, "config": mine},
-        {"name": f"{run.BASE}notes", "config": {}},
+        {"name": f"{lxd.BASE}notes", "config": {}},
     ]
     deleted = []
-    monkeypatch.setattr(run, "machines", lambda prefix: found)
-    monkeypatch.setattr(run, "delete", deleted.append)
-    monkeypatch.setattr(run, "delete_ended", lambda: None)
-    monkeypatch.setattr(run, "trim_caches", lambda home: None)
-    run.clean(tmp_path)
+    monkeypatch.setattr(lxd, "machines", lambda prefix: found)
+    monkeypatch.setattr(lxd, "delete", deleted.append)
+    monkeypatch.setattr(lxd, "begin", lambda home: None)
+    lxd.clean(tmp_path)
     assert deleted == [old]
 
 
@@ -242,17 +246,113 @@ def test_a_machine_that_stays_is_deleted_by_the_next_run_that_waits(monkeypatch,
         if args[0] in broken:
             raise RuntimeError("the storage is busy")
 
-    monkeypatch.setattr(run, "lxc", lxc)
-    monkeypatch.setattr(run, "STOP", run.threading.Event())
+    monkeypatch.setattr(lxd, "lxc", lxc)
+    monkeypatch.setattr(lxd, "STOP", threading.Event())
     broken = ["delete"]
-    run.delete("m1")
-    assert not run.STOP.is_set()
+    lxd.delete("m1")
+    assert not lxd.STOP.is_set()
     assert "m1 is still there" in capsys.readouterr().out
     assert asked[1] == ("config", "set", "m1", "user.dftu.owner=ended")
-    assert run.process("ended") != "ended"
+    assert lxd.process("ended") != "ended"
     broken.append("config")
-    run.delete("m1")
-    assert run.STOP.is_set()
+    lxd.delete("m1")
+    assert lxd.STOP.is_set()
+
+
+def test_only_mac_machines_of_ended_runs_are_deleted(monkeypatch):
+    starts = {"10": "aaaaaaaa", "11": "bbbbbbbb"}
+    found = [
+        "dftu-ci-macos-26-10-aaaaaaaa-5",
+        "dftu-ci-ubuntu-22.04-arm-11-aaaaaaaa-6",
+        "dftu-ci-macos-26-12-aaaaaaaa-7",
+        "dftu-ci-of-another-tool",
+    ]
+    deleted = []
+    monkeypatch.setattr(tart, "names", lambda: found)
+    monkeypatch.setattr(tart, "process_start", lambda pid: starts.get(pid, ""))
+    monkeypatch.setattr(tart, "delete", deleted.append)
+    tart.delete_ended()
+    assert deleted == found[1:3]
+
+
+def test_a_mac_machine_that_does_not_stop_is_an_error(monkeypatch):
+    found = [{"Name": "m1", "Running": True}]
+    monkeypatch.setattr(tart, "tart", lambda *_, **__: "")
+    monkeypatch.setattr(tart, "machines", lambda: found)
+    monkeypatch.setattr(tart.time, "sleep", lambda _: None)
+    with pytest.raises(RuntimeError, match="m1 did not shut down"):
+        tart.shut_down("m1")
+    found[0]["Running"] = False
+    tart.shut_down("m1")
+
+
+def test_only_old_base_machines_of_the_mac_are_deleted(tmp_path, monkeypatch):
+    new = tart.base_name("macos-26")
+    old = f"{new[:-12]}0123456789ab"
+    deleted = []
+    monkeypatch.setattr(sys.modules["shared"], "LOCKS", [tmp_path])
+    monkeypatch.setattr(tart, "begin", lambda home: None)
+    monkeypatch.setattr(tart, "names", lambda prefix: [old, new, "dftu-base-notes"])
+    monkeypatch.setattr(tart, "tart", lambda *args, **_: deleted.append(args))
+    tart.clean(tmp_path)
+    assert deleted == [("delete", old)]
+
+
+def test_a_mac_machine_that_stays_ends_the_run(monkeypatch):
+    left = ["m1"]
+    monkeypatch.setattr(tart, "STOP", threading.Event())
+    monkeypatch.setattr(tart, "tart", lambda *_, **__: "")
+    monkeypatch.setattr(tart, "names", lambda: left)
+    monkeypatch.setattr(tart.time, "sleep", lambda _: left.clear())
+    tart.delete("m1")
+    assert not tart.STOP.is_set()
+    left.append("m1")
+    monkeypatch.setattr(tart.time, "sleep", lambda _: None)
+    tart.delete("m1")
+    assert tart.STOP.is_set()
+
+
+def test_a_guest_that_does_not_answer_is_given_up(tmp_path, monkeypatch):
+    fake = tmp_path / "tart"
+    fake.write_text("#!/bin/sh\nexec sleep 30\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    with pytest.raises(RuntimeError, match="no answer in 0.2 s"):
+        tart.tart("exec", "m1", "true", timeout=0.2)
+    assert tart.tart("exec", "m1", "true", check=False, timeout=0.2) == ""
+
+
+@pytest.mark.parametrize(
+    ("system", "there", "pushed"),
+    [
+        (lxd, "jobs", ["local"]),
+        (lxd, "jobs local", []),
+        (tart, "jobs local", ["jobs", "local"]),
+        (tart, "jobs local CI_SKIP_TESTS", []),
+    ],
+)
+def test_an_old_commit_gets_the_scripts_of_the_runner(system, there, pushed, monkeypatch):
+    found, got = there.split(), []
+
+    def push(machine, folder, target):
+        got.append(folder.name)
+        found.append("CI_SKIP_TESTS")
+
+    monkeypatch.setattr(run, "machines", system)
+    monkeypatch.setattr(system, "push", push)
+    monkeypatch.setattr(
+        run,
+        "execute",
+        lambda m, j, script, *_: not any(f"{word} " in f"{script} " for word in found),
+    )
+    run.add_runner_files("m1", JOBS["cpp-gcc12"], None, "")
+    assert got == pushed
+
+
+def test_each_left_out_test_of_the_mac_is_there():
+    heavy = re.fullmatch(r"\^dataframe/test_\((.*)\)", tart.HEAVY_TESTS)
+    for name in heavy[1].split("|"):
+        assert list((FOLDER.parents[1] / "tests" / "dataframe").glob(f"test_{name}*.cpp")), name
 
 
 def git(folder, *args):
@@ -299,9 +399,94 @@ def test_a_commit_goes_to_the_runs_without_the_push_hook(tmp_path, monkeypatch):
     git(there / "repo.git", "fsck", "--full", "--strict")
 
 
+def test_the_results_of_a_pushed_commit_go_to_github(tmp_path, monkeypatch):
+    commit = "0123456789abcdef" * 2 + "01234567"
+    runs = tmp_path / "runs"
+    counts = "100% tests passed, 0 tests failed out of 9"
+    secret = "red: /home/me/x.py; red: me@host; red: build-01.internal:; written by the tests: 3 GB on /dev/me"
+    results = {
+        # The first run ends its last job after the second one.
+        "0123456789ab-0101-1": [
+            f"asan-1\tred in run\t9 min\t{secret}; red: memory/test_a; red: {'x' * 200}\t100.500",
+            "ubsan\tred in run\t7 min\tred: tests/test_b.py::test_c[/home/me]\t300.500",
+            "tsan-1\tgreen\t2 min\t\t",
+            "tsan-1\tgre",
+        ],
+        "0123456789ab-0101-2": [
+            f"asan-1\tgreen\t8 min\t{counts}\t200.500",
+            "ubsan\tgreen\t7 min\t\t200.500",
+            "web\tgreen\t1 min\t\t50.500",
+        ],
+        "0123456789ab-0101-3": [
+            "ubsan\tbroken\t0 min\t\t400.000",
+            "tsan-1\tstopped\t2 min\t\t400.000",
+        ],
+        "aaaaaaaaaaaa-0101-4": ["tsan-1\tgreen\t2 min\t\t400.000"],
+    }
+    for name, rows in results.items():
+        (runs / name).mkdir(parents=True)
+        (runs / name / "result.tsv").write_text("\n" + "\n\n".join(rows))
+    gh = tmp_path / "gh"
+    gh.write_text(
+        f'#!/bin/sh\nprintf "%s\\n" "$*" >> {tmp_path}/calls\n[ ! -e {tmp_path}/unknown ]\n'
+    )
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    places = [(["bash", "-c"], str(tmp_path))]
+
+    assert run.show(places, commit, JOBS) == 0
+    first, *sent = (tmp_path / "calls").read_text().splitlines()
+    assert first.endswith(f"/commits/{commit}")
+    to = f"api --silent repos/{{owner}}/{{repo}}/statuses/{commit} -f state="
+    assert sorted(sent) == [
+        f"{to}failure -f context=local/ubsan -f description=red in run after 7 min. "
+        "red: tests/test_b.py::test_c",
+        f"{to}success -f context=local/asan-1 -f description=green after 8 min (1 red before). {counts}",
+    ]
+    _, text = run.statuses(results["0123456789ab-0101-1"], JOBS)["asan-1"]
+    assert text.startswith("red in run after 9 min. red: memory/test_a; red: xxx")
+    assert len(text) == 140
+    assert run.public("5 failed, 1 passed, 2 warnings; 3 hosts; 1 passed, 2 disks") == (
+        "5 failed, 1 passed, 2 warnings"
+    )
+
+    (tmp_path / "unknown").touch()
+    with pytest.raises(SystemExit, match="Push it first"):
+        run.show(places, commit, JOBS)
+    with pytest.raises(SystemExit, match="no job"):
+        run.show(places, "b" * 40, JOBS)
+
+
 @pytest.mark.parametrize("words", ["repeat", "shell", "shell windows", "clean now", "short asan-1"])
 def test_wrong_arguments_are_named(words, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["run.py", *words.split()])
     with pytest.raises(SystemExit):
         run.main()
     assert words.split()[0] in capsys.readouterr().err
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="reads the ps of macOS")
+def test_the_start_of_a_process_is_the_same_in_every_time_zone(monkeypatch):
+    starts = set()
+    for zone in ("UTC", "America/Chicago", "Asia/Jakarta"):
+        monkeypatch.setenv("TZ", zone)
+        starts.add(tart.process_start(os.getpid()))
+    assert len(starts) == 1 and starts != {""}
+
+
+@pytest.mark.parametrize(
+    ("free_gb", "running", "room"), [(61, 0, True), (109, 1, False), (111, 1, True)]
+)
+def test_a_running_mac_machine_keeps_its_disk(free_gb, running, room, monkeypatch, tmp_path):
+    monkeypatch.setattr(tart, "names", lambda: ["m"] * running)
+    usage = SimpleNamespace(free=free_gb << 30)
+    monkeypatch.setattr(tart.shutil, "disk_usage", lambda _: usage)
+    assert tart.has_room(tmp_path, 50) is room
+
+
+def test_a_heavy_test_is_not_repeated_on_a_mac(monkeypatch):
+    words = "run.py repeat dataframe/test_join_spill_wide --system macos-26 --commit " + "0" * 40
+    monkeypatch.setattr(sys, "argv", words.split())
+    monkeypatch.setattr(sys, "platform", "darwin")
+    with pytest.raises(SystemExit, match="writes too much"):
+        run.main()

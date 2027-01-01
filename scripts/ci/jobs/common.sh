@@ -21,6 +21,15 @@ brew_install() {
   done
 }
 
+# install_build_tools [more apt packages...]
+install_build_tools() {
+  if [[ "$(uname)" == Darwin ]]; then
+    brew_install cmake zlib sqlite pkg-config ninja
+  else
+    apt_install "${build_packages[@]}" "$@"
+  fi
+}
+
 gcc_is_too_old() {
   [[ "$(uname)" == Linux ]] && command -v gcc >/dev/null && [[ "$(gcc -dumpversion | cut -d. -f1)" -lt 12 ]]
 }

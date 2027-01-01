@@ -39,12 +39,12 @@ run() {
   if [[ "$preset" == ubsan ]]; then
     UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 DFTRACER_UTILS_MEMORY_EXIT_CHECK=1 \
       ctest --test-dir build/build-ubsan -R '^(dataframe|coro)/' \
-      -E test_op_peak_memory -j 4 --output-on-failure --timeout 900
+      -E test_op_peak_memory --no-tests=error -j 4 --output-on-failure --timeout 900
     return
   fi
   local tests=(-R "^($risky|memory_asan_)" -E test_op_peak_memory)
   if [[ "$set_name" == all ]]; then tests=(-E 'test_op_peak_memory|test_group_kept'); fi
-  ctest --preset "$preset" "${tests[@]}" -I "$shard,,$shards" --timeout 3600
+  ctest --preset "$preset" "${tests[@]}" --no-tests=error -I "$shard,,$shards" --timeout 3600
 }
 
 run_step "${1:-}" install build run

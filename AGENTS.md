@@ -29,6 +29,7 @@ scripts/git-hooks.sh install
 # The CI jobs of a commit in Linux machines like GitHub's, on this host or over ssh; `scripts/ci/local/run.sh --help`
 make ci-short          # what the change needs most
 make ci-full           # every Linux x86 test job; it prints what it leaves out
+make ci-mac            # the macOS and Linux ARM C++ jobs, in Tart machines on this Mac
 # One CI job in a container: test test-py lint typecheck format valgrind-cpp valgrind-mpi valgrind-py all
 scripts/ci/run_ci_local.sh <job>
 ```

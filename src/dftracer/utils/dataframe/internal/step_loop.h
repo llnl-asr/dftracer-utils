@@ -60,14 +60,12 @@ class StepLoop {
     /// Gives none when there is no step left.
     using Price = dstd::FunctionRef<dstd::Result<dstd::Optional<Ask>>()>;
 
-    /// `name`, `budget` and `can_spill` are as for @ref Holder. `offer` must
+    /// `name`, `budget` and `probe` are as for @ref Holder. `offer` must
     /// outlive the loop. Who gives `can_wait` awaits @ref run.
     StepLoop(dstd::StringView name, std::uint64_t budget, Offer& offer,
              bool can_wait,
-             Holder::CanSpill can_spill = common::detail::has_spill_disk)
-        : holder_(name, budget, can_spill),
-          offer_(offer),
-          can_wait_(can_wait) {}
+             Holder::CanSpill probe = common::detail::has_spill_disk)
+        : holder_(name, budget, probe), offer_(offer), can_wait_(can_wait) {}
 
     /// Asks for the bytes of `price`. After a spill, or when no disk was found,
     /// the step has another price, so it asks for that one. Gives what it got:

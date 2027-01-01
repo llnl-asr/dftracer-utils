@@ -8,7 +8,9 @@
 #include <dataframe/frame_parts_cursor.h>
 #include <dataframe/frame_values.h>
 #include <dataframe/morsel_stream.h>
+#include <dataframe/peak_sampler.h>
 #include <dataframe/refuse_steps.h>
+#include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/spill_dir.h>
 #include <dftracer/utils/common/spill_dir_internal.h>
 #include <dftracer/utils/dataframe/exec/parts.h>
@@ -18,7 +20,11 @@
 #include <dftracer/utils/dataframe/join.h>
 #include <dftracer/utils/dataframe/kernels/dictionary.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
+#include <dftracer/utils/dataframe/query/vectorize.h>
+#include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/hash/partition.h>
+#include <dftracer/utils/dstd/hash/xxh3.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/string.h>
@@ -30,6 +36,7 @@
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
 #include <runtime/cap_wait.h>
+#include <scoped_env.h>
 #include <task_result.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
@@ -39,6 +46,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <utility>
 
 using namespace dftracer::utils;
@@ -848,6 +856,344 @@ TEST_CASE("a join from disk that is stopped leaves no file and no promise") {
         join.reset();
         CHECK(is_empty(folder));
         CHECK(promised() == before);
+    }
+}
+
+namespace {
+
+constexpr JoinHow MARKING[] = {JoinHow::Left, JoinHow::Outer, JoinHow::Nest};
+
+// Integers that one double stands for, so they have one hash.
+dstd::Vector<std::int64_t> one_hash_keys() {
+    dstd::Vector<std::int64_t> out;
+    for (std::int64_t i = 0; i < 512; ++i)
+        out.push_back(std::numeric_limits<std::int64_t>::max() - i);
+    return out;
+}
+
+// Integers of several hashes that the first two splits leave in one part.
+dstd::Vector<std::int64_t> one_part_keys(std::size_t count) {
+    dstd::Vector<std::int64_t> out;
+    dstd::String key;
+    for (std::int64_t i = 0; out.size() < count; ++i) {
+        key.clear();
+        dataframe::query::append_cell_key(key, i64s({i}), 0);
+        const std::uint64_t hash = dstd::hash::xxh3_64(key);
+        if (dstd::hash::partition_of(hash, 32, 0) == 0 &&
+            dstd::hash::partition_of(hash, 256, 1) == 0)
+            out.push_back(i);
+    }
+    return out;
+}
+
+// Rows that have the `keys` by turns, and with a `width` a text beside each.
+DataFrame in_turns(dstd::Span<const std::int64_t> keys, std::int64_t rows,
+                   dstd::StringView name, std::size_t width = 0) {
+    dstd::Vector<std::int64_t> key;
+    for (std::int64_t i = 0; i < rows; ++i)
+        key.push_back(keys[static_cast<std::size_t>(i) % keys.size()]);
+    DataFrame out = numbered(i64s(key), name);
+    if (width != 0) {
+        const dstd::Vector<dstd::String> wide(static_cast<std::size_t>(rows),
+                                              dstd::String(width, 'w'));
+        out.columns[1] = Series::strings(wide);
+    }
+    return out;
+}
+
+// Every `step`th row has one of the first `met` of `keys`, and every second row
+// around the end of the page of `page_rows` rows. The others have a later key.
+DataFrame few_met(dstd::Span<const std::int64_t> keys, std::size_t met,
+                  std::int64_t rows, std::int64_t step,
+                  std::int64_t page_rows) {
+    dstd::Vector<std::int64_t> key;
+    for (std::int64_t i = 0; i < rows; ++i) {
+        const auto n = static_cast<std::size_t>(i);
+        const bool is_at_end = i >= page_rows - 4 && i < page_rows + 4;
+        key.push_back((is_at_end ? i % 2 : i % step) == 0
+                          ? keys[n % met]
+                          : keys[met + n % (keys.size() - met)]);
+    }
+    return numbered(i64s(key), "l");
+}
+
+// As on_disk(), with a left morsel that ends before row `cut`.
+dstd::Result<dstd::UniquePtr<GraceJoin>> cut_on_disk(const DataFrame& left,
+                                                     const DataFrame& right,
+                                                     JoinHow how,
+                                                     std::uint64_t budget,
+                                                     std::int64_t cut) {
+    // No row waits for those after it.
+    spill::g_spool_write_bytes = sizeof(std::int64_t);
+    const auto end = dstd::defer([] { spill::g_spool_write_bytes = 0; });
+    DFTRACER_UTILS_TRY(
+        auto join, GraceJoin::make(dstd::to_strings(left.names),
+                                   dstd::to_strings(right.names), {"k"}, {"k"},
+                                   how, "_right", budget));
+    DFTRACER_UTILS_TRY_VOID(join->add_right(right));
+    DFTRACER_UTILS_TRY_VOID(join->add_left(left.slice(0, cut)));
+    DFTRACER_UTILS_TRY_VOID(
+        join->add_left(left.slice(cut, left.num_rows() - cut)));
+    dstd::Vector<Series> templates;
+    for (const Series& c : left.columns) templates.push_back(c.share());
+    join->start(std::move(templates));
+    return join;
+}
+
+// Calls `each` with the parts of `join`, made on this thread: the caches of a
+// worker would count in a peak.
+template <class Each>
+void each_part(GraceJoin& join, Each each) {
+    for (;;) {
+        const auto part = ok(dftu_utils_test::run_here(join.next(1 << 16)));
+        if (!part) return;
+        each(*part);
+    }
+}
+
+// Left marks with pages of `page_bytes`, and how many were written.
+struct MarkPages {
+    explicit MarkPages(std::uint64_t page_bytes) {
+        g_grace_mark_page_bytes = page_bytes;
+    }
+    ~MarkPages() { g_grace_mark_page_bytes = 0; }
+    MarkPages(const MarkPages&) = delete;
+    MarkPages& operator=(const MarkPages&) = delete;
+    std::uint64_t written() const { return g_grace_mark_writes - before; }
+    std::uint64_t before = g_grace_mark_writes;
+};
+
+}  // namespace
+
+TEST_CASE("left rows are marked in memory or in pages on disk") {
+    constexpr std::uint64_t PAGE = 64;
+    constexpr std::int64_t PAGE_ROWS = 8 * PAGE;
+    constexpr std::uint64_t BUDGET = 8 * 4 * PAGE;
+    constexpr std::size_t KEYS = 40;
+    for (const JoinHow how : MARKING) {
+        CAPTURE(static_cast<int>(how));
+        // A nest joins the keys of one hash in one pass.
+        const auto keys =
+            how == JoinHow::Nest ? one_part_keys(KEYS + 7) : one_hash_keys();
+        const DataFrame right = in_turns(
+            dstd::Span<const std::int64_t>(keys).first(KEYS), 600, "r");
+        for (const std::int64_t rows :
+             {PAGE_ROWS, 4 * PAGE_ROWS, 4 * PAGE_ROWS + 1, 6 * PAGE_ROWS}) {
+            CAPTURE(rows);
+            const DataFrame left = few_met(keys, KEYS, rows, 61, PAGE_ROWS);
+            const MarkPages pages(PAGE);
+            const Counts before;
+            const auto join =
+                ok(cut_on_disk(left, right, how, BUDGET, PAGE_ROWS - 1));
+            CHECK(has_rows(ok(all_of(*join)), joined_rows(left, right, how)));
+            const std::uint64_t passes = before.since().indexes;
+            CHECK(passes > 2);
+            CHECK(pages.written() ==
+                  (rows > 4 * PAGE_ROWS
+                       ? passes * dstd::bits::div_ceil(rows, PAGE_ROWS)
+                       : 0));
+        }
+    }
+}
+
+TEST_CASE("left marks that are refused room go to disk and lose no row") {
+    constexpr std::uint64_t PAGE = 8;
+    constexpr std::int64_t PAGE_ROWS = 8 * PAGE;
+    const dftu_utils_test::SpillDir folder;
+    const auto keys = one_hash_keys();
+    const DataFrame right =
+        in_turns(dstd::Span<const std::int64_t>(keys).first(9), 200, "r");
+    const DataFrame left = few_met(keys, 9, 3 * PAGE_ROWS + 5, 61, PAGE_ROWS);
+    for (const JoinHow how : MARKING) {
+        CAPTURE(static_cast<int>(how));
+        const auto want = joined_rows(left, right, how);
+        for (const bool is_ask : {true, false}) {
+            CAPTURE(is_ask);
+            int of_marks = 0;
+            int on_disk = 0;
+            for (int nth = 1;; ++nth) {
+                CAPTURE(nth);
+                const MarkPages pages(PAGE);
+                bool was_refused = false;
+                auto join = dstd::UniquePtr<GraceJoin>();
+                const auto got =
+                    [&]() -> dstd::Result<dstd::Vector<DataFrame>> {
+                    g_refused_ask = is_ask ? nth : 0;
+                    const RefuseNth hook(is_ask ? INT_MAX : nth);
+                    const auto seen = dstd::defer([&] {
+                        was_refused =
+                            is_ask ? g_refused_ask == 0 : hook.was_refused();
+                        g_refused_ask = 0;
+                    });
+                    DFTRACER_UTILS_TRY(join, cut_on_disk(left, right, how, 4096,
+                                                         PAGE_ROWS - 1));
+                    return all_of(*join);
+                }();
+                if (got) {
+                    CHECK(has_rows(*got, want));
+                    on_disk += pages.written() != 0;
+                } else {
+                    const dstd::StringView text = got.error().c_str();
+                    CAPTURE(text);
+                    CHECK(got.error().is(dstd::Condition::OutOfMemory));
+                    if (is_ask) CHECK(text.starts_with("join: no memory for "));
+                    of_marks += text.ends_with("to mark its left rows");
+                }
+                join.reset();
+                CHECK(is_empty(folder));
+                if (!was_refused) break;
+            }
+            CHECK(on_disk > 0);
+            // The list of one probe has no smaller form.
+            if (is_ask) CHECK(of_marks > 0);
+        }
+        const MarkPages pages(PAGE);
+        auto join = ok(cut_on_disk(left, right, how, 2 * PAGE, PAGE_ROWS - 1));
+        {
+            const dftu_utils_test::DiskRoom none(0);
+            const auto got = all_of(*join);
+            REQUIRE_FALSE(got);
+            dftu_utils_test::check_full(got.error(), folder);
+        }
+        join = ok(cut_on_disk(left, right, how, 2 * PAGE, PAGE_ROWS - 1));
+        {
+            const dftu_utils_test::ScopedEnv no_folder(
+                common::constants::SPILL_DIR_ENV, "/dev/null/none");
+            CHECK_FALSE(all_of(*join));
+        }
+        join.reset();
+        CHECK(is_empty(folder));
+    }
+}
+
+TEST_CASE(
+    "left marks on disk take two files that do not grow with the passes") {
+    constexpr std::uint64_t PAGE = 1 << 10;
+    constexpr std::uint64_t BUDGET = 1 << 16;
+    constexpr std::int64_t ROWS = BUDGET + 1000;
+    constexpr std::int64_t BLOCKS = 40;
+    const auto keys = one_hash_keys();
+    const auto met = dstd::Span<const std::int64_t>(keys).first(BLOCKS);
+    const DataFrame right = in_turns(met, 2 * BLOCKS, "r", BUDGET / 14);
+    const DataFrame left = few_met(keys, BLOCKS, ROWS, 61, 8 * PAGE);
+    for (const JoinHow how : {JoinHow::Left, JoinHow::Outer}) {
+        CAPTURE(static_cast<int>(how));
+        const dftu_utils_test::SpillDir folder;
+        const auto files = [&] {
+            return dftu_utils_test::walk_dir(folder.dir.path()).size();
+        };
+        const MarkPages pages(PAGE);
+        const Counts before;
+        const auto join = on_disk(left, right, how, BUDGET);
+        const dstd::String on[] = {dstd::String("k")};
+        const std::int64_t want = ok(left.join(right, on, how)).num_rows();
+        const std::size_t first_files = files();
+        const std::uint64_t first_bytes = common::spill_bytes().live;
+        std::size_t most_files = 0;
+        std::uint64_t most_bytes = 0;
+        std::int64_t rows = 0;
+        each_part(*join, [&](const DataFrame& part) {
+            rows += part.num_rows();
+            most_files = std::max(most_files, files());
+            most_bytes = std::max(most_bytes, common::spill_bytes().live);
+        });
+        CHECK(rows == want);
+        CHECK(before.since().indexes >= BLOCKS);
+        CHECK(pages.written() >= BLOCKS * (ROWS / 8 / PAGE));
+        CHECK(most_files == first_files + 2);
+        CHECK(most_bytes - first_bytes <= 2 * (ROWS / 8 + 1));
+    }
+}
+
+TEST_CASE("the marks of many left rows stay near the budget") {
+    constexpr std::uint64_t BUDGET = 1 << 17;
+    // The bits are over a page of the real size.
+    constexpr std::int64_t PAGE_ROWS = 8 << 16;
+    constexpr std::int64_t ROWS = 5 * BUDGET;
+    constexpr std::size_t KEYS = 20;
+    const auto keys = one_hash_keys();
+    const DataFrame right = in_turns(
+        dstd::Span<const std::int64_t>(keys).first(KEYS), BUDGET / 12, "r");
+    const DataFrame left = few_met(keys, KEYS, ROWS, 6101, PAGE_ROWS);
+    for (const JoinHow how : MARKING) {
+        CAPTURE(static_cast<int>(how));
+        const std::uint64_t writes = g_grace_mark_writes;
+        const auto join =
+            ok(cut_on_disk(left, right, how, BUDGET, PAGE_ROWS - 1));
+        dstd::Vector<std::uint8_t> has_come(static_cast<std::size_t>(ROWS), 0);
+        std::int64_t rows = 0;
+        std::int64_t wrong = 0;
+        const std::size_t peak = dftu_utils_test::peak_of([&] {
+            each_part(*join, [&](const DataFrame& part) {
+                rows += part.num_rows();
+                const Series k = part.columns[0].materialize();
+                const Series l = part.columns[1].materialize();
+                for (std::int64_t i = 0; i < part.num_rows(); ++i) {
+                    const auto row =
+                        static_cast<std::size_t>(l.data<std::int64_t>()[i]);
+                    const std::int64_t key = k.data<std::int64_t>()[i];
+                    const bool is_in = key > keys[KEYS];
+                    has_come[row] = 1;
+                    wrong += how != JoinHow::Nest &&
+                             part.columns[2].is_null(i) == is_in;
+                }
+            });
+        });
+        CAPTURE(peak);
+        // A nest holds the one list, which is over the budget. A byte for each
+        // left row alone would pass both limits.
+        CHECK(peak < (how == JoinHow::Nest ? ROWS : 3 * BUDGET));
+        CHECK(wrong == 0);
+        if (how == JoinHow::Nest) CHECK(rows == ROWS);
+        CHECK(std::ranges::count(has_come, 1) == ROWS);
+        CHECK(g_grace_mark_writes > writes);
+    }
+}
+
+TEST_CASE("one key of both sides stays near the budget") {
+    constexpr std::uint64_t BUDGET = 1 << 17;
+    constexpr std::int64_t ROWS = 200;
+    constexpr std::size_t WIDTH = 50 * BUDGET / ROWS;
+    const DataFrame right = in_turns({{1}}, ROWS, "r", WIDTH);
+    const DataFrame left = in_turns({{1}}, ROWS, "l", WIDTH);
+    for (const JoinHow how :
+         {JoinHow::Inner, JoinHow::Left, JoinHow::Right, JoinHow::Outer}) {
+        CAPTURE(static_cast<int>(how));
+        const Counts before;
+        const auto join = on_disk(left, right, how, BUDGET);
+        std::int64_t rows = 0;
+        const std::size_t peak = dftu_utils_test::peak_of([&] {
+            each_part(*join,
+                      [&](const DataFrame& part) { rows += part.num_rows(); });
+        });
+        CAPTURE(peak);
+        CHECK(peak < 3 * BUDGET);
+        CHECK(rows == ROWS * ROWS);
+        CHECK(before.since().blocks >= 50);
+    }
+}
+
+TEST_CASE("a join of one key indexes each right block once") {
+    constexpr std::uint64_t BUDGET = 1 << 15;
+    constexpr std::size_t WIDTH = BUDGET / 20;
+    for (const JoinHow how :
+         {JoinHow::Inner, JoinHow::Left, JoinHow::Right, JoinHow::Outer}) {
+        CAPTURE(static_cast<int>(how));
+        for (const std::int64_t lefts : {24, 2000}) {
+            CAPTURE(lefts);
+            const std::int64_t rights = 2024 - lefts;
+            const DataFrame right = in_turns({{1}}, rights, "r", WIDTH);
+            const DataFrame left = in_turns({{1}}, lefts, "l", WIDTH);
+            const Counts before;
+            const auto parts = ok(all_of(*on_disk(left, right, how, BUDGET)));
+            std::int64_t rows = 0;
+            for (const DataFrame& part : parts) rows += part.num_rows();
+            CHECK(rows == lefts * rights);
+            const Counts seen = before.since();
+            CHECK(seen.splits == 0);
+            CHECK(seen.blocks > 2);
+            CHECK(seen.indexes == seen.blocks);
+        }
     }
 }
 

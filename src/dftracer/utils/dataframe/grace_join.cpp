@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/grace_join.h>
 #include <dftracer/utils/dataframe/internal/budget_share.h>
@@ -40,6 +41,8 @@ std::atomic<std::uint64_t> g_grace_rows_read{0};
 std::atomic<std::uint64_t> g_grace_disk_part_count{0};
 std::atomic<std::uint64_t> g_grace_split_count{0};
 std::atomic<std::uint64_t> g_grace_index_count{0};
+std::atomic<std::uint64_t> g_grace_mark_page_bytes{0};
+std::atomic<std::uint64_t> g_grace_mark_writes{0};
 #endif
 
 namespace {
@@ -62,6 +65,7 @@ constexpr std::uint64_t READ_COPIES = 2;
 // The work that an error names.
 constexpr dstd::StringView SPLIT_ROWS = "split its rows";
 constexpr dstd::StringView READ_ROWS = "read its rows from disk";
+constexpr dstd::StringView MARK_ROWS = "mark its left rows";
 
 std::atomic<std::uint64_t> g_blocks{0};
 
@@ -448,6 +452,7 @@ Holder::Room GraceJoin::held() const noexcept {
         for (const NestRun& run : cur_->runs)
             if (run.rows) resident += run.rows->resident_bytes();
         if (cur_->run.rows) resident += cur_->run.rows->resident_bytes();
+        resident += cur_->marks.resident_bytes() + cur_->matched.capacity();
     }
     return {resident, waiting_bytes(), work_};
 }
@@ -1541,25 +1546,179 @@ coro::CoroTask<dstd::Result<bool>> GraceJoin::next_block(
     co_return co_await std::move(building);
 }
 
-// The next probe of the current join: as many left rows as the output share
-// allows from what the last probes made, or the rest of the matches of the
-// last ones. Nothing once the left side is read.
-coro::CoroTask<FrameResult> GraceJoin::probe_left(std::int64_t max_rows) {
+std::uint64_t GraceJoin::LeftMarks::page_bytes() noexcept {
+#if DFTRACER_UTILS_TEST_PROBES
+    if (const auto bytes = g_grace_mark_page_bytes.load()) return bytes;
+#endif
+    return std::uint64_t{64} << 10;
+}
+
+std::uint64_t GraceJoin::LeftMarks::bytes_for(std::int64_t rows) noexcept {
+    return dstd::bits::div_ceil(static_cast<std::uint64_t>(rows), 8);
+}
+
+dstd::Result<void> GraceJoin::LeftMarks::start(std::int64_t rows,
+                                               bool on_disk) {
+    bytes_ = bytes_for(rows);
+    page_rows_ =
+        static_cast<std::int64_t>(8 * (on_disk ? page_bytes() : bytes_));
+    if (on_disk) {
+        coro::BlockingRegion blocking;
+        for (auto* file : {&last_, &next_}) {
+            DFTRACER_UTILS_TRY(*file, common::SpillFile::create(
+                                          common::SpillFile::Name::Kept));
+        }
+    }
+    return bits_.try_assign(held_bytes(), 0);
+}
+
+std::uint64_t GraceJoin::LeftMarks::held_bytes() const noexcept {
+    const auto page = static_cast<std::uint64_t>(page_rows_ / 8);
+    return std::min(page, bytes_ - static_cast<std::uint64_t>(page_) * page);
+}
+
+std::int64_t GraceJoin::LeftMarks::in_page(std::int64_t row,
+                                           std::int64_t n) const noexcept {
+    return std::min(n, page_rows_ - row % page_rows_);
+}
+
+dstd::Result<void> GraceJoin::LeftMarks::write_page() {
+    if (!next_) return {};
+#if DFTRACER_UTILS_TEST_PROBES
+    g_grace_mark_writes.fetch_add(1, std::memory_order_relaxed);
+#endif
+    coro::BlockingRegion blocking;
+    DFTRACER_UTILS_TRY_VOID(next_->append(bits_.data(), held_bytes()));
+    return {};
+}
+
+dstd::Result<void> GraceJoin::LeftMarks::read_page() {
+    const std::uint64_t n = held_bytes();
+    if (last_->size() == 0) return bits_.try_assign(n, 0);
+    coro::BlockingRegion blocking;
+    const auto page = static_cast<std::uint64_t>(page_rows_ / 8);
+    return last_->read(static_cast<std::uint64_t>(page_) * page, bits_.data(),
+                       n);
+}
+
+dstd::Result<void> GraceJoin::LeftMarks::turn_to(std::int64_t row) {
+    const std::int64_t page = row / page_rows_;
+    if (page == page_) return {};
+    DFTRACER_UTILS_TRY_VOID(write_page());
+    page_ = page;
+    return read_page();
+}
+
+void GraceJoin::LeftMarks::set(std::int64_t row,
+                               dstd::Span<const std::uint8_t> matched) {
+    std::int64_t bit = row % page_rows_;
+    for (const std::uint8_t is_matched : matched) {
+        if (is_matched)
+            bits_[static_cast<std::size_t>(bit >> 3)] |=
+                static_cast<std::uint8_t>(1U << (bit & 7));
+        ++bit;
+    }
+}
+
+bool GraceJoin::LeftMarks::is_set(std::int64_t row) const noexcept {
+    return bit_at(bits_.data(), row % page_rows_);
+}
+
+dstd::Result<void> GraceJoin::LeftMarks::end_pass() {
+    if (!next_) return {};
+    DFTRACER_UTILS_TRY_VOID(write_page());
+    DFTRACER_UTILS_TRY_VOID(next_->close());
+    std::swap(last_, next_);
+    next_->rewind(0);
+    page_ = 0;
+    return read_page();
+}
+
+// Makes the marks of the left rows of the current partition. They go to disk
+// when they are over their share of the budget or find no room, and are more
+// than the page that stays in memory.
+coro::CoroTask<dstd::Result<void>> GraceJoin::start_marks() {
     Current& c = *cur_;
-    while (!c.left_rows || c.left_at >= c.left_rows->num_rows()) {
+    const std::int64_t rows = c.part->left.rows();
+    const std::uint64_t all = LeftMarks::bytes_for(rows);
+    const std::uint64_t page = LeftMarks::page_bytes();
+    if (all <= std::max(page, bound() / share::SMALL)) {
+        auto asking = loop_.take(all, all, MARK_ROWS);
+        const auto asked = co_await std::move(asking);
+        const auto started = asked ? c.marks.start(rows, false)
+                                   : dstd::Result<void>(asked.error());
+        loop_.hold();
+        if (started || all <= page || !is_no_memory(started.error()))
+            co_return started;
+    }
+    auto asking = loop_.take(page, page, MARK_ROWS);
+    const auto asked = co_await std::move(asking);
+    if (!asked) co_return asked.error();
+    auto started = c.marks.start(rows, true);
+    loop_.hold();
+    co_return started;
+}
+
+// Makes the list that the probes of a left morsel of `rows` rows mark.
+coro::CoroTask<dstd::Result<void>> GraceJoin::start_matched(std::int64_t rows) {
+    Current& c = *cur_;
+    const auto n = static_cast<std::size_t>(rows);
+    c.matched.release();
+    loop_.hold();
+    auto asking = loop_.take(n, n, MARK_ROWS);
+    const auto asked = co_await std::move(asking);
+    if (!asked) co_return asked.error();
+    auto sized = c.matched.try_reserve(n);
+    loop_.hold();
+    co_return sized;
+}
+
+// Whether the left morsel in hand has rows left.
+bool GraceJoin::has_left_rows() const {
+    return cur_->left_rows && cur_->left_at < cur_->left_rows->num_rows();
+}
+
+// Reads the next left morsel with rows. False when the left side is read.
+coro::CoroTask<dstd::Result<bool>> GraceJoin::next_left_rows(
+    std::int64_t max_rows) {
+    Current& c = *cur_;
+    do {
         if (c.left_rows) c.left_base += c.left_rows->num_rows();
         auto task = c.left->next(max_rows);
         auto m = co_await std::move(task).or_fail();
         if (!m) {
             c.left_rows.reset();
-            co_return dstd::nullopt;
+            co_return false;
         }
         DataFrame f = morsel_rows(left_names_, std::move(*m));
         c.left_rows = std::move(f);
         c.left_at = 0;
+    } while (!has_left_rows());
+    co_return true;
+}
+
+// The next probe of the current join: as many left rows as the output share
+// allows from what the last probes made, or the rest of the matches of the
+// last ones. Nothing once the left side is read.
+coro::CoroTask<FrameResult> GraceJoin::probe_left(std::int64_t max_rows) {
+    Current& c = *cur_;
+    const bool has_marks = c.blocks && defers_left(how_);
+    if (!has_left_rows()) {
+        auto reading = next_left_rows(max_rows);
+        const auto read = co_await std::move(reading);
+        if (!read.has_value()) co_return read.error();
+        if (!read.value()) {
+            if (has_marks) {
+                auto ended = c.marks.end_pass();
+                if (!ended) co_return ended.error();
+            }
+            co_return dstd::nullopt;
+        }
     }
+    const std::int64_t row = c.left_base + c.left_at;
     if (!c.piece) {
-        const std::int64_t left = c.left_rows->num_rows() - c.left_at;
+        std::int64_t left = c.left_rows->num_rows() - c.left_at;
+        if (has_marks) left = c.marks.in_page(row, left);
         std::int64_t k = c.out_row_bytes == 0
                              ? std::min(left, FIRST_PROBE_ROWS)
                              : lazy_internal::rows_within(
@@ -1576,17 +1735,26 @@ coro::CoroTask<FrameResult> GraceJoin::probe_left(std::int64_t max_rows) {
         if (!piece) co_return piece.error();
         c.piece = std::move(*piece);
         c.place = {};
+        if (has_marks) {
+            const std::int64_t rows = c.left_rows->num_rows();
+            if (c.matched.capacity() < static_cast<std::size_t>(rows)) {
+                auto starting = start_matched(rows);
+                const auto started = co_await std::move(starting);
+                if (!started) co_return started.error();
+            }
+            auto sized = c.matched.try_assign(static_cast<std::size_t>(k), 0);
+            if (!sized) co_return sized.error();
+            auto turned = c.marks.turn_to(row);
+            if (!turned) co_return turned.error();
+        }
     }
     const std::int64_t from = c.place.left;
-    dstd::Span<std::uint8_t> matched;
-    if (c.blocks && defers_left(how_))
-        matched = dstd::Span<std::uint8_t>(c.matched).subspan(
-            static_cast<std::size_t>(c.left_base + c.left_at));
-    auto probed = c.join->probe_some(*c.piece, c.place, c.share, matched);
+    auto probed = c.join->probe_some(*c.piece, c.place, c.share, c.matched);
     if (!probed) co_return probed.error();
     DataFrame out = std::move(*probed);
     const std::int64_t k = std::max<std::int64_t>(c.place.left - from, 1);
     if (c.place.left >= c.piece->num_rows()) {
+        if (has_marks) c.marks.set(row, c.matched);
         c.left_at += c.piece->num_rows();
         c.piece.reset();
     }
@@ -1607,30 +1775,30 @@ coro::CoroTask<FrameResult> GraceJoin::probe_left(std::int64_t max_rows) {
 coro::CoroTask<FrameResult> GraceJoin::deferred_left(std::int64_t max_rows) {
     Current& c = *cur_;
     for (;;) {
-        auto task = c.left->next(max_rows);
-        auto m = co_await std::move(task).or_fail();
-        if (!m) break;
-        DataFrame f = morsel_rows(left_names_, std::move(*m));
-        const std::int64_t n = f.num_rows();
-        const auto flags = dstd::Span<const std::uint8_t>(c.matched).subspan(
-            static_cast<std::size_t>(c.left_base), static_cast<std::size_t>(n));
-        c.left_base += n;
-        const auto kept =
-            static_cast<std::size_t>(std::count(flags.begin(), flags.end(), 0));
-        if (kept == 0) continue;
+        if (!has_left_rows()) {
+            auto reading = next_left_rows(max_rows);
+            const auto read = co_await std::move(reading);
+            if (!read.has_value()) co_return read.error();
+            if (!read.value()) co_return dstd::nullopt;
+        }
+        const std::int64_t from = c.left_at;
+        auto turned = c.marks.turn_to(c.left_base + from);
+        if (!turned) co_return turned.error();
+        c.left_at +=
+            c.marks.in_page(c.left_base + from, c.left_rows->num_rows() - from);
         RowVector picks;
-        auto sized = picks.try_reserve(kept);
+        auto sized =
+            picks.try_reserve(static_cast<std::size_t>(c.left_at - from));
         if (!sized) co_return sized.error();
-        for (std::int64_t i = 0; i < n; ++i)
-            if (flags[static_cast<std::size_t>(i)] == 0) picks.push_back(i);
-        auto rows = take_rows(f.columns, picks);
+        for (std::int64_t i = from; i < c.left_at; ++i)
+            if (!c.marks.is_set(c.left_base + i)) picks.push_back(i);
+        if (picks.empty()) continue;
+        auto rows = take_rows(c.left_rows->columns, picks);
         if (!rows) co_return rows.error();
-        f.columns = std::move(*rows);
-        auto probed = c.join->probe(f);
+        auto probed = c.join->probe(DataFrame{left_names_, std::move(*rows)});
         if (!probed) co_return probed.error();
         co_return dstd::Optional<DataFrame>(std::move(*probed));
     }
-    co_return dstd::nullopt;
 }
 
 // An empty right side gives the output layout: every row a probe sees is
@@ -1640,6 +1808,8 @@ coro::CoroTask<dstd::Result<void>> GraceJoin::start_deferred() {
     const auto built = co_await std::move(building);
     if (!built.has_value()) co_return built.error();
     cur_->last_pass = true;
+    cur_->marks.stop_writing();
+    cur_->matched.release();
     co_return dstd::Result<void>{};
 }
 
@@ -1724,9 +1894,9 @@ coro::CoroTask<dstd::Result<void>> GraceJoin::start_part(
     c.right = std::move(*right);
     if (c.right_only) co_return dstd::Result<void>{};
     if (defers_left(how_)) {
-        auto sized =
-            c.matched.try_assign(static_cast<std::size_t>(p.left.rows()), 0);
-        if (!sized) co_return sized.error();
+        auto starting = start_marks();
+        const auto started = co_await std::move(starting);
+        if (!started) co_return started.error();
     }
     if (how_ == JoinHow::Nest)
         c.runs.push_back(NestRun{{}, MAX_LEVEL + 1, false});

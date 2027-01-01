@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_DATAFRAME_GRACE_JOIN_H
 #define DFTRACER_UTILS_DATAFRAME_GRACE_JOIN_H
 
+#include <dftracer/utils/common/spill_file.h>
 #include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -14,7 +15,9 @@
 #include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/result.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
@@ -52,6 +55,10 @@ extern std::atomic<std::uint64_t> g_grace_disk_part_count;
 /// The partitions that were split again, and the indexes made of right rows.
 extern std::atomic<std::uint64_t> g_grace_split_count;
 extern std::atomic<std::uint64_t> g_grace_index_count;
+/// Stands for the bytes of a page of left marks when it is not 0, and the pages
+/// that were written.
+extern std::atomic<std::uint64_t> g_grace_mark_page_bytes;
+extern std::atomic<std::uint64_t> g_grace_mark_writes;
 #endif
 
 /// A join whose right side does not fit the memory budget. Both sides are split
@@ -180,6 +187,43 @@ class GraceJoin final : public Offer {
         }
         std::uint32_t of(std::uint64_t hash) const;
     };
+    // One bit for each left row of a partition joined block by block: whether a
+    // block matched it. All are in memory, or one page is and the others are in
+    // two files: a pass over the left rows reads the pages of the last pass
+    // from one and writes its own to the other.
+    class LeftMarks {
+       public:
+        static std::uint64_t page_bytes() noexcept;
+        static std::uint64_t bytes_for(std::int64_t rows) noexcept;
+
+        dstd::Result<void> start(std::int64_t rows, bool on_disk);
+        std::uint64_t resident_bytes() const noexcept {
+            return bits_.capacity();
+        }
+        // How many of the `n` rows from `row` on are in its page.
+        std::int64_t in_page(std::int64_t row, std::int64_t n) const noexcept;
+        // Goes to the page of `row`. The rows of a pass come in order.
+        dstd::Result<void> turn_to(std::int64_t row);
+        // Of rows in the page that turn_to() went to.
+        void set(std::int64_t row, dstd::Span<const std::uint8_t> matched);
+        bool is_set(std::int64_t row) const noexcept;
+        // Goes back to the first row once all pages were turned.
+        dstd::Result<void> end_pass();
+        // From here on the passes only read.
+        void stop_writing() noexcept { next_.reset(); }
+
+       private:
+        std::uint64_t held_bytes() const noexcept;
+        dstd::Result<void> write_page();
+        dstd::Result<void> read_page();
+
+        dstd::RawBuffer<std::uint8_t> bits_;
+        dstd::UniquePtr<common::SpillFile> last_;
+        dstd::UniquePtr<common::SpillFile> next_;
+        std::uint64_t bytes_ = 0;  // of all rows
+        std::int64_t page_rows_ = 1;
+        std::int64_t page_ = 0;
+    };
     struct Current {
         dstd::UniquePtr<Part> part;
         dstd::Optional<HashJoin> join;
@@ -202,7 +246,8 @@ class GraceJoin final : public Offer {
         std::int64_t block_end = 0;
         // The most rows that found room at once.
         std::int64_t block_step = std::numeric_limits<std::int64_t>::max();
-        // Per left row: a block matched.
+        LeftMarks marks;  // for defers_left()
+        // Per row of `piece`: this block matched it.
         dstd::RawBuffer<std::uint8_t> matched;
         // Nest only: the right rows left to join, the last ones next, and the
         // run whose groups are joined now.
@@ -289,6 +334,10 @@ class GraceJoin final : public Offer {
     coro::CoroTask<dstd::Result<void>> start_deferred();
     void finish_part() noexcept;
     coro::CoroTask<FrameResult> next_rows(std::int64_t max_rows);
+    bool has_left_rows() const;
+    coro::CoroTask<dstd::Result<bool>> next_left_rows(std::int64_t max_rows);
+    coro::CoroTask<dstd::Result<void>> start_marks();
+    coro::CoroTask<dstd::Result<void>> start_matched(std::int64_t rows);
     coro::CoroTask<FrameResult> probe_left(std::int64_t max_rows);
     coro::CoroTask<FrameResult> deferred_left(std::int64_t max_rows);
 

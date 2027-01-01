@@ -215,6 +215,7 @@ void fork_child() noexcept {
         c->credit.store(0, std::memory_order_relaxed);
         if (left != 0) uncharge_backed(left);
         c->moving.store(false, std::memory_order_relaxed);
+        attrib_leave(c->attrib);
         c->in_use.store(false, std::memory_order_relaxed);
     }
     ::pthread_mutex_unlock(&g_credit_lock);
@@ -228,7 +229,7 @@ void release_cache(void* arg) {
 #endif
     ::pthread_mutex_lock(&g_credit_lock);
     drop_credit(*c);
-    attrib_set_scope(c->attrib, GENERAL_POOL_ID);
+    attrib_leave(c->attrib);
     t_cache = nullptr;
     c->in_use.store(false, std::memory_order_release);
     ::pthread_mutex_unlock(&g_credit_lock);

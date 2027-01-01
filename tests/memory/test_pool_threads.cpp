@@ -700,9 +700,10 @@ TEST_CASE("a forked child can use the slot of a close that the fork cut") {
 
 namespace {
 
-// Another thread holds a block of the pool until give_back(). Neither a
-// std::thread nor its stack holds the last pointer: a forked child would leak
-// the state and the block, which Valgrind turns into a failed exit.
+// Another thread works in a task of the pool and holds a block of it until
+// give_back(). Neither a std::thread nor its stack holds the last pointer: a
+// forked child would leak the state and the block, which Valgrind turns into a
+// failed exit.
 class HeldBlock {
    public:
     explicit HeldBlock(Pool& pool) : pool_(pool) {
@@ -719,14 +720,17 @@ class HeldBlock {
         if (may_free_.exchange(true, std::memory_order_acq_rel)) return;
         ::pthread_join(thread_, nullptr);
     }
+    const AttribCache* cache() const { return cache_; }
 
    private:
     static void* hold(void* self) {
         auto* held = static_cast<HeldBlock*>(self);
-        {
-            const Scope scope{held->pool_};
-            held->block_ = allocate(4 * KIB, 16);
-        }
+        // The thread never leaves the task, as a worker that ends inside one.
+        enter_task(TaskTag{PoolTag{PoolAccess::generation(held->pool_),
+                                   PoolAccess::id(held->pool_)},
+                           held});
+        held->block_ = allocate(4 * KIB, 16);
+        held->cache_ = &attrib_local();
         held->is_held_.store(true, std::memory_order_release);
         while (!held->may_free_.load(std::memory_order_acquire))
             std::this_thread::yield();
@@ -736,12 +740,72 @@ class HeldBlock {
 
     Pool& pool_;
     void* block_ = nullptr;
+    const AttribCache* cache_ = nullptr;
     std::atomic<bool> is_held_{false};
     std::atomic<bool> may_free_{false};
     pthread_t thread_{};
 };
 
+// Starts a thread that takes over @p cache. 0 when its block counts in the
+// general pool and not in @p pool, and it has no task user.
+int reuse_cache(const AttribCache* cache, const Pool& pool) {
+    int fault = 0;
+    std::thread([&] {
+        constexpr std::size_t SIZE = 64 * KIB;
+        const Pool& general = Manager::get().general();
+        const std::size_t general_before = general.live();
+        const std::size_t pool_before = pool.live();
+        void* block = allocate(SIZE, 16);
+        if (&attrib_local() != cache) {
+            fault = 2;
+        } else if (general.live() < general_before + SIZE) {
+            fault = 3;
+        } else if (pool.live() != pool_before) {
+            fault = 4;
+        } else if (task_user() != nullptr) {
+            fault = 5;
+        }
+        deallocate(block, SIZE);
+    }).join();
+    return fault;
+}
+
 }  // namespace
+
+// In a new process, where the only free cache is the one of the thread before.
+TEST_CASE("a thread after one that worked in a task" * doctest::skip()) {
+    fresh_process::announce();
+    static PoolHandle pool;
+    static const AttribCache* lost;
+    pool = root().child("before");
+    {
+        HeldBlock held{*pool};
+        held.give_back();
+        CHECK(reuse_cache(held.cache(), *pool) == 0);
+    }
+    HeldBlock held{*pool};
+    lost = held.cache();
+    const int status = memory_test::run_in_child(
+        [] { ::_exit(reuse_cache(lost, *pool)); }, 30);
+    held.give_back();
+    CHECK(memory_test::exit_code(status) == 0);
+    pool.close();
+}
+
+TEST_CASE("a cache whose switch a fork cut goes back to the general pool") {
+    PoolHandle pool = root().child("cut");
+    AttribCache cache;
+    cache.hot.id.store(PoolAccess::id(*pool), std::memory_order_relaxed);
+    attrib_leave(cache);
+    CHECK(cache.hot.id.load(std::memory_order_relaxed) == GENERAL_POOL_ID);
+    pool.close();
+}
+
+TEST_CASE("a new thread takes no pool and no user from an ended or lost one") {
+    const auto child =
+        fresh_process::run("a thread after one that worked in a task", 60000);
+    CHECK_MESSAGE(child.ok(), child.output);
+}
 
 TEST_CASE("a handle that ends in a forked child reports no leak there") {
     static PoolHandle pool;

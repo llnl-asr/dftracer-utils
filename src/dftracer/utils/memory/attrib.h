@@ -72,6 +72,15 @@ void attrib_flush(AttribEntry& entry) noexcept;
 void attrib_switch(AttribEntry& entry, std::uint16_t id) noexcept;
 /// Make @p id the cache's scope.
 void attrib_set_scope(AttribCache& cache, std::uint16_t id) noexcept;
+/// Readies the cache of an ended or lost thread for the next one: no task user,
+/// and the general pool. It never makes the manager.
+inline void attrib_leave(AttribCache& cache) noexcept {
+    cache.user = nullptr;
+    // A fork can cut a switch after the first of these two.
+    if (cache.hot.id.load(std::memory_order_relaxed) != GENERAL_POOL_ID ||
+        cache.scope != GENERAL_POOL_ID)
+        attrib_set_scope(cache, GENERAL_POOL_ID);
+}
 /// Makes @p id the cache's scope until destruction, as a Scope does, and
 /// skips both switches when it already is.
 class ScopeOverride {

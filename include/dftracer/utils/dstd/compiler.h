@@ -18,10 +18,14 @@
 /// For a function that seldom runs: it stays out of its callers and away from
 /// the code that is hot.
 #define DFTRACER_UTILS_COLD __declspec(noinline)
+/// Goes after a value is taken out of a slot that the next loop writes to,
+/// because cl can read the value from that slot again after the write.
+#define DFTRACER_UTILS_KEEP_TAKEN_VALUE() _ReadWriteBarrier()
 #else
 #define DFTRACER_UTILS_NOINLINE __attribute__((noinline))
 #define DFTRACER_UTILS_ALWAYS_INLINE __attribute__((always_inline))
 #define DFTRACER_UTILS_COLD __attribute__((noinline, cold))
+#define DFTRACER_UTILS_KEEP_TAKEN_VALUE() static_cast<void>(0)
 #endif
 
 /// A member that takes no room when its type is empty. Both compilers for

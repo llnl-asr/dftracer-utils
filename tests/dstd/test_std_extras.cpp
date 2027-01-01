@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/algorithm.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/concurrent_queue.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -148,6 +149,32 @@ TEST_CASE("stable_sort sorts and keeps equal elements in order") {
             same = same && v[i].key == expect[i].key &&
                    v[i].order == expect[i].order;
         CHECK(same);
+    }
+}
+
+// Out of line, or the optimizer of cl does not show the fault.
+DFTRACER_UTILS_NOINLINE static bool is_less(std::int64_t a, std::int64_t b) {
+    return a < b;
+}
+
+TEST_CASE("stable_sort sorts integers in the direction of a flag") {
+    // 7919 and the count share no divisor, so each number comes once.
+    constexpr std::int64_t COUNT = 300;
+    for (const bool desc : {false, true}) {
+        CAPTURE(desc);
+        dstd::Vector<std::int64_t> items;
+        for (std::int64_t i = 0; i < COUNT; ++i)
+            items.push_back(i * 7919 % COUNT);
+        dstd::stable_sort(items.begin(), items.end(),
+                          [desc](std::int64_t a, std::int64_t b) {
+                              return desc ? is_less(b, a) : is_less(a, b);
+                          });
+        REQUIRE(items.size() == COUNT);
+        for (std::int64_t i = 0; i < COUNT; ++i) {
+            CAPTURE(i);
+            CHECK(items[static_cast<std::size_t>(i)] ==
+                  (desc ? COUNT - 1 - i : i));
+        }
     }
 }
 

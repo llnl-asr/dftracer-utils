@@ -57,6 +57,21 @@ def peak():
         return next(int(l.split()[1]) for l in status if l.startswith("VmHWM:")) * 1024
 """
 
+
+def open_file_count() -> int:
+    """How many files this process holds open. Sockets, pipes and the other
+    descriptors that the runtime opens as workers start do not count."""
+    if sys.platform != "win32":
+        return sum(os.path.isfile(int(fd)) for fd in os.listdir("/dev/fd"))
+    import ctypes
+    from ctypes import wintypes
+
+    get_file_type = ctypes.WinDLL("kernel32").GetFileType
+    get_file_type.argtypes = [wintypes.HANDLE]
+    disk_file = 1
+    return sum(get_file_type(handle) == disk_file for handle in range(4, 1 << 15, 4))
+
+
 # Whether a folder without the write bit refuses a new file here.
 FOLDER_MODES_APPLY = sys.platform != "win32" and os.geteuid() != 0
 
@@ -137,7 +152,8 @@ def sdk_rows_and_index(tmp_path, ext: str, magic: str, count: int):
     data = tmp_path / "data"
     data.mkdir()
     rows = data / f"rows.{ext}"
-    rows.write_text(f"{magic}\n" + "".join(f"{i}\n" for i in range(1, count + 1)))
+    lines = [magic, *(str(i) for i in range(1, count + 1))]
+    rows.write_text("\n".join(lines) + "\n", newline="\n")
     index_dir = tmp_path / "index"
     index_dir.mkdir()
     return rows, index_dir

@@ -11,13 +11,14 @@ current one.
 import os
 import time
 
-from .common import _NATIVE_MAGIC, find_example_plugin, newest_test_plugin
+from .common import _LIBRARY_SUFFIXES, _NATIVE_MAGIC, find_example_plugin, newest_test_plugin
 
+_SUFFIX = _LIBRARY_SUFFIXES[0]
 _FOREIGN_MAGIC = b"\xcf\xfa\xed\xfe" if _NATIVE_MAGIC == (b"\x7fELF",) else b"\x7fELF"
 
 
 def test_find_example_plugin_env_override(tmp_path, monkeypatch):
-    fake = tmp_path / "fake_plugin_env.so"
+    fake = tmp_path / f"fake_plugin_env.{_SUFFIX}"
     fake.write_bytes(b"")
     monkeypatch.setenv("DFTRACER_UTILS_TEST_PLUGIN_ENV_PATH", str(fake))
     result = find_example_plugin("fake_plugin_env", "DFTRACER_UTILS_TEST_PLUGIN_ENV_PATH", tmp_path)
@@ -31,8 +32,8 @@ def test_find_example_plugin_picks_newest_build_tree(tmp_path, monkeypatch):
     new_dir = tmp_path / "build" / "build-new" / "examples" / "plugins"
     old_dir.mkdir(parents=True)
     new_dir.mkdir(parents=True)
-    old_so = old_dir / "fake_plugin_mtime.so"
-    new_so = new_dir / "fake_plugin_mtime.so"
+    old_so = old_dir / f"fake_plugin_mtime.{_SUFFIX}"
+    new_so = new_dir / f"fake_plugin_mtime.{_SUFFIX}"
     old_so.write_bytes(_NATIVE_MAGIC[0] + b"old")
     new_so.write_bytes(_NATIVE_MAGIC[0] + b"new")
     now = time.time()
@@ -47,9 +48,21 @@ def test_find_example_plugin_picks_newest_build_tree(tmp_path, monkeypatch):
 
 def test_plugin_finders_skip_a_library_of_another_platform(tmp_path, monkeypatch):
     monkeypatch.delenv("DFTRACER_UTILS_TEST_PLUGIN_FOREIGN_PATH", raising=False)
-    native = tmp_path / "build" / "build-tests" / "examples" / "plugins" / "fake_plugin_foreign.so"
+    native = (
+        tmp_path
+        / "build"
+        / "build-tests"
+        / "examples"
+        / "plugins"
+        / f"fake_plugin_foreign.{_SUFFIX}"
+    )
     foreign = (
-        tmp_path / "build" / "build-container" / "examples" / "plugins" / "fake_plugin_foreign.so"
+        tmp_path
+        / "build"
+        / "build-container"
+        / "examples"
+        / "plugins"
+        / f"fake_plugin_foreign.{_SUFFIX}"
     )
     for path in (native, foreign):
         path.parent.mkdir(parents=True)
@@ -62,9 +75,11 @@ def test_plugin_finders_skip_a_library_of_another_platform(tmp_path, monkeypatch
         "fake_plugin_foreign", "DFTRACER_UTILS_TEST_PLUGIN_FOREIGN_PATH", tmp_path
     ) == str(native)
 
-    test_native = tmp_path / "build" / "build-tests" / "tests" / "plugins" / "fake_test_plugin.so"
+    test_native = (
+        tmp_path / "build" / "build-tests" / "tests" / "plugins" / f"fake_test_plugin.{_SUFFIX}"
+    )
     test_foreign = (
-        tmp_path / "build" / "build-container" / "tests" / "plugins" / "fake_test_plugin.so"
+        tmp_path / "build" / "build-container" / "tests" / "plugins" / f"fake_test_plugin.{_SUFFIX}"
     )
     for path in (test_native, test_foreign):
         path.parent.mkdir(parents=True)

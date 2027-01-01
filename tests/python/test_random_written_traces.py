@@ -166,10 +166,11 @@ def flame_paths(table: Table) -> dict[Any, list[float]]:
 def tool(name: str, *args: Any) -> None:
     # An editable install keeps the Python files apart from the extension and the tools.
     site = Path(dftracer_utils_ext.__file__).parents[2]
-    places = [site / owner / "bin" / name for owner in ("dftracer", "dftracer_utils_native")]
-    path = next((p for p in places if p.exists()), None) or shutil.which(name)
+    places = [site / owner / "bin" for owner in ("dftracer", "dftracer_utils_native")]
+    # which() also knows the .exe of Windows.
+    path = next(filter(None, (shutil.which(name, path=p) for p in places)), shutil.which(name))
     assert path, f"no {name} in {places}"
-    done = subprocess.run([str(path), *map(str, args)], capture_output=True, timeout=60)
+    done = subprocess.run([path, *map(str, args)], capture_output=True, timeout=60)
     assert done.returncode == 0, f"{name} {args}: {done.stderr.decode()[-900:]}"
 
 

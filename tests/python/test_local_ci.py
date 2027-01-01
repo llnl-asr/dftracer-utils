@@ -11,6 +11,7 @@ import pytest
 
 from .ci_scripts import FOLDER, load
 
+pytest.importorskip("fcntl", reason="run.py works only on a Unix host")
 run = load("local/run")
 JOBS = run.read_jobs()
 LINUX_TESTS = FOLDER.parents[1] / ".github" / "workflows" / "linux-tests.yml"

@@ -920,7 +920,7 @@ dstd::Result<UnionRows> Applier::build_union(const duql::PipelineUnion& u) {
     Joined joined{readers_after(after), joined_.traces};
     joined.traces.push_back(detail::scan_plan_of(v_));
     dstd::Vector<dstd::String> text;
-    auto built = build(ctx_, *u.other, text, false, false, &joined);
+    auto built = build(ctx_, *u.other, text, main_, false, &joined);
     if (!built) return built.error();
     return UnionRows{std::move(*built), std::move(text)};
 }

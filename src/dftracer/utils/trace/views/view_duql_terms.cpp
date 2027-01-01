@@ -507,19 +507,17 @@ dstd::Result<dataframe::Expr> Applier::compile(const duql::TermRef& t,
     return std::move(*e);
 }
 
-namespace {
-
-bool is_open(const dataframe::query::VectorColumn& c) {
-    return !c.json && !c.no_value && dataframe::is_open_type(c.type);
-}
-
-// Whether nothing tells the type of `c`: a step that has no value to go by
-// gives nulls with that mark, or of Bool, which no scan reads.
 bool is_guess(const dataframe::Series& c) {
     const dataframe::DataType type = c.data_type();
     return (type.is_untyped() ||
             (type.id == dataframe::TypeId::Bool && c.length() > 0)) &&
            !dataframe::has_value(c);
+}
+
+namespace {
+
+bool is_open(const dataframe::query::VectorColumn& c) {
+    return !c.json && !c.no_value && dataframe::is_open_type(c.type);
 }
 
 // Whether the lists of `c` hold no item, so its item type is a guess. A column
@@ -559,23 +557,29 @@ dstd::Vector<dataframe::query::VectorColumn> typed_by(
 }  // namespace
 
 bool Applier::untyped(const duql::Term& t) const {
+    const auto cols = term_columns();
+    if (std::ranges::none_of(cols, is_open)) return false;
+    const auto reads = [&](const dataframe::query::VectorColumn& c,
+                           const duql::TField& f) {
+        return c.name == dstd::String(f.base) ||
+               (schema_.args_fallback &&
+                c.name == dstd::String("args." + f.base)) ||
+               (f.base.size() > c.name.size() && f.base.starts_with(c.name) &&
+                (f.base[c.name.size()] == '.' || f.base[c.name.size()] == '['));
+    };
     bool out = false;
-    auto cols = term_columns();
-    std::erase_if(cols, [](const auto& c) { return !is_open(c); });
-    if (cols.empty()) return false;
     duql::for_each_term(t, [&](const duql::Term& x) {
-        for (const auto& c : cols) out |= dataframe::query::holds(c, x);
-    });
-    duql::for_each_term_field(t, [&](const duql::TField& f) {
-        if (f.root != duql::FieldRoot::Record) return;
+        // A column that holds a call stands for all that the call reads. One of
+        // a whole term does not: the next compile of the term reads it anew.
         for (const auto& c : cols)
-            if (c.name == dstd::String(f.base) ||
-                (schema_.args_fallback &&
-                 c.name == dstd::String("args." + f.base)) ||
-                (f.base.size() > c.name.size() && f.base.starts_with(c.name) &&
-                 (f.base[c.name.size()] == '.' ||
-                  f.base[c.name.size()] == '[')))
-                out = true;
+            if (c.term != &x && dataframe::query::holds(c, x)) {
+                out |= is_open(c);
+                return false;
+            }
+        const auto* f = std::get_if<duql::TField>(&x.node);
+        if (f && f->root == duql::FieldRoot::Record)
+            for (const auto& c : cols) out |= is_open(c) && reads(c, *f);
+        return true;
     });
     return out;
 }
@@ -585,9 +589,11 @@ dstd::Result<dataframe::Expr> Applier::per_batch(const duql::TermRef& t,
                                                  bool condition) {
     const dstd::String name = dstd::fmt<"[duql]t_{}">(typed_++);
     dstd::Vector<dataframe::query::VectorColumn> next = cols_;
+    const dstd::Optional<dataframe::DataType> own =
+        condition ? dataframe::scalar(dataframe::TypeId::Bool)
+                  : dataframe::query::own_type(*t);
     next.push_back(
-        {name, dataframe::scalar(condition ? dataframe::TypeId::Bool
-                                           : dataframe::TypeId::Unknown)});
+        {name, own ? *own : dataframe::scalar(dataframe::TypeId::Unknown)});
     next.back().term = t.get();
     struct PerTypes {
         // Of the columns, Unknown for one that nothing types.
@@ -606,7 +612,10 @@ dstd::Result<dataframe::Expr> Applier::per_batch(const duql::TermRef& t,
             const dstd::Vector<dataframe::query::VectorColumn> typed =
                 typed_by(cols, f.columns);
             dstd::Vector<dataframe::DataType> types;
-            for (const auto& c : typed) types.push_back(c.type);
+            for (const auto& c : typed)
+                types.push_back(
+                    c.no_value ? dataframe::scalar(dataframe::TypeId::Unknown)
+                               : c.type);
             dataframe::Expr e;
             bool is_null = false;
             {
@@ -934,21 +943,20 @@ dstd::Result<dataframe::DataFrame> run_udf_batch(
         });
 }
 
-// `rows` nulls for the call `t`, of the type it gives for each input when it
-// has one.
+// `rows` nulls for the call `t`, whose type is a guess unless it has its own.
 dataframe::Series null_call(const duql::Term& t, std::int64_t rows) {
     if (std::holds_alternative<duql::TIndex>(t.node))
         return dataframe::untyped_nulls(rows);
-    const auto* c = std::get_if<duql::TCall>(&t.node);
-    if (!c || (c->fn != duql::Fn::Split && c->fn != duql::Fn::Keys))
-        return dataframe::Series::nulls(dataframe::TypeId::Bool, rows);
-    return null_cell(
-               dataframe::list_of(dataframe::scalar(dataframe::TypeId::String)))
-        .take(dstd::Vector<std::int64_t>(static_cast<std::size_t>(rows), 0));
+    const auto own = dataframe::query::own_type(t);
+    if (!own) return dataframe::Series::nulls(dataframe::TypeId::Bool, rows);
+    if (own->id != dataframe::TypeId::List)
+        return dataframe::Series::nulls(own->id, rows);
+    return null_cell(*own).take(
+        dstd::Vector<std::int64_t>(static_cast<std::size_t>(rows), 0));
 }
 
 // The call `t` over one batch. The type of a result with no value is a guess,
-// which the batches that have one must not meet.
+// which the batches that have one must not meet, unless the call has its own.
 dataframe::Series batch_call(const duql::Term& t,
                              dstd::Span<const dataframe::Series> values,
                              dstd::Span<const dstd::String> keys,
@@ -1182,7 +1190,11 @@ Status Applier::call(const duql::TermRef& t, const duql::Term* term) {
         }
     }
     const dstd::String name = dstd::fmt<"[duql]c_{}">(calls_++);
+    const auto own = dataframe::query::own_type(*term);
+    const dataframe::DataType late =
+        own ? *own : dataframe::scalar(dataframe::TypeId::Unknown);
     auto mark = [&](dataframe::query::VectorColumn& col) {
+        col.json = c && c->fn == duql::Fn::ParseJson;
         col.call = c;
         col.index = ix;
         col.list = ls;
@@ -1191,7 +1203,7 @@ Status Applier::call(const duql::TermRef& t, const duql::Term* term) {
         // A field has no type yet, as in the first scan of a source: each batch
         // reads the object's keys from its own columns, as a typed plan does.
         dstd::Vector<dataframe::query::VectorColumn> next = cols_;
-        next.push_back({name, dataframe::scalar(dataframe::TypeId::Unknown)});
+        next.push_back({name, late});
         mark(next.back());
         map_rows(
             [t, term, object, values = c->fn == duql::Fn::Values,
@@ -1212,7 +1224,7 @@ Status Applier::call(const duql::TermRef& t, const duql::Term* term) {
     if (std::find(per_batch.begin(), per_batch.end(), true) !=
         per_batch.end()) {
         dstd::Vector<dataframe::query::VectorColumn> next = cols_;
-        next.push_back({name, dataframe::scalar(dataframe::TypeId::Unknown)});
+        next.push_back({name, late});
         mark(next.back());
         map_rows(
             [t, term, args, keys, arg_types, per_batch, text, name](
@@ -1246,10 +1258,16 @@ Status Applier::call(const duql::TermRef& t, const duql::Term* term) {
                     std::holds_alternative<duql::TIndex>(term->node) ||
                     (call && values.size() == 1 &&
                      (call->fn == duql::Fn::Min || call->fn == duql::Fn::Max));
-                if (is_item && has_no_items(values[0])) type.reset();
+                // The plan types the array, so its items have one type.
+                const bool known =
+                    type && !std::holds_alternative<duql::TList>(term->node) &&
+                    !dataframe::is_open_type(arg_types[0]);
+                if (!known && is_item && has_no_items(values[0])) type.reset();
                 f.names.emplace_back(name);
                 f.columns.push_back(
-                    batch_call(*term, values, keys, type, rows));
+                    known ? dataframe::query::call_column(*term, values, keys,
+                                                          *type, rows)
+                          : batch_call(*term, values, keys, type, rows));
                 return f;
             },
             std::move(next), dstd::fmt<"call {} per batch = {}">(name, text));
@@ -1258,29 +1276,28 @@ Status Applier::call(const duql::TermRef& t, const duql::Term* term) {
     auto called = dataframe::query::call_type(*term, arg_types);
     if (!called) return refuse<"'{}': {}">(text, called.error().message());
     dstd::Optional<dataframe::DataType> type = *called;
-    if (!type) {
-        const auto none =
-            ix ? dataframe::TypeId::Int64 : dataframe::TypeId::Bool;
-        if (auto done = with_column(name, dataframe::expr_lit_null(none), text);
-            !done)
-            return done;
+    if (!type && !own) {
+        const dataframe::Expr none = dataframe::expr_lit_null(
+            ix ? dataframe::TypeId::Int64 : dataframe::TypeId::Bool);
+        if (auto done = with_column(name, none, text); !done) return done;
         cols_.back().type = dataframe::scalar(dataframe::TypeId::Unknown);
         cols_.back().no_value = true;
         mark(cols_.back());
         return {};
     }
     dstd::Vector<dataframe::query::VectorColumn> next = cols_;
-    next.push_back({name, *type, c && c->fn == duql::Fn::ParseJson, false});
+    next.push_back({name, type ? *type : *own});
     mark(next.back());
     map_rows(
-        [t, term, args, keys, type = *type,
+        [t, term, args, keys, type,
          name](dataframe::DataFrame f) -> dstd::Result<dataframe::DataFrame> {
             return with_evaluated(
                 std::move(f), name, args,
                 [&](dstd::Vector<dataframe::Series>& values,
                     std::int64_t rows) -> dstd::Result<dataframe::Series> {
+                    if (!type) return null_call(*term, rows);
                     return dataframe::query::call_column(*term, values, keys,
-                                                         type, rows);
+                                                         *type, rows);
                 });
         },
         std::move(next), dstd::fmt<"call {} = {}">(name, text));

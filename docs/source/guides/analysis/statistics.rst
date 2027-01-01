@@ -19,7 +19,8 @@ finite numbers. Each infinity has a bucket with both bounds equal to that
 infinity. NaNs rank last and share a bucket with two NaN bounds. A NaN
 quantile level gives NaN. Estimates stay within the observed numeric range.
 A bucket count stops at 4,294,967,295. The sketch keeps the full input
-count and uses the stored bucket counts to rank values.
+count and uses the stored bucket counts to rank values. The ``q``-quantile of
+``n`` values is the one at rank ``ceil(q * n)``, counted from 1.
 
 Percentiles and histograms from a query
 ---------------------------------------

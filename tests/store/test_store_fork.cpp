@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/memory/asan.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/store/store.h>
 #include <dftracer/utils/store/transaction.h>
@@ -42,6 +43,18 @@ constexpr bool TSAN_BUILD = false;
 /// A child that hangs on a thread of the parent fails the test instead of
 /// holding it.
 constexpr unsigned CHILD_LIMIT_SECONDS = 120;
+
+/// A fork whose child ends by an alarm when it hangs. ASan keeps a lock of its
+/// own allocator held in the child when a thread of the parent held it at the
+/// fork, so under ASan those threads first get time to become quiet.
+pid_t fork_process() {
+#ifdef DFTRACER_UTILS_MEMORY_ASAN
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+#endif
+    const pid_t pid = ::fork();
+    if (pid == 0) ::alarm(CHILD_LIMIT_SECONDS);
+    return pid;
+}
 
 dstd::ByteView view_of(dstd::StringView bytes) {
     return {bytes.data(), bytes.size()};
@@ -169,10 +182,9 @@ constexpr int KEYS = 100;
 void write_from_processes(dstd::PathView dir, const NamespaceSpec& made) {
     pid_t children[PROCESSES];
     for (int p = 0; p < PROCESSES; ++p) {
-        children[p] = ::fork();
+        children[p] = fork_process();
         REQUIRE(children[p] >= 0);
         if (children[p] == 0) {
-            ::alarm(CHILD_LIMIT_SECONDS);
             ::_exit(child_writes_keys(dir, made, p, PROCESSES, KEYS));
         }
     }
@@ -182,10 +194,9 @@ void write_from_processes(dstd::PathView dir, const NamespaceSpec& made) {
 /// Reads with a handle of its own in a child. The exit code is the number of
 /// keys found, or above KEYS on a failure.
 int count_keys_in_child(dstd::PathView dir, const NamespaceSpec& made) {
-    const pid_t pid = ::fork();
+    const pid_t pid = fork_process();
     REQUIRE(pid >= 0);
     if (pid != 0) return wait_for(pid);
-    ::alarm(CHILD_LIMIT_SECONDS);
     auto opened =
         Store::open(dstd::StringView(dir.str().data(), dir.str().size()));
     if (!opened) ::_exit(KEYS + 1);
@@ -260,10 +271,9 @@ TEST_CASE(
     REQUIRE(put(*opened, *ns, parent_scope, "k", "parent").has_value());
     REQUIRE(run(opened->flush()).has_value());
 
-    const pid_t pid = ::fork();
+    const pid_t pid = fork_process();
     REQUIRE(pid >= 0);
     if (pid == 0) {
-        ::alarm(CHILD_LIMIT_SECONDS);
         ::_exit(child_writes_own_copy(*opened, *ns, dir.path()));
     }
     CHECK(wait_for(pid) == 0);
@@ -318,11 +328,10 @@ TEST_CASE("a child of a fork during a fence takes its own fence") {
     while (!g_fence_entered.load())
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
 
-    const pid_t pid = ::fork();
+    const pid_t pid = fork_process();
     if (pid == 0) {
         internal::set_fence_probe(nullptr);
         internal::hold_record_tasks(false);
-        ::alarm(CHILD_LIMIT_SECONDS);
         ::_exit(child_writes_own_copy(*opened, *ns, dir.path()));
     }
     g_fence_leave.store(true);
@@ -341,10 +350,9 @@ TEST_CASE("a child that removes a store looks at no state of its parent") {
     Opened store(dir.path(), spec());
     Opened other(other_dir.path(), spec());
 
-    const pid_t pid = ::fork();
+    const pid_t pid = fork_process();
     REQUIRE(pid >= 0);
     if (pid == 0) {
-        ::alarm(CHILD_LIMIT_SECONDS);
         auto mine = Store::open(dstd::PathView(dir.path()));
         if (!mine) ::_exit(1);
         g_states_seen.store(0);
@@ -371,18 +379,16 @@ TEST_CASE("a child skips an inherited handle at close and when it drops it") {
                 .has_value());
     REQUIRE(run(closed.opened->close()).has_value());
 
-    const pid_t exits = ::fork();
+    const pid_t exits = fork_process();
     REQUIRE(exits >= 0);
     if (exits == 0) {
-        ::alarm(CHILD_LIMIT_SECONDS);
         ::_exit(Store::close_all().has_value() ? 0 : 1);
     }
     CHECK(wait_for(exits) == 0);
 
-    const pid_t drops = ::fork();
+    const pid_t drops = fork_process();
     REQUIRE(drops >= 0);
     if (drops == 0) {
-        ::alarm(CHILD_LIMIT_SECONDS);
         {
             Store gone = std::move(*opened);
         }
@@ -395,10 +401,9 @@ TEST_CASE("a child skips an inherited handle at close and when it drops it") {
     bool given_back = false;
     for (int i = 0; i < 100 && !given_back; ++i) {
         if (i > 0) std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        const pid_t pid = ::fork();
+        const pid_t pid = fork_process();
         REQUIRE(pid >= 0);
         if (pid == 0) {
-            ::alarm(CHILD_LIMIT_SECONDS);
             const int before = dftu_utils_test::open_descriptor_count();
             {
                 Store gone = std::move(*closed.opened);
@@ -439,10 +444,9 @@ TEST_CASE("pack keeps a shared scope whole and a later writer adds to it") {
     dftu_utils_test::ScopedTestDir dir("store_fork_shared_pack");
     write_from_processes(dir.path(), shared_spec());
 
-    const pid_t packer = ::fork();
+    const pid_t packer = fork_process();
     REQUIRE(packer >= 0);
     if (packer == 0) {
-        ::alarm(CHILD_LIMIT_SECONDS);
         auto opened = Store::open(
             dstd::StringView(dir.path().str().data(), dir.path().str().size()));
         if (!opened) ::_exit(40);
@@ -458,10 +462,9 @@ TEST_CASE("pack keeps a shared scope whole and a later writer adds to it") {
     CHECK(wait_for(packer) == 0);
     CHECK(count_keys_in_child(dir.path(), shared_spec()) == KEYS);
 
-    const pid_t later = ::fork();
+    const pid_t later = fork_process();
     REQUIRE(later >= 0);
     if (later == 0) {
-        ::alarm(CHILD_LIMIT_SECONDS);
         auto opened = Store::open(
             dstd::StringView(dir.path().str().data(), dir.path().str().size()));
         if (!opened) ::_exit(50);
@@ -563,10 +566,9 @@ namespace {
 /// One writer process, which closes its handle before it ends.
 void write_in_child(dstd::PathView dir, const ScopeKey& scope,
                     dstd::StringView key, dstd::StringView value) {
-    const pid_t pid = ::fork();
+    const pid_t pid = fork_process();
     REQUIRE(pid >= 0);
     if (pid == 0) {
-        ::alarm(CHILD_LIMIT_SECONDS);
         auto opened =
             Store::open(dstd::StringView(dir.str().data(), dir.str().size()));
         if (!opened) ::_exit(60);
@@ -665,10 +667,9 @@ TEST_CASE("the newest copy wins and pack and a drop keep that order") {
     write_in_child(dir.path(), scope_of("/s2"), "k", "other");
 
     const auto in_child = [&](auto&& body) {
-        const pid_t pid = ::fork();
+        const pid_t pid = fork_process();
         REQUIRE(pid >= 0);
         if (pid == 0) {
-            ::alarm(CHILD_LIMIT_SECONDS);
             ::_exit(body());
         }
         return wait_for(pid);

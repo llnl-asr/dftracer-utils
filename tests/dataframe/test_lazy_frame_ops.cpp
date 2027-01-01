@@ -13,6 +13,7 @@
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/frame_ops.h>
+#include <dftracer/utils/dataframe/internal/lazy_plan.h>
 #include <dftracer/utils/dataframe/kernels/dictionary.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/op.h>
@@ -423,6 +424,10 @@ TEST_SUITE("lazy frame ops") {
         same([](const LazyFrame& lf) {
             return lf.asof(scan(make_variant()), "n", {"k"},
                            AsofDirection::Nearest);
+        });
+        same([](const LazyFrame& lf) {
+            return dataframe::detail::concat_by_values(
+                lf, lf.with_column("n", lit(0.5)));
         });
         for (const JoinHow how : {JoinHow::Inner, JoinHow::Left})
             same([&](const LazyFrame& lf) {

@@ -233,7 +233,9 @@ dstd::Result<Built> build(const Ctx& ctx, const duql::Pipeline& p,
                           bool ordered, const Joined* in_union) {
     View v = ctx.input(p.input);
     if (auto kept = v.status(); !kept) return kept.error();
-    if ((ordered || (p.stages.empty() && (!main || !p.scan_select.empty()))) &&
+    const bool is_side = !main || in_union;
+    if ((ordered ||
+         (p.stages.empty() && (is_side || !p.scan_select.empty()))) &&
         p.input.kind != duql::InputKind::Side)
         v = ctx.order(v, nullptr);
     dstd::Optional<dstd::Vector<dataframe::query::VectorColumn>> side_cols;
@@ -391,6 +393,7 @@ dstd::Result<Built> build(const Ctx& ctx, const duql::Pipeline& p,
               std::move(share), std::move(side_cols));
     if (auto kept = a.status(); !kept) return kept.error();
     if (!p.scan_select.empty()) a.selected_at_scan();
+    if (in_union) a.set_in_union();
     for (std::size_t i = 0; i < p.stages.size(); ++i) {
         a.set_later_stages(
             dstd::Span<const duql::PipelineStage>(p.stages).subspan(i + 1));
@@ -831,8 +834,7 @@ View::duql_plan_typed(dstd::StringView text, const duql::Params& params,
                     if (c.type.id == dataframe::TypeId::Unknown &&
                         dstd::StringView((*frame)->names[k]) == c.name) {
                         c.type = (*frame)->columns[k].data_type();
-                        c.no_value =
-                            !dataframe::has_value((*frame)->columns[k]);
+                        c.no_value = is_guess((*frame)->columns[k]);
                     }
         }
         dstd::String state("stored in the index");

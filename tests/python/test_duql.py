@@ -1082,6 +1082,16 @@ def test_rows_of_two_columns_have_the_type_of_their_values(tmp_path, stage, x, y
         assert [type(v) for v in got["v"]] == [type(v) for v in want], route
 
 
+@pytest.mark.parametrize("before", ["", "group name { count() } | take 0 | "])
+def test_a_union_of_no_rows_keeps_its_columns(tmp_path, before):
+    values = "from data | group k = args.r { v = max(args.r) }"
+    side = f"from data | where args.r > 9 | select u = args.r | lookup ({values}) on u == k"
+    program = f"{before or 'where args.r > 9 | select name | '}union ({side})"
+    want = {"name": [], **({"count": []} if before else {}), "u": [], "v": []}
+    for route, got in _answers(tmp_path / "t", [[_event(0)]], program).items():
+        assert got == want, route
+
+
 @pytest.mark.parametrize("before", ["", "union (from data | where args.r == 9) | "])
 def test_values_keeps_each_number_of_fields_with_nulls(tmp_path, before):
     fields = [{"a": 1, "b": 2}, {"a": 1.5, "b": None}, {"a": None, "b": 7}]

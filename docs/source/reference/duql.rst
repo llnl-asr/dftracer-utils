@@ -512,6 +512,7 @@ gives unknown.
        ``"array"`` or ``"object"``.
    * - ``int(x)``, ``float(x)``, ``string(x)``
      - ``x`` converted; a string converts when it is a number.
+       The result has the type of the function, also when each ``x`` is null.
    * - ``slice(array, i)``, ``slice(array, i, j)``
      - The elements from index ``i`` up to, not including, ``j`` (the end
        when absent). A negative index counts from the end; an index past
@@ -940,8 +941,9 @@ also skips a list or object value, so a field that holds only lists counts
      - The ``q`` quantile, within 1% relative error in the
        :doc:`range of the sketch <../guides/analysis/statistics>`.
        ``q`` is a literal or a parameter in [0, 1].
-       Between two of the ``n`` values it takes the lower one, at rank
-       ``floor(q * (n - 1))`` counted from 0.
+       It takes one of the ``n`` values, the one at rank ``ceil(q * n)``
+       counted from 1, and never one between two of them. ``q = 0`` takes the
+       lowest value.
    * - ``histogram(e)``
      - A list of buckets, each ``lo``, ``hi``, ``count``.
    * - ``count_distinct(e)``
@@ -1437,6 +1439,9 @@ expression reads, and explain shows it as ``call [duql]c_<n> = ...``.
   filter.
 - ``parse_json(s)`` gives canonical JSON text. Only ``json()`` and a whole
   ``select`` or ``derive`` item read it; a scan filter reads the value.
+- ``index_of`` always gives an integer, ``join`` and ``parse_json`` a string,
+  and ``split`` and ``keys`` a list of strings, also when no record holds a
+  value. So ``index_of(tags, "a") ?? "none"`` is always an error.
 - Inside the condition of ``any`` or ``all``, these functions run only in a
   scan filter.
 - A list literal after the scan needs items of one type. ``join`` over a

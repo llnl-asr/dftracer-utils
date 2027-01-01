@@ -9,7 +9,7 @@
 tests/memory/* | thread, vector | memory tests link only memory
 tests/memory/fresh_process.h | string, string_view, to_string | memory tests link only memory
 tests/memory/test_allocator.cpp | list | memory tests link only memory
-tests/memory/test_budget.cpp | nullopt, ofstream, string_view, to_string | memory tests link only memory
+tests/memory/test_budget.cpp | nullopt, ofstream, string_view | memory tests link only memory
 tests/memory/test_debug.cpp | string, string_view | memory tests link only memory
 tests/memory/test_global_new.cpp | make_unique, string | memory tests link only memory
 tests/memory/test_heap.cpp | set | memory tests link only memory

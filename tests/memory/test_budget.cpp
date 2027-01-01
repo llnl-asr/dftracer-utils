@@ -7,10 +7,10 @@
 #include <unistd.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <optional>
-#include <string>
 #include <string_view>
 
 using namespace dftracer::utils;
@@ -20,11 +20,10 @@ namespace {
 // A fake /proc/self/cgroup and /sys/fs/cgroup under the working directory.
 class FakeCgroup {
    public:
-    explicit FakeCgroup(std::string_view listing)
-        : base_(std::filesystem::current_path() /
-                ("budget_cgroup_" + std::to_string(::getpid()) + "_" +
-                 std::to_string(next_id()))) {
-        std::filesystem::remove_all(base_);
+    explicit FakeCgroup(std::string_view listing) {
+        char name[] = "budget_cgroup_XXXXXX";
+        REQUIRE(::mkdtemp(name) != nullptr);
+        base_ = std::filesystem::current_path() / name;
         file("proc", listing);
     }
     FakeCgroup(const FakeCgroup&) = delete;
@@ -42,10 +41,6 @@ class FakeCgroup {
     }
 
    private:
-    static int next_id() {
-        static int id = 0;
-        return id++;
-    }
     std::filesystem::path base_;
 };
 

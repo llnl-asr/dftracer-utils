@@ -48,16 +48,16 @@ static std::size_t file_cache_at(std::string_view dir, bool v2) {
     path.append("/memory.stat");
     FILE *f = std::fopen(path.c_str(), "r");
     if (!f) return 0;
-    const char *active = v2 ? "active_file" : "total_active_file";
-    const char *inactive = v2 ? "inactive_file" : "total_inactive_file";
+    const std::string_view active = v2 ? "active_file " : "total_active_file ";
+    const std::string_view inactive =
+        v2 ? "inactive_file " : "total_inactive_file ";
     std::size_t total = 0;
     char line[256];
-    char key[64];
-    unsigned long long bytes = 0;
     while (std::fgets(line, sizeof(line), f)) {
-        if (std::sscanf(line, "%63s %llu", key, &bytes) == 2 &&
-            (std::strcmp(key, active) == 0 || std::strcmp(key, inactive) == 0))
-            total += static_cast<std::size_t>(bytes);
+        for (const std::string_view key : {active, inactive})
+            if (std::string_view(line).starts_with(key))
+                total += static_cast<std::size_t>(
+                    std::strtoull(line + key.size(), nullptr, 10));
     }
     std::fclose(f);
     return total;

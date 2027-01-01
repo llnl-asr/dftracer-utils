@@ -50,13 +50,16 @@ bool is_space(char c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r';
 }
 
-// Whether the number from `p` (just after a key's colon) satisfies every bound
-// of `r` and is one of its integers when it has some; true when it cannot be
-// read exactly, since only a certain failure may drop the line.
-bool number_holds(dstd::StringView rest, const Prefilter::Range& r) {
+// Whether `rest` (just after a key's colon) starts with a bool of `r`, or with
+// a number that satisfies every bound of `r` and is one of its integers when it
+// has some; true when the number cannot be read exactly, since only a certain
+// failure may drop the line.
+bool value_holds(dstd::StringView rest, const Prefilter::Range& r) {
     const char* p = rest.data();
     const char* const end = p + rest.size();
     while (p < end && is_space(*p)) ++p;
+    if (p < end && (*p == 't' || *p == 'f'))
+        return (r.bools & Prefilter::bool_bit(*p == 't')) != 0;
     const char* tok = p;
     bool integer = true;
     while (p < end && ((*p >= '0' && *p <= '9') || *p == '-' || *p == '+' ||
@@ -128,7 +131,7 @@ bool key_may_hold(dstd::StringView line, const Prefilter::Range& r, Find find) {
         const char* q = start + seg.size();
         while (q < end && is_space(*q)) ++q;
         if (q < end && *q == ':' &&
-            number_holds(
+            value_holds(
                 dstd::StringView(q + 1, static_cast<std::size_t>(end - q - 1)),
                 r))
             return true;

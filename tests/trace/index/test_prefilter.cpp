@@ -172,6 +172,29 @@ TEST_SUITE("Prefilter") {
         CHECK(two.may_match(R"({"ts":1,"args":{"ts":9}})"));
     }
 
+    TEST_CASE("a range keeps the bools listed beside its numbers") {
+        const auto one = of("args.b == 1 or args.b in [true]");
+        CHECK(one.may_match(R"({"args":{"b": true}})"));
+        CHECK(one.may_match(R"({"args":{"b":1}})"));
+        CHECK_FALSE(one.may_match(R"({"args":{"b":false}})"));
+        CHECK_FALSE(one.may_match(R"({"args":{"b":0}})"));
+        CHECK_FALSE(one.may_match(R"({"args":{"b":"true"}})"));
+        const auto both = of("args.b < 5 or args.b in [false, true]");
+        CHECK(both.may_match(R"({"args":{"b":true}})"));
+        CHECK(both.may_match(R"({"args":{"b":false}})"));
+        CHECK_FALSE(both.may_match(R"({"args":{"b":5}})"));
+        // A number alone takes no bool, and one value meets both sides.
+        CHECK_FALSE(of("args.b < 5").may_match(R"({"args":{"b":true}})"));
+        const auto narrow =
+            of("(args.b < 5 or args.b in [false, true]) and "
+               "(args.b >= 1 or args.b in [true])");
+        CHECK(narrow.may_match(R"({"args":{"b":true}})"));
+        CHECK_FALSE(narrow.may_match(R"({"args":{"b":false}})"));
+        // Another field, or a value that is no bool, leaves no range.
+        CHECK(of("args.b < 5 or args.c in [true]").empty());
+        CHECK(of("args.b < 5 or args.b in [true, 9]").empty());
+    }
+
     TEST_CASE("numeric equality is a range with equal ends") {
         const auto zero = of("ts == 0");
         CHECK(zero.may_match(R"({"ts":0,"dur":7})"));
@@ -447,6 +470,13 @@ TEST_SUITE("Prefilter") {
         CHECK_FALSE(big.may_match(R"({"pid":150.5})"));
         CHECK_FALSE(big.may_match(R"({"tid":150})"));
         CHECK_FALSE(big.may_match(""));
+        // A bool in the list passes beside the integers.
+        const auto flagged = of((many + ",true]").c_str());
+        CHECK_FALSE(flagged.empty());
+        CHECK(flagged.may_match(R"({"pid":150})"));
+        CHECK(flagged.may_match(R"({"pid":true})"));
+        CHECK_FALSE(flagged.may_match(R"({"pid":false})"));
+        CHECK_FALSE(flagged.may_match(R"({"pid":99})"));
         // Under an `or` no range applies, so the needles stay.
         const auto either = of((many + "] or name == \"x\"").c_str());
         REQUIRE(either.clauses().size() == 1);

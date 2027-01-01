@@ -127,8 +127,18 @@ dstd::Optional<dstd::StringView> range_key(
     return key;
 }
 
+// The bools that `in` lists, as Prefilter::Range::bools has them.
+std::uint8_t bools_of(const duql::detail::InNode& in) {
+    std::uint8_t out = 0;
+    for (const auto& e : in.values.elements)
+        if (const auto* b = std::get_if<bool>(&e.value))
+            out |= Prefilter::bool_bit(*b);
+    return out;
+}
+
 // The integers of `in`, when a range checks them by value after the key:
-// more than a needle pass takes, all integers, on a key a range can read.
+// more than a needle pass takes, all integers but for bools, on a key a range
+// can read.
 dstd::Optional<dstd::Vector<std::int64_t>> keyed_set(
     const duql::detail::InNode& in) {
     const auto& elements = in.values.elements;
@@ -143,10 +153,11 @@ dstd::Optional<dstd::Vector<std::int64_t>> keyed_set(
         } else if (const auto* u = std::get_if<std::uint64_t>(&e.value);
                    u && *u <= static_cast<std::uint64_t>(INT64_MAX)) {
             out.push_back(static_cast<std::int64_t>(*u));
-        } else {
+        } else if (!std::holds_alternative<bool>(e.value)) {
             return dstd::nullopt;
         }
     }
+    if (out.empty()) return dstd::nullopt;
     return out;
 }
 
@@ -240,6 +251,7 @@ void add_set(const duql::detail::InNode& in,
     auto integers = keyed_set(in);
     if (!integers) return;
     auto& r = range_at(out, in.field.path, *range_key(in.field));
+    r.bools &= bools_of(in);
     if (!r.integers.empty()) return;
     std::sort(integers->begin(), integers->end());
     r.integers = std::move(*integers);
@@ -256,8 +268,40 @@ void add_set(const duql::detail::InNode& in,
     }
 }
 
-// The ranges a line matching `node` must satisfy: numeric order leaves and
-// long `in` lists of integers joined by `and`.
+// Adds the bounds of a numeric compare to its range, which the JSON bools
+// `bools` meet too.
+void add_bounds(const duql::detail::CompareNode& n, std::uint8_t bools,
+                dstd::Vector<Prefilter::Range>& out) {
+    if (n.op == duql::CompareOp::Ne) return;
+    const auto key = range_key(n.field);
+    if (!key) return;
+    Prefilter::Bound bound{n.op};
+    if (const auto* i = std::get_if<std::int64_t>(&n.value.value)) {
+        bound.ibound = *i;
+    } else if (const auto* u = std::get_if<std::uint64_t>(&n.value.value)) {
+        if (*u > static_cast<std::uint64_t>(INT64_MAX)) return;
+        bound.ibound = static_cast<std::int64_t>(*u);
+    } else if (const auto* d = std::get_if<double>(&n.value.value)) {
+        bound.integral = false;
+        bound.dbound = *d;
+    } else {
+        return;
+    }
+    // A number equals the bound when it is at both ends of [bound, bound].
+    dstd::Vector<Prefilter::Bound> bounds{bound};
+    if (n.op == duql::CompareOp::Eq) {
+        bounds[0].op = duql::CompareOp::Ge;
+        bounds.push_back(bounds[0]);
+        bounds[1].op = duql::CompareOp::Le;
+    }
+    auto& r = range_at(out, n.field.path, *key);
+    r.bools &= bools;
+    r.bounds.insert(r.bounds.end(), bounds.begin(), bounds.end());
+}
+
+// The ranges a line matching `node` must satisfy: numeric order leaves, each
+// maybe with an `or` of bools of its field, and long `in` lists of integers
+// joined by `and`.
 void ranges_of(const duql::detail::QueryNode& node,
                dstd::Vector<Prefilter::Range>& out) {
     if (const auto* a = std::get_if<duql::detail::AndNode>(&node.data)) {
@@ -269,31 +313,18 @@ void ranges_of(const duql::detail::QueryNode& node,
         add_set(*in, out);
         return;
     }
-    const auto* n = std::get_if<duql::detail::CompareNode>(&node.data);
-    if (!n || n->op == duql::CompareOp::Ne) return;
-    const auto key = range_key(n->field);
-    if (!key) return;
-    Prefilter::Bound bound{n->op};
-    if (const auto* i = std::get_if<std::int64_t>(&n->value.value)) {
-        bound.ibound = *i;
-    } else if (const auto* u = std::get_if<std::uint64_t>(&n->value.value)) {
-        if (*u > static_cast<std::uint64_t>(INT64_MAX)) return;
-        bound.ibound = static_cast<std::int64_t>(*u);
-    } else if (const auto* d = std::get_if<double>(&n->value.value)) {
-        bound.integral = false;
-        bound.dbound = *d;
-    } else {
+    if (const auto* o = std::get_if<duql::detail::OrNode>(&node.data)) {
+        const auto* n = std::get_if<duql::detail::CompareNode>(&o->left->data);
+        const auto* in = std::get_if<duql::detail::InNode>(&o->right->data);
+        if (!n || !in || in->field.any || in->field.path != n->field.path)
+            return;
+        for (const auto& e : in->values.elements)
+            if (!std::holds_alternative<bool>(e.value)) return;
+        add_bounds(*n, bools_of(*in), out);
         return;
     }
-    // A number equals the bound when it is at both ends of [bound, bound].
-    dstd::Vector<Prefilter::Bound> bounds{bound};
-    if (n->op == duql::CompareOp::Eq) {
-        bounds[0].op = duql::CompareOp::Ge;
-        bounds.push_back(bounds[0]);
-        bounds[1].op = duql::CompareOp::Le;
-    }
-    auto& r = range_at(out, n->field.path, *key);
-    r.bounds.insert(r.bounds.end(), bounds.begin(), bounds.end());
+    if (const auto* n = std::get_if<duql::detail::CompareNode>(&node.data))
+        add_bounds(*n, 0, out);
 }
 
 // JSON lines are mostly structure, digits and lowercase keys; a needle's

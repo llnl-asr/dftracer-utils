@@ -485,6 +485,67 @@ def test_a_boolean_is_1_or_0(tmp_path):
         assert got["args.r"].to_list() == [0]
 
 
+BOOL_TESTS = {
+    "in [True]": lambda v: v.is_in([True]),
+    "in [False]": lambda v: v.is_in([False]),
+    "in [0, 3]": lambda v: v.is_in([0, 3]),
+    "in [0.0, 0.5]": lambda v: v.is_in([0.0, 0.5]),
+    "not in [1]": lambda v: ~v.is_in([1]),
+    "not in [7]": lambda v: ~v.is_in([7]),
+    "== 1": lambda v: v == 1,
+    "== 0": lambda v: v == 0,
+    "!= 0": lambda v: v != 0,
+    "!= 5": lambda v: v != 5,
+    ">= 1": lambda v: v >= 1,
+    "> 1": lambda v: v > 1,
+    "< 0.5": lambda v: v < 0.5,
+    "<= 0.0": lambda v: v <= 0.0,
+    "not == 5": lambda v: ~(v == 5),
+    "not > 2": lambda v: ~(v > 2),
+    "not < 1": lambda v: ~(v < 1),
+    "not (not != 1)": lambda v: ~~(v != 1),
+    "not (== 1 or > 2)": lambda v: ~((v == 1) | (v > 2)),
+    "== 1 and >= 1": lambda v: (v == 1) & (v >= 1),
+}
+
+
+@each_state
+@pytest.mark.parametrize(
+    "values", [[True, False, None, MISSING], [True, 3, 0, False, 1, None, 0.5, MISSING]]
+)
+def test_a_filter_reads_a_boolean_as_its_column_does(tmp_path, values, scanned):
+    path = write(tmp_path / "t.pfw.gz", [values[:2], values[2:]])
+    whole = plan(path, True).sort("r").collect()
+    for name, test in BOOL_TESTS.items():
+        want = whole.filter(test(col("v")))["r"].to_list()
+        # A new file of the same rows has no index.
+        fresh = write(tmp_path / f"{name}.pfw.gz", [values[:2], values[2:]])
+        if scanned:
+            TraceViewer(fresh).collect()
+        # The scan takes a filter that comes before the select.
+        got = TraceViewer(fresh).lazy().filter(test(col("args.v"))).select("args.r").collect()
+        assert sorted(got["args.r"].to_list()) == want, name
+
+
+@each_state
+@pytest.mark.parametrize(
+    ("query", "want"),
+    [
+        ("args.v == true", [0]),
+        ("args.v == false", [3]),
+        ("args.v in [true, 3]", [0, 1]),
+        ("not (args.v == true)", [3]),
+        ("args.v == 1", [4]),
+    ],
+)
+def test_duql_compares_booleans_apart(tmp_path, query, want, scanned):
+    path = write(tmp_path / "t.pfw.gz", [[True, 3], [0, False, 1, None]])
+    if scanned:
+        TraceViewer(path).collect()
+    got = TraceViewer(path).duql(f"where {query} | select args.r").collect()
+    assert sorted(got["args.r"].to_list()) == want
+
+
 @each_state
 @each_budget
 @pytest.mark.parametrize("rows", [1, 2, 3])

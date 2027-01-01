@@ -23,8 +23,9 @@ struct PrefilterKernel;
 /// reads as it, for a built-in number field also inside a string. Each range
 /// needs a number after a key ending in its field's last segment (`"ts"`,
 /// `"args.ts"`) that meets its bounds and, for a long `in` list of integers, is
-/// one of them. JSON may spell a key or a string in escapes, so a line with a
-/// backslash passes a range and a clause that a string may meet.
+/// one of them, or a bool that the query lists beside the numbers. JSON may
+/// spell a key or a string in escapes, so a line with a backslash passes a
+/// range and a clause that a string may meet.
 class Prefilter {
    public:
     /// No clauses: every line may match.
@@ -69,6 +70,8 @@ class Prefilter {
     /// it the per-needle scan is faster.
     static constexpr std::size_t HS_MIN_ALTERNATIVES = 4;
 
+    static constexpr std::uint8_t bool_bit(bool b) { return b ? 2 : 1; }
+
     /// `op` a bound, for one number.
     struct Bound {
         duql::CompareOp op;
@@ -85,6 +88,8 @@ class Prefilter {
         dstd::Vector<Bound> bounds;
         /// Offset in `segment` of the byte the search looks for.
         std::size_t pivot = 0;
+        /// The JSON bools that meet the range too, a bit each (bool_bit).
+        std::uint8_t bools = bool_bit(false) | bool_bit(true);
         /// Whether the search looks for the byte before `pivot` too.
         bool pair = false;
         /// Whether a text after the key may be a number of the field.

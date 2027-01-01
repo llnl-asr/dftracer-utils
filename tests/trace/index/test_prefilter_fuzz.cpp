@@ -46,6 +46,10 @@ dstd::String extra_args(std::mt19937& rng, dstd::StringView c,
             out += dstd::String(s) + "\"retry\"" + dstd::String(c) +
                    dstd::to_string(rng() % 3);
             break;
+        case 2:
+            out += dstd::String(s) + "\"retry\"" + dstd::String(c) +
+                   (rng() % 2 ? "true" : "false");
+            break;
         default:
             break;
     }
@@ -103,7 +107,13 @@ dstd::Vector<dstd::String> make_lines(std::mt19937& rng, int n) {
 
 dstd::String random_leaf(std::mt19937& rng) {
     auto pick = [&](const auto& v) { return v[rng() % v.size()]; };
-    switch (rng() % 27) {
+    switch (rng() % 29) {
+        case 27:
+            return "args.retry >= " + dstd::to_string(rng() % 3) +
+                   " or args.retry in [true]";
+        case 28:
+            return "args.retry < " + dstd::to_string(rng() % 3) +
+                   " or args.retry in [false, true]";
         case 22:
             return "name ~ \"MPI_.*reduce\"";
         case 23:

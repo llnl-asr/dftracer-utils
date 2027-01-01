@@ -2,8 +2,13 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/trace/time_metric.h>
 #include <dftracer/utils/trace/time_metric_event.h>
 #include <doctest/doctest.h>
+
+#include <cmath>
+#include <cstdint>
+#include <type_traits>
 
 using namespace dftracer::utils;
 
@@ -19,9 +24,43 @@ void check_each(Fn fn, const Row (&rows)[N]) {
     }
 }
 
+static_assert(std::is_convertible_v<std::uint64_t, TimeBound>);
+static_assert(std::is_convertible_v<double, TimeBound>);
+static_assert(!std::is_constructible_v<TimeBound, bool>);
+static_assert(TimeBound(UINT64_MAX).first() == UINT64_MAX);
+static_assert(TimeBound(UINT64_MAX - 1) < TimeBound(UINT64_MAX));
+static_assert(TimeBound(7) == TimeBound(std::uint64_t{7}));
+
 }  // namespace
 
 TEST_SUITE("TimeMetric") {
+    TEST_CASE("two edges are equal when they bound the same times") {
+        constexpr std::uint64_t ODD = (std::uint64_t{1} << 53) + 1;
+        CHECK(TimeBound(7) == TimeBound(7.0));
+        CHECK(TimeBound(7) != TimeBound(7.5));
+        CHECK(TimeBound(ODD) != TimeBound(ODD - 1));
+        CHECK(TimeBound(ODD - 1) == TimeBound(0x1p53));
+        CHECK(TimeBound(UINT64_MAX) != TimeBound(0x1p64));
+        CHECK(TimeBound(-1) != TimeBound(0));
+    }
+
+    TEST_CASE("an edge of a window keeps each digit of a whole number") {
+        constexpr std::uint64_t ODD = (std::uint64_t{1} << 53) + 1;
+        CHECK(TimeBound(ODD).first() == ODD);
+        CHECK(TimeBound(ODD).is_rounded());
+        CHECK(TimeBound(ODD - 1) < TimeBound(ODD));
+        CHECK_FALSE(TimeBound(ODD) < TimeBound(ODD - 1));
+        CHECK(TimeBound(ODD).is_after(ODD - 1));
+        CHECK_FALSE(TimeBound(ODD).is_after(ODD));
+        CHECK(TimeBound(ODD).is_before(ODD + 1));
+        CHECK(TimeBound(UINT64_MAX).first() == UINT64_MAX);
+        CHECK(TimeBound(1.5).first() == 2);
+        CHECK(TimeBound(-3).first() == 0);
+        CHECK(TimeBound(-0.5).first() == 0);
+        CHECK_FALSE(TimeBound(0x1p64).first().has_value());
+        CHECK_FALSE(TimeBound(std::nan("")).first().has_value());
+    }
+
     TEST_CASE("parse and to_string round-trip") {
         const dstd::Pair<const char*, TimeMetric> parsed[] = {
             {"NS", TimeMetric::Ns}, {"US", TimeMetric::Us},

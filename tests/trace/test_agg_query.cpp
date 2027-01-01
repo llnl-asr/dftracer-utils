@@ -25,6 +25,8 @@
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/agg_query.h>
+#include <dftracer/utils/trace/index/extensions/kinds/payloads.h>
+#include <dftracer/utils/trace/index/extensions/summaries.h>
 #include <dftracer/utils/trace/index/gzip/gzip_indexer.h>
 #include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/index/plan/prune.h>
@@ -1118,6 +1120,118 @@ TEST_SUITE("AggQuery") {
         CHECK(r.stats.max_batch_events > 0);
         CHECK(r.stats.max_batch_events <=
               trace::views::detail::FoldEventBuffer::RETAIN_SLOTS);
+    }
+
+    TEST_CASE("the partials give the values that a read of the file gives") {
+        constexpr std::size_t ONE_CHUNK = std::size_t{64} << 20;
+        Fixture fx;
+        constexpr dstd::StringView TOP = "18446744073709551615";
+        constexpr dstd::StringView EVENTS[][5] = {
+            // cat, pid, tid, ts, fhash
+            {"IO", "1", "1", TOP, "0000000000000000"},
+            {"io", "1", "4294967297", "5", "0000000000000001"},
+            {"IO", "null", "null", "6", "0000000000000001"},
+            {"IO", "4294967298", "1", "7", "f1"},
+        };
+        dstd::String text;
+        for (const auto& [cat, pid, tid, ts, fhash] : EVENTS)
+            dstd::fmt_append<
+                R"({"name":"r","cat":"{}","pid":{},"tid":{},"ph":1,"ts":{},)"
+                R"("dur":0,"args":{"fhash":"{}"}})"
+                "\n">(text, cat, pid, tid, ts, fhash);
+        fx.files.push_back(
+            dftu_utils_test::write_gz_trace(fx.env.dir() / "e.pfw.gz", text));
+        fx.index_dir = fx.env.dir() / "idx";
+        build_fixture_index(fx, ONE_CHUNK);
+
+        const auto total = [&](const auto& change) {
+            AggQuery q = make_query(fx, Ask{}, FIVE_SECONDS_US);
+            change(q);
+            AggQueryResult r = run(q);
+            trace::index::schemas::dft::agg::AggPartial all;
+            for (const auto& [key, part] : r.rows) all.merge(part);
+            return all;
+        };
+        const auto all = total([](AggQuery&) {});
+        CHECK(all.count == 4);
+        CHECK(all.pids.count() == 2);
+        CHECK(all.tids.count() == 2);
+        CHECK(all.pid_tids.count() == 3);
+        CHECK(total([](AggQuery& q) { q.ts_begin = 6; }).count == 3);
+        CHECK(total([](AggQuery& q) { q.ts_end = 6; }).count == 1);
+        const auto of_category = [&](dstd::StringView cat, bool is_exact) {
+            return total([&](AggQuery& q) {
+                       q.categories.emplace_back(cat);
+                       q.exact_categories = is_exact;
+                   })
+                .count;
+        };
+        CHECK(of_category("IO", true) == 3);
+        CHECK(of_category("io", true) == 1);
+        CHECK(of_category("Io", true) == 0);
+        CHECK(of_category("IO", false) == 4);
+
+        AggQuery by_file = make_query(fx, Ask{}, FIVE_SECONDS_US);
+        by_file.by_file = true;
+        const AggQueryResult files = run(by_file);
+        dstd::Map<dstd::String, std::uint64_t> counts;
+        for (const auto& [key, part] : files.rows)
+            counts[key.file_text == dstd::StringIntern::NO_ID
+                       ? dstd::fmt<"{:016x}">(key.file)
+                       : dstd::String(files.text(key.file_text))] += part.count;
+        CHECK(counts.size() == 3);
+        CHECK(counts["0000000000000000"] == 1);
+        CHECK(counts["0000000000000001"] == 2);
+        CHECK(counts["f1"] == 1);
+    }
+
+    TEST_CASE("counts of an older trace do not tell the categories") {
+        Fixture fx;
+        dstd::String text;
+        for (const dstd::StringView cat : {"IO", "io", "IO", "IO"})
+            dstd::fmt_append<
+                R"({"name":"r","cat":"{}","pid":1,"tid":1,"ph":1,"ts":5,)"
+                R"("dur":1,"args":{"k":1}})"
+                "\n">(text, cat);
+        fx.files.push_back(
+            dftu_utils_test::write_gz_trace(fx.env.dir() / "c.pfw.gz", text));
+        fx.index_dir = fx.env.dir() / "idx";
+        build_fixture_index(fx, std::size_t{64} << 20);
+
+        // A build of the trace as it was, with each event in "IO", lands last.
+        constexpr auto COUNTS = trace::index::store::IndexExtension::Counts;
+        const auto opened = dftu_utils_test::open_test_index(fx.index_path);
+        {
+            const auto snapshot =
+                dftu_utils_test::index_take(opened.snapshot());
+            const auto file =
+                dftu_utils_test::require_indexed_file(snapshot, fx.files[0]);
+            auto older = file.stat();
+            older.mtime += 1000;
+            trace::index::extensions::CountsBuilder counts;
+            for (int i = 0; i < 4; ++i) counts.add_text("IO");
+            auto build = dftu_utils_test::index_take(
+                opened.build(dftu_utils_test::index_key(fx.files[0]), older));
+            trace::index::put_path(build, COUNTS, "cat");
+            trace::index::put_path_granule(
+                build, COUNTS, "cat", 0,
+                trace::index::extensions::kinds::encode_counts(
+                    {4, counts.compress(4096)}));
+            build.finish(COUNTS, 0);
+            dftu_utils_test::commit_test_build(build);
+        }
+        const auto snapshot = dftu_utils_test::index_take(opened.snapshot());
+        REQUIRE_FALSE(trace::index::extension_current(
+            snapshot,
+            dftu_utils_test::require_indexed_file(snapshot, fx.files[0]),
+            COUNTS));
+
+        AggQuery q = make_query(fx, Ask{}, FIVE_SECONDS_US);
+        q.categories.emplace_back("IO");
+        q.exact_categories = true;
+        std::uint64_t count = 0;
+        for (const auto& [key, part] : run(q).rows) count += part.count;
+        CHECK(count == 3);
     }
 
     TEST_CASE("a re-read keeps the lines the DOM parser refuses") {

@@ -51,6 +51,9 @@ dstd::Result<bool> add_path_counts(const Snapshot& snapshot,
                                    const FileRef& file, dstd::StringView path,
                                    std::uint64_t events,
                                    dstd::StringViewMap<std::uint64_t>& into) {
+    const auto held = read_extension_current(
+        snapshot, file, trace::index::store::IndexExtension::Counts);
+    if (!held.has_value() || !*held) return held;
     const auto cover = add_counts(snapshot, file, path, events, into);
     if (!cover) return cover.error();
     if (*cover == Cover::Damaged) warn_damaged(file);

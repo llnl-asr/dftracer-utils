@@ -234,6 +234,7 @@ dstd::Result<void> RowSetFold::step(
     const trace::views::detail::FoldBatch& batch) {
     if (abandoned_ || rowsets_.empty()) return {};
     for (const auto& e : batch.events) {
+        if (record_kind(e) == trace::RecordKind::NoPhase) continue;
         const trace::views::detail::PodSource src(e, *intern_);
         for (std::size_t r = 0; r < rowsets_.size(); ++r) {
             const Guard& g = guards_[r];

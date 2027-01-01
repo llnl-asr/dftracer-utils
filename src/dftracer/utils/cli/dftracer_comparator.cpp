@@ -184,7 +184,6 @@ coro::CoroTask<dstd::Result<void>> resolve_and_build(
     input.checkpoint_size = config.checkpoint_size;
     input.parallelism = parallelism;
     input.force_rebuild = config.force_rebuild;
-    input.build_bloom = false;
 
     auto building = resolve_and_build_index(std::move(input));
     auto result = co_await coro::or_fail(std::move(building));

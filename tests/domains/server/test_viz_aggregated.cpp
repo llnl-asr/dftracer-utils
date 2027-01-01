@@ -126,6 +126,12 @@ dstd::String group_record(int i, dstd::StringView root, dstd::StringView args) {
 )">(1000 + i * 10, root, args);
 }
 
+EventScalars scalars_of(dftracer::utils::json::Value& event) {
+    EventScalars out;
+    REQUIRE(parse_event_scalars(event, out));
+    return out;
+}
+
 }  // namespace
 
 TEST_SUITE("viz_aggregated") {
@@ -477,6 +483,18 @@ TEST_SUITE("viz_aggregated") {
               dstd::Vector<dstd::String>{"nest", "read"});
     }
 
+    TEST_CASE("the counters of two lanes do not share their rows") {
+        DensityMap dens;
+        add_counter_bucket(dens, 1, 0, 0, "a", 1, 1);
+        add_counter_bucket(dens, 0, 1 << 20, 0, "b", 1, 1);
+        add_counter_bucket(dens, NO_ID, 0, 0, "c", 1, 1);
+        add_counter_bucket(dens, std::numeric_limits<std::uint64_t>::max(), 0,
+                           0, "d", 1, 1);
+        REQUIRE(dens.size() == 4);
+        assign_counter_depths({}, {}, dens);
+        for (const auto& [key, agg] : dens) CHECK(agg.depth == 0);
+    }
+
     TEST_CASE("a repeated key in a density event keeps its first value") {
         dftracer::utils::json::Document document;
         auto parsed = document.parse(
@@ -484,7 +502,8 @@ TEST_SUITE("viz_aggregated") {
         REQUIRE(parsed.has_value());
         DensityMap dens;
         double dur = 0;
-        CHECK(fold_density(*parsed, 100, 0, dens, &dur) == DensityFold::Folded);
+        CHECK(fold_density(*parsed, scalars_of(*parsed), 100, 0, dens, &dur) ==
+              DensityFold::Folded);
         CHECK(dur == 5);
         REQUIRE(dens.size() == 1);
         const auto& [key, agg] = *dens.begin();
@@ -496,7 +515,8 @@ TEST_SUITE("viz_aggregated") {
         DensityMap shifted;
         auto late = document.parse(R"({"ph":1,"ts":250,"ts":2,"dur":5})");
         REQUIRE(late.has_value());
-        CHECK(fold_density(*late, 100, 0, shifted) == DensityFold::Folded);
+        CHECK(fold_density(*late, scalars_of(*late), 100, 0, shifted) ==
+              DensityFold::Folded);
         CHECK(shifted.begin()->first.col == 2);
 
         auto agg_line = document.parse(
@@ -504,7 +524,8 @@ TEST_SUITE("viz_aggregated") {
         REQUIRE(agg_line.has_value());
         AggSampler sample;
         AggPart part;
-        REQUIRE(collect_aggregated(*agg_line, "raw", sample, part));
+        REQUIRE(collect_aggregated(*agg_line, "raw", scalars_of(*agg_line),
+                                   sample, part));
         sample.add_all(part.pending);
         dstd::Vector<AggRec> out = sample.take();
         REQUIRE(out.size() == 1);
@@ -534,7 +555,8 @@ TEST_SUITE("viz_aggregated") {
                     ++bad;
                     continue;
                 }
-                collect_aggregated(*parsed, line, sample, part);
+                collect_aggregated(*parsed, line, scalars_of(*parsed), sample,
+                                   part);
             }
             return bad;
         };
@@ -791,7 +813,8 @@ TEST_SUITE("viz_aggregated") {
             AggPart part;
             AggWindows windows;
             windows.fallback = INTERVAL;
-            return collect_aggregated(*parsed, line, sample, part,
+            return collect_aggregated(*parsed, line, scalars_of(*parsed),
+                                      sample, part,
                                       -std::numeric_limits<double>::infinity(),
                                       std::numeric_limits<double>::infinity(),
                                       &windows, draw_begin, draw_end);
@@ -1063,7 +1086,8 @@ TEST_SUITE("viz_aggregated") {
         REQUIRE(parsed.has_value());
         AggSampler sample;
         AggPart part;
-        REQUIRE(collect_aggregated(*parsed, line, sample, part));
+        REQUIRE(collect_aggregated(*parsed, line, scalars_of(*parsed), sample,
+                                   part));
         REQUIRE(part.pending.size() == 1);
         CHECK(part.pending.front().count ==
               std::numeric_limits<std::uint32_t>::max());

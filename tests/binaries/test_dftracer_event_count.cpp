@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <binaries/cli_tool.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
@@ -212,6 +213,51 @@ TEST_SUITE("DFTracerEventCount") {
                      dftu_utils_test::cli_arg(idx_dir)});
         int count = parse_event_count(output);
         CHECK(count == 20);
+    }
+
+    TEST_CASE("the index and a stream count the same records as events") {
+        const auto binary = find_event_count_binary();
+        const auto index_binary = find_index_binary();
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(binary, "dftracer_event_count");
+        DFTRACER_UTILS_SKIP_WITHOUT_BINARY(index_binary, "dftracer_index");
+        constexpr int PLAIN = 40;
+        const dstd::StringView rest =
+            R"("name":"odd","cat":"POSIX","pid":1,"tid":1,"ts":9,"dur":5)";
+        const struct {
+            dstd::StringView name;
+            dstd::StringView ph;
+            int events;
+        } cases[] = {
+            {"null", R"("ph":null,)", 0}, {"list", R"("ph":[],)", 0},
+            {"missing", "", 0},           {"text", R"("ph":"M",)", 0},
+            {"digit", R"("ph":"4",)", 0}, {"fraction", R"("ph":4.0,)", 0},
+            {"known", R"("ph":"1",)", 1}, {"unknown", R"("ph":"B",)", 1},
+        };
+        dftu_utils_test::ScopedTestDir dir("event_count_phase");
+        const dstd::String index = dftu_utils_test::cli_arg(dir.file("idx"));
+        for (const auto& c : cases) {
+            CAPTURE(c.name);
+            dstd::String text = "[\n";
+            for (int i = 0; i < PLAIN; ++i) text += event_line(i, "X") + "\n";
+            text += dstd::fmt<"{ {}{} }\n">(c.ph, rest);
+            const dstd::Path folder = dir.file(c.name);
+            REQUIRE(dstd::fs::create_directories(folder).has_value());
+            dftu_utils_test::write_gz_trace(folder / "t.pfw.gz", text);
+            const dstd::String traces = dftu_utils_test::cli_arg(folder);
+            int exit_code = -1;
+            dftu_utils_test::run_process_capture(
+                index_binary,
+                dftu_utils_test::span_of<dstd::String>(
+                    {traces, "--index-dir", index}),
+                false, &exit_code);
+            REQUIRE(exit_code == 0);
+            CHECK(parse_event_count(run_event_count_capture(
+                      binary, {traces, "--index-dir", index})) ==
+                  PLAIN + c.events);
+            CHECK(parse_event_count(run_event_count_capture(
+                      binary, {traces, "--index-dir", index, "--force"})) ==
+                  PLAIN + c.events);
+        }
     }
 
     TEST_CASE("cold count matches the index and writes nothing") {

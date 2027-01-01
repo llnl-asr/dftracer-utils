@@ -97,6 +97,57 @@ TEST_SUITE("Prefilter") {
         CHECK_FALSE(p.may_match(R"({"name":"read","pid":99})"));
     }
 
+    TEST_CASE("a built-in field passes each spelling that it converts") {
+        const auto builtin = [](dstd::StringView q) {
+            return plan::Prefilter(
+                dftu_utils_test::ok(
+                    dftracer::utils::duql::Query::from_string(q)),
+                true);
+        };
+        struct Case {
+            dstd::StringView query;
+            dstd::StringView line;
+        };
+        const Case kept[] = {
+            {"pid == 7", R"({"pid":"7"})"},
+            {"pid == 7", R"({"pid":7.0})"},
+            {"pid == 70", R"({"pid":7e1})"},
+            {"pid in [7, 8]", R"({"args":{"pid":"8"}})"},
+            {"ts >= 100", R"({"ts":"150"})"},
+            {"ts >= 100 and ts < 200", R"({"args":{"ts":"1\u00350"}})"},
+            {R"(name == "5")", R"({"name":5})"},
+            {R"(cat == "true")", R"({"cat":true})"},
+            {R"(name == "read")", R"({"name":"\u0072ead"})"},
+            {R"(ph == "X")", R"({"ph":1})"},
+            {"ph == 1", R"({"ph":"X"})"},
+            {R"(ph in ["C", "A"])", R"({"ph":"3"})"},
+            {"pid == 1000", R"({"pid":"1e3"})"},
+            {"pid == 1000", R"({"pid":"1000.0"})"},
+            {"pid == 1000", R"({"args":{"pid":"10e2"}})"},
+            {"pid == 700", R"({"pid":"7e2"})"},
+            {"pid == 700", R"({"pid":"\u003700"})"},
+            {"pid in [1000, 700]", R"({"pid":"7e2"})"},
+            {R"(pid == 1000 or name == "read")", R"({"pid":"1e3"})"},
+            {"args.fhash == 555", R"({"args":{"fhash":555}})"},
+        };
+        for (const Case& c : kept) {
+            CAPTURE(c.query);
+            CAPTURE(c.line);
+            CHECK(builtin(c.query).may_match(c.line));
+        }
+        CHECK_FALSE(
+            builtin(R"(name == "read")").may_match(R"({"name":"write"})"));
+        CHECK_FALSE(builtin("ts >= 100").may_match(R"({"ts":50})"));
+        CHECK_FALSE(
+            builtin("pid == 1000")
+                .may_match(R"({"pid":7,"name":"1e4","args":{"d":0.5}})"));
+        CHECK_FALSE(
+            of("args.pid == 1000").may_match(R"({"args":{"q":"1e3"}})"));
+        // An arg keeps the value that its record holds.
+        CHECK_FALSE(
+            builtin(R"(args.op == "read")").may_match(R"({"args":{"op":5}})"));
+    }
+
     TEST_CASE("order leaves test the numbers written after their key") {
         const auto p = of("ts >= 100 and ts < 200 and dur > 5");
         CHECK_FALSE(p.empty());

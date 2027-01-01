@@ -745,4 +745,108 @@ TEST_SUITE("viz_schema") {
         CHECK(rows("c%20%3D%3D%205").empty());
         CHECK(rows("args.c%20%3D%3D%205").count("long") == 1);
     }
+
+    TEST_CASE("a request names a process or thread by the id it shows") {
+        register_schemas();
+        dstd::String lines = R"({"op":"a","who":0,"at":1000,"len":5}
+{"op":"b","at":1010,"len":5}
+{"op":"d","who":"7","at":1020,"len":5}
+)";
+        for (int i = 0; i < 57; ++i)
+            dstd::fmt_append<R"({"op":"c","who":7,"at":{},"len":5})"
+                             "\n">(lines, 1030 + i * 10);
+        auto s = serve("viz_schema_no_id", lines);
+        CHECK(s->index->record_schema().id == "srv_twin");
+        for (const auto& [ids, want] :
+             {dstd::Pair<dstd::StringView, double>{"pid=0", 2},
+              {"pid=7", 58},
+              {"pid=8", 0},
+              {"tid=0", 60},
+              {"tid=0&pid=7", 58},
+              {"tid=7", 0}}) {
+            CAPTURE(ids);
+            const dstd::String body =
+                get(*s, dstd::fmt<"/api/viz/density?begin=0&end=10000&"
+                                  "ts_normalize=0&width=100&{}">(ids));
+            CHECK(density_totals(body).count == want);
+        }
+    }
+
+    TEST_CASE("a request id equals each spelling that shows as it") {
+        register_schemas();
+        dstd::String lines;
+        for (const dstd::StringView id : {R"("007")",
+                                          "7",
+                                          R"("7")",
+                                          R"("-07")",
+                                          "-7",
+                                          R"("-0")",
+                                          "0",
+                                          R"("000")",
+                                          R"("77")",
+                                          R"("7x")",
+                                          R"("7\n")",
+                                          "1",
+                                          R"("1")",
+                                          R"("9007199254740993")",
+                                          "9007199254740993",
+                                          R"("09007199254740992")",
+                                          "9223372036854775808",
+                                          R"("9223372036854775808")",
+                                          R"("-9223372036854775808")",
+                                          "9223372036854775807"})
+            dstd::fmt_append<R"({"op":"read","who":{},"at":1000,"len":5})"
+                             "\n">(lines, id);
+        auto s = serve("viz_schema_spelled_ids", lines);
+        for (const auto& [id, want] :
+             {dstd::Pair<dstd::StringView, double>{"7", 3},
+              {"007", 3},
+              {"7.0", 3},
+              {"-7", 2},
+              {"-07", 2},
+              {"0", 3},
+              {"-0", 3},
+              {"77", 1},
+              {"1", 2},
+              {"1.00000000000000001", 0},
+              {"0.5", 0},
+              {"9007199254740993", 2},
+              {"9007199254740992", 1},
+              {"9223372036854775808", 1},
+              {"9223372036854775807", 1},
+              {"-9223372036854775808", 1}}) {
+            CAPTURE(id);
+            CHECK(
+                density_totals(
+                    get(*s, dstd::fmt<"/api/viz/density?begin=0&end=2000"
+                                      "&width=100&ts_normalize=0&pid={}">(id)))
+                    .count == want);
+        }
+    }
+
+    TEST_CASE("an entity of any whole number is its own process") {
+        register_schemas();
+        dstd::String lines;
+        const dstd::StringView ids[] = {"-1", "-9223372036854775808",
+                                        "9223372036854775808",
+                                        "18446744073709551615", "7"};
+        for (const auto id : ids)
+            dstd::fmt_append<R"({"op":"read","who":{},"at":1000,"len":5})"
+                             "\n">(lines, id);
+        auto s = serve("viz_schema_ids", lines);
+        for (const auto id : ids) {
+            CAPTURE(id);
+            CHECK(
+                density_totals(
+                    get(*s, dstd::fmt<"/api/viz/density?begin=0&end=2000"
+                                      "&width=100&ts_normalize=0&pid={}">(id)))
+                    .count == 1);
+        }
+        const dstd::String body = get(*s,
+                                      "/api/viz/density?begin=0&end=2000"
+                                      "&width=10&ts_normalize=0");
+        for (const auto id : ids)
+            CHECK(body.find(dstd::fmt<"\"pid\":{},">(id)) !=
+                  dstd::String::npos);
+    }
 }

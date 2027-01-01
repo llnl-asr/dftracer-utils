@@ -118,7 +118,7 @@ void PluginColumns::add(
     const dftracer::utils::dstd::StringIntern& intern) {
     intern_ = &intern;
     for (const auto& e : events) {
-        if (e.phase != trace::RecordPhase::Metadata) {
+        if (!leaves_out(e, false)) {
             if (!e.by_path) {
                 if (e.name_id != NO_ID) put_id(fixed_index(FxName), e.name_id);
                 if (e.cat_id != NO_ID) put_id(fixed_index(FxCat), e.cat_id);
@@ -126,15 +126,18 @@ void PluginColumns::add(
                     put_id(fixed_index(FxFhash), e.fhash_id);
                 if (e.hhash_id != NO_ID)
                     put_id(fixed_index(FxHhash), e.hhash_id);
-                put_axis(fixed_index(FxPid), e.pid,
-                         is_loose(e.loose, LooseAxis::Pid));
-                put_axis(fixed_index(FxTid), e.tid,
-                         is_loose(e.loose, LooseAxis::Tid));
-                put_axis(fixed_index(FxTs), e.ts,
-                         is_loose(e.loose, LooseAxis::Ts));
-                const bool loose_dur = is_loose(e.loose, LooseAxis::Dur);
-                if (e.has_dur || loose_dur)
-                    put_axis(fixed_index(FxDur), e.dur, loose_dur);
+                const auto axis = [&](Fixed which, LooseAxis bit,
+                                      duql::BuiltinField field) {
+                    const bool loose = is_loose(e.loose, bit);
+                    const auto v =
+                        trace::views::detail::builtin_number(e, field);
+                    if (v || loose)
+                        put_axis(fixed_index(which), v.value_or(0), loose);
+                };
+                axis(FxPid, LooseAxis::Pid, duql::BuiltinField::Pid);
+                axis(FxTid, LooseAxis::Tid, duql::BuiltinField::Tid);
+                axis(FxTs, LooseAxis::Ts, duql::BuiltinField::Ts);
+                axis(FxDur, LooseAxis::Dur, duql::BuiltinField::Dur);
             }
             for (const auto& [key, value] : e.args) {
                 const std::int32_t acc = arg_index(key, e.by_path);

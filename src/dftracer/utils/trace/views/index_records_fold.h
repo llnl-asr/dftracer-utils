@@ -7,13 +7,13 @@
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/schema.h>
 #include <dftracer/utils/trace/views/fold.h>
 #include <dftracer/utils/trace/views/native_row_fold.h>
 
-#include <algorithm>
 #include <cstdint>
 #include <utility>
 
@@ -89,12 +89,15 @@ class IndexRecordsFold : public UnitlessFold {
         dstd::Vector<std::uint64_t> ts, dur, pid, tid;
         dstd::Vector<std::uint32_t> name_id, cat_id;
         dstd::Vector<std::int64_t> ph;
-        dstd::Vector<std::uint8_t> has_dur;
+        dstd::Vector<std::uint8_t> has_dur, has_ts, has_pid, has_tid;
 
         void push(const FoldEvent& ev) {
             ts.push_back(ev.ts);
             dur.push_back(ev.dur);
-            has_dur.push_back(ev.has_dur ? 1 : 0);
+            has_dur.push_back(ev.has_dur);
+            has_ts.push_back(!has_mark(ev, FieldMark::NullTs));
+            has_pid.push_back(!has_mark(ev, FieldMark::NullPid));
+            has_tid.push_back(!has_mark(ev, FieldMark::NullTid));
             pid.push_back(ev.pid);
             tid.push_back(ev.tid);
             name_id.push_back(ev.name_id);
@@ -109,6 +112,9 @@ class IndexRecordsFold : public UnitlessFold {
             ext(ts, o.ts);
             ext(dur, o.dur);
             ext(has_dur, o.has_dur);
+            ext(has_ts, o.has_ts);
+            ext(has_pid, o.has_pid);
+            ext(has_tid, o.has_tid);
             ext(pid, o.pid);
             ext(tid, o.tid);
             ext(name_id, o.name_id);
@@ -124,17 +130,15 @@ class IndexRecordsFold : public UnitlessFold {
             // not release its owner for a zero-byte buffer, so borrowing would
             // leak.
             auto column = [](auto&& v, dataframe::TypeId type,
-                             const std::uint8_t* valid = nullptr) {
+                             dstd::Span<const std::uint8_t> present = {}) {
                 if (v.empty()) return dataframe::Series::flat(type, nullptr, 0);
                 const void* p = v.data();
-                return dataframe::Series::from_borrowed(type, p, v.size(),
-                                                        std::move(v), valid);
+                const dstd::Vector<std::uint8_t> valid =
+                    dataframe::validity_of(present);
+                return dataframe::Series::from_borrowed(
+                    type, p, v.size(), std::move(v),
+                    valid.empty() ? nullptr : valid.data());
             };
-            // A record without a numeric dur has no duration (null row), as
-            // a row-frame dur column reports it.
-            dstd::Vector<std::uint8_t> bits;
-            if (std::find(has_dur.begin(), has_dur.end(), 0) != has_dur.end())
-                bits = dataframe::bitmap_of(has_dur);
             dataframe::DataFrame out;
             const auto add = [&](dstd::StringView name,
                                  dataframe::Series series) {
@@ -143,11 +147,11 @@ class IndexRecordsFold : public UnitlessFold {
             };
             add("name", interned_column(name_id, intern));
             add("cat", interned_column(cat_id, intern));
-            add("pid", column(std::move(pid), dataframe::TypeId::Uint64));
-            add("tid", column(std::move(tid), dataframe::TypeId::Uint64));
-            add("ts", column(std::move(ts), dataframe::TypeId::Uint64));
-            add("dur", column(std::move(dur), dataframe::TypeId::Uint64,
-                              bits.empty() ? nullptr : bits.data()));
+            constexpr auto NUMBER = dataframe::TypeId::Uint64;
+            add("pid", column(std::move(pid), NUMBER, has_pid));
+            add("tid", column(std::move(tid), NUMBER, has_tid));
+            add("ts", column(std::move(ts), NUMBER, has_ts));
+            add("dur", column(std::move(dur), NUMBER, has_dur));
             add("ph", column(std::move(ph), dataframe::TypeId::Int64));
             return out;
         }

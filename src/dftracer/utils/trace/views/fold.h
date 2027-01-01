@@ -28,6 +28,13 @@ class PathNotes;
 
 namespace dftracer::utils::trace::views::detail {
 
+/// An event that holds a value its field cannot, by its place in a batch, and
+/// the line of its file, from 1.
+struct OddLine {
+    std::uint32_t event;
+    std::uint64_t line;
+};
+
 struct FoldBatch {
     dstd::Span<const FoldEvent> events;  // valid for the `step` call only
     const ScanUnit& unit;
@@ -37,6 +44,14 @@ struct FoldBatch {
     dstd::Span<const dstd::StringView> raw = {};
     // Set when the fold that parses `raw` is to note its events.
     PathNotes* notes = nullptr;
+    // The events with a value that does not fit its field, from the index build
+    // alone: a scan counts them itself.
+    dstd::Span<const OddLine> odd_lines = {};
+    // The records with no phase, which are not in `events`, from the index
+    // build alone.
+    std::size_t no_phase_count = 0;
+    // Whether the build read lines that are no record.
+    bool has_other_lines = false;
 };
 
 /// Per-worker keyed byte scratchpad so a producer fold can hand a derived value

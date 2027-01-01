@@ -49,9 +49,12 @@ class Acc {
     bool is_system() const { return e_.counter && e_.cat == "sys"; }
     dftracer::utils::dstd::StringView name() const { return e_.name; }
     dftracer::utils::dstd::StringView cat() const { return e_.cat; }
+    bool has_pid() const { return true; }
+    bool has_tid() const { return true; }
     std::uint64_t pid() const { return e_.pid; }
     std::uint64_t tid() const { return e_.tid; }
     std::uint64_t ts() const { return e_.ts; }
+    bool has_ts() const { return true; }
     std::uint64_t dur() const { return e_.dur; }
     bool has_dur() const { return e_.has_dur; }
 

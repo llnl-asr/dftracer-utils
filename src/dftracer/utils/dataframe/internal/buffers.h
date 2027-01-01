@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/block.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -78,6 +79,16 @@ dstd::Vector<std::uint8_t> bitmap_of(const Flags& flags) {
     for (std::size_t i = 0; i < flags.size(); ++i)
         if (flags[i]) bits[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
     return bits;
+}
+
+/// The validity bits of rows that `present` flags, empty when it flags each
+/// one.
+template <class Flags>
+dstd::Vector<std::uint8_t> validity_of(const Flags& present) {
+    if (std::all_of(present.begin(), present.end(),
+                    [](auto flag) { return static_cast<bool>(flag); }))
+        return {};
+    return bitmap_of(present);
 }
 
 /// `bytes` foreign bytes at `data`, kept alive by a copy of `owner` that is

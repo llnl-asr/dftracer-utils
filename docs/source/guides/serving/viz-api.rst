@@ -44,7 +44,8 @@ Trace Event JSON for rendering a timeline.
    * - Param
      - Meaning
    * - ``pid``, ``tid``
-     - Keep only events on this process / thread id.
+     - Keep only events on this process / thread id. ``-1`` keeps the events
+       that have none.
    * - ``cat``
      - Keep only events in this category.
    * - ``file``
@@ -74,9 +75,20 @@ Trace Event JSON for rendering a timeline.
      - ``1`` (default) sends/receives timestamps relative to the first
        time of the trace, or of ``file``; ``0`` uses absolute timestamps.
 
-``lanes`` and ``filters`` both compile down to the same duql predicate
-that ``duql`` accepts; pass whichever shape is convenient for your client -
-they combine with AND.
+``lanes`` and ``filters`` become the same kind of predicate as ``duql``, and
+all of them combine with AND. The field decides how a ``value`` compares:
+
+- ``pid``, ``tid``, ``ts`` and ``dur`` compare as numbers. ``"40.5"`` and
+  ``40.5`` are the same value.
+- ``name``, ``cat``, ``fhash``, ``hhash`` and ``ph`` compare as text. ``5`` and
+  ``"5"`` are the same value.
+- On any other field a JSON number matches numbers. A text such as ``"5"``
+  matches the text and the number that it spells, and with ``>``, ``>=``, ``<``
+  or ``<=`` only numbers.
+
+A whole number keeps each digit, up to the largest 64-bit one. A clause that
+makes no filter matches no event, such as one with an unknown ``op``, a ``null``
+or an object as its ``value``, or ``"40k"`` for ``dur``.
 
 Other visualization routes
 ---------------------------

@@ -63,6 +63,7 @@
 #include <dftracer/utils/trace/index/tables.h>
 #include <dftracer/utils/trace/internal/index_root.h>
 #include <dftracer/utils/trace/schema.h>
+#include <dftracer/utils/trace/views/aggfold.h>
 #include <dftracer/utils/trace/views/containment_fold.h>
 #include <dftracer/utils/trace/views/coverage.h>
 #include <dftracer/utils/trace/views/engine_agg_fold.h>
@@ -220,6 +221,8 @@ bool collect_bootstrap_eligible(const ViewPlan& plan) {
     if (!plan.all_records && !data.empty() &&
         data != dftracer::utils::trace::index::NO_METADATA)
         return false;
+    // The build decodes no record without a phase, which is a row here.
+    if (plan.all_records && !plan_by_path(plan)) return false;
     // A partial source (chunk-stats fast path) answers only from an existing
     // index, so it contributes nothing once all_files_fresh holds - no need to
     // exclude it here.
@@ -416,7 +419,7 @@ class SinkWriterVisitor
             while (pos <= last_nl) {
                 const std::size_t nl = buf_.find('\n', pos);
                 const dstd::StringView line(buf_.data() + pos, nl - pos);
-                if (phase_of(line) != trace::RecordPhase::Metadata) {
+                if (is_kept(line)) {
                     kept_.append(line);
                     kept_.push_back('\n');
                 }
@@ -435,10 +438,11 @@ class SinkWriterVisitor
         sink_->write(lines);
     }
 
-    trace::RecordPhase phase_of(dstd::StringView line) {
+    // A line that is no record stays as it is.
+    bool is_kept(dstd::StringView line) {
         auto parsed = doc_.parse(line);
-        return parsed ? trace::event_phase(*parsed)
-                      : trace::RecordPhase::Unknown;
+        return !parsed || parsed->type() != json::Value::Type::Object ||
+               !trace::leaves_out(trace::record_kind(*parsed), false);
     }
 
     ExportSink* sink_;
@@ -695,6 +699,8 @@ coro::CoroTask<dstd::Result<LineExport>> run_export_lines(
     std::atomic<bool> failed{false};
     // Only the unit whose turn it is counts its lines for offset and limit.
     const bool windowed = plan.offset != 0 || plan.limit != 0;
+    std::mutex unfit_mu;
+    UnfitValues unfit;
     std::uint64_t seen = 0, kept = 0;
     std::atomic<bool> filled{false};
     std::mutex scan_error_mu;
@@ -815,6 +821,10 @@ coro::CoroTask<dstd::Result<LineExport>> run_export_lines(
                 invalid.fetch_add(b->lines_invalid, std::memory_order_relaxed);
                 unconverted.fetch_add(b->values_unconverted,
                                       std::memory_order_relaxed);
+                if (b->unfit.count) {
+                    std::lock_guard<std::mutex> lk(unfit_mu);
+                    unfit.merge(b->unfit);
+                }
                 // Only lines that the window can keep are projected.
                 std::uint64_t first = 0;
                 std::uint64_t count = b->events.size();
@@ -926,6 +936,7 @@ coro::CoroTask<dstd::Result<LineExport>> run_export_lines(
         co_return dstd::Error{dstd::Condition::Cancelled,
                               "the trace export was cancelled"};
 
+    warn_unfit(plan, unfit, units);
     ExportStats st;
     st.chunks_skipped = skipped;
     st.chunks_scanned = next_unit;
@@ -1004,10 +1015,73 @@ namespace {
 // build. Returns false (caller falls through to the indexed path) unless every
 // file is a clean first touch and nothing materialized can answer instead.
 
+// Counts the values that do not fit their field, as a scan of the plan does,
+// for the warning of a query that its index build answers.
+class UnfitFold : public UnitlessFold {
+   public:
+    UnfitFold(const ViewPlan& plan, const dstd::StringIntern& intern)
+        : plan_(&plan),
+          intern_(&intern),
+          phase_(agg_phase_target(plan)),
+          reads_(plan_by_path(plan) ? std::uint16_t{0} : read_builtins(plan)) {
+        if (!plan.query) return;
+        for (const dstd::StringView field : plan.query->fields()) {
+            const auto b = duql::builtin_field(field);
+            if (b != duql::BuiltinField::None) filters_ |= duql::field_bit(b);
+        }
+    }
+
+    bool accepts(const ScanShape&) const override { return true; }
+    dstd::Vector<dstd::String> extra_captures() const override {
+        dstd::Vector<dstd::String> reads;
+        add_query_reads(plan_->query, reads);
+        return row_fold_extra_captures(reads);
+    }
+    dstd::UniquePtr<Fold> slice() const override {
+        return dstd::make_unique<UnfitFold>(*plan_, *intern_);
+    }
+    dstd::Result<void> step(const FoldBatch& batch) override {
+        for (const OddLine& odd : batch.odd_lines) {
+            const FoldEvent& ev = batch.events[odd.event];
+            if (leaves_out(ev, phase_ == RecordPhase::Metadata)) continue;
+            const std::uint16_t fields = unfit_fields(ev);
+            std::uint16_t reads = filters_;
+            const bool is_kept =
+                phase_ == RecordPhase::Unknown || ev.phase == phase_;
+            if (is_kept &&
+                (!plan_->query ||
+                 pod_matches(*plan_->query, ev, *intern_, qmap_, qkeys_)))
+                reads |= reads_;
+            if (fields & reads) unfit.add(fields & reads, 0, odd.line);
+        }
+        return {};
+    }
+    dstd::Result<void> merge(Fold& other) override {
+        unfit.merge(static_cast<UnfitFold&>(other).unfit);
+        return {};
+    }
+    coro::CoroTask<dstd::Result<bool>> finalize(const CoverageSet&) override {
+        co_return true;
+    }
+
+    UnfitValues unfit;
+
+   private:
+    const ViewPlan* plan_;
+    const dstd::StringIntern* intern_;
+    RecordPhase phase_;
+    // Bits of duql::field_bit: what the rows read, and what the query does.
+    std::uint16_t reads_;
+    std::uint16_t filters_ = 0;
+    duql::ValueMap qmap_;
+    dstd::String qkeys_;
+};
+
 // `state` is set with `keep_state`. `ok` is false when the build failed.
 struct BootstrapFile {
     bool ok = false;
     dataframe::AggStatePtr state;
+    UnfitValues unfit;
 };
 
 struct BootstrapBlock {
@@ -1027,6 +1101,8 @@ struct BootstrapRun {
     dstd::Optional<AggQuery> rule_query;
     std::atomic<std::size_t> next_block{0};
     std::atomic<bool> failed{false};
+    // Of each file, in the order of the plan.
+    dstd::Vector<UnfitValues> unfit;
     // Shared by every file's fold driver, so a file starts with the capacity
     // the files before it grew.
     dftracer::utils::trace::index::build::FoldBufferPool buffers;
@@ -1112,7 +1188,8 @@ coro::CoroTask<dstd::Result<BootstrapFile>> bootstrap_file(
         intern, dftracer::utils::trace::index::indexed_rowsets(schema));
     if (ticket.elastic_bytes() != memory::NO_SPILL_BUDGET)
         bloom.enable_spill(ticket.elastic_bytes(), *started.build);
-    std::array<Fold*, 3> folds{agg, &bloom, &rowsets};
+    UnfitFold unfit(*plan, intern);
+    std::array<Fold*, 4> folds{agg, &bloom, &rowsets, &unfit};
     dftracer::utils::trace::index::build::IndexFoldDriver driver(
         intern, folds, f.file_path, f.index_path, extra_capture_fields(*plan));
     driver.set_record_schema(schema);
@@ -1154,6 +1231,7 @@ coro::CoroTask<dstd::Result<BootstrapFile>> bootstrap_file(
                                  f.file_path, staged.error().message());
         co_return out;
     }
+    out.unfit = unfit.unfit;
     if (run->keep_state) {
         if (rule_agg) {
             CoverageSet none;
@@ -1199,6 +1277,7 @@ coro::CoroTask<dstd::Result<bool>> bootstrap_worker(BootstrapRun* run) {
                 run->failed.store(true, std::memory_order_relaxed);
                 break;
             }
+            run->unfit[i] = file.unfit;
             if (group.full()) {
                 const bool published = co_await commit_bootstrap(group);
                 stop = !published;
@@ -1270,6 +1349,7 @@ coro::CoroTask<dstd::Result<bool>> try_collect_bootstrap(
     run.plan = &plan;
     run.stores = &stores;
     run.keep_state = !resolved_transform;
+    run.unfit.resize(plan.files.size());
     if (run.keep_state) {
         auto rule = trace_fold_query(plan);
         if (!rule) co_return rule.error();
@@ -1362,6 +1442,13 @@ coro::CoroTask<dstd::Result<bool>> try_collect_bootstrap(
         auto rebuilt = co_await build_engine_agg_state(rescan);
         if (!rebuilt) co_return rebuilt.error();
         merged = std::move(*rebuilt);
+    } else if (!plan.is_inner_scan) {
+        UnfitValues all;
+        for (std::size_t i = 0; i < run.unfit.size(); ++i) {
+            run.unfit[i].unit = i;
+            all.merge(run.unfit[i]);
+        }
+        if (all.count > 0) all.warn(plan.files[all.unit].file_path, all.line);
     }
     co_return true;
 }
@@ -1538,6 +1625,13 @@ dstd::Result<ViewPlan> resolve_bucket_origin(const ViewPlan& plan) {
     return resolved;
 }
 
+namespace {
+
+// What the time zones of a file show of its first time.
+enum class TimeProof : std::uint8_t { Unknown, NoTime, Read };
+
+}  // namespace
+
 coro::CoroTask<dstd::Result<void>> set_bucket_origin(ViewPlan& plan) {
     if (!plan.bucket_origin_min || plan.time_bucket_us == 0)
         co_return dstd::Result<void>{};
@@ -1589,6 +1683,20 @@ coro::CoroTask<dstd::Result<void>> set_bucket_origin(ViewPlan& plan) {
                                 spans[chunk].uc_offset + spans[chunk].uc_size >
                                     f.pinned_uc_begin);
         };
+        const auto take_minima = [&](dstd::StringView path,
+                                     double factor) -> dstd::Result<TimeProof> {
+            auto minima = trace::index::extensions::kinds::chunk_time_minima(
+                snapshot, *file, path, factor);
+            if (!minima) return minima.error();
+            auto proof = TimeProof::NoTime;
+            for (const auto& [chunk, first] : *minima) {
+                if (!is_in_view(chunk)) continue;
+                if (!first) return TimeProof::Unknown;
+                global_min = std::min(global_min, *first);
+                proof = TimeProof::Read;
+            }
+            return proof;
+        };
         if (by_path) {
             // A zone over converted numbers may include numeric text or
             // omit a fractional timestamp. ISO zones already hold micros.
@@ -1602,18 +1710,10 @@ coro::CoroTask<dstd::Result<void>> set_bucket_origin(ViewPlan& plan) {
                 data.converted_by = &schema;
                 if (data.evidence_name(roles.time) != roles.time) return false;
             }
-            auto minima = trace::index::extensions::kinds::chunk_time_minima(
-                snapshot, *file, roles.time,
-                trace::index::micros_per(roles.time_unit));
-            if (!minima) return minima.error();
-            bool has_time = false;
-            for (const auto& [chunk, first] : *minima) {
-                if (!is_in_view(chunk)) continue;
-                if (!first) return false;
-                global_min = std::min(global_min, *first);
-                has_time = true;
-            }
-            if (has_time) return true;
+            const auto read = take_minima(
+                roles.time, trace::index::micros_per(roles.time_unit));
+            if (!read) return read.error();
+            if (*read != TimeProof::NoTime) return *read == TimeProof::Read;
             const auto catalog = trace::index::read_extension_current(
                 snapshot, *file, trace::index::store::IndexExtension::Catalog);
             if (!catalog.has_value()) return catalog.error();
@@ -1624,16 +1724,19 @@ coro::CoroTask<dstd::Result<void>> set_bucket_origin(ViewPlan& plan) {
             if (!path) return path.error();
             return !path->has_value();
         }
-        auto bounds =
-            trace::index::extensions::kinds::chunk_time_bounds(snapshot, *file);
-        if (!bounds) return bounds.error();
-        bool has_time = false;
-        for (const auto& [chunk, range] : *bounds) {
-            if (!is_in_view(chunk) || range.first > range.second) continue;
-            global_min = std::min(global_min, range.first);
-            has_time = true;
+        // A bound of 0 may be of an event without a start.
+        trace::index::plan::FileIndexData data;
+        const auto bound = trace::index::plan::bind_file(data, snapshot, *file);
+        if (!bound.has_value()) return bound.error();
+        if (!*bound || !data.holds_builtin(duql::BuiltinField::Ph) ||
+            data.stored_zero(duql::BuiltinField::Ts) !=
+                trace::index::plan::StoredZero::Value) {
+            if (data.error) return *data.error;
+            return false;
         }
-        if (has_time) return true;
+        const auto read = take_minima("ts", 1.0);
+        if (!read) return read.error();
+        if (*read != TimeProof::NoTime) return *read == TimeProof::Read;
         // Metadata records do not enter the event count or the time bounds.
         const auto stats = trace::index::scalar_stats(snapshot, *file);
         if (!stats) return stats.error();
@@ -1666,6 +1769,7 @@ coro::CoroTask<dstd::Result<void>> set_bucket_origin(ViewPlan& plan) {
         missing.memory_budget = plan.memory_budget;
         missing.scan_counter = plan.scan_counter;
         missing.timed = true;
+        missing.is_inner_scan = true;
         missing.agg.emplace_back(
             AggOp::Min,
             by_path
@@ -1795,7 +1899,7 @@ class DistinctRowFold : public UnitlessFold {
         }
         for (const FoldEvent& ev : batch.events) {
             const Position pos{seq, row_in_unit_++};
-            if (leaves_out(ev.phase, keep_metadata_)) continue;
+            if (leaves_out(ev, keep_metadata_)) continue;
             scratch_.clear();
             append_key(ev);
             auto [it, inserted] = index_.try_emplace(scratch_, entries_.size());
@@ -1913,24 +2017,19 @@ class DistinctRowFold : public UnitlessFold {
                     append_id(scratch_, ev.hhash_id);
                     break;
                 case Kind::Pid:
-                    append_word(scratch_, '\1', ev.pid);
+                    append_number(ev, duql::BuiltinField::Pid);
                     break;
                 case Kind::Tid:
-                    append_word(scratch_, '\1', ev.tid);
+                    append_number(ev, duql::BuiltinField::Tid);
                     break;
                 case Kind::Ts:
-                    append_word(scratch_, '\1', scaled(ev.ts));
+                    append_number(ev, duql::BuiltinField::Ts, time_scale_);
                     break;
                 case Kind::Dur:
-                    if (!ev.has_dur) {
-                        scratch_.push_back('\0');
-                        break;
-                    }
-                    append_word(scratch_, '\1', scaled(ev.dur));
+                    append_number(ev, duql::BuiltinField::Dur, time_scale_);
                     break;
                 case Kind::Ph:
-                    append_word(scratch_, '\1',
-                                static_cast<std::uint64_t>(ev.phase));
+                    append_number(ev, duql::BuiltinField::Ph);
                     break;
                 case Kind::Arg:
                 case Kind::Refused: {
@@ -1963,10 +2062,17 @@ class DistinctRowFold : public UnitlessFold {
         }
     }
 
-    std::uint64_t scaled(std::uint64_t v) const {
-        if (time_scale_ == 1.0) return v;
-        return static_cast<std::uint64_t>(static_cast<double>(v) * time_scale_ +
-                                          0.5);
+    void append_number(const FoldEvent& ev, duql::BuiltinField field,
+                       double scale = 1.0) {
+        const dstd::Optional<std::uint64_t> v = builtin_number(ev, field);
+        if (!v) {
+            scratch_.push_back('\0');
+            return;
+        }
+        append_word(scratch_, '\1',
+                    scale == 1.0 ? *v
+                                 : static_cast<std::uint64_t>(
+                                       static_cast<double>(*v) * scale + 0.5));
     }
 
     const dftracer::utils::dstd::StringIntern* intern_;
@@ -2481,19 +2587,19 @@ class BranchDriverFold : public UnitlessFold {
    public:
     // `gate_metadata`: the scan carries metadata records only for the
     // branches that read them, so the others must not see them.
-    // `args_fallback`: of the schema of the scan.
+    // `rules`: how the filters of the scan read a field.
     BranchDriverFold(dstd::SharedPtr<dstd::Vector<const BranchHooks*>> branches,
-                     bool gate_metadata, bool args_fallback)
+                     bool gate_metadata, duql::FieldRules rules)
         : branches_(std::move(branches)),
           gate_metadata_(gate_metadata),
-          args_fallback_(args_fallback) {}
+          rules_(rules) {}
 
     bool accepts(const ScanShape&) const override { return true; }
     bool wants_raw() const override { return true; }
 
     dstd::UniquePtr<Fold> slice() const override {
         auto s = dstd::make_unique<BranchDriverFold>(branches_, gate_metadata_,
-                                                     args_fallback_);
+                                                     rules_);
         s->consumers_.reserve(branches_->size());
         s->unit_consumers_.reserve(branches_->size());
         for (const auto* br : *branches_) {
@@ -2514,17 +2620,18 @@ class BranchDriverFold : public UnitlessFold {
             if (!parsed) continue;
             json::Value& event = *parsed;
             if (event.type() != json::Value::Type::Object) continue;
-            const bool metadata =
+            const bool no_event =
                 gate_metadata_ &&
-                trace::event_phase(event) == trace::RecordPhase::Metadata;
+                trace::leaves_out(trace::record_kind(event), false);
             // A line with a syntax error in a part that is read is dropped.
             if (json::detail::ValueAccess::broken(event)) continue;
             for (std::size_t i = 0; i < branches_->size(); ++i) {
                 const BranchHooks* br = (*branches_)[i];
-                if (metadata && !br->wants_metadata) continue;
+                duql::FieldRules rules = rules_;
+                rules.args_fallback |= br->matches_alone;
+                if (no_event && !br->wants_metadata) continue;
                 if (br->predicate &&
-                    !query_matches(event, *br->predicate,
-                                   br->matches_alone || args_fallback_)) {
+                    !query_matches(event, *br->predicate, rules)) {
                     if (json::detail::ValueAccess::broken(event)) break;
                     continue;
                 }
@@ -2560,7 +2667,7 @@ class BranchDriverFold : public UnitlessFold {
     dstd::Optional<dstd::Error> failure_;
     dstd::SharedPtr<dstd::Vector<const BranchHooks*>> branches_;
     bool gate_metadata_;
-    bool args_fallback_;
+    duql::FieldRules rules_;
     dstd::Vector<BranchConsumer> consumers_;
     dstd::Vector<BranchUnitConsumer> unit_consumers_;
     json::Document doc_;
@@ -2829,7 +2936,7 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
                 branch_filters.push_back(&*predicate);
         }
         raw_fold = dstd::make_unique<BranchDriverFold>(
-            std::move(branches), gate_metadata, avdef.args_fallback);
+            std::move(branches), gate_metadata, avdef.field_rules(nullptr));
     }
 
     // Externally-built folds (plugins), constructed with the shared intern so

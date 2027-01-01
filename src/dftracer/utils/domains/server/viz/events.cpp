@@ -119,12 +119,10 @@ coro::CoroTask<HttpResponse> handle_viz_events(const HttpRequest& req,
         const double least = fields.by_path ? min_dur : std::floor(min_dur);
         if (s != nullptr && s->long_threshold_us > 0 &&
             least >= s->long_threshold_us) {
-            const auto [has_pid, has_tid, want_pid, want_tid] =
-                pid_tid_filter(params);
+            const PidTidFilter wanted(params);
             dstd::Vector<const VizSummary::AppSpan*> hits;
             for (const auto& ev : s->long_events) {
-                if (has_pid && ev.pid != want_pid) continue;
-                if (has_tid && ev.tid != want_tid) continue;
+                if (!wanted.takes(ev.pid, ev.tid)) continue;
                 if (!long_event_in(ev, begin, end, least)) continue;
                 hits.push_back(&ev);
             }
@@ -157,9 +155,9 @@ coro::CoroTask<HttpResponse> handle_viz_events(const HttpRequest& req,
     auto mapped = co_await v.map_batches<EvAcc>(
         [&fields](EvAcc& a, dstd::Span<const dstd::StringView> events) {
             a.events.reserve(a.events.size() + events.size());
-            fields.for_each_event(events, [&a](dstd::StringView ev) {
-                a.events.emplace_back(ev);
-            });
+            fields.for_each_event(
+                events, HashUse::Read,
+                [&a](const ReadEvent& ev) { a.events.emplace_back(ev.text); });
         },
         [](EvAcc&& x, EvAcc&& y) {
             x.events.reserve(x.events.size() + y.events.size());
@@ -253,13 +251,18 @@ coro::CoroTask<HttpResponse> handle_viz_untimed(const HttpRequest& req,
     if (fields.by_path && fields.time.empty())
         co_return HttpResponse::ok(
             R"({"events":[],"count":0,"offset":0,"limit":0})");
-    dstd::String text = fields.by_path ? dstd::fmt<"{} is missing">(fields.time)
-                                       : dstd::String("ts == 0");
-    if (const auto user = params.get("duql"); !user.empty()) {
-        if (auto refused = refuse_duql(user, req.path))
-            co_return std::move(*refused);
-        text = dstd::fmt<"({}) and ({})">(text, user);
-    }
+    auto row_query =
+        duql::try_parse(fields.by_path ? dstd::fmt<"{} is missing">(fields.time)
+                                       : dstd::String("ts == 0"));
+    const auto user = params.get("duql");
+    if (auto refused = refuse_duql(user, req.path))
+        co_return std::move(*refused);
+    if (const auto more = duql::try_parse(user); row_query && more)
+        row_query = duql::conjoin(*row_query, *more);
+    if (!row_query)
+        co_return HttpResponse::from_error(
+            dstd::Error{duql::DuqlErrc::Parse,
+                        "the time field of the schema is no duql field"});
 
     // Every match, sorted once, is cached as "<count>\n" plus one row object
     // per line while that text fits UNTIMED_TEXT_BYTES, and a page slices
@@ -279,7 +282,7 @@ coro::CoroTask<HttpResponse> handle_viz_untimed(const HttpRequest& req,
         return json_string(b);
     };
     const dstd::String all_key =
-        dstd::fmt<"untimed\n{}\n{}">(params.get("file"), text);
+        dstd::fmt<"untimed\n{}\n{}">(params.get("file"), row_query->source());
     const dstd::String page_key =
         dstd::fmt<"{}\n{}\n{}">(all_key, offset, limit);
     // One store read for both keys: a miss on the whole text leaves the page
@@ -334,10 +337,6 @@ coro::CoroTask<HttpResponse> handle_viz_untimed(const HttpRequest& req,
                 order.push_back(columns[c]);
                 descending.push_back(names[c] == "dur");
             }
-    auto row_query = duql::Query::from_string(text);
-    if (!row_query)
-        co_return HttpResponse::from_error(
-            dstd::Error{duql::DuqlErrc::Parse, row_query.error().format()});
     dataframe::LazyFrame sorted =
         views::View::from_files(
             to_view_files(collect_candidate_files(index, params)))

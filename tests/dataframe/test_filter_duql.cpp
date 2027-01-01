@@ -405,8 +405,9 @@ dstd::Vector<bool> kept_by_duql(dstd::StringView text) {
         simdjson::dom::parser parser;
         auto doc = parser.parse(line, std::strlen(line));
         REQUIRE_FALSE(doc.error());
-        kept.push_back(duql::evaluate(
-            **parsed, json::JsonValue(doc.value_unsafe()), false));
+        kept.push_back(duql::evaluate(**parsed,
+                                      json::JsonValue(doc.value_unsafe()),
+                                      {.args_fallback = false}));
     }
     return kept;
 }

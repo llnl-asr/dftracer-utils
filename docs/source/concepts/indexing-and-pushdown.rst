@@ -160,7 +160,7 @@ file:
 - ``zonemap``, ``bloom``, ``counts``, ``postings``: the pruning extensions,
   chosen with ``IndexerOptions::extensions``.
 - ``dft.stats``: chunk and file statistics, built with the pruning extensions.
-- ``dft.metadata``: per chunk, the number of metadata records and of context
+- ``dft.metadata``: per chunk, the number of metadata records, those with no ``ph`` included, and of context
   records, which name threads and processes.
 - ``core.rowset``: the rows of each row set of the record schema's source that
   the build evaluates, one native frame per row set. For dftracer these are
@@ -264,9 +264,10 @@ recorded time bounds lie wholly outside it.
 The query and time evidence describe data events only.
 So metadata (``ph=4``) records take their own path through ``dft.metadata``.
 It counts each chunk's metadata records and its context records (thread and process names, ``PR``, ``CM``).
+A record with no ``ph`` counts as one that keeps no names or fields, so its chunk is always read.
 
 - A default View reads its source's ``data``, which for dftracer traces leaves the metadata records out.
-- A scan of every record (``View::all()``) also reads every chunk that holds a metadata record.
+- A scan of every record (``View::all()``) also reads every chunk that holds such a record.
 - A ``phase("metadata")`` query judges metadata by the record names and fields ``dft.metadata`` keeps per chunk.
   So does a raw-line query, which matches metadata lines as well as events.
 - ``name == "rename"`` reads no chunk for its FH records, since no metadata record has that name.

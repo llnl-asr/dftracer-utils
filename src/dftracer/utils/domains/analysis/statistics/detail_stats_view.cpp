@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/domains/analysis/statistics/detail_stats_view.h>
 #include <dftracer/utils/dstd/hash_map.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/string_arena.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/builtin_field.h>
 #include <dftracer/utils/duql/query.h>
 #include <dftracer/utils/json/dom_form.h>
 #include <dftracer/utils/json/json.h>
@@ -15,6 +18,7 @@
 
 #include <charconv>
 
+using dftracer::utils::duql::BuiltinField;
 using dftracer::utils::json::JsonValue;
 using dftracer::utils::trace::DFTracerEvent;
 using dftracer::utils::trace::LooseAxis;
@@ -39,16 +43,54 @@ static void append_id(dstd::String& key, Int v) {
     if (ec == std::errc()) key.append(buf, ptr - buf);
 }
 
-// An absent or loose pid or tid has no value, as the fold makes it null.
-static void append_axis(dstd::String& key, const DFTracerEvent& ev,
-                        LooseAxis axis, std::uint32_t member, std::uint64_t v) {
-    if ((ev.members & member) != 0 && !is_loose(ev.loose, axis))
-        append_id(key, v);
+// The built-in fields of a record as the columns of a view hold them.
+struct EventFields {
+    dstd::Optional<std::uint64_t> pid;
+    dstd::Optional<std::uint64_t> tid;
+    dstd::StringView fhash;
+    dstd::StringView hhash;
+};
+
+// Reads the fields of `root` that `ev` lacks or holds in another type.
+static EventFields read_fields(DFTracerEvent& ev, simdjson::dom::object root,
+                               dstd::StringView line,
+                               dstd::StringArena& strings) {
+    const auto read = [&](BuiltinField field) {
+        return duql::read_builtin(field, root, strings, line);
+    };
+    const auto number = [&](BuiltinField field, std::uint32_t member,
+                            LooseAxis axis, std::uint64_t v) {
+        if ((ev.members & member) != 0 && !is_loose(ev.loose, axis))
+            return dstd::Optional<std::uint64_t>(v);
+        const auto value = read(field);
+        return value.kind == duql::BuiltinValue::Kind::Whole
+                   ? dstd::Optional<std::uint64_t>(value.number)
+                   : dstd::nullopt;
+    };
+    EventFields out;
+    out.pid = number(BuiltinField::Pid, trace::detail::TopPid, LooseAxis::Pid,
+                     ev.pid);
+    out.tid = number(BuiltinField::Tid, trace::detail::TopTid, LooseAxis::Tid,
+                     ev.tid);
+    const auto dur = number(BuiltinField::Dur, trace::detail::TopDur,
+                            LooseAxis::Dur, ev.dur);
+    ev.has_dur = dur.has_value();
+    ev.dur = dur.value_or(0);
+    if (ev.name.empty()) ev.name = read(BuiltinField::Name).text;
+    if (ev.cat.empty()) ev.cat = read(BuiltinField::Cat).text;
+    out.fhash = read(BuiltinField::Fhash).text;
+    out.hhash = read(BuiltinField::Hhash).text;
+    return out;
+}
+
+static void append_axis(dstd::String& key, dstd::Optional<std::uint64_t> v) {
+    if (v) append_id(key, *v);
 }
 
 static void build_group_key(dstd::String& key,
                             dstd::Span<const dstd::String> group_by,
-                            const DFTracerEvent& ev) {
+                            const DFTracerEvent& ev,
+                            const EventFields& fields) {
     key.clear();
     for (std::size_t i = 0; i < group_by.size(); ++i) {
         if (i > 0) key.push_back('|');
@@ -58,20 +100,23 @@ static void build_group_key(dstd::String& key,
         } else if (dim == "cat") {
             key += ev.cat;
         } else if (dim == "pid") {
-            append_axis(key, ev, LooseAxis::Pid, trace::detail::TopPid, ev.pid);
+            append_axis(key, fields.pid);
         } else if (dim == "tid") {
-            append_axis(key, ev, LooseAxis::Tid, trace::detail::TopTid, ev.tid);
+            append_axis(key, fields.tid);
         } else if (dim == "pid_tid") {
-            append_axis(key, ev, LooseAxis::Pid, trace::detail::TopPid, ev.pid);
+            append_axis(key, fields.pid);
             key.push_back(':');
-            append_axis(key, ev, LooseAxis::Tid, trace::detail::TopTid, ev.tid);
-        } else if (dim == "fhash" || dim == "hhash") {
-            if (ev.args.exists()) key += ev.args[dim].get<dstd::StringView>();
+            append_axis(key, fields.tid);
+        } else if (dim == "fhash") {
+            key += fields.fhash;
+        } else if (dim == "hhash") {
+            key += fields.hhash;
         }
     }
 }
 
 static void update_event(DetailedStatistics& acc, const DFTracerEvent& ev,
+                         const EventFields& fields,
                          const dstd::Vector<dstd::String>* group_by,
                          const dstd::HashSet<dstd::StringView>& name_filter,
                          const dstd::HashSet<dstd::StringView>& cat_filter,
@@ -90,7 +135,7 @@ static void update_event(DetailedStatistics& acc, const DFTracerEvent& ev,
     const bool has_grouping = group_by && !group_by->empty();
     const dstd::String* io_key_ptr;
     if (has_grouping) {
-        build_group_key(group_key_buf, *group_by, ev);
+        build_group_key(group_key_buf, *group_by, ev, fields);
         auto& grouped = acc.grouped_duration[group_key_buf];
         if (ev.has_dur) grouped.update(dur);
         acc.group_key_category.try_emplace(group_key_buf, ev.cat);
@@ -134,9 +179,11 @@ coro::CoroTask<dstd::Result<DetailedStatistics>> DetailStatsView::collect(
                     DetailedStatistics& acc,
                     dstd::Span<const dstd::StringView> lines) {
         dftracer::utils::json::RecordParser parser;
+        dstd::StringArena strings;
         dstd::String group_key_buf;
         group_key_buf.reserve(128);
         for (dstd::StringView line : lines) {
+            strings.clear();
             auto result = parser.parse(line.data(), line.size());
             if (result.error()) result = json::parse_refused(parser, line);
             if (result.error()) continue;
@@ -144,8 +191,15 @@ coro::CoroTask<dstd::Result<DetailedStatistics>> DetailStatsView::collect(
             if (!root.is_object()) continue;
             JsonValue json(root);
             DFTracerEvent ev;
-            if (!DFTracerEvent::parse(json, ev)) continue;
-            update_event(acc, ev, group_by, name_filter, cat_filter,
+            const auto members = root.get_object().value_unsafe();
+            if (!DFTracerEvent::parse(json, ev)) {
+                const auto ph = duql::read_builtin(BuiltinField::Ph, members,
+                                                   strings, line);
+                if (ph.kind == duql::BuiltinValue::Kind::Null) continue;
+                ev.phase = static_cast<trace::RecordPhase>(ph.number);
+            }
+            const EventFields fields = read_fields(ev, members, line, strings);
+            update_event(acc, ev, fields, group_by, name_filter, cat_filter,
                          group_key_buf);
         }
     };

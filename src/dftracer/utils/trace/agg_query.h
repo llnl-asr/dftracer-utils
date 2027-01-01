@@ -14,6 +14,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/builtin_field.h>
 #include <dftracer/utils/duql/query.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/agg_partial.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_config.h>
@@ -59,6 +60,7 @@ struct AggKeep {
     bool pid_files = true;
     bool pid_spans = true;
     bool offset = true;  ///< the offset stat and its quantile store
+    bool times = true;   ///< the first and the last start and the last end
 };
 
 struct AggQuery {
@@ -90,8 +92,10 @@ struct AggQuery {
     /// windows start at multiples of it from config.reference_timestamp.
     std::uint64_t window_us = 0;
 
-    /// Empty keeps all. Categories compare lower-cased.
+    /// Empty keeps all. Categories compare lower-cased unless
+    /// `exact_categories` is set.
     dstd::Vector<dstd::String> categories;
+    bool exact_categories = false;
     dstd::Vector<dstd::String> names;
     dstd::Vector<std::uint64_t> pids;
     /// The hhash texts to keep. Empty keeps all.
@@ -144,26 +148,51 @@ struct AggQuery {
     /// index is read whole. Not served for a plan whose records the dftracer
     /// line parser does not read (a path-decoded schema).
     bool from_trace = false;
+
+    /// The duql::field_bit() of each built-in field the rows are for, whose
+    /// values that do not fit it are counted for one warning.
+    std::uint16_t reads_builtins = duql::VALUE_FIELDS;
+
+    /// False when another scan of the same run gives that warning.
+    bool warns = true;
 };
 
 /// What a row holds, when the query splits them (AggQuery::by_kind).
 using AggKind = trace::index::schemas::dft::agg::PartialKind;
 
+/// What the events of a row have no value of, as bits of AggKey::nulls.
+enum class AggNull : std::uint8_t {
+    Pid = 1,
+    Tid = 2,
+    Window = 4,  ///< no start
+    Phase = 8,   ///< a phase that is not known
+};
+
 struct AggKey {
-    std::uint32_t cat = 0xFFFFFFFFu;    ///< id in AggQueryResult::text
-    std::uint32_t name = 0xFFFFFFFFu;   ///< id in AggQueryResult::text
+    std::uint32_t cat = 0xFFFFFFFFu;    ///< id in AggQueryResult::text, none
+                                        ///< for events without one
+    std::uint32_t name = 0xFFFFFFFFu;   ///< as `cat`
     std::uint32_t extra = 0xFFFFFFFFu;  ///< id of the extra values joined by
                                         ///< 0x1F, none when all are absent,
                                         ///< by_extra only
     std::uint32_t host = 0xFFFFFFFFu;   ///< id of the hhash text, by_host only
-    /// id of the text of a file hash that is not 16 hex digits, by_file only;
-    /// such a hash keeps its text, the others are rendered from `file`.
+    /// id of the text of a file hash that is not 16 hex digits or is zero,
+    /// by_file only; the others are rendered from `file`.
     std::uint32_t file_text = 0xFFFFFFFFu;
     AggKind kind = AggKind::Event;  ///< Event unless by_kind
+    std::uint8_t nulls = 0;         ///< bits of AggNull
     std::uint64_t pid = 0;          ///< 0 unless by_pid
     std::uint64_t tid = 0;          ///< 0 unless by_tid
     std::uint64_t file = 0;         ///< file hash, 0 unless by_file or no file
     std::uint64_t window = 0;       ///< window start, 0 without windows
+
+    bool is_null(AggNull what) const {
+        return (nulls & static_cast<std::uint8_t>(what)) != 0;
+    }
+    void set_null(AggNull what) {
+        nulls =
+            static_cast<std::uint8_t>(nulls | static_cast<std::uint8_t>(what));
+    }
 
     bool operator==(const AggKey&) const = default;
 };
@@ -174,7 +203,8 @@ struct AggKeyHash {
         using dftracer::utils::dstd::hash::splitmix64;
         std::uint64_t h = splitmix64(k.window ^ k.extra);
         h = splitmix64(h ^ k.file ^ (std::uint64_t{k.file_text} << 1));
-        h = splitmix64(h ^ (std::uint64_t{k.host} << 2 |
+        h = splitmix64(h ^ (std::uint64_t{k.nulls} << 40 |
+                            std::uint64_t{k.host} << 2 |
                             static_cast<std::uint64_t>(k.kind)));
         h = splitmix64(h ^ k.tid);
         h = splitmix64(h ^ k.pid);
@@ -185,7 +215,8 @@ struct AggKeyHash {
 
 struct AggQueryStats {
     std::size_t files = 0;
-    /// Files that had no usable partials and were read whole.
+    /// Files that had no usable partials, or whose index does not hold the
+    /// built-in fields as a scan reads them, and were read whole.
     std::size_t files_without_partials = 0;
     std::size_t partials_read = 0;
     /// Added whole.

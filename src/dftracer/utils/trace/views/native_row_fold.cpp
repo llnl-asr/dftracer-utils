@@ -16,6 +16,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -439,46 +440,76 @@ dataframe::Series list_column(EventRows evs,
     return list;
 }
 
-dataframe::Series u64_column(EventRows evs, std::uint64_t FoldEvent::* field,
-                             double scale = 1.0) {
-    dstd::Vector<std::uint64_t> vals;
-    vals.reserve(evs.size());
-    if (scale == 1.0)
-        for (const auto& ev : evs) vals.push_back(ev.*field);
-    else
-        for (const auto& ev : evs)
-            vals.push_back(static_cast<std::uint64_t>(
-                static_cast<double>(ev.*field) * scale + 0.5));
-    if (vals.empty())
-        return dataframe::Series::flat(dataframe::TypeId::Uint64, nullptr, 0);
-    const void* p = vals.data();
-    return dataframe::Series::from_borrowed(dataframe::TypeId::Uint64, p,
-                                            vals.size(), std::move(vals));
-}
-
-// The duration of each event, scaled: null where the record carried no
-// numeric dur, as number_typed("dur") reports it.
-dataframe::Series dur_column(EventRows evs, double time_scale) {
-    dstd::Vector<std::uint64_t> vals;
+// A column of the number `read` gives for each event, null where it gives none.
+template <class T, class Read>
+dataframe::Series nullable_column(EventRows evs, dataframe::TypeId type,
+                                  Read read) {
+    dstd::Vector<T> vals;
     dstd::Vector<std::uint8_t> present;
     vals.reserve(evs.size());
     present.reserve(evs.size());
-    const auto scaled = [time_scale](std::uint64_t dur) {
-        return time_scale == 1.0
-                   ? dur
-                   : static_cast<std::uint64_t>(
-                         static_cast<double>(dur) * time_scale + 0.5);
-    };
     for (const auto& ev : evs) {
-        vals.push_back(ev.has_dur ? scaled(ev.dur) : 0);
-        present.push_back(ev.has_dur);
+        const dstd::Optional<T> num = read(ev);
+        vals.push_back(num.value_or(T{}));
+        present.push_back(num.has_value());
     }
+    auto vbits = validity_of(present);
+    return dataframe::Series::flat(type, vals.data(),
+                                   static_cast<std::int64_t>(evs.size()),
+                                   vbits.empty() ? nullptr : vbits.data());
+}
+
+// A number field of each event, scaled: null where its record has no whole
+// number for it.
+dataframe::Series number_column(EventRows evs, duql::BuiltinField field,
+                                double scale = 1.0) {
+    dstd::RawBuffer<std::uint64_t> vals(evs.size());
+    dstd::Vector<std::uint8_t> present;  // empty until the first null
+    // `known` is a constant, so the loop holds no choice of field.
+    const auto fill = [&](auto known) {
+        std::size_t row = 0;
+        for (const auto& ev : evs) {
+            const dstd::Optional<std::uint64_t> v = builtin_number(ev, known);
+            vals[row] = v.value_or(0);
+            if (!v) [[unlikely]] {
+                if (present.empty()) present.assign(vals.size(), 1);
+                present[row] = 0;
+            }
+            ++row;
+        }
+    };
+    using duql::BuiltinField;
+    switch (field) {
+        case BuiltinField::Pid:
+            fill(std::integral_constant<BuiltinField, BuiltinField::Pid>{});
+            break;
+        case BuiltinField::Tid:
+            fill(std::integral_constant<BuiltinField, BuiltinField::Tid>{});
+            break;
+        case BuiltinField::Ts:
+            fill(std::integral_constant<BuiltinField, BuiltinField::Ts>{});
+            break;
+        case BuiltinField::Dur:
+            fill(std::integral_constant<BuiltinField, BuiltinField::Dur>{});
+            break;
+        default:
+            fill(field);
+            break;
+    }
+    if (scale != 1.0)
+        for (std::uint64_t& n : vals)
+            n = static_cast<std::uint64_t>(static_cast<double>(n) * scale +
+                                           0.5);
     if (vals.empty())
         return dataframe::Series::flat(dataframe::TypeId::Uint64, nullptr, 0);
-    auto vbits = validity_of(present);
+    const std::size_t rows = vals.size();
     const void* p = vals.data();
+    if (present.empty())
+        return dataframe::Series::from_borrowed(dataframe::TypeId::Uint64, p,
+                                                rows, std::move(vals));
+    auto vbits = validity_of(present);
     return dataframe::Series::from_borrowed(
-        dataframe::TypeId::Uint64, p, vals.size(), std::move(vals),
+        dataframe::TypeId::Uint64, p, rows, std::move(vals),
         vbits.empty() ? nullptr : vbits.data());
 }
 
@@ -961,19 +992,23 @@ void append_all_arg_columns(EventRows evs,
 dataframe::Series top_column(EventRows evs, dstd::StringView name,
                              const dftracer::utils::dstd::StringIntern& intern,
                              double time_scale) {
-    if (name == "name") return str_id_column(evs, &FoldEvent::name_id, intern);
-    if (name == "cat") return str_id_column(evs, &FoldEvent::cat_id, intern);
-    if (name == "pid") return u64_column(evs, &FoldEvent::pid);
-    if (name == "tid") return u64_column(evs, &FoldEvent::tid);
-    if (name == "ts") return u64_column(evs, &FoldEvent::ts, time_scale);
-    if (name == "dur") return dur_column(evs, time_scale);
-    // ph
-    dstd::Vector<std::int64_t> vals;
-    vals.reserve(evs.size());
-    for (const auto& ev : evs)
-        vals.push_back(static_cast<std::int64_t>(ev.phase));
-    return dataframe::Series::flat(dataframe::TypeId::Int64, vals.data(),
-                                   static_cast<std::int64_t>(vals.size()));
+    using duql::BuiltinField;
+    const BuiltinField field = duql::builtin_field(name);
+    if (field == BuiltinField::Name)
+        return str_id_column(evs, &FoldEvent::name_id, intern);
+    if (field == BuiltinField::Cat)
+        return str_id_column(evs, &FoldEvent::cat_id, intern);
+    if (field != BuiltinField::Ph) {
+        const bool is_time =
+            field == BuiltinField::Ts || field == BuiltinField::Dur;
+        return number_column(evs, field, is_time ? time_scale : 1.0);
+    }
+    return nullable_column<std::int64_t>(
+        evs, dataframe::TypeId::Int64,
+        [](const FoldEvent& ev) -> dstd::Optional<std::int64_t> {
+            if (ev.phase == RecordPhase::Unknown) return dstd::nullopt;
+            return static_cast<std::int64_t>(ev.phase);
+        });
 }
 
 dataframe::Series hash_column(
@@ -1070,25 +1105,6 @@ dataframe::Series group_key_str_column(
     return text_view_column(data, ends, present, json);
 }
 
-// A column of the number `read` gives for each event, null where it gives none.
-template <class T, class Read>
-dataframe::Series nullable_column(EventRows evs, dataframe::TypeId type,
-                                  Read read) {
-    dstd::Vector<T> vals;
-    dstd::Vector<std::uint8_t> present;
-    vals.reserve(evs.size());
-    present.reserve(evs.size());
-    for (const auto& ev : evs) {
-        const dstd::Optional<T> num = read(ev);
-        vals.push_back(num.value_or(T{}));
-        present.push_back(num.has_value());
-    }
-    auto vbits = validity_of(present);
-    return dataframe::Series::flat(type, vals.data(),
-                                   static_cast<std::int64_t>(evs.size()),
-                                   vbits.empty() ? nullptr : vbits.data());
-}
-
 dataframe::Series list_mark_column(
     EventRows evs, const dftracer::utils::dstd::StringIntern& intern,
     dstd::StringView at) {
@@ -1170,8 +1186,8 @@ dataframe::Series derived_agg_column(
                 PodSource src(ev, intern);
                 if (auto s = derived_size_t(src))
                     num = static_cast<std::uint64_t>(*s);
-            } else if (ev.has_dur) {
-                num = ev.ts + ev.dur;
+            } else if (ev.has_dur && !has_mark(ev, FieldMark::NullTs)) {
+                num = dstd::bits::add_sat(ev.ts, ev.dur);
             }
             return num;
         });
@@ -1185,12 +1201,17 @@ bool is_path_token(dstd::StringView sel) {
            is_derived_agg_field(sel, f);
 }
 
+// Whether `ev` starts in the window; one with no time never does.
+bool starts_in(const FoldEvent& ev, const WindowSel& w) {
+    return ev.ts >= w.lo && ev.ts < w.hi && !has_mark(ev, FieldMark::NullTs);
+}
+
 dataframe::Series window_mask_column(EventRows evs, const WindowSel& w) {
     const std::int64_t n = static_cast<std::int64_t>(evs.size());
     dstd::Vector<std::int64_t> ones(evs.size(), 1);
     dstd::Vector<std::uint8_t> present;
     present.reserve(evs.size());
-    for (const auto& ev : evs) present.push_back(ev.ts >= w.lo && ev.ts < w.hi);
+    for (const auto& ev : evs) present.push_back(starts_in(ev, w));
     auto vbits = validity_of(present);
     return dataframe::Series::flat_i64(ones.data(), n,
                                        vbits.empty() ? nullptr : vbits.data());
@@ -1205,15 +1226,16 @@ dataframe::Series clip_column(EventRows evs, const WindowSel& w) {
     present.reserve(evs.size());
     for (const auto& ev : evs) {
         const std::uint64_t s = std::max(ev.ts, w.lo);
+        const bool has_ts = !has_mark(ev, FieldMark::NullTs);
         if (is_ts) {
             vals.push_back(s);
-            present.push_back(true);
+            present.push_back(has_ts);
             continue;
         }
         const std::uint64_t e =
             std::min(dstd::bits::add_sat(ev.ts, ev.dur), w.hi);
         vals.push_back(ev.has_dur && e > s ? e - s : 0);
-        present.push_back(ev.has_dur);
+        present.push_back(ev.has_dur && has_ts);
     }
     auto vbits = validity_of(present);
     return dataframe::Series::flat(dataframe::TypeId::Uint64, vals.data(), n,
@@ -1537,11 +1559,9 @@ dstd::String canonical_row_column_name(dstd::StringView sel, bool by_path) {
     if (is_derived_agg_field(sel, deriv_name)) return dstd::String(deriv_name);
     if (is_top_level(sel)) return dstd::String(sel);
     if (is_iocat_field(sel)) return dstd::String(sel);
-    if (is_accpat_field(sel)) return dstd::String(sel);
-    const dstd::StringView key = common::strip_args_prefix(sel);
-    if (is_hash_field(key)) return dstd::String(key);
+    if (is_accpat_field(sel) || is_hash_field(sel)) return dstd::String(sel);
     dstd::String name(dftracer::utils::common::ARGS_PREFIX);
-    name.append(key);
+    name.append(common::strip_args_prefix(sel));
     return name;
 }
 
@@ -1571,9 +1591,8 @@ dataframe::TypeId row_column_type(dstd::StringView sel, bool by_path) {
         return dataframe::TypeId::Uint64;  // pid, tid, ts, dur
     }
     if (is_iocat_field(sel)) return dataframe::TypeId::Int64;
-    if (is_accpat_field(sel)) return dataframe::TypeId::String;
-    const dstd::StringView key = common::strip_args_prefix(sel);
-    if (is_hash_field(key)) return dataframe::TypeId::String;
+    if (is_accpat_field(sel) || is_hash_field(sel))
+        return dataframe::TypeId::String;
     return dataframe::TypeId::Unknown;  // a flattened arg: type is
                                         // data-dependent
 }
@@ -1652,9 +1671,8 @@ dataframe::Series select_column(
         return iocat_column(evs, intern);
     } else if (is_accpat_field(sel)) {
         return accpat_column(evs);
-    } else if (const dstd::StringView key = common::strip_args_prefix(sel);
-               is_hash_field(key)) {
-        return hash_column(evs, key, intern);
+    } else if (is_hash_field(sel)) {
+        return hash_column(evs, sel, intern);
     } else {
         auto& mut = const_cast<dftracer::utils::dstd::StringIntern&>(intern);
         const dstd::String full = flat_key(sel);
@@ -1688,9 +1706,7 @@ RowKeySource row_key_source(dstd::StringView sel, bool by_path) {
         is_derived_agg_field(sel, f) || is_iocat_field(sel) ||
         is_accpat_field(sel))
         return out;
-    const dstd::StringView key = common::strip_args_prefix(sel);
-    const dstd::StringView field = is_top_level(sel) ? sel : key;
-    if (is_top_level(sel) || is_hash_field(key)) {
+    if (is_top_level(sel) || is_hash_field(sel)) {
         struct Named {
             dstd::StringView name;
             Kind kind;
@@ -1701,7 +1717,7 @@ RowKeySource row_key_source(dstd::StringView sel, bool by_path) {
             {"ts", Kind::Ts},       {"dur", Kind::Dur}};
         out.kind = Kind::Ph;
         for (const Named& n : NAMED)
-            if (field == n.name) out.kind = n.kind;
+            if (sel == n.name) out.kind = n.kind;
         return out;
     }
     out.kind = Kind::Arg;
@@ -1795,7 +1811,7 @@ build_dyn_numeric_columns(EventRows evs,
     // finalize sorts the name union), but keeps a deterministic layout.
     dstd::Set<dstd::String> names;
     for (const FoldEvent& ev : evs) {
-        if (win && !(ev.ts >= win->lo && ev.ts < win->hi)) continue;
+        if (win && !starts_in(ev, *win)) continue;
         PodSource src(ev, intern);
         if (derived_size_t(src)) names.insert("size");
         src.for_each_numeric_arg([&](dstd::StringView key, double) {

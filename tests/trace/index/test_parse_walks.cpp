@@ -52,7 +52,7 @@ constexpr int HEAD_RECORDS = 1000;
 
 int shape_of(int i) { return i < HEAD_RECORDS ? i % 3 : i % SHAPES; }
 
-// Shape 7 has no phase, so it is walked once and then dropped.
+// Shape 7 has no phase, so it is walked once and gives no event.
 bool has_args_object(int shape) {
     return shape == 0 || shape == 2 || shape == 3 || shape == 5 || shape == 6;
 }
@@ -148,16 +148,16 @@ struct NamespaceDigest {
     std::uint64_t digest;
 };
 constexpr NamespaceDigest RECORDED[] = {
-    {"dftu.idx.bloom", 18245594549580589007ULL},
+    {"dftu.idx.bloom", 15554154551447461030ULL},
     {"dftu.idx.core.catalog", 14392013364416175503ULL},
     {"dftu.idx.core.members", 7697722678485111383ULL},
     {"dftu.idx.core.profile", 12883975498841085017ULL},
     {"dftu.idx.core.rowset", 6585397510590508660ULL},
-    {"dftu.idx.counts", 7461335764328203269ULL},
-    {"dftu.idx.dft.metadata", 8564637570051539016ULL},
-    {"dftu.idx.dft.stats", 13276905867863997891ULL},
+    {"dftu.idx.counts", 826335856215861777ULL},
+    {"dftu.idx.dft.metadata", 16174769517305357280ULL},
+    {"dftu.idx.dft.stats", 10130974094612292580ULL},
     {"dftu.idx.postings", 12146455479429525479ULL},
-    {"dftu.idx.zonemap", 17678388836868221017ULL},
+    {"dftu.idx.zonemap", 9764616643506702757ULL},
 };
 
 // The test directory is cut out of each record, since its length varies. A
@@ -235,7 +235,8 @@ dstd::String describe(const trace::views::detail::FoldEvent& ev,
         "has_dur={} by_path={} unconverted={}\n">(
         o, text(ev.cat_id), text(ev.name_id), text(ev.fhash_id),
         text(ev.hhash_id), ev.pid, ev.tid, ev.ts, ev.dur,
-        static_cast<int>(ev.phase), ev.has_dur, ev.by_path, ev.unconverted);
+        static_cast<int>(ev.phase), ev.has_dur, ev.by_path,
+        unconverted_count(ev));
     const auto list = [&](dstd::StringView label, const auto& pairs) {
         dstd::fmt_append<"{}:">(o, label);
         for (const auto& [k, v] : pairs) {
@@ -704,8 +705,11 @@ TEST_SUITE("IndexParseWalks") {
                     trace::DFTracerEvent probe;
                     simdjson::dom::element args;
                     bool has_args = false;
-                    const bool kept = trace::DFTracerEvent::parse_scalars(
-                        root, probe, args, has_args);
+                    const bool kept =
+                        trace::DFTracerEvent::parse_scalars(root, probe, args,
+                                                            has_args) &&
+                        trace::record_kind(root.get_object().value_unsafe(),
+                                           text) != trace::RecordKind::NoPhase;
                     trace::views::detail::extract_fold_event_into(
                         old_ev, root, old_intern, needs_args, nullptr, capture,
                         &old_hints);

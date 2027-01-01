@@ -17,10 +17,7 @@
 #include <cstdint>
 #include <variant>
 
-// Source-agnostic event extraction: the aggregation fold reads through an
-// EventSource, so the derived logic (agg_field, group values) is written once
-// and a live simdjson element and the fold-fusion POD cannot diverge. The
-// concept, satisfied by DomSource here and PodSource later:
+// The aggregation fold reads an event through an EventSource:
 //   phase() -> RecordPhase
 //   number(field) -> optional<double>       top-level then args, raw
 //   append_value(out, field) / value(field) top-level then args, as text
@@ -28,204 +25,6 @@
 // number and append_value use no intermediate string, so the fold stays
 // zero-copy.
 namespace dftracer::utils::trace::views::detail {
-
-/// EventSource over a live simdjson DOM element. The six fields the fold reads
-/// hot (name/cat/pid/tid/ts/dur) plus args are captured in one object walk, so
-/// per-field reads do not rescan the object.
-class DomSource {
-   public:
-    explicit DomSource(simdjson::dom::element root) : root_(root) {
-        auto obj = root.get_object();
-        if (obj.error()) return;
-        // The first member of a name is its value.
-        const auto take = [](Cached& slot, simdjson::dom::element v) {
-            if (!slot.second) slot = {v, true};
-        };
-        bool args_seen = false;
-        for (auto kv : obj.value_unsafe()) {
-            dstd::StringView k = kv.key;
-            if (k == "name") {
-                take(name_, kv.value);
-            } else if (k == "cat") {
-                take(cat_, kv.value);
-            } else if (k == "pid") {
-                take(pid_, kv.value);
-            } else if (k == "tid") {
-                take(tid_, kv.value);
-            } else if (k == "ts") {
-                take(ts_, kv.value);
-            } else if (k == "dur") {
-                take(dur_, kv.value);
-            } else if (k == "args" && !args_seen) {
-                args_seen = true;
-                if (kv.value.is_object()) {
-                    args_ = kv.value;
-                    has_args_ = true;
-                }
-            }
-        }
-    }
-
-    RecordPhase phase() const {
-        auto p = root_["ph"];
-        return p.error() ? RecordPhase::Unknown
-                         : read_phase(json::JsonValue(p.value_unsafe()));
-    }
-
-    dstd::Optional<double> number(dstd::StringView field) const {
-        auto [e, ok] = resolve(field);
-        return ok ? as_number(e) : dstd::nullopt;
-    }
-
-    dstd::Optional<dftracer::utils::dataframe::FieldNum> number_typed(
-        dstd::StringView field) const {
-        auto [e, ok] = resolve(field);
-        return ok ? as_typed_number(e) : dstd::nullopt;
-    }
-
-    void append_value(dstd::String& out, dstd::StringView field) const {
-        auto [e, ok] = resolve(field);
-        if (ok) append_text(out, e);
-    }
-
-    void append_arg(dstd::String& out, dstd::StringView key) const {
-        if (!has_args_) return;
-        json::JsonValue av =
-            json::JsonValue(args_).at_column(common::strip_args_prefix(key));
-        if (av.exists()) append_text(out, av.element());
-    }
-
-    /// The number of arg `key`, never a root value of that name.
-    dstd::Optional<double> arg_number(dstd::StringView key) const {
-        if (!has_args_) return dstd::nullopt;
-        json::JsonValue av = json::JsonValue(args_).at_column(key);
-        return av.exists() ? as_number(av.element()) : dstd::nullopt;
-    }
-
-    dstd::String value(dstd::StringView field) const {
-        dstd::String s;
-        append_value(s, field);
-        return s;
-    }
-
-    template <class F>
-    void for_each_numeric_arg(F&& fn) const {
-        if (!has_args_) return;
-        simdjson::dom::object members;
-        if (args_.get_object().get(members)) return;
-        for (auto field : members)
-            if (auto n = as_number(field.value)) fn(field.key, *n);
-    }
-
-   private:
-    using Cached = dstd::Pair<simdjson::dom::element, bool>;
-
-    // Top-level (schema/hot) first so a bare schema name never resolves a
-    // same-named arg; then the flat arg key (dotted or not, prefix optional);
-    // then a genuinely nested non-args path.
-    Cached resolve(dstd::StringView field) const {
-        // An escaped name spells another raw key and a bare bracket a list
-        // step, so a root walk reads it and stands in for the raw top-level
-        // lookup of a one-key name.
-        const bool escaped =
-            field.find_first_of("\\[") != dstd::StringView::npos;
-        if (escaped && common::column_key_end(field) == field.size()) {
-            json::JsonValue rv = json::JsonValue(root_).at_column(field);
-            if (rv.exists()) return {rv.element(), true};
-        } else if (!escaped) {
-            if (auto t = top(field); t.second) return t;
-        }
-        if (has_args_) {
-            json::JsonValue av = json::JsonValue(args_).at_column(
-                common::strip_args_prefix(field));
-            if (av.exists()) return {av.element(), true};
-        }
-        if (escaped || is_nested_path(field)) {
-            json::JsonValue rv = json::JsonValue(root_).at_column(field);
-            if (rv.exists()) return {rv.element(), true};
-        }
-        return {{}, false};
-    }
-
-    // The captured element for a hot field, else a live lookup so an uncaptured
-    // field still resolves.
-    Cached top(dstd::StringView field) const {
-        if (field == "name") return name_;
-        if (field == "cat") return cat_;
-        if (field == "pid") return pid_;
-        if (field == "tid") return tid_;
-        if (field == "ts") return ts_;
-        if (field == "dur") return dur_;
-        auto r = root_[field];
-        return r.error() ? Cached{{}, false} : Cached{r.value_unsafe(), true};
-    }
-
-    static dstd::Optional<double> as_number(simdjson::dom::element e) {
-        double d;
-        if (e.get_double().get(d) == simdjson::SUCCESS) return d;
-        std::int64_t i;
-        if (e.get_int64().get(i) == simdjson::SUCCESS)
-            return static_cast<double>(i);
-        std::uint64_t u;
-        if (e.get_uint64().get(u) == simdjson::SUCCESS)
-            return static_cast<double>(u);
-        return dstd::nullopt;
-    }
-
-    // Integer types are tried before double so an integer field keeps its exact
-    // domain (a double would round timestamps/durations past 2^53).
-    static dstd::Optional<dftracer::utils::dataframe::FieldNum> as_typed_number(
-        simdjson::dom::element e) {
-        std::int64_t i;
-        if (e.get_int64().get(i) == simdjson::SUCCESS)
-            return dftracer::utils::dataframe::FieldNum::of(i);
-        std::uint64_t u;
-        if (e.get_uint64().get(u) == simdjson::SUCCESS)
-            return dftracer::utils::dataframe::FieldNum::of(u);
-        double d;
-        if (e.get_double().get(d) == simdjson::SUCCESS)
-            return dftracer::utils::dataframe::FieldNum::of(d);
-        return dstd::nullopt;
-    }
-
-    // Byte-for-byte the same text the group key and per-group value must agree
-    // on: string as-is, integers via to_chars, double via to_string, bool
-    // spelled out.
-    static void append_text(dstd::String& out, simdjson::dom::element e) {
-        dstd::StringView s;
-        if (e.get_string().get(s) == simdjson::SUCCESS) {
-            out.append(s);
-            return;
-        }
-        char buf[24];
-        std::int64_t i;
-        if (e.get_int64().get(i) == simdjson::SUCCESS) {
-            char* p = dstd::to_chars_i64(buf, buf + sizeof(buf), i);
-            out.append(buf, static_cast<std::size_t>(p - buf));
-            return;
-        }
-        std::uint64_t u;
-        if (e.get_uint64().get(u) == simdjson::SUCCESS) {
-            char* p = dstd::to_chars_u64(buf, buf + sizeof(buf), u);
-            out.append(buf, static_cast<std::size_t>(p - buf));
-            return;
-        }
-        double d;
-        if (e.get_double().get(d) == simdjson::SUCCESS) {
-            out.append(dstd::double_text(d));
-            return;
-        }
-        bool b;
-        if (e.get_bool().get(b) == simdjson::SUCCESS)
-            out.append(b ? "true" : "false");
-    }
-
-    simdjson::dom::element root_;
-    simdjson::dom::element args_{};
-    Cached name_{{}, false}, cat_{{}, false}, pid_{{}, false}, tid_{{}, false};
-    Cached ts_{{}, false}, dur_{{}, false};
-    bool has_args_ = false;
-};
 
 /// EventSource over an owned interned FoldEvent. Resolves interned ids through
 /// the same table the event was built with, so a field read reproduces the
@@ -241,56 +40,46 @@ class PodSource {
     RecordPhase phase() const { return ev_.phase; }
 
     dstd::Optional<double> number(dstd::StringView field) const {
-        if (ev_.by_path) return as_double(find_arg_by(field));
-        if (field == "pid") return static_cast<double>(ev_.pid);
-        if (field == "tid") return static_cast<double>(ev_.tid);
-        if (field == "ts") return static_cast<double>(ev_.ts);
-        if (field == "dur")
-            return ev_.has_dur
-                       ? dstd::Optional<double>(static_cast<double>(ev_.dur))
-                       : dstd::nullopt;
-        return as_double(is_schema_field(field) ? find_top(field)
-                                                : find_arg(field));
+        if (const auto b = builtin(field); b != duql::BuiltinField::None) {
+            const auto n = builtin_number(ev_, b);
+            return n ? dstd::Optional<double>(static_cast<double>(*n))
+                     : dstd::nullopt;
+        }
+        return as_double(find_other(field));
     }
 
     dstd::Optional<dftracer::utils::dataframe::FieldNum> number_typed(
         dstd::StringView field) const {
         using dftracer::utils::dataframe::FieldNum;
-        if (ev_.by_path) return typed_number(find_arg_by(field));
-        // Top-level POD scalars are unsigned integers.
-        if (field == "pid") return FieldNum::of(ev_.pid);
-        if (field == "tid") return FieldNum::of(ev_.tid);
-        if (field == "ts") return FieldNum::of(ev_.ts);
-        if (field == "dur")
-            return ev_.has_dur ? dstd::Optional<FieldNum>(FieldNum::of(ev_.dur))
-                               : dstd::nullopt;
-        return typed_number(is_schema_field(field) ? find_top(field)
-                                                   : find_arg(field));
+        if (const auto b = builtin(field); b != duql::BuiltinField::None) {
+            const auto n = builtin_number(ev_, b);
+            if (!n) return dstd::nullopt;
+            return b == duql::BuiltinField::Ph
+                       ? FieldNum::of(static_cast<std::int64_t>(*n))
+                       : FieldNum::of(*n);
+        }
+        return typed_number(find_other(field));
     }
 
     /// Appends the text of `field`; false when the event lacks it.
     bool append_value(dstd::String& out, dstd::StringView field) const {
-        if (ev_.by_path) return append_found(out, find_arg_by(field));
-        if (field == "cat") return append_id(out, ev_.cat_id);
-        if (field == "name") return append_id(out, ev_.name_id);
-        if (field == "pid") return append_u64(out, ev_.pid);
-        if (field == "tid") return append_u64(out, ev_.tid);
-        if (field == "ts") return append_u64(out, ev_.ts);
-        if (field == "dur") return ev_.has_dur && append_u64(out, ev_.dur);
-        // ph/id/type: the top-level value only, never a same-named arg.
-        if (is_schema_field(field)) return append_found(out, find_top(field));
-        const dstd::StringView bare = common::strip_args_prefix(field);
-        if (bare == "fhash" || bare == "hhash") return append_arg(out, bare);
-        return append_found(out, find_arg(field));
+        if (const auto b = builtin(field); b != duql::BuiltinField::None) {
+            if (const auto n = builtin_number(ev_, b))
+                return append_u64(out, *n);
+            return append_id(out, builtin_text(ev_, b));
+        }
+        return append_found(out, find_other(field));
     }
 
     /// Appends the text of arg `key`; false when the event lacks it.
     bool append_arg(dstd::String& out, dstd::StringView key) const {
         if (ev_.by_path) return append_found(out, find_arg_by(key));
+        if (append_found(out, find_arg_only(key))) return true;
+        // An event holds a hash of its args as a field of its own.
         const dstd::StringView bare = common::strip_args_prefix(key);
-        if (bare == "fhash") return append_id(out, ev_.fhash_id);
-        if (bare == "hhash") return append_id(out, ev_.hhash_id);
-        return append_found(out, find_arg_only(key));
+        if (is_loose(ev_.loose, LooseAxis::Hash)) return false;
+        return (bare == "fhash" && append_id(out, ev_.fhash_id)) ||
+               (bare == "hhash" && append_id(out, ev_.hhash_id));
     }
 
     /// The number of arg `key`, never a root value of that name.
@@ -307,16 +96,34 @@ class PodSource {
     /// Whether the event holds `field`, found the way append_value finds it.
     bool has(dstd::StringView field) const {
         constexpr auto NO_ID = dftracer::utils::dstd::StringIntern::NO_ID;
-        if (ev_.by_path) return find_arg_by(field) != nullptr;
-        if (field == "cat") return ev_.cat_id != NO_ID;
-        if (field == "name") return ev_.name_id != NO_ID;
-        if (field == "pid" || field == "tid" || field == "ts") return true;
-        if (field == "dur") return ev_.has_dur;
-        if (is_schema_field(field)) return find_top(field) != nullptr;
-        const dstd::StringView bare = common::strip_args_prefix(field);
-        if (bare == "fhash") return ev_.fhash_id != NO_ID;
-        if (bare == "hhash") return ev_.hhash_id != NO_ID;
-        return find_arg(field) != nullptr;
+        if (const auto b = builtin(field); b != duql::BuiltinField::None)
+            return builtin_number(ev_, b) || builtin_text(ev_, b) != NO_ID;
+        return find_other(field) != nullptr;
+    }
+
+    /// Whether the record names the built-in `field` that the event reads as
+    /// null, among its args or, when captured, at its root.
+    bool names_null(dstd::StringView field) const {
+        const std::uint32_t id = intern_lookup(field);
+        const auto held = [&](FoldEvent::Side side) {
+            return holds_flat_key(ev_, id, side);
+        };
+        return held(FoldEvent::Side::Root) || held(FoldEvent::Side::Args) ||
+               held(FoldEvent::Side::ArgCapture);
+    }
+
+    /// The text of a phase nobody knows, when the scan captured `ph`.
+    dstd::Optional<dstd::String> unknown_phase() const {
+        if (!has_mark(ev_, FieldMark::UnknownPhase)) return dstd::nullopt;
+        dstd::String out;
+        if (!append_found(out, find_top("ph"))) return dstd::nullopt;
+        return out;
+    }
+
+    /// The built-in field that `field` names in a dftracer event.
+    duql::BuiltinField builtin(dstd::StringView field) const {
+        return ev_.by_path ? duql::BuiltinField::None
+                           : duql::builtin_field(field);
     }
 
     /// The null, bool or empty container the event holds at `field`, found the
@@ -327,6 +134,7 @@ class PodSource {
         if (ev_.specials.empty()) return nullptr;
         if (ev_.by_path || common::has_args_prefix(field))
             return arg_special(field);
+        if (builtin(field) != duql::BuiltinField::None) return nullptr;
         const std::uint32_t id = intern_lookup(field);
         if (const auto* v = find_special(ev_, id, Side::Root))
             return is_nested(*v) ? nullptr : v;
@@ -406,6 +214,13 @@ class PodSource {
                 return static_cast<double>(*u);
         }
         return dstd::nullopt;
+    }
+
+    // The value of a field that is no built-in. `id` and `type` are the root's
+    // alone.
+    const FoldEvent::ArgValue* find_other(dstd::StringView field) const {
+        if (ev_.by_path) return find_arg_by(field);
+        return is_schema_field(field) ? find_top(field) : find_arg(field);
     }
 
     // The value of `field`: of the arg when it names one, else the root's
@@ -544,6 +359,13 @@ inline bool pod_matches(const duql::Query& q, const FoldEvent& ev,
     for (dstd::StringView f : q.fields()) {
         // Fields are column names; the event holds the flattened keys.
         const dstd::StringView key = common::flat_key_view(f, decoded);
+        if (src.builtin(key) != duql::BuiltinField::None && !src.has(key)) {
+            if (auto phase = src.unknown_phase(); phase && key == "ph")
+                scratch[f] = duql::Cell::phase(std::move(*phase));
+            else if (src.names_null(key))
+                scratch[f] = duql::Cell::null();
+            continue;
+        }
         if (const auto* sp = src.special(key)) {
             if (*sp == FoldEvent::Special::JsonArray ||
                 *sp == FoldEvent::Special::JsonObject)
@@ -559,7 +381,10 @@ inline bool pod_matches(const duql::Query& q, const FoldEvent& ev,
                     scratch[f] = std::move(*c);
             continue;
         }
-        if (const auto n = src.number_typed(key)) {
+        if (src.builtin(key) == duql::BuiltinField::Ph) {
+            scratch[f] = duql::Cell::phase(
+                static_cast<std::int64_t>(phase_to_int(ev.phase)));
+        } else if (const auto n = src.number_typed(key)) {
             switch (n->domain) {
                 case FieldStatDomain::I64:
                     scratch[f] = n->i;

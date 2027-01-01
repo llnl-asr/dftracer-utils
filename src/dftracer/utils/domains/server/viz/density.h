@@ -44,8 +44,8 @@ using json::json_number;
 // each bucket a containment depth (see assign_view_depths) so blocks stack
 // under their enclosing events instead of collapsing to row 0.
 struct DensityKey {
-    std::int64_t pid;
-    std::int64_t tid;
+    EventWhole pid;
+    EventWhole tid;
     std::int64_t col;
     dstd::String group;  // group_by value; "" when grouping is off or missing
     bool operator==(const DensityKey& o) const {
@@ -61,8 +61,8 @@ struct DensityKeyHash {
             h ^= v;
             h *= dftracer::utils::dstd::hash::FNV1A_PRIME;
         };
-        mix(static_cast<std::uint64_t>(k.pid));
-        mix(static_cast<std::uint64_t>(k.tid));
+        mix(k.pid.bits);
+        mix(k.tid.bits);
         mix(static_cast<std::uint64_t>(k.col));
         mix(dstd::Hash<dstd::String>{}(k.group));
         return h;
@@ -190,7 +190,7 @@ inline dstd::String extract_group_value(Root&& root, dstd::StringView col) {
 // sub-threshold events and to demote a dense window's overflow individuals.
 inline void add_to_density(const EventScalars& s, double dur, double threshold,
                            double begin, DensityMap& dens, dstd::String group) {
-    std::int64_t col = static_cast<std::int64_t>((s.ts - begin) / threshold);
+    const std::int64_t col = saturate_i64((s.ts - begin) / threshold);
     DensityKey k{s.pid, s.tid, col, std::move(group)};
     auto it = dens.find(k);
     if (it == dens.end()) it = dens.emplace(std::move(k), DensityAgg{}).first;
@@ -208,14 +208,10 @@ enum class DensityFold : std::uint8_t { Folded, Individual, Broken };
 // Fold a sub-threshold event into the density map. Individual (the caller
 // keeps it as an individual event) when it has no duration or is at/above
 // `threshold`. Broken, with nothing added, when a read hit a syntax error.
-inline DensityFold fold_density(json::Value& root, double threshold,
-                                double begin, DensityMap& dens,
-                                double* out_dur = nullptr,
+inline DensityFold fold_density(json::Value& root, const EventScalars& s,
+                                double threshold, double begin,
+                                DensityMap& dens, double* out_dur = nullptr,
                                 dstd::StringView group_col = {}) {
-    EventScalars s;
-    if (!parse_event_scalars(root, s))
-        return root.is_malformed() ? DensityFold::Broken
-                                   : DensityFold::Individual;
     if (!s.has_dur) return DensityFold::Individual;
     if (out_dur) *out_dur = s.dur;
     if (threshold <= 0 || s.dur >= threshold) return DensityFold::Individual;
@@ -231,13 +227,11 @@ inline DensityFold fold_density(json::Value& root, double threshold,
 
 // Fold one individual event, already parsed, into the density map as if it
 // were sub-threshold.
-inline void fold_individual(json::Value& root, double dur, double threshold,
-                            double begin, DensityMap& dens,
-                            dstd::StringView group_col) {
+inline void fold_individual(json::Value& root, const EventScalars& s,
+                            double dur, double threshold, double begin,
+                            DensityMap& dens, dstd::StringView group_col) {
     // An empty view has no columns to fold into.
     if (!(threshold > 0)) return;
-    EventScalars s;
-    if (!parse_event_scalars(root, s)) return;
     dstd::String group;
     if (!group_col.empty()) {
         group = extract_group_value(root, group_col);
@@ -258,7 +252,10 @@ inline void fold_overflow_events(dstd::Span<const dstd::String> big,
     for (std::uint32_t i : overflow) {
         auto parsed = document.parse(big[i]);
         if (!parsed) continue;
-        fold_individual(*parsed, big_dur[i], threshold, begin, dens, group_col);
+        EventScalars s;
+        if (parse_event_scalars(*parsed, s))
+            fold_individual(*parsed, s, big_dur[i], threshold, begin, dens,
+                            group_col);
     }
 }
 
@@ -285,16 +282,14 @@ inline void drop_unreferenced_hash_records(dstd::Vector<dstd::String>& big) {
         dstd::StringView name;
         if (!nr.error() && nr.is_string())
             name = nr.get_string().value_unsafe();
-        auto args = root["args"];
-        if (args.error() || !args.is_object()) continue;
         if (name == "FH" || name == "HH") {
-            is_decl[i] = true;
+            is_decl[i] = root["args"].is_object();
             continue;
         }
         for (const char* key : {"fhash", "hhash"}) {
-            auto v = args[key];
-            if (!v.error() && v.is_string())
-                referenced.emplace(v.get_string().value_unsafe());
+            dstd::String hold;
+            if (const auto hash = hash_of(root, key, hold); !hash.empty())
+                referenced.emplace(hash);
         }
     }
 
@@ -321,29 +316,6 @@ inline void drop_unreferenced_hash_records(dstd::Vector<dstd::String>& big) {
         ++out;
     }
     big.resize(out);
-}
-
-// Read just the ts and dur of an event. Returns false for metadata/instant
-// events that lack either field, and for a record whose read failed.
-inline bool parse_ts_dur(json::Value& event, double& ts, double& dur) {
-    EventScalars s;
-    if (!parse_event_scalars(event, s) || !s.has_ts || !s.has_dur) return false;
-    ts = s.ts;
-    dur = s.dur;
-    return true;
-}
-
-// Parse pid, tid, ts, dur of an event. Returns false for metadata/instant
-// events that lack ts or dur.
-inline bool parse_lane_ts_dur(dstd::StringView event, std::int64_t& pid,
-                              std::int64_t& tid, double& ts, double& dur) {
-    EventScalars s;
-    if (!parse_event_scalars(event, s) || !s.has_ts || !s.has_dur) return false;
-    ts = s.ts;
-    dur = s.dur;
-    pid = s.pid;
-    tid = s.tid;
-    return true;
 }
 
 // Containment depth per event/block, stable across zoom because an event's
@@ -438,33 +410,30 @@ inline dstd::Vector<std::uint32_t> assign_view_depths(
 inline void assign_counter_depths(dstd::Span<const dstd::String> big,
                                   dstd::Span<const std::uint32_t> big_depth,
                                   DensityMap& dens) {
-    auto lane_of = [](std::int64_t pid, std::int64_t tid) {
-        return (pid << 20) ^ tid;
-    };
-    dstd::HashMap<std::int64_t, std::uint32_t> lane_max;
-    auto bump = [&](std::int64_t lane, std::uint32_t depth) {
+    dstd::HashMap<PidTid, std::uint32_t, PidTidHash> lane_max;
+    auto bump = [&](const PidTid& lane, std::uint32_t depth) {
         auto& m = lane_max[lane];
         if (depth + 1 > m) m = depth + 1;
     };
     for (std::size_t i = 0; i < big.size(); ++i) {
-        std::int64_t pid = 0, tid = 0;
-        double ts = 0, dur = 0;
-        if (!parse_lane_ts_dur(big[i], pid, tid, ts, dur)) continue;
-        bump(lane_of(pid, tid), i < big_depth.size() ? big_depth[i] : 0);
+        EventScalars s;
+        if (!parse_event_scalars(big[i], s) || !s.has_ts || !s.has_dur)
+            continue;
+        bump({s.pid, s.tid}, i < big_depth.size() ? big_depth[i] : 0);
     }
     for (const auto& [k, a] : dens)
-        if (!a.counter) bump(lane_of(k.pid, k.tid), a.depth);
+        if (!a.counter) bump({k.pid, k.tid}, a.depth);
 
-    dstd::Map<std::int64_t, dstd::Map<dstd::String, std::uint32_t>> rows;
+    dstd::Map<PidTid, dstd::Map<dstd::String, std::uint32_t>> rows;
     for (const auto& [k, a] : dens)
-        if (a.counter) rows[lane_of(k.pid, k.tid)][k.group];
+        if (a.counter) rows[{k.pid, k.tid}][k.group];
     for (auto& [lane, groups] : rows) {
         auto it = lane_max.find(lane);
         std::uint32_t d = it == lane_max.end() ? 0 : it->second;
         for (auto& [g, depth] : groups) depth = d++;
     }
     for (auto& [k, a] : dens)
-        if (a.counter) a.depth = rows[lane_of(k.pid, k.tid)][k.group];
+        if (a.counter) a.depth = rows[{k.pid, k.tid}][k.group];
 }
 
 // --- Counters (bandwidth / IOPS over time) ---
@@ -488,23 +457,15 @@ struct CounterAcc {
     }
 };
 
-inline void fold_counter(dstd::StringView event, double begin, double bucket_us,
+inline void fold_counter(const ReadEvent& event, double begin, double bucket_us,
                          std::size_t buckets, CounterAcc& acc) {
-    thread_local dftracer::utils::json::RecordParser parser;
-    thread_local dstd::String buf;
-    buf.assign(event);
-    auto res = parse_string(parser, buf);
-    if (res.error()) res = json::parse_refused(parser, event);
-    if (res.error()) return;
-    auto root = res.value_unsafe();
-
-    EventScalars s;
-    if (!parse_event_scalars(root, s) || !s.has_ts) return;
-    const IoRecord io = io_of(root);
+    const EventScalars& s = event.scalars;
+    if (!s.has_ts) return;
+    const IoRecord io = io_of(event);
     if (!io.counted) return;
 
-    long col = static_cast<long>((s.ts - begin) / bucket_us);
-    if (col < 0 || col >= static_cast<long>(buckets)) return;
+    const auto col = saturate_i64((s.ts - begin) / bucket_us);
+    if (col < 0 || col >= static_cast<std::int64_t>(buckets)) return;
 
     acc.ops[col] += 1.0;
     acc.write_bytes[col] += static_cast<double>(io.bytes.write);
@@ -521,10 +482,9 @@ inline void fold_counter(dstd::StringView event, double begin, double bucket_us,
 
 // Add one counter sample of `value` for `series` (a "name.arg" identity) at
 // (pid, tid, col) into the density map.
-inline void add_counter_bucket(DensityMap& dens, std::int64_t pid,
-                               std::int64_t tid, std::int64_t col,
-                               dstd::StringView series, double value_sum,
-                               std::uint32_t count) {
+inline void add_counter_bucket(DensityMap& dens, EventWhole pid, EventWhole tid,
+                               std::int64_t col, dstd::StringView series,
+                               double value_sum, std::uint32_t count) {
     if (count == 0) return;
     DensityKey k{pid, tid, col, dstd::String(series)};
     auto it = dens.find(k);
@@ -539,14 +499,13 @@ inline void add_counter_bucket(DensityMap& dens, std::int64_t pid,
 // Fold one ph=2 event into the density map at its column, one block per
 // numeric arg. Reads the event the partition already holds. Adds nothing when
 // a read hit a syntax error.
-inline void fold_counter_density(json::Value& root, double begin,
-                                 double threshold, std::size_t ncols,
-                                 DensityMap& dens) {
+inline void fold_counter_density(json::Value& root, const EventScalars& s,
+                                 double begin, double threshold,
+                                 std::size_t ncols, DensityMap& dens) {
     if (threshold <= 0 || ncols == 0) return;
-    EventScalars s;
-    if (!parse_event_scalars(root, s) || !s.has_ts) return;
-    long col = static_cast<long>((s.ts - begin) / threshold);
-    if (col < 0 || col >= static_cast<long>(ncols)) return;
+    if (!s.has_ts) return;
+    const auto col = saturate_i64((s.ts - begin) / threshold);
+    if (col < 0 || col >= static_cast<std::int64_t>(ncols)) return;
 
     auto args = root.find("args");
     if (!args || args->type() != json::Value::Type::Object) return;
@@ -584,8 +543,8 @@ inline void fold_counter_density(json::Value& root, double begin,
 struct AggRec {
     dstd::String raw;
     double ts;  // window start, native time units
-    std::int64_t pid;
-    std::int64_t tid;
+    EventWhole pid;
+    EventWhole tid;
     dstd::String name;
     dstd::String cat;
     std::uint32_t count;  // dftu_cnt
@@ -719,7 +678,10 @@ inline void fold_dropped_events(dstd::Vector<BigRec>& dropped, double threshold,
     for (const BigRec& r : dropped) {
         auto parsed = document.parse(r.raw);
         if (!parsed) continue;
-        fold_individual(*parsed, r.dur, threshold, begin, dens, group_col);
+        EventScalars s;
+        if (parse_event_scalars(*parsed, s))
+            fold_individual(*parsed, s, r.dur, threshold, begin, dens,
+                            group_col);
     }
     dropped.clear();
 }
@@ -783,9 +745,9 @@ struct AggPart {
 /// declares no window takes `fallback`.
 struct AggWindows {
     double fallback = 0;
-    dstd::Map<std::int64_t, double> by_pid;
+    dstd::Map<EventWhole, double> by_pid;
 
-    double of(std::int64_t pid) const {
+    double of(EventWhole pid) const {
         const auto it = by_pid.find(pid);
         return it != by_pid.end() ? it->second : fallback;
     }
@@ -849,14 +811,13 @@ inline bool agg_visible(double ts, std::uint32_t count, double interval,
 /// is left in part.pending at the end. True when the record went to
 /// part.pending.
 inline bool collect_aggregated(
-    json::Value& root, dstd::StringView raw, AggSampler& out, AggPart& part,
+    json::Value& root, dstd::StringView raw, const EventScalars& s,
+    AggSampler& out, AggPart& part,
     double lo = -std::numeric_limits<double>::infinity(),
     double hi = std::numeric_limits<double>::infinity(),
     const AggWindows* windows = nullptr, double draw_begin = 0,
     double draw_end = 0) {
-    EventScalars s;
-    if (!parse_event_scalars(root, s) || !s.has_ts || s.ts < lo || s.ts > hi ||
-        root.is_malformed())
+    if (!s.has_ts || s.ts < lo || s.ts > hi || root.is_malformed())
         return false;
     part.times.note(s.ts);
     // Skip a record the sample cannot keep before its args or any copy.
@@ -930,10 +891,8 @@ inline void extrapolate_aggregate(const AggRec& r, double interval,
 
     // Each synthetic event is the aggregate's own record with ts moved to the
     // estimated position and a mean dur added, so selection keeps every arg
-    // (dftu_cnt, dur_sum, tag_min, ...). The record's ts is its window start;
-    // we rewrite that one occurrence.
-    const dstd::String ts_key =
-        dstd::fmt<"\"ts\":{}">(static_cast<long long>(r.ts));
+    // (dftu_cnt, dur_sum, tag_min, ...).
+    const RootTimes times = root_times(r.raw);
     const bool has_dur = std::isfinite(ev_dur);
     const dstd::String tail =
         has_dur ? dstd::fmt<",\"dur\":{:f},\"est\":true}">(ev_dur)
@@ -941,10 +900,9 @@ inline void extrapolate_aggregate(const AggRec& r, double interval,
     for (std::int64_t i = i_lo; i <= i_hi; i += step) {
         double ts_i = r.ts + static_cast<double>(i) * spacing;
         dstd::String e = r.raw;
-        auto pos = e.find(ts_key);
-        if (pos != dstd::String::npos)
-            e.replace(pos, ts_key.size(),
-                      dstd::fmt<"\"ts\":{}">(static_cast<long long>(ts_i)));
+        if (times.ts)
+            e.replace(times.ts->at, times.ts->size,
+                      dstd::to_string(saturate_u64(ts_i)));
         if (e.empty() || e.back() != '}') continue;
         e.pop_back();
         e += tail;

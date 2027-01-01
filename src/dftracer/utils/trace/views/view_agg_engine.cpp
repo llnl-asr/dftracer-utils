@@ -120,9 +120,8 @@ bool has_occupancy(const ViewPlan& plan) {
 dstd::Optional<dstd::Pair<std::uint64_t, std::uint64_t>> occupancy_window(
     const ViewPlan& plan) {
     if (!plan.time_range || !has_occupancy(plan)) return dstd::nullopt;
-    auto edge = [](double v) {
-        return v > 0 ? static_cast<std::uint64_t>(std::ceil(v))
-                     : std::uint64_t{0};
+    auto edge = [](const TimeBound& v) {
+        return v.first().value_or(UINT64_MAX);
     };
     return dstd::make_pair(edge(plan.time_range->first),
                            edge(plan.time_range->second));
@@ -317,19 +316,11 @@ dstd::String key_group_field(const GroupKey& gk) {
     }
 }
 
-// Whether `gk` groups on a sentinel key column, whose null (a missing or
-// JSON-null value) is its own group and stays null in the output.
-bool key_is_nullable(const GroupKey& gk) {
-    return gk.kind == GroupKey::Kind::Arg || gk.kind == GroupKey::Kind::Field;
-}
-
-// A String column of `cell(r)` for each row of `src`; a nullable key keeps its
-// null cells null.
+// A String column of `cell(r)` for each row of `src`, null where `src` is.
 template <class Cell>
-dataframe::Series group_key_column(const dataframe::Series& src,
-                                   bool nullable_key, Cell&& cell) {
+dataframe::Series group_key_column(const dataframe::Series& src, Cell&& cell) {
     const std::int64_t n = src.length();
-    const bool nullable = nullable_key && src.null_count() > 0;
+    const bool nullable = src.null_count() > 0;
     dstd::Vector<dstd::String> vals(static_cast<std::size_t>(n));
     dstd::Vector<std::uint8_t> vbits(
         nullable ? (static_cast<std::size_t>(n) + 7) / 8 : 0, 0);
@@ -352,7 +343,7 @@ dataframe::Series resolve_key_column(
     const dataframe::Series& hashes,
     const dftracer::utils::trace::index::plan::GroupResolver& resolver,
     const GroupKey& gk) {
-    return group_key_column(hashes, key_is_nullable(gk), [&](std::int64_t i) {
+    return group_key_column(hashes, [&](std::int64_t i) {
         return resolve_group_value(resolver, gk,
                                    dstd::String(hashes.string_at(i)));
     });
@@ -360,7 +351,7 @@ dataframe::Series resolve_key_column(
 
 // One raw group-key column cell rendered as the engine agg path builds its
 // key: a String cell verbatim, an integer cell as decimal, a null cell as the
-// empty string (the caller keeps a nullable key's null cell null).
+// empty string (the caller keeps it null).
 dstd::String cell_to_key_string(const dataframe::Series& col, std::int64_t r) {
     using dataframe::TypeId;
     if (col.is_null(r)) return dstd::String();
@@ -932,12 +923,11 @@ static dstd::Result<void> append_transform_columns(
         const dataframe::Series& src = frame.columns[static_cast<std::size_t>(
             frame.column_index(t.src_col))];
         frame.names.emplace_back(t.out_col);
-        frame.columns.push_back(
-            group_key_column(src, key_is_nullable(t.gk), [&](std::int64_t r) {
-                return apply_group_transform(
-                    t.gk, transform_key_base(t.gk, cell_to_key_string(src, r),
-                                             resolver));
-            }));
+        frame.columns.push_back(group_key_column(src, [&](std::int64_t r) {
+            return apply_group_transform(
+                t.gk,
+                transform_key_base(t.gk, cell_to_key_string(src, r), resolver));
+        }));
     }
     if (bucket.src_col.empty()) return {};
     const auto& ts = frame.columns[static_cast<std::size_t>(
@@ -948,7 +938,17 @@ static dstd::Result<void> append_transform_columns(
     if (ts.type() != dataframe::TypeId::Uint64)
         dstd::fatal("agg engine: unexpected numeric column type");
     const auto* times = ts.data<std::uint64_t>();
+    dstd::Vector<std::uint8_t> valid(
+        ts.null_count() > 0 ? (static_cast<std::size_t>(n) + 7) / 8 : 0, 0);
     for (std::int64_t r = 0; r < n; ++r) {
+        if (!valid.empty()) {
+            if (ts.is_null(r)) {
+                keys.push_back(0);
+                continue;
+            }
+            valid[static_cast<std::size_t>(r) >> 3] |=
+                static_cast<std::uint8_t>(1u << (r & 7));
+        }
         const auto key = common::time_bucket_start(times[r], bucket.width,
                                                    bucket.origin, bucket.scale);
         if (key > std::numeric_limits<std::int64_t>::max() ||
@@ -958,6 +958,11 @@ static dstd::Result<void> append_transform_columns(
         keys.push_back(static_cast<std::int64_t>(key));
     }
     frame.names.emplace_back(BUCKET_KEY_COL);
+    if (!valid.empty()) {
+        frame.columns.push_back(
+            dataframe::Series::flat_i64(keys.data(), n, valid.data()));
+        return {};
+    }
     const auto* values = keys.data();
     frame.columns.push_back(
         n ? dataframe::Series::from_borrowed(dataframe::TypeId::Int64, values,

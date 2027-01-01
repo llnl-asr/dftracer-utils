@@ -958,15 +958,16 @@ Status Applier::stage(const duql::PipelineUnion& u) {
     for (const auto& c : cols_)
         if (!detail::is_own_token(c.name) ||
             theirs_at(detail::window_inner(c.name)) == other.cols.end())
-            want.push_back({c.name, c.type, c.json, c.record});
+            want.push_back(c);
     for (const auto& c : other.cols) {
         auto it = std::find_if(want.begin(), want.end(),
                                [&](const auto& w) { return w.name == c.name; });
         if (it == want.end()) {
-            want.push_back({c.name, c.type, c.json, c.record});
+            want.push_back(c);
         } else {
             it->json = it->json || c.json;
             it->record = it->record && c.record;
+            it->phase = it->phase && c.phase;
             auto shared = unify(c.name, it->type, c.type);
             // The plain type of an arg can be that of a root value only.
             const bool by_root = is_typed_by_root(c.name);

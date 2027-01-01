@@ -16,8 +16,8 @@ using dftracer::utils::json::json_number;
 // `label` null unless the pid hashes a path schema's entity value; each key is
 // then omitted.
 struct ProcNode {
-    std::int64_t pid;
-    std::int64_t parent;
+    EventWhole pid;
+    EventWhole parent;
     std::uint64_t spawn_ts;
     std::uint64_t first_ts;
     dstd::StringView host;
@@ -64,36 +64,33 @@ coro::CoroTask<HttpResponse> handle_viz_proctree(const HttpRequest& req,
     std::uint64_t base = normalize ? gmin : 0;
 
     struct Acc {
-        dstd::HashMap<std::int64_t, std::uint64_t> first_ts;
+        dstd::HashMap<EventWhole, std::uint64_t> first_ts;
         // (ts, parent) of the first record with args.ppid.
-        dstd::HashMap<std::int64_t, dstd::Pair<std::uint64_t, std::int64_t>>
-            ppid;
+        dstd::HashMap<EventWhole, dstd::Pair<std::uint64_t, EventWhole>> ppid;
         // (ts, parent_pid, child_pid): child_pid is args.ret when the fork
         // event records it (dftracer POSIX), else -1 to fall back to inference.
-        dstd::Vector<dstd::Tuple<std::uint64_t, std::int64_t, std::int64_t>>
-            forks;
-        dstd::HashMap<std::int64_t, std::uint64_t> bytes;
+        dstd::Vector<dstd::Tuple<std::uint64_t, EventWhole, EventWhole>> forks;
+        dstd::HashMap<EventWhole, std::uint64_t> bytes;
         // I/O operation count and busy time (us) per process, over I/O-category
         // (POSIX/STDIO/IO) events only.
-        dstd::HashMap<std::int64_t, std::uint64_t> io_ops;
-        dstd::HashMap<std::int64_t, double> io_busy;
-        dstd::HashMap<std::int64_t, dstd::Vector<dstd::String>> host_hashes;
+        dstd::HashMap<EventWhole, std::uint64_t> io_ops;
+        dstd::HashMap<EventWhole, double> io_busy;
+        dstd::HashMap<EventWhole, dstd::Vector<dstd::String>> host_hashes;
         // The host of a process, which the summary resolved already.
-        dstd::HashMap<std::int64_t, dstd::String> host;
+        dstd::HashMap<EventWhole, dstd::String> host;
         // pid -> rank, from "PR" metadata (args.name == "rank").
-        dstd::HashMap<std::int64_t, dstd::String> rank;
+        dstd::HashMap<EventWhole, dstd::String> rank;
         // pid -> entity value, for a path schema's text entities.
-        dstd::HashMap<std::int64_t, dstd::String> label;
+        dstd::HashMap<EventWhole, dstd::String> label;
         dftracer::utils::dstd::StringViewMap<dstd::String> hh;
 
-        void add_time(std::int64_t pid, std::uint64_t ts) {
+        void add_time(EventWhole pid, std::uint64_t ts) {
             auto& first =
                 first_ts.try_emplace(pid, VizSummary::NO_TIME).first->second;
             if (VizSummary::starts_before(ts, first)) first = ts;
         }
         // Of two records at one time, the smaller parent counts.
-        void add_parent(std::int64_t pid, std::uint64_t ts,
-                        std::int64_t parent) {
+        void add_parent(EventWhole pid, std::uint64_t ts, EventWhole parent) {
             auto& [at, kept] =
                 ppid.try_emplace(pid, VizSummary::NO_TIME, parent)
                     .first->second;
@@ -110,23 +107,13 @@ coro::CoroTask<HttpResponse> handle_viz_proctree(const HttpRequest& req,
     auto on_batch = [&accs, &fields](
                         std::size_t w,
                         dstd::Span<const dstd::StringView> events) {
-        thread_local dftracer::utils::json::RecordParser parser;
-        thread_local dstd::String buf;
         Acc& acc = accs[w];
-        fields.for_each_event(events, [&](dstd::StringView ev) {
-            buf.assign(ev);
-            auto res = parse_string(parser, buf);
-            if (res.error()) res = json::parse_refused(parser, ev);
-            if (res.error()) return;
-            auto root = res.value_unsafe();
-            EventScalars s;
-            if (!parse_event_scalars(root, s)) return;
-            if (auto ph = root["ph"]; !ph.error()) {
-                const auto phase = read_phase(ph.value_unsafe());
-                if (phase == RecordPhase::Counter ||
-                    phase == RecordPhase::Aggregated)
-                    return;
-            }
+        fields.for_each_event(events, HashUse::Read, [&](const ReadEvent& ev) {
+            const auto root = ev.root;
+            const EventScalars& s = ev.scalars;
+            if (s.phase == RecordPhase::Counter ||
+                s.phase == RecordPhase::Aggregated)
+                return;
             if (fields.by_path && s.has_pid && !acc.label.contains(s.pid)) {
                 const auto v =
                     find_path(root["args"].value_unsafe(), fields.entity);
@@ -139,10 +126,10 @@ coro::CoroTask<HttpResponse> handle_viz_proctree(const HttpRequest& req,
             if (s.name == "HH" || s.name == "FH" || s.name == "SH") {
                 auto a = root["args"];
                 if (!a.error() && a.is_object()) {
-                    auto hr = a["hhash"];
-                    if (s.has_pid && !hr.error() && hr.is_string())
-                        add_host_hash(acc.host_hashes[s.pid],
-                                      hr.get_string().value_unsafe());
+                    dstd::String hold;
+                    if (const auto hash = hash_of(root, "hhash", hold);
+                        s.has_pid && !hash.empty())
+                        add_host_hash(acc.host_hashes[s.pid], hash);
                     if (s.name != "HH") return;
                     auto v = a["value"];
                     auto n = a["name"];
@@ -171,23 +158,22 @@ coro::CoroTask<HttpResponse> handle_viz_proctree(const HttpRequest& req,
                 return;
             }
             if (!s.has_pid || !s.has_ts) return;
-            const std::int64_t pid = s.pid;
+            const EventWhole pid = s.pid;
             const auto ts = saturate_u64(s.ts);
             acc.add_time(pid, ts);
 
-            dstd::Optional<double> ret;
+            CallResult ret;
             simdjson::dom::object args;
             if (root["args"].get(args) == simdjson::SUCCESS) {
                 if (const auto parent = parent_of(args, pid))
                     acc.add_parent(pid, ts, *parent);
                 ret = call_result(args);
-                auto hr = args["hhash"];
-                if (!hr.error() && hr.is_string())
-                    add_host_hash(acc.host_hashes[pid],
-                                  hr.get_string().value_unsafe());
             }
+            dstd::String hold;
+            if (const auto hash = hash_of(root, "hhash", hold); !hash.empty())
+                add_host_hash(acc.host_hashes[pid], hash);
 
-            if (const IoRecord io = io_of(root); io.counted) {
+            if (const IoRecord io = io_of(ev); io.counted) {
                 acc.io_ops[pid] += 1;
                 acc.bytes[pid] += io.bytes.read + io.bytes.write;
                 if (s.has_dur) acc.io_busy[pid] += s.dur;
@@ -236,9 +222,9 @@ coro::CoroTask<HttpResponse> handle_viz_proctree(const HttpRequest& req,
 
     Acc all;
     auto& first_ts = all.first_ts;
-    using Fork = dstd::Pair<std::uint64_t, std::int64_t>;  // (ts, pid)
+    using Fork = dstd::Pair<std::uint64_t, EventWhole>;  // (ts, pid)
     // The forks that returned a pid, by that pid. It can come again.
-    dstd::HashMap<std::int64_t, dstd::Vector<Fork>> forks_of;
+    dstd::HashMap<EventWhole, dstd::Vector<Fork>> forks_of;
     dstd::Vector<Fork> inf_forks;
     for (auto& a : accs) {
         for (const auto& [pid, ts] : a.first_ts) all.add_time(pid, ts);
@@ -256,13 +242,13 @@ coro::CoroTask<HttpResponse> handle_viz_proctree(const HttpRequest& req,
 
     // Merge the hosts and the I/O of each process.
     dftracer::utils::dstd::StringViewMap<dstd::String> hh;
-    dstd::HashMap<std::int64_t, dstd::Vector<dstd::String>> host_hashes;
-    dstd::HashMap<std::int64_t, dstd::String> hosts;
-    dstd::HashMap<std::int64_t, std::uint64_t> bytes;
-    dstd::HashMap<std::int64_t, std::uint64_t> io_ops;
-    dstd::HashMap<std::int64_t, double> io_busy;
-    dstd::HashMap<std::int64_t, dstd::String> rank;
-    dstd::HashMap<std::int64_t, dstd::String> label;
+    dstd::HashMap<EventWhole, dstd::Vector<dstd::String>> host_hashes;
+    dstd::HashMap<EventWhole, dstd::String> hosts;
+    dstd::HashMap<EventWhole, std::uint64_t> bytes;
+    dstd::HashMap<EventWhole, std::uint64_t> io_ops;
+    dstd::HashMap<EventWhole, double> io_busy;
+    dstd::HashMap<EventWhole, dstd::String> rank;
+    dstd::HashMap<EventWhole, dstd::String> label;
     for (auto& a : accs) {
         for (auto& kv : a.label) label.emplace(kv.first, kv.second);
         for (auto& kv : a.hh) hh.emplace(kv.first, kv.second);
@@ -278,7 +264,7 @@ coro::CoroTask<HttpResponse> handle_viz_proctree(const HttpRequest& req,
     for (const auto& [pid, hashes] : host_hashes)
         hosts.emplace(pid, host_of(hashes, hh));
 
-    dstd::Vector<dstd::Pair<std::uint64_t, std::int64_t>>
+    dstd::Vector<dstd::Pair<std::uint64_t, EventWhole>>
         procs;  // (first_ts, pid)
     procs.reserve(first_ts.size());
     for (auto& kv : first_ts) procs.emplace_back(kv.second, kv.first);
@@ -291,9 +277,9 @@ coro::CoroTask<HttpResponse> handle_viz_proctree(const HttpRequest& req,
     nodes.reserve(procs.size());
     dstd::Vector<dstd::String> path_hosts;
     path_hosts.reserve(procs.size());
-    auto entity_key = [&label](std::int64_t pid) {
+    auto entity_key = [&label](EventWhole pid) {
         auto it = label.find(pid);
-        return it != label.end() ? it->second : dstd::to_string(pid);
+        return it != label.end() ? it->second : pid.text();
     };
     if (fields.by_path && !fields.entity_name.empty())
         for (const auto& [fts, pid] : procs)
@@ -308,7 +294,7 @@ coro::CoroTask<HttpResponse> handle_viz_proctree(const HttpRequest& req,
         return t > base ? t - base : 0;
     };
     for (auto& [fts, pid] : procs) {
-        std::int64_t parent = -1;
+        EventWhole parent = NO_ID;
         std::uint64_t spawn_ts = 0;
         // The last fork before the process started made it. A later one made
         // another process with the same pid.
@@ -325,8 +311,8 @@ coro::CoroTask<HttpResponse> handle_viz_proctree(const HttpRequest& req,
         } else {
             auto hi = std::upper_bound(
                 inf_forks.begin(), inf_forks.end(),
-                dstd::Pair<std::uint64_t, std::int64_t>{
-                    fts, std::numeric_limits<std::int64_t>::max()});
+                dstd::Pair<std::uint64_t, EventWhole>{
+                    fts, std::numeric_limits<std::uint64_t>::max()});
             for (auto it = hi; it != inf_forks.begin();) {
                 --it;
                 auto idx = static_cast<std::size_t>(it - inf_forks.begin());

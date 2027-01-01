@@ -470,6 +470,10 @@ These raise an error on generic records:
 - ``call_tree`` and ``flamegraph``.
 - The dftracer-only group keys ``io_cat`` and ``acc_pat``.
 
+A dftracer event computes ``io_cat`` from its ``name``, and a filter, a group, a sort and a ``select`` read the same number.
+``acc_pat`` works in the same places and is ``"0"`` for every event.
+A duql stage on generic records reads both as null.
+
 The keys ``fhash`` and ``hhash`` group on the fields of those names.
 ``file_path``, ``file_name``, ``host_name`` and ``rank`` need row sets that the schema's source must define.
 Without them they raise an error that names the row set.

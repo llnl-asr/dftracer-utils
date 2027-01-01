@@ -88,8 +88,8 @@ dstd::Span<const trace::views::detail::FoldEvent::SchemaLeaf> catalog_leaves(
     const trace::views::detail::FoldEvent& event,
     dstd::Vector<trace::views::detail::FoldEvent::SchemaLeaf>& both) {
     using trace::index::store::PathType;
-    if (event.phase == trace::RecordPhase::Metadata) return {};
-    if (!trace::leaves_out(event.phase, false)) return event.schema_leaves;
+    if (leaves_out(event, false)) return {};
+    if (event.phase != trace::RecordPhase::Unknown) return event.schema_leaves;
     both.assign(event.schema_leaves.begin(), event.schema_leaves.end());
     for (const auto& leaf : event.schema_leaves)
         both.emplace_back(leaf.first,

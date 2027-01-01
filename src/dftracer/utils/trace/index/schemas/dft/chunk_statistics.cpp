@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/little_endian.h>
@@ -89,7 +90,7 @@ void ChunkStatistics::update_from_event(NameSlots& names, PidSlots& pids,
 
     if (ts < min_timestamp_us) min_timestamp_us = ts;
     if (ts > 0 && ts < min_nonzero_timestamp_us) min_nonzero_timestamp_us = ts;
-    std::uint64_t end_ts = ts + dur;
+    const std::uint64_t end_ts = dstd::bits::add_sat(ts, dur);
     if (end_ts > max_timestamp_us) max_timestamp_us = end_ts;
     timestamp_histogram.add(ts);
 

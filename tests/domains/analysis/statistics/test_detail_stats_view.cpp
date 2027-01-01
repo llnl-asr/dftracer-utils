@@ -89,7 +89,7 @@ TEST_SUITE("detail stats via View") {
         CHECK(d.grouped_duration.at("read").count() == 5);
     }
 
-    TEST_CASE("a loose or absent pid, tid or dur gives no value, not 0") {
+    TEST_CASE("an unfit or absent pid, tid or dur gives no value, not 0") {
         TestEnvironment env(200);
         REQUIRE(env.is_valid());
         const dstd::String gz = dftu_utils_test::gzip_events(
@@ -117,8 +117,9 @@ TEST_SUITE("detail stats via View") {
         CHECK(d.events_scanned == 6);
         CHECK(d.duration.count() == 5);
         CHECK(d.duration.sum == 135);
-        CHECK(d.grouped_duration.size() == 2);
+        CHECK(d.grouped_duration.size() == 3);
         CHECK(d.grouped_duration.at("1:2").count() == 4);
+        CHECK(d.grouped_duration.at("7:").count() == 0);
         CHECK(d.grouped_duration.at(":").count() == 1);
     }
 

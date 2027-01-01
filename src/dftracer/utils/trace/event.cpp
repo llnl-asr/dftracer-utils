@@ -2,7 +2,9 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/string_arena.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/builtin_field.h>
 #include <dftracer/utils/trace/args_map.h>
 #include <dftracer/utils/trace/event.h>
 #include <dftracer/utils/trace/internal/key_owners.h>
@@ -292,6 +294,32 @@ bool whole_unsigned(simdjson::dom::element v, std::uint64_t& out,
     dstd::Optional<simdjson::ondemand::value> value = parser.get_value(key);
     if (!value) return whole_unsigned(d, out);
     return whole_unsigned(*value, out);
+}
+
+void settle_fields(DFTracerEvent& ev, simdjson::dom::object root,
+                   dstd::StringView line) {
+    using duql::BuiltinField;
+    static thread_local dstd::StringArena strings(256);
+    strings.clear();
+    const auto read = [&](BuiltinField field) {
+        return duql::read_builtin(field, root, strings, line);
+    };
+    const auto number = [&](BuiltinField field, detail::TopMember member,
+                            LooseAxis axis, std::uint64_t& slot) {
+        if ((ev.members & member) != 0 && !is_loose(ev.loose, axis))
+            return true;
+        const auto value = read(field);
+        const bool is_whole = value.kind == duql::BuiltinValue::Kind::Whole;
+        slot = is_whole ? value.number : 0;
+        return is_whole;
+    };
+    using enum detail::TopMember;
+    number(BuiltinField::Pid, TopPid, LooseAxis::Pid, ev.pid);
+    number(BuiltinField::Tid, TopTid, LooseAxis::Tid, ev.tid);
+    number(BuiltinField::Ts, TopTs, LooseAxis::Ts, ev.ts);
+    ev.has_dur = number(BuiltinField::Dur, TopDur, LooseAxis::Dur, ev.dur);
+    if (!ev.name.data()) ev.name = read(BuiltinField::Name).text;
+    if (!ev.cat.data()) ev.cat = read(BuiltinField::Cat).text;
 }
 
 }  // namespace dftracer::utils::trace

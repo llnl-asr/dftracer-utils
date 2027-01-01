@@ -490,6 +490,9 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
             piece->checkpoint_idx = checkpoint_idx;
             piece->chunk_begin = chunk_begin;
             piece->chunk_end = plain_offset_;
+            piece->lines_before = lines_cut_;
+            piece->line_count = piece_cut.lines;
+            lines_cut_ += piece_cut.lines;
             piece->room = std::move(admit.room);
             piece->batch = buffers_->take();
             piece->buf = dstd::make_shared<dstd::String>();
@@ -742,8 +745,14 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
         std::size_t chunk_end = 0;
         dstd::UniquePtr<EventBuffer> batch;
         dstd::Vector<dstd::StringView> lines;
+        // The lines of the file before the piece.
+        std::uint64_t lines_before = 0;
+        std::uint64_t line_count = 0;
+        dstd::Vector<trace::views::detail::OddLine> odd_lines;
         // Lines the DOM parser refused and the on-demand read could not keep.
         std::size_t dropped = 0;
+        // Objects with no phase, which have no event.
+        std::size_t no_phase_count = 0;
         // Table rows of the piece that hold every declared field.
         std::size_t table_rows = 0;
         // The strings of a piece, interned here with ids of their own, and
@@ -788,24 +797,24 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
         std::size_t end = 0;
         std::size_t first = 0;
         std::size_t longest = 0;
+        std::size_t lines;
     };
 
     static Cut cut_piece(dstd::StringView data, std::size_t off,
                          std::size_t whole) {
         const std::size_t limit = std::min(whole, off + PARSE_PIECE_BYTES);
-        Cut cut{off, 0, 0};
-        std::size_t lines = 0;
-        while (cut.end < limit && lines < PARSE_PIECE_LINES) {
+        Cut cut{off, 0, 0, 0};
+        while (cut.end < limit && cut.lines < PARSE_PIECE_LINES) {
             const void* nl =
                 std::memchr(data.data() + cut.end, '\n', whole - cut.end);
             const std::size_t end =
                 static_cast<const char*>(nl) - data.data() + 1;
-            if (lines == 0)
+            if (cut.lines == 0)
                 cut.first = end - cut.end;
             else
                 cut.longest = std::max(cut.longest, end - cut.end);
             cut.end = end;
-            ++lines;
+            ++cut.lines;
         }
         return cut;
     }
@@ -979,14 +988,29 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
             trace::views::detail::DecodeHints refused_hints;
             dstd::Optional<TableRowCheck> table;
             if (cfg.table) table.emplace(*cfg.table);
+            // `text` is the line of the last event, after those noted before.
+            const char* counted = c.buf->data();
+            std::uint64_t at = c.lines_before + 1;
+            const auto note_odd = [&](dstd::StringView text) {
+                const auto events = c.batch->events();
+                if (unfit_fields(events.back()) == 0) return;
+                at += static_cast<std::uint64_t>(
+                    std::count(counted, text.data(), '\n'));
+                counted = text.data();
+                c.odd_lines.push_back(
+                    {static_cast<std::uint32_t>(events.size() - 1), at});
+            };
             trace::parse_lines(
                 parser, dstd::StringView(c.buf->data(), total),
                 [&](simdjson::dom::element root, dstd::StringView line) {
                     if (table) table->row(root);
                     if (!trace::views::detail::append_dftracer_record(
                             *c.batch, root, intern, cfg.needs_args,
-                            cfg.capture_schema, hints, &cache, line))
+                            cfg.capture_schema, hints, &cache, line)) {
+                        c.no_phase_count += root.is_object();
                         return;
+                    }
+                    note_odd(line);
                     if (cfg.keep_lines) c.lines.push_back(line);
                     for (const auto& name : cfg.extra_fields)
                         trace::views::detail::capture_extra_field(
@@ -1006,8 +1030,11 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
                             &cfg.extra_fields)) {
                         if (json::detail::ValueAccess::broken(*parsed))
                             ++c.dropped;
+                        else
+                            ++c.no_phase_count;
                         return;
                     }
+                    note_odd(line);
                     if (cfg.keep_lines) c.lines.push_back(line);
                 });
             if (table) c.table_rows = table->complete_rows();
@@ -1037,6 +1064,16 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
         unit.start_byte = c.chunk_begin;
         unit.end_byte = c.chunk_end;
         return unit;
+    }
+
+    static trace::views::detail::FoldBatch batch_of(
+        const Parsed& c, const trace::views::detail::ScanUnit& unit) {
+        trace::views::detail::FoldBatch batch{c.batch->events(), unit};
+        batch.no_phase_count = c.no_phase_count;
+        batch.has_other_lines =
+            c.line_count > c.batch->events().size() + c.no_phase_count;
+        batch.odd_lines = c.odd_lines;
+        return batch;
     }
 
     bool ahead() const { return scope_ && gate_; }
@@ -1155,7 +1192,7 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
         dropped_lines_ += c.dropped;
         table_rows_ += c.table_rows;
         const auto unit = unit_of(c);
-        const trace::views::detail::FoldBatch batch{c.batch->events(), unit};
+        const auto batch = batch_of(c, unit);
         for (auto* f : folds_) {
             if (f == agg_) {
                 co_await step_agg(batch, 0);
@@ -1322,7 +1359,7 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
                 co_return before;
             }
         }
-        auto stepped = fold->step({c->batch->events(), unit});
+        auto stepped = fold->step(batch_of(*c, unit));
         c.reset();
         co_return stepped;
     }
@@ -1362,7 +1399,7 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
         if (prev) co_await std::move(*prev);
         trace::views::detail::ScanUnit unit;
         unit.checkpoint_idx = c->checkpoint_idx;
-        bloom->observe(lane, {c->batch->events(), unit});
+        bloom->observe(lane, batch_of(*c, unit));
         c.reset();
     }
 
@@ -1391,8 +1428,7 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
         const Raised stepping(in_step_);
         for (auto& piece : pieces) {
             if (!error_) {
-                const trace::views::detail::FoldBatch batch{
-                    piece.parsed->batch->events(), piece.unit};
+                const auto batch = batch_of(*piece.parsed, piece.unit);
                 co_await step_agg(batch, piece.at);
             }
             piece.parsed.reset();
@@ -1637,6 +1673,7 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
     // A piece is on its way through the folds.
     bool in_step_ = false;
     std::size_t plain_offset_ = 0;
+    std::uint64_t lines_cut_ = 0;
     dstd::Path file_path_;
     std::size_t dropped_lines_ = 0;
     // Set when line 1 of the file is a dftu.table header; its rows are then

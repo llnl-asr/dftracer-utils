@@ -16,6 +16,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/builtin_field.h>
 #include <dftracer/utils/fileio/compress/gzip_member_reader.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/json/value.h>
@@ -23,6 +24,7 @@
 #include <dftracer/utils/runtime/io/io.h>
 #include <dftracer/utils/trace/index/build/resolver.h>
 #include <dftracer/utils/trace/index/gzip/gzip_indexer.h>
+#include <dftracer/utils/trace/index/plan/file_index_data.h>
 #include <dftracer/utils/trace/index/plan/prune.h>
 #include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/index/tables.h>
@@ -89,7 +91,15 @@ dstd::Result<IndexedCounts> read_index_counts(
             auto scalar =
                 dftracer::utils::trace::index::scalar_stats(*snapshot, *file);
             if (!scalar) return scalar.error();
-            if (*scalar && (*scalar)->chunk_count > 0) {
+            // An older build counted some records that have no phase.
+            trace::index::plan::FileIndexData data;
+            const auto bound =
+                trace::index::plan::bind_file(data, *snapshot, *file);
+            if (!bound.has_value()) return bound.error();
+            const bool is_exact = !*bound || data.by_path ||
+                                  data.holds_builtin(duql::BuiltinField::Ph);
+            if (data.error) return *data.error;
+            if (is_exact && *scalar && (*scalar)->chunk_count > 0) {
                 counts.total_events +=
                     static_cast<std::size_t>((*scalar)->stats.total_events);
                 counts.files_counted++;

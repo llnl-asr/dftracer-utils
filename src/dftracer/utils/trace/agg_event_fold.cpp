@@ -23,9 +23,12 @@ std::size_t AggGroupHash::operator()(const AggGroup& g) const noexcept {
 
 void set_file_key(AggKey& key, dstd::StringView fhash,
                   dstd::StringIntern& strings) {
-    if (fhash.empty()) return;
-    key.file = trace::index::schemas::dft::agg::agg_hash_of_hex(fhash);
-    if (!dstd::hash::parse_hex64(fhash))
+    // The partials keep an empty hash with the events that have none.
+    key.file = fhash.empty()
+                   ? 0
+                   : trace::index::schemas::dft::agg::agg_hash_of_hex(fhash);
+    // The zero hash has the value of another one, so it keeps its text too.
+    if (dstd::hash::parse_hex64(fhash).value_or(0) == 0)
         key.file_text = strings.get_or_insert(fhash);
 }
 
@@ -42,36 +45,54 @@ AggEventRules::AggEventRules(const AggQuery& query,
       read(read_intern),
       read_metric_ids(read),
       window_cfg(query.config),
-      read_cfg(query.config) {
+      read_cfg(query.config),
+      empty_text(strings.get_or_insert("")) {
     for (const auto& c : q.categories) {
         dstd::String storage;
         categories.emplace(
             dstd::String(trace::internal::to_lower_ascii(c, storage)));
+        spelled_categories.emplace(c);
     }
     for (const auto& n : q.names) names.emplace(n);
     for (const auto& h : q.hosts) hosts.emplace(h);
     pids.assign(q.pids.begin(), q.pids.end());
     std::sort(pids.begin(), pids.end());
+    has_time = q.ts_begin > 0 || q.ts_end < UINT64_MAX;
+    reads_times = has_time || q.window_us != 0 || q.keep.times;
     window_cfg.time_interval_us = q.window_us;
     read_cfg.compute_percentiles = q.quantiles;
+}
+
+bool AggEventRules::tells_categories(
+    const dstd::StringViewMap<std::uint64_t>& texts) const {
+    dstd::String storage;
+    for (const auto& [text, count] : texts)
+        if (categories.contains(
+                trace::internal::to_lower_ascii(text, storage)) &&
+            !spelled_categories.contains(text))
+            return false;
+    return true;
 }
 
 std::uint32_t AggEventFolder::read_allowed(
     AggIdCache& cache, const dstd::HashSet<dstd::String>& allow,
     std::uint32_t id, bool lower) {
+    if (id == dstd::StringIntern::NO_ID) return allow.empty() ? id : AGG_REJECT;
     return cache.get(id, [&](std::uint32_t i) {
-        dstd::StringView text = i == dstd::StringIntern::NO_ID
-                                    ? dstd::StringView{}
-                                    : r_.read.resolve(i);
+        const dstd::StringView text = r_.read.resolve(i);
         dstd::String storage;
-        if (lower) text = trace::internal::to_lower_ascii(text, storage);
-        if (!allow.empty() && allow.find(text) == allow.end())
+        const dstd::StringView shown =
+            lower ? trace::internal::to_lower_ascii(text, storage) : text;
+        const bool is_exact = &allow == &r_.spelled_categories;
+        if (!allow.empty() && !allow.contains(is_exact ? text : shown))
             return AGG_REJECT;
-        return r_.strings.get_or_insert(text);
+        return r_.strings.get_or_insert(shown);
     });
 }
 
 std::uint32_t AggEventFolder::read_cat(std::uint32_t id) {
+    if (r_.q.exact_categories)
+        return read_allowed(build_cat_, r_.spelled_categories, id, true);
     return read_allowed(build_cat_, r_.categories, id, true);
 }
 
@@ -93,12 +114,19 @@ std::uint32_t AggEventFolder::extra_id(const Acc& acc) {
 void AggEventFolder::add_event(
     const views::detail::FoldEvent& ev,
     const dstd::HashSet<AggGroup, AggGroupHash>* wanted) {
+    using views::detail::FieldMark;
+    using views::detail::has_mark;
     const trace::index::schemas::dft::agg::PodAccessor acc(ev, r_.read,
                                                            r_.read_metric_ids);
-    if (!trace::index::schemas::dft::agg::partial_holds(acc)) return;
-    if (ev.ts < r_.q.ts_begin || ev.ts >= r_.q.ts_end) return;
+    if (leaves_out(ev, false)) return;
+    const bool has_ts = !has_mark(ev, FieldMark::NullTs);
+    const bool has_pid = !has_mark(ev, FieldMark::NullPid);
+    if (r_.has_time &&
+        (!has_ts || ev.ts < r_.q.ts_begin || !r_.is_before_end(ev.ts)))
+        return;
     if (!r_.pids.empty() &&
-        !std::binary_search(r_.pids.begin(), r_.pids.end(), ev.pid))
+        (!has_pid ||
+         !std::binary_search(r_.pids.begin(), r_.pids.end(), ev.pid)))
         return;
     constexpr std::uint32_t NO_ID = dstd::StringIntern::NO_ID;
     std::uint32_t cat = NO_ID;
@@ -116,12 +144,16 @@ void AggEventFolder::add_event(
     }
     const AggKind kind = trace::index::schemas::dft::agg::partial_kind(acc);
     AggKey key;
-    if (r_.q.by_file) set_file_key(key, acc.arg_string("fhash"), r_.strings);
+    if (r_.q.by_file && ev.fhash_id != NO_ID)
+        set_file_key(key, r_.read.resolve(ev.fhash_id), r_.strings);
     if (wanted != nullptr) {
-        AggGroup group{cat, name, host, extra, kind};
+        const auto stored = [&](std::uint32_t id) {
+            return id == r_.empty_text ? NO_ID : id;
+        };
+        AggGroup group{stored(cat), stored(name), stored(host), extra, kind};
         if (r_.file_rows) {
             group.file = key.file;
-            group.file_text = key.file_text;
+            group.file_text = stored(key.file_text);
         }
         if (wanted->find(group) == wanted->end()) return;
     }
@@ -130,9 +162,21 @@ void AggEventFolder::add_event(
     key.name = name;
     if (r_.q.by_host) key.host = host;
     if (r_.q.by_kind) key.kind = kind;
-    if (r_.q.by_pid) key.pid = ev.pid;
-    if (r_.q.by_tid) key.tid = ev.tid;
-    if (r_.q.window_us != 0) key.window = r_.bucket(ev.ts);
+    if (r_.q.by_pid) {
+        key.pid = ev.pid;
+        if (!has_pid) key.set_null(AggNull::Pid);
+    }
+    if (r_.q.by_tid) {
+        key.tid = ev.tid;
+        if (has_mark(ev, FieldMark::NullTid)) key.set_null(AggNull::Tid);
+    }
+    if (r_.q.window_us != 0) {
+        if (has_ts)
+            key.window = r_.bucket(ev.ts);
+        else
+            key.set_null(AggNull::Window);
+    }
+    if (has_mark(ev, FieldMark::UnknownPhase)) key.set_null(AggNull::Phase);
     if (r_.q.by_extra) key.extra = extra;
 
     auto it = rows_.find(key);

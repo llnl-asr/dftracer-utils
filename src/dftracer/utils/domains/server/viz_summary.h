@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_DOMAINS_SERVER_VIZ_SUMMARY_H
 #define DFTRACER_UTILS_DOMAINS_SERVER_VIZ_SUMMARY_H
 
+#include <dftracer/utils/domains/server/viz/event_whole.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
@@ -51,8 +52,8 @@ struct VizSummary {
     /// Sparse: `buckets` holds the index of each occupied bucket, ascending,
     /// and is parallel to `cells`.
     struct Lane {
-        std::int64_t pid = 0;
-        std::int64_t tid = 0;
+        EventWhole pid = 0;
+        EventWhole tid = 0;
         dstd::Vector<std::uint32_t> buckets;
         dstd::Vector<Cell> cells;
     };
@@ -96,9 +97,8 @@ struct VizSummary {
         dstd::String name;
         dstd::String key;
         dstd::String cat;
-        std::int64_t pid =
-            0;  ///< emitting process (0 = node-level, e.g. cpu/mem)
-        std::int64_t tid = 0;
+        EventWhole pid = 0;  ///< emitting process (0 = node-level, e.g. cpu)
+        EventWhole tid = 0;
         dstd::Vector<std::uint32_t> buckets;
         dstd::Vector<double> sum;
         dstd::Vector<std::uint32_t> cnt;
@@ -136,7 +136,7 @@ struct VizSummary {
     /// window, and agg_interval_by_pid the window each process declares.
     bool has_aggregated = false;
     double agg_interval_us = 0;
-    dstd::Map<std::int64_t, double> agg_interval_by_pid;
+    dstd::Map<EventWhole, double> agg_interval_by_pid;
 
     /// The start of a process that has metadata only.
     static constexpr std::uint64_t NO_TIME =
@@ -155,8 +155,8 @@ struct VizSummary {
     /// Per-process totals for the fork hierarchy. Exact (not bucketed), so the
     /// proctree answers from here identically to a live scan.
     struct ProcRow {
-        std::int64_t pid = 0;
-        std::int64_t ppid = -1;            ///< args.ppid, -1 when absent
+        EventWhole pid = 0;
+        EventWhole ppid = NO_ID;           ///< args.ppid, NO_ID when absent
         std::uint64_t first_ts = NO_TIME;  ///< native
         std::uint64_t bytes = 0;
         std::uint64_t io_ops = 0;
@@ -170,20 +170,20 @@ struct VizSummary {
     dstd::Vector<ProcRow> procs;
 
     /// fork/clone calls that made a process: child is the pid from args.ret, or
-    /// -1 when the trace does not record it and the parent has to be inferred
-    /// by time.
+    /// NO_ID when the trace does not record it and the parent has to be
+    /// inferred by time.
     struct ForkEdge {
         std::uint64_t ts = 0;
-        std::int64_t pid = 0;
-        std::int64_t child = -1;
+        EventWhole pid = 0;
+        EventWhole child = NO_ID;
     };
     dstd::Vector<ForkEdge> forks;
 
     struct AppSpan {
         std::uint64_t begin = 0;
         std::uint64_t end = 0;
-        std::int64_t pid = 0;
-        std::int64_t tid = 0;
+        EventWhole pid = 0;
+        EventWhole tid = 0;
         /// Set for long_events so folding one back into a cell needs no parse.
         std::uint32_t name_id = std::numeric_limits<std::uint32_t>::max();
         dstd::String json;  ///< absolute ts; normalized per request
@@ -227,11 +227,10 @@ struct VizSummary {
         if (width <= 0) return -1;
         double rel = abs_ts - static_cast<double>(t_begin);
         if (rel < 0) return -1;
-        std::int64_t b = static_cast<std::int64_t>(rel / width);
-        if (b < 0) return -1;
-        if (b >= static_cast<std::int64_t>(count))
-            b = static_cast<std::int64_t>(count) - 1;
-        return b;
+        const double b = rel / width;
+        return b < static_cast<double>(count)
+                   ? static_cast<std::int64_t>(b)
+                   : static_cast<std::int64_t>(count) - 1;
     }
 
     /// A cell straddling a column boundary is split by overlap, which assumes

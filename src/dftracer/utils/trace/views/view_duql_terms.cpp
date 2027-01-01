@@ -60,6 +60,8 @@ void Applier::columns_from_view(bool records) {
             type = item_type(field).value_or(type);
         cols_.push_back(
             {dstd::String(f.name), std::move(type), is_json(field), records});
+        cols_.back().phase = records && field == "ph" &&
+                             schema_.decoder != trace::index::Decoder::Path;
     }
     if (!records) return;
     for (const auto& a : arrays_) {
@@ -346,15 +348,7 @@ dstd::Vector<dataframe::query::VectorColumn> as_terms_read(
 }  // namespace
 
 dstd::Vector<dataframe::query::VectorColumn> Applier::term_columns() const {
-    auto cols = as_terms_read(cols_);
-    if (!schema_.args_fallback ||
-        schema_.decoder == trace::index::Decoder::Path)
-        return cols;
-    // The scan names the args fhash and hhash without their prefix.
-    for (auto& c : cols)
-        if (c.record && (c.name == "fhash" || c.name == "hhash"))
-            c.name.insert(0, common::ARGS_PREFIX);
-    return cols;
+    return as_terms_read(cols_);
 }
 
 dstd::Vector<dstd::String> Applier::hidden_reads(
@@ -423,9 +417,14 @@ namespace {
 // which must then be the same in every batch.
 bool needs_types(const duql::Term& t) {
     bool out = false;
+    const auto is_condition = [](const duql::TermPtr& x) {
+        const auto* b = std::get_if<duql::TBinary>(&x->node);
+        return b && b->op >= duql::TermOp::Eq && b->op <= duql::TermOp::Or;
+    };
     duql::for_each_term(t, [&](const duql::Term& x) {
         if (const auto* b = std::get_if<duql::TBinary>(&x.node))
-            out |= b->op == duql::TermOp::Coalesce;
+            out |= b->op == duql::TermOp::Coalesce &&
+                   !(is_condition(b->left) && is_condition(b->right));
         out |= std::holds_alternative<duql::TList>(x.node);
         const auto* c = std::get_if<duql::TCall>(&x.node);
         if (!c) return;
@@ -1593,10 +1592,13 @@ Status Applier::with_column(dstd::StringView name, const dataframe::Expr& e,
     auto type = dataframe::infer_type(e, types());
     if (!type) return type.error();
     v_ = v_.with_column(std_str(name), e);
+    dataframe::query::VectorColumn made{dstd::String(name), std::move(*type)};
+    const auto from = dataframe::expr_col_index(e);
+    made.phase = from >= 0 && cols_[static_cast<std::size_t>(from)].phase;
     if (auto i = index(name))
-        cols_[*i] = {dstd::String(name), std::move(*type), false};
+        cols_[*i] = std::move(made);
     else
-        cols_.push_back({dstd::String(name), std::move(*type), false});
+        cols_.push_back(std::move(made));
     lines.push_back(dstd::fmt<"with_column {} = {}">(name, text));
     return {};
 }

@@ -377,7 +377,7 @@ class TraceViewer(SinkVerbs, LazyOps, _ext.TraceViewer):
         Busy, concurrency, utilization and active clip overlapping events
         to the intersection. Utilization divides by its length.
         """
-        return self._trace(_ext.TraceViewer.time_range(self, float(begin), float(end)))
+        return self._trace(_ext.TraceViewer.time_range(self, begin, end))
 
     @_trace_only
     def time_bucket(

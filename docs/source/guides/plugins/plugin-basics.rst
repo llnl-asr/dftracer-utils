@@ -435,10 +435,10 @@ Every
      - Meaning
    * - ``pid()`` / ``tid()``
      - ``pid`` / ``tid``
-     - process / thread id (``uint64``)
+     - process / thread id (``uint64``), 0 for an event with no such value
    * - ``ts()`` / ``dur()``
      - ``ts`` / ``dur``
-     - start timestamp / duration
+     - start timestamp / duration, 0 for an event with no such value
    * - ``has_dur()``
      - -
      - ``phase() == Phase::Complete`` (the row-fold engine tracks no per-row

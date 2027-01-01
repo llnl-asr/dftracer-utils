@@ -9,7 +9,6 @@ namespace dftracer::utils::domains::server {
 
 using namespace dftracer::utils::trace;
 using namespace dftracer::utils::trace::views;
-using dftracer::utils::json::json_number;
 
 // The files one trace file declares, and those its I/O events touched.
 struct FileCounts {
@@ -19,35 +18,30 @@ struct FileCounts {
 
 static void count_files(FileCounts& acc,
                         dstd::Span<const dstd::StringView> records) {
-    json::RecordParser parser;
-    dstd::String buf, hold;
+    EventReader reader;
+    ReadEvent event;
+    dstd::String hold;
     for (const auto record : records) {
-        buf.assign(record);
-        auto parsed = parse_string(parser, buf);
-        if (parsed.error()) parsed = json::parse_refused(parser, record);
-        if (parsed.error()) continue;
-        const auto root = parsed.value_unsafe();
+        if (!reader.read(record, HashUse::Read, event)) continue;
         // As in the summary: no counter, no aggregate and no event without a
         // time from 0 on.
-        if (simdjson::dom::element ph; root["ph"].get(ph) == simdjson::SUCCESS)
-            if (const auto phase = read_phase(ph);
-                phase == RecordPhase::Counter ||
-                phase == RecordPhase::Aggregated)
-                continue;
-        dstd::StringView text;
-        if (root["name"].get_string().get(text) == simdjson::SUCCESS &&
-            text == "FH") {
-            if (root["args"]["name"].is_string() &&
-                root["args"]["value"].get_string().get(text) ==
+        const EventScalars& s = event.scalars;
+        if (s.phase == RecordPhase::Counter ||
+            s.phase == RecordPhase::Aggregated)
+            continue;
+        if (s.name == "FH") {
+            dstd::StringView text;
+            if (event.root["args"]["name"].is_string() &&
+                event.root["args"]["value"].get_string().get(text) ==
                     simdjson::SUCCESS)
                 acc.declared.emplace(text);
             continue;
         }
-        const auto ts = root["ts"];
-        if (ts.error() || !(json_number(ts.value_unsafe()) >= 0)) continue;
-        const IoRecord io = io_of(root);
+        if (!s.has_ts || !(s.ts >= 0)) continue;
+        const IoRecord io = io_of(event);
         if (!(io.bytes.read > 0 || io.bytes.write > 0)) continue;
-        if (const auto fhash = file_hash_of(root, hold); !fhash.empty())
+        if (const auto fhash = hash_of(event.root, "fhash", hold);
+            !fhash.empty())
             acc.touched.emplace(fhash);
     }
 }
@@ -239,7 +233,7 @@ shown_spans(const HttpRequest& req, const QueryParams& params,
     const auto records = co_await collect_records(
         v, std::max<std::size_t>(1, index.max_concurrent()));
     if (!records) co_return records.error();
-    dstd::Set<dstd::Pair<std::int64_t, std::uint64_t>> starts;
+    dstd::Set<dstd::Pair<EventWhole, std::uint64_t>> starts;
     for (const auto& record : *records)
         if (EventScalars e; parse_event_scalars(record, e))
             starts.emplace(e.pid, saturate_u64(e.ts));

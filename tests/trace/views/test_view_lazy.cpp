@@ -115,7 +115,8 @@ dstd::String canonical(const trace::views::detail::ViewPlan& p) {
     for (const ViewFile& f : p.files) o << f.file_path << '|' << f.index_path;
     o << "\nquery=" << (p.query ? p.query->source() : "");
     o << "\nrange=";
-    if (p.time_range) o << p.time_range->first << ',' << p.time_range->second;
+    if (p.time_range)
+        o << p.time_range->first.us() << ',' << p.time_range->second.us();
     o << "\nphase=" << static_cast<int>(p.phase) << " all=" << p.all_records
       << " bucket=" << p.time_bucket_us << ',' << p.bucket_origin_us << ','
       << p.bucket_origin_min << " occ=" << p.occ_cell_us

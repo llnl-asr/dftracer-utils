@@ -19,6 +19,9 @@ struct Cell {
 
     LiteralValue value;
     Kind kind = Kind::Value;
+    /// The phase of a dftracer record: a number, or a text for an unknown one.
+    /// `==`, `!=` and `in` read a text such as "X" as the number it stands for.
+    bool is_phase = false;
 
     Cell() = default;
     template <class T>
@@ -29,6 +32,11 @@ struct Cell {
     static Cell null() {
         Cell c;
         c.kind = Kind::NullValue;
+        return c;
+    }
+    static Cell phase(LiteralValue v) {
+        Cell c{std::move(v)};
+        c.is_phase = true;
         return c;
     }
     /// `text` is canonical JSON (json::canonical_json_text).

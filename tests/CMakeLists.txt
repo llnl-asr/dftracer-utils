@@ -666,6 +666,7 @@ set(TEST_CPP_SOURCES
     common/test_external_sort.cpp
     common/test_spill_dir.cpp
     common/test_spill_file.cpp
+    common/test_decimal.cpp
     common/test_str_format.cpp
     common/test_hw_concurrency.cpp
     common/test_cpu_limits.cpp
@@ -752,8 +753,10 @@ set(TEST_CPP_SOURCES
     domains/server/test_viz_result_cache.cpp
     domains/server/test_viz_schema.cpp
     domains/server/test_viz_errors.cpp
+    domains/server/test_viz_filters.cpp
     domains/server/test_viz_one_file.cpp
     domains/server/test_viz_proctree.cpp
+    domains/server/test_record_event.cpp
     domains/server/test_viz_run.cpp
     domains/server/test_viz_ui.cpp
     domains/server/test_http_connection.cpp
@@ -835,6 +838,7 @@ if(DFTRACER_UTILS_TEST_PROBES)
     trace/index/test_agg_partials_store.cpp
     trace/index/test_event_cost.cpp
     trace/index/test_parse_walks.cpp
+    trace/index/test_old_index.cpp
     trace/index/test_serial_stages.cpp
     trace/index/test_stopped_owner.cpp
     runtime/scheduler/test_thread_start_failure.cpp

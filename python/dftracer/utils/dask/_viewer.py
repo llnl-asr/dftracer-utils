@@ -106,7 +106,7 @@ def _apply_plan(tv: TraceViewer, plan: _Plan) -> TraceViewer:
     if plan.phase:
         tv = tv.phase(plan.phase)
     if plan.time_range:
-        tv = tv.time_range(float(plan.time_range[0]), float(plan.time_range[1]))
+        tv = tv.time_range(*plan.time_range)
     if plan.time_unit:
         tv = tv.time_unit(plan.time_unit)
     if plan.time_scale is not None:

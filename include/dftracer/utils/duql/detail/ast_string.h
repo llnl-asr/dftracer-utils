@@ -55,9 +55,9 @@ inline void literal_to_string(dstd::String& os, const LiteralNode& lit) {
                 os += dstd::int_text(v);
             } else if constexpr (std::is_same_v<T, double>) {
                 // The shortest text that reads back as `v`. The language has no
-                // literal for the others, whose text would read as a field.
+                // literal for the others, so their texts do not parse.
                 if (!std::isfinite(v)) {
-                    os += "null";
+                    os += std::isnan(v) ? "null" : v < 0 ? "-1e999" : "1e999";
                     return;
                 }
                 const dstd::String text = dstd::double_text(v);

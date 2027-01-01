@@ -15,6 +15,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/variant.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/builtin_field.h>
 #include <dftracer/utils/duql/evaluator.h>
 #include <dftracer/utils/duql/lookup.h>
 #include <dftracer/utils/duql/numbers.h>
@@ -135,6 +136,9 @@ struct OdLeaf {
     std::uint64_t u = 0;
     double d = 0;
     dstd::StringView s;
+    // The phase of a dftracer record: a known one as its number, 1 to 4, and
+    // an unknown one as its text.
+    bool is_phase = false;
 
     bool is_string() const { return kind == Kind::String; }
     bool is_bool() const { return kind == Kind::Bool; }
@@ -169,10 +173,68 @@ dstd::Optional<dstd::StringView> as_string(const OdLeaf& v) {
 
 bool plain_string(const OdLeaf& v) { return v.is_string(); }
 
+OdLeaf leaf_of(BuiltinField field, const BuiltinValue& v,
+               const FieldRules& rules) {
+    if (rules.unfit && v.kind == BuiltinValue::Kind::Unfit &&
+        field != BuiltinField::Ph)
+        *rules.unfit |= field_bit(field);
+    OdLeaf out;
+    out.is_phase = field == BuiltinField::Ph;
+    switch (v.kind) {
+        case BuiltinValue::Kind::Null:
+        case BuiltinValue::Kind::Unfit:
+            out.kind = OdLeaf::Kind::Null;
+            break;
+        case BuiltinValue::Kind::Text:
+            out.kind = OdLeaf::Kind::String;
+            out.s = v.text;
+            break;
+        case BuiltinValue::Kind::Whole:
+            out.kind = v.number <= static_cast<std::uint64_t>(
+                                       std::numeric_limits<std::int64_t>::max())
+                           ? OdLeaf::Kind::Int
+                           : OdLeaf::Kind::UInt;
+            out.i = static_cast<std::int64_t>(v.number);
+            out.u = v.number;
+            break;
+    }
+    return out;
+}
+
+// Whether the phase `v` is the one `literal` spells, as a letter, a digit or a
+// number; unknown for a bool and for a record with no phase.
+Truth same_phase(const OdLeaf& v, const LiteralValue& literal) {
+    if (!v.is_string() && !v.is_int()) return Truth::Unknown;
+    if (const auto* text = std::get_if<dstd::String>(&literal)) {
+        if (v.is_string()) return of(v.s == *text);
+        return of(v.i == phase_code(*text));
+    }
+    if (std::holds_alternative<bool>(literal)) return Truth::Unknown;
+    const auto number =
+        v.is_string()
+            ? json::detail::exact_unsigned(v.s)
+            : dstd::Optional<std::uint64_t>(static_cast<std::uint64_t>(v.i));
+    if (!number) return Truth::No;
+    OdLeaf whole;
+    whole.kind = OdLeaf::Kind::UInt;
+    whole.u = *number;
+    return of(compare(whole, LiteralNode{literal}) == 0);
+}
+
 // YES when the value equals an element, NO when it is comparable with some
 // element and equals none, UNKNOWN when it is comparable with none.
 template <class V>
 Truth in_values(const detail::ArrayNode& values, const V& v) {
+    if constexpr (std::is_same_v<V, OdLeaf>)
+        if (v.is_phase) {
+            Truth found = Truth::Unknown;
+            for (const auto& elem : values.elements)
+                if (const Truth t = same_phase(v, elem.value); t == Truth::Yes)
+                    return t;
+                else if (t == Truth::No)
+                    found = t;
+            return found;
+        }
     if (values.set) {
         if (!plain_string(v)) return Truth::Unknown;
         return of(values.set->values.contains(*as_string(v)));
@@ -204,6 +266,20 @@ Truth apply(CompareOp op, dstd::Optional<int> c) {
             return of(*c <= 0);
     }
     return Truth::Unknown;
+}
+
+template <class V>
+Truth compare_truth(const V& v, CompareOp op, const LiteralNode& lit) {
+    if constexpr (std::is_same_v<V, OdLeaf>)
+        if (v.is_phase) {
+            if (op == CompareOp::Eq || op == CompareOp::Ne) {
+                const Truth same = same_phase(v, lit.value);
+                return op == CompareOp::Eq ? same : t_not(same);
+            }
+            // An unknown phase has no number, so no place in the order.
+            if (v.is_string()) return Truth::Unknown;
+        }
+    return apply(op, compare(v, lit));
 }
 
 // A match reaching its work limit is UNKNOWN.
@@ -1001,10 +1077,26 @@ class TermEval {
             c.value);
     }
 
+    // An unknown phase is null, as in a column.
     Value node(const TField& f) const {
+        const Value v = as_written(f);
+        const bool is_unknown = std::holds_alternative<dstd::StringView>(v) &&
+                                f.root != FieldRoot::Element &&
+                                rec_.is_phase(f);
+        return is_unknown ? Value(VNull{}) : v;
+    }
+
+    Value as_written(const TField& f) const {
         if (f.root != FieldRoot::Element) return walk(rec_.get(f), f);
         if (!element_) return VMissing{};
         return walk(*element_, f);
+    }
+
+    // The operand of a test that a plain filter runs on the phase as the
+    // record writes it.
+    Value as_written(const Term& t) const {
+        const auto* field = std::get_if<TField>(&t.node);
+        return field ? as_written(*field) : (*this)(t);
     }
 
     Value node(const TIndex& x) const {
@@ -1160,9 +1252,9 @@ class TermEval {
                 return (*this)(*b.right);
             }
             case TermOp::Eq:
-                return of_truth(apply(CompareOp::Eq, compared(b)));
+                return of_truth(same(b));
             case TermOp::Ne:
-                return of_truth(apply(CompareOp::Ne, compared(b)));
+                return of_truth(t_not(same(b)));
             case TermOp::Lt:
                 return of_truth(apply(CompareOp::Lt, compared(b)));
             case TermOp::Le:
@@ -1180,6 +1272,43 @@ class TermEval {
         return cmp((*this)(*b.left), (*this)(*b.right));
     }
 
+    // Whether the operands of `==` or `!=` are equal. A constant that meets the
+    // phase of a record compares as it does in a plain filter.
+    Truth same(const TBinary& b) const {
+        const Value l = as_written(*b.left);
+        const Value r = as_written(*b.right);
+        if (const auto t = meets_phase(*b.left, l, *b.right)) return *t;
+        if (const auto t = meets_phase(*b.right, r, *b.left)) return *t;
+        return apply(CompareOp::Eq, cmp(l, r));
+    }
+
+    // Whether the phase `v` of the field `t` is the constant `other`; nothing
+    // for another field or operand.
+    dstd::Optional<Truth> meets_phase(const Term& t, const Value& v,
+                                      const Term& other) const {
+        const auto* constant = std::get_if<TConst>(&other.node);
+        const auto* field = std::get_if<TField>(&t.node);
+        if (!constant || !field || field->root == FieldRoot::Element ||
+            !rec_.is_phase(*field))
+            return dstd::nullopt;
+        OdLeaf phase;
+        if (const auto* text = std::get_if<dstd::StringView>(&v)) {
+            phase.kind = OdLeaf::Kind::String;
+            phase.s = *text;
+        } else if (const auto* known = std::get_if<std::int64_t>(&v)) {
+            phase.kind = OdLeaf::Kind::Int;
+            phase.i = *known;
+        }
+        return std::visit(
+            [&]<class T>(const T& literal) {
+                if constexpr (std::is_same_v<T, TNull>)
+                    return Truth::Unknown;
+                else
+                    return same_phase(phase, literal);
+            },
+            constant->value);
+    }
+
     Value node(const TBetween& b) const {
         const Value v = (*this)(*b.subject);
         const Truth t = t_and(apply(CompareOp::Ge, cmp(v, (*this)(*b.low))),
@@ -1188,21 +1317,24 @@ class TermEval {
     }
 
     Value node(const TIs& is) const {
-        const Value v = (*this)(*is.subject);
+        const Value v = as_written(*is.subject);
         const bool hit = is.missing ? std::holds_alternative<VMissing>(v)
                                     : std::holds_alternative<VNull>(v);
         return hit != is.negated;
     }
 
     Value node(const TIn& in) const {
-        const Value v = (*this)(*in.subject);
+        const Value v = as_written(*in.subject);
         bool comparable = false;
         Truth t = Truth::Unknown;
         for (const auto& item : in.list) {
-            const auto c = cmp(v, (*this)(*item));
-            if (!c) continue;
+            const auto phase = meets_phase(*in.subject, v, *item);
+            const Truth same =
+                phase ? *phase
+                      : apply(CompareOp::Eq, cmp(v, as_written(*item)));
+            if (same == Truth::Unknown) continue;
             comparable = true;
-            if (*c == 0) {
+            if (same == Truth::Yes) {
                 t = Truth::Yes;
                 break;
             }
@@ -1212,7 +1344,7 @@ class TermEval {
     }
 
     Value node(const TMatch& m) const {
-        const Value v = (*this)(*m.subject);
+        const Value v = as_written(*m.subject);
         const auto s = str(v);
         if (!s || !m.compiled) return VNull{};
         const Truth t = pattern_truth(*m.compiled, *s);
@@ -1490,12 +1622,59 @@ const PathJoin& joined_path(dstd::StringView path, const PathJoin* join) {
     return made;
 }
 
+Value of_leaf(const OdLeaf& l) {
+    switch (l.kind) {
+        case OdLeaf::Kind::String:
+            return l.s;
+        case OdLeaf::Kind::Bool:
+            return l.b;
+        case OdLeaf::Kind::Int:
+            return l.i;
+        case OdLeaf::Kind::UInt:
+            return l.u;
+        case OdLeaf::Kind::Double:
+            return l.d;
+        case OdLeaf::Kind::Container:
+        case OdLeaf::Kind::Null:
+        case OdLeaf::Kind::Other:
+            break;
+    }
+    return VNull{};
+}
+
+// The built-in field a leaf reads by its table, or None. A path into the
+// value, such as `name[0]`, reads the raw member.
+BuiltinField table_field(const FieldRules& rules, const PathJoin& join) {
+    return rules.builtins ? join.builtin : BuiltinField::None;
+}
+
+BuiltinField table_field(const FieldRules& rules, const TField& f) {
+    return f.neg_at >= f.steps.size()
+               ? table_field(rules, joined_path(f.base, f.join.get()))
+               : BuiltinField::None;
+}
+
+// Text made for the built-in fields of one record, kept until the next one.
+thread_local dstd::StringArena t_builtin_text{256};
+
 // A JSON record. With `args_fallback`, a bare name absent from the record
 // resolves under "args.", where dftracer keeps domain fields; a name present
 // as null does not.
 struct JsonRecord {
     const JsonValue& event;
-    bool args_fallback;
+    FieldRules rules;
+
+    // The value of `field`, or nothing when the record has none.
+    dstd::Optional<OdLeaf> builtin(BuiltinField table) const {
+        simdjson::dom::object root;
+        if (event.element().get_object().get(root)) return dstd::nullopt;
+        const auto found = find_builtin(table, root);
+        if (!found) return dstd::nullopt;
+        return leaf_of(table,
+                       read_builtin(table, found->value, t_builtin_text,
+                                    rules.line, found->place),
+                       rules);
+    }
 
     JsonValue read(const PathJoin::Keys& k) const {
         if (!k.valid) return JsonValue();
@@ -1505,13 +1684,21 @@ struct JsonRecord {
     JsonValue lookup(dstd::StringView name, const PathJoin* join) const {
         const PathJoin& j = joined_path(name, join);
         JsonValue v = read(j.path);
-        if (args_fallback && !v.exists() && !common::has_args_prefix(name))
+        if (rules.args_fallback && !v.exists() &&
+            !common::has_args_prefix(name))
             v = read(j.args);
         return v;
     }
 
     template <class Leaf>
     Truth field(const detail::FieldNode& f, Leaf&& leaf) const {
+        if (const BuiltinField b =
+                table_field(rules, joined_path(f.path, f.join.get()));
+            b != BuiltinField::None) {
+            const dstd::Optional<OdLeaf> l = f.any ? dstd::nullopt : builtin(b);
+            return l && l->kind != OdLeaf::Kind::Null ? leaf(*l)
+                                                      : Truth::Unknown;
+        }
         const JsonValue v = lookup(f.path, f.join.get());
         if (!f.any) {
             if (!v.exists() || v.is_null()) return Truth::Unknown;
@@ -1528,9 +1715,18 @@ struct JsonRecord {
     }
 
     Value get(const TField& f) const {
+        if (const BuiltinField b = table_field(rules, f);
+            b != BuiltinField::None) {
+            const dstd::Optional<OdLeaf> l = builtin(b);
+            return l ? of_leaf(*l) : Value(VMissing{});
+        }
         const JsonValue v = lookup(f.base, f.join.get());
         if (!v.exists()) return VMissing{};
         return of_element(v.element());
+    }
+
+    bool is_phase(const TField& f) const {
+        return table_field(rules, f) == BuiltinField::Ph;
     }
 };
 
@@ -1552,6 +1748,7 @@ struct MapRecord {
             const auto it = fields.find(f.path);
             if (it == fields.end() || !scalar(it->second))
                 return Truth::Unknown;
+            if (it->second.is_phase) return leaf(phase_leaf(it->second.value));
             return leaf(it->second.value);
         }
         bool is_array = false;
@@ -1572,6 +1769,23 @@ struct MapRecord {
         const auto it = fields.find(f.base);
         if (it == fields.end()) return VMissing{};
         return of_cell(it->second);
+    }
+
+    bool is_phase(const TField& f) const {
+        const auto it = fields.find(f.base);
+        return it != fields.end() && it->second.is_phase;
+    }
+
+    static OdLeaf phase_leaf(const LiteralValue& v) {
+        BuiltinValue out;
+        if (const auto* text = std::get_if<dstd::String>(&v)) {
+            out.kind = BuiltinValue::Kind::Text;
+            out.text = *text;
+        } else if (const auto* n = std::get_if<std::int64_t>(&v)) {
+            out.kind = BuiltinValue::Kind::Whole;
+            out.number = static_cast<std::uint64_t>(*n);
+        }
+        return leaf_of(BuiltinField::Ph, out, {});
     }
 };
 
@@ -1619,6 +1833,12 @@ using OnDemand = simdjson::ondemand::value;
 
 char first_char(OnDemand& v) { return v.raw_json_token().data()[0]; }
 
+// The text of the line from `v` on.
+dstd::StringView rest_of(const OnDemandEvent& ev, OnDemand& v) {
+    const char* const at = v.raw_json_token().data();
+    return {at, static_cast<std::size_t>(ev.text.data() + ev.text.size() - at)};
+}
+
 // An error other than "not there", "wrong type" or "past the end" leaves the
 // iterator unusable, so it marks the line broken: no later read of it counts.
 void note(const OnDemandEvent& ev, simdjson::error_code code) {
@@ -1663,11 +1883,8 @@ struct Resolver {
 OdLeaf read_leaf(const OnDemandEvent& ev, OnDemand& v,
                  dstd::StringView axis_path = {}) {
     OdLeaf out;
-    const dstd::StringView head = v.raw_json_token();
-    const char c = head.data()[0];
-    const dstd::StringView tail(
-        head.data(), static_cast<std::size_t>(ev.text.data() + ev.text.size() -
-                                              head.data()));
+    const dstd::StringView tail = rest_of(ev, v);
+    const char c = tail.data()[0];
     switch (c) {
         case '{':
         case '[':
@@ -1765,20 +1982,31 @@ OdLeaf read_leaf(const OnDemandEvent& ev, OnDemand& v,
 // `args_fallback` is set, and a name present as null does not.
 struct OnDemandRecord {
     const OnDemandEvent& event;
-    bool args_fallback;
-    // The field read last and its value, never a container: conditions on one
-    // field in a row, such as a range, look it up once.
+    FieldRules rules;
+    // The field read last, what it was read as and its value, never a
+    // container: conditions on one field in a row, such as a range, look it up
+    // once.
     mutable dstd::StringView last_path = {};
+    mutable BuiltinField last_table = BuiltinField::None;
     mutable OdLeaf last = {};
 
-    bool same_as_last(dstd::StringView path) const {
-        return !last_path.empty() && last_path == path && !event.broken;
+    bool same_as_last(dstd::StringView path, BuiltinField table) const {
+        return !last_path.empty() && last_path == path && last_table == table &&
+               !event.broken;
     }
 
-    // Reads the value `v` found for `path`.
-    const OdLeaf& read(dstd::StringView path, od::OnDemand& v,
-                       bool direct) const {
-        last = od::read_leaf(event, v, direct ? path : dstd::StringView());
+    // Reads the value `v` found for `path`, by `table` when it has one.
+    const OdLeaf& read(dstd::StringView path, od::OnDemand& v, bool direct,
+                       BuiltinField table) const {
+        if (table == BuiltinField::None) {
+            last = od::read_leaf(event, v, direct ? path : dstd::StringView());
+        } else {
+            last = leaf_of(
+                table,
+                read_builtin(table, od::rest_of(event, v), event.strings),
+                rules);
+        }
+        last_table = table;
         last_path =
             last.kind == OdLeaf::Kind::Container ? dstd::StringView() : path;
         return last;
@@ -1786,15 +2014,16 @@ struct OnDemandRecord {
 
     // `direct` tells whether `out` is at `path` itself, not a value found
     // under "args." in its place.
-    bool lookup(dstd::StringView path, const PathJoin* join, od::OnDemand& out,
+    bool lookup(dstd::StringView path, const PathJoin& join, od::OnDemand& out,
                 bool& direct) const {
         const od::Resolver resolver{event};
-        const PathJoin& j = joined_path(path, join);
         direct = true;
-        if (resolver.resolve(j.path, out)) return true;
+        if (resolver.resolve(join.path, out)) return true;
         direct = false;
-        if (!args_fallback || common::has_args_prefix(path)) return false;
-        return resolver.resolve(j.args, out);
+        if (!rules.args_fallback || common::has_args_prefix(path) ||
+            table_field(rules, join) == BuiltinField::Ph)
+            return false;
+        return resolver.resolve(join.args, out);
     }
 
     template <class Leaf>
@@ -1802,11 +2031,14 @@ struct OnDemandRecord {
         const auto known = [&](const OdLeaf& l) {
             return l.kind == OdLeaf::Kind::Null ? Truth::Unknown : leaf(l);
         };
-        if (!f.any && same_as_last(f.path)) return known(last);
+        const PathJoin& join = joined_path(f.path, f.join.get());
+        const BuiltinField table = table_field(rules, join);
+        if (!f.any && same_as_last(f.path, table)) return known(last);
+        if (f.any && table != BuiltinField::None) return Truth::Unknown;
         od::OnDemand v;
         bool direct = false;
-        if (!lookup(f.path, f.join.get(), v, direct)) return Truth::Unknown;
-        if (!f.any) return known(read(f.path, v, direct));
+        if (!lookup(f.path, join, v, direct)) return Truth::Unknown;
+        if (!f.any) return known(read(f.path, v, direct, table));
         simdjson::ondemand::array arr;
         if (od::first_char(v) != '[') return Truth::Unknown;
         if (const auto code = v.get_array().get(arr)) {
@@ -1830,34 +2062,21 @@ struct OnDemandRecord {
 
     Value get(const TField& f) const {
         od::OnDemand v;
-        if (!same_as_last(f.base)) {
+        const BuiltinField table = table_field(rules, f);
+        if (!same_as_last(f.base, table)) {
             bool direct = false;
-            if (!lookup(f.base, f.join.get(), v, direct)) return VMissing{};
-            read(f.base, v, direct);
+            if (!lookup(f.base, joined_path(f.base, f.join.get()), v, direct))
+                return VMissing{};
+            read(f.base, v, direct, table);
         }
-        const OdLeaf& l = last;
-        switch (l.kind) {
-            case OdLeaf::Kind::String:
-                return l.s;
-            case OdLeaf::Kind::Bool:
-                return l.b;
-            case OdLeaf::Kind::Int:
-                return l.i;
-            case OdLeaf::Kind::UInt:
-                return l.u;
-            case OdLeaf::Kind::Double:
-                return l.d;
-            case OdLeaf::Kind::Container:
-                return t_scratch.parse(json::detail::value_extent(
-                    dstd::StringView(v.raw_json_token().data(),
-                                     static_cast<std::size_t>(
-                                         event.text.data() + event.text.size() -
-                                         v.raw_json_token().data()))));
-            case OdLeaf::Kind::Null:
-            case OdLeaf::Kind::Other:
-                break;
-        }
-        return VNull{};
+        if (last.kind == OdLeaf::Kind::Container)
+            return t_scratch.parse(
+                json::detail::value_extent(od::rest_of(event, v)));
+        return of_leaf(last);
+    }
+
+    bool is_phase(const TField& f) const {
+        return table_field(rules, f) == BuiltinField::Ph;
     }
 };
 
@@ -1868,7 +2087,7 @@ Truth eval(const detail::QueryNode& node, const Record& rec) {
             using T = std::decay_t<decltype(n)>;
             if constexpr (std::is_same_v<T, detail::CompareNode>) {
                 return rec.field(n.field, [&](const auto& v) {
-                    return apply(n.op, compare(v, n.value));
+                    return compare_truth(v, n.op, n.value);
                 });
             } else if constexpr (std::is_same_v<T, detail::InNode>) {
                 return rec.field(n.field, [&](const auto& v) {
@@ -1907,8 +2126,9 @@ Truth eval(const detail::QueryNode& node, const Record& rec) {
 }  // namespace
 
 Truth evaluate_truth(const detail::QueryNode& node, const JsonValue& event,
-                     bool args_fallback) {
-    return eval(node, JsonRecord{event, args_fallback});
+                     FieldRules rules) {
+    if (rules.builtins) t_builtin_text.clear();
+    return eval(node, JsonRecord{event, rules});
 }
 
 Truth evaluate_truth(const detail::QueryNode& node, const ValueMap& fields) {
@@ -1916,20 +2136,20 @@ Truth evaluate_truth(const detail::QueryNode& node, const ValueMap& fields) {
 }
 
 Truth evaluate_truth(const detail::QueryNode& node, const OnDemandEvent& event,
-                     bool args_fallback) {
-    const Truth t = eval(node, OnDemandRecord{event, args_fallback});
+                     FieldRules rules) {
+    const Truth t = eval(node, OnDemandRecord{event, rules});
     return event.broken ? Truth::Unknown : t;
 }
 
 bool evaluate(const detail::QueryNode& node, const OnDemandEvent& event,
-              bool args_fallback) {
-    const Truth t = eval(node, OnDemandRecord{event, args_fallback});
+              FieldRules rules) {
+    const Truth t = eval(node, OnDemandRecord{event, rules});
     return t == Truth::Yes && !event.broken;
 }
 
 bool evaluate(const detail::QueryNode& node, const JsonValue& event,
-              bool args_fallback) {
-    return evaluate_truth(node, event, args_fallback) == Truth::Yes;
+              FieldRules rules) {
+    return evaluate_truth(node, event, rules) == Truth::Yes;
 }
 
 bool evaluate(const detail::QueryNode& node, const ValueMap& fields) {

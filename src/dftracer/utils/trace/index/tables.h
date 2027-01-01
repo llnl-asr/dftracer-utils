@@ -324,6 +324,10 @@ bool extension_current(const Snapshot& snapshot, const FileRef& file,
 dstd::Result<bool> read_extension_current(const Snapshot& snapshot,
                                           const FileRef& file,
                                           store::IndexExtension ext);
+/// Copies the records of built-in @p ext of @p file into @p build and finishes
+/// it there. A copy that is not current adds nothing.
+dstd::Result<void> copy_extension(const Snapshot& snapshot, const FileRef& file,
+                                  store::IndexExtension ext, FileBuild& build);
 /// Whether a scan is to write @p ext of the file: it is not current, or it is
 /// the statistics of evidence that names no schema, which prunes nothing. False
 /// when the copy or the schema of the evidence cannot be read.

@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/common/str_format.h>
 #include <dftracer/utils/dataframe/field_stat.h>
+#include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/internal/utils.h>
@@ -12,9 +13,7 @@
 #include <algorithm>
 #include <cstdint>
 
-// Generic per-event field extraction over an EventSource, written once so it
-// runs identically over a live simdjson element (DomSource) and the interned
-// POD (PodSource).
+// Generic per-event field extraction over an EventSource.
 namespace dftracer::utils::trace::views::detail {
 
 // "size" is the io-cat-derived byte size, ret becoming size for POSIX/STDIO
@@ -63,8 +62,8 @@ dstd::Optional<dftracer::utils::dataframe::FieldNum> agg_field_typed_t(
         auto ts = src.number_typed("ts");
         auto dur = src.number_typed("dur");
         if (ts && dur)
-            return dftracer::utils::dataframe::FieldNum::of(ts->as_u64() +
-                                                            dur->as_u64());
+            return dftracer::utils::dataframe::FieldNum::of(
+                dstd::bits::add_sat(ts->as_u64(), dur->as_u64()));
     }
     return dstd::nullopt;
 }

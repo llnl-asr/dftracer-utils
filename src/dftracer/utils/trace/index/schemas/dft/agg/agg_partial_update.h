@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_TRACE_INDEX_SCHEMAS_DFT_AGG_AGG_PARTIAL_UPDATE_H
 #define DFTRACER_UTILS_TRACE_INDEX_SCHEMAS_DFT_AGG_AGG_PARTIAL_UPDATE_H
 
+#include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/agg_partial.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_config.h>
@@ -13,19 +14,20 @@ namespace dftracer::utils::trace::index::schemas::dft::agg {
 
 class PartialSink {
    public:
-    PartialSink(AggPartial& partial, std::uint64_t pid,
-                const AggregationConfig& cfg, TimeBin* bin)
+    PartialSink(AggPartial& partial, dstd::Optional<std::uint64_t> pid,
+                bool has_ts, const AggregationConfig& cfg, TimeBin* bin)
         : p_(partial),
           bin_(bin),
           pid_(pid),
-          percentiles_(cfg.compute_percentiles) {}
+          percentiles_(cfg.compute_percentiles),
+          has_ts_(has_ts) {}
 
     void add_count(std::uint64_t n) {
         p_.count += n;
         if (bin_ != nullptr) bin_->count += n;
     }
     void span(std::uint64_t ts, std::uint64_t len) {
-        p_.add_span(pid_, ts, ts + len);
+        if (has_ts_) p_.add_span(pid_, ts, dstd::bits::add_sat(ts, len));
     }
     void duration(std::uint64_t dur) {
         ++p_.count;
@@ -73,8 +75,9 @@ class PartialSink {
    private:
     AggPartial& p_;
     TimeBin* bin_;
-    std::uint64_t pid_;
+    dstd::Optional<std::uint64_t> pid_;
     bool percentiles_;
+    bool has_ts_;
 };
 
 /// Whether the per-name partial holds the event. A record whose phase the View
@@ -118,9 +121,12 @@ void fold_into_partial(AggPartial& partial, const Acc& acc,
                        const MetricArgs& args, const AggregationConfig& cfg,
                        TimeBin* bin = nullptr) {
     const auto fhash = acc.arg_string("fhash");
-    partial.observe(acc.pid(), acc.tid(),
-                    fhash.empty() ? 0 : agg_hash_of_hex(fhash));
-    PartialSink sink(partial, acc.pid(), cfg, bin);
+    dstd::Optional<std::uint64_t> pid;
+    dstd::Optional<std::uint64_t> tid;
+    if (acc.has_pid()) pid = acc.pid();
+    if (acc.has_tid()) tid = acc.tid();
+    partial.observe(pid, tid, fhash.empty() ? 0 : agg_hash_of_hex(fhash));
+    PartialSink sink(partial, pid, acc.has_ts(), cfg, bin);
     accumulate_event_metrics(acc, args, cfg, sink);
 }
 

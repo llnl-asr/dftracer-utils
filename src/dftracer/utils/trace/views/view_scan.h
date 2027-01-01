@@ -182,6 +182,13 @@ coro::CoroTask<dstd::Result<dstd::Vector<ScanUnit>>> gather_units(
     const ViewPlan& plan, const ViewDefinition& vdef,
     std::uint64_t& skipped_out);
 
+/// See ViewDefinition::reads_builtins.
+std::uint16_t read_builtins(const ViewPlan& plan);
+
+/// Logs the one warning of a scan of `units` for the values in `unfit`.
+void warn_unfit(const ViewPlan& plan, const UnfitValues& unfit,
+                dstd::Span<const ScanUnit> units);
+
 /// Takes the events of one batch of a scan slot.
 using BatchFn = dstd::Function<dstd::Result<void>(
     std::size_t, dstd::Span<const dstd::StringView>)>;

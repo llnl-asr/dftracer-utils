@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
 
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
@@ -137,9 +138,10 @@ inline String int_text(I v) {
 }
 
 /// Parse a double from @p text like std::from_chars: no leading
-/// whitespace or '+', `ptr` at the first byte not consumed, `ec` set when no
-/// number starts there. Falls back to strtod on a copy where libc++ lacks the
-/// floating-point overload.
+/// whitespace or '+', `ptr` at the first byte not consumed, `ec` set and `out`
+/// left as it was when no number starts there or it is past the double range.
+/// Falls back to strtod on a copy where libc++ lacks the floating-point
+/// overload.
 inline std::from_chars_result from_chars_double(StringView text,
                                                 double& out) noexcept {
     const char* const first = text.data();
@@ -148,17 +150,35 @@ inline std::from_chars_result from_chars_double(StringView text,
     if (first == last || *first == ' ' || *first == '+')
         return {first, std::errc::invalid_argument};
     char buf[64];
-    const std::size_t n = static_cast<std::size_t>(last - first);
-    const std::size_t len = n < sizeof(buf) - 1 ? n : sizeof(buf) - 1;
-    for (std::size_t i = 0; i < len; ++i) buf[i] = first[i];
-    buf[len] = 0;
+    String longer;
+    const char* copy = buf;
+    // "inf" and "nan" are words. Without the cut strtod also reads "0x10".
+    const char lead = text[text.size() > 1 && *first == '-' ? 1 : 0];
+    if (lead != 'i' && lead != 'I' && lead != 'n' && lead != 'N')
+        text = text.substr(0, text.find_first_not_of("+-.0123456789eE"));
+    else
+        text = text.substr(0, sizeof(buf) - 1);
+    if (text.size() < sizeof(buf)) {
+        buf[text.copy(buf, text.size())] = 0;
+    } else {
+        longer = String(text);
+        copy = longer.c_str();
+    }
     char* end = nullptr;
-    const double v = std::strtod(buf, &end);
-    if (end == buf) return {first, std::errc::invalid_argument};
+    errno = 0;
+    const double v = std::strtod(copy, &end);
+    if (end == copy) return {first, std::errc::invalid_argument};
+    const char* const stop = first + (end - copy);
+    if (errno == ERANGE && (v == 0 || std::isinf(v)))
+        return {stop, std::errc::result_out_of_range};
     out = v;
-    return {first + (end - buf), std::errc{}};
+    return {stop, std::errc{}};
 #else
-    return std::from_chars(first, last, out);
+    // libc++ also writes infinity or zero for a number out of range.
+    double v = 0;
+    const std::from_chars_result r = std::from_chars(first, last, v);
+    if (r.ec == std::errc{}) out = v;
+    return r;
 #endif
 }
 

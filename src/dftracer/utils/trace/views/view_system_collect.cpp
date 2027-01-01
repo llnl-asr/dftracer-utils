@@ -6,8 +6,10 @@
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/builtin_field.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/trace/index/index.h>
+#include <dftracer/utils/trace/index/plan/file_index_data.h>
 #include <dftracer/utils/trace/index/plan/prune.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/agg_store.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_config.h>
@@ -26,6 +28,8 @@
 namespace dftracer::utils::trace::views::detail {
 
 namespace {
+
+using trace::index::plan::StoredZero;
 
 constexpr dstd::StringView SYS_CATEGORY = "sys";
 
@@ -108,6 +112,21 @@ dstd::Optional<dstd::Vector<Root>> covering_roots(const ViewPlan& plan,
                 *file, trace::index::store::IndexExtension::Agg,
                 root.params_hash) != trace::index::Freshness::Current) {
             why = "a file whose aggregation data is stale";
+            return dstd::nullopt;
+        }
+        trace::index::plan::FileIndexData data;
+        const auto bound =
+            trace::index::plan::bind_file(data, root.snapshot, *file);
+        using duql::BuiltinField;
+        const bool is_held =
+            bound.has_value() && *bound &&
+            data.holds_builtin(BuiltinField::Ph) &&
+            data.holds_builtin(BuiltinField::Cat) &&
+            data.stored_zero(BuiltinField::Name) != StoredZero::Unknown &&
+            data.stored_zero(BuiltinField::Hhash) != StoredZero::Unknown &&
+            data.stored_zero(BuiltinField::Ts) == StoredZero::Value;
+        if (!is_held || data.error) {
+            why = "an index that does not hold the fields as a scan reads them";
             return dstd::nullopt;
         }
         root.files.push_back(&f);

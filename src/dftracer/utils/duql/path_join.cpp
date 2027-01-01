@@ -27,6 +27,7 @@ void fill_path_join(dstd::StringView path, PathJoin& out) {
     static thread_local dstd::String scratch;
     static thread_local dstd::String args;
     out.source.assign(path);
+    out.builtin = builtin_field(path);
     join_keys(path, out.path, scratch);
     args.assign("args.");
     args.append(path);

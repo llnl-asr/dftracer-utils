@@ -170,6 +170,11 @@ struct ChunkMetadata {
         dstd::Vector<dstd::String>{};
 };
 
+/// Among the paths of a chunk that has lines which are no record, as "[": those
+/// lines were seen, and `records` counts each record with no phase. An older
+/// build lists no such path and counts no such record.
+inline constexpr dstd::StringView OTHER_LINES_PATH = "";
+
 inline constexpr std::size_t METADATA_VALUES_CAP = 64;
 
 /// Adds `value` to a sorted @ref ChunkMetadata list, which becomes nullopt past

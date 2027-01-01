@@ -103,6 +103,48 @@ TEST_SUITE("PhaseSeedStore") {
         CHECK(got->ts_max == 10000);
     }
 
+    TEST_CASE("a record with no time and an end past the range give no stats") {
+        const auto stats_of = [](dstd::StringView members) {
+            dftu_utils_test::TestEnvironment env(0);
+            const dstd::Path gz = env.dir() / "t.pfw.gz";
+            dftu_utils_test::write_gz_trace(
+                gz, dstd::fmt<R"({"ph":1,"name":"a","pid":1,"tid":1,"ts":3,)"
+                              R"("dur":1})"
+                              "\n"
+                              R"({"ph":1,"name":"b","pid":1,"tid":1{}})"
+                              "\n">(members));
+            build_index(gz);
+            return index_stats(*plan_of(gz));
+        };
+        CHECK(stats_of(R"(,"ts":9,"dur":4)")->ts_max == 13);
+        // Neither an index of this build nor of an older one tells these.
+        CHECK_FALSE(stats_of(R"(,"dur":900)").has_value());
+        const auto largest = stats_of(R"(,"ts":9,"dur":18446744073709551615)");
+        REQUIRE(largest.has_value());
+        CHECK(largest->ts_min == 3);
+        CHECK(largest->ts_max == UINT64_MAX);
+    }
+
+    TEST_CASE("a first start at the largest time is not read as no start") {
+        const auto stats_of = [](dstd::Span<const TestEvent> events) {
+            dftu_utils_test::TestEnvironment env(0);
+            const dstd::Path gz = env.dir() / "t.pfw.gz";
+            dftu_utils_test::write_gz_trace(gz, trace_text(events));
+            build_index(gz);
+            return index_stats(*plan_of(gz));
+        };
+        const TestEvent sole[] = {{UINT64_MAX, 0}};
+        const TestEvent after_zero[] = {{0, 1}, {UINT64_MAX, 0}};
+        const TestEvent before[] = {{UINT64_MAX - 1, 0}, {UINT64_MAX, 0}};
+        // The index has the largest time where no event starts past 0.
+        CHECK_FALSE(stats_of(sole).has_value());
+        CHECK_FALSE(stats_of(after_zero).has_value());
+        const auto two = stats_of(before);
+        REQUIRE(two.has_value());
+        CHECK(two->ts_min == UINT64_MAX - 1);
+        CHECK(two->ts_max == UINT64_MAX);
+    }
+
     TEST_CASE("the stats of several files are merged") {
         dftu_utils_test::TestEnvironment env(0);
         const dstd::Vector<TestEvent> other = {{700, 5}, {20000, 15}, {650, 1}};

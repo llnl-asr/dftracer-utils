@@ -1283,6 +1283,23 @@ dstd::Result<bool> read_extension_current(const Snapshot& snapshot,
     return IndexAccess::copy_current(info, file, ext == Ext::Catalog);
 }
 
+dstd::Result<void> copy_extension(const Snapshot& snapshot, const FileRef& file,
+                                  store::IndexExtension ext, FileBuild& build) {
+    const auto held = read_extension_current(snapshot, file, ext);
+    if (!held.has_value()) return held.error();
+    const auto state = extension_state(snapshot, file, ext);
+    if (!*held || !state) return {};
+    auto copied =
+        scan_payloads(snapshot, file, read_ns(ext), "",
+                      [&](dstd::StringView key, dstd::StringView body) {
+                          put_value(build, ext, key, body);
+                          return true;
+                      });
+    if (!copied) return copied;
+    build.finish(ext, state->params_hash);
+    return {};
+}
+
 dstd::Result<dstd::Vector<dstd::Pair<dstd::String, store::ColumnType>>>
 file_column_types(const Snapshot& snapshot, const FileRef& file) {
     dstd::Vector<dstd::Pair<dstd::String, store::ColumnType>> out;

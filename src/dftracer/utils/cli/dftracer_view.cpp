@@ -589,24 +589,31 @@ static bool parse_params(const ViewArgParse& cli, duql::Params& out) {
     return true;
 }
 
+using TimeWindow = dstd::Pair<trace::TimeBound, trace::TimeBound>;
+
 static bool parse_time_range(dstd::StringView time_range_str,
-                             dstd::Optional<dstd::Pair<double, double>>& out) {
-    auto comma = time_range_str.find(',');
+                             dstd::Optional<TimeWindow>& out) {
+    const auto read =
+        [](dstd::StringView text) -> dstd::Optional<trace::TimeBound> {
+        if (const auto whole = dstd::from_chars<std::uint64_t>(text))
+            return trace::TimeBound(*whole);
+        if (const auto us = dstd::from_chars<double>(text))
+            return trace::TimeBound(*us);
+        return dstd::nullopt;
+    };
+    const auto comma = time_range_str.find(',');
+    const bool has_both = comma != dstd::StringView::npos;
     const auto min_ts =
-        comma == dstd::StringView::npos
-            ? dstd::nullopt
-            : dstd::from_chars<double>(time_range_str.substr(0, comma));
+        has_both ? read(time_range_str.substr(0, comma)) : dstd::nullopt;
     const auto max_ts =
-        comma == dstd::StringView::npos
-            ? dstd::nullopt
-            : dstd::from_chars<double>(time_range_str.substr(comma + 1));
+        has_both ? read(time_range_str.substr(comma + 1)) : dstd::nullopt;
     if (!min_ts || !max_ts) {
         DFTRACER_UTILS_LOG_ERROR(
             "Invalid --time-range format. Use: min,max (e.g., "
             "1000000,2000000)");
         return false;
     }
-    out = dstd::Pair<double, double>(*min_ts, *max_ts);
+    out = TimeWindow(*min_ts, *max_ts);
     return true;
 }
 
@@ -771,7 +778,7 @@ struct ViewRun {
     ViewDefinition view;
     dstd::StringView duql_str;
     duql::Params duql_params;
-    dstd::Optional<dstd::Pair<double, double>> time_range;
+    dstd::Optional<TimeWindow> time_range;
     dstd::Vector<GroupKey> group_keys;
     dstd::Vector<AggSpec> agg_specs;
     dstd::Vector<dstd::String> ct_partition;

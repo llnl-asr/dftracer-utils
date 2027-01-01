@@ -27,7 +27,7 @@ dstd::Result<void> StreamRowFold::step(const FoldBatch& batch) {
     for (std::size_t i = 0; i < total; ++i) {
         const FoldEvent& ev = batch.events[i];
         const bool k =
-            !leaves_out(ev.phase, keep_metadata_) &&
+            !leaves_out(ev, keep_metadata_) &&
             (target == RecordPhase::Unknown || ev.phase == target) &&
             (!branch_ || !branch_->query ||
              pod_matches(*branch_->query, ev, *intern_, qmap_, qkeys_));

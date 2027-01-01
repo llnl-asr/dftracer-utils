@@ -613,10 +613,21 @@ Preparation prepare(const ViewPlan& plan, bool index_records, PrepSource from,
     q.config.extra_group_keys = std::move(build_extra);
     q.by_kind = true;
     q.quantiles = wants_quantiles(plan);
+    const auto reads_time = [&plan](dstd::StringView f) {
+        const dstd::String field = tier_field(plan, f);
+        return field == "ts" || field == "te";
+    };
+    q.keep.times =
+        index_records ||
+        std::any_of(plan.agg.begin(), plan.agg.end(), [&](const AggSpec& s) {
+            return reads_time(s.field) || reads_time(s.by);
+        });
     // The dftracer line parser does not read a path-decoded file.
     q.reread = !p.by_path;
     q.from_trace = trace;
     q.memory_budget = plan.memory_budget;
+    q.reads_builtins = read_builtins(plan);
+    q.warns = !plan.is_inner_scan;
     if (buckets) q.window_us = plan.time_bucket_us;
 
     if (plan.query && !scan) {
@@ -624,6 +635,7 @@ Preparation prepare(const ViewPlan& plan, bool index_records, PrepSource from,
         if (extract_sets(plan, duql::detail::QueryAccess::root(*plan.query),
                          sets)) {
             q.categories = std::move(sets.categories);
+            q.exact_categories = true;
             q.names = std::move(sets.names);
             q.hosts = std::move(sets.hosts);
             q.pids = std::move(sets.pids);
@@ -651,6 +663,8 @@ dataframe::FieldStat field_stat(
         fs = p.size;
     } else if (field == "offset") {
         fs = p.offset;
+    } else if ((field == "ts" || field == "te") && p.ts > p.ts_last_start) {
+        // No event has a start.
     } else if (field == "ts") {
         fs.n = p.count;
         fs.min = static_cast<double>(p.ts);
@@ -712,19 +726,17 @@ class Seeder {
         return state;
     }
 
-    // A file key of a row without a file hash is null, as a scan keys it.
+    // A key of events that have no value for it is null, as a scan keys it.
     void keys_of(const AggKey& key, dstd::Vector<dstd::String>& out,
                  dstd::Vector<std::uint8_t>& nulls) const {
         out.clear();
         nulls.clear();
         if (has_bucket_) {
             out.emplace_back(dstd::to_string(key.window));
-            nulls.push_back(false);
+            nulls.push_back(key.is_null(AggNull::Window));
         }
         for (const auto& gk : keys_) {
-            nulls.push_back(is_file_key(gk.kind) &&
-                            key.file_text == dstd::StringIntern::NO_ID &&
-                            key.file == 0);
+            nulls.push_back(is_null_key(gk.kind, key));
             dstd::String v = group_value(gk, key);
             if (gk.transform != GroupKey::Transform::None) {
                 if (resolver_ && key_is_resolved(gk.kind))
@@ -773,10 +785,33 @@ class Seeder {
                                                : texts_.resolve(id);
     }
 
-    static bool is_file_key(GroupKey::Kind kind) {
-        return kind == GroupKey::Kind::Fhash ||
-               kind == GroupKey::Kind::FilePath ||
-               kind == GroupKey::Kind::FileName;
+    static bool is_null_key(GroupKey::Kind kind, const AggKey& key) {
+        constexpr std::uint32_t NO_ID = dstd::StringIntern::NO_ID;
+        switch (kind) {
+            case GroupKey::Kind::Name:
+                return key.name == NO_ID;
+            case GroupKey::Kind::Cat:
+                return key.cat == NO_ID;
+            case GroupKey::Kind::Pid:
+                return key.is_null(AggNull::Pid);
+            case GroupKey::Kind::Tid:
+                return key.is_null(AggNull::Tid);
+            case GroupKey::Kind::Fhash:
+            case GroupKey::Kind::FilePath:
+            case GroupKey::Kind::FileName:
+                return key.file_text == NO_ID && key.file == 0;
+            case GroupKey::Kind::Hhash:
+            case GroupKey::Kind::HostName:
+                return key.host == NO_ID;
+            case GroupKey::Kind::IoCat:
+            case GroupKey::Kind::AccPat:
+            case GroupKey::Kind::Arg:
+            case GroupKey::Kind::Rank:
+            case GroupKey::Kind::Field:
+            case GroupKey::Kind::Expr:
+                return false;
+        }
+        return false;
     }
 
     dstd::String group_value(const GroupKey& gk, const AggKey& k) const {
@@ -866,7 +901,9 @@ dataframe::AggStatePtr seed_rows_of(const ViewPlan& plan, AggInputSpec spec,
     dstd::Vector<std::uint8_t> nulls;
     const bool events_only = plan.phase == Phase::Events;
     for (const auto& [key, partial] : rows) {
-        if (events_only && key.kind != AggKind::Event) continue;
+        if (events_only &&
+            (key.kind != AggKind::Event || key.is_null(AggNull::Phase)))
+            continue;
         seeder.keys_of(key, texts_of_row, nulls);
         seeder.seed(*state, texts_of_row, nulls, partial);
     }
@@ -1067,7 +1104,8 @@ coro::CoroTask<dstd::Result<bool>> partials_collect_index_records(
     dstd::Vector<dataframe::AggSeedDomain> other_events, other_profiles;
     bool has_producer_aggregates = false;
     for (const auto& [key, partial] : result.rows) {
-        if (key.kind == AggKind::System) continue;
+        if (key.kind == AggKind::System || key.is_null(AggNull::Phase))
+            continue;
         seeder.keys_of(key, keys, nulls);
         if (!whole) {
             joined.clear();

@@ -1543,7 +1543,7 @@ ScanPlan phase(const ScanPlan& plan, Phase p) {
     return next;
 }
 
-ScanPlan time_range(const ScanPlan& plan, double begin, double end) {
+ScanPlan time_range(const ScanPlan& plan, TimeBound begin, TimeBound end) {
     if (auto role = detail::require_role(*plan, "time_range"); !role)
         return failed_plan(plan, role.error());
     auto next = clone(plan);

@@ -13,6 +13,8 @@
 #include <dftracer/utils/trace/index/cache/phase_seed_store.h>
 #include <dftracer/utils/trace/index/cache/plan_inputs.h>
 #include <dftracer/utils/trace/index/cache/rollup_store.h>
+#include <dftracer/utils/trace/index/extensions/kinds/time_bounds.h>
+#include <dftracer/utils/trace/index/plan/file_index_data.h>
 #include <dftracer/utils/trace/index/plan/prune.h>
 #include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
@@ -74,6 +76,14 @@ dstd::Optional<InputStats> index_input_stats(
                 (*registered)->decoder != trace::index::Decoder::Dftracer)
                 return dstd::nullopt;
         }
+        // An older build counts a time that is a text or an arg as none and a
+        // record whose phase is null as an event.
+        plan::FileIndexData data;
+        const auto bound = plan::bind_file(data, snapshot, *file);
+        if (!bound.has_value() || !data.holds_builtin(duql::BuiltinField::Ph) ||
+            !data.holds_builtin(duql::BuiltinField::Ts) ||
+            !data.holds_builtin(duql::BuiltinField::Dur))
+            return dstd::nullopt;
         auto scalar = trace::index::scalar_stats(snapshot, *file);
         if (!scalar) {
             DFTRACER_UTILS_LOG_WARN(
@@ -83,10 +93,23 @@ dstd::Optional<InputStats> index_input_stats(
         }
         if (!*scalar) return dstd::nullopt;
         const auto& stats = (*scalar)->stats;
+        const auto bounds =
+            extensions::kinds::file_time_bounds(snapshot, *file);
+        if (!bounds || (bounds->valid &&
+                        bounds->max_timestamp_us > stats.max_timestamp_us))
+            return dstd::nullopt;
+        // A record with no time counts as one at 0, which ends at its duration.
+        if (stats.max_timestamp_us <= stats.duration_max_us &&
+            data.stored_zero(duql::BuiltinField::Ts) != plan::StoredZero::Value)
+            return dstd::nullopt;
+        // No start past 0 and a start at the largest time look the same.
+        constexpr auto NO_START = std::numeric_limits<std::uint64_t>::max();
+        if (stats.min_nonzero_timestamp_us == NO_START &&
+            stats.max_timestamp_us == NO_START)
+            return dstd::nullopt;
         total.event_count += stats.total_events;
         total.ts_max = std::max(total.ts_max, stats.max_timestamp_us);
-        if (stats.min_nonzero_timestamp_us !=
-            std::numeric_limits<std::uint64_t>::max()) {
+        if (stats.min_nonzero_timestamp_us != NO_START) {
             total.ts_min = any_start ? std::min(total.ts_min,
                                                 stats.min_nonzero_timestamp_us)
                                      : stats.min_nonzero_timestamp_us;

@@ -415,6 +415,34 @@ TEST_CASE("DFTracer Replay - a field is read by its unescaped name") {
     }
 }
 
+TEST_CASE("DFTracer Replay - a field reads as a query reads it") {
+    const dstd::Path dir = dftu_utils_test::make_unique_test_path("replay_odd");
+    REQUIRE(dstd::fs::create_directories(dir).has_value());
+    const dstd::Path gz = dir / "trace.pfw.gz";
+    // Each record is a read of pid 7 at 100 for 5 on the file 9.
+    dftu_utils_test::write_gz_trace(
+        gz,
+        R"({"ph":1,"name":"read","cat":"5","pid":7,"tid":1,"ts":100,"dur":5,"args":{"fhash":"9"}}
+{"ph":1,"name":"read","cat":5,"pid":"7","tid":"1","ts":"1e2","dur":5.0,"args":{"fhash":9}}
+{"ph":1,"tid":1,"args":{"name":"read","cat":"5","pid":7,"ts":100,"dur":5,"fhash":"9"}}
+{"ph":1,"name":"read","cat":"5","args.pid":7,"tid":1,"ts":100,"dur":5,"fhash":"9","args":{"fhash":"8"}}
+)");
+    ReplayEngine engine(tuned_config([](ReplayConfig&) {}));
+    const dstd::Vector<Trace> traces =
+        dftu_utils_test::ok(streamed_traces(engine, gz).get());
+    REQUIRE(traces.size() == 4);
+    for (std::size_t i = 0; i < traces.size(); ++i) {
+        CAPTURE(i);
+        CHECK(traces[i].func_name == "read");
+        CHECK(traces[i].cat == "5");
+        CHECK(traces[i].pid == 7);
+        CHECK(traces[i].tid == 1);
+        CHECK(traces[i].time_start == 100);
+        CHECK(traces[i].duration == 5.0);
+        CHECK(traces[i].fhash == "9");
+    }
+}
+
 TEST_CASE("DFTracer Replay - openat creates its file") {
     const dstd::Path dir = dftu_utils_test::make_unique_test_path("replay_at");
     REQUIRE(dstd::fs::create_directories(dir).has_value());

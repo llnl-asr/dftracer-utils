@@ -872,8 +872,12 @@ dstd::Optional<CacheKey> cache_key(const detail::ViewPlan& given,
                                        static_cast<int>(plan.all_records));
         if (plan.time_range)
             key += dstd::fmt<"\n{}..{}">(
-                duql::number_text(plan.time_range->first),
-                duql::number_text(plan.time_range->second));
+                detail::edge_text(
+                    plan.time_range->first,
+                    duql::number_text(plan.time_range->first.us())),
+                detail::edge_text(
+                    plan.time_range->second,
+                    duql::number_text(plan.time_range->second.us())));
     }
     const auto sig = trace::index::cache::lookup_signature(plan, key);
     if (!sig) return dstd::nullopt;

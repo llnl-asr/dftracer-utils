@@ -853,9 +853,10 @@ def test_a_viewer_filters_the_fields_as_the_record_holds_them(tmp_path):
     for form, want in (
         (ph == "X", every),
         (ph.is_in(["X"]), every),
-        (ph == 1, []),
-        (ph.is_in([1]), []),
-        (~ph.is_in([1]), every),
+        (ph == 1, every),
+        (ph.is_in([1]), every),
+        (~ph.is_in([1]), []),
+        (ph == "C", []),
         (dur == 5, every),
         (dur.is_in([5]), every),
         (dur.is_in([5.0, 7.5]), every),

@@ -107,7 +107,7 @@ dstd::Result<dstd::SharedPtr<const detail::CatalogForms>> catalog_forms(
 dstd::Result<TimeMetric> time_metric(const ScanPlan& plan);
 ScanPlan filter(const ScanPlan& plan, Query q);
 ScanPlan phase(const ScanPlan& plan, Phase p);
-ScanPlan time_range(const ScanPlan& plan, double begin, double end);
+ScanPlan time_range(const ScanPlan& plan, TimeBound begin, TimeBound end);
 ScanPlan time_bucket(const ScanPlan& plan, std::uint64_t interval_us);
 ScanPlan time_bucket(const ScanPlan& plan, std::uint64_t interval_us,
                      std::uint64_t origin_us);

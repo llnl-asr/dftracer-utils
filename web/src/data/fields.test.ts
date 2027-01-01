@@ -9,6 +9,11 @@ describe("fields", () => {
     expect(textClause("cat", "POSIX")).toBe('cat == "POSIX"');
   });
 
+  it("selects the lane of the events with no pid or tid", () => {
+    expect(laneClause("-1", "")).toBe("(pid is null or pid is missing)");
+    expect(laneClause("4", "-1")).toBe("(pid == 4 and (tid is null or tid is missing))");
+  });
+
   it("names a path schema's roles and its text entity values", () => {
     setSchema({
       id: "weblog",

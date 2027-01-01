@@ -63,13 +63,9 @@ CASES = [
     ("n", "1e2", "`args.n` >= 100"),
     ("pid", "7.7e1", "pid == 77"),
     ("pid", "77.0", "pid in [77, 99]"),
-    ("pid", "77.5", "pid > 77"),
-    ("pid", "-5", "pid < 0"),
     ("tid", "7.7e1", "tid == 77"),
     ("ts", "9.9e9", "ts > 9000000000"),
-    ("ts", "9900000000.5", "ts > 9000000000"),
     ("dur", "5e6", "dur == 5000000"),
-    ("dur", "5000000.5", "dur > 1000000"),
     ("dur", "100.000000000000000", "dur == 100"),
     # A double holds this fraction as 100.
     ("n", "99.99999999999999999", "`args.n` == 100"),
@@ -93,6 +89,29 @@ def test_a_filter_keeps_a_number_in_any_spelling(tmp_path, field, text, where):
         some = indexer.explain("`args.k` < 10")[0]["read"]
         assert 0 < len(some) < len(indexer.explain("`args.k` >= 0")[0]["read"])
     assert _rows(dftu.trace.TraceViewer(str(path), index_dir=str(index)), where) == ODD
+
+
+@pytest.mark.parametrize(
+    ("field", "text", "where"),
+    [
+        ("pid", "77.5", "pid > 77"),
+        ("pid", "-5", "pid < 0"),
+        ("ts", "9900000000.5", "ts > 9000000000"),
+        ("dur", "5000000.5", "dur > 1000000"),
+    ],
+)
+def test_a_filter_reads_null_for_a_number_that_the_field_cannot_hold(tmp_path, field, text, where):
+    path = tmp_path / "odd.pfw.gz"
+    _write(path, field, text)
+    index = tmp_path / "idx"
+    _index(path, index)
+    for viewer in (
+        dftu.trace.TraceViewer(str(path)),
+        dftu.trace.TraceViewer(str(path), index_dir=str(index)),
+    ):
+        assert _rows(viewer, where) == []
+        kept = f"`args.k` >= {ODD[0]} and `args.k` <= {ODD[-1]}"
+        assert _rows(viewer, f"{kept} and {field} is not null") == []
 
 
 @pytest.mark.parametrize(
@@ -162,9 +181,7 @@ def test_a_fixed_field_reads_as_the_filter_compares(tmp_path, field, text):
         dftu.trace.TraceViewer(str(path), index_dir=str(index)),
     ]
     for viewer in viewers:
-        # A loose dur reads null; a loose pid, tid or ts reads 0.
-        loose = None if field == "dur" else 0
-        assert _column(viewer, field) == ([7000] if exact else [loose]) * len(ODD)
+        assert _column(viewer, field) == ([7000] if exact else [None]) * len(ODD)
         assert _odd_rows(viewer, f"{field} == 7000") == (ODD if exact else [])
         assert _odd_rows(viewer, f"{field} in [7000, 1]") == (ODD if exact else [])
     lazies = [dftu.scan_file(str(path), str(index)), dftu.scan_file(str(path))]
@@ -209,9 +226,8 @@ def test_a_fixed_field_reads_its_digits_exactly(tmp_path, field, text, value):
         dftu.trace.TraceViewer(str(path)),
         dftu.trace.TraceViewer(str(path), index_dir=str(index)),
     ]
-    loose = None if field == "dur" else 0
     for viewer in viewers:
-        assert _column(viewer, field) == [loose if value is None else value] * len(ODD)
+        assert _column(viewer, field) == [value] * len(ODD)
         # A duql integer literal is an int64.
         if value is not None and value < 2**63:
             assert _odd_rows(viewer, f"{field} == {value}") == ODD

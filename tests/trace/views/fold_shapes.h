@@ -104,7 +104,8 @@ inline const Shape SHAPES[] = {
      "ph=1 pid=0 tid=0 ts=0 dur=4 cat=- name=\"n\" fh=- hh=- args{\"a\"=i1} "
      "top{} sp{}"},
     {"no_ph", R"j({"name":"n","ts":3,"args":{"a":1}})j",
-     "ph=0 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
+     "ph=0 pid=0 tid=0 ts=3 dur=- cat=- name=\"n\" fh=- hh=- args{\"a\"=i1} "
+     "top{} sp{}"},
     {"no_ph_empty", R"j({})j",
      "ph=0 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
     {"ph_int_1", R"j({"ph":1})j",
@@ -131,20 +132,20 @@ inline const Shape SHAPES[] = {
      "ph=0 pid=0 tid=0 ts=0 dur=- cat=- name=\"n\" fh=- hh=- args{} top{} "
      "sp{}"},
     {"ph_double", R"j({"ph":1.0,"name":"n"})j",
-     "ph=0 pid=0 tid=0 ts=0 dur=- cat=- name=\"n\" fh=- hh=- args{} top{} "
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=\"n\" fh=- hh=- args{} top{} "
      "sp{}"},
     {"ph_null", R"j({"ph":null,"name":"n"})j",
      "ph=0 pid=0 tid=0 ts=0 dur=- cat=- name=\"n\" fh=- hh=- args{} top{} "
-     "sp{}"},
+     "sp{\"ph\":0t}"},
     {"ph_bool", R"j({"ph":true,"name":"n"})j",
      "ph=0 pid=0 tid=0 ts=0 dur=- cat=- name=\"n\" fh=- hh=- args{} top{} "
      "sp{}"},
     {"ph_array", R"j({"ph":[1],"name":"n"})j",
      "ph=0 pid=0 tid=0 ts=0 dur=- cat=- name=\"n\" fh=- hh=- args{} top{} "
-     "sp{}"},
+     "sp{\"ph\":0t}"},
     {"ph_object", R"j({"ph":{"a":1},"name":"n"})j",
      "ph=0 pid=0 tid=0 ts=0 dur=- cat=- name=\"n\" fh=- hh=- args{} top{} "
-     "sp{}"},
+     "sp{\"ph\":0t}"},
     {"ph_uint64_max", R"j({"ph":18446744073709551615,"name":"n"})j",
      "ph=0 pid=0 tid=0 ts=0 dur=- cat=- name=\"n\" fh=- hh=- args{} top{} "
      "sp{}"},
@@ -167,29 +168,36 @@ inline const Shape SHAPES[] = {
      "ph=1 pid=0 tid=0 ts=18446744073709551615 dur=- cat=- name=- fh=- hh=- "
      "args{} top{} sp{}"},
     {"ts_bigint", R"j({"ph":1,"ts":123456789012345678901234567890})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} "
+     "sp{\"ts\":0t}"},
     {"ts_negative", R"j({"ph":1,"ts":-1})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} "
+     "sp{\"ts\":0t}"},
     {"ts_int64_min", R"j({"ph":1,"ts":-9223372036854775808})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} "
+     "sp{\"ts\":0t}"},
     {"ts_double_integral", R"j({"ph":1,"ts":1.0})j",
      "ph=1 pid=0 tid=0 ts=1 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
     {"ts_exponent", R"j({"ph":1,"ts":1e3})j",
      "ph=1 pid=0 tid=0 ts=1000 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
     {"ts_double", R"j({"ph":1,"ts":1.5})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} "
+     "sp{\"ts\":0t}"},
     {"ts_string", R"j({"ph":1,"ts":"5"})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=5 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
     {"ts_bool", R"j({"ph":1,"ts":true})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} "
+     "sp{\"ts\":0t}"},
     {"ts_null", R"j({"ph":1,"ts":null})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} "
+     "sp{\"ts\":0t}"},
     {"ts_zero", R"j({"ph":1,"ts":0})j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
     {"ts_minus_zero", R"j({"ph":1,"ts":-0})j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
     {"pid_negative", R"j({"ph":1,"pid":-5,"tid":-6})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} "
+     "sp{\"pid\":0t \"tid\":0t}"},
     {"pid_max",
      R"j({"ph":1,"pid":18446744073709551615,"tid":9223372036854775807})j",
      "ph=1 pid=18446744073709551615 tid=9223372036854775807 ts=0 dur=- cat=- "
@@ -203,11 +211,13 @@ inline const Shape SHAPES[] = {
     {"dur_zero", R"j({"ph":1,"dur":0})j",
      "ph=1 pid=0 tid=0 ts=0 dur=0 cat=- name=- fh=- hh=- args{} top{} sp{}"},
     {"dur_double", R"j({"ph":1,"dur":1.5})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} "
+     "sp{\"dur\":0t}"},
     {"dur_string", R"j({"ph":1,"dur":"7"})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=0 dur=7 cat=- name=- fh=- hh=- args{} top{} sp{}"},
     {"dur_negative", R"j({"ph":1,"dur":-5})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} "
+     "sp{\"dur\":0t}"},
     {"id_and_type_ignored",
      R"j({"ph":1,"id":5,"type":3,"extra":{"a":1},"name":"n"})j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=\"n\" fh=- hh=- args{} top{} "
@@ -229,12 +239,14 @@ inline const Shape SHAPES[] = {
      "\xC3\xA9\xF0\x9F\x98\x80"
      "\" fh=- hh=- args{} top{} sp{}"},
     {"cat_name_empty", R"j({"ph":1,"cat":"","name":""})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=\"\" name=\"\" fh=- hh=- args{} top{} "
+     "sp{}"},
     {"name_escaped_key", R"j({"ph":1,"name":"x"})j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=\"x\" fh=- hh=- args{} top{} "
      "sp{}"},
     {"cat_name_not_string", R"j({"ph":1,"cat":5,"name":[1]})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=\"5\" name=- fh=- hh=- args{} top{} "
+     "sp{\"name\":0t}"},
     {"args_ints",
      R"j({"ph":1,"args":{"a":1,"b":-2,"c":0,"d":9223372036854775807,"e":-9223372036854775808}})j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{\"a\"=i1 "
@@ -382,8 +394,8 @@ inline const Shape SHAPES[] = {
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=\"f1\" hh=\"h1\" "
      "args{\"x\"=i1} top{} sp{}"},
     {"fhash_not_string", R"j({"ph":1,"args":{"fhash":3,"hhash":null,"x":1}})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{\"x\"=i1} top{} "
-     "sp{}"},
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=\"3\" hh=- args{\"x\"=i1} "
+     "top{} sp{\"hhash\":0t}"},
     {"fhash_dup", R"j({"ph":1,"args":{"fhash":"a","fhash":"b","hhash":"c"}})j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=\"a\" hh=\"c\" args{} top{} "
      "sp{}"},
@@ -391,7 +403,8 @@ inline const Shape SHAPES[] = {
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=\"a\" hh=- args{} top{} "
      "sp{}"},
     {"fhash_dup_good_after_bad", R"j({"ph":1,"args":{"fhash":3,"fhash":"a"}})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=\"3\" hh=- args{} top{} "
+     "sp{}"},
     {"fhash_escaped", R"j({"ph":1,"args":{"fhash":"a\"b","hhash":"c"}})j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=\"a\\\"b\" hh=\"c\" args{} "
      "top{} sp{}"},
@@ -400,7 +413,8 @@ inline const Shape SHAPES[] = {
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- "
      "args{\"o.fhash\"=s\"z\" \"x\"=i1} top{} sp{}"},
     {"fhash_container", R"j({"ph":1,"args":{"fhash":{"a":1},"hhash":[1]}})j",
-     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} sp{}"},
+     "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} "
+     "sp{\"fhash\":0t \"hhash\":0t}"},
     {"fhash_empty", R"j({"ph":1,"args":{"fhash":"","hhash":""}})j",
      "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=\"\" hh=\"\" args{} top{} "
      "sp{}"},
@@ -779,8 +793,8 @@ inline String describe_path(const FoldEvent& ev, const StringIntern& intern) {
         dftracer::utils::dstd::fmt_append<"{}:{}">(out, intern.resolve(id),
                                                    static_cast<int>(tag));
     }
-    dftracer::utils::dstd::fmt_append<"} unc={} bp={}">(out, ev.unconverted,
-                                                        ev.by_path ? 1 : 0);
+    dftracer::utils::dstd::fmt_append<"} unc={} bp={}">(
+        out, unconverted_count(ev), ev.by_path ? 1 : 0);
     return out;
 }
 

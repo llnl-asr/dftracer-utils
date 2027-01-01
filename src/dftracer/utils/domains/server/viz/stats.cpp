@@ -4,6 +4,7 @@
 #include <dftracer/utils/domains/server/viz/handlers.h>
 #include <dftracer/utils/domains/server/viz/internal.h>
 #include <dftracer/utils/domains/server/viz/summary_build.h>
+#include <dftracer/utils/duql/evaluator.h>
 #include <dftracer/utils/duql/query.h>
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/trace/schema.h>
@@ -212,7 +213,7 @@ coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
     // query carries only the user's field filters (a wide-open ts range keeps
     // build_viz_view's own ts clause a no-op) - otherwise it would reject the
     // enclosers, whose ts precedes `begin`.
-    ViewDefinition view = build_viz_view(params, 0.0, 4e18, 0, fields);
+    ViewDefinition view = build_viz_view(params, 0.0, 0x1p64, 0, fields);
 
     // Whole-run enclosers (started long before the window) are taken from the
     // summary long-event list; shorter ones from a scan back bounded by the
@@ -276,43 +277,23 @@ coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
     if (view.query) sv = sv.filter(*view.query);
 
     auto fold_events = [begin, end, event_begin, &windows, &gcol, cov_bw,
-                        &fields](StatMap& acc,
-                                 dstd::Span<const dstd::StringView> events) {
-        thread_local dftracer::utils::json::RecordParser parser;
-        thread_local dstd::String buf;
-        fields.for_each_event(events, [&](dstd::StringView ev) {
-            // simdjson's SIMD stages read up to SIMDJSON_PADDING bytes past
-            // the JSON; a bare std::string leaves those uninitialised.
-            // Zero- pad the reused buffer and parse only the event's
-            // length.
-            const std::size_t len = ev.size();
-            buf.assign(ev);
-            buf.resize(len + simdjson::SIMDJSON_PADDING);
-            auto res = parser.parse(buf.data(), len,
-                                    /*realloc_if_needed=*/false);
-            if (res.error()) res = json::parse_refused(parser, ev);
-            if (res.error()) return;
-            auto root = res.value_unsafe();
-            if (!root.is_object()) return;
-            auto tr = root["ts"];
-            if (tr.error()) return;
-            double ts = json_number(tr.value_unsafe());
-            auto phr = root["ph"];
-            const auto phase = phr.error()
-                                   ? trace::RecordPhase::Unknown
-                                   : trace::read_phase(phr.value_unsafe());
+                        &fields, use = hash_use(gcol)](
+                           StatMap& acc,
+                           dstd::Span<const dstd::StringView> events) {
+        fields.for_each_event(events, use, [&](const ReadEvent& ev) {
+            const auto root = ev.root;
+            const EventScalars& event = ev.scalars;
+            if (!event.has_ts) return;
+            const double ts = event.ts;
             // A counter sample is not a call, as in the summary.
-            if (phase == trace::RecordPhase::Counter) return;
-            const bool is_agg = phase == trace::RecordPhase::Aggregated;
+            if (event.phase == trace::RecordPhase::Counter) return;
+            const bool is_agg = event.phase == trace::RecordPhase::Aggregated;
             // Plain events opening before `event_begin` are served from
             // long_events below; skip here to not double-count.
             if (!is_agg && ts < event_begin) return;
             dstd::String key = extract_group_value(root, gcol);
             if (is_agg) {
-                std::int64_t pid = 0;
-                if (auto pr = root["pid"]; !pr.error())
-                    pid = saturate_i64(json_number(pr.value_unsafe()));
-                const double interval_native = windows.of(pid);
+                const double interval_native = windows.of(event.pid);
                 if (!(interval_native > 0)) return;
                 double lo = std::max(begin, ts);
                 double hi = std::min(end, ts + interval_native);
@@ -339,9 +320,8 @@ coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
                 a.add(cnt * f, sum * f, dmin, dmax);
                 a.mark(lo, hi, begin, cov_bw);
             } else {
-                auto dr = root["dur"];
-                if (dr.error()) return;
-                double dur = json_number(dr.value_unsafe());
+                if (!event.has_dur) return;
+                const double dur = event.dur;
                 double lo = std::max(begin, ts);
                 double hi = std::min(end, ts + dur);
                 // An instant counts at its time.
@@ -360,29 +340,39 @@ coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
     // Whole-run enclosers that opened before the scan-back window. The scan's
     // query filter did not see these, so re-apply it per event.
     if (s) {
-        const auto fallback = index.record_schema().args_fallback
-                                  ? duql::ArgsFallback::On
-                                  : duql::ArgsFallback::Off;
-        json::Document document;
+        // The rules of the scan's own filter.
+        const duql::FieldRules rules{
+            .args_fallback = index.record_schema().args_fallback,
+            .builtins = !fields.by_path};
+        json::RecordParser parser;
+        dstd::String buf;
         for (const auto& sp : s->long_events) {
             // The scan covers the starts from `event_begin` on.
             if (!long_event_in(sp, begin, event_begin, 0)) continue;
-            auto root = document.parse(sp.json);
-            if (!root) continue;
+            buf = sp.json;
+            auto parsed = parse_string(parser, buf);
+            if (parsed.error()) parsed = json::parse_refused(parser, sp.json);
+            simdjson::dom::element root;
+            if (parsed.get(root) != simdjson::SUCCESS) continue;
             if (view.query) {
                 // A path record's own fields are the event's args.
-                const auto own =
-                    fields.by_path ? root->find("args") : dstd::nullopt;
-                if (fields.by_path && !own) continue;
-                if (!view.query->matches(own ? *own : *root, fallback))
+                simdjson::dom::element own = root;
+                if (fields.by_path &&
+                    root["args"].get(own) != simdjson::SUCCESS)
+                    continue;
+                duql::FieldRules own_rules = rules;
+                own_rules.line = sp.json;
+                if (!duql::evaluate(
+                        duql::detail::QueryAccess::root(*view.query),
+                        json::JsonValue(own), own_rules))
                     continue;
             }
             EventScalars span;
-            if (!parse_event_scalars(*root, span)) continue;
+            if (!parse_event_scalars(root, span)) continue;
             const double lo = std::max(begin, span.ts);
             const double hi = std::min(end, span.ts + span.dur);
             if (hi <= lo) continue;
-            auto& a = by_key[extract_group_value(*root, gcol)];
+            auto& a = by_key[extract_group_value(root, gcol)];
             a.add(1.0, hi - lo, span.dur, span.dur);
             a.mark(lo, hi, begin, cov_bw);
         }

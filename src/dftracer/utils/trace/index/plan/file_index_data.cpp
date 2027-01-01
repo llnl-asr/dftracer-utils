@@ -11,6 +11,7 @@
 #include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/index/tables.h>
 
+#include <algorithm>
 #include <utility>
 
 namespace dftracer::utils::trace::index::plan {
@@ -178,19 +179,87 @@ bool FileIndexData::covers_fixed(dstd::StringView path) {
     return !text || holds_text(seen);
 }
 
-bool FileIndexData::fills_events(dstd::StringView name) {
+dstd::Optional<std::uint64_t> FileIndexData::event_count() {
     const auto stats = trace::index::scalar_stats(*snapshot, *file);
     if (!stats.has_value()) {
         fail(stats.error());
-        return false;
+        return dstd::nullopt;
     }
-    if (!*stats) return false;
+    if (!*stats) return dstd::nullopt;
+    return (*stats)->stats.total_events;
+}
+
+bool FileIndexData::holds_builtin(duql::BuiltinField field) {
+    using duql::BuiltinField;
+    if (by_path || !has_catalog()) return false;
+    if (field == BuiltinField::Ph) {
+        // The build notes an event of an unknown phase as a null `name`.
+        const auto& stat = path_stat("name");
+        const auto events = event_count();
+        constexpr auto NULL_BIT = 1U
+                                  << static_cast<unsigned>(PathType::NullValue);
+        return events &&
+               (stat ? stat->count == *events && (stat->seen & NULL_BIT) == 0
+                     : *events == 0);
+    }
+    const dstd::StringView name = duql::builtin_name(field);
+    if (!covers_fixed(name)) return false;
+    return !duql::is_number_field(field) || zones_hold(name);
+}
+
+bool FileIndexData::zones_hold(dstd::StringView name) {
+    const auto events = event_count();
+    if (!events) return false;
+    std::uint64_t seen = 0;
+    for (const auto& [granule, zone] : zones_of(name)) {
+        if (!zone.exact()) return false;
+        seen += zone.observed;
+    }
+    return seen == *events;
+}
+
+StoredZero FileIndexData::stored_zero(duql::BuiltinField field) {
+    using duql::BuiltinField;
+    if (!holds_builtin(field)) return StoredZero::Unknown;
+    const dstd::StringView name = duql::builtin_name(field);
+    const auto& zones = zones_of(name);
+    if (duql::is_number_field(field))
+        return std::all_of(zones.begin(), zones.end(),
+                           [](const auto& entry) {
+                               const auto& zone = entry.second;
+                               // The zones of pid and tid hold texts, and "0"
+                               // is the first one.
+                               return zone.is_numeric()
+                                          ? zone.min_double().value_or(0) > 0
+                                          : zone.has_bounds() &&
+                                                zone.min_string() != "0";
+                           })
+                   ? StoredZero::Value
+                   : StoredZero::Unknown;
+    const bool is_hash =
+        field == BuiltinField::Fhash || field == BuiltinField::Hhash;
+    const auto& stat =
+        path_stat(is_hash ? dstd::fmt<"args.{}">(name) : dstd::String(name));
+    const std::uint64_t texts = stat ? stat->count : 0;
+    if (texts == event_count()) return StoredZero::Value;
+    // The zones count the texts that are not empty.
+    std::uint64_t filled = 0;
+    for (const auto& [granule, zone] : zones) {
+        if (!zone.present) return StoredZero::Unknown;
+        filled += *zone.present;
+    }
+    return filled == texts ? StoredZero::Missing : StoredZero::Unknown;
+}
+
+bool FileIndexData::fills_events(dstd::StringView name) {
+    const auto total = event_count();
+    if (!total) return false;
     std::uint64_t events = 0;
     for (const auto& [granule, zone] : zones_of(name)) {
         if (!zone.present || *zone.present != zone.observed) return false;
         events += zone.observed;
     }
-    return events == (*stats)->stats.total_events;
+    return events == *total;
 }
 
 bool FileIndexData::holds_text(dstd::StringView path) {
@@ -397,8 +466,13 @@ const auto& FileIndexData::evidence(Cache& cache, dstd::StringView path,
 const FileIndexData::Zones& FileIndexData::zones(dstd::StringView path) {
     if (const auto& name = evidence_name(path)) return zones_of(*name);
     // The zones of `dur` bound it under args too.
-    if (!by_path && path == "dur" && has_catalog() && !has_below("args.dur"))
-        return zones_of(path);
+    if (!by_path && path == "dur" && has_catalog() && !has_below("args.dur")) {
+        // They leave out a text there, which may be a number.
+        const auto& arg = path_stat("args.dur");
+        if (!arg ||
+            (arg->seen & (1U << static_cast<unsigned>(PathType::String))) == 0)
+            return zones_of(path);
+    }
     return no_zones_;
 }
 
@@ -514,6 +588,30 @@ dstd::Optional<bool> FileIndexData::posting_contains(dstd::StringView path,
     }
     posting_membership_.emplace(key, *present);
     return *present;
+}
+
+void bind_file(FileIndexData& data, const trace::index::Snapshot& snapshot,
+               const trace::index::FileRef& file,
+               const trace::index::RecordSchema& schema) {
+    data.snapshot = &snapshot;
+    data.file = &file;
+    data.by_path = schema.decoder == Decoder::Path;
+    data.args_fallback = schema.args_fallback;
+    data.converted_by = data.by_path ? &schema : nullptr;
+}
+
+dstd::Result<bool> bind_file(FileIndexData& data,
+                             const trace::index::Snapshot& snapshot,
+                             const trace::index::FileRef& file) {
+    data.snapshot = &snapshot;
+    data.file = &file;
+    if (!trace::index::extension_state(snapshot, file, IndexExtension::Profile))
+        return true;
+    const auto made = trace::index::made_schema(snapshot, file);
+    if (!made.has_value()) return made.error();
+    if (!*made) return false;
+    bind_file(data, snapshot, file, **made);
+    return true;
 }
 
 }  // namespace dftracer::utils::trace::index::plan

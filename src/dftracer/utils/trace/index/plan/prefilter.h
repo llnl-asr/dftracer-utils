@@ -20,16 +20,18 @@ struct PrefilterKernel;
 /// parsed; with none, every line may match. Each clause needs one of its
 /// needles: a quoted string or an integer's digits from `==` and `in`, an
 /// integer also passing when written with a fraction or an exponent that
-/// reads as it. Each range needs a
-/// number after a key ending in its field's last segment (`"ts"`, `"args.ts"`)
-/// that meets its bounds and, for a long `in` list of integers, is one of
-/// them. JSON may spell a key or a string in escapes, so a line with a
-/// backslash passes a range and a clause with a string needle.
+/// reads as it, for a built-in number field also inside a string. Each range
+/// needs a number after a key ending in its field's last segment (`"ts"`,
+/// `"args.ts"`) that meets its bounds and, for a long `in` list of integers, is
+/// one of them. JSON may spell a key or a string in escapes, so a line with a
+/// backslash passes a range and a clause that a string may meet.
 class Prefilter {
    public:
     /// No clauses: every line may match.
     Prefilter();
-    explicit Prefilter(const duql::Query& q);
+    /// With @p builtins, a line may match through a value that a built-in field
+    /// converts, such as `"pid":"7"` for `pid == 7`.
+    explicit Prefilter(const duql::Query& q, bool builtins = false);
 
     bool empty() const {
         return parts_.clauses.empty() && parts_.ranges.empty();
@@ -85,6 +87,8 @@ class Prefilter {
         std::size_t pivot = 0;
         /// Whether the search looks for the byte before `pivot` too.
         bool pair = false;
+        /// Whether a text after the key may be a number of the field.
+        bool reads_text = false;
         /// The values of an `in` list of integers, sorted.
         dstd::Vector<std::int64_t> integers;
         /// `integers` as doubles, sorted.
@@ -99,8 +103,8 @@ class Prefilter {
         /// Each needle by its pivot byte, or all by `literals`.
         Needles,
         /// One pass for a needle's pair of bytes or for what hides a needle:
-        /// an escape, or for integer needles a number with a fraction or an
-        /// exponent.
+        /// an escape where a string may hold one, or for integer needles a
+        /// number with a fraction or an exponent.
         Pairs,
     };
 
@@ -130,6 +134,9 @@ class Prefilter {
         dstd::Vector<Test> tests;
         /// Per clause, the values of its integer needles.
         dstd::Vector<dstd::Vector<double>> numbers;
+        /// Per clause, whether a text may spell one of `numbers`, as "1e3"
+        /// does for a built-in field.
+        dstd::Vector<bool> reads_text;
         /// Per Test::Pairs clause, the distinct pairs of its needles.
         dstd::Vector<dstd::Vector<dstd::simd::BytePair>> pairs;
         /// Per Test::Pairs clause, its needles ordered by pair, so a hit

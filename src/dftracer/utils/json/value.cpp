@@ -407,6 +407,18 @@ bool is_integer_number(dstd::StringView token) {
 
 dstd::Optional<WholePart> whole_part(dstd::StringView token) {
     const std::size_t n = token.size();
+    // Any 19 digits fit in 64 bits.
+    if (n != 0 && n <= 19) {
+        std::uint64_t v = 0;
+        std::size_t at = 0;
+        for (; at < n && token[at] >= '0' && token[at] <= '9'; ++at)
+            v = v * 10 + static_cast<std::uint64_t>(token[at] - '0');
+        if (at == n) {
+            WholePart plain;
+            plain.whole = v;
+            return plain;
+        }
+    }
     const auto digit = [&](std::size_t at) {
         return at < n && token[at] >= '0' && token[at] <= '9';
     };

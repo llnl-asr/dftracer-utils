@@ -18,6 +18,8 @@ set(ALLOWED
     dataframe/batch_ops.h
     dataframe/flame_arena.h
     dstd/os_error.h
+    duql/builtin_field.h
+    duql/evaluator.h
     fileio/file_helpers.h
     json/dom_form.h
     json/json_value.h

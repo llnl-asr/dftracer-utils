@@ -2,7 +2,9 @@
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/common/field_ref.h>
 #include <dftracer/utils/common/logging.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/intern_cache.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
@@ -30,6 +32,9 @@
 #include <dftracer/utils/trace/views/view_scanner_utility.h>
 #include <simdjson.h>
 
+#include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstring>
 
 namespace dftracer::utils::trace::views {
@@ -40,25 +45,63 @@ namespace {
 
 // Whether a data record at `ts` lasting `dur` is kept by the view's time
 // window; a record without a numeric ts is outside any window.
-bool in_window(bool has_ts, double ts, double dur, const ViewDefinition& view) {
+bool in_window(dstd::Optional<std::uint64_t> ts, std::uint64_t dur,
+               const ViewDefinition& view) {
     if (!view.window) return true;
-    if (!has_ts) return false;
-    const auto [begin, end] = *view.window;
-    if (begin >= end) return false;
+    if (!ts) return false;
+    const auto& [begin, end] = *view.window;
+    if (!(begin < end) || !end.is_after(*ts)) return false;
     // A zero-duration event overlaps only where it starts.
+    if (!view.window_overlap || dur == 0) return !begin.is_after(*ts);
+    const std::uint64_t last = *ts + dur;
+    return last < *ts || begin.is_before(last);
+}
+
+// As above for a time that a record schema names, in microseconds.
+bool in_window(double ts, double dur, const ViewDefinition& view) {
+    const double begin = view.window->first.us();
+    const double end = view.window->second.us();
+    if (begin >= end) return false;
     if (!view.window_overlap || dur <= 0) return begin <= ts && ts < end;
     return ts < end && ts + dur > begin;
 }
 
+// The time in `v`, the value of `field`. Adds a value that is none to `unfit`.
+dstd::Optional<std::uint64_t> as_axis(const duql::BuiltinValue& v,
+                                      duql::BuiltinField field,
+                                      std::uint16_t& unfit) {
+    if (v.kind == duql::BuiltinValue::Kind::Unfit)
+        unfit |= duql::field_bit(field);
+    if (v.kind != duql::BuiltinValue::Kind::Whole) return dstd::nullopt;
+    return v.number;
+}
+
 // Only the dftracer decoder uses the DOM scan.
-bool in_window(simdjson::dom::element root, const ViewDefinition& view) {
+bool in_window(simdjson::dom::object root, const ViewDefinition& view,
+               dstd::StringView line, dstd::StringArena& strings,
+               std::uint16_t& unfit) {
     if (!view.window) return true;
-    double ts = 0, dur = 0;
-    const bool has_ts = root["ts"].get_double().get(ts) == simdjson::SUCCESS;
-    if (view.window_overlap &&
-        root["dur"].get_double().get(dur) != simdjson::SUCCESS)
-        dur = 0;
-    return in_window(has_ts, ts, dur, view);
+    const auto axis = [&](duql::BuiltinField field) {
+        return as_axis(duql::read_builtin(field, root, strings, line), field,
+                       unfit);
+    };
+    const auto ts = axis(duql::BuiltinField::Ts);
+    return in_window(
+        ts, view.window_overlap ? axis(duql::BuiltinField::Dur).value_or(0) : 0,
+        view);
+}
+
+// Whether a scan of `view` returns records of `kind`, before its filters.
+bool reads_kind(const ViewDefinition& view, RecordKind kind) {
+    if (kind == RecordKind::Metadata) return view.include_metadata;
+    return !trace::leaves_out(kind, view.metadata_records);
+}
+
+// Whether the query of `view` decides on records of `kind`. Metadata bypasses
+// it unless its records are rows the query filters.
+bool filters_kind(const ViewDefinition& view, RecordKind kind) {
+    return kind != RecordKind::Metadata || view.filter_metadata ||
+           view.metadata_records;
 }
 
 // `line` from its record on: past the comma a JSON-array trace may put
@@ -138,25 +181,32 @@ dstd::Optional<double> number_of(json::Value& v) {
     return v.as_double();
 }
 
+// A whole number of microseconds that a double can round.
+dstd::Optional<std::uint64_t> exact_micros(json::Value& v, double us,
+                                           double factor) {
+    if (factor != 1 || us < 0x1p53) return dstd::nullopt;
+    return json::detail::exact_unsigned(v.raw());
+}
+
 bool in_role_window(json::Value& root, const ViewDefinition& view) {
+    dstd::Optional<std::uint64_t> whole;
     auto time = [&](json::Value& t) -> dstd::Optional<double> {
         const bool is_text = t.type() == json::Value::Type::String;
         double us;
-        bool is_exact_uint = false;
         if (is_text) {
             const auto text = t.as_string();
             if (!text) return dstd::nullopt;
             const auto start = trace::index::iso8601_micros(*text);
             if (!start) return dstd::nullopt;
             us = static_cast<double>(*start);
+            if (us >= 0x1p53) whole = static_cast<std::uint64_t>(*start);
         } else {
             const auto d = number_of(t);
             if (!d) return dstd::nullopt;
             us = *d * view.time_factor;
-            if (us == 0x1p64 && view.time_factor == 1)
-                is_exact_uint = duql::parse_integer(t.raw()).has_value();
+            whole = exact_micros(t, us, view.time_factor);
         }
-        if (!is_role_time(view.time_type, is_text, us, is_exact_uint))
+        if (!is_role_time(view.time_type, is_text, us, whole.has_value()))
             return dstd::nullopt;
         return us;
     };
@@ -168,44 +218,65 @@ bool in_role_window(json::Value& root, const ViewDefinition& view) {
         const auto d = json::at_raw_path(root, view.duration_path, number);
         if (d && *d) dur = **d * view.duration_factor;
     }
-    return in_window(true, **ts, dur, view);
+    if (whole)
+        return in_window(whole,
+                         dur < 0x1p64 ? static_cast<std::uint64_t>(
+                                            std::ceil(std::max(dur, 0.0)))
+                                      : UINT64_MAX,
+                         view);
+    return in_window(**ts, dur, view);
 }
 
-// The number member `key` of a record: the first member of that name, also
-// when its name is written with an escape ("ts").
+// The first member of a record named `field`, also when its name is written
+// with an escape ("ts"), else the arg of that name (duql::BuiltinPlace).
 // `plain` is true for a line known to hold no backslash.
-dstd::Optional<double> number_member(json::Value& root, dstd::StringView key,
-                                     bool plain) {
+template <class Read>
+auto read_member(json::Value& root, duql::BuiltinField field, bool plain,
+                 Read&& read) {
+    const dstd::StringView name = duql::builtin_name(field);
     // A plain lookup resumes where the last one stopped, so it starts over.
     if (plain) json::detail::ValueAccess::rewind(root);
-    if (auto t = plain ? root.find(key) : root.find_first(key))
-        return t->as_double();
-    return dstd::nullopt;
+    if (auto v = plain ? root.find(name) : root.find_first(name))
+        return read(*v);
+    using Out = decltype(read(root));
+    json::detail::ValueAccess::rewind(root);
+    if (auto args = root.find_first("args");
+        args && args->type() == json::Value::Type::Object)
+        if (auto v = args->find_first(name)) return read(*v);
+    json::detail::ValueAccess::rewind(root);
+    if (auto v = root.find_first(duql::arg_key(field))) return read(*v);
+    return Out{};
 }
 
-bool in_window(json::Value& root, const ViewDefinition& view, bool plain) {
+bool in_window(json::Value& root, const ViewDefinition& view, bool plain,
+               std::uint16_t& unfit) {
     if (!view.window) return true;
     if (!view.time_path.empty()) return in_role_window(root, view);
-    double ts = 0, dur = 0;
-    bool has_ts = false;
-    if (const auto d = number_member(root, "ts", plain)) {
-        ts = *d;
-        has_ts = true;
-    }
-    if (view.window_overlap)
-        if (const auto d = number_member(root, "dur", plain)) dur = *d;
-    return in_window(has_ts, ts, dur, view);
+    static thread_local dstd::StringArena strings(256);
+    strings.clear();
+    const auto axis = [&](duql::BuiltinField field) {
+        return read_member(
+            root, field, plain,
+            [&](json::Value& v) -> dstd::Optional<std::uint64_t> {
+                return as_axis(duql::read_builtin(field, v.raw(), strings),
+                               field, unfit);
+            });
+    };
+    const auto ts = axis(duql::BuiltinField::Ts);
+    return in_window(
+        ts, view.window_overlap ? axis(duql::BuiltinField::Dur).value_or(0) : 0,
+        view);
 }
 
 }  // namespace
 
 bool query_matches(json::Value& event, const duql::Query& query,
-                   bool args_fallback) {
+                   const duql::FieldRules& rules) {
     json::detail::EventView view;
     if (!json::detail::ValueAccess::event(event, view)) return false;
     const duql::OnDemandEvent line(*view.doc, view.text, *view.strings);
-    const bool kept = duql::evaluate(duql::detail::QueryAccess::root(query),
-                                     line, args_fallback);
+    const bool kept =
+        duql::evaluate(duql::detail::QueryAccess::root(query), line, rules);
     if (line.broken) json::detail::ValueAccess::mark_broken(event);
     return kept;
 }
@@ -223,9 +294,7 @@ void PathNotes::read(json::Value& event, bool plain) {
     constexpr std::size_t SCRATCH_BYTES = std::size_t{1} << 20;
     if (!is_open() || ValueAccess::broken(event)) return;
     ValueAccess::rewind(event);
-    if (!view_->by_path &&
-        (plain ? trace::event_phase_of_plain_line(event)
-               : trace::event_phase(event)) == RecordPhase::Metadata)
+    if (!view_->by_path && trace::record_kind(event, plain) != RecordKind::Row)
         return;
     ValueAccess::rewind(event);
     if (!scratch_) scratch_ = dstd::make_unique<Scratch>();
@@ -302,6 +371,13 @@ struct LineScan {
     // Whether the scan gave a data event, with which the notes of a scan for
     // one answer end.
     bool has_row = false;
+    // The number of the line in the unit. A first line that is empty holds the
+    // end of one that opened before the unit, and does not count.
+    std::uint64_t line = 0;
+
+    void note_unfit(std::uint16_t fields) {
+        if (fields) batch.unfit.add(fields, input.unit_seq, line);
+    }
 
     bool is_noting() const {
         return notes && !(has_row && !notes->is_shared()) && notes->is_open();
@@ -321,9 +397,7 @@ void emit_event(LineScan& ls, dstd::StringView line) {
 }
 
 // Without a query or args, the decode's own walk reads ph, ts and dur, so the
-// phase and the window are checked on the decoded event. A ts of 0 or a missing
-// dur may be a value the decode does not keep, such as a fraction, so those
-// lines check the window on the text.
+// phase and the window are checked on the decoded event.
 void scan_decoded(LineScan& ls, json::Value& event, dstd::StringView line) {
     const ViewScannerInput& input = ls.input;
     const ViewDefinition& view = input.view;
@@ -335,28 +409,29 @@ void scan_decoded(LineScan& ls, json::Value& event, dstd::StringView line) {
         ++batch.lines_invalid;
         return;
     }
-    bool match;
-    if (ev.phase == RecordPhase::Metadata) {
-        match = view.include_metadata;
-    } else {
-        batch.events_scanned++;
-        if (!view.window) {
-            match = true;
-        } else if (ev.ts == 0 || (view.window_overlap && !ev.has_dur)) {
-            json::detail::ValueAccess::rewind(event);
-            match = in_window(event, view, !ls.escaped);
-        } else {
-            match = in_window(true, static_cast<double>(ev.ts),
-                              static_cast<double>(ev.dur), view);
-        }
+    const RecordKind kind = record_kind(ev);
+    if (kind == RecordKind::Row) batch.events_scanned++;
+    const bool metadata = kind == RecordKind::Metadata;
+    const bool match = reads_kind(view, kind) &&
+                       (metadata || !view.window ||
+                        in_window(has_mark(ev, detail::FieldMark::NullTs)
+                                      ? dstd::nullopt
+                                      : dstd::Optional<std::uint64_t>(ev.ts),
+                                  ev.dur, view));
+    std::uint16_t reads = match ? view.reads_builtins : std::uint16_t{0};
+    if (view.window && kind == RecordKind::Row) {
+        reads |= duql::field_bit(duql::BuiltinField::Ts);
+        if (view.window_overlap)
+            reads |= duql::field_bit(duql::BuiltinField::Dur);
     }
+    ls.note_unfit(unfit_fields(ev) & reads);
     if (!match) {
         ls.pool.discard_last();
         return;
     }
-    batch.values_unconverted += ev.unconverted;
+    batch.values_unconverted += unconverted_count(ev);
     if (input.fold_keep_raw) emit_event(ls, line);
-    ls.has_row |= ev.phase != RecordPhase::Metadata;
+    ls.has_row |= kind == RecordKind::Row;
     batch.events_matched++;
 }
 
@@ -371,32 +446,30 @@ void scan_event(LineScan& ls, json::Value& event, dstd::StringView line) {
         scan_decoded(ls, event, line);
         return;
     }
-    const RecordPhase phase = input.view.by_path ? RecordPhase::Unknown
-                              : ls.escaped
-                                  ? trace::event_phase(event)
-                                  : trace::event_phase_of_plain_line(event);
-    const bool metadata = phase == RecordPhase::Metadata;
-    bool match;
-    if (metadata) {
-        match = input.view.include_metadata &&
-                (!ls.use_query ||
-                 !(input.view.filter_metadata || input.view.metadata_records) ||
-                 query_matches(event, **ls.query, input.view.args_fallback));
-    } else {
-        match = in_window(event, input.view, !ls.escaped) &&
-                (!ls.use_query ||
-                 query_matches(event, **ls.query, input.view.args_fallback));
-    }
+    std::uint16_t unfit = 0;
+    const duql::FieldRules rules = input.view.field_rules(&unfit);
+    const RecordKind kind = input.view.by_path
+                                ? RecordKind::Row
+                                : trace::record_kind(event, !ls.escaped);
+    const bool match = reads_kind(input.view, kind) &&
+                       (kind == RecordKind::Metadata ||
+                        in_window(event, input.view, !ls.escaped, unfit)) &&
+                       (!ls.use_query || !filters_kind(input.view, kind) ||
+                        query_matches(event, **ls.query, rules));
     if (json::detail::ValueAccess::broken(event)) {
         ++batch.lines_invalid;
         return;
     }
-    if (!metadata) batch.events_scanned++;
-    if (!match) return;
+    if (kind == RecordKind::Row) batch.events_scanned++;
+    if (!match) {
+        ls.note_unfit(unfit);
+        return;
+    }
     if (input.fold_intern) {
         json::detail::ValueAccess::rewind(event);
         decode_into(ls.pool.append(), event, input,
-                    !metadata && input.fold_capture_schema, ls.hints, ls.cache);
+                    kind == RecordKind::Row && input.fold_capture_schema,
+                    ls.hints, ls.cache);
         if (json::detail::ValueAccess::broken(event)) {
             ls.pool.discard_last();
             ++batch.lines_invalid;
@@ -406,12 +479,15 @@ void scan_event(LineScan& ls, json::Value& event, dstd::StringView line) {
             ls.pool.discard_last();
             return;
         }
-        batch.values_unconverted += ls.pool.back().unconverted;
+        batch.values_unconverted += unconverted_count(ls.pool.back());
+        unfit = static_cast<std::uint16_t>(
+            unfit | (unfit_fields(ls.pool.back()) & input.view.reads_builtins));
         if (input.fold_keep_raw) emit_event(ls, line);
     } else {
         emit_event(ls, line);
     }
-    ls.has_row |= !metadata;
+    ls.note_unfit(unfit);
+    ls.has_row |= kind == RecordKind::Row;
     batch.events_matched++;
 }
 
@@ -446,33 +522,63 @@ void scan_dom_line(LineScan& ls, dstd::StringView line) {
     }
     auto root = result.value_unsafe();
     JsonValue json(root);
-    const RecordPhase phase = read_phase(json["ph"]);
-    const bool metadata = phase == RecordPhase::Metadata;
-    bool match;
-    if (metadata) {
-        // Metadata records bypass the event query unless they are rows the
-        // query filters.
-        match = input.view.include_metadata &&
-                (!ls.use_query ||
-                 !(input.view.filter_metadata || input.view.metadata_records) ||
-                 duql::evaluate(duql::detail::QueryAccess::root(**ls.query),
-                                json, input.view.args_fallback));
-    } else {
-        batch.events_scanned++;
-        match = in_window(root, input.view) &&
-                (!ls.use_query ||
-                 duql::evaluate(duql::detail::QueryAccess::root(**ls.query),
-                                json, input.view.args_fallback));
+    static thread_local dstd::StringArena strings(256);
+    strings.clear();
+    const simdjson::dom::object members = root.get_object().value_unsafe();
+    const RecordKind kind = trace::record_kind(members, line);
+    std::uint16_t unfit = 0;
+    const duql::FieldRules rules = input.view.field_rules(&unfit, line);
+    if (kind == RecordKind::Row) batch.events_scanned++;
+    const bool match =
+        reads_kind(input.view, kind) &&
+        (kind == RecordKind::Metadata ||
+         in_window(members, input.view, line, strings, unfit)) &&
+        (!ls.use_query || !filters_kind(input.view, kind) ||
+         duql::evaluate(duql::detail::QueryAccess::root(**ls.query), json,
+                        rules));
+    if (!match) {
+        ls.note_unfit(unfit);
+        return;
     }
-    if (!match) return;
     decode_into(ls.pool.append(), root, input,
-                !metadata && input.fold_capture_schema, ls.hints, line);
-    batch.values_unconverted += ls.pool.back().unconverted;
+                kind == RecordKind::Row && input.fold_capture_schema, ls.hints,
+                line);
+    batch.values_unconverted += unconverted_count(ls.pool.back());
+    ls.note_unfit(static_cast<std::uint16_t>(
+        unfit | (unfit_fields(ls.pool.back()) & input.view.reads_builtins)));
     if (input.fold_keep_raw) emit_event(ls, line);
     batch.events_matched++;
 }
 
 }  // namespace
+
+void UnfitValues::add(std::uint16_t fields, std::size_t in_unit,
+                      std::uint64_t at_line) {
+    if (count == 0) {
+        unit = in_unit;
+        line = at_line;
+        field = static_cast<duql::BuiltinField>(std::countr_zero(fields));
+    }
+    count += static_cast<std::uint64_t>(std::popcount(fields));
+}
+
+void UnfitValues::merge(const UnfitValues& o) {
+    if (o.count == 0) return;
+    const std::uint64_t total = count + o.count;
+    if (count == 0 || o.unit < unit || (o.unit == unit && o.line < line))
+        *this = o;
+    count = total;
+}
+
+void UnfitValues::warn(dstd::PathView file, std::uint64_t at_line) const {
+    if (count == 0) return;
+    const dstd::String where =
+        at_line ? dstd::fmt<"{}:{}">(file, at_line) : dstd::String(file.str());
+    DFTRACER_UTILS_LOG_WARN(
+        "{} value(s) of built-in fields do not fit their field and read as "
+        "null; the first is '{}' in {}",
+        count, duql::builtin_name(field), where);
+}
 
 void ScanCounts::add_to(ExportStats& st) const {
     st.events_matched += events_matched;
@@ -518,25 +624,28 @@ ViewScannerInput& ViewScannerInput::with_view(const ViewDefinition& v) {
     return *this;
 }
 
-// The top-level "ph" phase, or Unknown if absent. Uses simdjson On-Demand: SIMD
-// structural indexing without building the full DOM the reader would otherwise
-// pay for on every event, so the no-query/no-metadata path can drop metadata
-// records cheaply. The padded buffer is required by On-Demand and reused across
-// calls.
-// A record's phase, and with a window its ts and dur, read without a DOM.
+// A record's kind, and with a window its ts and dur, read without a DOM.
 struct EventProbe {
-    RecordPhase phase = RecordPhase::Unknown;
-    bool has_ts = false;
-    double ts = 0;
-    double dur = 0;
+    RecordKind kind = RecordKind::NoPhase;
+    dstd::Optional<std::uint64_t> ts;
+    dstd::Optional<std::uint64_t> dur;
+    // As FieldRules::unfit.
+    std::uint16_t unfit = 0;
 };
 
-static EventProbe probe_event(dstd::StringView text, const ViewDefinition& view,
-                              bool escaped) {
+// Reads what a scan with no query and no metadata records decides on, by
+// simdjson On-Demand: structural indexing with no DOM. On-Demand needs the
+// padded buffer, which calls reuse.
+static EventProbe probe_event(dstd::StringView text,
+                              const ViewDefinition& view) {
+    using duql::BuiltinField;
+    using duql::BuiltinPlace;
     const char* const data = text.data();
     const std::size_t n = text.size();
     thread_local simdjson::ondemand::parser parser;
     thread_local dstd::String padbuf;
+    thread_local dstd::StringArena strings(256);
+    strings.clear();
     padbuf.assign(data, n);
     padbuf.resize(n + simdjson::SIMDJSON_PADDING);
     EventProbe p;
@@ -547,51 +656,51 @@ static EventProbe probe_event(dstd::StringView text, const ViewDefinition& view,
         json::detail::repair_line(padbuf.data(), n);
         code = parser.iterate(padbuf.data(), n, padbuf.size()).get(doc);
     }
-    if (code) return p;
-    // A key written with an escape ("ph") is the same key; the lookups
-    // below compare the written bytes, so such a line reads its keys decoded.
-    if (escaped) {
-        simdjson::ondemand::object obj;
-        if (doc.get_object().get(obj)) return p;
-        // The first member of a name wins, whatever its spelling.
-        bool got_ph = false, got_ts = false, got_dur = false;
-        for (auto field : obj) {
-            dstd::StringView key;
-            if (field.unescaped_key().get(key)) continue;
-            if (key == "ph" && !got_ph) {
-                got_ph = true;
-                auto v = field.value();
-                if (!v.error()) p.phase = read_phase(v.value_unsafe());
-            } else if (view.window && key == "ts" && !got_ts) {
-                got_ts = true;
-                p.has_ts =
-                    field.value().get_double().get(p.ts) == simdjson::SUCCESS;
-            } else if (view.window && view.window_overlap && key == "dur" &&
-                       !got_dur) {
-                got_dur = true;
-                if (field.value().get_double().get(p.dur) != simdjson::SUCCESS)
-                    p.dur = 0;
+    simdjson::ondemand::object record;
+    if (code || doc.get_object().get(record)) return p;
+    const dstd::StringView line(padbuf.data(), n);
+    const bool has_window = view.window.has_value();
+    // A bit per field still to read, from the record, then from its args. The
+    // first member of a name wins, whatever its spelling.
+    unsigned left = 1U << static_cast<unsigned>(BuiltinField::Ph);
+    if (has_window) left |= 1U << static_cast<unsigned>(BuiltinField::Ts);
+    if (has_window && view.window_overlap)
+        left |= 1U << static_cast<unsigned>(BuiltinField::Dur);
+    bool has_arg_key = false;
+    const auto read = [&](simdjson::ondemand::object& object,
+                          BuiltinPlace place) {
+        for (auto member : object) {
+            simdjson::ondemand::field field;
+            if (std::move(member).get(field)) break;
+            const auto key = json::detail::read_key(field.key(), line, strings);
+            if (!key) break;
+            has_arg_key |= common::has_args_prefix(*key);
+            const BuiltinField which = duql::field_at(place, *key);
+            const unsigned bit = 1U << static_cast<unsigned>(which);
+            if (which != BuiltinField::None && (left & bit)) {
+                left &= ~bit;
+                const char* const at = field.value().raw_json_token().data();
+                const duql::BuiltinValue v = duql::read_builtin(
+                    which,
+                    line.substr(static_cast<std::size_t>(at - line.data())),
+                    strings);
+                if (which == BuiltinField::Ph)
+                    p.kind = trace::record_kind(v);
+                else
+                    (which == BuiltinField::Ts ? p.ts : p.dur) =
+                        as_axis(v, which, p.unfit);
+                if (left == 0) break;
             }
-            if (got_ph && (!view.window || got_ts) &&
-                (!(view.window && view.window_overlap) || got_dur))
-                break;
         }
-        return p;
-    }
-    // Each lookup starts from the first member: a lookup resumes where the
-    // last one stopped, and would find a later copy of a repeated name.
-    auto f = doc.find_field_unordered("ph");
-    if (!f.error()) p.phase = read_phase(f.value_unsafe());
-    if (!view.window) return p;
-    doc.rewind();
-    p.has_ts = doc.find_field_unordered("ts").get_double().get(p.ts) ==
-               simdjson::SUCCESS;
-    if (view.window_overlap) {
-        doc.rewind();
-        if (doc.find_field_unordered("dur").get_double().get(p.dur) !=
-            simdjson::SUCCESS)
-            p.dur = 0;
-    }
+    };
+    read(record, BuiltinPlace::Record);
+    if (left == 0 || record.reset().error()) return p;
+    const bool may_spell_args = has_arg_key;
+    simdjson::ondemand::object args;
+    if (!record.find_field_unordered("args").get_object().get(args))
+        read(args, BuiltinPlace::Args);
+    if (left != 0 && may_spell_args && !record.reset().error())
+        read(record, BuiltinPlace::ArgKey);
     return p;
 }
 
@@ -608,7 +717,7 @@ ViewScannerUtility::operator()(const ViewScannerInput& input) {
     // lines unparsed.
     dstd::Optional<trace::index::plan::Prefilter> prefilter;
     if (use_query && input.view.prefilter && !input.view.include_metadata)
-        prefilter.emplace(*query);
+        prefilter.emplace(*query, !input.view.by_path);
     dstd::Optional<trace::index::plan::Prefilter::Gate> gate;
     if (prefilter && !prefilter->empty()) gate.emplace(*prefilter);
 
@@ -722,6 +831,7 @@ ViewScannerUtility::operator()(const ViewScannerInput& input) {
             const dstd::StringView raw = past_lead_comma(dstd::StringView(
                 line_start, static_cast<std::size_t>(newline - line_start)));
             const std::size_t line_size = raw.size();
+            if (scan.line > 0 || line_size > 0) ++scan.line;
 
             if (whole_lines) {
                 const std::size_t record = record_size(raw);
@@ -735,8 +845,8 @@ ViewScannerUtility::operator()(const ViewScannerInput& input) {
             }
 
             // Fast path: with no query and no metadata records, the only
-            // decision is to drop "ph":4 records and emit the rest, so a
-            // targeted phase probe replaces the full DOM parse. Fold mode needs
+            // decision is to drop the records that are no events, so a
+            // targeted probe replaces the full DOM parse. Fold mode needs
             // the full parse to build the FoldEvent, so it skips this.
             if (line_size > 0 && probe_lines) {
                 const char* s = raw.data();
@@ -745,12 +855,12 @@ ViewScannerUtility::operator()(const ViewScannerInput& input) {
                        (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n'))
                     ++s;
                 if (s < e && *s == '{') {
-                    const EventProbe p =
-                        probe_event(raw, input.view, scan.escaped);
+                    const EventProbe p = probe_event(raw, input.view);
                     if (input.view.by_path ||
-                        p.phase != RecordPhase::Metadata) {
+                        !trace::leaves_out(p.kind, false)) {
                         batch.events_scanned++;
-                        if (in_window(p.has_ts, p.ts, p.dur, input.view)) {
+                        scan.note_unfit(p.unfit);
+                        if (in_window(p.ts, p.dur.value_or(0), input.view)) {
                             batch.events.emplace_back(
                                 raw.substr(0, record_size(raw)));
                             scan.has_row = true;
@@ -793,7 +903,8 @@ ViewScannerUtility::operator()(const ViewScannerInput& input) {
 
         // Yield at end of each chunk, string_view events point into
         // chunk data which is valid until the next co_await read_async().
-        if (!batch.events.empty() || !pool.empty() || batch.lines_invalid > 0) {
+        if (!batch.events.empty() || !pool.empty() || batch.lines_invalid > 0 ||
+            batch.unfit.count > 0) {
             batch.fold_events = pool.events();
             co_yield dstd::Result<ViewScannerBatch>(std::move(batch));
             batch = ViewScannerBatch{};
@@ -802,7 +913,8 @@ ViewScannerUtility::operator()(const ViewScannerInput& input) {
     }
 
     // Final batch: normally empty since batches are yielded per chunk above.
-    if (!batch.events.empty() || !pool.empty() || batch.lines_invalid > 0) {
+    if (!batch.events.empty() || !pool.empty() || batch.lines_invalid > 0 ||
+        batch.unfit.count > 0) {
         batch.fold_events = pool.events();
         co_yield dstd::Result<ViewScannerBatch>(std::move(batch));
     }

@@ -334,8 +334,7 @@ Deferred<dataframe::DataFrame> ViewSession::collect_events(
                     fe, jv, *slot->intern,
                     /*needs_args=*/true, slot->cache.get(), captures.get(),
                     false, &slot->hints);
-            if (leaves_out(fe.phase, keep_metadata))
-                slot->events->discard_last();
+            if (leaves_out(fe, keep_metadata)) slot->events->discard_last();
         };
     };
     auto finalize = [slots, select, out, time_scale,
@@ -496,11 +495,11 @@ bool ViewSession::add_containment_branch(
             *out_ct = std::move(pr.first);
             *out_fg = std::move(pr.second);
         } else if (out_ct) {
-            *out_ct = detail::build_call_tree(all, detail::sorted_lanes(all),
-                                              *intern, time_out);
+            *out_ct = detail::build_call_tree(
+                all, detail::sorted_lanes(all, time_out), *intern, time_out);
         } else if (out_fg) {
-            *out_fg = detail::build_flamegraph(all, detail::sorted_lanes(all),
-                                               *intern, time_out);
+            *out_fg = detail::build_flamegraph(
+                all, detail::sorted_lanes(all, time_out), *intern, time_out);
         }
         return {};
     };
@@ -1306,7 +1305,7 @@ View View::phase(Phase p) const {
     });
 }
 
-View View::time_range(double begin, double end) const {
+View View::time_range(TimeBound begin, TimeBound end) const {
     return reshape("time_range", [&](const detail::scan::ScanPlan& v) {
         return detail::scan::time_range(v, begin, end);
     });

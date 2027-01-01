@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -121,10 +122,28 @@ dstd::String sanitize_predicate(dstd::StringView canonical) {
     return out.empty() ? "all" : out;
 }
 
+dstd::String bound_text(const TimeBound& bound) {
+    return trace::views::detail::edge_text(bound, dstd::fmt<"{}">(bound.us()));
+}
+
+// Whether an edge of the window is NaN or infinite, which no manifest can hold
+// and NaN no compare can order.
+bool has_open_edge(const trace::views::detail::ViewPlan& plan) {
+    return plan.time_range && !(std::isfinite(plan.time_range->first.us()) &&
+                                std::isfinite(plan.time_range->second.us()));
+}
+
+dstd::Optional<TimeBound> read_bound(simdjson::dom::element value) {
+    if (value.is_uint64()) return TimeBound(value.get_uint64().value_unsafe());
+    double edge = 0;
+    if (value.get(edge) != simdjson::SUCCESS) return dstd::nullopt;
+    return TimeBound(edge);
+}
+
 dstd::String window_tag(const trace::views::detail::ViewPlan& plan) {
     if (!plan.time_range) return {};
-    return dstd::fmt<"__ts-{}-{}">(plan.time_range->first,
-                                   plan.time_range->second);
+    const auto& [begin, end] = *plan.time_range;
+    return dstd::fmt<"__ts-{}-{}">(bound_text(begin), bound_text(end));
 }
 
 dstd::String phase_tag(const trace::views::detail::ViewPlan& plan) {
@@ -261,8 +280,8 @@ struct Manifest {
     dstd::String query;
     int phase = static_cast<int>(trace::views::Phase::Any);
     bool has_window = false;
-    double win_begin = 0.0;
-    double win_end = 0.0;
+    TimeBound win_begin = 0;
+    TimeBound win_end = 0;
     dstd::Vector<BaseId> bases;
 };
 
@@ -360,9 +379,16 @@ dstd::Optional<Manifest> read_manifest(dstd::PathView dir) {
     m.phase = static_cast<int>(phase);
     if (!w.is_null()) {
         m.has_window = true;
-        if (w["begin"].get(m.win_begin) != simdjson::SUCCESS ||
-            w["end"].get(m.win_end) != simdjson::SUCCESS)
+        simdjson::dom::element first;
+        simdjson::dom::element last;
+        if (w["begin"].get(first) != simdjson::SUCCESS ||
+            w["end"].get(last) != simdjson::SUCCESS)
             return dstd::nullopt;
+        const auto begin = read_bound(first);
+        const auto end = read_bound(last);
+        if (!begin || !end) return dstd::nullopt;
+        m.win_begin = *begin;
+        m.win_end = *end;
     }
     simdjson::dom::array bases;
     if (root["bases"].get(bases) != simdjson::SUCCESS) return dstd::nullopt;
@@ -664,7 +690,7 @@ bool manifest_matches(const Manifest& m,
 
     if (m.has_window) {
         if (!plan.time_range) return false;
-        if (m.win_begin > plan.time_range->first ||
+        if (plan.time_range->first < m.win_begin ||
             m.win_end < plan.time_range->second)
             return false;
     }
@@ -699,7 +725,7 @@ bool manifest_is_stale(const Manifest& m) {
 dstd::Path views_root(const trace::views::detail::ViewPlan& plan) {
     // A view's identity needs the record schema; without it there is no cache.
     // A pin leaves out rows of its files, which that identity cannot say.
-    if (!plan.record_schema || plan.build_step ||
+    if (!plan.record_schema || plan.build_step || has_open_edge(plan) ||
         trace::views::detail::has_pin(plan))
         return {};
     if (!plan.views_root.empty()) return plan.views_root;
@@ -796,6 +822,10 @@ dstd::Result<dstd::Path> materialize_view_dir(
 dstd::Result<void> register_view(dstd::PathView dir,
                                  const trace::views::detail::ViewPlan& plan,
                                  dstd::Span<const dstd::Path> written) {
+    if (has_open_edge(plan))
+        return common::make_error<
+            "the view at {} was not saved: an edge of its time range is not a "
+            "finite number">(common::ErrorCode::InvalidArgument, dir.str());
     // Two saves that end at once would each remove the parts of the other. The
     // saver can hold the lock of lock_view_dir(), so this is one of its own. A
     // file system with no locks goes on without it.
@@ -840,7 +870,8 @@ dstd::Result<void> register_view(dstd::PathView dir,
     j += "  \"phase\": " + dstd::int_text(static_cast<int>(plan.phase)) + ",\n";
     if (plan.time_range) {
         j += dstd::fmt<"  \"window\": {\"begin\": {}, \"end\": {}},\n">(
-            plan.time_range->first, plan.time_range->second);
+            bound_text(plan.time_range->first),
+            bound_text(plan.time_range->second));
     } else {
         j += "  \"window\": null,\n";
     }

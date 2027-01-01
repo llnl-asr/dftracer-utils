@@ -15,6 +15,7 @@
 #include <dftracer/utils/dstd/hash/fnv1a.h>
 #include <dftracer/utils/dstd/hash/hex64.h>
 #include <dftracer/utils/dstd/map.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -185,6 +186,32 @@ dstd::Vector<dstd::String> indexed_paths(dstd::PathView root) {
     for (const auto& file : files) out.emplace_back(file.path());
     trace::index::release_all_roots();
     return out;
+}
+
+// The density of the trace of `pid` from two servers, one after the other, and
+// how many times they built the summary.
+dstd::Pair<dstd::String, std::size_t> restarted(dstd::StringView name,
+                                                dstd::StringView pid) {
+    dftu_utils_test::ScopedTestDir dir{dstd::String(name)};
+    dftu_utils_test::write_gz_trace(
+        dir.path() / "trace.pfw.gz",
+        dstd::fmt<
+            "[\n"
+            R"({"name":"a","cat":"c","pid":{},"tid":1,"ts":10,"dur":5,"ph":1})"
+            "\n"
+            R"({"name":"a","cat":"c","tid":1,"ts":10,"dur":5,"ph":1})"
+            "\n]\n">(pid));
+    dstd::String first;
+    std::size_t builds = 0;
+    for (int start = 0; start < 2; ++start) {
+        FolderServer server(dir.path(), dir.path() / "idx");
+        const auto body = server.request(
+            "/api/viz/density?begin=0&end=9000000&width=1000&ts_normalize=0");
+        builds += server.summary_computes();
+        if (start == 0) first = body;
+        CHECK(body == first);
+    }
+    return {first, builds};
 }
 
 // One record of the index store, key and value.
@@ -493,6 +520,21 @@ void store_arg_hash_summary(const Folder& f, dstd::StringView fingerprint) {
 }  // namespace
 
 TEST_SUITE("viz_store_cache") {
+    TEST_CASE("a stored summary keeps each id and the events with none") {
+        const auto [large, large_builds] =
+            restarted("viz_store_large_id", "18446744073709551614");
+        CHECK(large_builds == 1);
+        CHECK(large.find(R"("pid":18446744073709551614,)") !=
+              dstd::String::npos);
+        CHECK(large.find(R"("pid":-1,)") != dstd::String::npos);
+        // The stored form has no room for this one, so each start builds it.
+        const auto [top, top_builds] =
+            restarted("viz_store_top_id", "18446744073709551615");
+        CHECK(top_builds == 2);
+        CHECK(top.find(R"("pid":18446744073709551615,)") != dstd::String::npos);
+        CHECK(top.find(R"("pid":-1,)") != dstd::String::npos);
+    }
+
     TEST_CASE("stats by file hash read the record's own hash on every path") {
         const Folder f = make_fhash_folder("viz_fhash_paths");
         using Counts = dstd::Map<dstd::String, std::uint64_t>;

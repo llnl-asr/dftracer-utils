@@ -54,6 +54,14 @@ TEST_SUITE("ChunkStatistics") {
         CHECK(stats.duration_sum_us == 100);
     }
 
+    TEST_CASE("ChunkStatistics - An end past the range is the largest time") {
+        ChunkStatistics stats;
+        stats.update_from_event("read", "POSIX", 1, 2, 7, UINT64_MAX);
+        stats.update_from_event("read", "POSIX", 1, 2, 10, 1);
+        CHECK(stats.min_timestamp_us == 7);
+        CHECK(stats.max_timestamp_us == UINT64_MAX);
+    }
+
     TEST_CASE("ChunkStatistics - Multiple events") {
         ChunkStatistics stats;
 

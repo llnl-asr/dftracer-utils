@@ -24,12 +24,13 @@
 // The aggregation-tier accumulation, templated on an Accessor so callers only
 // differ in how they read fields/args. AggregationFold drives it with a
 // POD-backed accessor. The Accessor provides has_phase, is_metadata, is_system,
-// is_profile, is_counter, is_aggregated, has_dur and arg_is_number(key),
-// name, cat and arg_string(key) (empty on miss), pid, tid, ts, dur and
-// metric_args(MetricArgs&).
+// is_profile, is_counter, is_aggregated, has_pid, has_tid, has_ts, has_dur and
+// arg_is_number(key), name, cat and arg_string(key) (empty on miss), pid, tid,
+// ts, dur and metric_args(MetricArgs&).
 namespace dftracer::utils::trace::index::schemas::dft::agg {
 
-/// dftracer hashes are hex; reuse their bits rather than hashing again.
+/// dftracer hashes are hex; reuse their bits rather than hashing again. The
+/// zero hash gives 1, as 0 means no file. Indexes store these values.
 inline std::uint64_t agg_hash_of_hex(dstd::StringView sv) {
     std::uint64_t v = 0;
     for (char c : sv) {

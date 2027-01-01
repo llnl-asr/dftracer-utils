@@ -44,13 +44,17 @@ The top-level fields are:
      - The top-level value with that name, else the ``args`` key.
        A top-level ``null``, ``{}`` or ``[]`` counts as a value and gives the null group.
    * - ``args.<name>`` and ``arg:<name>``
-     - Always the ``args`` key.
+     - The ``args`` key, else a top-level member with that whole name.
    * - A dotted or bracketed path
      - Into nested values.
        Both ``"args.tags[0]"`` and ``"args.tags.0"`` index an array.
    * - An ``args`` key with dots in its own name, such as ``cqe.raw_ns``
      - One flat member.
        It resolves by that flat name, with or without the ``args.`` prefix.
+
+A built-in field gives a group the value that a filter and a column read, such as 7 for ``"pid":"7"``.
+See :ref:`duql-builtin-fields` for the table.
+An event with no value of the field goes to the null group.
 
 How rank, host and file names resolve
 -------------------------------------

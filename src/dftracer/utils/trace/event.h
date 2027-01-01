@@ -534,12 +534,14 @@ DFTRACER_UTILS_ALWAYS_INLINE inline bool walk_args(It& it, const It& end,
 /// spells an unsigned integer another way, such as 7.7e1 or 77.0, is not
 /// loose: it reads as that integer. ArgKey is a top-level member such as
 /// "args.b", which the path args.b reads and the args of the event leave out.
+/// Hash is a top-level fhash or hhash, or one of the args that is no text.
 enum class LooseAxis : std::uint8_t {
     Pid = 1,
     Tid = 2,
     Ts = 4,
     Dur = 8,
     ArgKey = 16,
+    Hash = 32,
 };
 
 /// The unsigned integer `d` equals, as 77 for 7.7e1; false for a fraction, a
@@ -580,8 +582,10 @@ inline void mark_loose(std::uint8_t& bits, LooseAxis axis) {
     bits |= static_cast<std::uint8_t>(axis);
 }
 
-/// Marks the top-level member `key` when it is a LooseAxis::ArgKey.
+/// Marks the top-level member `key` when it is a LooseAxis::ArgKey or a hash.
 inline void mark_arg_key(std::uint8_t& bits, dstd::StringView key) {
+    if (key.size() == 5 && (key == "fhash" || key == "hhash"))
+        mark_loose(bits, LooseAxis::Hash);
     if (common::has_args_prefix(key)) mark_loose(bits, LooseAxis::ArgKey);
 }
 
@@ -805,6 +809,13 @@ struct DFTracerEvent {
     }
 };
 
+/// Gives pid, tid, ts, dur, name and cat of `ev` the values that a query reads
+/// from `root`, the record of `line`, where `ev` lacks them or its record holds
+/// another type. A null is 0 or an empty text. The texts last until the next
+/// call on this thread.
+void settle_fields(DFTracerEvent& ev, simdjson::dom::object root,
+                   dstd::StringView line);
+
 /// A single parsed event plus the buffers that keep its string_views alive.
 /// Produced by the fused parse path (parse_buffer) and consumed by the index
 /// folds. line_buffer is held shared so `line` can outlive the parse loop.
@@ -817,6 +828,9 @@ struct EventRecord {
     std::size_t line_number;
     simdjson::dom::element args_dom{};
     bool has_args{false};
+    // The record in `line_buffer`. `line` is another text for one that the DOM
+    // parser refused.
+    dstd::StringView source{};
 };
 
 }  // namespace dftracer::utils::trace

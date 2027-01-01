@@ -1301,10 +1301,11 @@ coro::CoroTask<MorselResult> Reader::next(std::int64_t /*max_rows*/) {
 }
 
 dstd::Optional<dstd::Vector<Series>> join_flat(
-    dstd::Span<const dstd::Vector<Series>* const> pieces, std::size_t bytes) {
-    memory::Reservation room;
-    if (memory::explicit_hard_cap() != 0) {
-        room = memory::detail::current_pool().try_reserve(bytes);
+    dstd::Span<const dstd::Vector<Series>* const> pieces, std::size_t bytes,
+    const memory::Reservation* promise) {
+    dstd::Optional<memory::Reservation> room;
+    if (asks_room(promise)) {
+        room = room_beside(promise, bytes);
         if (!room) return dstd::nullopt;
     }
     dstd::Vector<Series> out;
@@ -1349,6 +1350,7 @@ dstd::Result<std::size_t> RunFiles::take() {
     if (at == files_.size()) {
         auto writer = Writer::create();
         if (!writer) return writer.error();
+        writer->set_promise(promise_);
         auto file = writer->file();
         files_.push_back({std::move(file),
                           dstd::make_unique<Writer>(std::move(*writer)),
@@ -1372,8 +1374,17 @@ dstd::Result<dstd::SharedPtr<Reader>> RunFiles::reader(std::size_t file) {
         auto opened = Reader::open(f.file);
         if (!opened) return opened.error();
         f.reader = dstd::to_shared_ptr(std::move(*opened));
+        f.reader->set_promise(promise_);
     }
     return f.reader;
+}
+
+void RunFiles::set_promise(const memory::Reservation* promise) noexcept {
+    promise_ = promise;
+    for (File& f : files_) {
+        if (f.writer) f.writer->set_promise(promise);
+        if (f.reader) f.reader->set_promise(promise);
+    }
 }
 
 dstd::Result<void> RunFiles::write_waiting() {
@@ -1407,6 +1418,19 @@ void Spool::drop() noexcept {
     prefix_.reset();
     writer_.reset();
     run_.reset();
+}
+
+void Spool::set_promise(const memory::Reservation* promise) noexcept {
+    if (files_) return;
+    promise_ = promise;
+    if (writer_) writer_->set_promise(promise);
+    if (prefix_) prefix_->set_promise(promise);
+}
+
+std::uint64_t Spool::resident_bytes() const noexcept {
+    return memory_bytes() + offsets_.capacity() * sizeof(offsets_[0]) +
+           splits_.capacity() * sizeof(splits_[0]) +
+           (prefix_ ? prefix_->resident_bytes() : 0);
 }
 
 dstd::Result<void> Spool::write(Writer& writer,
@@ -1585,8 +1609,9 @@ void Spool::join_from(std::size_t first) {
         bytes += kept_bytes(m);
     }
     // A null map takes a byte a row while it is made.
-    auto joined = join_flat(pieces, bytes + pieces.front()->size() *
-                                                static_cast<std::size_t>(rows));
+    auto joined = join_flat(
+        pieces, bytes + pieces.front()->size() * static_cast<std::size_t>(rows),
+        files_->promise_);
     if (!joined) return;
 #if DFTRACER_UTILS_TEST_PROBES
     g_spool_joined_rows.fetch_add(static_cast<std::uint64_t>(rows),
@@ -1650,6 +1675,7 @@ dstd::Result<void> Spool::open_run() {
     }
     auto writer = Writer::create();
     if (!writer) return writer.error();
+    writer->set_promise(promise_);
     run_ = writer->file();
     writer_ = dstd::make_unique<Writer>(std::move(*writer));
     spilling_ = true;
@@ -1660,6 +1686,7 @@ dstd::Result<std::uint64_t> Spool::spill() {
     if (failed_) return *failed_;
     if (read_ || files_ || (spilling_ && mem_.empty())) return std::uint64_t{0};
     auto prefix = dstd::make_unique<Spool>(0);
+    prefix->set_promise(promise_);
     auto opened = prefix->open_run();
     if (!opened) return opened.error();
     for (const Morsel& m : mem_) {
@@ -1702,6 +1729,7 @@ dstd::Result<dstd::SharedPtr<Reader>> Spool::open_disk() {
     if (!run_) return dstd::SharedPtr<Reader>();
     auto opened = Reader::open(run_);
     if (!opened) return opened.error();
+    (*opened)->set_promise(promise_);
     return dstd::to_shared_ptr(std::move(*opened));
 }
 

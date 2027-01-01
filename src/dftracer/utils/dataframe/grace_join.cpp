@@ -4,6 +4,7 @@
 #include <dftracer/utils/dataframe/grace_join.h>
 #include <dftracer/utils/dataframe/internal/budget_share.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
+#include <dftracer/utils/dataframe/internal/holder.h>
 #include <dftracer/utils/dataframe/internal/key_view.h>
 #include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/radix_dedup.h>
@@ -510,10 +511,9 @@ dstd::Result<void> GraceJoin::prepare_right(const DataFrame& right) {
 
 void GraceJoin::start(dstd::Vector<Series> left_templates) {
     left_templates_ = std::move(left_templates);
-    if (how_ == JoinHow::Nest || how_ == JoinHow::Lookup)
-        for (std::size_t i = 0; i < left_key_.size(); ++i)
-            left_fields_.push_back(Field{
-                left_on_[i], left_templates_[left_key_[i]].data_type(), true});
+    for (std::size_t i = 0; i < left_key_.size(); ++i)
+        left_fields_.push_back(Field{
+            left_on_[i], left_templates_[left_key_[i]].data_type(), true});
 #if DFTRACER_UTILS_TEST_PROBES
     for (const auto& p : top_)
         if (p->left.total_bytes() > p->left.memory_bytes() ||
@@ -895,13 +895,21 @@ coro::CoroTask<FrameResult> GraceJoin::next_group(std::int64_t max_rows) {
     }
 }
 
+std::uint64_t GraceJoin::probe_share() const {
+    return lazy_internal::output_share(lazy_internal::within_hard_cap(budget_));
+}
+
 dstd::Result<void> GraceJoin::start_join(DataFrame right,
                                          dstd::Optional<JoinIndex> index) {
     cur_->join.reset();
+    cur_->promise.release();
     auto joined = HashJoin::make(std::move(right), left_on_, right_on_, how_,
-                                 suffix_, nulls_equal_, index);
+                                 suffix_, nulls_equal_, index, &cur_->promise);
     if (!joined) return joined.error();
     cur_->join.emplace(std::move(*joined));
+    // Most pieces then ask for nothing. Without it each one asks.
+    if (auto piece = room_beside(&cur_->promise, probe_share()))
+        cur_->promise = std::move(*piece);
     auto left = cur_->part->left.reader();
     if (!left) return left.error();
     cur_->left = std::move(*left);
@@ -921,6 +929,7 @@ coro::CoroTask<dstd::Result<bool>> GraceJoin::next_block(
     std::int64_t max_rows) {
     // The last block is not held while the next one is read.
     cur_->join.reset();
+    cur_->promise.release();
     dstd::Optional<DataFrame> block;
     if (how_ == JoinHow::Nest) {
         auto group_task = next_group(max_rows);
@@ -952,7 +961,7 @@ coro::CoroTask<FrameResult> GraceJoin::probe_left(std::int64_t max_rows) {
         c.left_rows = std::move(f);
         c.left_at = 0;
     }
-    const std::uint64_t share = lazy_internal::output_share(budget_);
+    const std::uint64_t share = probe_share();
     if (!c.piece) {
         const std::int64_t left = c.left_rows->num_rows() - c.left_at;
         const std::int64_t k =
@@ -1057,15 +1066,25 @@ coro::CoroTask<FrameResult> GraceJoin::next_rows(std::int64_t max_rows) {
             JoinIndex index;
             auto right_task = right_rows(p, max_rows, index);
             auto ready = co_await std::move(right_task).or_fail();
-            const bool over = !ready;
+            cur_.emplace(Current{});
+            cur_->part = std::move(work.part);
+            bool over = !ready;
+            if (ready) {
+                auto started = start_join(std::move(*ready), index);
+                // No row has left, so the part can still go on as one that does
+                // not fit.
+                over = !started && cur_->part->right_rows > 1 &&
+                       started.error().is(dstd::Condition::OutOfMemory);
+                if (!started && !over) co_return started.error();
+            }
             if (over && !work.blocks && work.level < MAX_LEVEL) {
+                work.part = std::move(cur_->part);
+                cur_.reset();
                 auto splitting = split_part(std::move(work), max_rows);
                 auto split_ok = co_await std::move(splitting);
                 if (!split_ok) co_return split_ok.error();
                 continue;
             }
-            cur_.emplace(Current{});
-            cur_->part = std::move(work.part);
             if (over && reads_heads()) {
                 auto right = cur_->part->right.reader();
                 if (!right) co_return right.error();
@@ -1099,9 +1118,6 @@ coro::CoroTask<FrameResult> GraceJoin::next_rows(std::int64_t max_rows) {
                     auto deferred = start_deferred();
                     if (!deferred) co_return deferred.error();
                 }
-            } else {
-                auto started = start_join(std::move(*ready), index);
-                if (!started) co_return started.error();
             }
         }
         if (cur_->last_pass) {
@@ -1123,9 +1139,8 @@ coro::CoroTask<FrameResult> GraceJoin::next_rows(std::int64_t max_rows) {
             }
             cur_->left.reset();
         }
-        auto rest =
-            cur_->join->flush_some(left_names_, left_templates_, cur_->flushed,
-                                   lazy_internal::output_share(budget_));
+        auto rest = cur_->join->flush_some(left_names_, left_templates_,
+                                           cur_->flushed, probe_share());
         if (!rest) co_return rest.error();
         if (rest->num_rows() > 0)
             co_return dstd::Optional<DataFrame>(std::move(*rest));

@@ -73,7 +73,8 @@ if(DFTRACER_UTILS_TEST_PROBES)
                                      test_spill_full_disk.cpp
                                      test_spool_gather.cpp
                                      test_eager_budget.cpp
-                                     test_query_run.cpp)
+                                     test_query_run.cpp
+                                     test_join_room.cpp)
 endif()
 # Under a sanitizer or in WebAssembly it takes half an hour, and its counts say
 # nothing new.

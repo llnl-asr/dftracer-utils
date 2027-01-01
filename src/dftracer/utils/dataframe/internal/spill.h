@@ -379,10 +379,11 @@ class AggRunReader {
 };
 
 /// The columns of `pieces`, at least one, each joined into one FLAT column, or
-/// none when there is no room for the `bytes` they take or they cannot be
-/// joined. The pieces have the types of the first.
+/// none when there is no room for the `bytes` they take beside `promise` or
+/// they cannot be joined. The pieces have the types of the first.
 dstd::Optional<dstd::Vector<Series>> join_flat(
-    dstd::Span<const dstd::Vector<Series>* const> pieces, std::size_t bytes);
+    dstd::Span<const dstd::Vector<Series>* const> pieces, std::size_t bytes,
+    const memory::Reservation* promise = nullptr);
 
 /// Whether the columns of `a` and `b` have the same types, one by one.
 bool same_types(dstd::Span<const Series> a, dstd::Span<const Series> b);
@@ -417,6 +418,10 @@ class RunFiles {
     std::uint64_t waiting_bytes() const noexcept { return waiting_bytes_; }
     /// Writes them. No reader may be open.
     dstd::Result<void> write_waiting();
+    /// As @ref Writer::set_promise, for the files of all spools here and their
+    /// readers, and for the joins of the morsels that wait. It must outlive
+    /// them.
+    void set_promise(const memory::Reservation* promise) noexcept;
 
    private:
     friend class Spool;
@@ -441,6 +446,7 @@ class RunFiles {
     std::uint64_t held_ = 0;
     std::size_t taken_ = 0;
     dstd::Vector<File> files_;
+    const memory::Reservation* promise_ = nullptr;
 };
 
 #if DFTRACER_UTILS_TEST_PROBES
@@ -488,9 +494,15 @@ class Spool {
     /// Let every morsel and the run file go. No reader may be left, and no
     /// call may follow but this one.
     void drop() noexcept;
+    /// As @ref Writer::set_promise, for the writes and for each reader opened
+    /// from then on. A spool on RunFiles has the promise of those.
+    void set_promise(const memory::Reservation* promise) noexcept;
+    /// The rows in memory.
     std::uint64_t memory_bytes() const noexcept {
         return bytes_ + waiting_bytes_;
     }
+    /// Those and what it keeps about its file, which no spill frees.
+    std::uint64_t resident_bytes() const noexcept;
     /// The bytes that @ref spill would free: none after a reader.
     std::uint64_t spillable_bytes() const noexcept {
         return read_ ? 0 : bytes_;
@@ -543,6 +555,7 @@ class Spool {
     dstd::Vector<Morsel> waiting_;         // on their way to the file
     std::size_t waiting_bytes_ = 0;
     dstd::Optional<dstd::Error> failed_;   // of the first add() that failed
+    const memory::Reservation* promise_ = nullptr;
 };
 
 /// `count` spools for the parts of a hash split, which hold no row in memory.

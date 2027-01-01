@@ -15,6 +15,7 @@
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/pool.h>
 
 #include <atomic>
 #include <cstdint>
@@ -188,6 +189,8 @@ class GraceJoin {
     };
     struct Current {
         dstd::UniquePtr<Part> part;
+        // The bytes of one output piece, once `join` is there.
+        memory::Reservation promise;
         dstd::Optional<HashJoin> join;
         dstd::UniquePtr<Cursor> left;
         dstd::Optional<DataFrame> left_rows;  // the left morsel being probed
@@ -235,6 +238,8 @@ class GraceJoin {
                                                        std::int64_t max_rows);
     coro::CoroTask<FrameResult> next_group(std::int64_t max_rows);
     coro::CoroTask<dstd::Result<bool>> next_block(std::int64_t max_rows);
+    /// The bytes that one output piece may gather.
+    std::uint64_t probe_share() const;
     dstd::Result<void> start_join(DataFrame right,
                                   dstd::Optional<JoinIndex> index = {});
     dstd::Result<void> start_deferred();

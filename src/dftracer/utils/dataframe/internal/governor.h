@@ -107,6 +107,10 @@ class Governor final : public memory::detail::Reclaimer {
     }
 
     std::uint64_t reserved() const noexcept { return reservation_.bytes(); }
+    /// For a step that counts its memory against what is reserved here.
+    const memory::Reservation& reservation() const noexcept {
+        return reservation_;
+    }
     /// The Scratch pool, for state that never leaves the cursor. Null when
     /// the pool table was full.
     memory::Pool* pool() const noexcept { return pool_.get(); }

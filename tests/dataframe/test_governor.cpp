@@ -503,14 +503,15 @@ TEST_CASE(
     }
     SUBCASE("the join of the types of each column") {
         const Asked r = run_asked([](LazyFrame lf) { return lf.sort_by("v"); },
-                                  "root/query", false);
+                                  "root/query/plan", false);
         CHECK(r.status == memory::Status::Pending);
         CHECK(r.after < r.before / 2);
         CHECK(rows_of(r.asked, false) == rows_of(r.plain, false));
     }
     SUBCASE("the join of the types, after its later rows went to disk") {
-        const Asked r = run_asked([](LazyFrame lf) { return lf.sort_by("v"); },
-                                  "root/query", false, BUDGET, MORSELS - 8);
+        const Asked r =
+            run_asked([](LazyFrame lf) { return lf.sort_by("v"); },
+                      "root/query/plan", false, BUDGET, MORSELS - 8);
         CHECK(r.status == memory::Status::Pending);
         CHECK(r.after < r.before / 2);
         CHECK(rows_of(r.asked, false) == rows_of(r.plain, false));

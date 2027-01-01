@@ -713,6 +713,78 @@ TEST_CASE("a spill write asks for what its promise lacks past the budget") {
     CHECK(refused.error().condition() == dstd::Condition::OutOfMemory);
 }
 
+TEST_CASE("a spool writes and reads beside its promise") {
+    const Text row(4 * MIB);
+    const auto files_of = [] {
+        return dstd::make_shared<spill::RunFiles>(1, 0);
+    };
+    for (const bool shares_a_file : {false, true}) {
+        CAPTURE(shares_a_file);
+        // Room for the copies once, so the promise and a second ask do not fit.
+        Query query(0, 0, 16 * MIB);
+        Holder h("op", 0, on_disk);
+        REQUIRE(h.ask(14 * MIB, 14 * MIB).answer == Answer::Yes);
+        h.settle();
+        h.hold({0, 0, 14 * MIB});
+        // A spool of its own keeps the first morsel in memory.
+        const auto add = [&](spill::Spool& spool) {
+            dstd::Result<void> added;
+            for (int i = 0; added && i < 2; ++i) {
+                dstd::Vector<Series> columns;
+                columns.push_back(row.columns[0].share());
+                added = spool.add(std::move(columns), 1);
+            }
+            return added;
+        };
+        const auto read_all = [](spill::Spool& spool) -> dstd::Result<int> {
+            DFTRACER_UTILS_TRY(const auto reader, spool.reader());
+            for (int rows = 0;; ++rows) {
+                DFTRACER_UTILS_TRY(const auto read,
+                                   dftu_utils_test::run_here(reader->next(1)));
+                if (!read) return rows;
+            }
+        };
+        const auto files = files_of();
+        spill::Spool alone(0);
+        spill::Spool alone_in_file(0, files_of());
+        const auto refused = add(shares_a_file ? alone_in_file : alone);
+        REQUIRE_FALSE(refused);
+        CHECK(refused.error().condition() == dstd::Condition::OutOfMemory);
+
+        spill::Spool own(0);
+        own.set_promise(&h.promise());
+        files->set_promise(&h.promise());
+        spill::Spool in_file(0, files);
+        spill::Spool& spool = shares_a_file ? in_file : own;
+        REQUIRE(add(spool));
+        CHECK(h.promise().bytes() == 14 * MIB);
+        const memory::Reservation other = PoolAccess::reserve(
+            memory::detail::current_pool(),
+            static_cast<std::size_t>(Query::hard_left() - 2 * MIB));
+        const auto read = read_all(spool);
+        REQUIRE(read);
+        CHECK(*read == 2);
+        own.set_promise(nullptr);
+        files->set_promise(nullptr);
+        CHECK_FALSE(read_all(spool));
+    }
+}
+
+TEST_CASE("a spool counts what it keeps for each small write") {
+    constexpr std::int64_t WRITES = 4096;
+    spill::Spool spool(0);
+    for (std::int64_t i = 0; i < WRITES; ++i) {
+        dstd::Vector<Series> columns;
+        columns.push_back(Series::flat_i64(&i, 1));
+        REQUIRE(spool.add(std::move(columns), 1));
+    }
+    // It keeps the first one.
+    CHECK(spool.memory_bytes() == sizeof(std::int64_t));
+    CHECK(spool.spillable_bytes() == sizeof(std::int64_t));
+    // The place of each write in the file.
+    CHECK(spool.resident_bytes() >= WRITES * sizeof(std::uint64_t));
+}
+
 TEST_CASE("a run with a promise is cut where its rows find no room") {
     constexpr std::int64_t ROWS = 64;
     const dstd::Vector<dstd::String> values(ROWS, dstd::String(128 * KIB, 'v'));

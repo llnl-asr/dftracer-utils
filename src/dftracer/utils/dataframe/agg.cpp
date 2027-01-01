@@ -2,6 +2,7 @@
 #include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/agg/lower.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
+#include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/internal/value_key.h>
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/fatal.h>
@@ -12,6 +13,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/detail/pool_access.h>
 #include <dftracer/utils/memory/heap_page.h>
 
 #include <algorithm>
@@ -21,6 +23,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 namespace dftracer::utils::dataframe {
@@ -45,26 +48,25 @@ void agg_patch_wide(AggState& into, const AggState& low, const AggState& high,
                 patched[static_cast<std::size_t>(id)] = 1;
         }
     }
-    dstd::Vector<std::size_t> fields;
-    for (std::size_t s = 0; s < into.specs.size(); ++s) {
-        const AggSpec& sp = into.specs[s];
-        const int field = into.spec_field[s];
-        if ((sp.op != AggOp::Sum && sp.op != AggOp::Mean) || field < 0 ||
-            std::find(columns.begin(), columns.end(), sp.value_col) ==
-                columns.end() ||
-            std::find(fields.begin(), fields.end(),
-                      static_cast<std::size_t>(field)) != fields.end())
-            continue;
-        fields.push_back(static_cast<std::size_t>(field));
+    // Each patched field: its index in `into` and the one in the parts.
+    dstd::Vector<dstd::Pair<std::size_t, std::size_t>> fields;
+    for (std::size_t f = 0; f < low.nf; ++f) {
+        const std::int32_t column = low.field_vc[f];
+        const auto at =
+            std::find(into.field_vc.begin(), into.field_vc.end(), column);
+        if (at != into.field_vc.end() &&
+            std::find(columns.begin(), columns.end(), column) != columns.end())
+            fields.push_back(
+                {static_cast<std::size_t>(at - into.field_vc.begin()), f});
     }
     dstd::Vector<DynCell> held;
     for (std::int64_t j = 0; j < low.ngroups(); ++j) {
         const std::int64_t g = into.find_group_of_other(low, j);
         const std::int64_t h = high.find_group_of_other(low, j);
         if (g < 0 || h < 0) continue;
-        for (const std::size_t f : fields) {
+        for (const auto& [at, f] : fields) {
             FieldStat& cell =
-                into.fstats[static_cast<std::size_t>(g) * into.nf + f];
+                into.fstats[static_cast<std::size_t>(g) * into.nf + at];
             if (cell.n == 0 || cell.domain != FieldStatDomain::F64) continue;
             cell.sum =
                 low.field_stat(static_cast<std::size_t>(j) * low.nf + f).sum;
@@ -146,15 +148,14 @@ dstd::Vector<dstd::String> agg_group_key(const AggState& st, std::int64_t g) {
 // A string up to this long lives inside the std::string object.
 static const std::size_t SSO_CAPACITY = dstd::String().capacity();
 
-static const std::size_t FULL_STORE_BYTES =
-    memory::detail::page_small_block_bytes(
-        DDSketch::MAX_BINS * sizeof(std::uint32_t), alignof(std::uint32_t));
-
 namespace {
 
-// The bookkeeping a tree map node and a hash node hold beside their value.
+// The bookkeeping a tree map node holds beside its value.
 constexpr std::size_t MAP_NODE_BYTES = 4 * sizeof(void*);
-constexpr std::size_t HASH_NODE_BYTES = 2 * sizeof(void*);
+// The bytes a bucket of a hash table takes.
+constexpr std::size_t BUCKET_BYTES = 8;
+static_assert(sizeof(AggState::StringSet::bucket_type) == BUCKET_BYTES &&
+              sizeof(AggState::OccDeltas::bucket_type) == BUCKET_BYTES);
 
 template <class... V>
 std::size_t cap_bytes(const V&... v) {
@@ -166,150 +167,690 @@ std::size_t heap_bytes(std::size_t capacity) {
     return capacity > SSO_CAPACITY ? capacity + 1 : 0;
 }
 
-}  // namespace
+template <class Text>
+std::size_t text_bytes(const Text& v) {
+    return heap_bytes(v.capacity());
+}
 
-std::size_t agg_cell_bytes(const AggState& st) {
-    std::size_t total = 0;
-    for (std::size_t k = 0; k < st.nkeys; ++k) {
-        if (st.key_is_bytes[k]) {
-            total += st.skey_cols[k].capacity() * sizeof(dstd::String);
-        } else {
-            total += st.ikey_cols[k].capacity() * sizeof(std::int64_t);
-        }
-        total += st.nkey_cols[k].capacity();
-    }
-    total += st.key_buckets.values().capacity() *
-             sizeof(dstd::Pair<std::uint64_t, std::int64_t>);
-    total += st.key_buckets.bucket_count() * 8;
-    total += st.next_in_bucket.capacity() * sizeof(std::int64_t);
-    total += st.direct_groups.capacity() * sizeof(std::int64_t);
-    total += (st.fast_slots.capacity() + st.fast_words.capacity() +
-              st.fast_hash.capacity()) *
-             sizeof(std::uint64_t);
-    // Each per-group array counts its whole capacity, since a group's slot
-    // (a sketch or a map object) can be large before it holds any value. The
-    // arrays of an aggregate that the specs do not have are empty.
-    total += cap_bytes(st.counts, st.fstats, st.light);
-    total += cap_bytes(st.fl_first, st.fl_last, st.fl_first_idx, st.fl_last_idx,
-                       st.fl_first_s, st.fl_last_s);
-    total += cap_bytes(st.arg_by, st.arg_has, st.arg_row, st.arg_repr);
-    total += cap_bytes(st.apos_bits, st.apos_rank, st.apos_dom);
-    total += cap_bytes(st.bitor_acc, st.bw_acc, st.bw_seen, st.prod_acc, st.co);
-    total += cap_bytes(st.sketches, st.msk, st.qv, st.kmv, st.lst);
-    total += cap_bytes(st.ss_counters, st.sets, st.set_elem_type);
-    total += cap_bytes(st.occ_total, st.occ_ts, st.occ_te, st.occ_deltas);
-    total += cap_bytes(st.dyn_fs, st.dyn_light, st.dyn_sketch);
+std::size_t list_bytes(const ListItems& items) {
+    std::size_t total = cap_bytes(items);
+    for (const auto& [by, repr] : items) total += text_bytes(repr);
     return total;
 }
 
-std::size_t agg_text_bytes(const AggState& st,
-                           dstd::Span<const std::int64_t> groups) {
-    std::size_t total = 0;
-    for (const std::int64_t at : groups) {
-        const auto g = static_cast<std::size_t>(at);
-        for (std::size_t k = 0; k < st.nkeys; ++k)
-            if (st.key_is_bytes[k])
-                total += heap_bytes(st.skey_cols[k][g].capacity());
-        for (std::size_t i = g * st.nf; st.has_fl && i < (g + 1) * st.nf; ++i)
-            total += heap_bytes(st.fl_first_s[i].capacity()) +
-                     heap_bytes(st.fl_last_s[i].capacity());
-    }
+// A hash table is an array of buckets and one of values, both with room.
+template <class Table>
+std::size_t table_bytes(const Table& table) {
+    return table.bucket_count() * BUCKET_BYTES + cap_bytes(table.values());
+}
+
+std::size_t set_bytes(const AggState::StringSet& set) {
+    std::size_t total = table_bytes(set);
+    for (const dstd::String& v : set) total += text_bytes(v);
     return total;
+}
+
+std::size_t kmv_bytes(const KmvMap& map) {
+    std::size_t total = 0;
+    for (const auto& [h, v] : map)
+        total += MAP_NODE_BYTES + sizeof(KmvMap::value_type) + text_bytes(v);
+    return total;
+}
+
+std::size_t counter_bytes(const SpaceSavingMap& map) {
+    std::size_t total = 0;
+    for (const auto& [v, c] : map)
+        total +=
+            MAP_NODE_BYTES + sizeof(SpaceSavingMap::value_type) + text_bytes(v);
+    return total;
+}
+
+std::size_t bin_bytes(const DDSketch& sketch) {
+    return sketch.memory_usage() - sizeof(sketch);
+}
+
+std::size_t dyn_light_bytes(const DynLightCells& cells) {
+    return cap_bytes(cells.words, cells.carry);
+}
+
+template <class Cells>
+std::size_t dyn_sketch_bytes(const Cells& cells) {
+    std::size_t total = cap_bytes(cells);
+    for (const DynSketchCell& c : cells) total += bin_bytes(c.sketch);
+    return total;
+}
+
+// Calls `each(cells, stride, bytes)` for each array of `st` whose cells hold
+// memory of their own, but not for exact quantiles, UDAF states and the text of
+// keys. A group has `stride` cells and `bytes(cell)` is what one holds. The
+// array of an aggregate that the specs do not have is empty.
+template <class Each>
+void each_kept(const AggState& st, Each&& each) {
+    each(st.fl_first_s, st.nf, text_bytes<dstd::String>);
+    each(st.fl_last_s, st.nf, text_bytes<dstd::String>);
+    each(st.arg_repr, st.n_arg_repr, text_bytes<dstd::String>);
+    each(st.sketches, st.n_sketch, bin_bytes);
+    each(st.msk, st.n_msk, bin_bytes);
+    each(st.kmv, st.n_kmv, kmv_bytes);
+    each(st.lst, st.n_lst, list_bytes);
+    each(st.ss_counters, st.n_ss, counter_bytes);
+    each(st.sets, st.n_set, set_bytes);
+    each(st.occ_deltas, st.n_occ, table_bytes<AggState::OccDeltas>);
+    each(st.dyn_fs, 1, cap_bytes<dstd::Vector<DynCell>>);
+    each(st.dyn_light, 1, dyn_light_bytes);
+    each(st.dyn_sketch, 1, dyn_sketch_bytes<dstd::Vector<DynSketchCell>>);
+}
+
+// The same with the text of the keys.
+template <class Each>
+void each_inner(const AggState& st, Each&& each) {
+    for (std::size_t k = 0; k < st.nkeys; ++k)
+        if (st.key_is_bytes[k])
+            each(st.skey_cols[k], 1, text_bytes<dstd::String>);
+    each_kept(st, each);
+}
+
+// Calls `each` for each array of `st` with cells for each group. The arrays of
+// an aggregate that the specs do not have are empty.
+template <class Each>
+void each_cells(const AggState& st, Each&& each) {
+    const auto all = [&](const auto&... arrays) { (each(arrays), ...); };
+    for (std::size_t k = 0; k < st.nkeys; ++k) {
+        if (st.key_is_bytes[k])
+            each(st.skey_cols[k]);
+        else
+            each(st.ikey_cols[k]);
+        each(st.nkey_cols[k]);
+    }
+    all(st.group_first_row, st.counts, st.fstats, st.light);
+    all(st.fl_first, st.fl_last, st.fl_first_idx, st.fl_last_idx, st.fl_first_s,
+        st.fl_last_s);
+    all(st.arg_by, st.arg_has, st.arg_row, st.arg_repr);
+    all(st.apos_bits, st.apos_rank, st.apos_dom);
+    all(st.bitor_acc, st.bw_acc, st.bw_seen, st.prod_acc, st.co);
+    all(st.sketches, st.msk, st.qv, st.kmv, st.lst);
+    all(st.ss_counters, st.sets);
+    all(st.occ_total, st.occ_ts, st.occ_te, st.occ_deltas);
+    all(st.dyn_fs, st.dyn_light, st.dyn_sketch);
+}
+
+// The same with the arrays that find the group of a key.
+template <class Each>
+void each_array(const AggState& st, Each&& each) {
+    each_cells(st, each);
+    each(st.key_buckets.values());
+    each(st.next_in_bucket);
+    each(st.light_carry.values());
+    each(st.fast_words);
+    each(st.fast_hash);
+}
+
+// The most entries before the buckets of `table` double.
+template <class Table>
+std::size_t most_entries(const Table& table) {
+    return static_cast<std::size_t>(
+        static_cast<double>(table.bucket_count()) *
+        static_cast<double>(table.max_load_factor()));
+}
+
+// As heap_block_bytes(), also for a size that is no power of two.
+std::size_t heap_pages_bytes(std::size_t bytes) {
+    return std::max(heap_block_bytes(bytes), whole_pages(bytes));
+}
+
+// What the old places of `array` take when its values move to a new one: a hash
+// table that moves leaves an empty one there, with four buckets.
+template <class Array>
+std::size_t left_bytes(const Array& array, std::size_t values) {
+    if constexpr (requires { array.front().bucket_count(); })
+        return dstd::bits::mul_sat(values, 4 * BUCKET_BYTES);
+    return 0;
+}
+
+}  // namespace
+
+// Each array counts its whole capacity, since a group's slot (a sketch or a map
+// object) can be large before it holds any value.
+std::size_t agg_cell_bytes(const AggState& st) {
+    std::size_t total =
+        (st.key_buckets.bucket_count() + st.light_carry.bucket_count()) *
+            BUCKET_BYTES +
+        cap_bytes(st.direct_groups, st.fast_slots, st.set_elem_type);
+    each_array(st, [&](const auto& array) { total += cap_bytes(array); });
+    return total;
+}
+
+namespace {
+
+AggListGrowth read_list_growth(const AggState& into) {
+    using dstd::bits::add_sat;
+    AggListGrowth out;
+    // An array of `now` bytes with room for `spare` values more.
+    const auto grows = [&](std::size_t now, std::size_t next,
+                           std::size_t spare) {
+        const std::size_t c = std::min<std::size_t>(std::bit_width(spare),
+                                                    AggListGrowth::CLASSES - 1);
+        const std::size_t more = next + next / 8 - now;
+        out.all[c] = add_sat(out.all[c], more);
+        out.most[c] = std::max(out.most[c], more);
+        out.moved = std::max(out.moved, now);
+    };
+    const auto list_grows = [&](const auto& list) {
+        using T = typename std::remove_cvref_t<decltype(list)>::value_type;
+        const std::size_t room = list.capacity();
+        grows(room * sizeof(T), list_room<T>(room, room + 1) * sizeof(T),
+              room - list.size());
+    };
+    for (const dstd::Vector<double>& values : into.qv) list_grows(values);
+    for (const ListItems& items : into.lst) list_grows(items);
+    for (const AggState::StringSet& set : into.sets) {
+        const std::size_t values = cap_bytes(set.values());
+        grows(values, 2 * values, set.values().capacity() - set.size());
+        const std::size_t buckets = set.bucket_count() * BUCKET_BYTES;
+        grows(buckets, 2 * buckets,
+              dstd::bits::sub_sat(most_entries(set), set.size()));
+    }
+    out.each = into.n_qv + into.n_lst + 2 * into.n_set;
+    return out;
+}
+
+}  // namespace
+
+const AggListGrowth& agg_list_growth(const AggState& into) {
+    if (!into.kept_lists) into.kept_lists = read_list_growth(into);
+    return *into.kept_lists;
+}
+
+std::size_t AggListGrowth::bytes(std::size_t groups, std::size_t values) const {
+    using dstd::bits::add_sat;
+    using dstd::bits::mul_sat;
+    std::size_t total = 0;
+    for (std::size_t c = 0; c < CLASSES; ++c) {
+        const std::size_t to_grow = (std::size_t{1} << c) / 2 + 1;
+        const std::size_t arrays =
+            mul_sat(each, std::min(groups, values / to_grow));
+        total = add_sat(total, std::min(all[c], mul_sat(arrays, most[c])));
+    }
+    return add_sat(total, moved);
+}
+
+std::size_t agg_growth_bytes(const AggState& into, const AggListGrowth& lists,
+                             std::uint64_t inner, std::uint64_t widest,
+                             std::size_t fresh, std::size_t groups,
+                             std::size_t values) {
+    using dstd::bits::add_sat;
+    using dstd::bits::mul_sat;
+    const auto has = static_cast<std::size_t>(into.ngroups());
+    if (has == 0) return 0;
+    // Without a key the one group is there.
+    if (into.nkeys == 0) fresh = 0;
+    // A full array that grows is there twice, and they grow one after another.
+    std::size_t largest = 0;
+    std::size_t cells = 0;
+    // `bytes` have room for `room` values and are to hold `wanted`.
+    const auto doubles = [&](std::size_t bytes, std::size_t room,
+                             std::size_t wanted, std::size_t moved = 0) {
+        if (bytes == 0 || wanted <= room) return;
+        const std::size_t times = std::bit_ceil(
+            dstd::bits::div_ceil(wanted, std::max<std::size_t>(room, 1)));
+        cells = add_sat(cells, heap_block_bytes(mul_sat(bytes, times - 1)));
+        largest = std::max(
+            largest,
+            add_sat(heap_block_bytes(mul_sat(bytes, times / 2)), moved));
+    };
+    // A table of a UDAF can be full at any size.
+    doubles(into.udaf_bytes(), has,
+            add_sat(has, std::max<std::size_t>(fresh, 1)));
+    // With the most groups known the arrays grow together, once the counts are
+    // full. One with less room than they have doubles before that.
+    const std::size_t grown =
+        into.most_groups == 0 ? 0 : into.grown_groups(add_sat(has, fresh));
+    each_array(into, [&](const auto& array) {
+        if (array.empty()) return;
+        const std::size_t each = dstd::bits::div_ceil(array.size(), has);
+        const std::size_t bytes = cap_bytes(array);
+        const std::size_t moved = left_bytes(array, array.size());
+        const std::size_t wanted = add_sat(array.size(), mul_sat(each, fresh));
+        if (grown == 0 || wanted <= array.capacity() ||
+            array.capacity() < mul_sat(each, into.counts.capacity()))
+            return doubles(bytes, array.capacity(), wanted, moved);
+        const std::size_t next = heap_pages_bytes(
+            mul_sat(mul_sat(each, grown), sizeof(array.front())));
+        cells = add_sat(cells, dstd::bits::sub_sat(next, bytes));
+        const std::size_t old = std::min(
+            next, std::max(bytes, mul_sat(wanted, sizeof(array.front()))));
+        largest = std::max(largest, add_sat(heap_block_bytes(old), moved));
+    });
+    const auto& keys = into.key_buckets;
+    doubles(keys.bucket_count() * BUCKET_BYTES, most_entries(keys),
+            add_sat(keys.size(), fresh));
+    // The word table stays under half full.
+    if (!into.fast_slots.empty())
+        doubles(cap_bytes(into.fast_slots), into.fast_slots.size() / 2,
+                add_sat(into.fast_hash.size(), fresh));
+    std::size_t total = add_sat(cells, largest);
+    total = add_sat(total, lists.bytes(groups, values));
+    // The rest that groups keep is in tables that double, or is text that comes
+    // beside the one it replaces.
+    bool has_rest = into.has_udaf;
+    each_kept(into, [&](const auto& kept, std::size_t, const auto&) {
+        using Cell = typename std::remove_cvref_t<decltype(kept)>::value_type;
+        if constexpr (!std::is_same_v<Cell, ListItems> &&
+                      !std::is_same_v<Cell, AggState::StringSet> &&
+                      !std::is_same_v<Cell, DDSketch>)
+            has_rest = has_rest || !kept.empty();
+    });
+    if (into.has_occ || into.has_dyn || into.has_udaf)
+        total =
+            add_sat(total, static_cast<std::size_t>(std::min(
+                               inner, mul_sat<std::uint64_t>(groups, widest))));
+    return has_rest ? add_sat(total, static_cast<std::size_t>(widest)) : total;
+}
+
+std::size_t agg_wrap_bytes(const AggState& into, double magnitude,
+                           std::size_t groups) {
+    const double wraps = std::ldexp(magnitude, -63);
+    if (!into.light_on || wraps < 1.0) return 0;
+    const std::size_t cells = dstd::bits::mul_sat(groups, into.nf);
+    const std::size_t entries = wraps < static_cast<double>(cells)
+                                    ? static_cast<std::size_t>(wraps)
+                                    : cells;
+    const auto& carry = into.light_carry;
+    std::size_t total = dstd::bits::mul_sat(
+        dstd::bits::sub_sat(entries, carry.size()), WRAP_BYTES);
+    // A full table doubles for one entry more.
+    if (entries > most_entries(carry))
+        total = dstd::bits::add_sat(
+            total, AGG_GROWTH_COPIES * carry.bucket_count() * BUCKET_BYTES);
+    if (entries > carry.values().capacity())
+        total = dstd::bits::add_sat(
+            total, AGG_GROWTH_COPIES * cap_bytes(carry.values()));
+    return total;
+}
+
+std::size_t agg_direct_bytes(const AggState& into, std::int64_t least,
+                             std::int64_t most, std::int64_t rows) {
+    // As bits these are not in order, and far apart.
+    if ((least < 0) != (most < 0)) return 0;
+    auto low = static_cast<std::uint64_t>(least);
+    auto high = static_cast<std::uint64_t>(most);
+    const std::uint64_t has = into.direct_groups.size();
+    if (has != 0) {
+        low = std::min(low, into.direct_lo[0]);
+        high = std::max(high, into.direct_lo[0] + has - 1);
+    }
+    const std::uint64_t span = high - low;
+    if (span + 1 == has || span >= direct_limit(rows)) return 0;
+    // One that grows can get twice the room that it needs.
+    return static_cast<std::size_t>(span + 1) * 2 * sizeof(std::int64_t);
 }
 
 std::size_t agg_item_bytes(const AggState& st) {
     std::size_t total = 0;
-    if (st.has_lst)
-        for (const ListItems& items : st.lst) {
-            total += cap_bytes(items);
-            for (const auto& [by, repr] : items)
-                total += heap_bytes(repr.capacity());
-        }
-    if (st.has_set)
-        for (const AggState::StringSet& gset : st.sets) {
-            total += gset.bucket_count() * sizeof(void*);
-            for (const dstd::String& v : gset)
-                total += HASH_NODE_BYTES + sizeof(dstd::String) +
-                         heap_bytes(v.capacity());
-        }
+    for (const ListItems& items : st.lst) total += list_bytes(items);
+    for (const AggState::StringSet& set : st.sets) total += set_bytes(set);
+    return total;
+}
+
+std::size_t agg_name_bytes(const AggState& st) {
+    if (!st.has_dyn) return 0;
+    std::size_t total =
+        cap_bytes(st.dyn_names, st.dyn_domain) + table_bytes(st.dyn_ids);
+    for (const dstd::String& name : st.dyn_names) total += text_bytes(name);
+    for (const auto& [name, id] : st.dyn_ids) total += text_bytes(name);
     return total;
 }
 
 std::size_t agg_approx_bytes(const AggState& st) {
-    std::size_t total = agg_cell_bytes(st) + agg_item_bytes(st);
-    for (std::size_t k = 0; k < st.nkeys; ++k)
-        if (st.key_is_bytes[k])
-            for (const dstd::String& v : st.skey_cols[k])
-                total += heap_bytes(v.capacity());
-    if (st.has_fl) {
-        for (const dstd::String& v : st.fl_first_s)
-            total += heap_bytes(v.capacity());
-        for (const dstd::String& v : st.fl_last_s)
-            total += heap_bytes(v.capacity());
-    }
-    if (st.has_sketch)
-        for (const DDSketch& sk : st.sketches)
-            total += sk.memory_usage() - sizeof(DDSketch);
-    if (st.has_arg)
-        for (const dstd::String& v : st.arg_repr)
-            total += heap_bytes(v.capacity());
-    if (st.has_qv)
-        for (const dstd::Vector<double>& v : st.qv) total += cap_bytes(v);
-    if (st.has_msk)
-        for (const MergeSketch& sk : st.msk)
-            total += sk.memory_usage() - sizeof(MergeSketch);
-    if (st.has_kmv)
-        for (const KmvMap& m : st.kmv)
-            for (const auto& [h, v] : m)
-                total += MAP_NODE_BYTES + sizeof(std::uint64_t) +
-                         sizeof(dstd::String) + heap_bytes(v.capacity());
-    if (st.has_ss)
-        for (const SpaceSavingMap& m : st.ss_counters)
-            for (const auto& [v, c] : m)
-                total += MAP_NODE_BYTES + sizeof(dstd::String) +
-                         sizeof(std::uint64_t) + heap_bytes(v.capacity());
+    std::size_t total = agg_cell_bytes(st) + agg_name_bytes(st);
+    each_inner(st, [&](const auto& cells, std::size_t, const auto& bytes) {
+        for (const auto& cell : cells) total += bytes(cell);
+    });
+    for (const dstd::Vector<double>& values : st.qv) total += cap_bytes(values);
     if (st.has_udaf) total += st.udaf_bytes();
-    if (st.has_occ)
-        for (const AggState::OccDeltas& d : st.occ_deltas)
-            total += d.bucket_count() * sizeof(void*) +
-                     d.size() * (HASH_NODE_BYTES + sizeof(std::uint64_t) +
-                                 sizeof(std::int64_t));
-    if (st.has_dyn) {
-        total += st.dyn_names.capacity() * sizeof(dstd::String) +
-                 st.dyn_domain.capacity() * sizeof(FieldStatDomain) +
-                 st.dyn_ids.values().capacity() *
-                     sizeof(dstd::Pair<dstd::String, std::uint32_t>) +
-                 st.dyn_ids.bucket_count() * sizeof(std::uint32_t);
-        for (const dstd::String& n : st.dyn_names)
-            total += n.capacity() > SSO_CAPACITY ? n.capacity() + 1 : 0;
-        for (const dstd::Vector<DynCell>& cells : st.dyn_fs)
-            total += cells.capacity() * sizeof(DynCell);
-        for (const DynLightCells& cells : st.dyn_light)
-            total += cells.words.capacity() * sizeof(std::uint64_t) +
-                     cells.carry.capacity() *
-                         sizeof(dstd::Pair<std::uint32_t, std::int64_t>);
-        if (st.dyn_has_sketch)
-            for (const auto& cells : st.dyn_sketch) {
-                total += cap_bytes(cells);
-                for (const DynSketchCell& c : cells)
-                    total += c.sketch.memory_usage() - sizeof(c.sketch);
-            }
-    }
     return total;
 }
 
-std::size_t agg_sketch_spill_bytes(const AggState& st) {
-    std::size_t total = 0;
-    auto count = [&](const DDSketch& sketch) {
-        const auto bytes = sizeof(std::uint32_t) + sketch.serialized_size();
-        const auto live = sketch.memory_usage();
-        if (bytes > live) total += bytes - live;
+bool agg_has_inner(const AggState& st) {
+    bool any = !st.qv.empty();
+    each_inner(st, [&](const auto& cells, std::size_t, const auto&) {
+        any = any || !cells.empty();
+    });
+    return any;
+}
+
+AggInner agg_inner_bytes(const AggState& st, std::size_t g) {
+    AggInner out;
+    each_inner(st,
+               [&](const auto& cells, std::size_t stride, const auto& bytes) {
+                   if (cells.empty()) return;
+                   for (std::size_t i = g * stride; i < (g + 1) * stride; ++i)
+                       out.rest += bytes(cells[i]);
+               });
+    if (st.has_qv)
+        for (std::size_t i = g * st.n_qv; i < (g + 1) * st.n_qv; ++i)
+            out.values += cap_bytes(st.qv[i]);
+    return out;
+}
+
+std::size_t agg_output_bytes(std::size_t specs, std::size_t keys,
+                             std::size_t groups, std::size_t inner) {
+    using dstd::bits::add_sat;
+    using dstd::bits::mul_sat;
+    return mul_sat(
+        FINALIZE_COPIES,
+        add_sat(mul_sat(groups, (specs + keys) * sizeof(std::int64_t)), inner));
+}
+
+AggOutputBytes::AggOutputBytes(const AggState& st,
+                               dstd::Span<const dstd::String> keys,
+                               const AggDynLayout* layout, std::size_t loose)
+    : st_(st),
+      columns_(st.nspecs() +
+               (layout ? layout->size() * st.dyn_specs.size() : 0)),
+      loose_(loose),
+      is_fixed_(!agg_has_inner(st)) {
+    std::size_t longest = 0;
+    const auto name = [&](std::size_t bytes) {
+        names_ += bytes;
+        longest = std::max(longest, bytes);
     };
-    for (const auto& sketch : st.sketches) count(sketch);
-    for (const auto& sketch : st.msk) count(sketch);
-    for (const auto& cells : st.dyn_sketch)
-        for (const auto& cell : cells) count(cell.sketch);
-    return total;
+    for (const dstd::String& key : keys) name(key.size());
+    for (const AggSpec& spec : st.specs) name(spec.out.size());
+    if (layout)
+        for (const auto& [arg, domain] : *layout)
+            for (const AggDynSpec& spec : st.dyn_specs)
+                name(spec.out_prefix.size() + arg.size());
+    // A block of a few KiB is up to a quarter larger, and its page has a rest.
+    names_ += names_ / 2 + longest;
+    const auto groups =
+        std::max<std::size_t>(static_cast<std::size_t>(st.ngroups()), 1);
+    for (const auto& u : st.udafs) {
+        if (!u.binding || byte_width(u.binding->result_type().id)) continue;
+        udaf_each_ = dstd::bits::div_ceil(st.udaf_bytes(), groups);
+        break;
+    }
+    if (st.has_sketch || st.has_dyn)
+        settle_each_ = dstd::bits::div_ceil(agg_full_cell_bytes(st), groups);
+}
+
+void AggOutputBytes::add_all() {
+    const auto groups = static_cast<std::size_t>(st_.ngroups());
+    if (is_fixed_) {
+        groups_ = groups;
+        return;
+    }
+    for (std::size_t g = 0; g < groups; ++g) add(g);
+}
+
+void AggOutputBytes::Cells::add(const Cells& more) {
+    using dstd::bits::add_sat;
+    texts = add_sat(texts, more.texts);
+    once = add_sat(once, more.once);
+    hists = add_sat(hists, more.hists);
+    bins = std::max(bins, more.bins);
+    values = std::max(values, more.values);
+}
+
+void AggOutputBytes::Cells::raise(const Cells& to) {
+    texts = std::max(texts, to.texts);
+    once = std::max(once, to.once);
+    hists = std::max(hists, to.hists);
+    bins = std::max(bins, to.bins);
+    values = std::max(values, to.values);
+}
+
+AggOutputBytes::Cells AggOutputBytes::cells_of(std::size_t g) const {
+    using dstd::bits::add_sat;
+    Cells out;
+    // The size of one slot of the group.
+    const auto size_of = [&](const auto& cells, std::size_t stride, int slot,
+                             const auto& size) -> std::size_t {
+        if (slot < 0 || cells.empty()) return 0;
+        return size(cells[g * stride + static_cast<std::size_t>(slot)]);
+    };
+    // A short text is in its cell.
+    const auto text = [&](std::size_t bytes) {
+        out.texts = add_sat(out.texts, sizeof(dstd::String) + bytes);
+    };
+    std::size_t longest = 0;
+    const auto list = [&](std::size_t bytes) {
+        text(bytes);
+        longest = std::max(longest, sizeof(dstd::String) + bytes);
+    };
+    for (std::size_t k = 0; k < st_.nkeys; ++k) {
+        if (!st_.key_is_bytes[k]) continue;
+        const dstd::String& key = st_.skey_cols[k][g];
+        text(text_bytes(key));
+        // A null key of a fixed width takes that width too.
+        if (k < st_.key_byte_width.size())
+            out.once = add_sat(
+                out.once, dstd::bits::sub_sat(
+                              static_cast<std::size_t>(st_.key_byte_width[k]),
+                              key.size()));
+    }
+    for (std::size_t s = 0; s < st_.nspecs(); ++s) {
+        switch (st_.specs[s].op) {
+            case AggOp::Hist: {
+                const int field = st_.spec_field[s];
+                if (field < 0 || !st_.has_sketch) break;
+                const std::size_t bins = size_of(
+                    st_.sketches, st_.n_sketch,
+                    st_.field_sketch[static_cast<std::size_t>(field)],
+                    [](const DDSketch& sketch) {
+                        return sketch.occupied_bins() * sizeof(HistogramBin);
+                    });
+                // Three arrays that grow and the flat columns copied from them.
+                out.hists =
+                    add_sat(out.hists,
+                            dstd::bits::mul_sat(bins, AGG_GROWTH_COPIES + 1));
+                out.bins = std::max(out.bins, bins);
+                break;
+            }
+            case AggOp::First:
+            case AggOp::Last: {
+                const int field = st_.spec_field[s];
+                if (field < 0 ||
+                    !st_.field_is_str[static_cast<std::size_t>(field)])
+                    break;
+                text(size_of(st_.specs[s].op == AggOp::First ? st_.fl_first_s
+                                                             : st_.fl_last_s,
+                             st_.nf, field, text_bytes<dstd::String>));
+                break;
+            }
+            case AggOp::ArgMax:
+            case AggOp::ArgMin:
+                list(size_of(st_.arg_repr, st_.n_arg_repr, st_.spec_arg_repr[s],
+                             text_bytes<dstd::String>));
+                break;
+            case AggOp::SetUnion:
+                list(size_of(st_.sets, st_.n_set, st_.spec_set[s], set_bytes));
+                break;
+            case AggOp::Sample:
+                list(size_of(st_.kmv, st_.n_kmv, st_.spec_kmv[s], kmv_bytes));
+                break;
+            case AggOp::ListSorted:
+            case AggOp::TopK:
+            case AggOp::BottomK:
+                list(size_of(st_.lst, st_.n_lst, st_.spec_lst[s], list_bytes));
+                break;
+            case AggOp::ApproxTopK:
+                list(size_of(st_.ss_counters, st_.n_ss, st_.spec_ss[s],
+                             counter_bytes));
+                break;
+            case AggOp::Quantile:
+                out.values = std::max(
+                    out.values, size_of(st_.qv, st_.n_qv, st_.spec_qv[s],
+                                        [](dstd::Span<const double> values) {
+                                            return values.size_bytes();
+                                        }));
+                break;
+            case AggOp::Busy:
+            case AggOp::Concurrency:
+            case AggOp::Utilization:
+            case AggOp::Active:
+                out.values = std::max(
+                    out.values,
+                    size_of(st_.occ_deltas, st_.n_occ, st_.spec_occ[s],
+                            [](const AggState::OccDeltas& deltas) {
+                                return deltas.size() *
+                                       sizeof(AggState::OccDeltas::value_type);
+                            }));
+                break;
+            default:
+                break;
+        }
+    }
+    out.once = add_sat(out.once, longest);
+    return out;
+}
+
+std::size_t AggOutputBytes::bytes_of(std::size_t groups, const Cells& cells,
+                                     std::size_t loose) const {
+    using dstd::bits::add_sat;
+    using dstd::bits::mul_sat;
+    const std::size_t texts =
+        add_sat(cells.texts, add_sat(loose, mul_sat(groups, udaf_each_)));
+    const std::size_t headers = add_sat(
+        names_, mul_sat(st_.nkeys + columns_, spill::PIECE_COLUMN_BYTES));
+    return add_sat(
+        add_sat(headers,
+                add_sat(agg_output_bytes(columns_, st_.nkeys, groups, texts),
+                        heap_block_bytes(cells.once))),
+        add_sat(add_sat(cells.hists, cells.scratch()),
+                mul_sat(groups, settle_each_)));
+}
+
+std::size_t agg_full_cell_bytes(const AggState& st) {
+    return heap_block_bytes(st.settled_cells() * sizeof(FieldStat));
+}
+
+bool agg_udaf_allocates(const AggState& st) {
+    return std::any_of(st.udafs.begin(), st.udafs.end(),
+                       [](const AggState::UdafSlot& slot) {
+                           return slot.record && !slot.record->is_pod();
+                       });
+}
+
+bool agg_replaces(const AggState& st) {
+    return st.has_arg || st.has_kmv || st.has_ss ||
+           (st.has_fl &&
+            std::any_of(st.field_is_str.begin(), st.field_is_str.end(),
+                        [](char text) { return text != 0; })) ||
+           std::any_of(st.lst_k.begin(), st.lst_k.end(),
+                       [](std::size_t most) { return most != 0; });
+}
+
+std::uint64_t agg_longest_inner(const AggState& st) {
+    std::uint64_t total = 0;
+    each_inner(st,
+               [&](const auto& cells, std::size_t stride, const auto& bytes) {
+                   std::uint64_t most = 0;
+                   for (const auto& cell : cells)
+                       most = std::max<std::uint64_t>(most, bytes(cell));
+                   total = dstd::bits::add_sat(
+                       total, dstd::bits::mul_sat<std::uint64_t>(most, stride));
+               });
+    std::uint64_t most = 0;
+    for (const dstd::Vector<double>& values : st.qv)
+        most = std::max<std::uint64_t>(most, cap_bytes(values));
+    return dstd::bits::add_sat(
+        total, dstd::bits::mul_sat<std::uint64_t>(most, st.n_qv));
+}
+
+std::size_t agg_fixed_bytes(const AggState& st) {
+    return agg_cell_bytes(st) + st.udaf_bytes() + sizeof(AggState) +
+           cap_bytes(st.specs);
+}
+
+std::uint64_t StateBytes::in(const memory::Pool& pool) {
+    // The threads flush one by one, so a sum can be below zero for a moment.
+    return static_cast<std::uint64_t>(std::max<std::ptrdiff_t>(
+        memory::detail::PoolAccess::own_bytes(pool), 0));
+}
+
+void StateBytes::count_spread(States live) {
+    spread = most_spread = 0;
+    for (const AggStatePtr& st : live) {
+        if (!st) continue;
+        const AggSketches& all = agg_sketches(*st);
+        spread = dstd::bits::add_sat(spread, all.spread);
+        most_spread = std::max(most_spread, all.most_spread);
+    }
+}
+
+void StateBytes::read(const memory::Pool& pool, States live,
+                      std::uint64_t limit, std::uint64_t gain) {
+    const std::uint64_t before = inner();
+    bool any = false;
+    bool has_inner = false;
+    cells = 0;
+    replaces = false;
+    for (const AggStatePtr& st : live) {
+        if (!st || agg_group_count(*st) == 0) continue;
+        any = true;
+        cells += agg_fixed_bytes(*st);
+        has_inner = has_inner || agg_has_inner(*st) || agg_udaf_allocates(*st);
+        replaces = replaces || agg_replaces(*st);
+    }
+    held = any ? in(pool) : 0;
+    count_spread(live);
+    if (!has_inner) {
+        widest = piece = grown = loose = 0;
+        return;
+    }
+    const std::uint64_t now = inner();
+    merged(std::max(dstd::bits::sub_sat(now, before), replaces ? gain : 0));
+    if (bound_of(piece) > limit && grown > held / 8) count(pool, live, limit);
+}
+
+void StateBytes::count(const memory::Pool& pool, States live,
+                       std::uint64_t limit) {
+    std::uint64_t longest = 0;
+    for (const AggStatePtr& st : live) {
+        if (!st) continue;
+        longest = agg_udaf_allocates(*st)
+                      ? UINT64_MAX
+                      : std::max(longest, agg_longest_inner(*st));
+        if (longest > limit) return walk(pool, live, limit);
+    }
+    held = cells = 0;
+    for (const AggStatePtr& st : live)
+        if (st) cells += agg_fixed_bytes(*st);
+    held = in(pool);
+    count_spread(live);
+    widest = piece = longest;
+    grown = loose = 0;
+}
+
+void StateBytes::walk(const memory::Pool& pool, States live,
+                      std::uint64_t limit) {
+    std::uint64_t known = 0;
+    widest = piece = loose = 0;
+    bool allocates = false;
+    cells = 0;
+    for (const AggStatePtr& st : live) {
+        if (!st) continue;
+        cells += agg_fixed_bytes(*st);
+        known += agg_name_bytes(*st);
+        allocates = allocates || agg_udaf_allocates(*st);
+        if (!agg_has_inner(*st)) continue;
+        const auto groups = static_cast<std::size_t>(agg_group_count(*st));
+        for (std::size_t g = 0; g < groups; ++g) {
+            const AggInner in = agg_inner_bytes(*st, g);
+            const std::uint64_t all = in.rest + in.values;
+            known += all;
+            widest = std::max(widest, all);
+            piece = std::max<std::uint64_t>(
+                piece, in.rest + std::min<std::uint64_t>(in.values, limit));
+        }
+    }
+    held = in(pool);
+    count_spread(live);
+    if (allocates) loose = dstd::bits::sub_sat(inner(), known);
+    widest += loose;
+    piece += loose;
+    grown = 0;
 }
 
 std::size_t agg_sketch_growth_bytes(const AggState& st) {
@@ -327,99 +868,226 @@ std::size_t agg_sketch_growth_bytes(const AggState& st) {
     return total;
 }
 
-std::size_t agg_numeric_sketch_bytes(const AggState& st,
-                                     dstd::Span<const Series* const> values,
-                                     bool per_row) {
-    if (!st.n_sketch) return 0;
-    auto bound = [&](std::size_t field) -> std::size_t {
-        const auto col = static_cast<std::size_t>(st.field_vc[field]);
-        const auto* v = col < values.size() ? values[col] : nullptr;
-        if (!v || !v->is_flat() ||
-            value_domain(v->type()) != ValueDomain::Numeric)
-            return DDSketch::MAX_HEAP_BYTES;
-        double lo = std::numeric_limits<double>::infinity(), hi = 0;
-        for (std::int64_t i = 0; i < v->length(); ++i) {
-            if (v->is_null(i)) continue;
-            const double x = read_f64(*v, i);
-            if (x < 0 || !std::isfinite(x)) return DDSketch::MAX_HEAP_BYTES;
-            if (x == 0) continue;
-            lo = std::min(lo, x);
-            hi = std::max(hi, x);
-        }
-        if (hi == 0) return 0;
-        std::size_t rows_to_grow = DDSketch::INLINE_BINS + 1;
-        if (per_row) {
-            const auto slot = static_cast<std::size_t>(st.field_sketch[field]);
-            for (auto i = slot; i < st.sketches.size(); i += st.n_sketch) {
-                const auto& s = st.sketches[i];
-                if (s.empty()) continue;
-                if (s.store_bins() || s.count() >= DDSketch::INLINE_BINS)
-                    return FULL_STORE_BYTES;
-                rows_to_grow = std::min(
-                    rows_to_grow, DDSketch::INLINE_BINS + 1 -
-                                      static_cast<std::size_t>(s.count()));
-                lo = std::min(lo, s.min());
-                hi = std::max(hi, s.max());
-            }
-        }
-        if (lo < std::numeric_limits<double>::min()) return FULL_STORE_BYTES;
-        // Allow a neighbouring key at either edge for the SIMD logarithm.
-        static const double LOG_GAMMA = DDSketch{}.log_gamma();
-        const double first = std::ceil(std::log(lo) / LOG_GAMMA) - 1;
-        const double last = std::ceil(std::log(hi) / LOG_GAMMA) + 1;
-        if (per_row) {
-            // Morsels can fold into the same group. Inside one common key
-            // range a dense store needs at least INLINE_BINS + 1 rows.
-            // An outlier can open a whole store on its own.
-            constexpr int HALF = DDSketch::MAX_BINS / 2;
-            if (first < -HALF || last >= HALF) return FULL_STORE_BYTES;
-            return (FULL_STORE_BYTES + rows_to_grow - 1) / rows_to_grow;
-        }
-        // The whole column bounds every group. A store doubles its
-        // capacity only when the new span needs it.
-        const auto width = static_cast<std::size_t>(last - first + 1);
-        const auto bins = std::min<std::size_t>(2 * width, DDSketch::MAX_BINS);
-        return memory::detail::page_small_block_bytes(
-            bins * sizeof(std::uint32_t), alignof(std::uint32_t));
+namespace {
+
+// Calls `each(slot, sketch)` for the sketches of group `g`, with their slot in
+// AggSketches.
+template <class Each>
+void each_sketch(const AggState& st, std::size_t g, Each&& each) {
+    const auto all = [&](const auto& sketches, std::size_t stride,
+                         std::size_t first) {
+        if (sketches.empty()) return;
+        for (std::size_t i = 0; i < stride; ++i)
+            each(first + i, sketches[g * stride + i]);
     };
-    std::size_t bytes = 0;
-    for (std::size_t field = 0; field < st.field_sketch.size(); ++field)
-        if (st.field_sketch[field] >= 0)
-            bytes = dstd::bits::add_sat(bytes, bound(field));
-    return bytes;
+    all(st.sketches, st.n_sketch, 0);
+    all(st.msk, st.n_msk, st.n_sketch);
+    if (!st.dyn_sketch.empty())
+        for (const DynSketchCell& cell : st.dyn_sketch[g])
+            each(st.n_sketch + st.n_msk, cell.sketch);
 }
 
-std::size_t agg_group_object_bytes(dstd::Span<const AggSpec> specs) {
-    AggStatePtr st = agg_new(dstd::Vector<AggSpec>(specs.begin(), specs.end()));
-    return (st->n_sketch + st->n_msk) * sizeof(DDSketch) +
-           st->n_qv * sizeof(dstd::Vector<double>) +
-           st->n_kmv * sizeof(KmvMap) + st->n_lst * sizeof(ListItems) +
-           st->n_ss * sizeof(SpaceSavingMap) +
-           st->n_set * sizeof(AggState::StringSet) +
-           st->n_occ * sizeof(AggState::OccDeltas);
+// What the blob of a sketch takes on top of its memory.
+std::size_t spread_bytes(const DDSketch& sketch) {
+    return dstd::bits::sub_sat(sizeof(std::uint32_t) + sketch.serialized_size(),
+                               sketch.memory_usage());
+}
+
+}  // namespace
+
+std::size_t agg_sketch_spill_bytes(const AggState& st, std::size_t g) {
+    std::size_t total = 0;
+    each_sketch(st, g, [&](std::size_t, const DDSketch& sketch) {
+        total += spread_bytes(sketch);
+    });
+    return total;
+}
+
+void AggSketchUse::add(const DDSketch& sketch) {
+    ++count;
+    const std::size_t bytes = bin_bytes(sketch);
+    if (sketch.store_bins() != 0) {
+        ++opened;
+    } else {
+        values = dstd::bits::add_sat<std::uint64_t>(values, sketch.count());
+        longest = std::max(longest, sketch.count());
+    }
+    held += bytes;
+    const auto [first, last] = sketch.key_range();
+    least = std::min(least, first);
+    most = std::max(most, last);
+    // Only a sketch with the second sign has bytes beside its bins.
+    has_extra |= bytes > sketch.store_bins() * sizeof(std::uint32_t);
+}
+
+void AggSketchUse::add(const AggSketchUse& more) {
+    count = dstd::bits::add_sat(count, more.count);
+    each = std::max(each, more.each);
+    opened = dstd::bits::add_sat(opened, more.opened);
+    values = dstd::bits::add_sat(values, more.values);
+    longest = std::max(longest, more.longest);
+    held = dstd::bits::add_sat(held, more.held);
+    least = std::min(least, more.least);
+    most = std::max(most, more.most);
+    has_extra |= more.has_extra;
+}
+
+AggSketchUse AggSketchUse::unknown() {
+    AggSketchUse use;
+    use.least = std::numeric_limits<int>::min();
+    use.most = std::numeric_limits<int>::max();
+    use.has_extra = true;
+    return use;
+}
+
+void AggSketches::add(const AggSketches& more) {
+    slots.resize(std::max(slots.size(), more.slots.size()));
+    for (std::size_t i = 0; i < more.slots.size(); ++i)
+        slots[i].add(more.slots[i]);
+    spread = dstd::bits::add_sat(spread, more.spread);
+    most_spread = std::max(most_spread, more.most_spread);
+}
+
+namespace {
+
+AggSketches read_sketches(const AggState& st) {
+    // The groups that a thread reads at a time.
+    constexpr std::int64_t GRAIN = 1 << 14;
+    AggSketches none;
+    none.slots.resize(st.n_sketch + st.n_msk + (st.dyn_has_sketch ? 1 : 0));
+    if (none.slots.empty()) return none;
+    return parallel_reduce(
+        st.ngroups(), GRAIN, none,
+        [&](std::int64_t first, std::int64_t end) {
+            AggSketches part = none;
+            for (std::int64_t g = first; g < end; ++g) {
+                std::uint64_t spread = 0;
+                each_sketch(st, static_cast<std::size_t>(g),
+                            [&](std::size_t slot, const DDSketch& sketch) {
+                                part.slots[slot].add(sketch);
+                                spread += spread_bytes(sketch);
+                            });
+                part.spread += spread;
+                part.most_spread = std::max(part.most_spread, spread);
+            }
+            return part;
+        },
+        [](AggSketches all, const AggSketches& part) {
+            all.add(part);
+            return all;
+        });
+}
+
+}  // namespace
+
+const AggSketches& agg_sketches(const AggState& st) {
+    if (!st.kept_sketches) st.kept_sketches = read_sketches(st);
+    return *st.kept_sketches;
+}
+
+#if DFTRACER_UTILS_TEST_PROBES
+void agg_check_kept(const AggState& st) {
+    if ((st.kept_sketches && *st.kept_sketches != read_sketches(st)) ||
+        (st.kept_lists && *st.kept_lists != read_list_growth(st)))
+        dstd::fatal("group by: a state changed and kept its old counts");
+}
+#endif
+
+namespace {
+
+// What one sketch can hold when what `has` counts meets `more`.
+struct SketchBound {
+    SketchBound(const AggSketchUse& has, const AggSketchUse& more) {
+        const int least = std::min(has.least, more.least);
+        const int most = std::max(has.most, more.most);
+        if (has.has_extra || more.has_extra) {
+            signs = 2;
+            extra = memory::detail::page_small_block_bytes(
+                DDSketch::NEGATIVE_STORE_BYTES, alignof(std::max_align_t));
+        }
+        if (least > most) return;
+        constexpr std::size_t MOST_BINS = DDSketch::MAX_BINS;
+        // One more than the most when it is wider.
+        const auto width = static_cast<std::size_t>(
+            std::min(std::int64_t{most} - std::int64_t{least} + 1,
+                     std::int64_t{MOST_BINS} + 1));
+        blob = std::min(width, MOST_BINS) * sizeof(std::uint32_t);
+        // A sketch leaves its bins in place for one key more than fits there,
+        // or for a key far from the others or from zero.
+        const std::uint64_t longest = std::max(has.longest, more.longest);
+        if (width <= MOST_BINS && std::in_range<std::int16_t>(least) &&
+            std::in_range<std::int16_t>(most) &&
+            longest < DDSketch::INLINE_BINS)
+            to_open = DDSketch::INLINE_BINS + 1 - longest;
+        if (has.opened == 0 && more.opened == 0 && more.values < to_open)
+            return;
+        // Bins that grow double.
+        store = memory::detail::page_small_block_bytes(
+            std::min(2 * width, MOST_BINS) * sizeof(std::uint32_t),
+            alignof(std::uint32_t));
+    }
+
+    std::size_t bytes() const { return signs * store + extra; }
+
+    // The bins of one sign, and the same in a blob.
+    std::size_t store = 0;
+    std::size_t blob = 0;
+    std::size_t signs = 1;
+    std::size_t extra = 0;
+    // The fewest values that make a sketch leave its bins in place.
+    std::uint64_t to_open = 1;
+};
+
+AggSketchUse slot_of(const AggSketches& sketches, std::size_t slot) {
+    return slot < sketches.slots.size() ? sketches.slots[slot] : AggSketchUse{};
+}
+
+}  // namespace
+
+std::size_t agg_sketch_bytes(const AggSketches& into, const AggSketches& more) {
+    using dstd::bits::add_sat;
+    using dstd::bits::mul_sat;
+    std::size_t total = 0;
+    for (std::size_t i = 0; i < more.slots.size(); ++i) {
+        const AggSketchUse has = slot_of(into, i);
+        const AggSketchUse& in = more.slots[i];
+        const SketchBound one(has, in);
+        const std::size_t met = add_sat<std::size_t>(in.values, in.opened);
+        const std::size_t count = add_sat(has.count, in.count);
+        const std::size_t stores = add_sat(
+            add_sat(std::min<std::size_t>(in.values,
+                                          mul_sat(has.opened, one.signs)),
+                    mul_sat(in.opened, one.signs)),
+            std::min<std::size_t>(mul_sat(count - has.opened, one.signs),
+                                  in.values / one.to_open));
+        const std::size_t gain = std::min(
+            add_sat(mul_sat(stores, one.store),
+                    mul_sat(std::min(met, count), one.extra)),
+            dstd::bits::sub_sat(mul_sat(count, one.bytes()), has.held));
+        // Bins that grow are there twice, one array after another.
+        if (gain != 0) total = add_sat(total, add_sat(gain, one.store));
+    }
+    return total;
+}
+
+std::size_t agg_started_sketch_bytes(const AggSketches& into,
+                                     const AggSketches& more) {
+    std::size_t total = 0;
+    for (std::size_t i = 0; i < more.slots.size(); ++i) {
+        const SketchBound one(slot_of(into, i), more.slots[i]);
+        const std::size_t each =
+            one.signs * std::max(one.store, one.blob) + one.extra;
+        total = dstd::bits::add_sat(
+            total, dstd::bits::mul_sat(more.slots[i].each, each));
+    }
+    return total;
 }
 
 std::size_t agg_full_sketch_bytes(dstd::Span<const AggSpec> specs,
                                   dstd::Span<const Series* const> values) {
-    AggStatePtr st = agg_new(dstd::Vector<AggSpec>(specs.begin(), specs.end()));
-    std::size_t bytes = agg_numeric_sketch_bytes(*st, values, false);
-    dstd::String scratch;
-    for (const auto col : st->msk_val_col) {
-        const auto at = static_cast<std::size_t>(col);
-        const Series* v = at < values.size() ? values[at] : nullptr;
-        bool has_negative =
-            !v || !v->is_flat() ||
-            (v->type() != TypeId::String && v->type() != TypeId::LargeString);
-        if (!has_negative)
-            for (std::int64_t i = 0; i < v->length(); ++i)
-                if (!v->is_null(i) &&
-                    sketch_may_have_negative_bins(v->string_at(i), scratch)) {
-                    has_negative = true;
-                    break;
-                }
-        bytes += has_negative ? DDSketch::MAX_HEAP_BYTES : FULL_STORE_BYTES;
-    }
-    return bytes;
+    const AggStatePtr st =
+        agg_new(dstd::Vector<AggSpec>(specs.begin(), specs.end()));
+    return agg_started_sketch_bytes({}, spill::sketches_of(*st, values, 1));
 }
 
 namespace {
@@ -435,26 +1103,117 @@ std::size_t udaf_spec_bytes(const AggState& st, bool per_group) {
     return bytes;
 }
 
-}  // namespace
-
-std::size_t agg_empty_bytes(dstd::Span<const AggSpec> specs) {
-    AggStatePtr st = agg_new(dstd::Vector<AggSpec>(specs.begin(), specs.end()));
-    return sizeof(AggState) + agg_approx_bytes(*st) +
-           udaf_spec_bytes(*st, false);
+// A new table of a UDAF for `groups` groups, whose states come by a combine.
+std::size_t udaf_table_bytes(const AggState::UdafSlot& slot,
+                             std::size_t groups) {
+    if (!slot.binding) return 0;
+    // The combine lists where the states come from.
+    return UdafStates::table_bytes() +
+           groups * (UdafStates::group_bytes(*slot.record) + sizeof(void*));
 }
 
-std::size_t agg_udaf_group_bytes(dstd::Span<const AggSpec> specs) {
+// What AggState::udaf_permute takes, which makes one table after another.
+std::size_t udaf_permute_bytes(const AggState& st, std::size_t groups,
+                               std::size_t loose) {
+    std::size_t largest = 0;
+    for (const AggState::UdafSlot& slot : st.udafs)
+        largest = std::max(largest, udaf_table_bytes(slot, groups));
+    return largest == 0 ? 0 : largest + loose + groups * sizeof(std::int64_t);
+}
+
+// The two maps that take the entries of light_carry, which grow.
+std::size_t carry_bytes(const AggState& st) {
+    if (st.light_carry.empty()) return 0;
+    return AGG_GROWTH_COPIES * (cap_bytes(st.light_carry.values()) +
+                                st.light_carry.bucket_count() * BUCKET_BYTES);
+}
+
+}  // namespace
+
+std::size_t agg_permute_bytes(const AggState& st, std::size_t loose) {
+    const auto groups = static_cast<std::size_t>(st.ngroups());
+    constexpr std::size_t INDEX = sizeof(std::int64_t);
+    // The order and one group of each of its cycles stay to the end. The new
+    // numbers and chains come when the UDAF states are done.
+    return groups * INDEX + groups / 2 * INDEX + groups / 8 +
+           std::max(udaf_permute_bytes(st, groups, loose),
+                    2 * groups * INDEX + carry_bytes(st));
+}
+
+FrontBytes agg_front_bytes(const AggState& st, std::size_t n,
+                           std::size_t loose) {
+    const auto groups = static_cast<std::size_t>(st.ngroups());
+    FrontBytes out;
+    out.cells = sizeof(AggState) + agg_name_bytes(st);
+    std::size_t tables = 0;
+    for (const AggState::UdafSlot& slot : st.udafs)
+        tables += udaf_table_bytes(slot, n);
+    // An array that held many more groups is copied to a smaller one.
+    std::size_t largest = 0;
+    each_cells(st, [&](const auto& array) {
+        if (array.empty()) return;
+        const std::size_t cell = cap_bytes(array) / array.capacity();
+        const std::size_t moved = array.size() / groups * n;
+        const std::size_t rest = array.size() - moved;
+        out.cells += heap_block_bytes(moved * cell);
+        std::size_t beside = left_bytes(array, moved);
+        if (rest < array.capacity() / 4)
+            beside += heap_block_bytes(rest * cell) + left_bytes(array, rest);
+        largest = std::max(largest, beside);
+    });
+    out.cells += tables;
+    out.peak = out.cells + largest + carry_bytes(st);
+    if (tables != 0)
+        out.peak =
+            std::max(out.peak, tables + (n + groups) * sizeof(std::int64_t) +
+                                   udaf_permute_bytes(st, groups - n, loose));
+    return out;
+}
+
+AggSpecBytes agg_spec_bytes(dstd::Span<const AggSpec> specs) {
+    AggSpecBytes out;
     AggStatePtr st = agg_new(dstd::Vector<AggSpec>(specs.begin(), specs.end()));
-    return udaf_spec_bytes(*st, true);
+    const std::size_t none = agg_approx_bytes(*st);
+    out.empty = sizeof(AggState) + none + udaf_spec_bytes(*st, false);
+    out.objects = (st->n_sketch + st->n_msk) * sizeof(DDSketch) +
+                  st->n_qv * sizeof(dstd::Vector<double>) +
+                  st->n_kmv * sizeof(KmvMap) + st->n_lst * sizeof(ListItems) +
+                  st->n_ss * sizeof(SpaceSavingMap) +
+                  st->n_set * sizeof(AggState::StringSet) +
+                  st->n_occ * sizeof(AggState::OccDeltas);
+    // The same state with one group, less that with none.
+    st->grow_group();
+    const std::size_t one = agg_approx_bytes(*st);
+    out.group = dstd::bits::sub_sat(one, none) + udaf_spec_bytes(*st, true);
+    out.light = out.group;
+    if (!st->has_light_form()) return out;
+    AggState light;
+    light.specs = st->specs;
+    light.init_layout();
+    light.light_on = true;
+    light.init_light();
+    const std::size_t none_blob = agg_blob_bytes(light, true);
+    const std::size_t none_light = agg_approx_bytes(light);
+    light.grow_group();
+    out.light =
+        agg_approx_bytes(light) - none_light + udaf_spec_bytes(light, true);
+    // A blob leaves out what is zero, so nothing is.
+    std::fill(light.light.begin(), light.light.end(), ~std::uint64_t{0});
+    std::fill(light.light_top.begin(), light.light_top.end(), 1);
+    for (std::size_t f = 0; f < light.nf; ++f) {
+        light.field_domain[f] = FieldStatDomain::I64;
+        light.light_carry[f] = 1;
+    }
+    out.light = std::max(out.light, agg_blob_bytes(light, true) - none_blob);
+    return out;
 }
 
 std::size_t agg_group_bytes(dstd::Span<const AggSpec> specs) {
-    // A state of the specs with one group, less the same state with none.
-    AggStatePtr st = agg_new(dstd::Vector<AggSpec>(specs.begin(), specs.end()));
-    const std::size_t none = agg_approx_bytes(*st);
-    st->grow_group();
-    return agg_approx_bytes(*st) - std::min(none, agg_approx_bytes(*st)) +
-           udaf_spec_bytes(*st, true);
+    return agg_spec_bytes(specs).group;
+}
+
+std::size_t agg_empty_bytes(dstd::Span<const AggSpec> specs) {
+    return agg_spec_bytes(specs).empty;
 }
 
 namespace {
@@ -533,24 +1292,25 @@ int cmp_words(FieldStatDomain a, std::int64_t x, FieldStatDomain b,
 
 }  // namespace
 
+std::uint64_t agg_group_hash(const AggState& st, std::size_t g) {
+    std::size_t h = 0;
+    for (std::size_t k = 0; k < st.nkeys; ++k)
+        dftracer::utils::dstd::hash_combine(
+            h, st.nkey_cols[k][g] ? dftracer::utils::dstd::hash::GOLDEN_RATIO
+                                  : hash_key_cell(st, k, g));
+    return h;
+}
+
 dstd::Vector<dstd::Vector<std::int64_t>> agg_split_groups(const AggState& st,
                                                           std::size_t parts,
                                                           int salt) {
     if (parts == 0) dstd::fatal("agg_split_groups: parts must be > 0");
     dstd::Vector<dstd::Vector<std::int64_t>> out(parts);
     const std::int64_t groups = agg_group_count(st);
-    for (std::int64_t g = 0; g < groups; ++g) {
-        std::size_t h = 0;
-        for (std::size_t k = 0; k < st.nkeys; ++k) {
-            std::size_t cell = dftracer::utils::dstd::hash::GOLDEN_RATIO;
-            if (!st.nkey_cols[k][static_cast<std::size_t>(g)])
-                cell = hash_key_cell(st, k, static_cast<std::size_t>(g));
-            dftracer::utils::dstd::hash_combine(h, cell);
-        }
-        out[dftracer::utils::dstd::hash::partition_of(
-                static_cast<std::uint64_t>(h), parts, salt)]
+    for (std::int64_t g = 0; g < groups; ++g)
+        out[dstd::hash::partition_of(
+                agg_group_hash(st, static_cast<std::size_t>(g)), parts, salt)]
             .push_back(g);
-    }
     return out;
 }
 

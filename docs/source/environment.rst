@@ -199,6 +199,7 @@ Memory and kernels
        what goes to a directory on a network file system, where the bytes
        written cost more than the compression. When a file goes on in another
        directory, the choice changes after the first morsel there.
+       The states that a group by writes are never compressed.
    * - ``DFTRACER_UTILS_TZDIR``
      - unset
      - Directories, separated as in ``PATH`` (``:``, and ``;`` on Windows), searched for time zone files (TZif)

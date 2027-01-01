@@ -1856,6 +1856,10 @@ dstd::Result<AggRun> write_agg_run(AggState& state, common::SpillFile& file) {
         used += bytes.size();
         return {};
     };
+    std::uint64_t most = std::numeric_limits<std::uint32_t>::max();
+#if DFTRACER_UTILS_TEST_PROBES
+    if (const std::uint64_t set = agg_size_probe().run_group) most = set;
+#endif
     const auto put_groups = [&]() -> dstd::Result<void> {
         const std::int64_t ng = agg_group_count(state);
         for (std::int64_t g = 0; g < ng; ++g) {
@@ -1863,8 +1867,10 @@ dstd::Result<AggRun> write_agg_run(AggState& state, common::SpillFile& file) {
             const dstd::String blob = agg_serialize(*one, true);
             if (dstd::Result<void> checked = agg_check(*one); !checked)
                 return checked;
-            if (blob.size() > std::numeric_limits<std::uint32_t>::max())
-                dstd::fatal("agg spill: a group state is over 4 GiB");
+            if (blob.size() > most)
+                return common::make_error<
+                    "agg spill: a group state is over 4 GiB">(
+                    common::ErrorCode::Io);
             const auto len = static_cast<std::uint32_t>(blob.size());
             auto wrote =
                 put({reinterpret_cast<const char*>(&len), sizeof(len)});

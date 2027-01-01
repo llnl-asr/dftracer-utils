@@ -94,9 +94,14 @@ class UdafStates {
     /// stay as they are.
     dstd::Result<Series> finalize();
 
-    /// Appends group `group`, as bytes the UDAF reads back with
-    /// @ref deserialize. A POD state is its `state_size` bytes.
-    dstd::Result<void> serialize(std::int64_t group, dstd::String& out) const;
+    /// The bytes that @ref serialize writes for group `group`: `state_size` of
+    /// a POD state.
+    dstd::Result<std::uint64_t> serialized_bytes(std::int64_t group) const;
+
+    /// Writes group `group` into `out`, which has the size that
+    /// @ref serialized_bytes gave, as bytes that @ref deserialize reads back.
+    dstd::Result<void> serialize(std::int64_t group,
+                                 dstd::Span<std::uint8_t> out) const;
 
     /// Reads bytes @ref serialize wrote into group `group`, which grow made
     /// and nothing has fed.

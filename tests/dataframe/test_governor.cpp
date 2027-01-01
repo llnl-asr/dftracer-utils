@@ -304,37 +304,49 @@ TEST_CASE("a request posted to a sort makes it spill at the next morsel") {
 }
 
 TEST_CASE("a request posted to a group by makes it spill at the next morsel") {
-    Budget budget(BUDGET);
-    std::uint16_t group_pool = 0;
+    // The first batch is folded then, and its state is larger than the part
+    // that a request leaves.
+    constexpr std::int64_t ASK = ASK_AT + 8;
+    Budget budget(8 * BUDGET);
+    const auto state_bytes = [] {
+        const dstd::Vector<memory::detail::PoolStats> states =
+            pools_named("plan/group_by.state");
+        REQUIRE(states.size() == 1);
+        return states.front().live;
+    };
     std::size_t before = 0;
     std::size_t after = SIZE_MAX;
     memory::Status asked = memory::Status::Ok;
     auto source = dstd::make_shared<Hooked>(MORSELS, ROWS, [&](std::int64_t i) {
-        if (i == ASK_AT) {
+        if (i == ASK) {
             const dstd::Vector<memory::detail::PoolStats> groups =
-                pools_named("plan/group_by");
+                pools_named("root/query/plan");
             REQUIRE(groups.size() == 1);
-            group_pool = groups.front().id;
-            before = groups.front().reserved;
-            asked = hog(BUDGET - before / 2);
+            before = state_bytes();
+            asked = hog(8 * BUDGET - groups.front().reserved + MIB / 4);
         }
-        if (i > ASK_AT) after = std::min(after, reserved_of(group_pool));
+        // The morsel of the request is the last one of its batch.
+        if (i == ASK + 1) after = state_bytes();
     });
-    const dstd::Vector<GroupAgg> aggs = {GroupAgg{Agg::Sum, "v", "s"}};
+    const dstd::Vector<GroupAgg> aggs = {
+        GroupAgg{Agg::Sum, "k", "s"},       GroupAgg{Agg::Min, "k", "least"},
+        GroupAgg{Agg::Max, "k", "most"},    GroupAgg{Agg::Std, "k", "std"},
+        GroupAgg{Agg::First, "k", "first"}, GroupAgg{Agg::Last, "k", "last"}};
     const DataFrame got = dftu_utils_test::ok(
         dftu_utils_test::ok(
             dftu_utils_test::run_here(LazyFrame::scan(source)
-                                          .group_by("k", aggs)
+                                          .group_by("v", aggs)
                                           .memory_budget(LAZY_BUDGET)
                                           .collect()))
-            .sort_by("k", false));
+            .sort_by("v", false));
     CHECK(before > 0);
     CHECK(asked == memory::Status::Pending);
-    CHECK(after == 0);
+    // It holds the rows of that batch alone.
+    CHECK(after < before / 2);
     const DataFrame want = dftu_utils_test::ok(
-        dftu_utils_test::ok(source->whole().group_by("k", aggs))
-            .sort_by("k", false));
-    CHECK(ints(got, "k") == ints(want, "k"));
+        dftu_utils_test::ok(source->whole().group_by("v", aggs))
+            .sort_by("v", false));
+    CHECK(ints(got, "v") == ints(want, "v"));
     CHECK(ints(got, "s") == ints(want, "s"));
 }
 
@@ -1316,10 +1328,6 @@ TEST_CASE("a step that gives out its rows does not offer them") {
     };
     const dstd::Pair<Plan, dstd::String> cases[] = {
         {[](LazyFrame lf) { return lf.sort_by("k"); }, "root/query/plan"},
-        {[](LazyFrame lf) {
-             return lf.group_by("v", {GroupAgg{Agg::Sum, "k", "s"}});
-         },
-         "plan/group_by"},
         {[&](LazyFrame lf) { return lf.join(scanned(), {"v"}); }, "plan/join"},
         {[](LazyFrame lf) { return lf.pivot("k", "p", "v"); },
          "root/query/plan"},
@@ -1346,6 +1354,15 @@ TEST_CASE("a step that gives out its rows does not offer them") {
         CHECK(r.reserved > 4 * MIB);
         CHECK(r.peer_asked > 0);
     }
+    // The state of a group-by is gone before its first rows leave.
+    const AfterFirst grouped = dftu_utils_test::ok(
+        ask_after_first(scanned()
+                            .group_by("v", {GroupAgg{Agg::Sum, "k", "s"}})
+                            .memory_budget(LAZY_BUDGET),
+                        "root/query/plan")
+            .get());
+    CHECK(grouped.reserved == 0);
+    CHECK(grouped.peer_asked > 0);
 }
 
 TEST_CASE("unique and head_by do not offer the rows they read back") {
@@ -1598,7 +1615,7 @@ TEST_CASE("is_duplicated gives its counts back when they pass its share") {
     CHECK(falls(reserved, top, top));
 }
 
-TEST_CASE("a spilled group by gives a part back before the next one") {
+TEST_CASE("a spilled group by gives a part back before its groups leave") {
     constexpr std::int64_t GROUPS = 60000;
     constexpr std::int64_t LONG_EVERY = GROUPS / 4;
     constexpr std::size_t LONG = 2 * MIB;
@@ -1616,9 +1633,11 @@ TEST_CASE("a spilled group by gives a part back before the next one") {
         reserved_at_frames(df.lazy()
                                .group_by("k", {GroupAgg{Agg::First, "t", "t"}})
                                .memory_budget(8 * MIB),
-                           "plan/group_by")
+                           "root/query/plan")
             .get());
-    CHECK(falls(reserved, LONG, LONG / 2));
+    REQUIRE(reserved.size() >= 4);
+    CHECK(std::all_of(reserved.begin(), reserved.end(),
+                      [](std::size_t r) { return r < LONG / 2; }));
 }
 
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
@@ -1988,17 +2007,20 @@ TEST_CASE("a join leaves its probe room after rounding the build charge") {
 }
 
 TEST_CASE("a group built on first pull charges the query under a hard cap") {
+    // More than the operator takes before its first fold.
+    constexpr std::int64_t PULLS = 40;
     memory::Config capped;
     capped.hard_cap = memory::detail::backed_total() + 512 * MIB;
     Budget budget(capped);
     bool charged = false;
-    const auto source = dstd::make_shared<Hooked>(8, ROWS, [&](std::int64_t) {
-        const auto runs = pools_named("root/query/plan");
-        CHECK(runs.size() == 1);
-        if (runs.size() != 1) return;
-        charged |= runs.front().reserved > 0;
-        CHECK(runs.front().reserved <= BUDGET);
-    });
+    const auto source =
+        dstd::make_shared<Hooked>(PULLS, ROWS, [&](std::int64_t) {
+            const auto runs = pools_named("root/query/plan");
+            CHECK(runs.size() == 1);
+            if (runs.size() != 1) return;
+            charged |= runs.front().reserved > 0;
+            CHECK(runs.front().reserved <= BUDGET);
+        });
     const auto scan = LazyFrame::scan(source);
     const dstd::Vector<GroupAgg> aggs{GroupAgg{Agg::Sum, "v", "s"},
                                       GroupAgg{Agg::First, "k", "first"}};
@@ -2006,7 +2028,7 @@ TEST_CASE("a group built on first pull charges the query under a hard cap") {
     std::int64_t rows = 4;
     SUBCASE("group_by") { plan = scan.group_by("p", aggs); }
     SUBCASE("group_by_dynamic") {
-        rows = 8;
+        rows = PULLS;
         plan = scan.group_by_dynamic("v", ROWS, ROWS, aggs);
     }
     const auto got = dftu_utils_test::ok(

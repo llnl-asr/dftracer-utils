@@ -92,6 +92,13 @@ inline T add_sat(T a, T b) {
     return __builtin_add_overflow(a, b, &r) ? std::numeric_limits<T>::max() : r;
 }
 
+/// `a - b`, or 0 when `b` is larger.
+template <typename T>
+constexpr T sub_sat(T a, T b) {
+    static_assert(std::is_unsigned_v<T>, "0 is the least value of T");
+    return a > b ? a - b : 0;
+}
+
 /// Hints that the cache line at `p` will be read soon.
 inline void prefetch_read(const void* p) { __builtin_prefetch(p, 0); }
 

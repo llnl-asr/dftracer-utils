@@ -128,6 +128,12 @@ TEST_SUITE("DDSketch") {
         CHECK(std::abs(back.quantile(0.75) - 1) <= 0.01);
         const auto bins = back.bins();
         REQUIRE(bins.size() == 5);
+        CHECK(back.occupied_bins() == 5);
+        CHECK(left.occupied_bins() == 5);
+        // The keys of 1 and of 1e16.
+        CHECK(back.key_range() == left.key_range());
+        CHECK(back.key_range().first == 0);
+        CHECK(back.key_range().second > 1800);
         CHECK(bins[1].count == 3);
         CHECK(bins[1].lower <= -3);
         CHECK(bins[1].upper >= -3);
@@ -233,6 +239,7 @@ TEST_SUITE("DDSketch") {
         CHECK(back.quantile(0.8) == inf);
         CHECK(std::isnan(back.quantile(1)));
         CHECK(std::isnan(back.quantile(nan)));
+        CHECK(back.occupied_bins() == back.bins().size());
         const auto bins = back.bins();
         REQUIRE(bins.size() == 5);
         CHECK(bins[0].lower == -inf);

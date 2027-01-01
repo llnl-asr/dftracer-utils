@@ -458,11 +458,10 @@ inline std::size_t slice_body_bytes(const dftu_series& s, std::int64_t off,
 
 // The bytes dftu_series_slice allocates. It slices the body, and each label
 // level of the outer column into a new label list. A Series owns the result
-// with no count block.
+// with no count block. `ok` is false when these rows have no slice.
 inline std::size_t slice_repack_bytes(const dftu_series& s, std::int64_t off,
-                                      std::int64_t len) {
+                                      std::int64_t len, bool& ok) {
     using dstd::bits::add_sat;
-    bool ok = true;
     std::size_t total = slice_body_bytes(s, off, len, ok);
     if (!ok || !s.labels) return total;
     total = add_sat(total, sizeof(dftu_labels) + SHARE_BLOCK_BYTES +
@@ -473,6 +472,12 @@ inline std::size_t slice_repack_bytes(const dftu_series& s, std::int64_t off,
         total = add_sat(total, SHARE_BLOCK_BYTES);
     }
     return total;
+}
+
+inline std::size_t slice_repack_bytes(const dftu_series& s, std::int64_t off,
+                                      std::int64_t len) {
+    bool ok = true;
+    return slice_repack_bytes(s, off, len, ok);
 }
 
 // As slice_morsel, but under the hard cap its copies are asked first, and the
@@ -1639,9 +1644,6 @@ class InMemoryCursor : public Cursor {
         if (!filled) co_return filled.error();
         co_return out;
     }
-
-    // The next pull starts at `row`.
-    void seek(std::int64_t row) { off_ = row; }
 
     bool try_next(std::int64_t max_rows, MorselResult& out) override {
         dstd::Optional<Morsel> m;

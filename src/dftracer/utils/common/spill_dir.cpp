@@ -491,6 +491,8 @@ memory::detail::ExternalSlot& spill_slot() {
 }
 
 dstd::SharedPtr<SpillFolder> folder_of(dstd::PathView dir) {
+    // The folders outlive the pool of the first query that spills.
+    const memory::detail::Scope in_root(memory::root_pool());
     Folders& known = folders();
     std::lock_guard<std::mutex> lock(known.mu);
     const auto found = known.by_path.find(dir.str());
@@ -610,6 +612,7 @@ dstd::Result<SpillDirs> spill_dirs() {
         Folders& known = folders();
         for (const dstd::Path& dir : all.dirs) {
             {
+                const memory::detail::Scope in_root(memory::root_pool());
                 std::lock_guard<std::mutex> lock(known.mu);
                 if (!known.named.emplace(dstd::String(dir.str()), false).second)
                     continue;
@@ -727,6 +730,7 @@ dstd::Result<void> make_in_spill_dirs(
 
 dstd::Result<dstd::SharedPtr<ScopedSpillSubdir>> private_dir(
     dstd::PathView root) {
+    const memory::detail::Scope in_root(memory::root_pool());
     PrivateDirs& known = dstd::singleton_cleared_at_shutdown<
         PrivateDirs, &drop<PrivateDirs, &PrivateDirs::by_root>>();
     std::lock_guard<std::mutex> lock(known.mu);

@@ -8,6 +8,7 @@
 #include <dftracer/utils/common/spill_file.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/agg.h>
+#include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/agg_spill.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
@@ -894,6 +895,24 @@ TEST_SUITE("spill errors") {
 
         dstd::fs::remove_all(root).discard();
     }
+
+#if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("an aggregate spill of a group too large for a run is an error") {
+        const std::int64_t one[] = {1};
+        const Series k = Series::flat_i64(one, 1);
+        AggStatePtr state = agg_new({AggSpec{AggOp::Count, -1, "n"}});
+        dftu_utils_test::ok(
+            agg_accumulate(*state, dstd::Vector<const Series*>{&k}, {}));
+        AggSpiller spiller(1);
+        agg_size_probe().run_group = 8;
+        const auto refused = spiller.maybe_spill(state);
+        agg_size_probe().run_group = 0;
+        dftu_utils_test::expect_error(refused, common::ErrorCode::Io);
+        CHECK(spiller.runs() == 0);
+        CHECK(agg_group_count(*state) == 1);
+        CHECK(dftu_utils_test::ok(spiller.maybe_spill(state)));
+    }
+#endif
 
     TEST_CASE("a truncated run is an error, not the end of the run") {
         dstd::Vector<std::int64_t> a{1, 2, 3, 4, 5, 6, 7, 8};

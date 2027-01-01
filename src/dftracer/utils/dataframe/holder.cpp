@@ -102,17 +102,22 @@ Holder::Refusal Holder::try_add(std::uint64_t bytes,
                                  past_budget ? AdmitMode::PastBudget : mode())};
 }
 
+// What it holds less the data that no spill frees, such as rows in hand.
+std::uint64_t Holder::taken() const noexcept {
+    return room_.spillable + promise_.bytes();
+}
+
 // The other steps of the plan ask for room of their own under a hard cap that
 // the user set, and end the query when they get none. So this one takes no more
 // than it leaves free.
 std::uint64_t Holder::share_of_free() const noexcept {
     if (!leaves_room_) return UINT64_MAX;
-    return left(PoolAccess::free_room(mode()), bytes()) / 2;
+    return left(PoolAccess::free_room(mode()), taken()) / 2;
 }
 
 // The free room with which share_of_free() gives `more`.
 std::uint64_t Holder::room_for_share(std::uint64_t more) const noexcept {
-    return dstd::bits::add_sat(bytes(),
+    return dstd::bits::add_sat(taken(),
                                dstd::bits::mul_sat<std::uint64_t>(more, 2));
 }
 
@@ -195,6 +200,12 @@ Reply Holder::order_spill(std::uint64_t least) noexcept {
     if (orders_ > USELESS_SPILLS) return {Answer::Refused, 0};
     ordered_at_ = room_;
     return {Answer::Spill, room_.spillable};
+}
+
+bool Holder::has_request() noexcept {
+    const std::uint64_t floor = floor_of(bound());
+    return room_.spillable > floor &&
+           slot_.valid_request(room_.spillable - floor) != 0;
 }
 
 Reply Holder::ask(std::uint64_t least, std::uint64_t want) noexcept {
@@ -350,14 +361,17 @@ bool asks_room(const memory::Reservation* promise) noexcept {
 
 dstd::Optional<memory::Reservation> room_beside(
     const memory::Reservation* promise, std::size_t need) noexcept {
-    memory::Pool& pool = memory::detail::current_pool();
-    if (!promise) {
-        memory::Reservation room = pool.try_reserve(need);
-        if (!room) return dstd::nullopt;
-        return room;
-    }
-    memory::Reservation room = PoolAccess::reserve(pool, 0);
-    const auto more = static_cast<std::size_t>(left(need, promise->bytes()));
+    if (promise) return room_past(promise->bytes(), need);
+    memory::Reservation room = memory::detail::current_pool().try_reserve(need);
+    if (!room) return dstd::nullopt;
+    return room;
+}
+
+dstd::Optional<memory::Reservation> room_past(std::uint64_t has,
+                                              std::size_t need) noexcept {
+    memory::Reservation room =
+        PoolAccess::reserve(memory::detail::current_pool(), 0);
+    const auto more = static_cast<std::size_t>(left(need, has));
     if (more == 0) return room;
     for (const bool has_trimmed : {false, true}) {
         if (PoolAccess::try_once(room, more, AdmitMode::PastBudget).status ==

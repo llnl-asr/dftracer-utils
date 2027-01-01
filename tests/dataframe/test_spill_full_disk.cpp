@@ -130,7 +130,7 @@ const Step STEPS[] = {
      [](const DataFrame& df, std::uint64_t budget) {
          return scan(df, budget)
              .slice(0, ROWS / 4)
-             .group_by_dynamic("ts", 1, 200, {GroupAgg{Agg::Sum, "v", "s"}});
+             .group_by_dynamic("ts", 1, 1000, {GroupAgg{Agg::Sum, "v", "s"}});
      }},
     {"unique",
      [](const DataFrame& df, std::uint64_t budget) {

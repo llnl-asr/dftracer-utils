@@ -4,7 +4,9 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <capture_log.h>
+#include <dataframe/builders_types.h>
 #include <dataframe/cap_guard.h>
+#include <dataframe/frame_values.h>
 #include <dataframe/heap_room.h>
 #include <dataframe/hooked_source.h>
 #include <dataframe/query_waits.h>
@@ -428,6 +430,14 @@ LazyFrame scan_rows(Hook hook, std::int64_t morsels = MORSELS) {
         cell_of, std::move(hook)));
 }
 
+// Each group is one row, in no order.
+LazyFrame group_rows(Hook hook) {
+    return scan_rows(std::move(hook))
+        .memory_budget(64 * MIB)
+        .group_by(dstd::Vector<dstd::String>{"k"},
+                  dstd::Vector<GroupAgg>{GroupAgg{Agg::Sum, "v", "v"}});
+}
+
 LazyFrame sort_rows(Hook hook) {
     return scan_rows(std::move(hook)).memory_budget(64 * MIB).sort_by("k");
 }
@@ -492,27 +502,29 @@ class Grabber {
     }
 
    private:
-    static constexpr std::size_t SIZE = 32 * cap_wait::KIB;
+    static constexpr std::size_t SIZE = 8 * cap_wait::KIB;
     memory::Pool* pool_;
     memory::Reservation most_;
-    ReserveWait* nodes_[1024]{};
+    ReserveWait* nodes_[8192]{};
     std::mutex mutex_;
     bool has_ended_ = false;
 };
 
-// A source that calls `at_end` once all its rows are read.
-class EndHooked final : public Source {
+// A source that calls `hook` once all its rows are read, or with `has_rows`
+// after each read that gave some.
+class ReadHooked final : public Source {
    public:
-    EndHooked(LazyFrame rows, dstd::Function<void()> at_end)
+    ReadHooked(LazyFrame rows, dstd::Function<void()> hook,
+               bool has_rows = false)
         : rows_(std::move(rows)),
-          at_end_(
-              dstd::make_shared<dstd::Function<void()>>(std::move(at_end))) {}
+          hook_(dstd::make_shared<dstd::Function<void()>>(std::move(hook))),
+          has_rows_(has_rows) {}
 
     Schema schema() const override { return rows_.output_schema(); }
     dstd::Result<ScanResult> scan(const ScanRequest& req) const override {
         ScanResult out;
         out.cursor = dstd::make_unique<Rows>(
-            dftu_utils_test::ok(rows_.open_cursor()), at_end_);
+            dftu_utils_test::ok(rows_.open_cursor()), hook_, has_rows_);
         out.filters.assign(req.filters.size(), Pushed::No);
         return out;
     }
@@ -521,22 +533,24 @@ class EndHooked final : public Source {
     class Rows final : public Cursor {
        public:
         Rows(dstd::UniquePtr<Cursor> in,
-             dstd::SharedPtr<dstd::Function<void()>> at_end)
-            : in_(std::move(in)), at_end_(std::move(at_end)) {}
+             dstd::SharedPtr<dstd::Function<void()>> hook, bool has_rows)
+            : in_(std::move(in)), hook_(std::move(hook)), has_rows_(has_rows) {}
         coro::CoroTask<MorselResult> next(std::int64_t rows) override {
             auto pulling = in_->next(rows);
             auto got = co_await std::move(pulling);
-            if (got && !*got) (*at_end_)();
+            if (got && got->has_value() == has_rows_) (*hook_)();
             co_return got;
         }
 
        private:
         dstd::UniquePtr<Cursor> in_;
-        dstd::SharedPtr<dstd::Function<void()>> at_end_;
+        dstd::SharedPtr<dstd::Function<void()>> hook_;
+        bool has_rows_;
     };
 
     LazyFrame rows_;
-    dstd::SharedPtr<dstd::Function<void()>> at_end_;
+    dstd::SharedPtr<dstd::Function<void()>> hook_;
+    bool has_rows_;
 };
 
 auto run(LazyFrame plan) {
@@ -574,7 +588,7 @@ TEST_CASE("a sort waits for the memory that another query took") {
         });
     }
     SUBCASE("before it merges its runs") {
-        plan = LazyFrame::scan(dstd::make_shared<EndHooked>(
+        plan = LazyFrame::scan(dstd::make_shared<ReadHooked>(
                                    scan_rows({}), [&] { grabber.start(); }))
                    .memory_budget(4 * MIB)
                    .sort_by("k");
@@ -585,6 +599,132 @@ TEST_CASE("a sort waits for the memory that another query took") {
     const auto got = result_of(task);
     REQUIRE_MESSAGE(got.has_value(), got.error().c_str());
     CHECK(is_sorted(*got));
+}
+
+TEST_CASE("a group by waits for the memory that another query took") {
+    const Times times(LONG);
+    const CapGuard cap(cap_with(256 * MIB));
+    Query other(1);
+    Grabber grabber(other.part->pool());
+    const std::size_t before = wait_count();
+    std::int64_t at = 0;
+    SUBCASE("before its first rows") {}
+    SUBCASE("in the middle of its input") { at = MORSELS / 2; }
+    auto task = run(group_rows([&](std::int64_t i) {
+        if (i == at) grabber.start();
+    }));
+    REQUIRE(has_begun(before));
+    grabber.give_back();
+    const auto got = result_of(task);
+    REQUIRE_MESSAGE(got.has_value(), got.error().c_str());
+    CHECK(is_sorted(dftu_utils_test::ok(got->sort_by("k", false))));
+}
+
+namespace {
+
+coro::CoroTask<void> give_back(Grabber* grabber) {
+    grabber->give_back();
+    co_return;
+}
+
+}  // namespace
+
+TEST_CASE("a group by of lists that have no slice waits for its room") {
+    // A morsel never fits, and a few of its rows do.
+    constexpr std::int32_t ITEMS = 64;
+    const Times times(LONG);
+    dstd::Vector<std::int64_t> k(static_cast<std::size_t>(MORSEL));
+    dstd::Vector<std::int32_t> ends(k.size() + 1);
+    for (std::size_t r = 0; r < k.size(); ++r) {
+        k[r] = static_cast<std::int64_t>(r % 100);
+        ends[r + 1] = ends[r] + ITEMS;
+    }
+    const dstd::Vector<double> items(k.size() * ITEMS, 1.0);
+    const auto rows = static_cast<std::int64_t>(k.size());
+    const DataFrame in = test_types::frame(
+        {"k", "l"}, Series::flat_i64(k.data(), rows),
+        Series::list(ends, Series::flat_f64(items.data(), rows * ITEMS)));
+    const CapGuard cap(cap_with(8 * MIB));
+    Query other(1);
+    Grabber grabber(other.part->pool());
+    const std::size_t before = wait_count();
+    auto task = run(
+        LazyFrame::scan(dstd::make_shared<ReadHooked>(
+                            in.lazy(), [&] { grabber.start(); }, true))
+            .group_by(
+                dstd::Vector<dstd::String>{"k"},
+                dstd::Vector<GroupAgg>{GroupAgg{Agg::CountValid, "l", "n"}}));
+    REQUIRE(has_begun(before));
+    grabber.give_back();
+    const auto got = result_of(task);
+    REQUIRE_MESSAGE(got.has_value(), got.error().c_str());
+    CHECK(got->num_rows() == 100);
+}
+
+TEST_CASE("a group by waits for the room to read its groups back") {
+    const Times times(LONG);
+    const CapGuard cap(cap_with(256 * MIB));
+    Query other(1);
+    Grabber grabber(other.part->pool());
+    const std::size_t before = wait_count();
+    auto task =
+        run(LazyFrame::scan(dstd::make_shared<ReadHooked>(
+                                scan_rows({}), [&] { grabber.start(); }))
+                .group_by("k", {GroupAgg{Agg::Sum, "v", "v"}})
+                .memory_budget(4 * MIB));
+    REQUIRE(has_begun(before));
+    grabber.give_back();
+    const auto got = result_of(task);
+    REQUIRE_MESSAGE(got.has_value(), got.error().c_str());
+    CHECK(is_sorted(dftu_utils_test::ok(got->sort_by("k", false))));
+}
+
+TEST_CASE("a group by that waits leaves its one worker to the others") {
+    const Times times(LONG);
+    const CapGuard cap(cap_with(256 * MIB));
+    Query other(1);
+    Grabber grabber(other.part->pool());
+    const std::size_t before = wait_count();
+    Runtime rt(1);
+    auto grouping = rt.submit(group_rows([&](std::int64_t i) {
+                                  if (i == MORSELS / 2) grabber.start();
+                              }).collect(MORSEL));
+    REQUIRE(has_begun(before));
+    auto giving = rt.submit(give_back(&grabber));
+    finish(giving);
+    const auto got = result_of(grouping);
+    REQUIRE_MESSAGE(got.has_value(), got.error().c_str());
+    CHECK(is_sorted(dftu_utils_test::ok(got->sort_by("k", false))));
+}
+
+TEST_CASE("windows that wait leave their one worker to the others") {
+    const Times times(LONG);
+    const CapGuard cap(cap_with(256 * MIB));
+    Query other(1);
+    Grabber grabber(other.part->pool());
+    const std::size_t before = wait_count();
+    Runtime rt(1);
+    const LazyFrame rows =
+        LazyFrame::scan(dstd::make_shared<test_types::HookedSource>(
+            MORSELS, MORSEL, std::initializer_list<dstd::StringView>{"ts", "v"},
+            [](std::int64_t, std::int64_t row) { return row; },
+            [&](std::int64_t i) {
+                // With no state there is nothing to write in place of a wait.
+                if (i == 0) grabber.start();
+            }));
+    auto windows =
+        rt.submit(rows.group_by_dynamic("ts", 1, 2, {{Agg::Sum, "v", "s"}})
+                      .memory_budget(64 * MIB)
+                      .collect(MORSEL));
+    REQUIRE(has_begun(before));
+    auto giving = rt.submit(give_back(&grabber));
+    finish(giving);
+    const auto got = result_of(windows);
+    REQUIRE_MESSAGE(got.has_value(), got.error().c_str());
+    REQUIRE(got->num_rows() == ROWS);
+    const Series sums = got->columns[1].materialize();
+    CHECK(sums.data<std::int64_t>()[0] == 1);
+    CHECK(sums.data<std::int64_t>()[ROWS / 2] == ROWS + 1);
 }
 
 namespace {
@@ -700,7 +840,9 @@ TEST_CASE("two sorts that need the last memory") {
         CHECK(is_sorted(*second));
     }
     SUBCASE("the larger one ends with an error, and the other is whole") {
-        const Times times(times_of(500));
+        WaitTimes long_stop = times_of(3000);
+        long_stop.total = LONG.total;
+        const Times times(long_stop);
         small = run(plan);
         REQUIRE(are_asking(1));
         grabber.stop();
@@ -913,7 +1055,7 @@ TEST_CASE("a merge that another sort left no room waits for it") {
     // It has all that its sort needs and then holds more than the budget of the
     // merge.
     const LazyFrame plan =
-        LazyFrame::scan(dstd::make_shared<EndHooked>(
+        LazyFrame::scan(dstd::make_shared<ReadHooked>(
                             wide_row(512 * cap_wait::KIB),
                             [&] {
                                 state = PoolAccess::reserve_past_budget(
@@ -1482,26 +1624,29 @@ TEST_CASE("a shutdown ends the waits, and what they held is free") {
     SUBCASE("of a stream that then goes") {
         const Times times(LONG);
         const CapGuard cap(cap_with(256 * MIB));
-        const std::size_t admitted = memory::detail::admitted_reservations();
-        Query other(1);
-        {
-            Grabber grabber(other.part->pool());
-            Puller puller(sort_rows([&](std::int64_t i) {
-                              if (i == MORSELS / 2) grabber.start();
-                          }),
-                          false);
-            Runtime rt(2);
-            const std::size_t before = wait_count();
-            std::atomic<bool> has_block{false};
-            auto task = rt.submit(pull_one(&puller, &has_block));
-            REQUIRE(has_begun(before));
-            rt.shutdown();
-            CHECK_FALSE(task.get().has_value());
-            CHECK_FALSE(has_block.load());
+        for (LazyFrame (*const plan_of)(Hook) : {&sort_rows, &group_rows}) {
+            const std::size_t admitted =
+                memory::detail::admitted_reservations();
+            Query other(1);
+            {
+                Grabber grabber(other.part->pool());
+                Puller puller(plan_of([&](std::int64_t i) {
+                                  if (i == MORSELS / 2) grabber.start();
+                              }),
+                              false);
+                Runtime rt(2);
+                const std::size_t before = wait_count();
+                std::atomic<bool> has_block{false};
+                auto task = rt.submit(pull_one(&puller, &has_block));
+                REQUIRE(has_begun(before));
+                rt.shutdown();
+                CHECK_FALSE(task.get().has_value());
+                CHECK_FALSE(has_block.load());
+            }
+            CHECK_FALSE(other.part->others_hold(1));
+            other.end();
+            CHECK(memory::detail::admitted_reservations() == admitted);
         }
-        CHECK_FALSE(other.part->others_hold(1));
-        other.end();
-        CHECK(memory::detail::admitted_reservations() == admitted);
     }
     CHECK(asker_count() == 0);
 }

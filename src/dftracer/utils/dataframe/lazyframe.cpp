@@ -12786,9 +12786,8 @@ dstd::Result<void> agg_accumulate_chunk(
     dstd::Vector<AggDynInput> dcols;
     for (std::size_t i = 0; i < frame.names.size(); ++i)
         if (frame.names[i].view().rfind(dyn_prefix, 0) == 0)
-            dcols.push_back(
-                {dstd::String{frame.names[i].view().substr(dyn_prefix.size())},
-                 &frame.columns[i]});
+            dcols.push_back({frame.names[i].view().substr(dyn_prefix.size()),
+                             &frame.columns[i]});
     return agg_accumulate_exact(state, kcols, vcols, dcols, frame.num_rows());
 }
 

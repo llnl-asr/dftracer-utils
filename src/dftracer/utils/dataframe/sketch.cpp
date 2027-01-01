@@ -67,19 +67,6 @@ BasicDDSketch<BINS>& BasicDDSketch<BINS>::operator=(
 }
 
 template <int BINS>
-int BasicDDSketch<BINS>::Store::width() const {
-    if (const auto* small = dstd::get_if<Small>(&data))
-        return small->used ? small->bins[small->used - 1].key - offset + 1 : 0;
-    return static_cast<int>(dstd::get_if<Dense>(&data)->size());
-}
-
-template <int BINS>
-std::size_t BasicDDSketch<BINS>::Store::capacity() const noexcept {
-    const auto* counts = dstd::get_if<Dense>(&data);
-    return counts ? counts->capacity() : 0;
-}
-
-template <int BINS>
 template <class Visit>
 void BasicDDSketch<BINS>::Store::visit(bool reverse, Visit fn) const {
     if (const auto* small = dstd::get_if<Small>(&data)) {
@@ -359,8 +346,25 @@ double BasicDDSketch<BINS>::quantile(double q) const {
 }
 
 template <int BINS>
+std::size_t BasicDDSketch<BINS>::occupied_bins() const noexcept {
+    std::size_t count = zero_count_ ? 1 : 0;
+    auto add = [&](int, std::uint32_t) {
+        ++count;
+        return true;
+    };
+    positive_.visit(false, add);
+    if (extra_) {
+        extra_->negative.visit(false, add);
+        count += (extra_->minus_inf ? 1 : 0) + (extra_->plus_inf ? 1 : 0) +
+                 (extra_->nan ? 1 : 0);
+    }
+    return count;
+}
+
+template <int BINS>
 dstd::Vector<HistogramBin> BasicDDSketch<BINS>::bins() const {
     dstd::Vector<HistogramBin> out;
+    out.reserve(occupied_bins());
     auto append = [&](const Store& store, bool is_negative) {
         store.visit(is_negative, [&](int key, std::uint32_t count) {
             const double lo = std::pow(gamma_, key - 1);
@@ -386,6 +390,21 @@ dstd::Vector<HistogramBin> BasicDDSketch<BINS>::bins() const {
 }
 
 template <int BINS>
+dstd::Pair<int, int> BasicDDSketch<BINS>::key_range() const noexcept {
+    dstd::Pair<int, int> keys{std::numeric_limits<int>::max(),
+                              std::numeric_limits<int>::min()};
+    const auto add = [&](const Store& store) {
+        const int width = store.width();
+        if (width == 0) return;
+        keys.first = std::min(keys.first, store.offset);
+        keys.second = std::max(keys.second, store.offset + width - 1);
+    };
+    add(positive_);
+    if (extra_) add(extra_->negative);
+    return keys;
+}
+
+template <int BINS>
 void BasicDDSketch<BINS>::reset() {
     positive_ = Store{};
     extra_.reset();
@@ -393,12 +412,6 @@ void BasicDDSketch<BINS>::reset() {
     max_ = -std::numeric_limits<double>::infinity();
     count_ = 0;
     zero_count_ = 0;
-}
-
-template <int BINS>
-std::size_t BasicDDSketch<BINS>::memory_usage() const {
-    return sizeof(BasicDDSketch) + store_bins() * sizeof(std::uint32_t) +
-           (extra_ ? sizeof(Extra) : 0);
 }
 
 template <int BINS>

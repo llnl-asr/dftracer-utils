@@ -136,6 +136,7 @@ dstd::Result<void> UdafStates::grow(std::int64_t groups) {
         blocks_.push_back(std::move(block));
     }
     scratch_.clear();
+    scratch_.reserve(static_cast<std::size_t>(groups - count_));
     for (std::int64_t g = count_; g < groups; ++g)
         scratch_.push_back(state_at(g));
     binding_->udaf().desc().init(binding_->bound(), scratch_.data(),
@@ -304,38 +305,45 @@ dstd::Result<Series> UdafStates::finalize() {
                           count_, result_type().id);
 }
 
+dstd::Result<std::uint64_t> UdafStates::serialized_bytes(
+    std::int64_t group) const {
+    const UdafRecord& u = binding_->udaf();
+    if (group < 0 || group >= count_)
+        return fail(u, "serialize: no such group");
+    const dftu_udaf_desc& d = u.desc();
+    if (u.is_pod()) return std::uint64_t{d.state_size};
+    CallContext ctx;
+    std::uint64_t need = 0;
+    const dftu_status status = d.serialize(ctx.get(), binding_->bound(),
+                                           state_at(group), nullptr, 0, &need);
+    if (status < 0)
+        return dstd::Unexpected(
+            call_error("udaf", u.name(), "serialize", status, ctx));
+    return need;
+}
+
 dstd::Result<void> UdafStates::serialize(std::int64_t group,
-                                         dstd::String& out) const {
+                                         dstd::Span<std::uint8_t> out) const {
     const UdafRecord& u = binding_->udaf();
     if (group < 0 || group >= count_)
         return fail(u, "serialize: no such group");
     const dftu_udaf_desc& d = u.desc();
     if (u.is_pod()) {
-        out.append(static_cast<const char*>(state_at(group)), d.state_size);
+        if (out.size() != d.state_size)
+            return fail(u, "serialize got room of the wrong size");
+        std::memcpy(out.data(), state_at(group), out.size());
         return {};
     }
     CallContext ctx;
-    std::uint64_t need = 0;
-    dftu_status status = d.serialize(ctx.get(), binding_->bound(),
-                                     state_at(group), nullptr, 0, &need);
+    std::uint64_t written = out.size();
+    const dftu_status status =
+        d.serialize(ctx.get(), binding_->bound(), state_at(group), out.data(),
+                    out.size(), &written);
     if (status < 0)
         return dstd::Unexpected(
             call_error("udaf", u.name(), "serialize", status, ctx));
-    const std::size_t offset = out.size();
-    out.resize(offset + need);
-    std::uint64_t written = need;
-    status = d.serialize(ctx.get(), binding_->bound(), state_at(group),
-                         reinterpret_cast<std::uint8_t*>(out.data()) + offset,
-                         need, &written);
-    if (status >= 0 && written != need) {
-        out.resize(offset);
+    if (written != out.size())
         return fail(u, "serialize wrote another size than it reported");
-    }
-    if (status < 0) {
-        out.resize(offset);
-        return dstd::Unexpected(
-            call_error("udaf", u.name(), "serialize", status, ctx));
-    }
     return {};
 }
 

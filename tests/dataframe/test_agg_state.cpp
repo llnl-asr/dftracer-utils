@@ -2,21 +2,30 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
 #include <dataframe/columns_match.h>
+#include <dataframe/heap_room.h>
 #include <dataframe/nested_cells.h>
+#include <dataframe/peak_sampler.h>
 #include <dataframe/selection_over.h>
 #include <dataframe/series_reprs.h>
+#include <dataframe/total_udaf.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/agg/lower.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/spill.h>
+#include <dftracer/utils/dataframe/udaf_adapter.h>
+#include <dftracer/utils/dstd/base64.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/pool.h>
 #include <doctest/doctest.h>
 #include <memory/fresh_process.h>
 #include <span_list.h>
@@ -463,7 +472,7 @@ TEST_CASE("group estimates cover signed sketch growth and spill bytes") {
     const auto live = agg_approx_bytes(*state);
     const auto growth = agg_sketch_growth_bytes(*state);
     const auto blob = agg_serialize(*state, true);
-    CHECK(blob.size() <= live + agg_sketch_spill_bytes(*state));
+    CHECK(blob.size() <= live + agg_sketch_spill_bytes(*state, 0));
     auto back = dftu_utils_test::ok(agg_deserialize(blob, true));
     dftu_utils_test::ok(agg_accumulate(*state, key, value, dyn, 4, 64));
     const auto grown = agg_approx_bytes(*state);
@@ -1253,6 +1262,106 @@ TEST_CASE("a null group stays null across serialize, merge and the spill cut") {
     check_null_group(dataframe::agg_finalize(*whole, "k"));
 }
 
+TEST_CASE("the group of no key goes along when it is cut out") {
+    const AggStatePtr global = agg_new({AggSpec{AggOp::Count, -1, "n"}});
+    agg_open_global_group(*global);
+    const AggStatePtr into = agg_new_like(*global);
+    agg_merge(*into, *agg_extract_group(*global, 0));
+    dftu_utils_test::ok(agg_check(*into));
+    const DataFrame got = agg_finalize(*into, dstd::Vector<dstd::String>{});
+    REQUIRE(got.num_rows() == 1);
+    CHECK(got.column("n").data<std::int64_t>()[0] == 0);
+}
+
+TEST_CASE("a state read back before its first row has no group of its own") {
+    const Cells cells{"1", "2", "1"};
+    const dstd::StringView json[] = {"1", "2", "1"};
+    const std::int64_t ints[] = {1, 2, 1};
+    const Series keys[] = {Series::flat_i64(ints, 3), make_string(cells),
+                           make_few_used_entries(cells),
+                           make_few_used_by_int64(cells),
+                           Series::strings(json).as_json()};
+    const Series value = Series::flat_i64(ints, 3);
+    const Series no_value = value.slice(0, 0);
+    dstd::Vector<AggSpec> light{AggSpec{AggOp::Count, -1, "n"},
+                                AggSpec{AggOp::Sum, 0, "s"}};
+    dstd::Vector<AggSpec> full = light;
+    full.push_back({AggOp::SetUnion, 0, "set"});
+    full.push_back({AggOp::Pct, 0, "p", 0.5});
+    const auto read_back = [](const AggState& st) {
+        return dftu_utils_test::ok(agg_deserialize(agg_serialize(st)));
+    };
+    const auto fold = [](AggState& st, const Series* key, const Series& v) {
+        dstd::Vector<const Series*> by;
+        if (key) by.push_back(key);
+        const Series* const values[] = {&v};
+        const AggDynInput dyn[] = {{"v", &v}};
+        dftu_utils_test::ok(
+            agg_accumulate_exact(st, by, values, dyn, v.length()));
+    };
+    const auto check_rows = [](const AggState& st) {
+        const DataFrame got = agg_finalize(st, "k");
+        REQUIRE(got.num_rows() == 2);
+        CHECK(got.column("n").data<std::int64_t>()[0] == 2);
+        CHECK(got.column("n").data<std::int64_t>()[1] == 1);
+        CHECK(got.column("s").data<std::int64_t>()[0] == 2);
+        CHECK(got.column("s").data<std::int64_t>()[1] == 2);
+    };
+    for (const dstd::Vector<AggSpec>* specs : {&light, &full}) {
+        CAPTURE(specs == &full);
+        for (std::size_t k = 0; k < std::size(keys); ++k) {
+            CAPTURE(k);
+            const Series& key = keys[k];
+            const Series no_key = key.slice(0, 0);
+            const AggStatePtr fresh =
+                agg_new(*specs, {{AggOp::Sum, 0.0, "d_"}});
+
+            const AggStatePtr none = read_back(*read_back(*fresh));
+            fold(*none, &no_key, no_value);
+            CHECK(agg_group_count(*none) == 0);
+            CHECK(agg_finalize(*none, "k").num_rows() == 0);
+            fold(*none, &key, value);
+            check_rows(*none);
+
+            const AggStatePtr first = read_back(*fresh);
+            fold(*first, &key, value);
+            check_rows(*first);
+
+            const AggStatePtr into = read_back(*fresh);
+            agg_merge(*into, *first);
+            check_rows(*into);
+            agg_merge(*into, *read_back(*fresh));
+            dftu_utils_test::ok(agg_check(*into));
+            check_rows(*into);
+
+            dstd::Vector<AggStatePtr> many;
+            many.push_back(read_back(*fresh));
+            many.push_back(read_back(*first));
+            many.push_back(read_back(*fresh));
+            const AggStatePtr all = agg_merge_many(many);
+            dftu_utils_test::ok(agg_check(*all));
+            check_rows(*all);
+
+            const AggStatePtr cut = agg_extract_groups(
+                *read_back(*fresh), dstd::Span<const std::int64_t>{});
+            fold(*cut, &no_key, no_value);
+            CHECK(agg_group_count(*cut) == 0);
+        }
+        // With no key all rows are one group, also when there are none.
+        const AggStatePtr global =
+            read_back(*agg_new(*specs, {{AggOp::Sum, 0.0, "d_"}}));
+        fold(*global, nullptr, no_value);
+        const AggStatePtr again = read_back(*global);
+        fold(*again, nullptr, no_value);
+        for (const AggState* st : {global.get(), again.get()}) {
+            const DataFrame got =
+                agg_finalize(*st, dstd::Vector<dstd::String>{});
+            REQUIRE(got.num_rows() == 1);
+            CHECK(got.column("n").data<std::int64_t>()[0] == 0);
+        }
+    }
+}
+
 TEST_CASE("a cut copies the light cells of its groups and no others") {
     constexpr std::int64_t BIG = std::numeric_limits<std::int64_t>::max();
     // The sum of key 1 wraps, and that of key 2 is past 2^63.
@@ -1287,6 +1396,7 @@ TEST_CASE("a cut copies the light cells of its groups and no others") {
         CHECK(piece->light_on);
         const auto wire = dftu_utils_test::ok(dataframe::agg_deserialize(
             dataframe::agg_serialize(*piece, true), true, st.get()));
+        CHECK(wire->light_on);
         dataframe::agg_merge(*whole, *wire);
     }
     CHECK(st->light_on);
@@ -1299,6 +1409,137 @@ TEST_CASE("a cut copies the light cells of its groups and no others") {
     REQUIRE(got.num_rows() == want.num_rows());
     for (std::size_t c = 0; c < want.columns.size(); ++c)
         check_same_cells(got.columns[c], want.columns[c]);
+}
+
+TEST_CASE("a state that is read back has the form that it had") {
+    constexpr std::int64_t BIG = std::numeric_limits<std::int64_t>::max();
+    constexpr std::uint64_t TOP = ~std::uint64_t{0};
+    const auto column = [](TypeId type, const auto& cells) {
+        return Series::flat(type, cells.data(),
+                            static_cast<std::int64_t>(cells.size()));
+    };
+    const dstd::Vector<std::int64_t> k{0, 1, 2, 1, 1, 2};
+    const Series key = column(TypeId::Int64, k);
+    // Group 1 wraps, and only group 2 has a value with the top bit.
+    const Series ints = column(
+        TypeId::Int64, dstd::Vector<std::int64_t>{5, BIG, -7, BIG, BIG, 3});
+    const Series uints =
+        column(TypeId::Uint64, dstd::Vector<std::uint64_t>{5, 1, TOP, 2, 3, 0});
+    const Series small = column(
+        TypeId::Float64, dstd::Vector<double>{0.5, 1.5, 2.5, 3.5, 4.5, 5.5});
+    // Only the sum of group 2 passes the largest double on the way.
+    const Series large =
+        column(TypeId::Float64,
+               dstd::Vector<double>{0.5, 1.5, 1e308, 3.5, 4.5, 1e308});
+    const auto folded = [&](const Series& x, const Series& y, const Series& z) {
+        AggStatePtr st = dataframe::agg_new(
+            {{AggOp::Sum, 0, "x"}, {AggOp::Sum, 1, "y"}, {AggOp::Sum, 2, "z"}});
+        const Series* const keys[] = {&key};
+        const Series* const values[] = {&x, &y, &z};
+        dftu_utils_test::ok(dataframe::agg_accumulate_exact(*st, keys, values,
+                                                            {}, key.length()));
+        return st;
+    };
+    const auto back = [](const AggState& st) {
+        return dftu_utils_test::ok(dataframe::agg_deserialize(
+            dataframe::agg_serialize(st, true), true, &st));
+    };
+    const auto check_same = [](const AggState& got, const AggState& want) {
+        const DataFrame a = dataframe::agg_finalize(got, "k");
+        const DataFrame b = dataframe::agg_finalize(want, "k");
+        REQUIRE(a.num_rows() == b.num_rows());
+        for (std::size_t c = 0; c < b.columns.size(); ++c)
+            check_same_cells(a.columns[c], b.columns[c]);
+    };
+    for (const Series* z : {&small, &large}) {
+        const bool is_wide = z == &large;
+        CAPTURE(is_wide);
+        const AggStatePtr st = folded(ints, uints, *z);
+        REQUIRE(st->light_on == !is_wide);
+        const AggStatePtr got = back(*st);
+        CHECK(got->light_on == st->light_on);
+        CHECK((got->float_bound < 100.0) == !is_wide);
+        check_same(*got, *st);
+        // The top bit decides the type that the two integer types meet in.
+        const AggStatePtr other = folded(uints, ints, *z);
+        const auto joined = [](AggStatePtr into, const AggState& from) {
+            dataframe::agg_merge(*into, from);
+            return into;
+        };
+        check_same(*joined(back(*st), *other),
+                   *joined(folded(ints, uints, *z), *other));
+        check_same(*joined(back(*other), *st),
+                   *joined(folded(uints, ints, *z), *st));
+    }
+}
+
+TEST_CASE("aggregates that read only the count of a field have light cells") {
+    constexpr std::int64_t ROWS = 600;
+    dstd::Vector<std::int64_t> k, x;
+    dstd::Vector<double> d;
+    dstd::Vector<dstd::String> t;
+    dstd::Vector<std::uint8_t> valid((ROWS + 7) / 8);
+    for (std::int64_t r = 0; r < ROWS; ++r) {
+        k.push_back(r % 7);
+        x.push_back(r % 2 == 0 ? -r : r << 40);
+        d.push_back(static_cast<double>(r % 50) / 8.0);
+        t.push_back(dstd::fmt<"text {}">(r % 31));
+        // The last group has no value at all.
+        if (r % 7 != 6 && r % 3 != 0)
+            valid[static_cast<std::size_t>(r / 8)] |=
+                static_cast<std::uint8_t>(1U << (r % 8));
+    }
+    const Series key = Series::flat_i64(k.data(), ROWS);
+    const Series columns[] = {
+        Series::flat(TypeId::Int64, x.data(), ROWS, valid.data()),
+        Series::flat(TypeId::Float64, d.data(), ROWS, valid.data()),
+        Series::strings(dstd::Vector<dstd::StringView>(t.begin(), t.end()),
+                        valid.data())};
+    for (const std::int32_t c : {0, 1, 2}) {
+        CAPTURE(c);
+        dstd::Vector<AggSpec> specs{{AggOp::First, c, "first"},
+                                    {AggOp::Last, c, "last"},
+                                    {AggOp::CountValid, c, "n"},
+                                    {AggOp::SetUnion, c, "set"},
+                                    {AggOp::ListSorted, c, "list", 0.0, 0}};
+        if (c != 2) specs.push_back({AggOp::Quantile, c, "q", 0.5});
+        const auto folded = [&](dstd::Span<const AggSpec> of) {
+            AggStatePtr whole;
+            for (const std::int64_t at : {std::int64_t{0}, ROWS / 2}) {
+                AggStatePtr st = dataframe::agg_new(
+                    dstd::Vector<AggSpec>(of.begin(), of.end()));
+                dataframe::agg_set_row_base(*st, at);
+                const Series* const keys[] = {&key};
+                const Series* const values[] = {&columns[0], &columns[1],
+                                                &columns[2]};
+                dftu_utils_test::ok(dataframe::agg_accumulate(
+                    *st, keys, values, at, at + ROWS / 2));
+                AggStatePtr back =
+                    dftu_utils_test::ok(dataframe::agg_deserialize(
+                        dataframe::agg_serialize(*st, true), true, st.get()));
+                CHECK(back->light_on == st->light_on);
+                if (!whole)
+                    whole = std::move(back);
+                else
+                    dataframe::agg_merge(*whole, *back);
+            }
+            return whole;
+        };
+        const AggStatePtr light = folded(specs);
+        CHECK(light->light_on);
+        // An aggregate that reads the moments gives all of them full cells.
+        dstd::Vector<AggSpec> more = specs;
+        more.push_back({AggOp::Skew, 0, "skew"});
+        const AggStatePtr full = folded(more);
+        REQUIRE_FALSE(full->light_on);
+        const DataFrame got = dataframe::agg_finalize(*light, "k");
+        const DataFrame want = dataframe::agg_finalize(*full, "k");
+        REQUIRE(got.num_rows() == 7);
+        for (std::size_t s = 0; s < got.columns.size(); ++s) {
+            INFO("column " << got.names[s].view().data());
+            check_same_cells(got.columns[s], want.columns[s]);
+        }
+    }
 }
 
 TEST_CASE("the spill cut keeps a temporal group key's unit and zone") {
@@ -4852,3 +5093,1418 @@ TEST_CASE("dynamic population moments distinguish empty and constant groups") {
     CHECK(std::isnan(r.column("skew_k").data<double>()[0]));
     CHECK(std::isnan(r.column("kurt_k").data<double>()[0]));
 }
+
+namespace {
+
+// The bytes that a write asks for a blob of `st`: what the state holds, or
+// what its cells take at their full size when that is more.
+std::size_t blob_price(const AggState& st) {
+    const std::size_t held = agg_approx_bytes(st);
+    const std::size_t inner = held - std::min(held, agg_cell_bytes(st));
+    const auto groups = static_cast<std::size_t>(agg_group_count(st));
+    const std::size_t cells =
+        groups * (agg_group_bytes(st.specs) + GROUP_KEY_BYTES +
+                  KEY_CELL_BYTES * st.nkeys);
+    return agg_empty_bytes(st.specs) + std::max(held, cells + inner);
+}
+
+// A sum with a state that is not plain bytes.
+struct TextTotal {
+    std::int64_t total = 0;
+    dstd::String text;
+};
+struct TextSum : TotalUdaf<TextSum, TextTotal> {
+    static constexpr const char* NAME = "text_sum";
+    void serialize(const State& s, dstd::String& out) const {
+        out.append(reinterpret_cast<const char*>(&s.total), sizeof(s.total));
+    }
+    dstd::Result<void> deserialize(State& s, dstd::StringView in) const {
+        std::memcpy(&s.total, in.data(), sizeof(s.total));
+        return {};
+    }
+};
+
+}  // namespace
+
+TEST_CASE("a blob takes its bytes and never more than its price") {
+    constexpr std::int64_t ROWS = 1 << 20;
+    dstd::Vector<std::int64_t> many, one, ints;
+    dstd::Vector<double> floats;
+    dstd::Vector<dstd::String> texts;
+    for (std::int64_t i = 0; i < ROWS; ++i) {
+        one.push_back(7);
+        floats.push_back(static_cast<double>(i));
+    }
+    constexpr std::int64_t GROUPS = 5000;
+    for (std::int64_t i = 0; i < GROUPS; ++i) {
+        many.push_back(i);
+        ints.push_back(i * 1'000'003);
+        texts.push_back(dstd::fmt<"a text of some length {}">(i));
+    }
+    const Series hot = Series::flat_i64(one.data(), ROWS);
+    const Series f = Series::flat_f64(floats.data(), ROWS);
+    const Series k = Series::flat_i64(many.data(), GROUPS);
+    const Series v = Series::flat_i64(ints.data(), GROUPS);
+    const Series t = Series::strings(texts);
+    const auto check = [](const AggState& st, dstd::CStringView what) {
+        INFO(doctest::String(what.c_str()));
+        const dstd::String blob = agg_serialize(st, true);
+        REQUIRE(agg_check(st).has_value());
+        // The heap can round a block up.
+        CHECK(blob.capacity() <= blob.size() + 64);
+        CHECK(blob.capacity() <= blob_price(st));
+        CHECK(agg_deserialize(blob, true).has_value());
+        const dstd::String full = agg_serialize(st, false);
+        CHECK(full.capacity() <= full.size() + 64);
+        CHECK(agg_deserialize(full, false).has_value());
+    };
+    const auto fold = [](dstd::Vector<AggSpec> specs, const Series& key,
+                         const Series& value) {
+        return dftu_utils_test::ok(group_agg_state(
+            dstd::Vector<const Series*>{&key},
+            dstd::Vector<const Series*>{&value}, std::move(specs)));
+    };
+    const AggStatePtr light = fold({AggSpec{AggOp::Sum, 0, "s"}}, k, v);
+    CHECK(light->light_on);
+    check(*light, "light");
+    check(
+        *fold({AggSpec{AggOp::Skew, 0, "s"}, AggSpec{AggOp::Pct, 0, "p", 0.5}},
+              k, v),
+        "full with a sketch");
+    check(*fold({AggSpec{AggOp::SetUnion, 0, "s"}}, k, t), "sets");
+    check(*fold({AggSpec{AggOp::First, 0, "s"}}, t, t), "texts");
+    check(*fold({AggSpec{AggOp::Quantile, 0, "m", 0.5}}, hot, f), "one group");
+    for (const AggOp op : {AggOp::Sum, AggOp::Skew, AggOp::Pct}) {
+        AggStatePtr dyn = agg_new({}, {{op, 0.5, "d_"}});
+        const dstd::String names[] = {"a0", "a1", "a2", "a3"};
+        dstd::Vector<AggDynInput> inputs;
+        for (const dstd::String& name : names)
+            inputs.push_back(AggDynInput{name, &v});
+        dftu_utils_test::ok(
+            agg_accumulate(*dyn, dstd::Vector<const Series*>{&k}, {}, inputs));
+        for (const dstd::String& name : names)
+            CHECK(dyn->dyn_ids.contains(name));
+        CHECK(dyn->dyn_ids.size() == 4);
+        check(*dyn, "dynamic");
+    }
+}
+
+namespace {
+
+// Says FIRST bytes when asked for the size, and then writes SECOND.
+template <std::uint64_t FIRST, std::uint64_t SECOND>
+dftu_status two_sizes(dftu_ctx*, void*, const void*, std::uint8_t* out,
+                      std::uint64_t, std::uint64_t* size) {
+    *size = out == nullptr ? FIRST : SECOND;
+    return DFTU_OK;
+}
+
+// One group for each of `groups` rows.
+AggStatePtr with_serialize(std::int64_t groups,
+                           decltype(dftu_udaf_desc::serialize) serialize) {
+    dftu_udaf_desc desc = dataframe::detail::udaf_desc_of<TextSum>(
+        TextSum::NAME, UdafOptions{UdafFlag::ParallelSafe});
+    desc.serialize = serialize;
+    const auto reg = make_udaf(desc);
+    REQUIRE(reg.has_value());
+    dstd::Vector<std::int64_t> ids(static_cast<std::size_t>(groups));
+    std::iota(ids.begin(), ids.end(), std::int64_t{0});
+    const Series c = Series::flat_i64(ids.data(), groups);
+    AggSpec spec{AggOp::Udaf, 0, "s"};
+    spec.fn = TextSum::NAME;
+    return dftu_utils_test::ok(group_agg_state(dstd::Vector<const Series*>{&c},
+                                               dstd::Vector<const Series*>{&c},
+                                               {spec}));
+}
+
+}  // namespace
+
+TEST_CASE("a UDAF that reports a huge state under a hard cap is an error") {
+    const AggStatePtr st =
+        with_serialize(1, two_sizes<(1ull << 30), (1ull << 30)>);
+    const std::size_t cap = cap_with(std::size_t{64} << 20);
+    const CapGuard guard(cap);
+    if (memory::config().backend == memory::Backend::System) return;
+    const dstd::String blob = agg_serialize(*st, true);
+    const auto refused = agg_check(*st);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().condition() == dstd::Condition::OutOfMemory);
+    CHECK(blob.capacity() < (std::size_t{1} << 20));
+}
+
+TEST_CASE("UDAF states too large to add up are a size error") {
+    constexpr std::uint64_t HUGE_SIZE =
+        std::numeric_limits<std::uint64_t>::max();
+    constexpr std::uint64_t HALF = std::uint64_t{1} << 63;
+    const AggStatePtr states[] = {
+        with_serialize(1, two_sizes<HUGE_SIZE, HUGE_SIZE>),
+        // They add up to zero in 64 bits.
+        with_serialize(2, two_sizes<HALF, HALF>)};
+    for (const AggStatePtr& st : states) {
+        CAPTURE(agg_group_count(*st));
+        CHECK(agg_serialize(*st, true).empty());
+        const auto failed = agg_check(*st);
+        REQUIRE_FALSE(failed.has_value());
+        CHECK(failed.error().condition() == dstd::Condition::InvalidArgument);
+        CHECK(failed.error().format().find("take more than") !=
+              dstd::String::npos);
+    }
+}
+
+TEST_CASE("a UDAF that writes another size than it said gives no blob") {
+    const AggStatePtr states[] = {with_serialize(3, two_sizes<8, 4>),
+                                  with_serialize(3, two_sizes<8, 16>)};
+    for (const AggStatePtr& st : states) {
+        CHECK(agg_serialize(*st, true).empty());
+        CHECK_FALSE(agg_check(*st).has_value());
+    }
+}
+
+TEST_CASE("the room of UDAF bytes is held until the last state is written") {
+    static bool taken;
+    constexpr std::uint64_t SIZE = std::uint64_t{16} << 20;
+    const AggStatePtr st = with_serialize(
+        1,
+        [](dftu_ctx*, void*, const void*, std::uint8_t* out, std::uint64_t,
+           std::uint64_t* size) -> dftu_status {
+            *size = SIZE;
+            if (out != nullptr)
+                taken = static_cast<bool>(
+                    memory::detail::current_pool().try_reserve(3 * SIZE / 2));
+            return DFTU_OK;
+        });
+    const CapGuard guard(cap_with(std::size_t{64} << 20));
+    if (memory::config().backend == memory::Backend::System) return;
+    taken = true;
+    CHECK(agg_serialize(*st, true).size() > SIZE);
+    CHECK_FALSE(taken);
+}
+
+TEST_CASE("the blob of a UDAF piece takes the room that its writer holds") {
+    const auto reg = make_udaf<TextSum>();
+    REQUIRE(reg.has_value());
+    constexpr std::int64_t GROUPS = 20'000;
+    dstd::Vector<std::int64_t> ids(static_cast<std::size_t>(GROUPS));
+    std::iota(ids.begin(), ids.end(), std::int64_t{0});
+    const Series c = Series::flat_i64(ids.data(), GROUPS);
+    AggSpec spec{AggOp::Udaf, 0, "s"};
+    spec.fn = TextSum::NAME;
+    const AggStatePtr st = dftu_utils_test::ok(
+        group_agg_state(dstd::Vector<const Series*>{&c},
+                        dstd::Vector<const Series*>{&c}, {spec}));
+    const dstd::String want = agg_serialize(*st, true);
+    const CapGuard guard(cap_with(std::size_t{64} << 20));
+    if (memory::config().backend == memory::Backend::System) return;
+    memory::Pool& pool = memory::detail::current_pool();
+    const memory::Reservation held =
+        pool.try_reserve(2 * (agg_approx_bytes(*st) + want.size()));
+    REQUIRE(static_cast<bool>(held));
+    // Others take the rest of the hard cap.
+    dstd::Vector<memory::Reservation> taken;
+    for (std::size_t bytes = std::size_t{64} << 20; bytes >= 4096; bytes /= 2)
+        while (memory::Reservation some = pool.try_reserve(bytes))
+            taken.push_back(std::move(some));
+    CHECK(agg_serialize_piece(*st, held.bytes(), 0) == want);
+    CHECK(agg_check(*st).has_value());
+    // With no room of its own the writer gets an error and a short blob.
+    CHECK(agg_serialize(*st, true).size() < want.size());
+    CHECK_FALSE(agg_check(*st).has_value());
+}
+
+namespace {
+
+std::uint64_t widest_of(dstd::Span<const AggStatePtr> states) {
+    std::uint64_t most = 0;
+    for (const AggStatePtr& st : states)
+        for (std::int64_t g = 0; st && g < agg_group_count(*st); ++g) {
+            const AggInner in =
+                agg_inner_bytes(*st, static_cast<std::size_t>(g));
+            most = std::max<std::uint64_t>(most, in.rest + in.values);
+        }
+    return most;
+}
+
+// Each group that is new has one row, and so has each that a merge brings.
+static std::size_t growth_of(const AggState& st, const StateBytes& bytes,
+                             std::size_t fresh) {
+    return agg_growth_bytes(st, agg_list_growth(st), bytes.inner(),
+                            bytes.most_inner(), fresh, fresh,
+                            std::numeric_limits<std::size_t>::max());
+}
+
+// The states of one test, in a pool of their own.
+struct Pooled {
+    memory::PoolHandle pool = memory::detail::current_pool().child(
+        "state_bytes_test", memory::PoolKind::Results);
+    AggStatePtr states[2];
+    StateBytes bytes;
+    std::int64_t rows = 0;
+
+    // Gives the most that a group got.
+    std::uint64_t fold(std::size_t at, const AggSpec& spec, const Series& key,
+                       const Series& value, const Series& by) {
+        const memory::detail::Scope scope(*pool);
+        if (!states[at]) states[at] = agg_new({spec});
+        const Series* const keys[] = {&key};
+        const Series* const values[] = {&value, &by};
+        agg_set_row_base(*states[at], rows);
+        rows += key.length();
+        dftu_utils_test::ok(agg_accumulate(*states[at], keys, values));
+        return spill::group_gain_bytes(*states[at], key.length(), keys, values,
+                                       0);
+    }
+    void read(std::uint64_t limit, std::uint64_t gain = 0) {
+        bytes.read(*pool, states, limit, gain);
+    }
+    // The second state goes into the first one.
+    void merge() {
+        const std::uint64_t inner =
+            agg_approx_bytes(*states[1]) - agg_cell_bytes(*states[1]);
+        {
+            const memory::detail::Scope scope(*pool);
+            agg_merge(*states[0], *states[1]);
+        }
+        states[1].reset();
+        bytes.merged(inner);
+    }
+};
+
+}  // namespace
+
+TEST_CASE("no group holds more than the bound of its states") {
+    constexpr std::int64_t ROWS = 4096;
+    constexpr std::uint64_t LIMIT = std::uint64_t{64} << 10;
+    for (const AggOp op :
+         {AggOp::Quantile, AggOp::SetUnion, AggOp::ListSorted, AggOp::First,
+          AggOp::Sample, AggOp::Last, AggOp::ArgMax, AggOp::TopK,
+          AggOp::ApproxTopK, AggOp::Distinct}) {
+        CAPTURE(static_cast<int>(op));
+        AggSpec spec{op, 0, "s"};
+        if (op == AggOp::Quantile) spec.param = 0.5;
+        if (op == AggOp::Sample || op == AggOp::TopK || op == AggOp::ApproxTopK)
+            spec.param = 500;
+        if (op == AggOp::ListSorted || op == AggOp::ArgMax || op == AggOp::TopK)
+            spec.by_col = 1;
+        const bool text = op != AggOp::Quantile && op != AggOp::ListSorted;
+        Pooled at;
+        for (std::int64_t step = 0; step < 48; ++step) {
+            dstd::Vector<std::int64_t> k;
+            dstd::Vector<double> f;
+            dstd::Vector<dstd::String> t;
+            for (std::int64_t r = 0; r < ROWS; ++r) {
+                // One key has half of the rows.
+                k.push_back(r % 2 == 0 ? 0 : (step * ROWS + r) % 3000);
+                f.push_back(static_cast<double>(step * ROWS + r));
+                t.push_back(dstd::fmt<"a text that is long enough {} {}">(
+                    step, r % 500));
+            }
+            const Series key = Series::flat_i64(k.data(), ROWS);
+            const Series value =
+                text ? Series::strings(t) : Series::flat_f64(f.data(), ROWS);
+            at.read(LIMIT, at.fold(step % 3 == 0 ? 0 : 1, spec, key, value,
+                                   Series::flat_f64(f.data(), ROWS)));
+            CHECK(at.bytes.most_inner() >= widest_of(at.states));
+            if (step % 3 != 2) continue;
+            at.merge();
+            at.read(LIMIT);
+            CHECK(at.bytes.most_inner() >= widest_of(at.states));
+        }
+        CHECK(at.bytes.held >= agg_approx_bytes(*at.states[0]));
+        // The bound follows the largest group and not the whole state.
+        at.bytes.walk(*at.pool, at.states, LIMIT);
+        CHECK(at.bytes.widest == widest_of(at.states));
+        CHECK(at.bytes.piece <= at.bytes.widest);
+    }
+}
+
+TEST_CASE("a float sum does not depend on where its rows are parted") {
+    // The large cells cancel, and the small one is what is left.
+    constexpr double TINY = 5e-324;
+    constexpr unsigned ROWS = 5;
+    for (const double m : {1e308, 5e307, 1e300}) {
+        const double cells[ROWS] = {m, m, -m, TINY, -m};
+        for (unsigned cuts = 0; cuts < 1u << (ROWS - 1); ++cuts) {
+            CAPTURE(m);
+            CAPTURE(cuts);
+            const AggSpec spec{AggOp::Sum, 0, "s"};
+            const AggStatePtr all = agg_new({spec});
+            AggStatePtr part = agg_new({spec});
+            for (unsigned r = 0; r < ROWS; ++r) {
+                const std::int64_t k = 7;
+                const Series key = Series::flat_i64(&k, 1);
+                const Series value = Series::flat_f64(cells + r, 1);
+                const Series* const keys[] = {&key};
+                const Series* const values[] = {&value};
+                dftu_utils_test::ok(
+                    agg_accumulate_exact(*part, keys, values, {}, 1));
+                if (r + 1 < ROWS && (cuts >> r & 1) == 0) continue;
+                const AggStatePtr back =
+                    dftu_utils_test::ok(agg_deserialize(agg_serialize(*part)));
+                agg_merge(*all, *back);
+                part = agg_new({spec});
+            }
+            const DataFrame got = sorted_frame(*all, "k");
+            CHECK(got.column("s").data<double>()[0] == TINY);
+        }
+    }
+}
+
+TEST_CASE("a long text that comes as others go keeps the bound true") {
+    constexpr std::uint64_t LIMIT = std::uint64_t{64} << 10;
+    constexpr std::size_t LONG = std::size_t{1} << 20;
+    const std::int64_t k[] = {1, 2, 3};
+    const Series key = Series::flat_i64(k, 3);
+    const dstd::Pair<AggOp, bool> CASES[] = {
+        {AggOp::TopK, false}, {AggOp::TopK, true},    {AggOp::Last, false},
+        {AggOp::Last, true},  {AggOp::ArgMax, false}, {AggOp::ArgMax, true}};
+    for (const auto& [op, merges] : CASES) {
+        CAPTURE(static_cast<int>(op));
+        CAPTURE(merges);
+        const AggSpec spec{op, 0, "s", 1.0, 1};
+        Pooled at;
+        const auto fold = [&](std::size_t to, std::int64_t step,
+                              dstd::Span<const std::size_t> sizes) {
+            dstd::Vector<dstd::String> texts;
+            for (const std::size_t n : sizes) texts.emplace_back(n, 'a');
+            const std::int64_t by[] = {step, step, step};
+            return at.fold(to, spec, key, Series::strings(texts),
+                           Series::flat_i64(by, 3));
+        };
+        const std::size_t two[] = {LONG, LONG, 1};
+        const std::size_t last[] = {1, 1, 2 * LONG};
+        fold(0, 1, two);
+        at.bytes.walk(*at.pool, at.states, LIMIT);
+        const std::uint64_t before = at.bytes.held;
+        // The long text comes in, and the two others go.
+        std::uint64_t gain = fold(merges ? 1 : 0, 2, last);
+        if (merges) {
+            gain =
+                agg_approx_bytes(*at.states[1]) - agg_cell_bytes(*at.states[1]);
+            const memory::detail::Scope scope(*at.pool);
+            agg_merge(*at.states[0], *at.states[1]);
+            at.states[1].reset();
+        }
+        at.read(std::uint64_t{1} << 40, gain);
+        CHECK(at.bytes.held <= before + LONG / 8);
+        CHECK(widest_of(at.states) >= 2 * LONG);
+        CHECK(at.bytes.most_inner() >= widest_of(at.states));
+    }
+}
+
+TEST_CASE("a merge of two full groups leaves room for their next value") {
+    constexpr std::int64_t ROWS = 1 << 17;
+    AggSpec spec{AggOp::Quantile, 0, "m"};
+    spec.param = 0.5;
+    const dstd::Vector<std::int64_t> k(static_cast<std::size_t>(ROWS), 7);
+    const dstd::Vector<double> v(static_cast<std::size_t>(ROWS), 1.0);
+    const Series key = Series::flat_i64(k.data(), ROWS);
+    const Series value = Series::flat_f64(v.data(), ROWS);
+    Pooled at;
+    for (const std::size_t z : {0, 1}) at.fold(z, spec, key, value, value);
+    at.bytes.walk(*at.pool, at.states, 1 << 20);
+    const std::uint64_t one = at.bytes.widest;
+    CHECK(one >= static_cast<std::uint64_t>(ROWS) * sizeof(double));
+    at.merge();
+    at.read(std::uint64_t{1} << 40);
+    const std::uint64_t held = widest_of(at.states);
+    CHECK(held >= 2 * static_cast<std::uint64_t>(ROWS) * sizeof(double));
+    CHECK(at.bytes.most_inner() >= held);
+    // A full list doubles, and the old one is there until the copy is done.
+    const std::uint64_t room = at.bytes.most_inner();
+    at.fold(0, spec, key.slice(0, 1), value.slice(0, 1), value.slice(0, 1));
+    CHECK(widest_of(at.states) - held <= room);
+}
+
+#if DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("the price of a fold covers a state that grows or changes its form") {
+    constexpr std::int64_t GROUPS = 1 << 16;
+    dstd::Vector<std::int64_t> ints(static_cast<std::size_t>(GROUPS));
+    std::iota(ints.begin(), ints.end(), std::int64_t{0});
+    dstd::Vector<double> floats(ints.begin(), ints.end());
+    dstd::Vector<dstd::String> texts, controls;
+    for (std::int64_t r = 0; r < GROUPS; ++r) {
+        texts.push_back(dstd::fmt<"a text that is long enough {}">(r));
+        controls.push_back(dstd::String(24, '\x01') + dstd::to_string(r));
+    }
+    const Series i64 = Series::flat_i64(ints.data(), GROUPS);
+    const Series f64 = Series::flat_f64(floats.data(), GROUPS);
+    const Series text = Series::strings(texts);
+    const Series control = Series::strings(controls);
+    const double half[] = {0.5};
+    const std::int64_t fresh[] = {GROUPS};
+    const Series frac = Series::flat_f64(half, 1);
+    const Series next = Series::flat_i64(fresh, 1);
+    const dstd::String longer[] = {dstd::String(100, 'y')};
+    const Series word = Series::strings(longer);
+    struct Case {
+        const char* name;
+        AggOp op;
+        const Series& keys;
+        const Series& values;
+        const Series& key;
+        const Series& value;
+        bool changes;
+    };
+    const Case cases[] = {
+        {"a new group", AggOp::Sum, i64, i64, next, next, false},
+        {"a new text key", AggOp::Sum, text, i64, word, next, false},
+        {"a float key", AggOp::Sum, i64, i64, frac, next, true},
+        {"a float value", AggOp::Sum, i64, i64, next, frac, true},
+        {"a number key among texts", AggOp::Sum, text, i64, next, next, true},
+        {"a number key among control bytes", AggOp::Sum, control, i64, next,
+         next, true},
+        {"a text key among floats", AggOp::Sum, f64, i64, word, next, true},
+        {"a text in place of numbers", AggOp::First, i64, i64, next, word,
+         true},
+        {"a number in place of texts", AggOp::First, i64, text, next, next,
+         true},
+        {"floats in a set", AggOp::SetUnion, i64, i64, next, frac, true},
+        {"a new set", AggOp::SetUnion, i64, text, next, word, false},
+        {"a number in lists of texts", AggOp::ListSorted, i64, text, next, next,
+         true},
+    };
+    for (const Case& c : cases) {
+        INFO("case " << c.name);
+        const AggSpec spec{c.op, 0, "s", 0.0,
+                           c.op == AggOp::ListSorted ? 1 : -1};
+        Pooled at;
+        at.fold(0, spec, c.keys, c.values, i64);
+        at.read(1 << 20);
+        AggBatch batch;
+        batch.keys = {&c.key};
+        batch.values = {&c.value, &next};
+        const std::size_t rewrite = agg_rewrite_bytes(
+            *at.states[0], dstd::Span<const AggBatch>(&batch, 1));
+        CHECK((rewrite != 0) == c.changes);
+        const std::size_t growth = growth_of(*at.states[0], at.bytes, 1);
+        CHECK(growth <= 2 * at.bytes.held);
+        const std::size_t price =
+            rewrite + growth +
+            spill::fold_bytes(*at.states[0], 1, batch.keys, batch.values, 0, 0);
+        const std::uint64_t held = at.bytes.held;
+        const std::size_t peak = dftu_utils_test::peak_of(
+            [&] { at.fold(0, spec, c.key, c.value, next); });
+        CHECK(peak <= price);
+        at.read(1 << 20);
+        CHECK(at.bytes.held <= held + price);
+    }
+}
+
+TEST_CASE("rows give a sketch the keys of the values that they have") {
+    constexpr double NONE = std::numeric_limits<double>::infinity();
+    const AggStatePtr st = agg_new({AggSpec{AggOp::Pct, 0, "p"}});
+    DDSketch sketch;
+    sketch.add(2.0);
+    sketch.add(1024.0);
+    const auto keys = sketch.key_range();
+    // The fourth row is null.
+    const std::uint8_t valid[1] = {0x77};
+    for (const double last : {2.0, -8.0, NONE, -NONE, std::nan("")}) {
+        CAPTURE(last);
+        const double cells[] = {0.0, 1024.0, -0.0, -1e300, 2.0, 2.0, last};
+        const Series value = Series::flat_f64(cells, 7, valid);
+        const Series* const values[] = {&value};
+        const AggSketches met = spill::sketches_of(*st, values, 1);
+        const AggSketchUse& use = met.slots.front();
+        CHECK(use.least == keys.first - 1);
+        CHECK(use.most == keys.second + 1);
+        CHECK(use.has_extra == (last != 2.0));
+    }
+    const double zeros[] = {0.0, -0.0};
+    const Series value = Series::flat_f64(zeros, 2);
+    const Series* const values[] = {&value};
+    const AggSketches met = spill::sketches_of(*st, values, 1);
+    CHECK(met.slots.front().least > met.slots.front().most);
+    CHECK_FALSE(met.slots.front().has_extra);
+}
+
+TEST_CASE("a part of a column in chunks gives a sketch its own keys") {
+    const AggStatePtr st = agg_new({AggSpec{AggOp::Pct, 0, "p"}});
+    const double cells[] = {1e30, 2.0, 1024.0, -1e30};
+    const Series whole = Series::flat_f64(cells, 4);
+    dstd::Vector<dstd::SharedPtr<dftu_series>> parts;
+    parts.push_back(adopt_series(whole.slice(0, 2).release()));
+    parts.push_back(adopt_series(whole.slice(2, 2).release()));
+    const Series chunks{make_chunked(std::move(parts))};
+    const auto use_of = [&](const Series& value, std::int64_t first,
+                            std::int64_t rows) {
+        const Series* const values[] = {&value};
+        return spill::sketches_of(*st, values, 1, 1, 0, {first, rows})
+            .slots.front();
+    };
+    for (const std::int64_t first : {0, 1, 2, 3})
+        for (std::int64_t rows = 1; first + rows <= 4; ++rows)
+            CHECK(use_of(chunks, first, rows) == use_of(whole, first, rows));
+    CHECK(use_of(chunks, 1, 2).most < use_of(chunks, 0, 4).most);
+}
+
+TEST_CASE("the price of a row with a sketch has the bins of both signs") {
+    constexpr std::int64_t GROUPS = 100;
+    dstd::Vector<std::int64_t> k(static_cast<std::size_t>(GROUPS));
+    std::iota(k.begin(), k.end(), std::int64_t{0});
+    const Series key = Series::flat_i64(k.data(), GROUPS);
+    const Series* const keys[] = {&key};
+    // One row for each group, with a sketch of the two values.
+    const auto rows_of = [&](double low, double high) {
+        DDSketch sketch;
+        sketch.add(low);
+        sketch.add(high);
+        const auto bytes = sketch.serialize();
+        const dstd::String text =
+            dstd::base64_encode(bytes.data(), bytes.size());
+        return Series::strings(
+            dstd::Vector<dstd::StringView>(k.size(), dstd::StringView(text)));
+    };
+    const AggStatePtr st =
+        agg_new({AggSpec{AggOp::SketchQuantile, 0, "q", 0.5}});
+    const auto held = [&] { return agg_sketches(*st).slots.front().held; };
+    const dstd::Pair<double, double> steps[] = {{-1.0, 1.0}, {-1e30, 1e30}};
+    for (const auto& [low, high] : steps) {
+        CAPTURE(high);
+        const Series value = rows_of(low, high);
+        const Series* const values[] = {&value};
+        const bool is_new = agg_group_count(*st) == 0;
+        const std::size_t price = agg_sketch_bytes(
+            agg_sketches(*st),
+            spill::sketches_of(*st, values, is_new ? GROUPS : 0));
+        const std::size_t before = held();
+        dftu_utils_test::ok(agg_accumulate(*st, keys, values));
+        CHECK(held() <= before + price);
+    }
+    CHECK(held() >= 2 * GROUPS * DDSketch::MAX_BINS * sizeof(std::uint32_t));
+    // Rows of a column that is not there can open one sketch to its full size.
+    AggSketches one;
+    one.slots.emplace_back().count = 1;
+    one.slots.front().opened = 1;
+    CHECK(agg_sketch_bytes(one, spill::sketches_of(*st, {}, 0)) >=
+          2 * DDSketch::MAX_BINS * sizeof(std::uint32_t));
+}
+
+TEST_CASE("the price of sketches covers what they gain") {
+    constexpr std::int64_t ROWS = 3000;
+    struct Case {
+        const char* name;
+        double (*value)(std::int64_t row);
+        // The most bytes of a group, or 0 for no such limit.
+        std::size_t most = 0;
+    };
+    const Case cases[] = {
+        {"zeros", [](std::int64_t) { return 0.0; }, 1},
+        {"one value", [](std::int64_t) { return 7.0; }, 256},
+        {"near values",
+         [](std::int64_t r) { return 100.0 + static_cast<double>(r % 97); },
+         1024},
+        {"far values",
+         [](std::int64_t r) {
+             return std::ldexp(1.0, static_cast<int>(r % 90));
+         }},
+        {"both signs",
+         [](std::int64_t r) { return static_cast<double>(r % 501 - 250); }},
+        {"large values",
+         [](std::int64_t r) { return 1e297 * static_cast<double>(1000 + r); }},
+        {"the smallest values",
+         [](std::int64_t r) { return 5e-324 * static_cast<double>(r + 1); }},
+        {"values that are not finite",
+         [](std::int64_t r) {
+             return r % 5 == 0   ? std::nan("")
+                    : r % 7 == 0 ? std::numeric_limits<double>::infinity()
+                                 : 1.0;
+         }},
+        {"one far value late", [](std::int64_t r) {
+             return r == 2 * ROWS + 5 ? 1e30 : 1.0 + static_cast<double>(r % 5);
+         }}};
+    for (const Case& c : cases) {
+        for (const std::int64_t groups : {1, 60, 2000}) {
+            for (const bool is_dyn : {false, true}) {
+                CAPTURE(c.name);
+                CAPTURE(groups);
+                CAPTURE(is_dyn);
+                AggStatePtr states[2];
+                const auto held = [&](const AggStatePtr& st) {
+                    const AggSketches all = agg_sketches(*st);
+                    return all.slots.front().held;
+                };
+                for (std::int64_t step = 0; step < 6; ++step) {
+                    dstd::Vector<std::int64_t> k;
+                    dstd::Vector<double> v;
+                    for (std::int64_t r = 0; r < ROWS; ++r) {
+                        k.push_back(r % groups);
+                        v.push_back(c.value(step * ROWS + r));
+                    }
+                    const Series key = Series::flat_i64(k.data(), ROWS);
+                    const Series value = Series::flat_f64(v.data(), ROWS);
+                    const Series* const keys[] = {&key};
+                    const Series* const values[] = {&value};
+                    AggStatePtr& st = states[step % 2];
+                    if (!st)
+                        st = is_dyn ? agg_new({}, {{AggOp::Pct, 0.5, "p_"}})
+                                    : agg_new({AggSpec{AggOp::Pct, 0, "p"}});
+                    const std::size_t fresh =
+                        agg_group_count(*st) == 0
+                            ? static_cast<std::size_t>(groups)
+                            : 0;
+                    const std::size_t price = agg_sketch_bytes(
+                        agg_sketches(*st),
+                        spill::sketches_of(*st, values, fresh,
+                                           static_cast<std::size_t>(groups),
+                                           is_dyn ? 1 : 0));
+                    const std::size_t before = held(st);
+                    if (is_dyn)
+                        accumulate_dyn(*st, {&key}, {{"x", &value}});
+                    else
+                        dftu_utils_test::ok(agg_accumulate(*st, keys, values));
+                    CHECK(held(st) <= before + price);
+                    if (c.most != 0 && !is_dyn)
+                        CHECK(price <=
+                              static_cast<std::size_t>(groups + 1) * c.most);
+                    if (step % 2 == 0) continue;
+                    const std::size_t merge = agg_sketch_bytes(
+                        agg_sketches(*states[0]), agg_sketches(*states[1]));
+                    const std::size_t apart = held(states[0]);
+                    agg_merge(*states[0], *states[1]);
+                    CHECK(held(states[0]) <= apart + merge);
+                    states[1].reset();
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("a piece has room for the bins between two far keys") {
+    const std::int64_t k[] = {1, 1, 2, 2};
+    const double v[] = {1.0, 1e15, -1e15, -1.0};
+    const Series key = Series::flat_i64(k, 4);
+    const Series value = Series::flat_f64(v, 4);
+    const AggSpec spec{AggOp::Pct, 0, "p", 0.5};
+    Pooled at;
+    at.fold(0, spec, key, value, key);
+    at.read(1 << 20);
+    const std::size_t blob = agg_serialize(*at.states[0], true).size();
+    CHECK(blob > 2 * 4096);
+    CHECK(blob <= agg_empty_bytes({&spec, 1}) +
+                      2 * (agg_group_bytes({&spec, 1}) + GROUP_KEY_BYTES +
+                           KEY_CELL_BYTES) +
+                      at.bytes.blob_inner());
+    CHECK(at.bytes.most_piece() >= blob / 2 - agg_group_bytes({&spec, 1}));
+    CHECK(at.bytes.most_piece() < blob);
+}
+
+TEST_CASE("the price of an output covers the columns and what makes them") {
+    std::int64_t groups = 1 << 15;
+    dstd::String tail = "is on the heap";
+    SUBCASE("short texts") {}
+    SUBCASE("texts in their cells") { tail.clear(); }
+    SUBCASE("long texts") {
+        groups = 1 << 9;
+        tail = dstd::String(4096, 'x');
+    }
+    SUBCASE("texts of control bytes") {
+        groups = 1 << 9;
+        tail = dstd::String(4096, '\x01');
+    }
+    const std::int64_t rows = 4 * groups;
+    dstd::Vector<std::int64_t> ints(static_cast<std::size_t>(rows));
+    dstd::Vector<std::int64_t> by(ints.size());
+    dstd::Vector<dstd::String> names, texts;
+    for (std::int64_t r = 0; r < rows; ++r) {
+        ints[static_cast<std::size_t>(r)] = r % groups;
+        by[static_cast<std::size_t>(r)] = r;
+        names.push_back(dstd::fmt<"a key {} {}">(r % groups, tail));
+        texts.push_back(dstd::fmt<"a text {} {}">(r, tail));
+    }
+    const Series number = Series::flat_i64(ints.data(), rows);
+    const Series order = Series::flat_i64(by.data(), rows);
+    const Series name = Series::strings(names);
+    const Series text = Series::strings(texts);
+    const Series* const values[] = {&text, &order};
+    struct Case {
+        AggOp op;
+        std::int32_t value;
+        double param;
+        std::int32_t by;
+    };
+    const Case cases[] = {
+        {AggOp::Sum, 1, 0.0, -1},      {AggOp::Var, 1, 0.0, -1},
+        {AggOp::First, 0, 0.0, -1},    {AggOp::ArgMax, 0, 0.0, 1},
+        {AggOp::SetUnion, 0, 0.0, -1}, {AggOp::SetUnion, 0, 1.0, -1},
+        {AggOp::Sample, 0, 3.0, -1},   {AggOp::ListSorted, 0, 0.0, 1},
+        {AggOp::TopK, 0, 3.0, 1},      {AggOp::ApproxTopK, 0, 3.0, -1},
+        {AggOp::Hist, 1, 0.0, -1},     {AggOp::Quantile, 1, 0.5, -1}};
+    for (const Series* key : {&number, &name})
+        for (const std::size_t specs : {1, 2})
+            for (const Case& c : cases) {
+                CAPTURE(static_cast<int>(c.op));
+                CAPTURE(c.param);
+                CAPTURE(key == &name);
+                CAPTURE(specs);
+                const dstd::Vector<AggSpec> all(
+                    specs, AggSpec{c.op, c.value, "a", c.param, c.by});
+                const AggStatePtr st = dftu_utils_test::ok(group_agg_state(
+                    dstd::Vector<const Series*>{key}, values, all));
+                AggOutputBytes price(*st);
+                price.add_all();
+                DataFrame out;
+                const std::size_t peak = dftu_utils_test::peak_of([&] {
+                    out = agg_finalize(*st, "k");
+                    for (Series& column : out.columns)
+                        column = column.materialize();
+                });
+                CHECK(out.num_rows() == groups);
+                CHECK(peak <= price.bytes());
+            }
+}
+
+TEST_CASE("the price of an output of one row has its many columns") {
+    const std::int64_t one[] = {1};
+    const Series c = Series::flat_i64(one, 1);
+    const Series* const columns[] = {&c};
+    dstd::Vector<AggSpec> specs;
+    for (int i = 0; i < 4096; ++i)
+        specs.push_back(AggSpec{AggOp::Sum, 0, dstd::fmt<"s{}">(i)});
+    const AggStatePtr st =
+        dftu_utils_test::ok(group_agg_state(columns, columns, specs));
+    AggOutputBytes price(*st);
+    price.add_all();
+    DataFrame out;
+    CHECK(dftu_utils_test::peak_of([&] { out = agg_finalize(*st, "k"); }) <=
+          price.bytes());
+}
+
+TEST_CASE("the price of an output has the names of its columns") {
+    constexpr std::size_t NAMES = 512;
+    const std::int64_t one[] = {1};
+    const Series c = Series::flat_i64(one, 1);
+    const Series* const columns[] = {&c};
+    const dstd::String tail(4096, 'n');
+    AggDynLayout layout;
+    const dstd::String keys[] = {"k" + tail};
+    dstd::Vector<AggSpec> specs;
+    dstd::Vector<AggDynSpec> dyn;
+    SUBCASE("dynamic ones") {
+        dyn = {{AggOp::Sum, 0.0, "sum_"},
+               {AggOp::Min, 0.0, "min_"},
+               {AggOp::Max, 0.0, "max_"},
+               {AggOp::Count, 0.0, "count_"}};
+        for (std::size_t i = 0; i < NAMES; ++i)
+            layout.emplace(dstd::fmt<"{}{}">(i, tail), FieldStatDomain::I64);
+    }
+    SUBCASE("the prefixes of dynamic ones") {
+        dyn = {{AggOp::Sum, 0.0, tail}, {AggOp::Count, 0.0, "c" + tail}};
+        for (std::size_t i = 0; i < NAMES; ++i)
+            layout.emplace(dstd::to_string(i), FieldStatDomain::I64);
+    }
+    SUBCASE("those of the specs") {
+        for (std::size_t i = 0; i < NAMES; ++i)
+            specs.push_back(AggSpec{AggOp::Sum, 0, dstd::fmt<"{}{}">(i, tail)});
+    }
+    const AggStatePtr st = agg_new(specs, dyn);
+    dftu_utils_test::ok(agg_accumulate(*st, columns, columns));
+    const auto check = [&](const AggOutputBytes& price, auto&& finalize) {
+        DataFrame out;
+        const std::size_t peak =
+            dftu_utils_test::peak_of([&] { out = finalize(); });
+        CHECK(out.columns.size() >= NAMES);
+        CHECK(peak <= price.bytes());
+        CHECK(price.bytes() <= 2 * peak);
+    };
+    AggOutputBytes price(*st, keys, &layout);
+    price.add_all();
+    check(price, [&] { return agg_finalize(*st, keys, layout); });
+}
+
+TEST_CASE("the price of an output has the zeros of null keys") {
+    constexpr std::int64_t ROWS = 4096;
+    constexpr std::int32_t WIDTH = 4096;
+    const dstd::Vector<dstd::String> same(static_cast<std::size_t>(ROWS),
+                                          dstd::String(WIDTH, 'w'));
+    dstd::Vector<std::uint8_t> valid(ROWS / 8, 0);
+    SUBCASE("in all rows") {}
+    SUBCASE("in half of the rows") {
+        std::fill(valid.begin(), valid.end(), std::uint8_t{0x55});
+    }
+    const Series wide = make_fixed_size_binary(same, WIDTH);
+    wide.handle()->validity = copy_bitmap(valid.data(), ROWS);
+    wide.handle()->null_count = valid.front() == 0 ? ROWS : ROWS / 2;
+    dstd::Vector<std::int64_t> ints(static_cast<std::size_t>(ROWS));
+    std::iota(ints.begin(), ints.end(), std::int64_t{0});
+    const Series number = Series::flat_i64(ints.data(), ROWS);
+    const Series* const keys[] = {&number, &wide};
+    const Series* const values[] = {&number};
+    const AggStatePtr st = dftu_utils_test::ok(group_agg_state(
+        keys, values, dstd::Vector<AggSpec>{AggSpec{AggOp::Sum, 0, "s"}}));
+    AggOutputBytes price(*st);
+    price.add_all();
+    const dstd::String names[] = {"a", "b"};
+    DataFrame out;
+    // An idle run of the heap can be larger than the block that takes it.
+    heap_base();
+    const std::size_t peak =
+        dftu_utils_test::peak_of([&] { out = agg_finalize(*st, names); });
+    CHECK(out.num_rows() == ROWS);
+    CHECK(peak >= static_cast<std::size_t>(ROWS) * WIDTH);
+    CHECK(peak <= price.bytes());
+    CHECK(price.bytes() <= 3 * peak);
+}
+
+TEST_CASE("the cells of one key have one width") {
+    const dstd::String two[] = {"aa", "bb"};
+    const dstd::String four[] = {"cccc", "dddd"};
+    const std::int64_t ones[] = {1, 1};
+    const Series narrow = make_fixed_size_binary(two, 2);
+    const Series wide = make_fixed_size_binary(four, 4);
+    const Series blank = make_fixed_size_binary(two, 2);
+    const std::uint8_t none[] = {0};
+    blank.handle()->validity = copy_bitmap(none, 2);
+    blank.handle()->null_count = 2;
+    const Series value = Series::flat_i64(ones, 2);
+    const auto folded = [&](const Series& first, const Series& second,
+                            bool merges) -> dstd::Result<DataFrame> {
+        AggStatePtr states[2];
+        for (AggStatePtr& st : states)
+            st = agg_new({AggSpec{AggOp::Sum, 0, "s"}});
+        const Series* const values[] = {&value};
+        const Series* const a[] = {&first};
+        const Series* const b[] = {&second};
+        AggState& st = *states[0];
+        if (auto done = agg_accumulate(st, a, values); !done)
+            return done.error();
+        AggState& next = merges ? *states[1] : st;
+        if (auto done = agg_accumulate(next, b, values); !done)
+            return done.error();
+        if (merges) agg_merge(st, next);
+        if (auto checked = agg_check(st); !checked) return checked.error();
+        return agg_finalize(st, "k");
+    };
+    for (const bool merges : {false, true}) {
+        CAPTURE(merges);
+        dftu_utils_test::expect_error(folded(narrow, wide, merges),
+                                      common::ErrorCode::InvalidArgument);
+        for (const bool first : {false, true}) {
+            CAPTURE(first);
+            const DataFrame out =
+                dftu_utils_test::ok(first ? folded(blank, wide, merges)
+                                          : folded(wide, blank, merges));
+            const Series& key = out.columns[0];
+            CHECK(out.num_rows() == 3);
+            CHECK(key.data_type().fixed_size() == 4);
+            CHECK(key.handle()->data.size() == 12);
+        }
+    }
+}
+
+TEST_CASE("the fast count of a state is no less than a walk of its groups") {
+    constexpr std::size_t LONG = 200'000;
+    constexpr std::uint64_t LIMIT = std::uint64_t{1} << 20;
+    const dstd::String texts[] = {dstd::String(LONG, 'a'), dstd::String("b"),
+                                  dstd::String("c"), dstd::String(LONG, 'd')};
+    const std::int64_t groups[] = {1, 2, 3, 1};
+    const Series key = Series::flat_i64(groups, 4);
+    const Series value = Series::strings(texts);
+    const Series* const keys[] = {&key};
+    const Series* const values[] = {&value};
+    const memory::PoolHandle pool = memory::detail::current_pool().child(
+        "count_test", memory::PoolKind::Results);
+    dstd::Vector<AggStatePtr> states;
+    {
+        const memory::detail::Scope scope(*pool);
+        states.push_back(agg_new(
+            {AggSpec{AggOp::First, 0, "f"}, AggSpec{AggOp::Last, 0, "l"}}));
+        dftu_utils_test::ok(agg_accumulate(*states.back(), keys, values));
+    }
+    StateBytes walked;
+    walked.walk(*pool, states, LIMIT);
+    StateBytes counted;
+    counted.count(*pool, states, LIMIT);
+    CHECK(walked.most_piece() >= 2 * LONG);
+    CHECK(counted.held == walked.held);
+    CHECK(counted.cells == walked.cells);
+    CHECK(counted.most_inner() >= walked.most_inner());
+    CHECK(counted.most_piece() >= walked.most_piece());
+}
+
+TEST_CASE("only the arrays that are full grow") {
+    const auto keys_from = [](std::int64_t first, std::int64_t count) {
+        dstd::Vector<std::int64_t> k(static_cast<std::size_t>(count));
+        std::iota(k.begin(), k.end(), first);
+        return Series::flat_i64(k.data(), count);
+    };
+    const AggSpec spec{AggOp::Sum, 0, "s"};
+    Pooled at;
+    const auto fold = [&](std::int64_t first, std::int64_t count) {
+        const Series k = keys_from(first, count);
+        at.fold(0, spec, k, k, k);
+        at.read(1 << 20);
+    };
+    const auto growth = [&](std::size_t fresh) {
+        return growth_of(*at.states[0], at.bytes, fresh);
+    };
+    constexpr std::int64_t FULL = 1 << 16;
+    fold(0, FULL);
+    CHECK(growth(1) > at.bytes.held);
+    CHECK(growth(0) == 0);
+    // All have twice the room now.
+    fold(FULL, 1);
+    CHECK(growth(1) == 0);
+    // The buckets of the keys are full before the arrays are.
+    const auto& buckets = at.states[0]->key_buckets;
+    const auto most = static_cast<std::int64_t>(
+        static_cast<double>(buckets.bucket_count()) *
+        static_cast<double>(buckets.max_load_factor()));
+    REQUIRE(most < 2 * FULL);
+    fold(FULL + 1, most - FULL - 1);
+    CHECK(growth(1) > 0);
+    CHECK(growth(1) < at.bytes.held / 2);
+}
+
+// The heap has a page more for the old size of a block and for the new one.
+static constexpr std::size_t PAGES_AHEAD = 2 * memory::detail::HEAP_PAGE_SIZE;
+
+TEST_CASE("a row of a group with many names grows the table of that group") {
+    constexpr std::size_t GROUPS = 16;
+    constexpr std::uint64_t WIDEST = 1 << 20;
+    dstd::Vector<std::int64_t> k(GROUPS);
+    std::iota(k.begin(), k.end(), 0);
+    const Series key = Series::flat_i64(k.data(), GROUPS);
+    const Series* const keys[] = {&key};
+    const dstd::Vector<AggSpec> specs{{AggOp::Count, -1, "n"}};
+    AggStatePtr st = agg_new(specs, dyn_specs());
+    REQUIRE(
+        agg_accumulate(*st, keys, {}, dstd::Vector<AggDynInput>{{"x", &key}}));
+    const auto growth = [&](std::size_t groups) {
+        return agg_growth_bytes(*st, {}, GROUPS * WIDEST, WIDEST, 0, groups,
+                                groups);
+    };
+    CHECK(growth(1) >= WIDEST);
+    CHECK(growth(1) <= 3 * WIDEST);
+    CHECK(growth(GROUPS) >= GROUPS * WIDEST);
+}
+
+TEST_CASE("long lists cost what the rows of a fold can make grow") {
+    constexpr std::int64_t GROUPS = 512;
+    constexpr std::int64_t EACH = 300;
+    dstd::Vector<std::int64_t> k, v;
+    for (std::int64_t r = 0; r < GROUPS * EACH; ++r) {
+        k.push_back(r % GROUPS);
+        v.push_back(r);
+    }
+    // Each fold brings values that no list has.
+    std::int64_t next = GROUPS * EACH;
+    const auto first = [](dstd::Span<const std::int64_t> of,
+                          std::int64_t rows) {
+        return Series::flat_i64(of.data(), rows);
+    };
+    for (const AggOp op :
+         {AggOp::Quantile, AggOp::ListSorted, AggOp::SetUnion}) {
+        CAPTURE(static_cast<int>(op));
+        const AggSpec spec{op, 0, "s", op == AggOp::Quantile ? 0.5 : 0.0,
+                           op == AggOp::ListSorted ? 1 : -1};
+        Pooled at;
+        const Series all = first(v, GROUPS * EACH);
+        at.fold(0, spec, first(k, GROUPS * EACH), all, all);
+        // Folds `rows` rows and gives the price of what the lists grow by.
+        const auto fold = [&](std::int64_t rows) {
+            at.read(1 << 20);
+            const AggState& st = *at.states[0];
+            const auto of = static_cast<std::size_t>(rows);
+            const std::size_t growth =
+                agg_growth_bytes(st, agg_list_growth(st), at.bytes.inner(),
+                                 at.bytes.most_inner(), 0,
+                                 std::min<std::size_t>(of, GROUPS), of);
+            CAPTURE(rows);
+            const Series key = first(k, rows);
+            std::iota(v.begin(), v.begin() + rows, next);
+            next += rows;
+            const Series value = first(v, rows);
+            const Series* const keys[] = {&key};
+            const Series* const values[] = {&value, &value};
+            const std::size_t price =
+                growth + spill::fold_bytes(st, agg_spec_bytes({&spec, 1}), rows,
+                                           0, keys, values, 0, 0, {}, true);
+            const std::size_t peak = dftu_utils_test::peak_of(
+                [&] { at.fold(0, spec, key, value, value); });
+            CHECK(peak <= price + PAGES_AHEAD);
+            return growth;
+        };
+        // Only the lists that a few rows can fill have a price.
+        for (const std::int64_t rows : {std::int64_t{1}, GROUPS}) {
+            const std::size_t growth = fold(rows);
+            CHECK(growth <= at.bytes.held / 8);
+        }
+        // Row by row all of them get full.
+        std::size_t most = 0;
+        for (int round = 0; round < 100; ++round)
+            most = std::max(most, fold(GROUPS));
+        CHECK(most >= at.bytes.held / 16);
+        fold(80 * GROUPS);
+    }
+}
+
+TEST_CASE("sums of integers that wrap have a price") {
+    constexpr std::int64_t GROUPS = 1 << 14;
+    dstd::Vector<std::int64_t> k(static_cast<std::size_t>(GROUPS));
+    std::iota(k.begin(), k.end(), std::int64_t{0});
+    const dstd::Vector<std::int64_t> v(
+        k.size(), std::numeric_limits<std::int64_t>::max());
+    const Series key = Series::flat_i64(k.data(), GROUPS);
+    const Series value = Series::flat_i64(v.data(), GROUPS);
+    CHECK(agg_int_peak(value) == std::ldexp(1.0, 63));
+    CHECK(agg_int_peak(Series::flat_f64(dstd::Vector<double>(4, 1e300).data(),
+                                        4)) == 0.0);
+    const AggSpec spec{AggOp::Sum, 0, "s"};
+    Pooled at;
+    at.fold(0, spec, key, value, value);
+    // Few values and small ones give no wrap.
+    CHECK(agg_wrap_bytes(*at.states[0], 1e9 * GROUPS, k.size()) == 0);
+    double magnitude = std::ldexp(static_cast<double>(GROUPS), 63);
+    for (int round = 0; round < 4; ++round) {
+        CAPTURE(round);
+        at.read(1 << 20);
+        magnitude += std::ldexp(static_cast<double>(GROUPS), 63);
+        const Series* const keys[] = {&key};
+        const Series* const values[] = {&value};
+        const std::size_t price =
+            agg_wrap_bytes(*at.states[0], magnitude, k.size()) +
+            growth_of(*at.states[0], at.bytes, 0) +
+            spill::fold_bytes(*at.states[0], agg_spec_bytes({&spec, 1}), GROUPS,
+                              0, keys, values, 0, 0, {}, true);
+        const std::size_t peak = dftu_utils_test::peak_of(
+            [&] { at.fold(0, spec, key, value, value); });
+        CHECK(peak <= price + PAGES_AHEAD);
+    }
+    CHECK(at.states[0]->light_carry.size() == k.size());
+}
+
+TEST_CASE("one wrap more than the table of wraps holds has a price") {
+    constexpr std::int64_t MOST = std::numeric_limits<std::int64_t>::max();
+    dstd::HashMap<std::size_t, std::int64_t> table;
+    table.reserve(std::size_t{1} << 17);
+    const auto full =
+        static_cast<std::int64_t>(static_cast<double>(table.bucket_count()) *
+                                  static_cast<double>(table.max_load_factor()));
+    const std::int64_t groups = full + 1;
+    dstd::Vector<std::int64_t> k(static_cast<std::size_t>(groups));
+    std::iota(k.begin(), k.end(), std::int64_t{0});
+    const dstd::Vector<std::int64_t> v(k.size(), MOST);
+    const AggSpec spec{AggOp::Sum, 0, "s"};
+    Pooled at;
+    double magnitude = 0;
+    for (const std::int64_t rows : {groups, full}) {
+        const Series value = Series::flat_i64(v.data(), rows);
+        at.fold(0, spec, Series::flat_i64(k.data(), rows), value, value);
+        magnitude += std::ldexp(static_cast<double>(rows), 63);
+    }
+    REQUIRE(at.states[0]->light_carry.size() == static_cast<std::size_t>(full));
+    at.read(1 << 20);
+    const std::int64_t one = 1;
+    const Series key = Series::flat_i64(&k.back(), 1);
+    const Series value = Series::flat_i64(&one, 1);
+    const std::size_t price =
+        agg_wrap_bytes(*at.states[0], magnitude + 1, k.size());
+    const std::size_t peak =
+        dftu_utils_test::peak_of([&] { at.fold(0, spec, key, value, value); });
+    REQUIRE(at.states[0]->light_carry.size() == k.size());
+    CHECK(peak <= price + PAGES_AHEAD);
+}
+
+TEST_CASE("a state grows no more than the groups that can still come") {
+    constexpr std::int64_t FULL = 1 << 14;
+    constexpr std::int64_t FRESH = 100;
+    dstd::Vector<std::int64_t> ints(static_cast<std::size_t>(FULL + FRESH));
+    std::iota(ints.begin(), ints.end(), std::int64_t{0});
+    dstd::Vector<dstd::String> texts;
+    for (const std::int64_t i : ints)
+        texts.push_back(dstd::fmt<"a text that is long enough {}">(i));
+    const Series numbers = Series::flat_i64(ints.data(), FULL + FRESH);
+    const Series words = Series::strings(texts);
+    for (const AggOp op : {AggOp::Sum, AggOp::Last, AggOp::SetUnion,
+                           AggOp::Quantile, AggOp::ListSorted})
+        for (const Series* key : {&numbers, &words})
+            // The groups that can still come: each one there, and more.
+            for (const std::int64_t most :
+                 {FULL + FRESH, 3 * FULL, 64 * FULL}) {
+                CAPTURE(static_cast<int>(op));
+                CAPTURE(key == &words);
+                CAPTURE(most);
+                const AggSpec spec{op, 0, "s", 0.5,
+                                   op == AggOp::ListSorted ? 1 : -1};
+                Pooled at;
+                const auto fold = [&](std::size_t to, std::int64_t first,
+                                      std::int64_t rows) {
+                    const Series value = numbers.slice(first, rows);
+                    at.fold(to, spec, key->slice(first, rows), value, value);
+                };
+                fold(0, 0, FULL);
+                fold(1, FULL, FRESH);
+                at.bytes.walk(*at.pool, at.states, 1 << 20);
+                AggState& into = *at.states[0];
+                const auto growth = [&] {
+                    return growth_of(into, at.bytes, FRESH);
+                };
+                const std::size_t twice = growth();
+                into.most_groups = static_cast<std::size_t>(most);
+                const std::size_t price =
+                    growth() + at.bytes.inner() + FRESH * sizeof(std::int64_t);
+                if (most == FULL + FRESH) CHECK(growth() < twice * 3 / 4);
+                const std::size_t peak = dftu_utils_test::peak_of([&] {
+                    const memory::detail::Scope scope(*at.pool);
+                    agg_merge(into, *at.states[1]);
+                });
+                CHECK(agg_group_count(into) == FULL + FRESH);
+                CHECK(into.counts.capacity() <=
+                      std::min<std::size_t>(into.most_groups,
+                                            2 * std::size_t{FULL} + 2));
+                CHECK(peak <= price);
+            }
+}
+
+TEST_CASE("few keys that are far apart have the room of their table") {
+    constexpr std::int64_t ROWS = 1 << 16;
+    constexpr std::int64_t KEYS = 10;
+    constexpr std::int64_t STEP = 20'000;
+    constexpr std::int64_t LAST = (KEYS - 1) * STEP;
+    dstd::Vector<std::int64_t> k(static_cast<std::size_t>(ROWS));
+    for (std::int64_t r = 0; r < ROWS; ++r)
+        k[static_cast<std::size_t>(r)] = r % KEYS * STEP;
+    const Series key = Series::flat_i64(k.data(), ROWS);
+    const AggSpec spec{AggOp::Sum, 0, "s"};
+    const AggStatePtr none = agg_new({spec});
+    const Series* const in[] = {&key};
+    const std::size_t rest = spill::fold_bytes(
+        *none, agg_spec_bytes({&spec, 1}), ROWS, KEYS, in, in, 0, 0, {});
+    const std::size_t table = agg_direct_bytes(*none, 0, LAST, ROWS);
+    Pooled at;
+    at.fold(0, spec, key, key, key);
+    at.read(1 << 20);
+    CHECK(at.bytes.held > rest);
+    CHECK(at.bytes.held <= rest + table);
+    // The table is there now, and another span needs a new one.
+    const AggState& has = *at.states[0];
+    CHECK(agg_direct_bytes(has, 0, LAST, ROWS) == 0);
+    CHECK(agg_direct_bytes(has, 0, LAST + STEP, ROWS) > table);
+    // Keys with no table.
+    CHECK(agg_direct_bytes(has, -1, 0, ROWS) == 0);
+    CHECK(agg_direct_bytes(*none, 0, 4 * ROWS + 1024, ROWS) == 0);
+}
+
+TEST_CASE("the price of a merge covers parts of any forms") {
+    constexpr std::int64_t GROUPS = 1 << 14;
+    const auto size = static_cast<std::size_t>(GROUPS);
+    dstd::Vector<std::int64_t> ints(size), low(size), high(size);
+    dstd::Vector<dstd::String> texts, controls;
+    for (std::int64_t r = 0; r < GROUPS; ++r) {
+        ints[static_cast<std::size_t>(r)] = r;
+        low[static_cast<std::size_t>(r)] = -r;
+        high[static_cast<std::size_t>(r)] = r + GROUPS;
+        texts.push_back(dstd::fmt<"a text that is long enough {}">(r));
+        controls.push_back(dstd::String(400, '\x01') + dstd::to_string(r));
+    }
+    const dstd::Vector<double> floats(ints.begin(), ints.end());
+    const Series key = Series::flat_i64(ints.data(), GROUPS);
+    const Series below = Series::flat_i64(low.data(), GROUPS);
+    const Series above = Series::flat_i64(high.data(), GROUPS);
+    const Series real = Series::flat_f64(floats.data(), GROUPS);
+    const Series text = Series::strings(texts);
+    const Series control = Series::strings(controls);
+    const Series none = Series::nulls(TypeId::Int64, GROUPS);
+    const Series no_bytes = Series::nulls(TypeId::Binary, GROUPS);
+    struct Part {
+        const Series& key;
+        const Series& value;
+        // The name of a dynamic input of the value, or none.
+        const char* name = nullptr;
+    };
+    struct Case {
+        const char* label;
+        AggOp op;
+        dstd::Vector<Part> parts;
+        bool changes;
+    };
+    const Case cases[] = {
+        {"other groups", AggOp::Sum, {{key, key}, {above, key}}, false},
+        {"the same groups", AggOp::Sum, {{key, key}, {key, key}}, false},
+        {"float keys", AggOp::Sum, {{key, key}, {real, key}}, true},
+        {"float values", AggOp::Sum, {{key, key}, {key, real}}, true},
+        {"text keys", AggOp::Sum, {{key, key}, {control, key}}, true},
+        {"text values", AggOp::First, {{key, key}, {key, text}}, true},
+        {"numbers and texts after null keys",
+         AggOp::Sum,
+         {{none, key}, {key, key}, {control, key}},
+         true},
+        {"numbers and controls after null keys of bytes",
+         AggOp::Sum,
+         {{no_bytes, key}, {key, key}, {control, key}},
+         true},
+        {"numbers and texts after null values",
+         AggOp::First,
+         {{key, none}, {above, key}, {below, text}},
+         true},
+        {"numbers and controls after null values",
+         AggOp::First,
+         {{key, none}, {above, key}, {below, control}},
+         true},
+        {"a dynamic name of one type",
+         AggOp::Sum,
+         {{key, key, "a"}, {above, key, "a"}, {key, key, "b"}},
+         false},
+        {"a dynamic name of two types",
+         AggOp::Sum,
+         {{key, key, "a"}, {key, real, "a"}},
+         true},
+        {"a dynamic name of two types that the first part has not",
+         AggOp::Sum,
+         {{key, key, "a"}, {key, key, "b"}, {key, real, "b"}},
+         true},
+    };
+    for (const Case& c : cases) {
+        INFO("case " << c.label);
+        memory::PoolHandle pool = memory::detail::current_pool().child(
+            "merge_price_test", memory::PoolKind::Results);
+        dstd::Vector<AggStatePtr> states;
+        dstd::Vector<const AggState*> parts;
+        StateBytes bytes;
+        std::size_t groups = 0;
+        {
+            const memory::detail::Scope scope(*pool);
+            for (const Part& p : c.parts) {
+                const Series* const keys[] = {&p.key};
+                if (p.name) {
+                    states.push_back(agg_new({}, {{AggOp::Sum, 0.0, "s_"}}));
+                    accumulate_dyn(*states.back(), {&p.key},
+                                   {{p.name, &p.value}});
+                } else {
+                    states.push_back(agg_new({AggSpec{c.op, 0, "s"}}));
+                    const Series* const values[] = {&p.value};
+                    dftu_utils_test::ok(
+                        agg_accumulate(*states.back(), keys, values));
+                }
+                parts.push_back(states.back().get());
+            }
+        }
+        bytes.walk(*pool, states, std::uint64_t{1} << 20);
+        for (std::size_t p = 1; p < parts.size(); ++p)
+            groups += static_cast<std::size_t>(agg_group_count(*parts[p]));
+        const std::size_t rewrite = agg_rewrite_bytes(parts);
+        CHECK((rewrite != 0) == c.changes);
+        const std::size_t price = rewrite + bytes.inner() +
+                                  groups * sizeof(std::int64_t) +
+                                  growth_of(*parts.front(), bytes, groups);
+        const std::size_t peak = dftu_utils_test::peak_of([&] {
+            const memory::detail::Scope scope(*pool);
+            for (std::size_t p = 1; p < states.size(); ++p)
+                agg_merge(*states.front(), *states[p]);
+        });
+        CHECK(agg_check(*states.front()).has_value());
+        CHECK(peak <= price);
+    }
+}
+
+TEST_CASE("the price of some rows is that of a copy of them") {
+    constexpr std::int64_t ROWS = 512;
+    dstd::Vector<std::int32_t> ends{0};
+    dstd::Vector<dstd::String> items;
+    dstd::Vector<dstd::String> texts;
+    for (std::int64_t r = 0; r < ROWS; ++r) {
+        // One row has most of the text.
+        const std::size_t size = r == 7 ? 100'000 : 50;
+        for (std::int64_t i = 0; i < r % 4; ++i)
+            items.push_back(dstd::String(size, 'x') +
+                            dstd::to_string(r * 4 + i));
+        ends.push_back(static_cast<std::int32_t>(items.size()));
+        texts.push_back(dstd::String(size, 'k') + dstd::to_string(r));
+    }
+    const Series list = Series::list(ends, Series::strings(items));
+    const Series text = Series::strings(texts);
+    dstd::Vector<std::int64_t> odd;
+    for (std::int64_t r = 1; r < ROWS; r += 2) odd.push_back(r);
+    const auto chunks_of = [&](const Series& c) {
+        dstd::Vector<dstd::SharedPtr<dftu_series>> parts;
+        for (const std::int64_t at : {0, 5, 200}) {
+            const std::int64_t end = at == 0 ? 5 : at == 5 ? 200 : ROWS;
+            dstd::Vector<std::int64_t> rows(static_cast<std::size_t>(end - at));
+            std::iota(rows.begin(), rows.end(), at);
+            parts.push_back(adopt_series(c.take(rows).release()));
+        }
+        return Series{make_chunked(std::move(parts))};
+    };
+    const dstd::Pair<AggOp, const Series*> CASES[] = {{AggOp::SetUnion, &list},
+                                                      {AggOp::First, &text}};
+    for (const auto& [op, column] : CASES) {
+        CAPTURE(static_cast<int>(op));
+        const AggSpec spec{op, 0, "s"};
+        const AggStatePtr st = agg_new({spec});
+        const AggSpecBytes each = agg_spec_bytes({&spec, 1});
+        const auto price = [&](const Series& key, const Series& value,
+                               std::int64_t rows, const spill::RowSpan& span) {
+            const Series* const keys[] = {&key};
+            const Series* const values[] = {&value};
+            return dstd::Pair<std::size_t, std::size_t>{
+                spill::fold_bytes(*st, each, rows, rows, keys, values, 0, 0,
+                                  span),
+                spill::group_gain_bytes(*st, rows, keys, values, 0, span)};
+        };
+        const Series held[][2] = {
+            {text.share(), column->share()},
+            {chunks_of(text), chunks_of(*column)},
+            {selection_over(text, odd), selection_over(*column, odd)}};
+        for (const auto& [key, value] : held) {
+            CAPTURE(static_cast<int>(value.encoding()));
+            for (const std::int64_t first : {0, 3, 7, 100, 190}) {
+                CAPTURE(first);
+                for (const std::int64_t rows : {1, 3, 20, 60}) {
+                    CAPTURE(rows);
+                    dstd::Vector<std::int64_t> at(
+                        static_cast<std::size_t>(rows));
+                    std::iota(at.begin(), at.end(), first);
+                    const auto copy = price(key.take(at), value.take(at), rows,
+                                            spill::RowSpan{});
+                    const auto part = price(key, value, rows, {first, rows});
+                    CHECK(part.first >= copy.first);
+                    CHECK(part.first <= copy.first + copy.first / 4);
+                    CHECK(part.second >= copy.second);
+                    // No group gets more than all of these rows.
+                    CHECK(part.second <= part.first);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("lists of more values than a count can hold are an error") {
+    dstd::Vector<std::int64_t> ids(100), values(100);
+    std::iota(values.begin(), values.end(), std::int64_t{1});
+    for (std::size_t i = 0; i < ids.size(); ++i)
+        ids[i] = static_cast<std::int64_t>(i % 2);
+    const Series k = Series::flat_i64(ids.data(), 100);
+    const Series v = Series::flat_i64(values.data(), 100);
+    const auto fold = [&](AggSpec spec) {
+        return dftu_utils_test::ok(
+            group_agg_state(dstd::Vector<const Series*>{&k},
+                            dstd::Vector<const Series*>{&v}, {spec}));
+    };
+    const AggSpec list{AggOp::ListSorted, 0, "l", 0.0, 0};
+    for (const std::uint64_t limit : {49, 50}) {
+        const AggStatePtr st = fold(list);
+        agg_size_probe().list = limit;
+        const dstd::String blob = agg_serialize(*st, true);
+        agg_size_probe().list = 0;
+        CHECK(agg_check(*st).has_value() == (limit == 50));
+        CHECK(blob.empty() == (limit == 49));
+    }
+    for (const AggSpec& spec :
+         {list, AggSpec{AggOp::Hist, 0, "l"},
+          AggSpec{AggOp::ApproxTopK, 0, "l", 50},
+          AggSpec{AggOp::SetUnion, 0, "l",
+                  1.0 + static_cast<double>(TypeId::Int64)},
+          AggSpec{AggOp::Sample, 0, "l", 50}}) {
+        INFO("op " << static_cast<int>(spec.op));
+        for (const std::uint64_t limit : {60, 100}) {
+            const AggStatePtr st = fold(spec);
+            agg_size_probe().list_column = limit;
+            const DataFrame out = agg_finalize(*st, "k");
+            agg_size_probe().list_column = 0;
+            CHECK(agg_check(*st).has_value() == (limit == 100));
+            CHECK(out.num_rows() == 2);
+        }
+    }
+}
+#endif

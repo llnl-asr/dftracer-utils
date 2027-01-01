@@ -74,6 +74,17 @@ Ints column(const Series& s) {
     return out;
 }
 
+dstd::Result<dstd::String> bytes_of(const UdafStates& t, std::int64_t group) {
+    const auto size = t.serialized_bytes(group);
+    if (!size) return size.error();
+    dstd::String out(*size, '\0');
+    auto wrote = t.serialize(
+        group, dstd::Span<std::uint8_t>(
+                   reinterpret_cast<std::uint8_t*>(out.data()), out.size()));
+    if (!wrote) return wrote.error();
+    return out;
+}
+
 dstd::Result<void> feed(UdafStates& t, const Ints& gids, const Series& col) {
     const Series* args[] = {&col};
     return t.update(gids, args);
@@ -434,19 +445,20 @@ TEST_CASE("serialize and deserialize move the states to a fresh table") {
                     .has_value());
 
         for (std::int64_t g = 0; g < 3; ++g) {
-            dstd::String bytes;
-            REQUIRE(from->serialize(g, bytes).has_value());
-            REQUIRE(to->deserialize(g, bytes).has_value());
+            const auto bytes = bytes_of(*from, g);
+            REQUIRE(bytes.has_value());
+            REQUIRE(to->deserialize(g, *bytes).has_value());
         }
         CHECK(column(*to->finalize()) == column(*from->finalize()));
     }
     auto pod = table_of("usum", TypeId::Int64);
     REQUIRE(pod.has_value());
     REQUIRE(pod->grow(1).has_value());
-    dstd::String bytes = "abc";
-    CHECK_FALSE(pod->deserialize(0, bytes).has_value());
+    dstd::Vector<std::uint8_t> bytes(3);
+    CHECK_FALSE(pod->deserialize(0, "abc").has_value());
+    CHECK_FALSE(pod->serialize(0, bytes).has_value());
     CHECK_FALSE(pod->serialize(1, bytes).has_value());
-    CHECK(bytes == "abc");
+    CHECK_FALSE(pod->serialized_bytes(1).has_value());
 }
 
 TEST_CASE("every state init made is destroyed and the bound is freed") {
@@ -568,10 +580,10 @@ TEST_CASE("an in-process UDAF with a heap state is destroyed and round trips") {
         REQUIRE(feed(*a, {0, 0, 1}, nullable_ints({1, 1, 2})).has_value());
         REQUIRE(feed(*b, {0, 1, 1}, nullable_ints({1, 3, 4})).has_value());
 
-        dstd::String bytes;
-        REQUIRE(a->serialize(0, bytes).has_value());
-        CHECK(bytes.size() == sizeof(std::int64_t));
-        REQUIRE(b->deserialize(0, bytes).has_value());
+        const auto bytes = bytes_of(*a, 0);
+        REQUIRE(bytes.has_value());
+        CHECK(bytes->size() == sizeof(std::int64_t));
+        REQUIRE(b->deserialize(0, *bytes).has_value());
         CHECK(column(*b->finalize()) == Ints{1, 2});
 
         REQUIRE(a->combine_from(*b, Ints{1, 0}).has_value());
@@ -636,13 +648,13 @@ TEST_CASE("the SDK plugin registers UDAFs through PluginBuilder::udaf") {
     CHECK(mean->data<double>()[0] == doctest::Approx(2.8284271247));
     CHECK(mean->data<double>()[1] == doctest::Approx(2.8284271247));
 
-    dstd::String bytes;
-    REQUIRE(p50->serialize(0, bytes).has_value());
-    CHECK(bytes.size() == 4 * sizeof(double));
+    const auto bytes = bytes_of(*p50, 0);
+    REQUIRE(bytes.has_value());
+    CHECK(bytes->size() == 4 * sizeof(double));
     auto fresh = table_of("p50", TypeId::Int64);
     REQUIRE(fresh.has_value());
     REQUIRE(fresh->grow(1).has_value());
-    REQUIRE(fresh->deserialize(0, bytes).has_value());
+    REQUIRE(fresh->deserialize(0, *bytes).has_value());
     CHECK(fresh->finalize()->data<double>()[0] == 7);
 }
 #endif

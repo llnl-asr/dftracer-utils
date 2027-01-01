@@ -72,7 +72,9 @@ struct UdafOptions {
 /// in place. A trivially copyable State is plain bytes (DFTU_AGG_STATE_POD) and
 /// the host copies it to spill. Any other State needs `serialize`, which
 /// appends the state to a string, and `deserialize`, which reads those bytes
-/// into a state a default construction made.
+/// into a state a default construction made. The host knows the size of that
+/// string only once it is made, so under a hard limit of memory a small state
+/// that writes a much larger string can end the process.
 ///
 /// bind gives a new `A` or an error, which fails the query. update feeds a
 /// batch to the states of its rows (null entries are skipped rows), combine

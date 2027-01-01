@@ -5,6 +5,9 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 
 #include <dftracer/utils/dataframe/parallel.h>
+#include <dftracer/utils/dstd/thread.h>
+#include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/pool.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <task_result.h>
@@ -37,5 +40,32 @@ TEST_CASE("a dataframe fork-join inside a runtime fork-join runs serial") {
             });
         }));
     CHECK(inner_calls.load() == 8);
+    dataframe::set_parallel_backend(nullptr, nullptr);
+}
+
+TEST_CASE("a fork-join on plain threads allocates in the pool of its caller") {
+    dataframe::set_parallel_backend(
+        [](void*, std::int64_t n, std::int64_t grain,
+           void (*body)(void*, std::int64_t, std::int64_t), void* ctx) {
+            dstd::Thread other([&] { body(ctx, grain, n); });
+            body(ctx, 0, grain);
+            other.join();
+        },
+        nullptr);
+    const memory::PoolHandle pool =
+        memory::detail::current_pool().child("fork_join");
+    REQUIRE(static_cast<bool>(pool));
+    int user = 0;
+    std::atomic<int> in_pool{0};
+    std::atomic<int> with_user{0};
+    {
+        const memory::detail::Scope scope(*pool, &user);
+        dataframe::parallel_for(2, 1, [&](std::int64_t, std::int64_t) {
+            if (&memory::detail::current_pool() == &*pool) ++in_pool;
+            if (memory::detail::task_user() == &user) ++with_user;
+        });
+    }
+    CHECK(in_pool.load() == 2);
+    CHECK(with_user.load() == 2);
     dataframe::set_parallel_backend(nullptr, nullptr);
 }

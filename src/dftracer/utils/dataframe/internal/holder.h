@@ -12,6 +12,7 @@
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -67,6 +68,12 @@ class Holder final : public memory::detail::Reclaimer {
     Holder(const Holder&) = delete;
     Holder& operator=(const Holder&) = delete;
 
+    /// Makes the budget of the operation `least` bytes when it is less. The
+    /// limits of the query and of the process stay.
+    void raise_budget(std::uint64_t least) noexcept {
+        budget_ = std::max(budget_, least);
+    }
+
     /// Asks for between `least` and `want` bytes of work beside the work
     /// already promised. What it grants counts as work until the next hold().
     Reply ask(std::uint64_t least, std::uint64_t want) noexcept;
@@ -92,11 +99,9 @@ class Holder final : public memory::detail::Reclaimer {
     /// that made it, and what neither needs goes back.
     void hold(Room now) noexcept;
 
-    /// The state got another form, so a spill that freed nothing until now can
-    /// help.
-    void changed_form() noexcept { orders_ = 0; }
-    /// No state grows from here on: the promise keeps the work alone.
-    void settle() noexcept { is_growing_ = false; }
+    /// No state grows from here on, or not until settle(false): the promise
+    /// keeps the work alone.
+    void settle(bool is_settled = true) noexcept { is_growing_ = !is_settled; }
 
     /// For the code that does the work: it counts its memory against this.
     memory::Reservation& promise() noexcept { return promise_; }
@@ -104,6 +109,13 @@ class Holder final : public memory::detail::Reclaimer {
     std::uint64_t bytes() const noexcept {
         return held_.bytes() + promise_.bytes();
     }
+    /// Whether another holder waits for a spill of this one, which the next
+    /// ask() orders.
+    bool has_request() noexcept;
+    /// Whether a spill was tried and no disk was there. It looks for none.
+    bool knows_no_disk() const noexcept { return can_spill_ && !*can_spill_; }
+    /// Whether a spill can leave memory. The first call looks for a disk.
+    bool can_spill() noexcept;
     /// The smallest of the limits that ask() keeps to.
     std::uint64_t bound() const noexcept;
     /// The OutOfMemory error after Answer::Refused, which names the reason when
@@ -128,7 +140,6 @@ class Holder final : public memory::detail::Reclaimer {
     static std::uint64_t floor_of(std::uint64_t bound) noexcept;
     std::uint64_t step(std::uint64_t bound) const noexcept;
     std::uint64_t credit() const noexcept;
-    bool can_spill() noexcept;
     bool has_spill() noexcept { return room_.spillable != 0 && can_spill(); }
     void offer(std::uint64_t floor) noexcept;
     // The bounds that this one keeps to.
@@ -138,6 +149,7 @@ class Holder final : public memory::detail::Reclaimer {
     }
 
     Refusal try_add(std::uint64_t bytes, bool past_budget) noexcept;
+    std::uint64_t taken() const noexcept;
     std::uint64_t share_of_free() const noexcept;
     std::uint64_t room_for_share(std::uint64_t more) const noexcept;
     void clear_caches(std::uint64_t least, std::uint64_t want,
@@ -193,6 +205,11 @@ class Holder final : public memory::detail::Reclaimer {
 /// Whether work asks before it allocates: with the promise of a holder always,
 /// with none only under a hard cap that the user set.
 bool asks_room(const memory::Reservation* promise) noexcept;
+
+/// Room for what `need` bytes lack beside `has` bytes that are there, until the
+/// heap counts them. Only the hard limit can refuse it: then none.
+dstd::Optional<memory::Reservation> room_past(std::uint64_t has,
+                                              std::size_t need) noexcept;
 
 /// Room for `need` bytes until the heap counts them. With a `promise` only the
 /// part that it lacks, which the hard limit alone can refuse. None on a

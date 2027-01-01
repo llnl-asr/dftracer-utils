@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/agg/lower.h>
-#include <dftracer/utils/dataframe/exec/run.h>
 #include <dftracer/utils/dataframe/internal/budget_share.h>
 #include <dftracer/utils/dataframe/internal/cell_ops.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
@@ -73,10 +73,7 @@ class GroupByDynamicCursor : public EndingCursor {
           period_(period),
           origin_(origin),
           origin_min_(origin_min),
-          budget_(budget),
-          slice_bytes_(has_cap(within_hard_cap(budget))
-                           ? within_hard_cap(budget) / share::SMALL
-                           : memory::NO_SPILL_BUDGET) {}
+          budget_(budget) {}
 
    protected:
     coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
@@ -93,11 +90,18 @@ class GroupByDynamicCursor : public EndingCursor {
     void close() override {
         in_.reset();
         stages_ = dstd::Vector<Stage>();
+        memory_.reset();
         morsel_.reset();
         chunks_ = ResultChunks();
     }
 
    private:
+    coro::CoroTask<dstd::Result<void>> build(std::int64_t) override {
+        const memory::detail::Scope scope{run_};
+        memory_ = dstd::make_shared<ops::GroupMemory>(budget_, true);
+        co_return dstd::Result<void>{};
+    }
+
     // The windows a row at `from` is in.
     struct Windows : TimeWindows {
         std::int64_t from;
@@ -124,99 +128,77 @@ class GroupByDynamicCursor : public EndingCursor {
         // The pairs of the slice being made.
         dstd::RawBuffer<std::int64_t> starts;
         dstd::RawBuffer<std::int64_t> rows;
-        // The pairs of the last slice, until they are folded.
-        dstd::Optional<Morsel> pairs;
     };
 
-    // The pairs as the input of a run.
-    class Pairs : public Cursor {
-       public:
-        explicit Pairs(GroupByDynamicCursor& c) : c_(c) {}
-        coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-            return c_.next_pairs(max_rows);
-        }
-
-       private:
-        GroupByDynamicCursor& c_;
-    };
-
-    // The stage a morsel of pairs belongs to, as the operator of a run.
-    class Fold : public exec::SinkOp {
-       public:
-        explicit Fold(GroupByDynamicCursor& c) : c_(c) {}
-        dstd::StringView name() const override { return "group_by_dynamic"; }
-        std::size_t need(dstd::Span<const Morsel> batch) const override {
-            return c_.target().op->need(batch);
-        }
-        dstd::Result<void> sink(
-            dstd::Span<const Morsel> batch,
-            dstd::Span<const std::int64_t> row_base) override {
-            return c_.fold(batch, row_base);
-        }
-        dstd::Result<void> after_fold() override { return c_.give_final(); }
-        bool over_limit(dstd::Span<const Morsel> in_hand) override {
-            return c_.target().op->over_limit(in_hand);
-        }
-        dstd::Result<bool> spill() override {
-            // A hard cap is for all of them.
-            if (memory::explicit_hard_cap() != 0) return c_.spill_all();
-            return c_.spill(c_.target());
-        }
-        dstd::Result<dstd::Optional<DataFrame>> finish_next() override {
-            return dstd::Optional<DataFrame>{};
-        }
-
-       private:
-        GroupByDynamicCursor& c_;
-    };
-
-    Stage& target() { return stages_[target_]; }
-
-    // One piece of the first stage when that is due, else input until some
-    // windows are final or a stage is due.
+    // One piece of the first stage when that is due, else the windows that some
+    // more input makes final.
     coro::CoroTask<dstd::Result<void>> step(std::int64_t max_rows) {
-        if (ended_ || drain_) co_return drain(max_rows);
-        Pairs pairs(*this);
-        Fold sink(*this);
-        auto running = exec::run_sink(pairs, sink, max_rows, 1);
-        co_return co_await std::move(running);
+        if (ended_ || drain_) {
+            auto draining = drain(max_rows);
+            co_return co_await std::move(draining);
+        }
+        if (!morsel_) {
+            auto pulling = in_->next(max_rows);
+            auto m = co_await std::move(pulling).or_fail();
+            if (!m) {
+                ended_ = true;
+                in_.reset();
+                co_return dstd::Result<void>{};
+            }
+            auto opening = open_morsel(std::move(*m));
+            auto opened = co_await std::move(opening);
+            if (!opened) co_return opened;
+        }
+        auto folding = fold_slice();
+        co_return co_await std::move(folding);
     }
 
-    dstd::Result<void> drain(std::int64_t max_rows) {
+    coro::CoroTask<dstd::Result<void>> drain(std::int64_t max_rows) {
         if (stages_.empty()) {
             done_ = sent_;
             // No row is in a window: a stage without one gives the typed
             // columns.
-            return sent_ ? dstd::Result<void>{} : open_stage();
+            co_return sent_ ? dstd::Result<void>{} : open_stage();
         }
         ops::GroupByOp& op = *stages_.front().op;
         if (!sent_ || !op.empty()) {
-            auto piece = op.finish_next(max_rows);
-            if (!piece) return piece.error();
-            if (*piece) return emit(std::move(**piece));
+            auto making = memory_->run([&](bool has_waited) {
+                auto more = op.make_piece(max_rows, has_waited);
+                limit();
+                return more;
+            });
+            auto made = co_await std::move(making);
+            if (!made) co_return made;
+            auto piece = op.take_piece();
+            if (!piece) co_return piece.error();
+            if (*piece) {
+                auto emitting = emit(std::move(**piece));
+                co_return co_await std::move(emitting);
+            }
         }
         stages_.erase(stages_.begin());
         drain_ = false;
-        return {};
+        co_return dstd::Result<void>{};
     }
 
-    dstd::Result<void> emit(DataFrame windows) {
+    coro::CoroTask<dstd::Result<void>> emit(DataFrame windows) {
         sent_ = true;
         if (windows.num_rows() > 1) {
             const auto starts = windows.columns.front().values<std::int64_t>();
             if (!std::is_sorted(starts.begin(), starts.end())) {
-                memory::Reservation room;
-                auto asked =
-                    ask(room, dstd::bits::mul_sat<std::size_t>(
-                                  2, spill::columns_bytes(windows.columns)));
-                if (!asked) return asked;
+                const std::uint64_t bytes = dstd::bits::mul_sat<std::size_t>(
+                    2, spill::columns_bytes(windows.columns));
+                auto asking = ask(bytes, bytes, "sort windows");
+                auto asked = co_await std::move(asking);
+                if (!asked) co_return asked.error();
                 auto sorted = sort_in_memory(windows, 0, false, true);
-                if (!sorted) return sorted.error();
+                if (!sorted) co_return sorted.error();
                 windows = std::move(*sorted);
+                memory_->hold();
             }
         }
         chunks_.set(morsel_of(std::move(windows)));
-        return {};
+        co_return dstd::Result<void>{};
     }
 
     dstd::Result<void> open_stage() {
@@ -227,48 +209,36 @@ class GroupByDynamicCursor : public EndingCursor {
         spec.typed = typed_;
         // Two periods, so a stage opens after the one before it is done.
         spec.range = {every_, dstd::bits::add_sat(period_, period_)};
-        memory::detail::Scope scope{run_};
-        auto op =
-            ops::GroupByOp::bind(std::move(spec), budget_,
-                                 static_cast<std::int64_t>(MAX_SLICE_PAIRS));
+        const memory::detail::Scope scope{run_};
+        auto op = ops::GroupByOp::bind(std::move(spec), budget_, memory_);
         if (!op) return op.error();
         stages_.emplace_back();
         stages_.back().op = std::move(*op);
         return {};
     }
 
-    dstd::Result<bool> spill(Stage& stage) {
-        auto wrote = stage.op->spill();
-        if (wrote.has_value()) limit(stage);
-        return wrote;
+    // Room for rows that are made next: at least `least` of the `want` bytes.
+    coro::CoroTask<dstd::Result<std::uint64_t>> ask(std::uint64_t least,
+                                                    std::uint64_t want,
+                                                    dstd::StringView what) {
+        std::uint64_t got = 0;
+        if (want == 0) co_return got;
+        auto asking = memory_->run([&](bool has_waited) -> dstd::Result<bool> {
+            const auto room = memory_->room(least, want, what, has_waited);
+            limit();
+            if (!room) return room.error();
+            got = room->value_or(0);
+            return room->has_value();
+        });
+        auto asked = co_await std::move(asking);
+        if (!asked) co_return asked.error();
+        co_return got;
     }
 
-    dstd::Result<bool> spill_all() {
-        bool any = false;
-        for (Stage& stage : stages_) {
-            auto wrote = spill(stage);
-            if (!wrote.has_value()) return wrote;
-            any |= *wrote;
-        }
-        return any;
-    }
-
-    // Room under a hard cap for `bytes` that are allocated next, with all
-    // stages on disk when there is none before. The caller lets it go once they
-    // are, as the heap counts them then, and before it returns.
-    dstd::Result<void> ask(memory::Reservation& room, std::size_t bytes) {
-        if (memory::explicit_hard_cap() == 0) return {};
-        room = memory::detail::current_pool().try_reserve(bytes);
-        if (room) return {};
-        auto wrote = spill_all();
-        if (!wrote.has_value()) return wrote.error();
-        room = memory::detail::current_pool().try_reserve(bytes);
-        if (!room) return out_of_memory(bytes);
-        return {};
-    }
-
-    static void limit(Stage& stage) {
-        if (stage.op->spilled()) stage.until = stage.op->last_key();
+    // Room for one stage can write the state of the other.
+    void limit() {
+        for (Stage& stage : stages_)
+            if (stage.op->spilled()) stage.until = stage.op->last_key();
     }
 
     // Whether no row at `ts` or later is in a window that starts at `start`.
@@ -283,44 +253,59 @@ class GroupByDynamicCursor : public EndingCursor {
                is_final(stages_.front().until, ts);
     }
 
-    dstd::Result<void> fold(dstd::Span<const Morsel> batch,
-                            dstd::Span<const std::int64_t> row_base) {
-        // A morsel that found no room comes in parts.
-        for (const Morsel& m : batch) unfolded_ -= m.rows;
-        return target().op->sink(batch, row_base);
-    }
-
-    // Gives the windows that are final once all pairs of a slice are folded.
-    dstd::Result<void> give_final() {
-        if (unfolded_ > 0 || target_ != 0) return {};
-        if (listed_ < std::numeric_limits<std::int64_t>::min() + period_)
-            return {};
-        auto closed = target().op->take_through(listed_ - period_);
-        if (!closed) return closed.error();
-        limit(target());
-        return *closed ? emit(std::move(**closed)) : dstd::Result<void>{};
-    }
-
-    coro::CoroTask<MorselResult> next_pairs(std::int64_t max_rows) {
-        while (chunks_.empty() && !drain_) {
-            if (!morsel_) {
-                auto pulling = in_->next(max_rows);
-                auto m = co_await std::move(pulling).or_fail();
-                if (!m) {
-                    ended_ = true;
-                    in_.reset();
-                    break;
-                }
-                auto opened = open_morsel(std::move(*m));
-                if (!opened) co_return opened.error();
-            }
-            auto pairs = next_slice();
-            if (!pairs || *pairs) co_return std::move(pairs);
+    // Folds the next pairs of the morsel in hand, and gives the windows that
+    // are final then. Nothing when it has no pair left, or when a stage must be
+    // drained before its next row.
+    coro::CoroTask<dstd::Result<void>> fold_slice() {
+        for (; row_ < morsel_->rows; ++row_, taken_ = 0)
+            if (!untimed(row_) && taken_ < windows_of(times_[row_]).count)
+                break;
+        if (row_ == morsel_->rows) {
+            morsel_.reset();
+            memory_->keep(0);
+            co_return dstd::Result<void>{};
         }
-        co_return MorselResult(dstd::nullopt);
+        if (due(times_[row_])) {
+            drain_ = true;
+            co_return dstd::Result<void>{};
+        }
+        if (stages_.empty())
+            if (auto opened = open_stage(); !opened) co_return opened;
+        // For the lists, the gathered columns of both stages and what the fold
+        // of them adds to a state.
+        const Slice all = cut_slice(memory_->bound() / share::SMALL);
+        const std::uint64_t want = dstd::bits::add_sat(all.bytes, join_bytes_);
+        auto asking = ask(dstd::bits::add_sat(cut_slice(0).bytes, join_bytes_),
+                          want, "list windows");
+        auto got = co_await std::move(asking);
+        if (!got) co_return got.error();
+        // The ask can have written the stage.
+        if (due(times_[row_])) {
+            memory_->hold();
+            drain_ = true;
+            co_return dstd::Result<void>{};
+        }
+        auto listed = list(*got >= want ? all : cut_slice(*got - join_bytes_));
+        if (!listed) co_return listed;
+        for (Stage& stage : stages_)
+            if (!stage.starts.empty()) stage.op->take(gather(stage));
+        if (listed_ >= std::numeric_limits<std::int64_t>::min() + period_)
+            stages_.front().op->close_through(listed_ - period_);
+        for (std::size_t s = 0; s < stages_.size(); ++s) {
+            auto folding = memory_->run([&](bool has_waited) {
+                return stages_[s].op->advance(has_waited);
+            });
+            auto folded = co_await std::move(folding);
+            limit();
+            if (!folded) co_return folded;
+        }
+        auto closed = stages_.front().op->take_closed();
+        if (!closed) co_return dstd::Result<void>{};
+        auto emitting = emit(std::move(*closed));
+        co_return co_await std::move(emitting);
     }
 
-    dstd::Result<void> open_morsel(Morsel m) {
+    coro::CoroTask<dstd::Result<void>> open_morsel(Morsel m) {
         if (typed_.empty()) {
             for (std::size_t c = 0; c < value_idx_.size(); ++c)
                 typed_.push_back(
@@ -333,12 +318,13 @@ class GroupByDynamicCursor : public EndingCursor {
         }
         Series& tc = m.columns[static_cast<std::size_t>(time_idx_)];
         if (tc.type() != TypeId::Int64)
-            return invalid_argument<
+            co_return invalid_argument<
                 "group_by_dynamic: {} must be an Int64 column">(time_col_);
         if (tc.encoding() != Encoding::Flat) {
-            memory::Reservation room;
-            auto asked = ask(room, spill::flat_bytes(tc));
-            if (!asked) return asked;
+            const std::uint64_t bytes = spill::flat_bytes(tc);
+            auto asking = ask(bytes, bytes, "copy the times");
+            auto asked = co_await std::move(asking);
+            if (!asked) co_return asked.error();
             tc = tc.materialize();
         }
         times_ = tc.data<std::int64_t>();
@@ -360,7 +346,7 @@ class GroupByDynamicCursor : public EndingCursor {
             if (nulls_ && tc.is_null(i)) continue;
             const std::int64_t ts = times_[i];
             if (ts < last)
-                return invalid_argument<
+                co_return invalid_argument<
                     "group_by_dynamic: {} must ascend, {} follows {}">(
                     time_col_, ts, last);
             last = ts;
@@ -369,8 +355,9 @@ class GroupByDynamicCursor : public EndingCursor {
         size_values(m);
         row_ = any ? 0 : m.rows;
         taken_ = 0;
+        memory_->keep(ops::rows_bytes(m));
         morsel_ = std::move(m);
-        return {};
+        co_return dstd::Result<void>{};
     }
 
     // The bytes of the values of a row. Only a Flat column of text or nested
@@ -428,57 +415,6 @@ class GroupByDynamicCursor : public EndingCursor {
                morsel_->columns[static_cast<std::size_t>(time_idx_)].is_null(i);
     }
 
-    // The next pairs of the morsel in hand. Nullopt when it has none left, or
-    // when a stage must be drained before its next row.
-    MorselResult next_slice() {
-        if (auto waiting = take_pairs()) return waiting;
-        for (; row_ < morsel_->rows; ++row_, taken_ = 0)
-            if (!untimed(row_) && taken_ < windows_of(times_[row_]).count)
-                break;
-        if (row_ == morsel_->rows) {
-            morsel_.reset();
-            return MorselResult(dstd::nullopt);
-        }
-        if (due(times_[row_])) {
-            drain_ = true;
-            return MorselResult(dstd::nullopt);
-        }
-        if (stages_.empty())
-            if (auto opened = open_stage(); !opened) return opened.error();
-        // For the lists, the gathered columns of both stages and what the fold
-        // of them adds to a state.
-        memory::Reservation room;
-        auto slice = admit_slice(room);
-        if (!slice) return slice.error();
-        if (auto listed = list(*slice); !listed) return listed.error();
-        for (Stage& stage : stages_) {
-            if (!stage.starts.empty()) gather(stage);
-            stage.starts = {};
-            stage.rows = {};
-        }
-        return take_pairs();
-    }
-
-    // The next slice, with its room under a hard cap asked before it is made:
-    // a slice that is refused is cut in halves, then the stages go to disk.
-    dstd::Result<Slice> admit_slice(memory::Reservation& room) {
-        std::uint64_t most = slice_bytes_;
-        while (true) {
-            const Slice slice = cut_slice(most);
-            if (memory::explicit_hard_cap() == 0) return slice;
-            const std::size_t need =
-                dstd::bits::add_sat(slice.bytes, join_bytes_);
-            if (slice.pairs > 1) {
-                room = memory::detail::current_pool().try_reserve(need);
-                if (room) return slice;
-                most = slice.bytes / 2;
-                continue;
-            }
-            if (auto asked = ask(room, need); !asked) return asked.error();
-            return slice;
-        }
-    }
-
     // As many pairs from the current place as `most` bytes take, one at least.
     Slice cut_slice(std::uint64_t most) const {
         using dstd::bits::add_sat;
@@ -507,6 +443,11 @@ class GroupByDynamicCursor : public EndingCursor {
         std::uint64_t newest = newest_;
         bool made = made_;
         Windows w = windows_of(times_[row_]);
+        const auto pair_of = [&](std::int64_t row) {
+            return add_sat<std::uint64_t>(
+                PAIR_BYTES, mul_sat(values_bytes(row, 1), VALUE_COPIES));
+        };
+        std::uint64_t pair_bytes = pair_of(row_);
         for (; out.row < morsel_->rows; ++out.row, out.taken = 0) {
             if (untimed(out.row)) continue;
             set_windows(w, times_[out.row]);
@@ -517,8 +458,13 @@ class GroupByDynamicCursor : public EndingCursor {
                                             ? std::min(left, w.last() - newest)
                                             : 0;
             const std::uint64_t held = left - fresh;
-            const std::uint64_t pair_bytes = add_sat(
-                PAIR_BYTES, mul_sat(values_bytes(out.row, 1), VALUE_COPIES));
+            if (!varied_.empty()) pair_bytes = pair_of(out.row);
+            if (left == 1 && fresh == 0 && out.pairs < MAX_SLICE_PAIRS &&
+                add_sat<std::uint64_t>(out.bytes, pair_bytes) <= most) {
+                ++out.pairs;
+                out.bytes += pair_bytes;
+                continue;
+            }
             const std::uint64_t open_bytes =
                 add_sat<std::uint64_t>(pair_bytes, window_bytes_);
             const std::uint64_t room =
@@ -619,9 +565,11 @@ class GroupByDynamicCursor : public EndingCursor {
 
     // The listed pairs of a stage as a morsel: the values of each row, then its
     // window start.
-    void gather(Stage& stage) {
-        Morsel& out = stage.pairs.emplace();
+    Morsel gather(Stage& stage) {
+        Morsel out;
         out.rows = static_cast<std::int64_t>(stage.starts.size());
+        out.set_row_id(rows_seen_);
+        rows_seen_ += out.rows;
         out.columns.reserve(value_idx_.size() + 1);
         const dstd::Span<const std::int64_t> rows(stage.rows.data(),
                                                   stage.rows.size());
@@ -640,34 +588,14 @@ class GroupByDynamicCursor : public EndingCursor {
         const std::int64_t* starts = stage.starts.data();
         out.columns.push_back(Series::from_borrowed(
             TypeId::Int64, starts, out.rows, std::move(stage.starts)));
-    }
-
-    // Gathered pairs for the next fold, those of the first stage before those
-    // of the second.
-    dstd::Optional<Morsel> take_pairs() {
-        for (std::size_t s = 0; s < stages_.size(); ++s) {
-            if (!stages_[s].pairs) continue;
-            dstd::Optional<Morsel> out = std::move(stages_[s].pairs);
-            stages_[s].pairs.reset();
-            out->set_row_id(rows_seen_);
-            rows_seen_ += out->rows;
-            target_ = s;
-            unfolded_ = out->rows;
-            return out;
-        }
-        return dstd::nullopt;
+        stage.starts = {};
+        stage.rows = {};
+        return out;
     }
 
     // The most windows a row is in.
     std::uint64_t windows_per_row() const {
         return static_cast<std::uint64_t>((period_ - 1) / every_) + 1;
-    }
-
-    static dstd::Unexpected<dstd::Error> out_of_memory(std::size_t bytes) {
-        return dstd::Unexpected(
-            dstd::Error::from_format<"group_by_dynamic: no memory for {} "
-                                     "bytes of windows">(
-                dstd::Condition::OutOfMemory, bytes));
     }
 
     dstd::UniquePtr<Cursor> in_;
@@ -685,7 +613,6 @@ class GroupByDynamicCursor : public EndingCursor {
     bool origin_min_;
     std::uint64_t budget_;
     memory::Pool& run_ = memory::detail::current_pool();
-    std::uint64_t slice_bytes_;
 
     // The morsel in hand, with the place of the next pair: a row and the
     // windows of it that are listed.
@@ -701,10 +628,10 @@ class GroupByDynamicCursor : public EndingCursor {
     std::size_t join_bytes_ = 0;
     dstd::Vector<int> varied_;
 
+    // Of all stages.
+    dstd::SharedPtr<ops::GroupMemory> memory_;
     // At most two: the windows of a third start when the first is final.
     dstd::Vector<Stage> stages_;
-    std::size_t target_ = 0;
-    std::int64_t unfolded_ = 0;
     ResultChunks chunks_;
 
     bool seen_ = false;

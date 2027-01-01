@@ -229,6 +229,11 @@ It has a two-call size query, where a NULL ``out``, or a ``cap`` that is too sma
 A UDAF with neither a POD state nor the serialize pair
 fails the load.
 
+Under a hard memory limit, the host asks for room for the reported ``*size`` before the second call.
+When there is no room, the query ends with an error.
+The C++ adapter builds the whole string in both calls, before the host knows its size.
+So keep a serialized state no larger than the state itself: a small state that writes a much larger string can end the process at the limit.
+
 ``DFTU_AGG_PARALLEL_SAFE`` lets the host feed several state sets on different threads and merge them with ``combine``.
 One set is never used by two threads at once.
 

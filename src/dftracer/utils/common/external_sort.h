@@ -74,6 +74,11 @@ class ExternalSorter {
 
     std::size_t runs() const noexcept { return runs_.size(); }
 
+    /// The bytes that the records in memory take until the merge begins.
+    std::size_t held_bytes() const noexcept {
+        return buf_.capacity() * sizeof(Rec);
+    }
+
     /// Whether the merge of the records added so far stays within
     /// `budget_bytes`: false once 64 records of each run pass it.
     bool merge_fits() const noexcept {

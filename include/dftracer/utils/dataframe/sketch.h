@@ -27,6 +27,7 @@
 
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/variant.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -70,8 +71,17 @@ class BasicDDSketch {
         dstd::Variant<Small, Dense> data{Small{}};
         int offset = 0;
 
-        int width() const;
-        std::size_t capacity() const noexcept;
+        int width() const {
+            if (const auto* small = dstd::get_if<Small>(&data))
+                return small->used
+                           ? small->bins[small->used - 1].key - offset + 1
+                           : 0;
+            return static_cast<int>(dstd::get_if<Dense>(&data)->size());
+        }
+        std::size_t capacity() const noexcept {
+            const auto* counts = dstd::get_if<Dense>(&data);
+            return counts ? counts->capacity() : 0;
+        }
         Dense& extend(int lo, int hi, int reserve = 0);
         template <class Visit>
         void visit(bool reverse, Visit fn) const;
@@ -118,6 +128,8 @@ class BasicDDSketch {
     /// Occupied buckets in ascending value order (empty buckets omitted), for a
     /// raw histogram. Bounds are the sketch's relative-error bucket bounds.
     dstd::Vector<HistogramBin> bins() const;
+    /// How many buckets @ref bins gives.
+    std::size_t occupied_bins() const noexcept;
 
     double log_gamma() const { return log_gamma_; }
     std::uint64_t count() const { return count_; }
@@ -130,7 +142,13 @@ class BasicDDSketch {
         return count_ && min_ > max_ ? std::numeric_limits<double>::quiet_NaN()
                                      : max_;
     }
-    std::size_t memory_usage() const;
+    std::size_t memory_usage() const {
+        return sizeof(BasicDDSketch) + store_bins() * sizeof(std::uint32_t) +
+               (extra_ ? sizeof(Extra) : 0);
+    }
+    /// The smallest and the largest bucket key of the magnitudes of both signs.
+    /// Without a key the first is the larger one.
+    dstd::Pair<int, int> key_range() const noexcept;
     /// Allocated bins across both signs.
     std::size_t store_bins() const noexcept {
         return positive_.capacity() +

@@ -338,6 +338,34 @@ Four things differ from a native build:
   Use ``stream()`` or a row limit for a large result.
 - Vectorscan, plugins, tools, forks and sockets are not there.
 
+CI jobs on your own machine
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The CI jobs of a commit also run on your own Linux host, in LXD machines.
+The tests get the 4 processors and 16 GB of a GitHub machine, and a build may take more:
+
+.. code-block:: bash
+
+   export DFTRACER_UTILS_CI_HOME=/data/dftu-ci       # a new folder for the caches and logs
+   mkdir -p "$DFTRACER_UTILS_CI_HOME"
+   scripts/ci/local/run.sh setup                     # once, about 10 minutes
+   scripts/ci/local/run.sh short                     # the jobs that the change needs most
+   scripts/ci/local/run.sh tsan-1 --commit HEAD~2    # one job on another commit
+   scripts/ci/local/run.sh repeat coro/test_monitor  # one test 50 times on busy processors
+   scripts/ci/local/run.sh shell ubuntu-22.04        # look around in a new machine
+
+From a Mac, set ``DFTRACER_UTILS_CI_HOST=<ssh host>:<that folder there>`` in place of the folder.
+Each job takes up to 50 GB of disk while it runs, and a job waits until the host has room for it.
+The compiler cache keeps up to 30 GB.
+A run takes the commit and leaves out the changes of the work tree.
+``full`` leaves out the two coverage jobs, which run by name.
+Nothing here covers macOS, ARM, the wheels, the package, Valgrind or the lint, naming, plugin ABI and web checks.
+The machines save no core dumps, so use ``shell`` and ``gdb`` to look at a crash.
+
+Ctrl-C stops a run and deletes its machines.
+After a lost connection the run goes on, and its logs stay in ``runs/`` for 7 days.
+All jobs write to one cache folder, so run only commits that you trust.
+
 Valgrind and gcc 12
 ~~~~~~~~~~~~~~~~~~~
 

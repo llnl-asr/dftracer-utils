@@ -26,6 +26,9 @@ sphinx-build -j auto docs/source docs/build/html
 scripts/check_op_parity_doxygen.py docs/doxygen/xml build/build-tests/lib/libdftracer_utils_dataframe.dylib
 # Git hooks: the source of truth for pre-commit, commit-msg and pre-push checks
 scripts/git-hooks.sh install
+# The CI jobs of a commit in Linux machines like GitHub's, on this host or over ssh; `scripts/ci/local/run.sh --help`
+make ci-short          # what the change needs most
+make ci-full           # every Linux x86 test job; it prints what it leaves out
 # One CI job in a container: test test-py lint typecheck format valgrind-cpp valgrind-mpi valgrind-py all
 scripts/ci/run_ci_local.sh <job>
 ```

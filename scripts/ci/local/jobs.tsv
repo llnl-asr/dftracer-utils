@@ -1,0 +1,22 @@
+# name	system	python	disk GB	groups	steps	command, with {} for the step
+# Groups: full, and for `short`: always, python, risky, timing, wasm.
+cpp-gcc12	ubuntu-22.04	3.12	36	full	install,build,run	scripts/ci/jobs/test.sh {} cpp
+cpp-clang-mpi	ubuntu-24.04	3.12	20	full,always	install,build,run	scripts/ci/jobs/test.sh {} cpp clang-mpi
+python-gcc12	ubuntu-22.04	3.12	14	full	install,build,run	scripts/ci/jobs/test.sh {} python
+python-mixed	ubuntu-24.04	3.12	14	full	install,build,run	scripts/ci/jobs/test.sh {} python mixed
+python-310	ubuntu-22.04	3.10	14	full,python	install,build,run	scripts/ci/jobs/test.sh {} python
+single-library	ubuntu-22.04	3.12	36	full,always	install,run	scripts/ci/jobs/single_library.sh {}
+asan-1	ubuntu-24.04	3.12	40	full	install,build,run	scripts/ci/jobs/sanitizer.sh {} asan-ubsan all 1 3
+asan-2	ubuntu-24.04	3.12	40	full	install,build,run	scripts/ci/jobs/sanitizer.sh {} asan-ubsan all 2 3
+asan-3	ubuntu-24.04	3.12	40	full	install,build,run	scripts/ci/jobs/sanitizer.sh {} asan-ubsan all 3 3
+asan-risky-1	ubuntu-24.04	3.12	20	risky	install,build,run	scripts/ci/jobs/sanitizer.sh {} asan-ubsan risky 1 2
+asan-risky-2	ubuntu-24.04	3.12	20	risky	install,build,run	scripts/ci/jobs/sanitizer.sh {} asan-ubsan risky 2 2
+tsan-1	ubuntu-24.04	3.12	20	full,risky	install,build,run	scripts/ci/jobs/sanitizer.sh {} tsan risky 1 4
+tsan-2	ubuntu-24.04	3.12	20	full,risky	install,build,run	scripts/ci/jobs/sanitizer.sh {} tsan risky 2 4
+tsan-3	ubuntu-24.04	3.12	20	full,risky	install,build,run	scripts/ci/jobs/sanitizer.sh {} tsan risky 3 4
+tsan-4	ubuntu-24.04	3.12	20	full,risky	install,build,run	scripts/ci/jobs/sanitizer.sh {} tsan risky 4 4
+ubsan	ubuntu-24.04	3.12	20	full	install,build,run	scripts/ci/jobs/sanitizer.sh {} ubsan
+wasm	ubuntu-24.04	3.12	20	full,wasm	install,build,run	scripts/ci/jobs/wasm.sh {}
+repeat-timing	ubuntu-24.04	3.12	16	full,timing	install,build,run	scripts/ci/local/repeat.sh {} tests 50 coro/test_monitor runtime/test_executor_wakeups runtime/scheduler/test_dynamic_workers store/test_concurrent
+coverage-cpp	ubuntu-22.04	3.12	20	-	install,build,run	scripts/ci/jobs/test.sh {} cpp coverage
+coverage-python	ubuntu-22.04	3.12	20	-	install,build,run	scripts/ci/jobs/test.sh {} python coverage

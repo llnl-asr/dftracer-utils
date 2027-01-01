@@ -1311,7 +1311,7 @@ static coro::CoroTask<IndexBuildBatchResult> run_batch_write_pipeline(
     config_ptr.reset();
     dstd::Optional<AggRun> run;
     if (aggregation) {
-        auto started = start_aggregation(root, *aggregation);
+        auto started = co_await start_aggregation(root, *aggregation);
         if (!started)
             co_return failed_root(std::move(config.file_paths), root,
                                   started.error());
@@ -1320,7 +1320,7 @@ static coro::CoroTask<IndexBuildBatchResult> run_batch_write_pipeline(
     }
     auto result = co_await run_single_batch(std::move(config));
     if (run) {
-        auto finished = finish_aggregation(*run, result);
+        const auto finished = co_await finish_aggregation(*run, result);
         if (!finished) {
             dstd::Vector<dstd::Path> files;
             files.reserve(result.results.size());

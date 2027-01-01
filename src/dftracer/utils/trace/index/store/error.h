@@ -26,6 +26,9 @@ dstd::Error indexer_error(IndexerErrorKind kind, dstd::StringView message,
 /// index <file>: <why>".
 dstd::Error index_failure(dstd::PathView file, dstd::StringView why);
 
+/// As above, and an out of memory or exhausted @p cause keeps its code.
+dstd::Error index_failure(dstd::PathView file, const dstd::Error& cause);
+
 }  // namespace dftracer::utils::trace::index::store
 
 #endif  // DFTRACER_UTILS_TRACE_INDEX_STORE_ERROR_H

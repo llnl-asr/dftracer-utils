@@ -173,8 +173,8 @@ dstd::Map<dstd::String, std::uint64_t> agg_digests(
         trace::internal::determine_index_path(file, index_dir.str());
     trace::index::schemas::dft::agg::AggregationConfig agg;
     agg.time_interval_us = 100'000;
-    auto run =
-        dftu_utils_test::ok(trace::index::build::start_aggregation(path, agg));
+    auto run = dftu_utils_test::ok(
+        trace::index::build::start_aggregation(path, agg).get());
     const dstd::Path files[] = {dstd::Path(file)};
     auto result = build_batch_helpers::run_batch_build(
         workers, "agg-slot-bits", files, index_dir,
@@ -184,7 +184,8 @@ dstd::Map<dstd::String, std::uint64_t> agg_digests(
             config.agg_fold_factory = std::move(run.factory);
         });
     REQUIRE(result.indexed == 1);
-    dftu_utils_test::ok(trace::index::build::finish_aggregation(run, result));
+    dftu_utils_test::ok(
+        trace::index::build::finish_aggregation(run, result).get());
     auto digests = namespace_digests(trace::index::normalize_index_root(path),
                                      env.dir().str());
     dstd::Map<dstd::String, std::uint64_t> out;

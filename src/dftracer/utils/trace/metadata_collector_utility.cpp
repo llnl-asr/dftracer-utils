@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/coro/task.h>
-#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -42,15 +42,15 @@ MetadataCollectorUtility::operator()(
 
     const dstd::StringView file_path = input.file_path.str();
     if (file_path.size() <= 3 || !file_path.ends_with(".gz")) {
-        dstd::String message = dstd::fmt<
+        meta.error = dstd::Error::from_format<
             "Not a gzip trace: {} (dftracer traces must be gzip-compressed)">(
-            file_path);
+            common::ErrorCode::InvalidArgument, file_path);
         using trace::index::gzip::CheckpointIndexer;
         using trace::index::gzip::CheckpointIndexerFactory;
         const auto format =
             CheckpointIndexerFactory::detect_format(input.file_path);
         if (!format) {
-            message = dstd::String(format.error().message());
+            meta.error = format.error();
         } else if (*format != common::ArchiveFormat::Gzip) {
             // One text for a file that the index build refuses.
             const CheckpointIndexer::VisitorList no_visitors;
@@ -58,11 +58,10 @@ MetadataCollectorUtility::operator()(
                 input.file_path, CheckpointIndexer::DEFAULT_CHECKPOINT_SIZE,
                 no_visitors);
             const auto checked = co_await std::move(checking);
-            if (!checked) message = dstd::String(checked.error().message());
+            if (!checked) meta.error = checked.error();
         }
         DFTRACER_UTILS_LOG_ERROR("Failed to collect metadata for {}: {}",
-                                 file_path, message);
-        meta.error_message = message;
+                                 file_path, meta.error->message());
         co_return meta;
     }
 
@@ -328,7 +327,7 @@ MetadataCollectorUtility::process_compressed(
 
     auto read = co_await read_metadata(input, meta);
     if (!read) {
-        meta.error_message = read.error().c_str();
+        meta.error = read.error();
         meta.success = false;
     }
     co_return meta;

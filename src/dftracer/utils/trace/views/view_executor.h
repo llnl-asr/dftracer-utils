@@ -254,6 +254,8 @@ struct BranchHooks {
     dstd::Function<BranchConsumer()> make_consumer;
     dstd::Function<BranchUnitConsumer()> make_unit_consumer;
     dstd::Function<dstd::Result<void>()> finalize;
+    /// Set in place of finalize when that step has to wait.
+    dstd::Function<coro::CoroTask<dstd::Result<void>>()> finalize_task;
     dstd::Optional<AggBranch> agg;
     bool wants_metadata = false;  // the consumer reads metadata records as rows
 };

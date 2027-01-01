@@ -1096,7 +1096,7 @@ coro::CoroTask<dstd::Result<void>> TraceIndex::initialize() {
                                     info->line_count = metadata.line_count;
                                     info->size_mb = metadata.size_mb;
                                 } else if (info->error.empty()) {
-                                    info->error = metadata.error_message;
+                                    info->error = metadata.error->message();
                                 }
                                 if (!info->error.empty())
                                     DFTRACER_UTILS_LOG_WARN(

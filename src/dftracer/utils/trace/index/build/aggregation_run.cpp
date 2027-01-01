@@ -22,20 +22,23 @@ AggRun::AggRun(dstd::Path path,
                IndexBuildBatchConfig::AggFoldFactory agg_factory)
     : index_path(std::move(path)), factory(std::move(agg_factory)) {}
 
-dstd::Result<AggRun> start_aggregation(
+coro::CoroTask<dstd::Result<AggRun>> start_aggregation(
     dstd::PathView index_path,
     const trace::index::schemas::dft::agg::AggregationConfig& config) {
     auto target = trace::index::Index::open(
         trace::index::normalize_index_root(index_path));
-    if (!target) return target.error();
+    if (!target) co_return target.error();
     auto snapshot = target->snapshot();
-    if (!snapshot) return snapshot.error();
+    if (!snapshot) co_return snapshot.error();
     auto serving = trace::index::schemas::dft::agg::tier::serving_config(
         *snapshot, config);
-    if (!serving) return serving.error();
-    auto written = trace::index::schemas::dft::agg::tier::write_config(
-        *target, trace::index::schemas::dft::agg::tier::make_config(*serving));
-    if (!written) return written.error();
+    if (!serving) co_return serving.error();
+    const auto stored =
+        trace::index::schemas::dft::agg::tier::make_config(*serving);
+    const auto written =
+        co_await trace::index::schemas::dft::agg::tier::write_config(*target,
+                                                                     stored);
+    if (!written) co_return written.error();
     auto cfg =
         dstd::make_shared<trace::index::schemas::dft::agg::AggregationConfig>(
             std::move(*serving));
@@ -44,42 +47,42 @@ dstd::Result<AggRun> start_aggregation(
             trace::index::schemas::dft::agg::AggregationFold>(build_intern,
                                                               *cfg);
     };
-    return AggRun(dstd::Path(index_path), std::move(factory));
+    co_return AggRun(dstd::Path(index_path), std::move(factory));
 }
 
-dstd::Result<void> finish_aggregation(AggRun& run,
-                                      IndexBuildBatchResult& batch) {
+coro::CoroTask<dstd::Result<void>> finish_aggregation(
+    const AggRun& run, const IndexBuildBatchResult& batch) {
     auto target = trace::index::Index::open(
         trace::index::normalize_index_root(run.index_path));
-    if (!target) return target.error();
-    return trace::index::schemas::dft::agg::merge_aggregation_folds(
+    if (!target) co_return target.error();
+    co_return co_await trace::index::schemas::dft::agg::merge_aggregation_folds(
         batch.agg_outputs, *target);
 }
 
-dstd::Result<void> clear_aggregation(dstd::PathView index_path) {
+coro::CoroTask<dstd::Result<void>> clear_aggregation(
+    dstd::PathView index_path) {
     DFTRACER_UTILS_LOG_INFO("Clearing the aggregation tier of {}",
                             index_path.str());
     auto target = trace::index::Index::open(
         trace::index::normalize_index_root(index_path));
-    if (!target) return target.error();
-    return trace::index::schemas::dft::agg::tier::clear(*target);
+    if (!target) co_return target.error();
+    co_return co_await trace::index::schemas::dft::agg::tier::clear(*target);
 }
 
-dstd::Result<void> clear_aggregation_files(dstd::PathView index_path,
-                                           dstd::Span<const dstd::Path> files) {
+coro::CoroTask<dstd::Result<void>> clear_aggregation_files(
+    dstd::PathView index_path, dstd::Span<const dstd::Path> files) {
     DFTRACER_UTILS_LOG_INFO("Clearing the aggregation rows of {} files in {}",
                             files.size(), index_path.str());
     auto target = trace::index::Index::open(
         trace::index::normalize_index_root(index_path));
-    if (!target) return target.error();
+    if (!target) co_return target.error();
     dstd::Vector<dstd::String> logical;
     logical.reserve(files.size());
     for (const dstd::Path& file : files)
         logical.push_back(fileio::get_logical_path(file));
     dstd::Vector<dstd::StringView> views(logical.begin(), logical.end());
-    return trace::index::schemas::dft::agg::tier::clear_files(
-        *target,
-        dstd::Span<const dstd::StringView>(views.data(), views.size()));
+    co_return co_await trace::index::schemas::dft::agg::tier::clear_files(
+        *target, views);
 }
 
 }  // namespace dftracer::utils::trace::index::build

@@ -1799,7 +1799,7 @@ bool is_refused(const dstd::Error& error) {
 
 dstd::Error read_error_of(dstd::PathView gz_path, const dstd::Error& error) {
     if (!is_refused(error)) return error;
-    return trace::index::store::index_failure(gz_path, error.message());
+    return trace::index::store::index_failure(gz_path, error);
 }
 
 static void persist_metadata(trace::index::FileBuild& build,

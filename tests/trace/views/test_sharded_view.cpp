@@ -1557,8 +1557,10 @@ TEST_SUITE("ShardedView") {
         }
         if (clears) {
             using namespace trace::index::schemas::dft::agg;
-            dftu_utils_test::ok(tier::clear(
-                dftu_utils_test::ok(trace::index::Index::open(shard))));
+            dftu_utils_test::ok(
+                tier::clear(
+                    dftu_utils_test::ok(trace::index::Index::open(shard)))
+                    .get());
             dftu_utils_test::ok(trace::index::close_root(shard).get());
         }
         const auto added = dftu_utils_test::ok(dstd::fs::read_file(tail));
@@ -1607,9 +1609,11 @@ TEST_SUITE("ShardedView") {
         const dstd::Path shard = trace::index::shard_root(root, 0);
         const auto put_meta = [](dstd::PathView at, std::uint64_t interval_us) {
             auto index = dftu_utils_test::ok(trace::index::Index::open(at));
-            dftu_utils_test::ok(tier::write_config(
-                index, tier::make_config(windows_of(interval_us))));
-            dftu_utils_test::ok(tier::write_time_bounds(index, {7, 900}));
+            dftu_utils_test::ok(
+                tier::write_config(index,
+                                   tier::make_config(windows_of(interval_us)))
+                    .get());
+            dftu_utils_test::ok(tier::write_time_bounds(index, {7, 900}).get());
         };
         put_meta(shard, 1000000);
         dftu_utils_test::ok(trace::index::close_root(shard).get());
@@ -1625,8 +1629,10 @@ TEST_SUITE("ShardedView") {
         }
         SUBCASE("a config that the shard cleared") {
             build_shard_index(a, windows_of(5000000), root);
-            dftu_utils_test::ok(tier::clear(
-                dftu_utils_test::ok(trace::index::Index::open(shard))));
+            dftu_utils_test::ok(
+                tier::clear(
+                    dftu_utils_test::ok(trace::index::Index::open(shard)))
+                    .get());
             dftu_utils_test::ok(trace::index::close_root(shard).get());
         }
         SUBCASE("the same config") {
@@ -1672,14 +1678,18 @@ TEST_SUITE("ShardedView") {
         const dstd::Path b = make_x_trace(env, "rb", 30, 20);
         const auto put_config = [&](std::uint64_t interval_us) {
             auto index = dftu_utils_test::ok(trace::index::Index::open(shard));
-            dftu_utils_test::ok(tier::write_config(
-                index, tier::make_config(windows_of(interval_us))));
+            dftu_utils_test::ok(
+                tier::write_config(index,
+                                   tier::make_config(windows_of(interval_us)))
+                    .get());
         };
         bool is_same = false;
         SUBCASE("that the shard dropped") {
             build_shard_index(b, windows_of(1000000), shard);
-            dftu_utils_test::ok(tier::clear(
-                dftu_utils_test::ok(trace::index::Index::open(shard))));
+            dftu_utils_test::ok(
+                tier::clear(
+                    dftu_utils_test::ok(trace::index::Index::open(shard)))
+                    .get());
             put_config(5000000);
         }
         SUBCASE("that the shard never wrote") {
@@ -1697,8 +1707,10 @@ TEST_SUITE("ShardedView") {
         SUBCASE("but keeps those of the same config") {
             is_same = true;
             build_shard_index(b, windows_of(1000000), shard);
-            dftu_utils_test::ok(tier::clear(
-                dftu_utils_test::ok(trace::index::Index::open(shard))));
+            dftu_utils_test::ok(
+                tier::clear(
+                    dftu_utils_test::ok(trace::index::Index::open(shard)))
+                    .get());
             put_config(1000000);
         }
         dftu_utils_test::ok(trace::index::close_root(shard).get());
@@ -1750,7 +1762,8 @@ TEST_SUITE("ShardedView") {
         auto writer = dftu_utils_test::ok(trace::index::Index::open(shard));
         using namespace trace::index::schemas::dft::agg;
         dftu_utils_test::ok(
-            tier::write_config(writer, tier::make_config(windows_of(1000000))));
+            tier::write_config(writer, tier::make_config(windows_of(1000000)))
+                .get());
         const auto held = data_files_below(shard);
         REQUIRE_FALSE(held.empty());
         const dstd::Path named[] = {shard};
@@ -2355,6 +2368,7 @@ TEST_SUITE("ShardedView") {
                     const auto at = static_cast<std::uint64_t>(++shared.writes);
                     trace::index::schemas::dft::agg::tier::write_time_bounds(
                         *index, {0, at})
+                        .get()
                         .discard();
                 }).join();
                 shared.busy = false;

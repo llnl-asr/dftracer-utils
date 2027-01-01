@@ -2495,6 +2495,39 @@ void add_selection_fold_branch(ViewSessionState& state,
         add_fold_branch(state, std::move(make_consumer), std::move(finalize));
 }
 
+namespace {
+
+// Builds the rollup of `plan` through the engine and stores it. A rollup that
+// cannot be built or stored is skipped: the next read builds it again.
+coro::CoroTask<dstd::Result<void>> store_rollup(
+    dstd::SharedPtr<const ViewPlan> plan) {
+    const dstd::Path rdir =
+        dftracer::utils::trace::index::cache::rollup_cache_path(*plan);
+    if (rdir.empty()) co_return dstd::Result<void>{};
+    auto building = build_engine_agg_state(*plan);
+    const auto built = co_await std::move(building);
+    if (!built || !*built ||
+        dftracer::utils::trace::index::cache::has_unsettled_file(*plan))
+        co_return dstd::Result<void>{};
+    auto db = dftracer::utils::trace::index::cache::open_rollup_db(
+        rdir,
+        dftracer::utils::trace::index::cache::CacheStore::Mode::ReadWrite);
+    if (db) {
+        const auto persisted =
+            dftracer::utils::trace::index::cache::persist_rollup(
+                *db,
+                dftracer::utils::trace::index::cache::plan_signature(*plan),
+                dftracer::utils::trace::index::cache::rest_signature(*plan),
+                plan->time_bucket_us, plan->group_by, **built);
+        if (!persisted)
+            DFTRACER_UTILS_LOG_WARN("fused rollup materialize skipped: {}",
+                                    persisted.error().message());
+    }
+    co_return dstd::Result<void>{};
+}
+
+}  // namespace
+
 void add_materialize_branch(ViewSessionState& state,
                             dstd::Vector<GroupKey> group_by,
                             dstd::Vector<AggSpec> agg) {
@@ -2516,38 +2549,7 @@ void add_materialize_branch(ViewSessionState& state,
         add_pre_scan(state, [plan](const ScanPlan&) {
             return set_bucket_origin(*plan);
         });
-    h.finalize = [plan]() -> dstd::Result<void> {
-        const dstd::Path rdir =
-            dftracer::utils::trace::index::cache::rollup_cache_path(*plan);
-        if (rdir.empty()) return {};
-        dataframe::AggStatePtr state_out;
-        const auto ran = dftracer::utils::default_runtime().block_on(
-            coro::named("session_materialize",
-                        [&]() -> coro::CoroTask<dstd::Result<void>> {
-                            auto built = co_await build_engine_agg_state(*plan);
-                            if (!built) co_return built.error();
-                            state_out = std::move(*built);
-                            co_return dstd::Result<void>{};
-                        }()));
-        if (!ran || !state_out ||
-            dftracer::utils::trace::index::cache::has_unsettled_file(*plan))
-            return {};
-        auto db = dftracer::utils::trace::index::cache::open_rollup_db(
-            rdir,
-            dftracer::utils::trace::index::cache::CacheStore::Mode::ReadWrite);
-        if (db) {
-            const auto persisted =
-                dftracer::utils::trace::index::cache::persist_rollup(
-                    *db,
-                    dftracer::utils::trace::index::cache::plan_signature(*plan),
-                    dftracer::utils::trace::index::cache::rest_signature(*plan),
-                    plan->time_bucket_us, plan->group_by, *state_out);
-            if (!persisted)
-                DFTRACER_UTILS_LOG_WARN("fused rollup materialize skipped: {}",
-                                        persisted.error().message());
-        }
-        return {};
-    };
+    h.finalize_task = [plan] { return store_rollup(plan); };
     add_branch(state, std::move(h));
 }
 
@@ -2653,8 +2655,13 @@ class BranchDriverFold : public UnitlessFold {
 
     coro::CoroTask<dstd::Result<bool>> finalize(const CoverageSet&) override {
         for (const auto* br : *branches_) {
-            if (!br->finalize) continue;
-            auto finished = br->finalize();
+            dstd::Result<void> finished;
+            if (br->finalize) {
+                finished = br->finalize();
+            } else if (br->finalize_task) {
+                auto finishing = br->finalize_task();
+                finished = co_await std::move(finishing);
+            }
             if (!finished && !failure_) failure_ = finished.error();
         }
         co_return false;

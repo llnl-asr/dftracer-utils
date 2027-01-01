@@ -127,8 +127,8 @@ int Thread::create(void (*run)(void*), void* arg,
             return rc;
         }
     }
-    void* raw =
-        memory::detail::try_allocate(sizeof(Trampoline), alignof(Trampoline));
+    void* raw = memory::detail::try_allocate_kept(sizeof(Trampoline),
+                                                  alignof(Trampoline));
     if (raw == nullptr) {
         (void)pthread_attr_destroy(&attr);
         return ENOMEM;

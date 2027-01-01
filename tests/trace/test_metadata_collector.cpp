@@ -119,7 +119,7 @@ TEST_SUITE("MetadataCollector") {
             CHECK(output.uncompressed_size > 0);
             CHECK(output.compressed_size < output.uncompressed_size);
             CHECK(output.line_count == 100);
-            CHECK(output.error_message.empty());
+            CHECK_FALSE(output.error);
         }
 
         // Clean up
@@ -195,7 +195,7 @@ TEST_SUITE("MetadataCollector") {
                   output.uncompressed_size);  // Should be compressed
             CHECK(output.line_count == 50);
             CHECK(output.checkpoint_size > 0);
-            CHECK(output.error_message.empty());
+            CHECK_FALSE(output.error);
 
             // Verify index file was created
             CHECK(dstd::fs::exists(index_path).value());

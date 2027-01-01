@@ -167,7 +167,8 @@ void unreadable_config_clears_nothing(const Record& record) {
         run(trace::index::put_agg_meta(index, "config", record));
     } else {
         dftu_utils_test::ok(
-            trace::index::schemas::dft::agg::tier::write_config(index, record));
+            trace::index::schemas::dft::agg::tier::write_config(index, record)
+                .get());
     }
 
     auto right_ready = [&] {
@@ -298,7 +299,8 @@ void write_earlier_tier(dstd::PathView root, dstd::PathView gz) {
         trace::index::schemas::dft::agg::standard_aggregation_config());
     config.params_hash = EARLIER_STANDARD_HASH;
     dftu_utils_test::ok(
-        trace::index::schemas::dft::agg::tier::write_config(index, config));
+        trace::index::schemas::dft::agg::tier::write_config(index, config)
+            .get());
 }
 
 }  // namespace
@@ -460,7 +462,8 @@ TEST_SUITE("ViewAggConfigRebuild") {
             stored.compute_percentiles = !stored.compute_percentiles;
             dftu_utils_test::ok(
                 trace::index::schemas::dft::agg::tier::write_config(index,
-                                                                    stored));
+                                                                    stored)
+                    .get());
         }
         const auto refused = records();
         REQUIRE(!refused.has_value());
@@ -483,13 +486,16 @@ TEST_SUITE("ViewAggConfigRebuild") {
             const auto written =
                 trace::index::schemas::dft::agg::tier::write_config(
                     index,
-                    trace::index::schemas::dft::agg::tier::make_config(c));
+                    trace::index::schemas::dft::agg::tier::make_config(c))
+                    .get();
             CHECK(!written.has_value());
         }
         auto c = trace::index::schemas::dft::agg::standard_aggregation_config();
         c.extra_group_keys = {"epoch", "step"};
-        dftu_utils_test::ok(trace::index::schemas::dft::agg::tier::write_config(
-            index, trace::index::schemas::dft::agg::tier::make_config(c)));
+        dftu_utils_test::ok(
+            trace::index::schemas::dft::agg::tier::write_config(
+                index, trace::index::schemas::dft::agg::tier::make_config(c))
+                .get());
         const auto read = dftu_utils_test::ok(
             trace::index::schemas::dft::agg::tier::read_config(
                 dftu_utils_test::ok(index.snapshot())));

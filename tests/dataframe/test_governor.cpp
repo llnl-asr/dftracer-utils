@@ -565,6 +565,21 @@ TEST_CASE("a request posted to a join's build side turns it to grace") {
     CHECK(rows_of(r.asked, true) == rows_of(r.plain, true));
 }
 
+TEST_CASE("a request makes a cross join write its right rows") {
+    Budget budget(BUDGET);
+    const DataFrame left = Hooked(1, 3, nullptr).whole();
+    const Asked r = run_asked(
+        [&](LazyFrame right) {
+            return left.lazy().join(right, {}, JoinHow::Cross);
+        },
+        "root/query/plan");
+    CHECK(r.before > 0);
+    CHECK(r.status == memory::Status::Pending);
+    CHECK(r.after < r.before / 4);
+    CHECK(r.plain.num_rows() == 3 * MORSELS * ROWS);
+    CHECK(rows_of(r.asked, true) == rows_of(r.plain, true));
+}
+
 namespace {
 // Over the budget of these tests, so a join splits it on disk before its left
 // rows come.

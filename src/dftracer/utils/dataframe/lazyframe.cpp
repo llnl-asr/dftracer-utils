@@ -3031,7 +3031,7 @@ class JoinCursor : public EndingCursor, private Offer {
             auto spilled = next_spilled(max_rows);
             co_return co_await std::move(spilled);
         }
-        if (cross_) {
+        if (cross_right_) {
             auto crossing = next_cross(max_rows);
             co_return co_await std::move(crossing);
         }
@@ -3146,18 +3146,28 @@ class JoinCursor : public EndingCursor, private Offer {
         Holder::Room all = grace_ ? grace_->held() : Holder::Room{};
         all.resident += right_bytes_ + left_bytes_;
         if (is_right_on_offer_) all.spillable += right_bytes_;
+        if (cross_right_) {
+            all.resident += cross_right_->resident_bytes();
+            all.spillable += cross_right_->spillable_bytes();
+        }
         all.work += work_;
         return all;
     }
     bool is_settled() const noexcept override {
-        return !is_right_on_offer_ && (!grace_ || grace_->is_settled());
+        return !is_right_on_offer_ && (!grace_ || grace_->is_settled()) &&
+               (!cross_right_ || cross_right_->spilled() || right_reader_);
     }
     std::uint64_t next_spill() const noexcept override {
         if (is_right_on_offer_) return right_bytes_;
+        if (cross_right_) return cross_right_->spillable_bytes();
         return grace_ ? grace_->next_spill() : 0;
     }
     // The split of the right rows waits for room, so it is left to build().
     dstd::Result<void> spill() override {
+        if (cross_right_) {
+            const auto wrote = cross_right_->spill();
+            return wrote ? dstd::Result<void>{} : wrote.error();
+        }
         if (!is_right_on_offer_) return grace_->spill();
         is_right_on_offer_ = false;
         return {};
@@ -3574,118 +3584,153 @@ class JoinCursor : public EndingCursor, private Offer {
         return total;
     }
 
-    // Keeps the rows of `f` in the spool of the right side.
-    dstd::Result<void> spool_right(const DataFrame& f) {
-        MorselResult rows = morsel_of("join", f);
-        if (!rows) return rows.error();
-        return cross_right_->add(std::move((*rows)->columns), f.num_rows());
-    }
-
-    // A cross join under a budget holds the right side in memory while it fits
-    // a quarter of the budget. A larger one is spooled, and the left comes in
-    // blocks of an eighth of the budget: each block meets the right side one
-    // chunk at a time, in slices of the block that make an output share. The
-    // spool is read once per block, so the rows of a block come out by right
-    // chunk, not by left row. A block is one left row, which keeps the order of
-    // the join in memory, when a later op takes rows by their place, or the
-    // right side can carry undeclared columns, whose place in the output
-    // follows the row that first holds them.
+    // With a budget the right rows go to a spool, and the join is done in
+    // memory when that holds them all. Else each block of left rows meets the
+    // spool once, a chunk at a time, so its rows come out by chunk and not by
+    // left row.
     coro::CoroTask<dstd::Result<void>> build_cross(std::int64_t max_rows) {
-        const std::uint64_t chunk_bytes =
-            std::max<std::uint64_t>(budget_ / share::SPOOL, 1);
-        dstd::Vector<DataFrame> parts;
+        cross_right_ = dstd::make_unique<spill::Spool>(
+            loop_.can_spill() ? cross_chunk_bytes() : UINT64_MAX);
+        cross_right_->set_promise(promise());
+        bool has_frame = false;
         std::uint64_t bytes = 0;
-        std::int64_t rows = 0;
         auto gen = right_frames(max_rows);
         for (;;) {
             auto next_df = co_await gen.next();
             if (!next_df) break;
             if (!*next_df) co_return next_df->error();
-            DataFrame* df = &**next_df;
-            bytes += flat_frame_bytes(*df);
-            rows += df->num_rows();
-            if (!cross_) {
-                hold_right(right_bytes_ + spill::columns_bytes(df->columns));
-                parts.push_back(std::move(*df));
-                if (bytes <= chunk_bytes) continue;
-                cross_ = true;
-                cross_chunk_bytes_ = chunk_bytes;
-                cross_block_bytes_ =
-                    std::max<std::uint64_t>(budget_ / share::SMALL, 1);
-                cross_names_ = parts.front().names;
-                cross_right_ = dstd::make_unique<spill::Spool>(chunk_bytes);
-                cross_right_->set_promise(promise());
-                for (DataFrame& p : parts) {
-                    g_cross_spooled_rows.fetch_add(p.num_rows(),
-                                                   std::memory_order_relaxed);
-                    auto added = spool_right(p);
-                    if (!added) co_return added;
-                }
-                parts.clear();
-                hold_right(cross_right_->resident_bytes());
-                continue;
-            }
-            g_cross_spooled_rows.fetch_add(df->num_rows(),
-                                           std::memory_order_relaxed);
-            auto added = spool_right(*df);
+            const DataFrame& f = **next_df;
+            if (!std::exchange(has_frame, true)) cross_names_ = f.names;
+            bytes += flat_frame_bytes(f);
+            hold_right(spill::columns_bytes(f.columns));
+            auto asking = loop_.take(1, right_bytes_, "keep its right rows");
+            const auto asked = co_await std::move(asking);
+            if (!asked) co_return asked.error();
+            MorselResult rows = morsel_of("join", f);
+            if (!rows) co_return rows.error();
+            auto added =
+                cross_right_->add(std::move((*rows)->columns), f.num_rows());
             if (!added) co_return added;
-            hold_right(cross_right_->resident_bytes());
+            hold_right(0);
         }
-        if (!cross_) {
+        const auto fits = [&] {
+            return bytes <= cross_chunk_bytes() && !cross_right_->spilled();
+        };
+        if (fits()) {
+            // The ask can put them on disk.
+            const std::uint64_t need =
+                bytes + least_output_piece(loop_.bound());
+            auto asking = loop_.take(need, need, "join its right rows");
+            const auto asked = co_await std::move(asking);
+            if (!asked) co_return asked.error();
+        }
+        if (fits()) {
+            dstd::Vector<DataFrame> parts;
+            if (has_frame) {
+                auto opened = open_right();
+                if (!opened) co_return opened;
+                auto reading = next_right_chunk(UINT64_MAX, max_rows);
+                auto all = co_await std::move(reading);
+                if (!all) co_return all.error();
+                parts.push_back(std::move(*all));
+            }
+            right_reader_.reset();
+            cross_right_.reset();
             auto starting = start_from_parts(std::move(parts));
             co_return co_await std::move(starting);
         }
+        const auto rows = static_cast<std::uint64_t>(cross_right_->rows());
+        g_cross_spooled_rows.fetch_add(rows, std::memory_order_relaxed);
         const std::uint64_t right_row =
-            bytes / static_cast<std::uint64_t>(std::max<std::int64_t>(rows, 1));
-        gov_.seed(static_cast<double>(std::max<std::uint64_t>(
-                      chunk_bytes / std::max<std::uint64_t>(right_row, 1), 1)),
-                  2 * right_row + 64);
+            bytes / std::max<std::uint64_t>(rows, 1);
+        gov_.seed(
+            static_cast<double>(std::max<std::uint64_t>(
+                cross_chunk_bytes() / std::max<std::uint64_t>(right_row, 1),
+                1)),
+            2 * right_row + 64);
         co_return dstd::Result<void>{};
     }
 
-    // The next chunk of the spooled right side, or none past its end.
-    coro::CoroTask<FrameResult> next_right_chunk(std::int64_t max_rows) {
+    std::uint64_t cross_chunk_bytes() const noexcept {
+        return std::max<std::uint64_t>(budget_ / share::SPOOL, 1);
+    }
+
+    // Starts the spooled right rows over. None can go to disk from here on.
+    dstd::Result<void> open_right() {
+        auto reader = cross_right_->reader();
+        if (!reader) return reader.error();
+        right_reader_ = std::move(*reader);
+        right_unread_ = cross_right_->rows();
+        return {};
+    }
+
+    // The next right rows of the spool: one morsel, and more while they stay
+    // within `most` bytes.
+    coro::CoroTask<dstd::Result<DataFrame>> next_right_chunk(
+        std::uint64_t most, std::int64_t max_rows) {
         dstd::Vector<DataFrame> parts;
         std::uint64_t bytes = 0;
-        while (bytes <= cross_chunk_bytes_) {
+        do {
             auto task = right_reader_->next(max_rows);
             auto m = co_await std::move(task).or_fail();
             if (!m) break;
+            right_unread_ -= m->rows;
             parts.push_back(frame_of(std::move(m->columns), cross_names_));
             bytes += flat_frame_bytes(parts.back());
-        }
-        if (parts.empty()) co_return dstd::nullopt;
-        auto merged = merge_morsels(parts);
-        if (!merged) co_return merged.error();
-        co_return dstd::Optional<DataFrame>(std::move(*merged));
+        } while (bytes + cross_right_->largest_bytes() <= most);
+        if (parts.empty())
+            dstd::fatal("join: a spooled right frame is missing");
+        co_return merge_morsels(parts);
     }
 
-    // The next block of the left, or false at its end.
+    // The next block of the left, or false at its end. It is one row when a
+    // later op takes rows by their place, or when the right side can carry
+    // undeclared columns, whose place follows the row that first holds them.
     coro::CoroTask<dstd::Result<bool>> next_left_block(std::int64_t max_rows) {
+        const bool is_one_row = pick_ != RowPick::Any || right_rest_;
         dstd::Vector<DataFrame> parts;
         std::uint64_t bytes = 0;
-        const bool one_row = pick_ != RowPick::Any || right_rest_;
-        for (;;) {
-            if (bytes >= cross_block_bytes_ || !in_) break;
+        std::uint64_t room = 0;
+        while (in_) {
             auto fill_task = feed_.fill(*in_, max_rows);
             const bool filled = co_await std::move(fill_task).or_fail();
-            if (!filled) break;
-            auto taken = feed_.try_take(one_row ? 1 : feed_.remaining());
+            if (!filled) {
+                in_.reset();
+                break;
+            }
+            auto taken = feed_.try_take(is_one_row ? 1 : feed_.remaining());
             if (!taken) co_return taken.error();
-            Morsel part = std::move(*taken);
-            parts.push_back(frame_of(std::move(part.columns), sch_names_));
-            if (one_row) break;
+            const std::int64_t rows = taken->rows;
+            parts.push_back(frame_of(std::move(taken->columns), sch_names_));
             bytes += flat_frame_bytes(parts.back());
+            hold_left(left_bytes_ + spill::columns_bytes(parts.back().columns),
+                      room);
+            if (room == 0) {
+                // The rows in hand are paid for. The ask is for the block that
+                // more of them are copied to.
+                const std::uint64_t row = std::max<std::uint64_t>(
+                    bytes / static_cast<std::uint64_t>(rows), 1);
+                auto asking = loop_.take(
+                    row,
+                    is_one_row
+                        ? row
+                        : std::max<std::uint64_t>(budget_ / share::SMALL, row),
+                    "hold its left rows");
+                const auto asked = co_await std::move(asking);
+                if (!asked) co_return asked.error();
+                room = *asked;
+            }
+            if (is_one_row || bytes >= room) break;
         }
-        if (parts.empty()) {
-            in_.reset();
-            co_return false;
-        }
+        if (parts.empty()) co_return false;
         auto merged = merge_morsels(parts);
         if (!merged) co_return merged.error();
         block_ = std::move(*merged);
-        block_at_ = 0;
-        hold_left(spill::columns_bytes(block_->columns), 0);
+        std::uint64_t in_hand = spill::columns_bytes(block_->columns);
+        // The morsel that the next rows are cut from stays.
+        if (feed_.remaining() > 0)
+            in_hand += spill::columns_bytes(feed_.current().columns);
+        hold_left(in_hand, 0);
         co_return true;
     }
 
@@ -3701,11 +3746,6 @@ class JoinCursor : public EndingCursor, private Offer {
                     part_ = std::move(*part);
                     place_ = {};
                 }
-                if (needs_piece()) {
-                    auto asking = take_piece();
-                    const auto asked = co_await std::move(asking);
-                    if (!asked) co_return asked.error();
-                }
                 auto out = probe_piece(*pair_);
                 if (!out) co_return out.error();
                 if (place_.left >= part_->num_rows()) {
@@ -3720,40 +3760,41 @@ class JoinCursor : public EndingCursor, private Offer {
             }
             // The block is through with this chunk: the next chunk, or, past
             // the last one, the next block.
-            if (block_ && right_reader_) {
-                pair_.reset();
-                hold_right(cross_right_->resident_bytes());
-                auto chunk_task = next_right_chunk(max_rows);
-                dstd::Optional<DataFrame> chunk =
-                    co_await std::move(chunk_task).or_fail();
-                if (chunk) {
-                    hold_right(right_bytes_ +
-                               spill::columns_bytes(chunk->columns));
-                    if (needs_piece()) {
-                        auto asking = take_piece();
-                        const auto asked = co_await std::move(asking);
-                        if (!asked) co_return asked.error();
-                    }
-                    auto pair = HashJoin::make(std::move(*chunk), left_on_,
-                                               right_on_, how_, suffix_,
-                                               nulls_equal_, {}, promise());
-                    if (!pair) co_return pair.error();
-                    pair_.emplace(std::move(*pair));
-                    block_at_ = 0;
-                    continue;
-                }
-            }
             pair_.reset();
-            block_.reset();
-            hold_left(0, 0);
-            auto block_task = next_left_block(max_rows);
-            const auto next_left_block_ok = co_await std::move(block_task);
-            if (!next_left_block_ok.has_value())
-                co_return next_left_block_ok.error();
-            if (!next_left_block_ok.value()) co_return dstd::nullopt;
-            auto reader = cross_right_->reader();
-            if (!reader) co_return reader.error();
-            right_reader_ = std::move(*reader);
+            hold_right(0);
+            if (!block_ || right_unread_ == 0) {
+                block_.reset();
+                hold_left(0, 0);
+                auto block_task = next_left_block(max_rows);
+                const auto has_block = co_await std::move(block_task);
+                if (!has_block.has_value()) co_return has_block.error();
+                if (!has_block.value()) co_return dstd::nullopt;
+                auto opened = open_right();
+                if (!opened) co_return opened.error();
+                continue;
+            }
+            hold_left(left_bytes_, 0);
+            // The chunk is a copy of the rows that are read, and the stored
+            // bytes of a morsel stay beside the columns made of them.
+            const std::uint64_t least = 2 * cross_right_->largest_bytes();
+            auto asking =
+                loop_.take(least, std::max(least, 2 * cross_chunk_bytes()),
+                           "read its right rows");
+            const auto asked = co_await std::move(asking);
+            if (!asked) co_return asked.error();
+            auto reading = next_right_chunk(*asked / 2, max_rows);
+            auto chunk = co_await std::move(reading);
+            if (!chunk) co_return chunk.error();
+            hold_right(spill::columns_bytes(chunk->columns));
+            auto piece_task = take_piece();
+            const auto has_piece = co_await std::move(piece_task);
+            if (!has_piece) co_return has_piece.error();
+            auto pair =
+                HashJoin::make(std::move(*chunk), left_on_, right_on_, how_,
+                               suffix_, nulls_equal_, {}, promise());
+            if (!pair) co_return pair.error();
+            pair_.emplace(std::move(*pair));
+            block_at_ = 0;
         }
     }
 
@@ -4087,13 +4128,12 @@ class JoinCursor : public EndingCursor, private Offer {
     Morsel left_;
     // The first place after every left row.
     std::int64_t left_end_ = 0;
-    // A cross join whose right side is spooled.
-    bool cross_ = false;
+    // The right rows of a cross join with a budget, and those that the block in
+    // hand has not met.
     dstd::UniquePtr<spill::Spool> cross_right_;
     dstd::UniquePtr<Cursor> right_reader_;
+    std::int64_t right_unread_ = 0;
     dstd::Vector<dstd::SharedString> cross_names_;
-    std::uint64_t cross_chunk_bytes_ = 0;
-    std::uint64_t cross_block_bytes_ = 0;
     dstd::Optional<DataFrame> block_;
     std::int64_t block_at_ = 0;
     dstd::Optional<HashJoin> pair_;

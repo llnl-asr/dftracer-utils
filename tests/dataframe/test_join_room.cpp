@@ -1332,3 +1332,198 @@ TEST_CASE("a join of a plan that is refused room loses no row and no file") {
     }
     CHECK(dftu_utils_test::list_dir(folder.dir.path()).empty());
 }
+
+namespace {
+
+// A cross join that reads both sides from a source. With `in_order` a later op
+// takes its rows by their place.
+LazyFrame crossed(const DataFrame& left, const DataFrame& right,
+                  std::uint64_t budget, bool in_order) {
+    const LazyFrame all = scan_of(left).memory_budget(budget).join(
+        scan_of(right), {}, JoinHow::Cross);
+    return in_order ? all.slice(0, left.num_rows() * right.num_rows()) : all;
+}
+
+// Compared here, as a failed CHECK of two texts prints them whole.
+bool is_same(const DataFrame& got, const DataFrame& want) {
+    return text_of(got) == text_of(want);
+}
+
+// Calls `each` with the rows that `plan` streams.
+coro::CoroTask<dstd::Result<void>> stream_rows(
+    LazyFrame plan, std::int64_t max_rows,
+    dstd::Function<void(const DataFrame&)> each) {
+    auto rows = plan.stream(max_rows);
+    for (;;) {
+        const auto part = co_await rows.next();
+        if (!part) co_return dstd::Result<void>{};
+        if (!*part) co_return part->error();
+        each(**part);
+    }
+}
+
+// Rows of a number and a text of `width`.
+DataFrame wide_rows(std::int64_t rows, std::size_t width,
+                    dstd::StringView name) {
+    dstd::Vector<std::int64_t> row;
+    dstd::Vector<dstd::String> wide;
+    for (std::int64_t i = 0; i < rows; ++i) {
+        row.push_back(i);
+        wide.push_back(dstd::String(width, static_cast<char>('a' + i % 26)));
+    }
+    return frame({dstd::String(name), dstd::fmt<"{}_wide">(name)}, i64s(row),
+                 Series::strings(wide));
+}
+
+}  // namespace
+
+TEST_CASE("a cross join on disk stays near the budget") {
+    constexpr std::uint64_t BUDGET = 1 << 17;
+    constexpr std::int64_t LEFTS = 40;
+    constexpr std::int64_t RIGHTS = 3000;
+    const DataFrame left = wide_rows(LEFTS, 2 * BUDGET / LEFTS, "l");
+    const DataFrame right = wide_rows(RIGHTS, 12 * BUDGET / RIGHTS, "r");
+    for (const bool in_order : {false, true}) {
+        CAPTURE(in_order);
+        const std::uint64_t spooled = cross_join_spooled_rows();
+        std::int64_t rows = 0;
+        const std::size_t peak = dftu_utils_test::peak_of([&] {
+            ok(dftu_utils_test::run_here(stream_rows(
+                crossed(left, right, BUDGET, in_order), 64,
+                [&](const DataFrame& part) { rows += part.num_rows(); })));
+        });
+        CAPTURE(peak);
+        CHECK(peak < 2 * BUDGET);
+        CHECK(rows == LEFTS * RIGHTS);
+        CHECK(cross_join_spooled_rows() - spooled == RIGHTS);
+    }
+}
+
+TEST_CASE("a cross join with little room takes less at a time") {
+    constexpr std::uint64_t BUDGET = 16 * cap_wait::MIB;
+    constexpr std::int64_t LEFTS = 8;
+    constexpr std::int64_t RIGHTS = 3000;
+    const DataFrame left = wide_rows(LEFTS, 8, "l");
+    const DataFrame right = wide_rows(RIGHTS, 3 * BUDGET / 2 / RIGHTS, "r");
+    for (const bool in_order : {false, true}) {
+        CAPTURE(in_order);
+        std::int64_t rows = 0;
+        // Under what the budget alone would let it hold.
+        const cap_wait::CapRoom cap(5 * cap_wait::MIB);
+        ok(dftu_utils_test::run_here(stream_rows(
+            crossed(left, right, BUDGET, in_order), 64,
+            [&](const DataFrame& part) { rows += part.num_rows(); })));
+        CHECK(rows == LEFTS * RIGHTS);
+    }
+}
+
+TEST_CASE("a cross join gives its rows in order from disk and with no disk") {
+    const DataFrame left = wide_rows(9, 1500, "l");
+    const DataFrame right = wide_rows(700, 60, "r");
+    const auto rows_of = [&](std::uint64_t budget, bool in_order) {
+        return ok(dftu_utils_test::run_here(
+            crossed(left, right, budget, in_order).collect(32)));
+    };
+    const DataFrame want = rows_of(memory::NO_SPILL_BUDGET, true);
+    REQUIRE(want.num_rows() == 9 * 700);
+    const auto all = sorted_rows({&want, 1});
+    for (const bool has_disk : {true, false}) {
+        CAPTURE(has_disk);
+        common::detail::g_no_spill_disk = !has_disk;
+        const auto end =
+            dstd::defer([] { common::detail::g_no_spill_disk = false; });
+        const std::uint64_t written = common::spill_bytes().written;
+        const std::uint64_t spooled = cross_join_spooled_rows();
+        for (const std::uint64_t budget : {1 << 10, 1 << 14, 1 << 16}) {
+            CAPTURE(budget);
+            CHECK(is_same(rows_of(budget, true), want));
+            CHECK(has_rows({{rows_of(budget, false)}}, all));
+        }
+        CHECK(cross_join_spooled_rows() - spooled == 6 * 700);
+        CHECK((common::spill_bytes().written > written) == has_disk);
+    }
+}
+
+TEST_CASE("a cross join that is refused any room loses no row and no file") {
+    const dftu_utils_test::SpillDir folder;
+    constexpr std::uint64_t BUDGET = 1 << 14;
+    const DataFrame left = wide_rows(7, 1000, "l");
+    const DataFrame right = wide_rows(300, 200, "r");
+    const DataFrame few = wide_rows(8, 200, "r");
+    struct Case {
+        const DataFrame* right;
+        bool in_order;
+        dstd::Vector<dstd::StringView> asks;
+    };
+    const Case cases[] = {
+        {&right,
+         false,
+         {"keep its right rows", "hold its left rows", "read its right rows",
+          "make its rows"}},
+        {&right,
+         true,
+         {"keep its right rows", "hold its left rows", "read its right rows",
+          "make its rows"}},
+        {&few, false, {"keep its right rows", "join its right rows"}}};
+    for (const Case& c : cases) {
+        CAPTURE(c.in_order);
+        CAPTURE(c.right->num_rows());
+        const DataFrame want = ok(dftu_utils_test::run_here(
+            crossed(left, *c.right, memory::NO_SPILL_BUDGET, true)
+                .collect(16)));
+        const auto all = sorted_rows({&want, 1});
+        dstd::Vector<int> refused(c.asks.size(), 0);
+        for (int nth = 1;; ++nth) {
+            CAPTURE(nth);
+            g_refused_ask = nth;
+            auto got = dftu_utils_test::run_here(
+                crossed(left, *c.right, BUDGET, c.in_order).collect(16));
+            const bool was_refused = g_refused_ask.exchange(0) == 0;
+            if (got) {
+                CHECK(has_rows({&*got, 1}, all));
+                if (c.in_order) CHECK(is_same(*got, want));
+                // It can be on disk itself.
+                *got = {};
+            } else {
+                const dstd::StringView text = got.error().c_str();
+                CAPTURE(text);
+                CHECK(text.starts_with("join: no memory for "));
+                CHECK(was_refused);
+                for (std::size_t i = 0; i < c.asks.size(); ++i)
+                    refused[i] += text.ends_with(c.asks[i]);
+            }
+            CHECK(common::spill_bytes().live == 0);
+            CHECK(is_empty(folder));
+            if (!was_refused) break;
+        }
+        for (std::size_t i = 0; i < c.asks.size(); ++i) {
+            CAPTURE(c.asks[i]);
+            CHECK(refused[i] > 0);
+        }
+    }
+}
+
+TEST_CASE("a cross join with a side of no rows gives its columns") {
+    const DataFrame left = wide_rows(5, 40, "l");
+    const DataFrame right = wide_rows(90, 40, "r");
+    for (const std::uint64_t budget :
+         {std::uint64_t{1} << 10, std::uint64_t{1} << 16}) {
+        CAPTURE(budget);
+        for (const bool is_right : {false, true}) {
+            CAPTURE(is_right);
+            const DataFrame none = (is_right ? right : left).slice(0, 0);
+            const DataFrame& l = is_right ? left : none;
+            const DataFrame& r = is_right ? none : right;
+            for (const bool is_scan : {false, true}) {
+                CAPTURE(is_scan);
+                const auto plan = is_scan ? crossed(l, r, budget, false)
+                                          : l.lazy().memory_budget(budget).join(
+                                                r.lazy(), {}, JoinHow::Cross);
+                const DataFrame got =
+                    ok(dftu_utils_test::run_here(plan.collect(16)));
+                CHECK(got.num_rows() == 0);
+                CHECK(got.columns.size() == 4);
+            }
+        }
+    }
+}

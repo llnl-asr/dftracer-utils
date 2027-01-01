@@ -12,6 +12,7 @@
 #include <dftracer/utils/dataframe/exec/parts.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/internal/reshape.h>
+#include <dftracer/utils/dataframe/internal/rest_column.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/function.h>
@@ -589,6 +590,29 @@ TEST_CASE("a row of 8 MiB before many small rows fits a small sort") {
     }
     const ConfigGuard cap(CapGuard::with(limit == 0 ? 0 : cap_with(limit), 0));
     CHECK(dftu_utils_test::ok(order_of(shared, plan)) == want);
+}
+
+TEST_CASE("a sort under a hard limit keeps a struct with no fields") {
+    // A scan gives one for the fields that no plan column names.
+    constexpr std::int64_t ROWS = 100;
+    constexpr std::int64_t TAKE = 64;
+    dstd::Vector<dstd::String> no_names;
+    Parts parts = numbered_parts(1, ROWS);
+    parts[0].names.emplace_back("other");
+    parts[0].columns.push_back(struct_of_length(no_names, {}, ROWS));
+    const CapGuard cap(cap_with(64 * MIB));
+    auto sorted = dftu_utils_test::ok(lazy_internal::make_sort_merge(
+        dstd::make_unique<test_types::FramePartsCursor>(
+            shared_parts(std::move(parts))),
+        {"key", "row", "other"}, {"key"}, {false}, 0, {true}));
+    for (const std::int64_t rows : {TAKE, ROWS - TAKE}) {
+        const auto got =
+            dftu_utils_test::ok(dftu_utils_test::run_here(sorted->next(TAKE)));
+        REQUIRE(got.has_value());
+        REQUIRE(got->columns.size() == 3);
+        REQUIRE(got->columns[2].valid());
+        CHECK(got->columns[2].length() == rows);
+    }
 }
 
 TEST_CASE("a sort leaves room for the other steps of its plan") {

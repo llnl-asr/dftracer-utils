@@ -79,7 +79,8 @@ std::int64_t row_count(const LazyFrame& plan) {
 }  // namespace
 
 TEST_SUITE("UnreadableColumns") {
-    TEST_CASE("a plan builds again when files can open again") {
+    TEST_CASE("a plan builds again when files can open again" *
+              doctest::skip(dftu_utils_test::NO_FILES_BLIND_UBSAN)) {
         const NewTrace trace;
         const LazyFrame plan = trace.lazy();
         const auto rename = [&] {
@@ -91,7 +92,8 @@ TEST_SUITE("UnreadableColumns") {
         CHECK(row_count(again) == EVENTS);
     }
 
-    TEST_CASE("a view tells no answer about ops it cannot place") {
+    TEST_CASE("a view tells no answer about ops it cannot place" *
+              doctest::skip(dftu_utils_test::NO_FILES_BLIND_UBSAN)) {
         const NewTrace trace;
         const View view = View::from_file(trace.path);
         const View filtered = view.with_lazy(
@@ -105,7 +107,8 @@ TEST_SUITE("UnreadableColumns") {
         CHECK_FALSE(*answer);
     }
 
-    TEST_CASE("a view that failed does not say if it aggregates") {
+    TEST_CASE("a view that failed does not say if it aggregates" *
+              doctest::skip(dftu_utils_test::NO_FILES_BLIND_UBSAN)) {
         const NewTrace trace;
         const View failed =
             without_files([&] { return View::from_file(trace.path); });

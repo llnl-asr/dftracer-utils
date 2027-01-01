@@ -279,31 +279,32 @@ class Lowering {
         return std::move(prog_);
     }
 
+    // Whether `n` reads the field `name`.
+    static bool reads_field(const duql::detail::QueryNode& n,
+                            dstd::StringView name) {
+        if (duql::collect_fields(n).contains(name)) return true;
+        bool found = false;
+        duql::for_each_leaf(n, [&](const auto& x) {
+            if constexpr (std::is_same_v<std::decay_t<decltype(x)>,
+                                         duql::detail::ExprLeaf>)
+                duql::for_each_term_field(*x.term, [&](const duql::TField& f) {
+                    found = found || f.base == name;
+                });
+        });
+        return found;
+    }
+
     // Whether `n` reads an ISO-8601 time role, which the raw record holds as
     // text.
     bool reads_text_time(const duql::detail::QueryNode& n) const {
-        if (!roles_ || !roles_->time_text) return false;
-        if (duql::collect_fields(n).contains(roles_->time)) return true;
-        return std::visit(
-            [&](const auto& x) -> bool {
-                using T = std::decay_t<decltype(x)>;
-                if constexpr (std::is_same_v<T, duql::detail::AndNode> ||
-                              std::is_same_v<T, duql::detail::OrNode>)
-                    return reads_text_time(*x.left) ||
-                           reads_text_time(*x.right);
-                else if constexpr (std::is_same_v<T, duql::detail::NotNode>)
-                    return reads_text_time(*x.operand);
-                else if constexpr (std::is_same_v<T, duql::detail::ExprLeaf>) {
-                    bool found = false;
-                    duql::for_each_term_field(
-                        *x.term, [&](const duql::TField& f) {
-                            found = found || f.base == roles_->time;
-                        });
-                    return found;
-                } else
-                    return false;
-            },
-            n.data);
+        return roles_ && roles_->time_text && reads_field(n, roles_->time);
+    }
+
+    bool reads_made(const duql::detail::QueryNode& n) const {
+        return roles_ &&
+               std::ranges::any_of(roles_->made, [&](dstd::StringView f) {
+                   return reads_field(n, f);
+               });
     }
 
     // One pipeline over `in`: `steps` in order, each a stage or a union
@@ -323,7 +324,8 @@ class Lowering {
         // Rows of a row set are no scan: every stage runs on them.
         const bool scan = out.input.kind != duql::InputKind::Side;
         std::size_t i = 0;
-        // A term that joins a sub-query's side runs after the scan; the
+        // A term that joins a sub-query's side or reads a column that the scan
+        // makes runs after the scan; the
         // other terms of the leading `where`s filter the scan, a top-level
         // `k in (...)` from the side's distinct rows.
         dstd::Vector<duql::PipelineStage> joined;
@@ -348,6 +350,10 @@ class Lowering {
                 auto n = condition(*t);
                 key_set_ = false;
                 if (!n) return dstd::Unexpected(n.error());
+                if (reads_made(**n)) {
+                    after.push_back(t);
+                    continue;
+                }
                 node = node ? duql::detail::make_node(duql::detail::AndNode{
                                   std::move(node), std::move(*n)})
                             : std::move(*n);
@@ -1127,7 +1133,7 @@ class Lowering {
         duql::PipelinePlugin st;
         st.op = c.name;
         st.text = text_of(span);
-        const dstd::String name = dstd::fmt<"__duql_p_{}">(plug_count_++);
+        const dstd::String name = dstd::fmt<"[duql]p_{}">(plug_count_++);
         auto first = term(*c.args[0].value);
         if (!first) return dstd::Unexpected(first.error());
         st.arg = {name, dstd::to_shared_ptr(std::move(*first)),
@@ -2027,6 +2033,12 @@ class Lowering {
         return std::move(**call);
     }
 
+    // Whether `c` is the min() or max() of the values of one row.
+    static bool is_row_function(const WinInfo& w, const Call& c) {
+        return (w.fn == duql::WinFn::Min || w.fn == duql::WinFn::Max) &&
+               c.args.size() > 1;
+    }
+
     // A call of a window function inside a window entry, as a field of the
     // hidden column it fills; nullopt for any other function.
     Result<dstd::Optional<duql::TermPtr>> window_call(
@@ -2041,6 +2053,7 @@ class Lowering {
                         "block">(c.name));
             return dstd::Optional<duql::TermPtr>{};
         }
+        if (w && is_row_function(*w, c)) return dstd::Optional<duql::TermPtr>{};
         if (win_arg_ && (w || aggregate_info(c.name)))
             return fail(span,
                         "a window function's argument holds no window "
@@ -2055,9 +2068,6 @@ class Lowering {
                 return udaf_window_call(c, span, *udaf, over);
             return dstd::Optional<duql::TermPtr>{};
         }
-        if ((w->fn == duql::WinFn::Min || w->fn == duql::WinFn::Max) &&
-            c.args.size() > 1)
-            return dstd::Optional<duql::TermPtr>{};
         const std::size_t n = c.args.size();
         if (n < w->min_args || n > w->max_args)
             return fail(span, arity(c.name, w->min_args, w->max_args, n));
@@ -2069,7 +2079,7 @@ class Lowering {
         const bool arg_by =
             w->fn == duql::WinFn::Argmax || w->fn == duql::WinFn::Argmin;
         duql::PipelineWinCall call;
-        call.column = dstd::fmt<"__duql_w_{}">(win_->size());
+        call.column = dstd::fmt<"[duql]w_{}">(win_->size());
         call.fn = w->fn;
         call.text = text_of(span);
         if (n > 0 && w->fn != duql::WinFn::Ntile) {
@@ -2145,7 +2155,7 @@ class Lowering {
         if (auto bad = udf_arity_error(c, span, arity_of))
             return dstd::Unexpected(std::move(*bad));
         duql::PipelineWinCall call;
-        call.column = dstd::fmt<"__duql_w_{}">(win_->size());
+        call.column = dstd::fmt<"[duql]w_{}">(win_->size());
         call.fn = duql::WinFn::Udaf;
         call.plugin = c.name;
         call.text = text_of(span);
@@ -2268,7 +2278,7 @@ class Lowering {
             return dstd::Optional<duql::TermPtr>{};
         dstd::String name = agg_name_;
         if (name.empty()) {
-            name = dstd::fmt<"__duql_a_{}">(agg_hidden_.size());
+            name = dstd::fmt<"[duql]a_{}">(agg_hidden_.size());
             agg_hidden_.push_back(name);
         }
         agg_name_.clear();

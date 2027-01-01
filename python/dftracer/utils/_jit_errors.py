@@ -418,3 +418,15 @@ def translate_plan_error(plugins: list[Any], exc: BaseException) -> JitError | N
             if decl.full and decl.full in text:
                 return class_error(cls, text, attr)
     return None
+
+
+def names_in_scope(func: Callable[..., object]) -> dict[str, Any]:
+    """The globals and the closure values that ``func`` names. A new Python lists
+    no name of a part that never runs, such as ``g`` in ``False and g(x)``."""
+    import inspect
+
+    known = inspect.getclosurevars(func)
+    plain: Any = getattr(func, "__func__", func)
+    scope = plain.__globals__
+    named = {n: scope[n] for n in plain.__code__.co_names if n in scope}
+    return {**named, **known.globals, **known.nonlocals}

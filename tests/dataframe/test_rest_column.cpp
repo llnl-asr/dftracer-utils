@@ -10,7 +10,9 @@
 #include <dftracer/utils/dataframe/internal/cell_ops.h>
 #include <dftracer/utils/dataframe/internal/lazy_plan.h>
 #include <dftracer/utils/dataframe/internal/node_registry.h>
+#include <dftracer/utils/dataframe/internal/rest_column.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
+#include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
@@ -378,10 +380,13 @@ TEST_SUITE("rest column") {
 
     TEST_CASE("a select that names the rest column keeps it") {
         check_same(
-            run(rest_scan().select({"b", "a", "__rest"}).sort_by("a")),
+            run(rest_scan()
+                    .select({"b", "a", dstd::String(REST_COLUMN)})
+                    .sort_by("a")),
             run(declared_scan().select({"b", "a", "x", "y"}).sort_by("a")));
-        CHECK(rest_scan().select({"b", "a", "__rest"}).schema() ==
-              Names{"b", "a"});
+        CHECK(rest_scan()
+                  .select({"b", "a", dstd::String(REST_COLUMN)})
+                  .schema() == Names{"b", "a"});
     }
 
     TEST_CASE("a derived column keeps its position for later ops") {
@@ -427,6 +432,54 @@ TEST_SUITE("rest column") {
                         dstd::make_shared<PartsSource>(parts(), true, false),
                         refuse_other, keep_other)
                         .has_value());
+    }
+
+    TEST_CASE("a window and a select of the rest move onto a wider source") {
+        const auto windowed = [](const LazyFrame& plan, dstd::CStringView out) {
+            const char* by[] = {"a"};
+            dftu_window_spec spec{};
+            spec.func = DFTU_WINDOW_ROW_NUMBER;
+            spec.out = out.c_str();
+            OpArgs args;
+            args.strlist(1, dstd::Span<const char* const>{})
+                .strlist(2, by)
+                .winlist(3, dstd::Span<const dftu_window_spec>(&spec, 1));
+            Names names = plan.schema();
+            names.emplace_back(out.c_str());
+            return plan.frame_op("dftu.frame.window", args, {}, names);
+        };
+        const auto move = [](const LazyFrame& plan) {
+            return dataframe::detail::rebase_wider(
+                plan, dstd::make_shared<PartsSource>(parts(), true, false),
+                refuse_other, keep_other);
+        };
+        const LazyFrame numbered =
+            windowed(rest_scan().filter(col(0) > std::int64_t{3}), "n");
+        const auto wider = move(numbered);
+        REQUIRE(wider.has_value());
+        CHECK(wider->schema() == Names{"a", "b", "x", "y", "n"});
+        check_same(run(*wider), run(numbered));
+        const LazyFrame picked =
+            numbered.select({"n", "a", dstd::String(REST_COLUMN)});
+        const auto wider_pick = move(picked);
+        REQUIRE(wider_pick.has_value());
+        CHECK(wider_pick->schema() == Names{"n", "a", "x", "y"});
+        check_same(run(*wider_pick), run(picked));
+        // The window would make a second column of the name.
+        CHECK_FALSE(move(windowed(rest_scan(), "x")).has_value());
+        // The names of another op do not tell whether it gives a new column.
+        const char* values[] = {"b"};
+        OpArgs args;
+        args.strlist(1, dstd::Span<const char* const>{})
+            .str(2, "a")
+            .i64(3, 1)
+            .strlist(4, values)
+            .i32(5, 0)
+            .i64list(6, dstd::Span<const std::int64_t>{});
+        const LazyFrame some =
+            rest_scan().frame_op("dftu.frame.gap_fill", args, {}, {"a", "b"});
+        REQUIRE(some.status());
+        CHECK_FALSE(move(some).has_value());
     }
 
     TEST_CASE(
@@ -760,5 +813,15 @@ TEST_SUITE("rest column") {
                    run(source(morsels()).unique()));
         // A subset keys on the subset.
         CHECK(run(indexed.drop_duplicates({"b"})).num_rows() == 2);
+    }
+
+    TEST_CASE("a column that a schema names twice is one column of its rows") {
+        const LazyFrame twice =
+            LazyFrame::scan(dstd::make_shared<RightSource>(
+                                plain_parts(), Names{"a", "b", "a"}))
+                .with_column("c", col(0) + col(2));
+        const DataFrame out = run(twice.sort_by("b"));
+        CHECK(column(out, "b") == dstd::Vector<dstd::String>{"5", "6", "7"});
+        CHECK(column(out, "c") == dstd::Vector<dstd::String>{"4", "2", "6"});
     }
 }

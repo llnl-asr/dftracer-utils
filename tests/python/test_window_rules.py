@@ -89,11 +89,58 @@ def test_the_rolling_object_gives_float64_as_pandas():
         assert getattr(rolling, name)().dtype == DType.FLOAT64
 
 
-def test_an_integer_rolling_sum_outside_its_type_is_an_error():
-    series = Series.from_list([HUGE, HUGE])
-    with pytest.raises(ValueError, match="64-bit type"):
-        series.rolling_sum(2)
-    assert series.rolling_mean(2).to_list() == [None, float(HUGE)]
+def test_an_integer_rolling_sum_outside_its_type_is_null():
+    series = Series.from_list([HUGE, HUGE, -5])
+    assert series.rolling_sum(2).to_list() == [None, None, HUGE - 5]
+    assert series.rolling_mean(2).to_list()[1] == float(HUGE)
+    assert over([HUGE, HUGE, -5], col("x").rolling_sum(2)).to_list() == [None, None, HUGE - 5]
+
+
+@pytest.mark.parametrize(
+    ("dtype", "values", "want"),
+    [
+        (DType.INT64, [HUGE, HUGE, -5, None, 4], [HUGE, None, 2**63 - 5, 2**63 - 5, 2**63 - 1]),
+        (DType.INT64, [-HUGE, -HUGE, -1, 1], [-HUGE, -(2**63), None, -(2**63)]),
+        (DType.UINT64, [2**64 - 1, 1, 0], [2**64 - 1, None, None]),
+    ],
+)
+def test_a_running_sum_past_its_type_is_the_null_of_the_group_sum(dtype, values, want):
+    rows = DataFrame({"r": list(range(len(values))), "x": Series.from_list(values, dtype=dtype)})
+    funcs = [("running_sum", "x", "a"), ("frame_sum", "x", None, 0, "b")]
+    plan = rows.lazy().window([], ["r"], funcs)
+    for got in (
+        rows.window([], ["r"], funcs),
+        plan.collect(),
+        plan.collect(1),
+        plan.memory_budget(1).collect(),
+    ):
+        assert got["a"].to_list() == got["b"].to_list() == want
+        assert got["a"].dtype == got["b"].dtype == dtype
+    grouped = [rows.head(n + 1).group_by([]).agg("sum:x") for n in range(len(values))]
+    assert [g[g.columns[-1]].to_list()[0] for g in grouped] == want
+
+
+RANKS = [
+    ("row_number", "a"),
+    ("rank", "a"),
+    ("dense_rank", "a"),
+    ("ntile", 3, "a"),
+    ("lag", "x", 1, "a"),
+    ("lead", "x", 1, "a"),
+]
+
+
+@pytest.mark.parametrize("mode", ["rows", "range"])
+@pytest.mark.parametrize("rank", RANKS, ids=lambda rank: rank[0])
+def test_a_rank_beside_a_frame_does_not_depend_on_the_budget(rank, mode):
+    rows = DataFrame({"o": [i // 2 for i in range(20)], "x": [i % 5 for i in range(20)]})
+    for op in ("frame_collect", "frame_sum", "frame_std"):
+        for lo, hi in ((2, 0), (0, 2), (None, 0), (None, None)):
+            funcs = [rank, (op, "x", lo, hi, "b", 0, mode)]
+            want = rows.window([], ["o"], funcs).to_dict()
+            for budget in (1, 8192):
+                got = rows.lazy().memory_budget(budget).window([], ["o"], funcs).collect()
+                assert got.to_dict() == want
 
 
 def test_a_huge_or_infinite_value_leaves_with_its_row():
@@ -156,6 +203,74 @@ def typed(kind):
     return Series.from_list([1, 0, 4, 2]).cast(getattr(DType, kind))
 
 
+SIGNED = [HUGE, HUGE, -HUGE, None, -HUGE, -HUGE, -HUGE, -1, 1, 5]
+SIGNED_SUMS = [HUGE, None, HUGE, None, 0, -HUGE, -(2**63), None, -(2**63), -(2**63) + 5]
+UNSIGNED = [2**63, 2**63, None, 1, 0]
+UNSIGNED_SUMS = [2**63, None, None, None, None]
+
+
+@pytest.mark.parametrize(
+    ("dtype", "values", "want"),
+    [
+        (DType.INT64, SIGNED, SIGNED_SUMS),
+        (DType.UINT64, UNSIGNED, UNSIGNED_SUMS),
+        (DType.UINT64, [2**64 - 1, None, 0], [2**64 - 1, None, 2**64 - 1]),
+    ],
+)
+@pytest.mark.parametrize("batch", [1, 2, 3])
+def test_a_plain_cum_sum_past_its_type_is_the_null_of_one_with_over(batch, dtype, values, want):
+    x = Series.from_list(values, dtype=dtype)
+    frame = DataFrame({"k": [1] * len(values), "x": x})
+    plain, over_k = col("x").cum_sum().alias("y"), col("x").cum_sum().over("k").alias("y")
+    answers = [x.cum_sum(), x.cumsum(), frame.with_columns(plain)["y"]]
+    for step in (plain, over_k):
+        plan = frame.lazy().with_columns(step)
+        answers += [
+            plan.collect(batch)["y"],
+            plan.memory_budget(1).collect(batch)["y"],
+            plan.memory_budget(1 << 20).collect()["y"],
+        ]
+    for got in answers:
+        assert got.dtype == dtype
+        assert got.to_list() == want
+
+
+def test_a_plain_cum_sum_of_a_duration_past_its_type_is_null():
+    pa = pytest.importorskip("pyarrow")
+    ticks = Series.from_arrow(pa.array([HUGE, HUGE, -HUGE], type=pa.duration("us")))
+    got = ticks.cum_sum()
+    assert got.dtype == ticks.dtype
+    assert got.to_arrow().cast(pa.int64()).to_pylist() == [HUGE, None, HUGE]
+
+
+@pytest.mark.parametrize("batch", [1, 2, 5])
+@pytest.mark.parametrize("part", [[], ["k"]], ids=["whole", "groups"])
+@pytest.mark.parametrize("kind", ["signed", "unsigned"])
+def test_a_running_sum_in_a_budget_comes_back_into_its_type(kind, part, batch):
+    signed = kind == "signed"
+    values, want = (SIGNED, SIGNED_SUMS) if signed else (UNSIGNED, UNSIGNED_SUMS)
+    dtype = DType.INT64 if signed else DType.UINT64
+    size = len(values)
+    # A window gives the sum so far at a null row, where cum_sum gives null.
+    want = [
+        want[i - 1] if v is None and i > 0 and want[i - 1] is not None else want[i]
+        for i, v in enumerate(values)
+    ]
+    rows = DataFrame(
+        {
+            "k": [1] * size + [2] * size,
+            "o": list(range(2 * size)),
+            "x": Series.from_list(values + values, dtype=dtype),
+        }
+    )
+    if not part:
+        rows = rows.head(size)
+    plan = rows.lazy().memory_budget(1).window(part, ["o"], [("running_sum", "x", "w")])
+    got = plan.collect(batch).sort("o")["w"]
+    assert got.dtype == dtype
+    assert got.to_list() == (want * 2 if part else want)
+
+
 KINDS = [
     "BOOL",
     "INT8",
@@ -196,3 +311,16 @@ def test_a_pandas_rolling_group_is_float64_eager_and_lazy(kind, name):
     for got in (eager, lazy):
         assert got.dtype == DType.FLOAT64
         assert got.to_list() == want
+
+
+def test_an_expanding_sum_past_its_type_is_null_and_its_mean_a_number():
+    window = Series.from_list([None, HUGE, None, HUGE, -HUGE, None, 5]).expanding()
+    assert window.sum().to_list() == [None, HUGE, HUGE, None, HUGE, HUGE, HUGE + 5]
+    first, *means = window.mean().to_list()
+    assert first is None
+    assert means == pytest.approx([HUGE, HUGE, HUGE, HUGE / 3, HUGE / 3, (HUGE + 5) / 4], rel=1e-12)
+    dense = Series.from_list([HUGE, HUGE, 1]).expanding().sum()
+    assert dense.to_list() == [HUGE, None, None]
+    half, one = (datetime.timedelta(microseconds=n) for n in (HUGE, 1))
+    spans = Series.from_list([half, None, half, one, -half]).expanding().sum()
+    assert spans.to_list() == [half, half, None, None, half + one]

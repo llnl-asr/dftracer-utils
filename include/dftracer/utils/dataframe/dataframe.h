@@ -114,7 +114,10 @@ struct GroupAgg {
     dstd::String fn{};   ///< Udaf: the registered name of the aggregate
     dstd::Vector<dstd::String> args{};  ///< Udaf: the columns after `column`,
                                         ///< which is argument 0 (empty for a
-                                        ///< UDAF that takes no argument)
+                                        ///< UDAF that takes no argument);
+                                        ///< ArgMax, ArgMin: empty, or an Int64
+                                        ///< column of what the doubles of `by`
+                                        ///< lost of the integers they hold
     Interpolation interp = Interpolation::Linear;   ///< Quantile: the result
                                                     ///< between two ranks
     QuantileForm form = QuantileForm::PandasGroup;  ///< Quantile: the formula
@@ -137,6 +140,9 @@ struct RowIndex {
     /// Built on the first @ref DataFrame::locate; null in an index made by
     /// hand, which then looks up without keeping a hash.
     dstd::SharedPtr<LabelCache> cache;
+    /// Whether an op made the index by its keys from rows that had only the
+    /// hidden labels of their positions, so no caller asked for it.
+    bool is_implicit = false;
 
     /// An index over `names` with a fresh, empty hash.
     static RowIndex make(dstd::Vector<dstd::SharedString> names);

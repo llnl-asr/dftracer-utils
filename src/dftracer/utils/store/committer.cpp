@@ -35,6 +35,11 @@ std::atomic<bool>& sync_failure_armed() {
     return armed;
 }
 
+std::atomic<bool>& record_task_held() {
+    static std::atomic<bool> held{false};
+    return held;
+}
+
 std::atomic<std::uint64_t>& batch_count() {
     static std::atomic<std::uint64_t> count{0};
     return count;
@@ -110,10 +115,19 @@ struct Committer::WaitForWork {
         return dstd::make_shared<WakeState>();
     }();
 
+    // Call with the queue lock.
+    bool has_work() const {
+        if (committer.stopping_) return true;
+#if DFTRACER_UTILS_TEST_PROBES
+        // A held task sleeps for the interval in place of a busy loop.
+        if (record_task_held().load(std::memory_order_acquire)) return false;
+#endif
+        return committer.pending_bytes_ >= committer.commit_bytes_;
+    }
+
     bool await_ready() const {
         std::lock_guard<std::mutex> lock(committer.queue_mutex_);
-        return committer.stopping_ ||
-               committer.pending_bytes_ >= committer.commit_bytes_;
+        return has_work();
     }
 
     bool await_suspend(std::coroutine_handle<> handle) {
@@ -130,9 +144,7 @@ struct Committer::WaitForWork {
             std::memory_order_release);
         {
             std::lock_guard<std::mutex> lock(self.queue_mutex_);
-            if (self.stopping_ || self.pending_bytes_ >= self.commit_bytes_) {
-                return false;
-            }
+            if (has_work()) return false;
             self.wake_state_ = state;
         }
         const std::uint8_t before = state->latch.on_suspended();
@@ -206,6 +218,9 @@ coro::detail::Coro Committer::run() {
             std::lock_guard<std::mutex> lock(queue_mutex_);
             if (stopping_) break;
         }
+#if DFTRACER_UTILS_TEST_PROBES
+        if (record_task_held().load(std::memory_order_acquire)) continue;
+#endif
         if (gate_.request == nullptr) {
             coro::BlockingRegion blocking;
             // A failure latches; the next flush or close reports it.
@@ -892,6 +907,11 @@ void CommitterTestHook::reset() {
     sync_calls().store(0, std::memory_order_relaxed);
     record_failure_armed().store(false, std::memory_order_relaxed);
     sync_failure_armed().store(false, std::memory_order_relaxed);
+    record_task_held().store(false, std::memory_order_release);
+}
+
+void CommitterTestHook::hold_record_task(bool hold) {
+    record_task_held().store(hold, std::memory_order_release);
 }
 
 void CommitterTestHook::fail_next_sync(bool fail) {

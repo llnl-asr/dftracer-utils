@@ -11,6 +11,7 @@
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/expr_handle.h>
 #include <dftracer/utils/dataframe/internal/view_builder.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -222,6 +223,22 @@ TEST_SUITE("eval inputs in place") {
         in.push_back(strings(M, true));
         for (const Series& c : in) flat.push_back(joined(c));
         compare(in, flat, false);
+    }
+
+    TEST_CASE(
+        "a plain column of only nulls takes the type its expression names") {
+        const std::int64_t values[] = {1, 2};
+        const Series none = Series::nulls(TypeId::Int64, 2);
+        const Series some = Series::flat_i64(values, 2);
+        const Series* in[] = {&none, &some};
+        const Expr named[] = {expr_typed_col(0, TypeId::String),
+                              expr_typed_col(1, TypeId::String), expr_col(0)};
+        const dstd::Vector<Series> got =
+            dftu_utils_test::eval_many_ok(named, in);
+        CHECK(got[0].type() == TypeId::String);
+        CHECK(got[0].null_count() == 2);
+        CHECK(got[1].type() == TypeId::Int64);
+        CHECK(got[2].type() == TypeId::Int64);
     }
 
     TEST_CASE("a gather of no rows from a chunked column is empty and typed") {

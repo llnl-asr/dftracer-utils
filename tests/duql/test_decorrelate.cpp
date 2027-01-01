@@ -56,9 +56,9 @@ TEST_SUITE("duql decorrelate") {
         REQUIRE(d);
         REQUIRE(d->outer.size() == 1);
         CHECK(syntax::to_text(*d->outer[0]) == "name");
-        CHECK(d->names == dstd::Vector<dstd::String>{"__ck0"});
+        CHECK(d->names == dstd::Vector<dstd::String>{"[duql]key_0"});
         CHECK(has(syntax::to_text(*d->side),
-                  {"dur > 1", "group __ck0 = name", "__correlated_value"}));
+                  {"dur > 1", "group [duql]key_0 = name", "[duql]value"}));
         REQUIRE(d->empty);
         CHECK(has(syntax::to_text(*d->empty), {"where false", "agg"}));
     }
@@ -73,7 +73,8 @@ TEST_SUITE("duql decorrelate") {
         CHECK(syntax::to_text(*d->outer[0]) == "run * 2");
         CHECK(syntax::to_text(*d->outer[1]) == "name");
         CHECK(!d->empty);
-        CHECK(has(syntax::to_text(*d->side), {"select dur", "__ck0", "__ck1"}));
+        CHECK(has(syntax::to_text(*d->side),
+                  {"select dur", "[duql]key_0", "[duql]key_1"}));
     }
 
     TEST_CASE("a derive after the where keeps the keys in a derive") {
@@ -82,7 +83,7 @@ TEST_SUITE("duql decorrelate") {
                 "count() }",
                 true);
         REQUIRE(d);
-        CHECK(has(syntax::to_text(*d->side), {"derive __ck0 = run"}));
+        CHECK(has(syntax::to_text(*d->side), {"derive [duql]key_0 = run"}));
     }
 
     TEST_CASE("the quantified record is not the enclosing row") {
@@ -109,8 +110,7 @@ TEST_SUITE("duql decorrelate") {
         CHECK(d->read == RangeRead::Max);
         CHECK(!d->empty);
         CHECK(has(syntax::to_text(*d->side),
-                  {"dur > 1", "select __correlated_value = dur",
-                   "__correlated_range = ts"}));
+                  {"dur > 1", "select [duql]value = dur", "[duql]range = ts"}));
     }
 
     TEST_CASE("a flipped bound, a between band and keys") {
@@ -128,7 +128,7 @@ TEST_SUITE("duql decorrelate") {
         CHECK(syntax::to_text(*d->high->outer) == "hi * 2");
         CHECK(d->read == RangeRead::Count);
         CHECK(has(syntax::to_text(*d->side),
-                  {"__ck0 = pid", "__correlated_range = ts + 1"}));
+                  {"[duql]key_0 = pid", "[duql]range = ts + 1"}));
         const auto f =
             run("from data | where ^.ts > ts | agg { c = count() }", true);
         REQUIRE(f);
@@ -155,8 +155,8 @@ TEST_SUITE("duql decorrelate") {
         const auto g = run("from data | where ts < ^.ts | group fd {}", false);
         REQUIRE(g);
         CHECK(g->read == RangeRead::Rows);
-        CHECK(has(syntax::to_text(*g->side),
-                  {"select fd", "__correlated_range = ts"}));
+        CHECK(
+            has(syntax::to_text(*g->side), {"select fd", "[duql]range = ts"}));
         const auto b =
             run("from data | where ts between 0 and ^.ts | select dur", true);
         REQUIRE(b);

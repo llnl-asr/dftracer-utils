@@ -229,12 +229,13 @@ std::uint64_t rollup_key(dstd::PathView gz, dstd::StringView rules,
     add("3");
     add("reads=root");
     add("integers=exact");
+    add("text=unicode");
     add(dstd::to_string(
         dftu_utils_test::ok(trace::index::get_schema("dftracer"))
             ->params_hash()));
     add(gz.str());
     add(dstd::to_string(st.size));
-    add(dstd::to_string(static_cast<long long>(st.mtime)));
+    add(dstd::to_string(static_cast<long long>(st.mtime_ns)));
     add("");
     add(dstd::to_string(static_cast<int>(Phase::Any)));
     add("rows=data");

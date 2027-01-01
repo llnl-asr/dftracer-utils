@@ -454,7 +454,7 @@ coro::CoroTask<dstd::Result<dstd::Optional<ReadPlan>>> plan_indexed(
     if (!found || !*found) co_return dstd::Optional<ReadPlan>{};
     const auto& ref = *found;
     if (snapshot.freshness(
-            logical, index::SourceStat{static_cast<std::uint64_t>(st.mtime),
+            logical, index::SourceStat{static_cast<std::uint64_t>(st.mtime_ns),
                                        st.size}) != Freshness::Current)
         co_return dstd::Optional<ReadPlan>{};
     auto meta = index::file_metadata(snapshot, *ref);

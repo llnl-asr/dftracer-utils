@@ -720,7 +720,9 @@ class Pipe {
     }
     Pipe define(dstd::StringView name, detail::List<dstd::String> params,
                 const Col& body) const {
-        return define_text(name, params, body.raw(), body.error());
+        // A field such as `sort` at the start would read as a stage.
+        return define_text(name, params, dstd::fmt<"({})">(body.raw()),
+                           body.error());
     }
     /// `def name(params) = stages;`: a pipeline macro. `body` must not start
     /// with a source.

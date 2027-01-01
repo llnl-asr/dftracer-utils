@@ -53,13 +53,15 @@ TEST_SUITE("FoldShapes") {
             {R"j({"o":{"a":{"b":1,"c":[1,2]},"z":"q"},"e":[],"n":null})j",
              "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- "
              "args{\"o.a.b\"=i1 "
-             "\"o.a.c.0\"=i1 \"o.a.c.1\"=i2 \"o.z\"=s\"q\"} top{} sp{\"e\":3 "
-             "\"n\":0} lv{o.a.b:2 o.a.c.0:2 o.a.c.1:2 o.z:5 e:136 n:0} unc=0 "
+             "\"o.a.c.0\"=i1 \"o.a.c.1\"=i2 \"o.z\"=s\"q\"} top{} "
+             "sp{\"o.a.c\":7 \"e\":3 \"n\":0} lv{o.a.b:2 o.a.c.0:2 o.a.c.1:2 "
+             "o.z:5 e:136 n:0} unc=0 "
              "bp=1"},
             {R"j([{"k":1},[2],"s"])j",
              "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- "
              "args{\"0.k\"=i1 "
-             "\"1.0\"=i2 \"2\"=s\"s\"} top{} sp{} lv{0.k:2 1.0:2 2:5} unc=0 "
+             "\"1.0\"=i2 \"2\"=s\"s\"} top{} sp{\"1\":7} lv{0.k:2 1.0:2 2:5} "
+             "unc=0 "
              "bp=1"},
             {R"j({"b":123456789012345678901234567890,"u":18446744073709551615,"f":2.5,"t":true})j",
              "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- "
@@ -98,14 +100,14 @@ TEST_SUITE("FoldShapes") {
              "\"io.len.0\"=i1 \"io.len.1.k\"=s\"v\" \"cqe.raw_ns\"=i7 "
              "\"size\"=i4096 \"tags.0.name\"=s\"a\" \"tags.1.name\"=s\"b\"} "
              "top{\"type\"=i3 \"l.1\"=i2 \"a.b.c\"=i5 \"id\"=i5} "
-             "sp{\"a.b\":6t}"},
+             "sp{\"io.len\":7 \"tags\":7 \"a.b\":6t}"},
             {CAPTURE_LINES[2],
              "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=\"n\" fh=- hh=- "
              "args{\"a\"=i1} top{\"type\"=s\"t\" \"id.x\"=i1} sp{\"id\":6t}"},
             {CAPTURE_LINES[3],
              "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- "
              "args{\"hosts.0\"=s\"h0\" \"hosts.1\"=s\"h1\" \"k.q\"=i2} top{} "
-             "sp{\"type\":4t \"id\":3t}"},
+             "sp{\"hosts\":7 \"type\":4t \"id\":3t}"},
             {CAPTURE_LINES[8],
              "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- "
              "args{\"big\"=s\"123456789012345678901234567890\" "

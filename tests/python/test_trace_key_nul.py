@@ -1615,7 +1615,7 @@ def test_a_first_group_skips_the_lists_of_a_field_rows_hold_as_a_list(
 def test_a_first_group_of_a_field_it_reads_only_in_aggregates_folds_in_the_scan(tmp_path, fmt):
     viewer = _rows_trace(tmp_path, fmt, ['{"a":{"b":[5]}}', '{"a":{"b":4}}'])
     plan = viewer.duql("group pid { m = sum(a.b) }").explain()
-    assert "__duql_agg_0" in plan.splitlines()[0]
+    assert "[duql]agg_0" in plan.splitlines()[0]
     assert "without lists" not in viewer.explain_duql("group pid { m = sum(a.b) }")
 
 

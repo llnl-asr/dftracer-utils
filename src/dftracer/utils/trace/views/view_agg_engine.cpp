@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/calendar.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/common/str_format.h>
@@ -47,11 +48,11 @@ namespace dftracer::utils::trace::views::detail {
 // Hidden columns the shared derivation materializes on top of the base frame.
 // Both the streaming path (prepare_engine_group's with_column exprs) and the
 // fused fold (build_agg_input_frame) key/scale on these exact names.
-static constexpr const char* SCALED_TS_COL = "__view_agg_engine_scaled_ts";
-static constexpr const char* SCALED_DUR_COL = "__view_agg_engine_scaled_dur";
-static constexpr const char* SCALED_TE_COL = "__view_agg_engine_scaled_te";
-static constexpr const char* CAT_KEY_COL = "__view_agg_engine_cat_key";
-static constexpr const char* BUCKET_KEY_COL = "__view_agg_engine_time_bucket";
+static constexpr const char* SCALED_TS_COL = "[agg]scaled_ts";
+static constexpr const char* SCALED_DUR_COL = "[agg]scaled_dur";
+static constexpr const char* SCALED_TE_COL = "[agg]scaled_te";
+static constexpr const char* CAT_KEY_COL = "[agg]cat_key";
+static constexpr const char* BUCKET_KEY_COL = "[agg]time_bucket";
 
 namespace {
 
@@ -91,6 +92,22 @@ dstd::String value_select_token(dstd::StringView field, bool by_path) {
     dstd::String token(AGG_DERIVED_PREFIX);
     token.append(field);
     return token;
+}
+
+// The token of what the doubles of the `by` column of `field` lost, empty for a
+// column whose type every row has.
+dstd::String lost_by_token(dstd::StringView field, bool by_path) {
+    const bool is_arg =
+        !is_derived_field(field, by_path) &&
+        row_key_source(field, by_path).kind == RowKeySource::Kind::Arg;
+    return is_arg ? lost_token(field) : dstd::String();
+}
+
+std::int64_t bucket_offset(const ViewPlan& plan) {
+    return plan.time_bucket_us
+               ? static_cast<std::int64_t>(plan.bucket_origin_us %
+                                           plan.time_bucket_us)
+               : 0;
 }
 
 bool has_occupancy(const ViewPlan& plan) {
@@ -556,21 +573,20 @@ dstd::String agg_value_base_field(dstd::StringView value_name) {
     return dstd::String(value_name);
 }
 
+static dataframe::AggStatePtr empty_state(const AggInputSpec& spec) {
+    return dataframe::agg_new(dataframe::lower_group_aggs(spec.gaggs).specs,
+                              spec.dyn_specs);
+}
+
 dstd::Optional<dataframe::Schema> aggregated_output_schema(
     const ViewPlan& plan_in) {
     if (plan_in.auto_numeric_metrics) return dstd::nullopt;
     if (!resolve_record_schema(plan_in)) return dstd::nullopt;
-    const auto origin = resolve_bucket_origin(plan_in);
-    if (!origin) return dstd::nullopt;
-    const ViewPlan& plan = *origin;
+    const ViewPlan& plan = plan_in;
     ensure_schema(plan);
     auto made = make_agg_input_spec(plan);
     if (!made) return dstd::nullopt;
-    AggInputSpec& spec = *made;
-    dataframe::LoweredGroupAggs lowered =
-        dataframe::lower_group_aggs(spec.gaggs);
-    dataframe::AggStatePtr st =
-        dataframe::agg_new(std::move(lowered.specs), spec.dyn_specs);
+    const dataframe::AggStatePtr st = empty_state(*made);
     auto finalized = finalize_engine_result(*st, plan);
     if (!finalized) return dstd::nullopt;
     dataframe::DataFrame r = std::move(*finalized);
@@ -610,7 +626,7 @@ dstd::Result<dataframe::DataFrame> finalize_engine_result(
         dataframe::AggStatePtr clipped = dataframe::agg_clip_occupancy(
             st, win.first, win.second,
             static_cast<std::int64_t>(plan.time_bucket_us), plan.time_scale,
-            static_cast<std::int64_t>(plan.bucket_origin_us));
+            bucket_offset(plan));
         dataframe::DataFrame r = dataframe::agg_finalize(*clipped, names);
         if (auto checked = dataframe::agg_check(*clipped); !checked)
             return checked.error();
@@ -736,6 +752,10 @@ dstd::Result<AggInputSpec> make_agg_input_spec(const ViewPlan& plan) {
                     mask_col(s.field, g.column);
                     mask_col(s.by, g.by);
                 }
+                if (s.op == AggOp::ArgMax && !computed_name(s.by))
+                    if (const auto lost = lost_by_token(s.by, by_path);
+                        !lost.empty())
+                        g.args.push_back(masked(lost));
             }
             if (s.op == AggOp::ArgMax || s.op == AggOp::SetUnion)
                 text_gaggs.push_back(std::move(g));
@@ -781,6 +801,9 @@ dstd::Result<AggInputSpec> make_agg_input_spec(const ViewPlan& plan) {
             else
                 add_field(masked(value_select_token(*f, by_path)));
         }
+        if (s.op == AggOp::ArgMax && !is_computed(s.by))
+            if (const auto lost = lost_by_token(s.by, by_path); !lost.empty())
+                add_select(masked(lost));
     }
     if (has_bucket) add_field(clip_ts);
     if (has_occ) {
@@ -805,6 +828,8 @@ dstd::Result<AggInputSpec> make_agg_input_spec(const ViewPlan& plan) {
         add_computed(c, false);
         if (masked_computed.count(c.name)) add_computed(c, true);
     }
+    // A literal still needs one column to give the evaluator its row count.
+    if (!spec.computed.empty() && spec.select.empty()) add_select("ts");
 
     // build_row_frame would pre-scale+round ts/dur; bucketing/occupancy/scaled
     // aggs need the raw values and reapply time_scale below as the fold does
@@ -820,7 +845,7 @@ dstd::Result<AggInputSpec> make_agg_input_spec(const ViewPlan& plan) {
     for (std::size_t i = 0; i < plan.group_by.size(); ++i) {
         const GroupKey& gk = plan.group_by[i];
         if (gk.transform == GroupKey::Transform::None) continue;
-        tf_col[i] = "__view_agg_engine_tf_" + dstd::to_string(i);
+        tf_col[i] = "[agg]tf_" + dstd::to_string(i);
         key_transformed[i] = 1;
         spec.transforms.push_back({gk, key_fields[i], tf_col[i]});
         if (key_is_resolved(gk.kind)) spec.transform_wants_resolver = true;
@@ -842,11 +867,13 @@ dstd::Result<AggInputSpec> make_agg_input_spec(const ViewPlan& plan) {
     // fold applies time_scale, floors (ts*scale - origin)/interval toward -inf,
     // rescales by the interval width, and shifts back by origin.
     if (has_bucket) {
-        spec.bucket_ts_src = clip_ts;
-        spec.bucket_scale = plan.time_scale;
-        spec.bucket_interval = static_cast<double>(plan.time_bucket_us);
-        spec.bucket_w = static_cast<std::int64_t>(plan.time_bucket_us);
-        spec.bucket_origin = static_cast<std::int64_t>(plan.bucket_origin_us);
+        if (plan.time_bucket_us > std::numeric_limits<std::int64_t>::max() ||
+            !(plan.time_scale > 0 && std::isfinite(plan.time_scale)))
+            return common::make_error(common::ErrorCode::InvalidArgument,
+                                      "invalid time bucket width or scale");
+        spec.bucket = {clip_ts, plan.time_scale,
+                       static_cast<std::int64_t>(plan.time_bucket_us),
+                       bucket_offset(plan)};
         spec.group_key_names.insert(spec.group_key_names.begin(),
                                     BUCKET_KEY_COL);
     }
@@ -896,9 +923,10 @@ static double cell_as_double(const dataframe::Series& c, std::int64_t r) {
     }
 }
 
-static void append_transform_columns(
+static dstd::Result<void> append_transform_columns(
     dataframe::DataFrame& frame,
     dstd::Span<const AggInputSpec::Transform> transforms,
+    const AggInputSpec::TimeBucket& bucket,
     const dftracer::utils::trace::index::plan::GroupResolver* resolver) {
     for (const AggInputSpec::Transform& t : transforms) {
         const dataframe::Series& src = frame.columns[static_cast<std::size_t>(
@@ -911,6 +939,31 @@ static void append_transform_columns(
                                              resolver));
             }));
     }
+    if (bucket.src_col.empty()) return {};
+    const auto& ts = frame.columns[static_cast<std::size_t>(
+        frame.column_index(bucket.src_col))];
+    const std::int64_t n = frame.num_rows();
+    dstd::Vector<std::int64_t> keys;
+    keys.reserve(static_cast<std::size_t>(n));
+    if (ts.type() != dataframe::TypeId::Uint64)
+        dstd::fatal("agg engine: unexpected numeric column type");
+    const auto* times = ts.data<std::uint64_t>();
+    for (std::int64_t r = 0; r < n; ++r) {
+        const auto key = common::time_bucket_start(times[r], bucket.width,
+                                                   bucket.origin, bucket.scale);
+        if (key > std::numeric_limits<std::int64_t>::max() ||
+            key < std::numeric_limits<std::int64_t>::min())
+            return common::make_error(common::ErrorCode::InvalidArgument,
+                                      "time bucket outside int64");
+        keys.push_back(static_cast<std::int64_t>(key));
+    }
+    frame.names.emplace_back(BUCKET_KEY_COL);
+    const auto* values = keys.data();
+    frame.columns.push_back(
+        n ? dataframe::Series::from_borrowed(dataframe::TypeId::Int64, values,
+                                             n, std::move(keys))
+          : dataframe::Series::flat_i64(nullptr, 0));
+    return {};
 }
 
 namespace {
@@ -924,11 +977,13 @@ class TransformSource final : public dataframe::Source {
     TransformSource(
         dstd::SharedPtr<const dataframe::Source> inner,
         dstd::Vector<AggInputSpec::Transform> tfs,
+        AggInputSpec::TimeBucket bucket,
         dstd::SharedPtr<
             const dftracer::utils::trace::index::plan::GroupResolver>
             resolver)
         : inner_(std::move(inner)),
           tfs_(std::move(tfs)),
+          bucket_(std::move(bucket)),
           resolver_(std::move(resolver)) {}
 
     dataframe::Schema schema() const override {
@@ -952,16 +1007,19 @@ class TransformSource final : public dataframe::Source {
         auto learning = inner_->with_types();
         auto inner = co_await std::move(learning);
         if (inner && *inner)
-            inner = dstd::make_shared<const TransformSource>(std::move(*inner),
-                                                             tfs_, resolver_);
+            inner = dstd::make_shared<const TransformSource>(
+                std::move(*inner), tfs_, bucket_, resolver_);
         co_return std::move(inner);
     }
     coro::CoroTask<dstd::Result<dstd::Optional<dataframe::DataFrame>>> no_rows()
         const override {
         auto reading = inner_->no_rows();
         auto read = co_await std::move(reading);
-        if (read && *read)
-            append_transform_columns(**read, tfs_, resolver_.get());
+        if (read && *read) {
+            auto added = append_transform_columns(**read, tfs_, bucket_,
+                                                  resolver_.get());
+            if (!added) co_return added.error();
+        }
         co_return std::move(read);
     }
 
@@ -987,6 +1045,10 @@ class TransformSource final : public dataframe::Source {
             in.fields.push_back(dataframe::Field{
                 dstd::String(t.out_col),
                 dataframe::scalar(dataframe::TypeId::String), true});
+        if (!bucket_.src_col.empty())
+            in.fields.push_back(dataframe::Field{
+                BUCKET_KEY_COL, dataframe::scalar(dataframe::TypeId::Int64),
+                false});
         return in;
     }
 
@@ -997,6 +1059,7 @@ class TransformSource final : public dataframe::Source {
             : in_(std::move(in)),
               inner_schema_(src.inner_->schema()),
               tfs_(src.tfs_),
+              bucket_(src.bucket_),
               resolver_(src.resolver_),
               projection_(std::move(projection)) {}
 
@@ -1010,7 +1073,10 @@ class TransformSource final : public dataframe::Source {
             dataframe::DataFrame f;
             f.names = names_;
             f.columns = std::move(m.columns);
-            append_transform_columns(f, tfs_, resolver_.get());
+            if (auto result =
+                    append_transform_columns(f, tfs_, bucket_, resolver_.get());
+                !result)
+                co_return result.error();
             if (!projection_.empty()) {
                 auto selected = f.select(projection_);
                 if (!selected) co_return selected.error();
@@ -1059,16 +1125,23 @@ class TransformSource final : public dataframe::Source {
                     "agg engine: a scan morsel holds {} columns but names {}">(
                     common::ErrorCode::Internal, m.columns.size(),
                     names_.size());
+            auto has_column = [&](dstd::StringView name) {
+                return std::any_of(names_.begin(), names_.end(),
+                                   [&](const dstd::SharedString& n) {
+                                       return dstd::StringView(n) == name;
+                                   });
+            };
             for (const AggInputSpec::Transform& t : tfs_)
-                if (std::none_of(names_.begin(), names_.end(),
-                                 [&](const dstd::SharedString& n) {
-                                     return dstd::StringView(n) ==
-                                            dstd::StringView(t.src_col);
-                                 }))
+                if (!has_column(t.src_col))
                     return common::make_error<
                         "agg engine: the scan gave no column '{}' for a group "
                         "key">(common::ErrorCode::Internal,
                                dstd::StringView(t.src_col));
+            if (!bucket_.src_col.empty() && !has_column(bucket_.src_col))
+                return common::make_error<
+                    "agg engine: the scan gave no time column '{}'">(
+                    common::ErrorCode::Internal,
+                    dstd::StringView(bucket_.src_col));
             last_ids_ = ids;
             last_intern_ = intern;
             named_once_ = true;
@@ -1078,6 +1151,7 @@ class TransformSource final : public dataframe::Source {
         dstd::UniquePtr<dataframe::Cursor> in_;
         dataframe::Schema inner_schema_;
         dstd::Vector<AggInputSpec::Transform> tfs_;
+        AggInputSpec::TimeBucket bucket_;
         dstd::SharedPtr<
             const dftracer::utils::trace::index::plan::GroupResolver>
             resolver_;
@@ -1092,6 +1166,7 @@ class TransformSource final : public dataframe::Source {
 
     dstd::SharedPtr<const dataframe::Source> inner_;
     dstd::Vector<AggInputSpec::Transform> tfs_;
+    AggInputSpec::TimeBucket bucket_;
     // Shared, so the plan can run after the ViewPlan that built it is gone.
     dstd::SharedPtr<const dftracer::utils::trace::index::plan::GroupResolver>
         resolver_;
@@ -1116,7 +1191,10 @@ dstd::Result<dataframe::DataFrame> build_agg_input_frame(
     dataframe::DataFrame& f = *base;
     const std::int64_t n = f.num_rows();
 
-    append_transform_columns(f, spec.transforms, resolver);
+    if (auto result =
+            append_transform_columns(f, spec.transforms, spec.bucket, resolver);
+        !result)
+        return result.error();
 
     if (!spec.computed.empty()) {
         dstd::Vector<const dataframe::Series*> inputs;
@@ -1142,7 +1220,7 @@ dstd::Result<dataframe::DataFrame> build_agg_input_frame(
         }
     }
 
-    // cat/bucket/scale sources are select tokens; map each to its built frame
+    // cat/scale sources are select tokens; map each to its built frame
     // column (te's derived token resolves to "te").
     auto col_by_token = [&](dstd::StringView tok) -> const dataframe::Series& {
         return f.columns[static_cast<std::size_t>(
@@ -1171,21 +1249,6 @@ dstd::Result<dataframe::DataFrame> build_agg_input_frame(
         f.columns.push_back(dataframe::Series::strings(
             dstd::Span<const dstd::StringView>(views),
             any_null ? vbits.data() : nullptr));
-    }
-
-    if (!spec.bucket_ts_src.empty()) {
-        const dataframe::Series& ts = col_by_token(spec.bucket_ts_src);
-        dstd::Vector<std::int64_t> b(static_cast<std::size_t>(n));
-        for (std::int64_t r = 0; r < n; ++r) {
-            const double rel = cell_as_double(ts, r) * spec.bucket_scale -
-                               static_cast<double>(spec.bucket_origin);
-            const auto fl = static_cast<std::int64_t>(
-                std::floor(rel / spec.bucket_interval));
-            b[static_cast<std::size_t>(r)] =
-                fl * spec.bucket_w + spec.bucket_origin;
-        }
-        f.names.emplace_back(BUCKET_KEY_COL);
-        f.columns.push_back(dataframe::Series::flat_i64(b.data(), n));
     }
 
     auto scale_into = [&](dstd::StringView src_tok, dstd::StringView out) {
@@ -1240,6 +1303,7 @@ coro::CoroTask<dstd::Result<EnginePrep>> prepare_engine_group(
     next->time_bucket_us = 0;
     next->bucket_origin_us = 0;
     next->bucket_origin_min = false;
+    next->has_bucket_origin = false;
     next->time_scale = spec.base_time_scale;
 
     dstd::SharedPtr<const ViewPlan> raw(std::move(next));
@@ -1248,9 +1312,10 @@ coro::CoroTask<dstd::Result<EnginePrep>> prepare_engine_group(
 
     // Group-key transforms: the engine has no dirname/basename/bucket string
     // expr, so each streamed morsel gets its transformed key columns in C++.
-    if (!spec.transforms.empty())
+    if (!spec.transforms.empty() || !spec.bucket.src_col.empty())
         source = dstd::make_shared<TransformSource>(
-            std::move(source), spec.transforms,
+            std::move(source), std::move(spec.transforms),
+            std::move(spec.bucket),
             spec.transform_wants_resolver ? ensure_resolver(plan) : nullptr);
     dataframe::LazyFrame lf = dataframe::LazyFrame::scan(std::move(source))
                                   .memory_budget(plan.memory_budget);
@@ -1267,26 +1332,11 @@ coro::CoroTask<dstd::Result<EnginePrep>> prepare_engine_group(
     };
 
     if (!spec.cat_lower_src.empty())
-        lf = lf.with_column(CAT_KEY_COL,
-                            dataframe::expr_lower(dataframe::expr_col(
-                                col_index(spec.cat_lower_src))));
-
-    if (!spec.bucket_ts_src.empty()) {
-        dataframe::Expr ts_d = dataframe::expr_cast(
-            dataframe::TypeId::Float64,
-            dataframe::expr_col(col_index(spec.bucket_ts_src)));
-        dataframe::Expr rel =
-            ts_d * dataframe::expr_lit(spec.bucket_scale) -
-            dataframe::expr_lit(static_cast<double>(spec.bucket_origin));
-        dataframe::Expr floored = dataframe::expr_unary(
-            dataframe::UnaryOp::Floor,
-            rel / dataframe::expr_lit(spec.bucket_interval));
-        dataframe::Expr bucket =
-            dataframe::expr_cast(dataframe::TypeId::Int64, floored) *
-                dataframe::expr_lit(spec.bucket_w) +
-            dataframe::expr_lit(spec.bucket_origin);
-        lf = lf.with_column(BUCKET_KEY_COL, bucket);
-    }
+        lf = lf.with_column(
+            CAT_KEY_COL,
+            dataframe::expr_str_map(
+                dataframe::StrMapOp::AsciiLower,
+                dataframe::expr_col(col_index(spec.cat_lower_src))));
 
     auto scale_col = [&](dstd::StringView src_name, dstd::StringView out) {
         if (src_name.empty()) return;
@@ -1322,6 +1372,20 @@ coro::CoroTask<dstd::Result<dataframe::DataFrame>> finalize_scan_result(
         if (!bound) co_return bound.error();
     }
     co_return finalize_engine_result(state, plan);
+}
+
+coro::CoroTask<dstd::Result<dataframe::DataFrame>> aggregated_no_rows(
+    const ViewPlan& plan) {
+    if (auto resolved = resolve_record_schema(plan); !resolved)
+        co_return resolved.error();
+    ensure_schema(plan);
+    auto spec = make_agg_input_spec(plan);
+    if (!spec) co_return spec.error();
+    const dataframe::AggStatePtr state = empty_state(*spec);
+    auto finalizing = finalize_scan_result(*state, plan);
+    auto made = co_await std::move(finalizing);
+    if (!made) co_return made;
+    co_return dataframe::no_rows_of(*made);
 }
 
 namespace {
@@ -1361,6 +1425,8 @@ dstd::Result<ScanRules> watched_scan_rules(ViewPlan& plan) {
         plan.saw_call_totals = dstd::make_shared<std::atomic<bool>>(false);
     return rules;
 }
+
+}  // namespace
 
 // Folds the events of `plan` as frames. The frame is not the answer when @ref
 // saw_call_totals is true afterwards.
@@ -1405,15 +1471,13 @@ coro::CoroTask<dstd::Result<dataframe::DataFrame>> collect_frames(
     co_return finalize_engine_frame(std::move(*joined), plan, ep.dyn_specs);
 }
 
-}  // namespace
-
 coro::CoroTask<dstd::Result<dataframe::DataFrame>> run_collect_via_engine(
     const ViewPlan& plan_in) {
     if (auto resolved = resolve_record_schema(plan_in); !resolved)
         co_return resolved.error();
-    auto origin = resolve_bucket_origin(plan_in);
+    ViewPlan plan = plan_in;
+    const auto origin = co_await set_bucket_origin(plan);
     if (!origin) co_return origin.error();
-    ViewPlan plan = std::move(*origin);
     ensure_schema(plan);
 
     // The rollup carries occupancy delta-maps (bootstrap/tier do not), so it is
@@ -1454,9 +1518,9 @@ coro::CoroTask<dstd::Result<dataframe::AggStatePtr>> build_engine_agg_state(
     const ViewPlan& plan_in) {
     if (auto resolved = resolve_record_schema(plan_in); !resolved)
         co_return resolved.error();
-    auto origin = resolve_bucket_origin(plan_in);
+    ViewPlan plan = plan_in;
+    const auto origin = co_await set_bucket_origin(plan);
     if (!origin) co_return origin.error();
-    ViewPlan plan = std::move(*origin);
     ensure_schema(plan);
     dataframe::AggStatePtr scanned;
     // Named, not awaited in the condition: GCC 12.1 miscompiles a co_await in

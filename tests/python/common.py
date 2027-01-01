@@ -4,6 +4,7 @@
 Common test utilities for  Python bindings tests
 """
 
+import ast
 import gc
 import glob
 import gzip
@@ -36,6 +37,31 @@ def peak():
     with open("/proc/self/status") as status:
         return next(int(l.split()[1]) for l in status if l.startswith("VmHWM:")) * 1024
 """
+
+
+def eval_null_by_zero(frame, text: str):
+    """``frame.eval(text)`` of pandas with each ``//`` and ``%`` of whole numbers
+    missing where the divisor is 0. Any other row, and a float by zero, keeps
+    the answer of pandas."""
+
+    class Divisors(ast.NodeTransformer):
+        def visit_BinOp(self, n):
+            self.generic_visit(n)
+            if not isinstance(n.op, (ast.FloorDiv, ast.Mod)):
+                return n
+            sides = f"{ast.unparse(n.left)}, {ast.unparse(n.right)}"
+            return ast.parse(f"by_zero({ast.unparse(n)}, {sides})", mode="eval").body
+
+    def whole(v):
+        return isinstance(v, int) or getattr(getattr(v, "dtype", None), "kind", "f") in "iu"
+
+    def by_zero(quotient, left, right):
+        if not whole(left) or not whole(right) or (isinstance(right, int) and right != 0):
+            return quotient
+        return quotient.mask(left == left if isinstance(right, int) else right == 0)
+
+    lined = ast.unparse(Divisors().visit(ast.parse(text))).replace("by_zero(", "@by_zero(")
+    return frame.eval(lined, engine="python", local_dict={"by_zero": by_zero})
 
 
 def skip_below_pandas3() -> None:

@@ -11,10 +11,12 @@
 #include <dftracer/utils/trace/index/build/resolve_and_build.h>
 #include <dftracer/utils/trace/index/build/resolver.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_config.h>
+#include <dftracer/utils/trace/views/view_executor.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <trace/views/test_view_common.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
@@ -128,6 +130,69 @@ struct NullSink : ExportSink {
 }  // namespace
 
 TEST_SUITE("ViewIndexFreshness") {
+    TEST_CASE("the bucket origin skips indexed metadata") {
+        TestEnvironment env(10);
+        const auto plain = env.dir() / "meta.pfw";
+        {
+            FileOut out(plain);
+            out << R"({"name":"CM","ph":4,"pid":0,"tid":0,"ts":0,"args":{"name":"time_metric","value":"NS"}})"
+                << "\n";
+        }
+        const auto meta = gzip_pfw(plain.str());
+        const auto data = env.dir() / "data.pfw.gz";
+        write_events(data, "A", 8, 0);
+        run(build_files({dstd::String(meta.str()), dstd::String(data.str())}));
+        const auto counter = dstd::make_shared<ScanCounter>();
+        const auto files =
+            run(trace::views::detail::scan::from_directory(env.dir()));
+        const auto plan = trace::views::detail::scan::time_bucket_min(
+            trace::views::detail::scan::count_scans(files, counter), 700);
+        // A scan would now fail. The index has both answers.
+        REQUIRE(dstd::fs::rename(meta, env.dir() / "away").has_value());
+        auto resolved = ok(trace::views::detail::resolve_bucket_origin(*plan));
+        CHECK(resolved.bucket_origin_us == 1000);
+        CHECK(counter->chunks_scanned.load() == 0);
+    }
+
+    TEST_CASE("a cancelled cold query stops before choosing an origin") {
+        TestEnvironment env(10);
+        const auto data = env.dir() / "data.pfw.gz";
+        write_events(data, "A", 8, 0);
+        const auto counter = dstd::make_shared<ScanCounter>();
+        auto polls = dstd::make_shared<std::atomic<int>>(0);
+        int stop_after = 0;
+        SUBCASE("before the first file") {}
+        SUBCASE("during the minimum scan") { stop_after = 2; }
+        auto query = View::from_file(data, determine_index_path(data))
+                         .count_scans(counter)
+                         .cancel_when([polls, stop_after] {
+                             return ++*polls > stop_after;
+                         })
+                         .time_bucket_min(700)
+                         .agg({{AggOp::Count, "", "n"}});
+        auto result = query.collect().get();
+        REQUIRE_FALSE(result.has_value());
+        CHECK(result.error().is(dstd::Condition::Cancelled));
+        CHECK(counter->chunks_scanned.load() == 0);
+    }
+
+    TEST_CASE("a copy that lost the fractional second keeps its index") {
+        TestEnvironment env(10);
+        const auto data = env.dir() / "data.pfw.gz";
+        write_events(data, "A", 8, 0);
+        constexpr std::uint64_t NS = 1'700'000'000'000'000'000;
+        constexpr std::uint64_t PART = 125'000'000;
+        REQUIRE(dstd::fs::set_mtime_ns(data, NS + PART).has_value());
+        run(build_tier(data));
+        REQUIRE(dstd::fs::set_mtime_ns(data, NS).has_value());
+        auto result = run(resolve_files({dstd::String(data.str())}));
+        CHECK_FALSE(result.stale_detected);
+        CHECK(rows(dir_view(env.dir()), R"(cat == "A")") == 8);
+        const auto snapshot = index_snapshot(determine_index_path(data));
+        CHECK(require_indexed_file(snapshot, data.str()).stat().mtime ==
+              NS + PART);
+    }
+
     TEST_CASE("a rewritten trace gives the rows of its new content") {
         TestEnvironment env(10);
         REQUIRE(env.is_valid());
@@ -169,8 +234,7 @@ TEST_SUITE("ViewIndexFreshness") {
         const auto before = dstd::fs::mtime_ns(gz).value();
         REQUIRE(
             dstd::fs::set_mtime_ns(gz, before + 10'000'000'000ULL).has_value());
-        const auto want =
-            static_cast<std::uint64_t>(fileio::get_file_modification_time(gz));
+        const auto want = dstd::fs::mtime_ns(gz).value();
 
         CHECK(rows(dir_view(env.dir()), R"(cat == "A")") == MEMBER_EVENTS);
         const auto snapshot =
@@ -206,9 +270,7 @@ TEST_SUITE("ViewIndexFreshness") {
         const auto snapshot = dftu_utils_test::index_snapshot(idx);
         const auto other =
             dftu_utils_test::require_indexed_file(snapshot, f2.str());
-        CHECK(
-            other.stat().mtime ==
-            static_cast<std::uint64_t>(fileio::get_file_modification_time(f2)));
+        CHECK(other.stat().mtime == dstd::fs::mtime_ns(f2).value());
         CHECK(rows(dir_view(d2, root), R"(cat == "C")") == MEMBER_EVENTS);
         CHECK(count_by(by_cat(dir_view(d2, root)), "c") == MEMBER_EVENTS);
     }

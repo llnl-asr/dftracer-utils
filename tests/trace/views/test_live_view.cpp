@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/store/open_count.h>
+#include <dftracer/utils/trace/index/gzip/gzip_indexer.h>
 #include <dftracer/utils/trace/index/index.h>
 #include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/index/record_schema.h>
@@ -372,7 +373,25 @@ TEST_SUITE("LiveView") {
         CHECK_FALSE(rows(live).has_value());
     }
 
-    TEST_CASE("a call for new rows that fails returns none of them") {
+#if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("a file whose index cannot be written is an error") {
+        TestEnvironment env(10);
+        REQUIRE(env.is_valid());
+        const dstd::Path gz = env.dir() / "a.pfw.gz";
+        put(gz, member(0));
+        LiveView live({gz});
+        trace::index::gzip::g_fail_members_put.store(true);
+        const auto refused = live.snapshot();
+        trace::index::gzip::g_fail_members_put.store(false);
+        REQUIRE_FALSE(refused.has_value());
+        CHECK(refused.error().is(dstd::Condition::Io));
+        CHECK(refused.error().format().find("index of ") != dstd::String::npos);
+        CHECK(count(snap(live)) == ROWS);
+    }
+#endif
+
+    TEST_CASE("a call for new rows that fails returns none of them" *
+              doctest::skip(dftu_utils_test::NO_FILES_BLIND_UBSAN)) {
         int refused = 0;
         for (std::int64_t left = 0; left < 8; ++left) {
             CAPTURE(left);

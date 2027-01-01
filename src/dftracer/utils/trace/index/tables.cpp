@@ -46,6 +46,7 @@ const char* column_type_name(ColumnType t) {
         case ColumnType::Json:
             return "json";
         case ColumnType::List:
+        case ColumnType::BareList:
         case ColumnType::Unknown:
             return "";
     }

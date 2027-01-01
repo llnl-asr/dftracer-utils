@@ -88,7 +88,7 @@ std::size_t cast_bytes(const Series& c, const Series& like);
 /// The most a fresh state of the shape of `state` grows to when it folds
 /// `rows` rows of `keys` and `values` with `dyn_names` dyn columns whose names
 /// take `dyn_name_bytes`: the state's empty arrays, the name table it interns,
-/// a new group a row, as its tables grow, a growing sketch at its full size,
+/// a new group a row as its tables grow, room for the sketch bins,
 /// and the key and kept value text the new groups copy, a dictionary or view
 /// value once a row, and the Float64 copy of a Decimal value.
 std::size_t fold_bytes(const AggState& state, std::int64_t rows,

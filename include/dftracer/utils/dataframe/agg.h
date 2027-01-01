@@ -227,7 +227,8 @@ struct AggSpec {
     dstd::String fn{};  ///< Udaf: the registered name of the aggregate
     dstd::Vector<std::int32_t> args{};  ///< Udaf: the arguments after
                                         ///< `value_col`, which is argument 0
-                                        ///< (-1 when the UDAF takes none)
+                                        ///< (-1 when the UDAF takes none);
+                                        ///< ArgMax, ArgMin: as GroupAgg::args
 };
 
 /// One reduction applied to every auto-discovered dyn (per-argument) column.
@@ -454,7 +455,7 @@ dstd::Vector<dstd::String> agg_group_key(const AggState& state, std::int64_t g);
 std::size_t agg_approx_bytes(const AggState& state);
 
 /// The most a merge into or of `state` can add to its growing sketches: each
-/// group's store at its full size.
+/// group's full stores less their current heap capacity.
 std::size_t agg_sketch_growth_bytes(const AggState& state);
 
 /// The groups of `state` split by key hash into `parts` lists of group

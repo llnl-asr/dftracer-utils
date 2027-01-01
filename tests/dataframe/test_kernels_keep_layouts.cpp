@@ -239,6 +239,7 @@ const Pred PREDS[] = {
 const Pred INT_PREDS[] = {
     {"find", dftu_series_str_find, "name"},
     {"count", dftu_series_str_count, "e"},
+    {"count_matches", dftu_series_str_count_matches, "[ae]"},
 };
 
 const dftu_cmp_op CMP_OPS[] = {DFTU_CMP_EQ, DFTU_CMP_NE, DFTU_CMP_LT,
@@ -3181,6 +3182,55 @@ TEST_CASE("a group sum over a selection wraps as the flat sum does") {
     CHECK(got == want);
 }
 
+TEST_CASE("a running sum past its type is null when a call has many chunks") {
+    constexpr std::int64_t GRAIN = std::int64_t{1} << 20;
+    constexpr std::int64_t CELL = (std::int64_t{1} << 39) - 1;
+    constexpr std::int64_t FIRST = std::int64_t{1} << 62;
+    constexpr std::int64_t N = 12 * GRAIN;
+    Idx values(static_cast<std::size_t>(N), CELL);
+    std::fill_n(values.begin(), GRAIN, 0);
+    values[0] = FIRST;
+    set_parallel_backend(
+        [](void*, std::int64_t n, std::int64_t grain,
+           void (*body)(void*, std::int64_t, std::int64_t), void* ctx) {
+            body(ctx, 0, std::min(n, grain));
+            if (grain < n) body(ctx, grain, n);
+        },
+        nullptr);
+    const Series sum = Series::flat_i64(values.data(), N).cumsum();
+    set_parallel_backend(nullptr, nullptr);
+    const std::int64_t fit =
+        (std::numeric_limits<std::int64_t>::max() - FIRST) / CELL;
+    const std::int64_t last = GRAIN + fit - 1;
+    CHECK(sum.null_count() == N - 1 - last);
+    CHECK(sum.data<std::int64_t>()[last] == FIRST + fit * CELL);
+    CHECK_FALSE(sum.is_null(last));
+    CHECK(sum.is_null(last + 1));
+    CHECK(sum.is_null(N - 1));
+}
+
+TEST_CASE("a running sum is right when its two passes split in other ways") {
+    constexpr std::int64_t N = std::int64_t{1} << 22;
+    const Idx ones(static_cast<std::size_t>(N), 1);
+    int calls = 0;
+    set_parallel_backend(
+        [](void* count, std::int64_t n, std::int64_t,
+           void (*body)(void*, std::int64_t, std::int64_t), void* ctx) {
+            if ((*static_cast<int*>(count))++ % 2 == 0) {
+                body(ctx, 0, n);
+                return;
+            }
+            body(ctx, 0, n / 2);
+            body(ctx, n / 2, n);
+        },
+        &calls);
+    const Series sum = Series::flat_i64(ones.data(), N).cumsum();
+    set_parallel_backend(nullptr, nullptr);
+    CHECK(calls == 2);
+    CHECK(sum.data<std::int64_t>()[N / 2] == N / 2 + 1);
+    CHECK(sum.data<std::int64_t>()[N - 1] == N);
+}
+
 TEST_CASE("a chunked float reduce keeps the order of the flat kernel") {
     const double a[] = {1e16};
     const double b[] = {-1e16, 1};
@@ -3827,4 +3877,21 @@ TEST_CASE("a sparse filter counts a column's uses through a selection base") {
         DataFrame out = filter_raw(df, mask, positions, 1);
         CHECK(out.columns[0].handle()->encoding == Encoding::Selection);
     }
+}
+
+TEST_CASE("a narrow integer sum can exceed its 64-bit result") {
+    constexpr std::int64_t N = (std::int64_t{1} << 32) + 2;
+    constexpr auto MAX = std::numeric_limits<std::uint32_t>::max();
+    const Series one = Series::flat(TypeId::Uint32, &MAX, 1);
+    const Series repeated = constant_of(one, N, false);
+    const auto total = repeated.sum();
+    REQUIRE(total.has_value());
+    CHECK(total->tag() == DFTU_SCALAR_TAG_NULL);
+    CHECK(dftu_utils_test::ok(repeated.mean()) == static_cast<double>(MAX));
+}
+
+TEST_CASE("the sum of a null integer constant is zero") {
+    const std::int64_t value = 42;
+    const Series empty = constant_of(Series::flat_i64(&value, 1), 1, true);
+    CHECK(dftu_utils_test::ok(empty.sum()).i64() == 0);
 }

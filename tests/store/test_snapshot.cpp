@@ -180,8 +180,9 @@ void drop_summary(dstd::PathView dir) {
         .discard();
 }
 
-dstd::Vector<std::uint8_t> with_tail_version(dstd::Vector<std::uint8_t> bytes,
-                                             std::uint32_t version) {
+template <typename Edit>
+dstd::Vector<std::uint8_t> with_tail(dstd::Vector<std::uint8_t> bytes,
+                                     Edit edit) {
     REQUIRE(bytes.size() >= store::engine::FILE_TRAILER_BYTES);
     const std::uint8_t* trailer =
         bytes.data() + bytes.size() - store::engine::FILE_TRAILER_BYTES;
@@ -194,7 +195,7 @@ dstd::Vector<std::uint8_t> with_tail_version(dstd::Vector<std::uint8_t> bytes,
     bool found = false;
     for (store::engine::RecordItem& item : footer->items) {
         if (auto* tail = std::get_if<store::engine::FileTailPtr>(&item)) {
-            (*tail)->format_version = version;
+            edit(**tail);
             found = true;
         }
     }
@@ -2019,7 +2020,10 @@ TEST_SUITE("index store snapshot") {
         dstd::write_u32_le(header_two.data() + 8, 2);
         rewrite_header_crc(header_two);
         write_file(dir.file("w-header-two.dfs"), without_footer(header_two));
-        write_file(dir.file("w-tail-two.dfs"), with_tail_version(bytes, 2));
+        write_file(dir.file("w-tail-two.dfs"),
+                   with_tail(bytes, [](store::engine::FileTail& tail) {
+                       tail.format_version = 2;
+                   }));
 
         auto snapshot = open_snapshot(dir.path());
         REQUIRE(snapshot->skipped().size() == 2);
@@ -2027,6 +2031,21 @@ TEST_SUITE("index store snapshot") {
         CHECK(snapshot->skipped()[0].error.is(dstd::Condition::Unsupported));
         CHECK(dstd::String(snapshot->skipped()[1].name) == "w-tail-two.dfs");
         CHECK(snapshot->skipped()[1].error.is(dstd::Condition::Unsupported));
+        check_text(*snapshot, spec, scope, "key-a", "a");
+    }
+
+    TEST_CASE("a footer of too many directory levels is not used") {
+        auto [dir, scope, spec] =
+            snapshot_case("snapshot_tail_levels", "/traces/l.pfw");
+        dftu_utils_test::ScopedTestDir copy("snapshot_tail_levels_copy");
+        const auto bytes =
+            read_file(write_one_put(dir, spec, scope, "key-a", "a"));
+        write_file(copy.file("w-levels.dfs"),
+                   with_tail(bytes, [](store::engine::FileTail& tail) {
+                       tail.directory_levels = 9;
+                   }));
+        auto snapshot = open_snapshot(copy.path());
+        CHECK(snapshot->state(spec, scope) == ScopeState::Ready);
         check_text(*snapshot, spec, scope, "key-a", "a");
     }
 

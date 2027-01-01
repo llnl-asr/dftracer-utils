@@ -80,6 +80,7 @@ class PathNotes {
     detail::ScannedCatalogs files_;
     dstd::UniquePtr<Scratch> scratch_;
 };
+dstd::Result<void> check_lookups(const duql::Query& query);
 
 struct ViewScannerInput {
     dstd::Path file_path;

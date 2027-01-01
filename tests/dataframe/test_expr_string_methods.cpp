@@ -97,6 +97,31 @@ TEST_SUITE("expression string methods") {
              Series{dftu_series_str_case(s.handle(), DFTU_STR_SWAPCASE)});
     }
 
+    TEST_CASE("case maps and strips of all languages, and duql's of ASCII") {
+        const Series s =
+            Series::strings(dftu_utils_test::span_of<dstd::StringView>(
+                {"\xC2\xA0stra\xC3\x9F"
+                 "e\xE2\x80\x83",
+                 " \xC3\x89T\xC3\x89 "}));
+        const Expr c = expr_col(0);
+        same(run(expr_str_map(StrMapOp::Lower, c), s), s.to_lowercase());
+        same(run(expr_str_map(StrMapOp::Upper, c), s), s.to_uppercase());
+        same(run(expr_str_map(StrMapOp::Strip, c), s), s.str_strip());
+        same(run(expr_str_map(StrMapOp::Casefold, c), s),
+             Series{dftu_series_str_case(s.handle(), DFTU_STR_CASEFOLD)});
+        CHECK(run(expr_str_map(StrMapOp::Upper, c), s).string_at(0) ==
+              "\xC2\xA0STRASSE\xE2\x80\x83");
+        const Series up = run(expr_str_map(StrMapOp::AsciiUpper, c), s);
+        CHECK(up.string_at(0) ==
+              "\xC2\xA0STRA\xC3\x9F"
+              "E\xE2\x80\x83");
+        const Series low = run(expr_str_map(StrMapOp::AsciiLower, c), s);
+        CHECK(low.string_at(1) == " \xC3\x89t\xC3\x89 ");
+        const Series trimmed = run(expr_str_map(StrMapOp::AsciiStrip, c), s);
+        CHECK(trimmed.string_at(0) == s.string_at(0));
+        CHECK(trimmed.string_at(1) == "\xC3\x89T\xC3\x89");
+    }
+
     TEST_CASE("argument maps equal the eager kernels") {
         Series s = sample();
         same(run(fn(StrFn::PadStart, "*", 14), s),

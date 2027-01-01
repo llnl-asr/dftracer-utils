@@ -135,14 +135,12 @@ void put_padded(dstd::String& s, std::size_t n, const V& v, D fallback) {
     for (std::size_t k = 0; k < n; ++k)
         put(s, static_cast<W>(k < v.size() ? v[k] : fallback));
 }
-template <class Sketch>
-void put_sketches(dstd::String& s, dstd::Span<const Sketch> sketches) {
-    dstd::Vector<std::uint8_t> blob;
-    for (const Sketch& sk : sketches) {
-        sk.serialize_into(blob);
-        put(s, static_cast<std::uint32_t>(blob.size()));
-        s.append(reinterpret_cast<const char*>(blob.data()), blob.size());
-    }
+void put_sketch(dstd::String& s, const DDSketch& sketch) {
+    const auto n = static_cast<std::uint32_t>(sketch.serialized_size());
+    put(s, n);
+    const auto at = s.size();
+    s.resize(at + n);
+    sketch.write_to(reinterpret_cast<std::uint8_t*>(s.data() + at));
 }
 void put_dyn_names(dstd::String& s, const AggState& st) {
     put(s, static_cast<std::uint32_t>(st.dyn_names.size()));
@@ -218,8 +216,10 @@ struct Reader {
         for (std::size_t i = 0; i < n; ++i) {
             const std::uint32_t blen = get<std::uint32_t>();
             if (!count(blen)) return false;
-            out.push_back(Sketch::deserialize(
-                reinterpret_cast<const std::uint8_t*>(p), blen));
+            auto sketch = Sketch::try_deserialize(
+                reinterpret_cast<const std::uint8_t*>(p), blen);
+            if (!sketch) return false;
+            out.push_back(std::move(*sketch));
             p += blen;
         }
         return true;
@@ -298,7 +298,7 @@ dstd::String agg_serialize(const AggState& st, bool compact) {
     if (compact) {
         // A spill asks room for a blob of its state's size, and a blob that
         // doubles past one long value would take far more.
-        s.reserve(agg_approx_bytes(st));
+        s.reserve(agg_approx_bytes(st) + agg_sketch_spill_bytes(st));
         s.append(COMPACT_MAGIC, sizeof(COMPACT_MAGIC));
     }
     put(s, static_cast<std::uint32_t>(st.specs.size()));
@@ -370,8 +370,8 @@ dstd::String agg_serialize(const AggState& st, bool compact) {
         put_all_bytes(s, st.fl_first_s);
         put_all_bytes(s, st.fl_last_s);
     }
-    if (st.has_sketch) put_sketches<DDSketch>(s, st.sketches);
-    if (st.has_msk) put_sketches<MergeSketch>(s, st.msk);
+    for (const auto& sketch : st.sketches) put_sketch(s, sketch);
+    for (const auto& sketch : st.msk) put_sketch(s, sketch);
     put_flag(s, st.has_arg);
     if (st.has_arg) {
         put_all<std::uint64_t>(s, st.arg_by);
@@ -453,17 +453,13 @@ dstd::String agg_serialize(const AggState& st, bool compact) {
             }
         }
         if (st.dyn_has_sketch) {
-            dstd::Vector<std::uint8_t> blob;
             for (std::int64_t g = 0; g < ng; ++g) {
                 const dstd::Vector<DynSketchCell>& cells =
                     st.dyn_sketch[static_cast<std::size_t>(g)];
                 put(s, static_cast<std::uint64_t>(cells.size()));
                 for (const DynSketchCell& c : cells) {
                     put(s, c.id);
-                    c.sketch.serialize_into(blob);
-                    put(s, static_cast<std::uint32_t>(blob.size()));
-                    s.append(reinterpret_cast<const char*>(blob.data()),
-                             blob.size());
+                    put_sketch(s, c.sketch);
                 }
             }
         }
@@ -957,13 +953,14 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
                     const std::uint32_t id = r.get<std::uint32_t>();
                     const std::uint32_t blen = r.get<std::uint32_t>();
                     if (!r.count(blen)) return corrupt_blob();
-                    DDSketch sk = DDSketch::deserialize(
+                    auto sk = DDSketch::try_deserialize(
                         reinterpret_cast<const std::uint8_t*>(r.p), blen);
+                    if (!sk) return corrupt_blob();
                     r.p += blen;
                     if (id >= nnames ||
                         (!cells.empty() && cells.back().id >= id))
                         return corrupt_blob();
-                    cells.push_back(DynSketchCell{std::move(sk), id});
+                    cells.push_back(DynSketchCell{std::move(*sk), id});
                 }
             }
         }

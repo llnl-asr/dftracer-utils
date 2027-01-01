@@ -227,3 +227,29 @@ def test_expr_sort_matches_polars(descending, nulls_last):
         .to_dict()["x"]
     )
     assert got == want
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_population_shape_of_small_groups(lazy):
+    frame = dft.DataFrame({"k": [1, 1, 2, 2, 2, 2, 3], "x": [1, 2, 3, 3, 3, 3, None]})
+    source = frame.lazy() if lazy else frame
+    shape = source.group_by("k").agg(s=col("x").skew(), k4=col("x").kurt())
+    result = (shape.collect() if lazy else shape).sort("k")
+    for name, expected in (("s", 0.0), ("k4", -2.0)):
+        pair, constant, empty = result[name].to_list()
+        assert pair == pytest.approx(expected)
+        assert math.isnan(constant)
+        assert empty is None
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_population_shape_of_small_groups_over_rows(lazy):
+    frame = dft.DataFrame({"k": [1, 1, 2], "x": [1, 2, 3]})
+    source = frame.lazy() if lazy else frame
+    result = source.with_columns(s=col("x").skew().over("k"), k4=col("x").kurt().over("k"))
+    if lazy:
+        result = result.collect()
+    for name, expected in (("s", 0.0), ("k4", -2.0)):
+        first, second, single = result[name].to_list()
+        assert first == second == pytest.approx(expected)
+        assert math.isnan(single)

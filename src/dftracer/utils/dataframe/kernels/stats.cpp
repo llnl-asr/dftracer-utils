@@ -1013,7 +1013,7 @@ T* rows_of(const Series& out) {
 }
 
 // A rolling reduction of an integer column. A sum is an Int64 or a Uint64, and
-// one that leaves it refuses the column, as FRAME_SUM does.
+// one that leaves it is null, as in FRAME_SUM.
 template <class T>
 void rolling_whole(const Series& v, std::int64_t window, RollingOp op,
                    dstd::Span<const std::uint8_t> valid, Series& out) {
@@ -1035,21 +1035,34 @@ void rolling_whole(const Series& v, std::int64_t window, RollingOp op,
     using Sum =
         std::conditional_t<std::is_signed_v<T>, std::int64_t, std::uint64_t>;
     constexpr bool IS_SIGNED = std::is_signed_v<T>;
-    out = rolling_output(IS_SIGNED ? TypeId::Int64 : TypeId::Uint64, n, window,
-                         valid);
+    const TypeId type = IS_SIGNED ? TypeId::Int64 : TypeId::Uint64;
+    const auto fits = [](steps::Wide sum) {
+        return IS_SIGNED ? steps::fits_int64(sum) : steps::fits_uint64(sum);
+    };
+    out = rolling_output(type, n, window, valid);
     Sum* to = rows_of<Sum>(out);
     std::atomic<bool> overflowed{false};
     rolling_integers(p, n, window, [&](std::int64_t i, steps::Wide sum) {
         to[i] = static_cast<Sum>(sum);
-        if (!(IS_SIGNED ? steps::fits_int64(sum) : steps::fits_uint64(sum)) &&
-            bit_at(valid.data(), i)) [[unlikely]]
+        if (!fits(sum) && bit_at(valid.data(), i)) [[unlikely]]
             overflowed.store(true, std::memory_order_relaxed);
     });
     if (!overflowed.load(std::memory_order_relaxed)) return;
-    DFTRACER_UTILS_LOG_ERROR(
-        "{}",
-        steps::overflow_message("rolling sum", IS_SIGNED ? "int64" : "uint64"));
-    out = Series{};
+    // Rows of one byte of the bitmap can be on two threads.
+    dstd::Vector<std::uint8_t> held(static_cast<std::size_t>(n), 1);
+    rolling_integers(p, n, window, [&](std::int64_t i, steps::Wide sum) {
+        held[static_cast<std::size_t>(i)] = fits(sum);
+    });
+    dstd::Vector<std::uint8_t> kept(valid.begin(), valid.end());
+    for (std::int64_t i = 0; i < n; ++i)
+        if (held[static_cast<std::size_t>(i)] == 0)
+            kept[static_cast<std::size_t>(i >> 3)] &=
+                static_cast<std::uint8_t>(~(1U << (i & 7)));
+    const Series sums = std::move(out);
+    out = rolling_output(type, n, window, kept);
+    if (n > 0)
+        std::memcpy(rows_of<Sum>(out), sums.data<Sum>(),
+                    static_cast<std::size_t>(n) * sizeof(Sum));
 }
 
 }  // namespace

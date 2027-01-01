@@ -6,6 +6,7 @@
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -42,8 +43,8 @@ struct ColumnSpec {
     bool by_path = false;
     /// Columns delivered as JSON, so every batch agrees with the schema.
     dstd::SharedPtr<const CatalogForms> forms;
-    /// With an empty `select`, select tokens of columns read whole by name
-    /// after every column, so a named list or object comes as one column.
+    /// Select tokens of columns read whole by name, so a named list or object
+    /// comes as one column. An empty `select` gives them after every column.
     dstd::Span<const dstd::String> named;
     /// Of `named`, the columns that read a list or object value as null.
     dstd::Span<const dstd::String> scalar;
@@ -54,7 +55,7 @@ struct ColumnSpec {
 /// Materialize `events` into columns: build_row_frame's order for
 /// `spec.select`, then the auto-numeric dyn columns appended when
 /// `spec.emit_dyn`. An error that names the column when a value of a
-/// `spec.json` column has no JSON form.
+/// `spec.forms` JSON column has no JSON form.
 dstd::Result<dataframe::DataFrame> events_to_frame(
     EventRows events, const dftracer::utils::dstd::StringIntern& intern,
     const ColumnSpec& spec);

@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash/constants.h>
 #include <dftracer/utils/dstd/intern_cache.h>
+#include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/span.h>
@@ -863,7 +864,7 @@ TEST_SUITE("FoldOnDemand") {
              R"j({"ph":1,"args":{"l":[1,1e400,-1e400],"o":{"k":1e400}}})j",
              "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- "
              "args{\"l.0\"=i1 \"l.1\"=dinf \"l.2\"=d-inf \"o.k\"=dinf} top{} "
-             "sp{}"},
+             "sp{\"l\":7}"},
             {"ts_overflow", R"j({"ph":1,"ts":1e400,"name":"n"})j",
              "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=\"n\" fh=- hh=- args{} "
              "top{} sp{}"},
@@ -922,7 +923,7 @@ TEST_SUITE("FoldOnDemand") {
              R"j({"ph":1,"args":{"l":[18446744073709551616,1],"o":{"k":99999999999999999999}}})j",
              "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- "
              "args{\"l.0\"=s\"18446744073709551616\" \"l.1\"=i1 "
-             "\"o.k\"=s\"99999999999999999999\"} top{} sp{}"},
+             "\"o.k\"=s\"99999999999999999999\"} top{} sp{\"l\":7}"},
             {"bad_escape_ph", R"j({"ph":"\q"})j",
              "ph=0 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} "
              "sp{}"},
@@ -1155,7 +1156,8 @@ TEST_SUITE("FoldOnDemand") {
             {"exponent_overflow", R"j({"o":{"a":1.5E+999}})j",
              event("args{\"o.a\"=dinf} top{} sp{} lv{o.a:4}"), false},
             {"overflow_in_array", R"j({"l":[1,1e400,-1e400]})j",
-             event("args{\"l.0\"=i1 \"l.1\"=dinf \"l.2\"=d-inf} top{} sp{} "
+             event("args{\"l.0\"=i1 \"l.1\"=dinf \"l.2\"=d-inf} top{} "
+                   "sp{\"l\":7} "
                    "lv{l.0:2 l.1:4 l.2:4}"),
              false},
             {"bad_escape_value", R"j({"s":"a\qb","k":1})j",
@@ -1173,7 +1175,7 @@ TEST_SUITE("FoldOnDemand") {
                    "top{} sp{} lv{b:0 k:2}"),
              true},
             {"bigint_neg_20", R"j({"l":[-18446744073709551616]})j",
-             event("args{\"l.0\"=s\"-18446744073709551616\"} top{} sp{} "
+             event("args{\"l.0\"=s\"-18446744073709551616\"} top{} sp{\"l\":7} "
                    "lv{l.0:0}"),
              true},
             {"uint64_20_over", R"j({"b":18446744073709551616})j",
@@ -1287,7 +1289,8 @@ TEST_SUITE("FoldOnDemand") {
         CHECK(got.text ==
               "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- "
               "args{\"s\"=s\"1e400\" \"o\"=s\"-1E+999\" \"l\"=s\"[2e400]\" "
-              "\"l.0\"=dinf} top{} sp{\"l\":5} lv{s:4 o:4 l.0:4} unc=0 bp=1");
+              "\"l.0\"=dinf} top{} sp{\"l\":5 \"l\":7} lv{s:4 o:4 l.0:4} unc=0 "
+              "bp=1");
     }
 
     TEST_CASE("the on-demand captures keep what the DOM parser refuses") {
@@ -1747,33 +1750,47 @@ TEST_SUITE("FoldOnDemand") {
         }
     }
 
-    TEST_CASE("only canonical list indexes rebuild an array") {
+    TEST_CASE("only an array rebuilds an array") {
         struct Case {
-            dstd::Vector<dstd::Pair<const char*, std::int64_t>> args;
+            const char* args;
             const char* text;
             bool array;
         };
         const Case cases[] = {
-            {{{"a.0", 1}, {"a.1", 2}}, "[1,2]", true},
-            {{{"a.1", 2}, {"a.01", 3}}, R"({"01":3,"1":2})", false},
-            {{{"a.0", 2}, {"a.00", 3}}, R"({"0":2,"00":3})", false},
-            {{{"a.0.0", 22}, {"a.0.00", 49}}, R"([{"0":22,"00":49}])", true},
-            {{{"a.18446744073709551616", 1}},
-             R"({"18446744073709551616":1})",
-             false},
+            {R"({"a":[1,2]})", "[1,2]", true},
+            {R"({"a":{"0":1,"1":2}})", R"({"0":1,"1":2})", false},
+            {R"({"a.0":1,"a.1":2})", R"({"0":1,"1":2})", false},
+            {R"({"a":{"1":2,"01":3}})", R"({"01":3,"1":2})", false},
+            {R"({"a":[{"0":22,"00":49}]})", R"([{"0":22,"00":49}])", true},
+            {R"({"a":[{"0":22}]})", R"([{"0":22}])", true},
+            {R"({"a":{"0":[22]}})", R"({"0":[22]})", false},
+            {R"({"a":[[22],[{"b":[1]}]]})", R"([[22],[{"b":[1]}]])", true},
+            {R"({"a":{"18446744073709551616":1}})",
+             R"({"18446744073709551616":1})", false},
         };
         for (const Case& c : cases) {
-            CAPTURE(c.text);
-            StringIntern intern;
-            FoldEvent ev;
-            for (const auto& [key, value] : c.args)
-                ev.args.emplace_back(intern.get_or_insert(key), value);
-            const auto cell =
-                trace::views::detail::container_cell(ev, intern, "a");
-            REQUIRE(cell.has_value());
-            CHECK(cell->kind == (c.array ? duql::Cell::Kind::Array
-                                         : duql::Cell::Kind::Object));
-            CHECK(std::get<String>(cell->value) == c.text);
+            CAPTURE(c.args);
+            json::Document doc;
+            for (const bool on_demand : {false, true}) {
+                CAPTURE(on_demand);
+                StringIntern intern;
+                FoldEvent ev;
+                PathOptions o{"plain"};
+                DecodeHints hints;
+                if (on_demand) {
+                    auto value = doc.parse(StringView(c.args));
+                    REQUIRE(value.has_value());
+                    decode_record_into(ev, *value, intern);
+                } else {
+                    REQUIRE(read_dom_path(c.args, ev, intern, o, hints));
+                }
+                const auto cell =
+                    trace::views::detail::container_cell(ev, intern, "a");
+                REQUIRE(cell.has_value());
+                CHECK(cell->kind == (c.array ? duql::Cell::Kind::Array
+                                             : duql::Cell::Kind::Object));
+                CHECK(std::get<String>(cell->value) == c.text);
+            }
         }
     }
 
@@ -2027,27 +2044,24 @@ dstd::Vector<Member> random_members(std::uint64_t& state, std::size_t depth) {
 }
 
 // Walks `members` as a decoder fills a record: each scalar goes in, with
-// the next of `value`, when the guard admits it.
+// the next of `value`, once the guard has its key.
 void walk_members(FlatKeyGuard& keys, FoldEvent& ev, StringIntern& intern,
                   String& path, dstd::Span<const Member> members,
-                  std::int64_t& value, FlatKeyGuard::Keys mode,
-                  String& admits) {
+                  std::int64_t& value, FlatKeyGuard::Keys mode) {
     for (const Member& m : members) {
         const std::size_t base = path.size();
         if (base) path.push_back('.');
         path.append(m.name);
         const std::size_t mark = keys.enter(path, m.name.size());
         if (!m.members.empty()) {
-            walk_members(keys, ev, intern, path, m.members, value, mode,
-                         admits);
+            walk_members(keys, ev, intern, path, m.members, value, mode);
         } else {
             const std::uint32_t id = intern.get_or_insert(path);
             const std::int64_t v = value++;
-            const bool in = keys.admit(ev, id);
-            admits.push_back(in ? '1' : '0');
-            if (in && mode != FlatKeyGuard::Keys::Leaves)
+            keys.note(ev, id);
+            if (mode != FlatKeyGuard::Keys::Leaves)
                 ev.args.emplace_back(id, FoldEvent::ArgValue(v));
-            if (in && mode != FlatKeyGuard::Keys::Values) {
+            if (mode != FlatKeyGuard::Keys::Values) {
                 keys.note_leaf(ev.schema_leaves.size());
                 ev.schema_leaves.emplace_back(
                     id, static_cast<std::uint8_t>(v & 0x7f));
@@ -2058,11 +2072,11 @@ void walk_members(FlatKeyGuard& keys, FoldEvent& ev, StringIntern& intern,
     }
 }
 
-// The admits, values and leaves a guard gives for `record`.
+// The values and leaves a guard gives for `record`.
 String guarded(FlatKeyGuard& keys, StringIntern& intern, const Record& record,
                FlatKeyGuard::Keys mode, std::int64_t first) {
     FoldEvent ev;
-    keys.clear(intern, mode, &ev);
+    keys.clear(intern, ev, mode);
     if (record.present) {
         const std::uint32_t id = intern.get_or_insert(record.present);
         if (mode != FlatKeyGuard::Keys::Leaves)
@@ -2073,15 +2087,35 @@ String guarded(FlatKeyGuard& keys, StringIntern& intern, const Record& record,
     String path;
     String out;
     std::int64_t value = first;
-    walk_members(keys, ev, intern, path, record.members, value, mode, out);
+    walk_members(keys, ev, intern, path, record.members, value, mode);
     keys.finish(ev);
-    out.push_back('|');
     for (const auto& [id, v] : ev.args)
         out += dstd::fmt<"{}={};">(intern.resolve(id), std::get<1>(v));
     out.push_back('|');
     for (const auto& [id, tag] : ev.schema_leaves)
         out += dstd::fmt<"{}:{};">(intern.resolve(id), tag);
     return out;
+}
+
+// `members` as JSON, each scalar the next of `value`; the names of `out` are
+// the keys of its scalars.
+void write_members(String& json, StringView path,
+                   dstd::Span<const Member> members, std::int64_t& value,
+                   dstd::Set<String>& out) {
+    json.push_back('{');
+    for (const Member& m : members) {
+        if (json.back() != '{') json.push_back(',');
+        json += dstd::fmt<R"("{}":)">(m.name);
+        const String key =
+            path.empty() ? m.name : dstd::fmt<"{}.{}">(path, m.name);
+        if (!m.members.empty()) {
+            write_members(json, key, m.members, value, out);
+            continue;
+        }
+        json += dstd::to_string(value++);
+        out.insert(key);
+    }
+    json.push_back('}');
 }
 
 Member scalar(StringView name) { return Member{String(name), {}}; }
@@ -2093,8 +2127,82 @@ Member object(StringView name, dstd::Vector<Member> members) {
 }  // namespace
 
 TEST_SUITE("FlatKeyGuard") {
+    TEST_CASE("every decoder keeps the values a path walk reaches") {
+        // `keys` are all the keys of a record that holds each of them once or
+        // more; at_column gives the value that owns a key, or none.
+        std::uint64_t state = dstd::hash::GOLDEN_RATIO;
+        json::Document doc;
+        for (int round = 0; round < 4000; ++round) {
+            String args;
+            dstd::Set<String> keys;
+            std::int64_t next = 1;
+            const Record record{random_members(state, 0)};
+            write_members(args, "", record.members, next, keys);
+            CAPTURE(args);
+            simdjson::dom::parser parser;
+            const simdjson::padded_string padded(args.data(), args.size());
+            const json::JsonValue root(parser.parse(padded).value());
+            const auto owned = [&](StringView key) {
+                const json::JsonValue v = root.at_column(key);
+                return v.exists() && v.is_number()
+                           ? dstd::fmt<"{}={};">(key, v.get<std::int64_t>())
+                           : String();
+            };
+            const auto held = [&](const FoldEvent& ev,
+                                  const StringIntern& intern) {
+                dstd::Set<String> rows;
+                for (const auto& [id, v] : ev.args)
+                    rows.insert(dstd::fmt<"{}={};">(intern.resolve(id),
+                                                    std::get<std::int64_t>(v)));
+                String out;
+                for (const String& row : rows) out += row;
+                return out;
+            };
+            String all;
+            {
+                dstd::Set<String> rows;
+                for (const String& key : keys) rows.insert(owned(key));
+                for (const String& row : rows) all += row;
+            }
+            const String event = R"({"ph":1,"args":)" + args + "}";
+            for (const bool on_demand : {false, true}) {
+                CAPTURE(on_demand);
+                StringIntern intern;
+                FoldEvent ev;
+                if (on_demand) {
+                    auto value = doc.parse(event);
+                    REQUIRE(value.has_value());
+                    extract_fold_event_into(ev, *value, intern, true);
+                } else {
+                    REQUIRE(
+                        read_dom_captures(event, ev, intern, true, nullptr));
+                }
+                CHECK(held(ev, intern) == all);
+                const auto by_path = [&](const PathOptions& o) {
+                    DecodeHints hints;
+                    if (on_demand)
+                        (void)read_path_on_demand(doc, args, o, ev, intern,
+                                                  hints, nullptr);
+                    else
+                        REQUIRE(read_dom_path(args, ev, intern, o, hints));
+                    return held(ev, intern);
+                };
+                CHECK(by_path(PathOptions{"plain"}) == all);
+                for (const String& key : keys) {
+                    CAPTURE(key);
+                    PathOptions o{"plain"};
+                    o.paths.push_back(key);
+                    const String got = by_path(o);
+                    // A key that holds an object gives all of it.
+                    const json::JsonValue v = root.at_column(key);
+                    if (!v.exists() || v.is_number()) CHECK(got == owned(key));
+                }
+            }
+        }
+    }
+
     TEST_CASE("a guard kept across records decides as a fresh one") {
-        // A record that repeats the last kept record skips the tracking, so
+        // A record that repeats the last one judged skips the tracking, so
         // records that share a start and then differ must still decide as a
         // guard that saw no record before.
         const Record clean{{scalar("a.b"), scalar("x"), scalar("b.a")}};
@@ -2110,6 +2218,7 @@ TEST_SUITE("FlatKeyGuard") {
         dstd::Vector<Record> records = {
             clean,       clean,     clash,     clean, clean,    clash, clean,
             clash_early, clean,     shorter,   clean, present,  clean, present,
+            clash,       clash,     shorter,   clash, clash,    clean, clash,
             present,     container, container, clean, container};
         std::uint64_t state = dstd::hash::GOLDEN_RATIO;
         dstd::Vector<Record> pool;
@@ -2130,7 +2239,9 @@ TEST_SUITE("FlatKeyGuard") {
                                             ? object("a", {scalar("b")})
                                             : scalar("x"));
                 records.push_back(r);
-                r = std::move(grown);
+                records.push_back(grown);
+                records.push_back(grown);
+                if (next_random(state) % 2 == 0) r = std::move(grown);
             }
             records.push_back(std::move(r));
         }

@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_DATAFRAME_KERNELS_ELEMENTWISE_H
 
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/kernels/running.h>
 #include <dftracer/utils/dataframe/scalar.h>
 
 // Elementwise column transforms returning a new FLAT column. abs/clip/round are
@@ -22,8 +23,19 @@ Series round(const Series& v);
 /// Replace null values with `fill`; the result has no nulls.
 Series fillna(const Series& v, dftu_scalar fill);
 
-/// Cumulative sum along the column (nulls contribute 0), same element type.
+/// Cumulative sum along the column (nulls contribute 0), same element type. A
+/// row whose sum does not fit an integer type is null.
 Series cumsum(const Series& v);
+
+/// The sum of the integer rows of a column so far: `i` of Int64, `u` of Uint64.
+struct IntegerSum {
+    steps::SumI64 i;
+    steps::SumU64 u;
+};
+
+/// cumsum() of a flat Int64 or Uint64 column whose rows come after those in
+/// `so_far`, which then also holds the rows of `v`.
+Series cumsum_on(const Series& v, IntegerSum& so_far);
 
 /// Cumulative (running) maximum along the column, skipping nulls; same type.
 Series cummax(const Series& v);

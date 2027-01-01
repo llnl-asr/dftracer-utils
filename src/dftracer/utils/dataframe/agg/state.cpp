@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/calendar.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
@@ -26,6 +27,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/json/fmt.h>
+#include <dftracer/utils/memory/budget.h>
 
 #include <algorithm>
 #include <atomic>
@@ -989,25 +991,26 @@ std::int64_t slow_group_words(AggState& st, dstd::Span<const PlainKey> k,
         [](std::size_t) { return false; });
 }
 
-bool light_reducers(const AggState& st) {
+// Every reducer is a count, sum, mean, min, max or one of `Others`.
+template <AggOp... Others>
+bool has_light_ops(const AggState& st) {
     for (const AggSpec& sp : st.specs)
         if (sp.op != AggOp::Count && sp.op != AggOp::CountValid &&
             sp.op != AggOp::Sum && sp.op != AggOp::Mean &&
-            sp.op != AggOp::Min && sp.op != AggOp::Max)
+            sp.op != AggOp::Min && sp.op != AggOp::Max &&
+            ((sp.op != Others) && ...))
             return false;
     return true;
+}
+
+bool light_reducers(const AggState& st) {
+    return has_light_ops<AggOp::Pct, AggOp::Hist>(st);
 }
 
 // Every reducer reads only what a light row keeps: count, sum, mean, min and
 // max, and a variance or standard deviation through the moment words.
 bool light_cells(const AggState& st) {
-    for (const AggSpec& sp : st.specs)
-        if (sp.op != AggOp::Count && sp.op != AggOp::CountValid &&
-            sp.op != AggOp::Sum && sp.op != AggOp::Mean &&
-            sp.op != AggOp::Min && sp.op != AggOp::Max && sp.op != AggOp::Var &&
-            sp.op != AggOp::Std)
-            return false;
-    return true;
+    return has_light_ops<AggOp::Var, AggOp::Std>(st);
 }
 
 // The tables of one summed column as a row loop reads them: the loop takes
@@ -1092,13 +1095,23 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
         for (std::size_t fj = 0; fj < nf; ++fj) {
             const int sk = st.field_sketch[fj];
             if (sk < 0) continue;
-            dstd::Vector<double>& vals =
-                sketch_vals[static_cast<std::size_t>(sk)];
+            const auto slot = static_cast<std::size_t>(sk);
+            const Plain8& c = v[fj];
+            auto& ks = sketch_keys[slot];
+            ks.resize(clen);
+            if (c.domain == FieldStatDomain::F64 && c.width == 8 &&
+                reinterpret_cast<std::uintptr_t>(c.data) % alignof(double) ==
+                    0) {
+                const auto* data = reinterpret_cast<const double*>(c.data);
+                sketch_bucket_keys(data + begin, end - begin, lg, ks.data());
+                continue;
+            }
+            auto& vals = sketch_vals[slot];
             vals.resize(clen);
             for (std::size_t r = 0; r < clen; ++r) {
                 const std::uint64_t bits =
-                    v[fj].bits(begin + static_cast<std::int64_t>(r));
-                switch (v[fj].domain) {
+                    c.bits(begin + static_cast<std::int64_t>(r));
+                switch (c.domain) {
                     case FieldStatDomain::F64:
                         vals[r] = std::bit_cast<double>(bits);
                         break;
@@ -1111,11 +1124,7 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
                         break;
                 }
             }
-            dstd::Vector<std::int32_t>& ks =
-                sketch_keys[static_cast<std::size_t>(sk)];
-            ks.resize(clen);
-            sketch_bucket_keys(vals.data(), static_cast<std::int64_t>(clen), lg,
-                               ks.data());
+            sketch_bucket_keys(vals.data(), end - begin, lg, ks.data());
         }
     }
 
@@ -1328,8 +1337,11 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
             if (st.has_sketch && st.field_sketch[fj] >= 0) {
                 const auto sk = static_cast<std::size_t>(st.field_sketch[fj]);
                 const auto r = static_cast<std::size_t>(i - begin);
+                const double value = c.domain == FieldStatDomain::F64
+                                         ? std::bit_cast<double>(bits)
+                                         : sketch_vals[sk][r];
                 st.sketches[static_cast<std::size_t>(g) * st.n_sketch + sk]
-                    .add_key(sketch_keys[sk][r], sketch_vals[sk][r]);
+                    .add_key(sketch_keys[sk][r], value);
             }
             switch (c.domain) {
                 case FieldStatDomain::F64:
@@ -1964,6 +1976,16 @@ dstd::Result<void> unread_values(const AggState& st,
                 "group_by: aggregate '{}' orders by a {} column, which holds "
                 "no numbers">(common::ErrorCode::InvalidArgument, sp.out,
                               type_name(type_of(sp.by_col)));
+        }
+        if ((sp.op == AggOp::ArgMax || sp.op == AggOp::ArgMin) &&
+            !sp.args.empty()) {
+            const Series& lost =
+                *values[static_cast<std::size_t>(sp.args.front())];
+            if (sp.args.size() > 1 || (lost.type() != TypeId::Int64 &&
+                                       lost.null_count() < lost.length()))
+                return common::make_error<
+                    "group_by: aggregate '{}' takes one int64 column of lost "
+                    "digits">(common::ErrorCode::InvalidArgument, sp.out);
         }
         const bool is_read =
             st.spec_field[s] >= 0
@@ -4283,7 +4305,15 @@ dstd::Result<void> agg_accumulate(AggState& st,
                     exact[static_cast<std::size_t>(st.arg_by_col[slot])];
                 if (byc->is_null(i)) continue;
                 const FieldStatDomain d = col_domain(byc->type());
-                const OrderKey by = order_key(d, read_bits(*byc, i, d));
+                const Series* lost = st.arg_lost_col[slot] < 0
+                                         ? nullptr
+                                         : values[static_cast<std::size_t>(
+                                               st.arg_lost_col[slot])];
+                const std::uint64_t bits = read_bits(*byc, i, d);
+                const OrderKey by =
+                    lost && d == FieldStatDomain::F64 && !lost->is_null(i)
+                        ? order_key_of_lost(bits, lost->data<std::int64_t>()[i])
+                        : order_key(d, bits);
                 const std::size_t as = abase + slot;
                 const dstd::Vector<int>& reprs = st.arg_slot_reprs[slot];
                 // A missing value at the winning row reprs as "" (matches the
@@ -4510,11 +4540,16 @@ dstd::Result<void> agg_accumulate(AggState& st,
                 }
                 std::uint64_t s0 =
                     read_u64_exact(*tsc, i, col_domain(tsc->type()));
-                std::uint64_t e0 = s0 + dur;
+                std::uint64_t e0;
+                if (dstd::bits::add_overflow(s0, dur, &e0))
+                    return common::make_error(
+                        common::ErrorCode::InvalidArgument,
+                        "occupancy end outside uint64");
                 const std::uint64_t cell = st.occ_cell[slot];
                 if (cell) {  // optional tolerance: snap start down, end up
                     s0 = s0 / cell * cell;
-                    e0 = (e0 + cell - 1) / cell * cell;
+                    const auto tail = e0 % cell;
+                    if (tail) e0 = dstd::bits::add_sat(e0, cell - tail);
                 }
                 const std::size_t obase =
                     static_cast<std::size_t>(g) * st.n_occ + slot;
@@ -5262,23 +5297,51 @@ AggStatePtr agg_clip_occupancy(const AggState& src_in, std::uint64_t lo,
         return dst;
     }
 
+    if (!(bucket_scale > 0 && std::isfinite(bucket_scale))) {
+        st.udaf_note(dstd::Error(common::ErrorCode::InvalidArgument,
+                                 "invalid occupancy bucket scale"));
+        return dst;
+    }
+    bucket_origin %= bucket_width;
+    if (bucket_origin < 0) bucket_origin += bucket_width;
     auto bucket_of = [&](std::uint64_t t) {
-        const double rel = static_cast<double>(t) * bucket_scale -
-                           static_cast<double>(bucket_origin);
-        return static_cast<std::int64_t>(
-                   std::floor(rel / static_cast<double>(bucket_width))) *
-                   bucket_width +
-               bucket_origin;
+        return common::time_bucket_start(t, bucket_width, bucket_origin,
+                                         bucket_scale);
     };
-    // The first raw time past bucket k, settled against bucket_of so a
-    // rounded edge never splits an interval off its own bucket.
+    // Find the first raw tick past k. A rounded scaled edge may be many
+    // ticks from the estimate, or beyond the last representable time.
     auto end_of = [&](std::int64_t k) {
-        const double e =
-            std::ceil(static_cast<double>(k + bucket_width) / bucket_scale);
-        std::uint64_t t = e > 0 ? static_cast<std::uint64_t>(e) : 0;
-        while (bucket_of(t) <= k) ++t;
-        while (t > 0 && bucket_of(t - 1) > k) --t;
-        return t;
+        const auto edge = static_cast<common::CalendarWide>(k) + bucket_width;
+        if (edge <= 0) return std::uint64_t{0};
+        if (bucket_scale == 1.0) return static_cast<std::uint64_t>(edge);
+        const double estimate =
+            std::ceil(static_cast<double>(edge) / bucket_scale);
+        std::uint64_t low = 0, high = std::numeric_limits<std::uint64_t>::max();
+        const auto t =
+            estimate < 0x1p64 ? static_cast<std::uint64_t>(estimate) : high;
+        if (bucket_of(t) <= k)
+            low = t;
+        else if (!t || bucket_of(t - 1) <= k)
+            return t;
+        else
+            high = t;
+        while (low < high) {
+            const auto mid = std::midpoint(low, high);
+            if (bucket_of(mid) <= k)
+                low = mid + 1;
+            else
+                high = mid;
+        }
+        return low;
+    };
+    const auto max_groups = memory::resolve_spill_budget(0) /
+                            (AGG_GROWTH_COPIES * (agg_group_bytes(st.specs) +
+                                                  sizeof(std::int64_t)));
+    auto refusal = [&]() {
+        st.udaf_note(
+            dstd::Error(common::ErrorCode::InvalidArgument,
+                        "occupancy buckets exceed the time or memory range"));
+        return std::move(dst);
     };
 
     const std::size_t nkeys = st.nkeys;
@@ -5339,10 +5402,27 @@ AggStatePtr agg_clip_occupancy(const AggState& src_in, std::uint64_t lo,
             std::sort(pts.begin(), pts.end());
             std::int64_t depth = 0;
             std::uint64_t prev = 0;
-            for (const auto& [t, d] : pts) {
-                for (std::uint64_t x = prev; depth > 0;) {
-                    const std::int64_t k = bucket_of(x);
+            for (std::size_t i = 0; i < pts.size();) {
+                auto [t, d] = pts[i++];
+                while (i < pts.size() && pts[i].first == t)
+                    d += pts[i++].second;
+                std::int64_t change = d;
+                for (std::uint64_t x = prev; depth > 0 && x < t;) {
+                    const auto key = bucket_of(x);
+                    if (key > std::numeric_limits<std::int64_t>::max())
+                        return refusal();
+                    const auto k = static_cast<std::int64_t>(key);
                     const std::uint64_t e = end_of(k);
+                    if (e <= x) return refusal();
+                    if (x == prev && e < t) {
+                        // A corrupt span can request more groups than fit in
+                        // memory.
+                        const auto last = bucket_of(t - 1);
+                        if (last > std::numeric_limits<std::int64_t>::max() ||
+                            (t - x > max_groups &&
+                             (last - k) / bucket_width >= max_groups))
+                            return refusal();
+                    }
                     const std::size_t o = slot_of(k, slot);
                     const auto dep = static_cast<std::uint64_t>(depth);
                     if (e > t) {
@@ -5351,12 +5431,23 @@ AggStatePtr agg_clip_occupancy(const AggState& src_in, std::uint64_t lo,
                     }
                     st.occ_total[o] += dep * (e - x);
                     st.occ_deltas[o][e] -= depth;
-                    const std::size_t next = slot_of(bucket_of(e), slot);
+                    if (e == t) {
+                        change += depth;
+                        break;
+                    }
+                    const std::size_t next =
+                        slot_of(static_cast<std::int64_t>(bucket_of(e)), slot);
                     st.occ_deltas[next][e] += depth;
                     x = e;
                 }
-                const std::size_t o = slot_of(bucket_of(t), slot);
-                st.occ_deltas[o][t] += d;
+                if (change != 0) {
+                    const auto key = bucket_of(t);
+                    if (key > std::numeric_limits<std::int64_t>::max())
+                        return refusal();
+                    const auto o =
+                        slot_of(static_cast<std::int64_t>(key), slot);
+                    st.occ_deltas[o][t] += change;
+                }
                 depth += d;
                 prev = t;
             }
@@ -5365,7 +5456,8 @@ AggStatePtr agg_clip_occupancy(const AggState& src_in, std::uint64_t lo,
 
     for (std::int64_t g = 0; g < st.ngroups(); ++g) {
         const std::int64_t k = st.ikey_cols[0][static_cast<std::size_t>(g)];
-        const std::uint64_t b = std::max(end_of(k - bucket_width), lo);
+        const std::uint64_t b =
+            k <= 0 ? lo : std::max(end_of(k - bucket_width), lo);
         const std::uint64_t e = std::max(std::min(end_of(k), hi), b);
         for (std::size_t slot = 0; slot < n_occ; ++slot) {
             st.occ_ts[static_cast<std::size_t>(g) * n_occ + slot] = b;

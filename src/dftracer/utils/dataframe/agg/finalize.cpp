@@ -810,7 +810,7 @@ static DataFrame finalize_columns(const AggState& st_in,
                 const MergeSketch& m =
                     st.msk[g * st.n_msk + static_cast<std::size_t>(slot)];
                 if (m.empty()) continue;
-                v[g] = std::clamp(m.quantile(sp.param), m.min(), m.max());
+                v[g] = m.quantile(sp.param);
                 valid[g >> 3] |= static_cast<std::uint8_t>(1u << (g & 7));
             }
             out.columns.push_back(Series::flat_f64(v.data(), ng, valid.data()));
@@ -1026,18 +1026,12 @@ static DataFrame finalize_columns(const AggState& st_in,
                     [&](std::int64_t g) { return approx_at(g); }));
             }
         } else {  // Mean/Var/Std/Skew/Kurt -> Float64
-            // Each moment needs that many present values to exist at all
-            // (one for a mean, two for a sample variance, three and four for
-            // the higher moments); below that the cell is null, not 0.
-            // The unbiased moments are NaN below their count, as pandas has
-            // them, and never null.
-            const std::uint64_t needed = sp.op == AggOp::Mean           ? 1
-                                         : sp.op == AggOp::Var          ? 2
-                                         : sp.op == AggOp::Std          ? 2
-                                         : sp.op == AggOp::Skew         ? 3
-                                         : sp.op == AggOp::SkewUnbiased ? 0
-                                         : sp.op == AggOp::KurtUnbiased ? 0
-                                                                        : 4;
+            // The pandas estimators return NaN even for an empty group.
+            const std::uint64_t needed =
+                sp.op == AggOp::Var || sp.op == AggOp::Std ? 2
+                : sp.op == AggOp::SkewUnbiased || sp.op == AggOp::KurtUnbiased
+                    ? 0
+                    : 1;
             dstd::Vector<double> v(static_cast<std::size_t>(ng));
             dstd::Vector<std::uint8_t> valid(
                 static_cast<std::size_t>((ng + 7) / 8), 0);
@@ -1198,8 +1192,20 @@ static DataFrame finalize_columns(const AggState& st_in,
                     }
                 } else {
                     dstd::Vector<double> v(static_cast<std::size_t>(ng), 0.0);
+                    dstd::Vector<std::uint8_t> valid;
+                    const bool shape =
+                        d.op == AggOp::Skew || d.op == AggOp::Kurt;
                     for (std::int64_t g = 0; g < ng; ++g) {
                         const FieldStat* f = fs_of(g);
+                        if (shape && (!f || !f->n || f->spread_lost())) {
+                            if (valid.empty())
+                                valid.assign(
+                                    static_cast<std::size_t>((ng + 7) / 8),
+                                    0xFF);
+                            valid[static_cast<std::size_t>(g >> 3)] &=
+                                static_cast<std::uint8_t>(~(1u << (g & 7)));
+                            continue;
+                        }
                         if (!f) continue;
                         double r = 0.0;
                         switch (d.op) {
@@ -1241,7 +1247,8 @@ static DataFrame finalize_columns(const AggState& st_in,
                         }
                         v[static_cast<std::size_t>(g)] = r;
                     }
-                    out.columns.push_back(Series::flat_f64(v.data(), ng));
+                    out.columns.push_back(Series::flat_f64(
+                        v.data(), ng, valid.empty() ? nullptr : valid.data()));
                 }
             }
         }

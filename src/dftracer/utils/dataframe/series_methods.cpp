@@ -15,6 +15,12 @@
 // Out-of-line Series methods over the dftu_series_* C ABI.
 namespace dftracer::utils::dataframe {
 
+namespace {
+std::int32_t sv_size(dstd::StringView s) {
+    return static_cast<std::int32_t>(s.size());
+}
+}  // namespace
+
 Series Series::rename(const dstd::SharedString& name) const {
     dftu_series* out = dftu_series_share(handle_);
     if (out != nullptr) out->name = name;
@@ -454,11 +460,13 @@ Series Series::str_slice(std::int64_t start, std::int64_t length) const {
 Series Series::str_slice_stop(std::int64_t start, std::int64_t stop) const {
     return derived(dftu_series_str_slice_stop(handle_, start, stop));
 }
-Series Series::str_pad_start(std::int64_t width, char fill) const {
-    return derived(dftu_series_str_pad_start(handle_, width, fill));
+Series Series::str_pad_start(std::int64_t width, dstd::StringView fill) const {
+    return derived(dftu_series_str_pad(handle_, width, DFTU_STR_SIDE_START,
+                                       fill.data(), sv_size(fill)));
 }
-Series Series::str_pad_end(std::int64_t width, char fill) const {
-    return derived(dftu_series_str_pad_end(handle_, width, fill));
+Series Series::str_pad_end(std::int64_t width, dstd::StringView fill) const {
+    return derived(dftu_series_str_pad(handle_, width, DFTU_STR_SIDE_END,
+                                       fill.data(), sv_size(fill)));
 }
 Series Series::str_zfill(std::int64_t width) const {
     return derived(dftu_series_str_zfill(handle_, width));
@@ -486,11 +494,6 @@ Series Series::list_size() const {
 Series Series::list_get(std::int64_t index) const {
     return derived(dftu_series_list_get(handle_, index));
 }
-namespace {
-std::int32_t sv_size(dstd::StringView s) {
-    return static_cast<std::int32_t>(s.size());
-}
-}  // namespace
 Series Series::list_join(dstd::StringView sep) const {
     return derived(dftu_series_list_join(handle_, sep.data(), sv_size(sep)));
 }
@@ -502,6 +505,10 @@ Series Series::str_is(std::int32_t cls) const {
 }
 Series Series::str_count(dstd::StringView pat) const {
     return derived(dftu_series_str_count(handle_, pat.data(), sv_size(pat)));
+}
+Series Series::str_count_matches(dstd::StringView pattern) const {
+    return derived(dftu_series_str_count_matches(handle_, pattern.data(),
+                                                 sv_size(pattern)));
 }
 Series Series::str_rfind(dstd::StringView needle) const {
     return derived(
@@ -518,8 +525,9 @@ Series Series::str_remove_suffix(dstd::StringView suffix) const {
 Series Series::str_repeat(std::int64_t n) const {
     return derived(dftu_series_str_repeat(handle_, n));
 }
-Series Series::str_center(std::int64_t width, char fill) const {
-    return derived(dftu_series_str_center(handle_, width, fill));
+Series Series::str_center(std::int64_t width, dstd::StringView fill) const {
+    return derived(dftu_series_str_pad(handle_, width, DFTU_STR_SIDE_BOTH,
+                                       fill.data(), sv_size(fill)));
 }
 Series Series::str_cat(const Series& other) const {
     if (has_index() && other.has_index() && !same_labels(*this, other))
@@ -529,9 +537,9 @@ Series Series::str_cat(const Series& other) const {
         out = out.with_index_of(other);
     return out;
 }
-Series Series::str_findall(dstd::StringView pattern) const {
-    return derived(
-        dftu_series_str_findall(handle_, pattern.data(), sv_size(pattern)));
+Series Series::str_findall(dstd::StringView pattern, std::int64_t group) const {
+    return derived(dftu_series_str_findall_group(handle_, pattern.data(),
+                                                 sv_size(pattern), group));
 }
 Series Series::str_partition(dstd::StringView sep, bool from_right) const {
     return derived(dftu_series_str_partition(handle_, sep.data(), sv_size(sep),

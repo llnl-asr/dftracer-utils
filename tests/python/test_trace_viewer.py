@@ -1738,3 +1738,21 @@ def test_a_root_value_and_an_arg_of_one_name_read_apart(tmp_path, indexed):
     viewer.duql(f'derive x = b, y = id | sink table "{out}"').collect()
     written = TraceViewer(str(out)).collect().to_dict()
     assert {n: written[n] for n in sorted(written)} == {n: kept[n] for n in sorted(kept)}
+
+
+@pytest.mark.parametrize("scanned", [True, False], ids=["scanned", "fresh"])
+@pytest.mark.parametrize(
+    "query", ["io_cat == 6", "io_cat in [6, 7]", "acc_pat == '0' and io_cat > 5"]
+)
+def test_a_filter_reads_the_fields_the_scan_makes(tmp_path, query, scanned):
+    path = str(tmp_path / "t.pfw.gz")
+    event = {"cat": "POSIX", "pid": 1, "tid": 1, "dur": 1, "ph": "X"}
+    with gzip.open(path, "wt") as fh:
+        for ts, name in enumerate(["read", "compute", "write", "other"]):
+            fh.write(json.dumps({**event, "name": name, "ts": ts, "args": {"r": ts}}) + "\n")
+    viewer = TraceViewer(path)
+    if scanned:
+        viewer.collect()
+    got = viewer.filter(query).select("ts", "io_cat").collect().to_dict()
+    assert got == {"ts": [1, 3], "io_cat": [6, 6]}
+    assert viewer.duql(f"where {query} | select ts, io_cat").collect().to_dict() == got

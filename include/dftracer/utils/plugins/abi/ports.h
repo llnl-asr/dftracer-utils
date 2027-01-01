@@ -85,6 +85,7 @@ typedef struct dftu_channel_desc {
 
 /** The named merge of a phase result. DFTU_MERGE_SUM, MIN and MAX take
    DFTU_T_I64, DFTU_T_U64 or DFTU_T_F64 and a payload of 8 bytes.
+   An integer DFTU_MERGE_SUM wraps at 64 bits.
    DFTU_MERGE_UNION takes DFTU_T_U64 and a payload that is a multiple of 8
    bytes, a set of values; the result is the sorted distinct values.
    DFTU_MERGE_CONCAT takes DFTU_T_BYTES; the result is the payloads appended in

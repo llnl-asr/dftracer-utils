@@ -369,7 +369,7 @@ dstd::Result<dstd::Vector<bool>> format_files_current(
         if (!opened) return opened.error();
         for (const std::size_t i : at) {
             const auto& f = formats[i];
-            const SourceStat now{f.entry.mtime_seconds(), f.entry.size, 0};
+            const SourceStat now{f.entry.mtime_ns, f.entry.size, 0};
             const auto fresh = format_file_current(
                 *opened, fileio::get_logical_path(f.entry.path), now,
                 f.factory->name(), f.factory->version(), settings);
@@ -765,7 +765,7 @@ coro::CoroTask<dstd::Result<dstd::Vector<IndexedFile>>> Indexer::files(
             f.path = *p;
             f.index_path = index_path;
             f.size_bytes = file->stat().size;
-            f.mtime = file->stat().mtime;
+            f.mtime = recorded_mtime_seconds(file->stat().mtime);
             const auto meta = file_metadata(snapshot, *file);
             if (!meta) co_return meta.error();
             f.truncated = *meta && (*meta)->truncated;

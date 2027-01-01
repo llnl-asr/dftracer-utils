@@ -131,7 +131,7 @@ dstd::Result<bool> index_is_stale(dstd::PathView root,
         common::InputFileStat st;
         trace::index::SourceStat now;
         if (common::stat_input(path, st)) {
-            now.mtime = static_cast<std::uint64_t>(st.mtime);
+            now.mtime = static_cast<std::uint64_t>(st.mtime_ns);
             now.size = st.size;
         }
         // Freshness alone gives a failed lookup as a file that is not indexed.
@@ -1212,7 +1212,8 @@ dstd::String TraceIndex::compute_folder_fingerprint() const {
     // calls with no duration.
     w.str(
         "fhash=path,lane=value,calltree=us,ties=key,origin=file,long=all,"
-        "forks=made,bytes=io,host=name,calls=all");
+        "forks=made,bytes=io,host=name,calls=all,"
+        "text=unicode");
     w.u32(static_cast<std::uint32_t>(time_metric_));
     w.u64(record_schema().params_hash());
     w.u64(global_min_ts_);

@@ -58,7 +58,7 @@ template <class Rows, class Source>
 dstd::Result<dataframe::ScanResult> scan_rows(
     const Source& source, const dataframe::ScanRequest& req) {
     dataframe::ScanResult r;
-    r.cursor = dstd::make_unique<Rows>(source, req.projection);
+    r.cursor = dstd::make_unique<Rows>(source, req);
     r.filters.assign(req.filters.size(), dataframe::Pushed::No);
     return r;
 }

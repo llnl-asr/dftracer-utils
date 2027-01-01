@@ -54,8 +54,8 @@ StaleCheck stale_check(
         listed.insert(dftracer::utils::dstd::String(logical));
         dftracer::utils::common::InputFileStat st;
         if (!dftracer::utils::common::stat_input(path, st)) st = {};
-        const trace::index::SourceStat now{static_cast<std::uint64_t>(st.mtime),
-                                           st.size};
+        const trace::index::SourceStat now{
+            static_cast<std::uint64_t>(st.mtime_ns), st.size};
         // Freshness alone gives a failed lookup as a file that is not indexed.
         (void)dftracer::utils::python::core::py_unwrap(snapshot.file(logical));
         switch (snapshot.freshness(logical, now)) {

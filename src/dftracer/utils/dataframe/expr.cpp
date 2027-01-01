@@ -12,6 +12,7 @@
 #include <dftracer/utils/dataframe/internal/fingerprint.h>
 #include <dftracer/utils/dataframe/internal/float_divmod.h>
 #include <dftracer/utils/dataframe/internal/numpy_types.h>
+#include <dftracer/utils/dataframe/internal/one_tick.h>
 #include <dftracer/utils/dataframe/internal/scalar.h>  // scalar_as
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/internal/temporal_arith.h>
@@ -115,7 +116,8 @@ enum class ExprKind {
     StrExtractCol,
     DatePart,
     FormatTime,
-    Udf
+    Udf,
+    ListContainsCol
 };
 
 struct ExprNode {
@@ -145,6 +147,8 @@ struct ExprNode {
     // Udf: the call's operands, and the registered UDF (named by `text`).
     dstd::Vector<dstd::SharedPtr<const ExprNode>> args;
     dstd::SharedPtr<const UdfRecord> udf;
+    // Col: the type that a column of only nulls reads as.
+    TypeId known = TypeId::Unknown;
 };
 
 namespace {
@@ -166,6 +170,13 @@ Expr make(ExprKind k, std::int32_t i, dftu_scalar s,
 Expr expr_col(std::int32_t index) {
     return make(ExprKind::Col, index, {}, nullptr, nullptr);
 }
+Expr expr_typed_col(std::int32_t index, TypeId type) {
+    auto n = dstd::make_shared<ExprNode>();
+    n->kind = ExprKind::Col;
+    n->i = index;
+    n->known = type;
+    return Expr{std::move(n)};
+}
 std::int32_t expr_col_index(const Expr& e) {
     const auto& n = e.node();
     return n && n->kind == ExprKind::Col ? n->i : -1;
@@ -185,6 +196,7 @@ void fingerprint_node(detail::Fingerprint& fp, const ExprNode* n) {
     fp.str(n->text);
     fp.str(n->text2);
     fp.pod(n->wide);
+    fp.pod(n->known);
     const dftu_series* vals = n->values.handle();
     fp.pod(vals && vals->data.block() ? vals->data.data() : nullptr);
     fp.pod(vals ? n->values.length() : std::int64_t{0});
@@ -307,6 +319,7 @@ dftracer::utils::dstd::SharedPtr<ExprNode> clone(const ExprNode& n) {
     c->text = n.text;
     c->text2 = n.text2;
     c->wide = n.wide;
+    c->known = n.known;
     c->pattern = n.pattern;
     c->subst = n.subst;
     if (n.scalar.kind == DFTU_SCALAR_TAG_STR) {
@@ -421,6 +434,10 @@ void canonical_node(dstd::String& out, const ExprNode* n) {
     if (n->wide) out += "w,";
     if (n->values.valid()) {
         out += dstd::to_string(static_cast<int>(n->values.type()));
+        if (time_kind(n->values.type()) != TimeKind::None)
+            dstd::fmt_append<"u{}">(
+                out, tick_nanos(n->values.type(),
+                                n->values.data_type().time_unit()));
         for (std::int64_t r = 0; r < n->values.length(); ++r) {
             out += ',';
             canonical_text(out, cell_to_string(n->values, r));
@@ -827,6 +844,9 @@ Expr expr_list_contains(const Expr& a, Scalar value) {
     own_str_scalar(e, value);
     return e;
 }
+Expr expr_list_contains_col(const Expr& a, const Expr& value) {
+    return make(ExprKind::ListContainsCol, 0, {}, a.node(), value.node());
+}
 
 bool expr_as_col_str_pred(const Expr& e, std::int32_t* col, StrPredOp* op,
                           dftracer::utils::dstd::StringView* pattern) {
@@ -975,6 +995,7 @@ enum {
     OpListGet,
     OpListSum,
     OpListContains,
+    OpListContainsCol,
     OpStrFn,  // param = StrFn; scalar/scalar2 = i0/i1; text/text2
     OpStrPredCol,
     OpStrReplaceCol,
@@ -1191,10 +1212,12 @@ TypeId arith_type(std::int32_t op, TypeId a, TypeId b) {
 // with no data) and the two can never disagree.
 class Compiler {
    public:
-    explicit Compiler(dstd::Span<const DataType> input_types)
-        : input_types_(input_types) {}
+    explicit Compiler(dstd::Span<const DataType> input_types,
+                      dstd::Span<const Series* const> inputs = {})
+        : input_types_(input_types), inputs_(inputs) {}
 
-    // A root that folded to a scalar, as a column of that value in every row.
+    // A value that folded to a scalar, as a column of it in every row. A block
+    // of nulls folds `x ?? 5` to its 5.
     Val column(const Val& v) {
         if (!v.is_scalar) return v;
         return broadcast(
@@ -1237,6 +1260,10 @@ class Compiler {
                     input_types_[static_cast<std::size_t>(n->i)];
                 if (dt.id == TypeId::Unknown)
                     return {false, -1, TypeId::Unknown, {}, dt};
+                if (n->known != TypeId::Unknown && n->known != dt.id &&
+                    !inputs_.empty() &&
+                    !has_value(*inputs_[static_cast<std::size_t>(n->i)]))
+                    return typed_null(n->known);
                 int slot = emit(OpLoad, -1, -1, n->i, {});
                 return {false, slot, dt.id, {}, dt};
             }
@@ -1245,7 +1272,7 @@ class Compiler {
             case ExprKind::Prim: {
                 Val a0 = compile(n->a.get());
                 if (is_unknown(a0)) return unknown_val();
-                Val a = as_col(a0, "prim");
+                Val a = column(a0);
                 if (a.type != TypeId::Int64 && a.type != TypeId::Uint64)
                     a = cast(a, TypeId::Int64);
                 return {false,
@@ -1258,7 +1285,7 @@ class Compiler {
                 Val a0 = compile(n->a.get());
                 if (is_unknown(a0)) return unknown_val();
                 const bool half = is_half(a0);
-                Val a = widen_half(as_col(a0, "unary"));
+                Val a = widen_half(column(a0));
                 // is_nan/is_finite/is_infinite yield a Bool mask; log/sqrt/exp
                 // widen to Float64; the rest keep the input type (integer
                 // floor/ceil/round/trunc are identities).
@@ -1295,13 +1322,13 @@ class Compiler {
                 Val a0 = compile(n->a.get());
                 if (is_unknown(a0)) return unknown_val();
                 if (is_half(a0)) {
-                    Val a = widen_half(as_col(a0, "clip"));
+                    Val a = widen_half(column(a0));
                     return narrow_half(col_val(
                         emit(OpClip, a.slot, -1, 0, scalar_as_half(n->scalar),
                              scalar_as_half(n->scalar2)),
                         a.type));
                 }
-                Val a = as_col(a0, "clip");
+                Val a = column(a0);
                 if (!int_fits(n->scalar, a.type) ||
                     !int_fits(n->scalar2, a.type))
                     return fail(
@@ -1317,7 +1344,7 @@ class Compiler {
                 Val a0 = compile(n->a.get());
                 if (is_unknown(a0)) return unknown_val();
                 const dftu_scalar fill = n->scalar;
-                Val a = as_scalar_type(as_col(a0, "fillna"), fill);
+                Val a = as_scalar_type(column(a0), fill);
                 if (is_text_type(a.type) ? fill.kind != DFTU_SCALAR_TAG_STR &&
                                                fill.kind != DFTU_SCALAR_TAG_NULL
                                          : fill.kind == DFTU_SCALAR_TAG_STR)
@@ -1334,7 +1361,7 @@ class Compiler {
             case ExprKind::Cmp: {
                 Val a0 = compile(n->a.get());
                 if (is_unknown(a0)) return unknown_val();
-                Val a = as_col(a0, "compare");
+                Val a = column(a0);
                 if (n->wide &&
                     (is_int_type(a.type) || a.type == TypeId::Float16 ||
                      a.type == TypeId::Float32))
@@ -1347,10 +1374,12 @@ class Compiler {
                         scalar(TypeId::Bool)};
             }
             case ExprKind::Logical: {
-                Val a;
-                Val b;
-                if (!operands(n, a, b, &Compiler::as_col, "logical"))
-                    return unknown_val();
+                Val a0 = compile(n->a.get());
+                Val b0 = compile(n->b.get());
+                if (is_unknown(a0) || is_unknown(b0)) return unknown_val();
+                Val a = column(a0);
+                Val b = column(b0);
+                meet(a, b);
                 return {false,
                         emit(OpLogical, a.slot, b.slot, n->i, {}),
                         TypeId::Bool,
@@ -1360,7 +1389,7 @@ class Compiler {
             case ExprKind::Not: {
                 Val a0 = compile(n->a.get());
                 if (is_unknown(a0)) return unknown_val();
-                Val a = as_col(a0, "not");
+                Val a = column(a0);
                 return {false,
                         emit(OpNot, a.slot, -1, 0, {}),
                         TypeId::Bool,
@@ -1377,7 +1406,7 @@ class Compiler {
                     if (is_unknown(c)) return c;
                     return typed_null(static_cast<TypeId>(n->i));
                 }
-                Val a = as_col(compile(n->a.get()), "cast");
+                Val a = column(compile(n->a.get()));
                 return cast(a, static_cast<TypeId>(n->i));
             }
             case ExprKind::StrPred: {
@@ -1393,12 +1422,8 @@ class Compiler {
             case ExprKind::StrMap: {
                 Val a0 = compile(n->a.get());
                 if (is_unknown(a0)) return unknown_val();
-                Val a = as_str(a0, "string map", false);
-                return {false,
-                        emit(OpStrMap, a.slot, -1, n->i, {}),
-                        TypeId::String,
-                        {},
-                        scalar(TypeId::String)};
+                Val a = as_str(a0, "string map", true);
+                return col_val(emit(OpStrMap, a.slot, -1, n->i, {}), a.type);
             }
             case ExprKind::StrLen: {
                 Val a0 = compile(n->a.get());
@@ -1423,13 +1448,10 @@ class Compiler {
             case ExprKind::StrReplace: {
                 Val a0 = compile(n->a.get());
                 if (is_unknown(a0)) return unknown_val();
-                Val a = as_str(a0, "string replace", false);
-                return {
-                    false,
+                Val a = as_str(a0, "string replace", true);
+                return col_val(
                     emit_text(OpStrReplace, a.slot, n->i, n->text, n->text2),
-                    TypeId::String,
-                    {},
-                    scalar(TypeId::String)};
+                    a.type);
             }
             case ExprKind::DatePart:
             case ExprKind::FormatTime: {
@@ -1455,22 +1477,23 @@ class Compiler {
             case ExprKind::StrSlice: {
                 Val a0 = compile(n->a.get());
                 if (is_unknown(a0)) return unknown_val();
-                Val a = as_str(a0, "string slice", false);
-                return {false,
-                        emit(OpStrSlice, a.slot, -1, 0, n->scalar, n->scalar2),
-                        TypeId::String,
-                        {},
-                        scalar(TypeId::String)};
+                Val a = as_str(a0, "string slice", true);
+                return col_val(
+                    emit(OpStrSlice, a.slot, -1, 0, n->scalar, n->scalar2),
+                    a.type);
             }
             case ExprKind::IsIn: {
                 Val a0 = compile(n->a.get());
                 if (is_unknown(a0)) return unknown_val();
-                Val a = as_col(a0, "is_in");
+                Val a = column(a0);
                 if (!n->values.valid())
                     return fail("expr: is_in needs a values column");
                 a = untyped_as(a, is_text_type(n->values.type())
                                       ? TypeId::String
                                       : n->values.type());
+                if (two_kinds_of_time(a.type, n->values.type()))
+                    return fail(
+                        no_ordering("compare", a.type, n->values.type()));
                 // No value matches nothing, whatever type the empty list has.
                 if (n->values.length() > 0 &&
                     value_domain(a.type) != value_domain(n->values.type()))
@@ -1528,6 +1551,11 @@ class Compiler {
                 Val b;
                 if (!operands(n, a, b, &Compiler::operand, "compare"))
                     return unknown_val();
+                // A Bool is 0 or 1 beside a number, as a Series compares them.
+                if (a.type == TypeId::Bool && is_num_type(b.type))
+                    a = cast(a, TypeId::Int64);
+                else if (b.type == TypeId::Bool && is_num_type(a.type))
+                    b = cast(b, TypeId::Int64);
                 same_domain(a, b, "compare");
                 return col_val(emit(OpCmpExpr, a.slot, b.slot, n->i, {}),
                                TypeId::Bool);
@@ -1560,8 +1588,23 @@ class Compiler {
                 if (!operands(n, a, b, &Compiler::operand, "least/greatest"))
                     return unknown_val();
                 same_domain(a, b, "least/greatest");
-                const TypeId t = common_type(a, b, "least/greatest");
-                return col_val(emit(OpExtreme, a.slot, b.slot, n->i, {}), t);
+                if (!arms_agree(a, b))
+                    return fail(
+                        "expr: least/greatest needs two temporal operands of "
+                        "one type, unit and timezone");
+                TypeId t = common_type(a, b, "least/greatest");
+                // The greatest of a signed and a UInt64 value is not negative;
+                // the least is not past int64.
+                if (n->i == 0 && t == TypeId::Int64 && a.type != b.type)
+                    t = TypeId::Uint64;
+                dftu_scalar least{};
+                least.value.i = n->i;
+                return {false,
+                        emit(OpExtreme, a.slot, b.slot,
+                             static_cast<std::int32_t>(t), least),
+                        t,
+                        {},
+                        full_of(a, b, t)};
             }
             case ExprKind::Concat: {
                 Val a0 = compile(n->a.get());
@@ -1706,6 +1749,15 @@ class Compiler {
                 return col_val(emit(OpListContains, a0.slot, -1, 0, n->scalar),
                                TypeId::Bool);
             }
+            case ExprKind::ListContainsCol: {
+                Val a0 = compile(n->a.get());
+                Val b0 = compile(n->b.get());
+                if (is_unknown(a0) || is_unknown(b0)) return unknown_val();
+                as_list(a0, "list_contains");
+                const Val b = operand(b0, "list_contains");
+                return col_val(emit(OpListContainsCol, a0.slot, b.slot, 0, {}),
+                               TypeId::Bool);
+            }
             case ExprKind::StrFn:
                 return compile_str_fn(n);
             case ExprKind::Udf:
@@ -1713,7 +1765,7 @@ class Compiler {
             case ExprKind::IsNull: {
                 Val a0 = compile(n->a.get());
                 if (is_unknown(a0)) return unknown_val();
-                Val a = as_col(a0, "is_null");
+                Val a = column(a0);
                 return {false,
                         emit(OpIsNull, a.slot, -1, n->i, {}),
                         TypeId::Bool,
@@ -1730,8 +1782,8 @@ class Compiler {
    private:
     // The full DataType (unit, timezone, scale) of a select result of type
     // `t`, from an operand column of that type, else the bare type. The select
-    // kernel keeps the arm's parameters; clip, fillna, the unary kernels and
-    // least/greatest do not.
+    // and least/greatest kernels keep the arm's parameters; clip, fillna and
+    // the unary kernels do not.
     static DataType full_of(const Val& a, const Val& b, TypeId t) {
         DataType full = !a.is_scalar && a.type == t   ? a.full
                         : !b.is_scalar && b.type == t ? b.full
@@ -1790,12 +1842,7 @@ class Compiler {
     // duql kernels read; a literal broadcasts.
     Val num(Val v, dstd::StringView who) {
         v = untyped_as(v, TypeId::Int64);
-        if (v.is_scalar)
-            return broadcast(v.scalar, v.scalar.kind == DFTU_SCALAR_TAG_F64
-                                           ? TypeId::Float64
-                                       : v.scalar.kind == DFTU_SCALAR_TAG_U64
-                                           ? TypeId::Uint64
-                                           : TypeId::Int64);
+        if (v.is_scalar) return column(v);
         if (!is_num_type(v.type))
             return fail(dstd::fmt<"expr: {} needs a numeric operand, got {}">(
                 who, type_name(v.type)));
@@ -1816,10 +1863,9 @@ class Compiler {
     void same_domain(const Val& a, const Val& b, dstd::StringView who) {
         const bool ok = (is_num_type(a.type) && is_num_type(b.type)) ||
                         (is_text_type(a.type) && is_text_type(b.type)) ||
-                        (a.type == TypeId::Bool && b.type == TypeId::Bool);
-        if (!ok)
-            fail(dstd::fmt<"expr: {} of {} and {} has no ordering">(
-                who, type_name(a.type), type_name(b.type)));
+                        (a.type == TypeId::Bool && b.type == TypeId::Bool) ||
+                        same_kind_of_time(a.type, b.type);
+        if (!ok) fail(no_ordering(who, a.type, b.type));
     }
 
     TypeId common_type(const Val& a, const Val& b, dstd::StringView who) {
@@ -1911,6 +1957,7 @@ class Compiler {
                 dstd::fmt<"expr: convert needs a scalar operand, got {}">(
                     type_name(a.type)));
         if (op == ConvertOp::Int && a.type == TypeId::Int64) return a;
+        if (op == ConvertOp::Float && a.type == TypeId::Float64) return a;
         if (op == ConvertOp::String && a.type == TypeId::String) return a;
         return col_val(emit(OpConvert, a.slot, -1, n->i, {}), t);
     }
@@ -1943,16 +1990,14 @@ class Compiler {
             if (is_unknown(b0)) return unknown_val();
         }
         if (is_unknown(a0)) return unknown_val();
-        const DataType list_str = list_of(scalar(TypeId::String));
         if (fn == StrFn::Join) {
             if (is_untyped(a0)) return typed_null(TypeId::String);
             const DataType elem = as_list(a0, "join");
-            if (elem.id != TypeId::String)
+            if (elem.id != TypeId::String && elem.id != TypeId::Binary)
                 return fail(
-                    dstd::fmt<
-                        "expr: join needs a List<String> column, got List<{}>">(
-                        type_name(elem.id)));
-            return col_val(emit_str_fn(n, a0.slot, -1), TypeId::String);
+                    dstd::fmt<"expr: join needs a List<String> or List<Binary> "
+                              "column, got List<{}>">(type_name(elem.id)));
+            return col_val(emit_str_fn(n, a0.slot, -1), elem.id);
         }
         if (fn == StrFn::Get && !a0.is_scalar &&
             (a0.type == TypeId::List || a0.type == TypeId::LargeList)) {
@@ -1963,7 +2008,10 @@ class Compiler {
                     {},
                     elem};
         }
-        Val a = as_str(a0, "string method", false);
+        // These three follow the characters of UTF-8, which bytes do not have.
+        const bool text_only = fn == StrFn::Normalize ||
+                               fn == StrFn::Translate || fn == StrFn::Wrap;
+        Val a = as_str(a0, "string method", !text_only);
         switch (fn) {
             case StrFn::IsAlnum:
             case StrFn::IsAlpha:
@@ -1983,19 +2031,24 @@ class Compiler {
                         emit_str_fn(n, a.slot, -1),
                         TypeId::List,
                         {},
-                        list_str};
+                        list_of(scalar(a.type))};
             case StrFn::Rfind:
             case StrFn::Index:
             case StrFn::Rindex:
                 return col_val(emit_str_fn(n, a.slot, -1), TypeId::Int64);
-            case StrFn::Get:
-                return col_val(emit_str_fn(n, a.slot, -1), TypeId::String);
             case StrFn::Cat: {
-                Val b = as_str(b0, "cat", false);
-                return col_val(emit_str_fn(n, a.slot, b.slot), TypeId::String);
+                Val b = as_str(b0, "cat", true);
+                return col_val(emit_str_fn(n, a.slot, b.slot),
+                               b.type == TypeId::Binary ? b.type : a.type);
             }
             case StrFn::Join:
                 break;
+            case StrFn::PadStart:
+            case StrFn::PadEnd:
+            case StrFn::Center:
+                if (!n->text.empty() && !str_pad_accepts(a.type, n->text))
+                    return fail("expr: a pad needs a fill of one character");
+                return col_val(emit_str_fn(n, a.slot, -1), a.type);
             case StrFn::Normalize:
                 if (n->scalar.value.i < 0 || n->scalar.value.i > 3)
                     return fail(
@@ -2018,21 +2071,14 @@ class Compiler {
                     return fail("expr: wrap width must be at least 1");
                 return col_val(emit_str_fn(n, a.slot, -1), TypeId::String);
             default:
-                return col_val(emit_str_fn(n, a.slot, -1), TypeId::String);
+                return col_val(emit_str_fn(n, a.slot, -1), a.type);
         }
         dstd::fatal("expr: unknown string method");
     }
 
-    Val as_col(Val v, dstd::StringView who) {
-        if (v.is_scalar)
-            return fail(dstd::fmt<"expr: {} needs a column operand">(who));
-        return v;
-    }
-
-    // A string operand: String always; Binary too when `binary_ok` (the
-    // predicate / length / find kernels read bytes, the maps produce text).
+    // A string operand: String always; Binary too when `binary_ok`.
     Val as_str(Val v, dstd::StringView who, bool binary_ok) {
-        Val a = untyped_as(as_col(v, who), TypeId::String);
+        Val a = untyped_as(column(v), TypeId::String);
         // The kernels read 32-bit offsets: a large column casts to its small
         // type first, which fails only past 2 GiB of text.
         if (a.type == TypeId::LargeString) a = cast(a, TypeId::String);
@@ -2352,10 +2398,10 @@ class Compiler {
             return unknown_val();
         // An untyped null arm is a null column of the other arm's full type.
         if (null_a) {
-            b = typed_col(b);
+            b = column(b);
             a = null_like(b);
         } else if (null_b) {
-            a = typed_col(a);
+            a = column(a);
             b = null_like(a);
         }
         meet(a, b);
@@ -2468,7 +2514,7 @@ class Compiler {
     Val select_cond(const ExprNode* n) {
         Val c0 = compile(n);
         if (is_unknown(c0)) return c0;
-        Val c = as_col(c0, "select");
+        Val c = column(c0);
         if (c.type != TypeId::Bool)
             return fail(
                 dstd::fmt<"expr: select needs a Bool condition, got {}">(
@@ -2483,15 +2529,6 @@ class Compiler {
                 dstd::fmt<"expr: no null literal of type {}">(type_name(t)));
         return col_val(
             emit(OpConstNull, -1, -1, static_cast<std::int32_t>(t), {}), t);
-    }
-
-    // A scalar as the column of its literal type.
-    Val typed_col(const Val& v) {
-        if (!v.is_scalar) return v;
-        const TypeId t = v.scalar.kind == DFTU_SCALAR_TAG_F64 ? TypeId::Float64
-                         : v.scalar.kind == DFTU_SCALAR_TAG_U64 ? TypeId::Uint64
-                                                                : TypeId::Int64;
-        return broadcast(v.scalar, t);
     }
 
     // A null column of the full type of column `v`.
@@ -2598,6 +2635,7 @@ class Compiler {
     }
 
     dstd::Span<const DataType> input_types_;
+    dstd::Span<const Series* const> inputs_;  // empty for a plan
     dstd::String error_;
     dstd::Map<dftracer::utils::dstd::Tuple<
                   int, int, int, int, int, int, std::int64_t, std::int64_t,
@@ -3191,7 +3229,7 @@ dftracer::utils::dstd::Optional<double> dbl_arith(ArithOp op, double a,
     return dftracer::utils::dstd::nullopt;
 }
 
-// A number as the output type R: past int64 is null, NaN is null.
+// A number as the output type R: past the type is null, NaN is null.
 template <class R, class V>
 dftracer::utils::dstd::Optional<R> num_as(V v) {
     if constexpr (IS_DOUBLE<R>) {
@@ -3201,6 +3239,10 @@ dftracer::utils::dstd::Optional<R> num_as(V v) {
     } else if constexpr (std::is_same_v<R, std::int64_t> &&
                          std::is_same_v<V, std::uint64_t>) {
         return i64_of(Int{false, v});
+    } else if constexpr (std::is_same_v<R, std::uint64_t> &&
+                         std::is_same_v<V, std::int64_t>) {
+        if (v < 0) return dftracer::utils::dstd::nullopt;
+        return static_cast<std::uint64_t>(v);
     } else {
         return dftracer::utils::dstd::nullopt;
     }
@@ -3325,12 +3367,21 @@ bool order_rows(const dftu_series* a, const dftu_series* b, Fn&& fn) {
     return true;
 }
 
-Series cmp_expr_kernel(const Series& sa, const Series& sb, std::int32_t code) {
+Series cmp_expr_kernel(const Series& sa, const Series& sb, std::int32_t code,
+                       EvalError& error) {
     const Series fa = flat_view(sa);
     const Series fb = flat_view(sb);
     const dftu_series* a = fa.handle();
     const dftu_series* b = fb.handle();
     if (!same_rows(a, b)) return {};
+    if (same_kind_of_time(a->type, b->type)) {
+        Series out{dftu_series_compare_series(a, b, code)};
+        if (!out.valid())
+            error.set(dstd::fmt<"expr: a {} or {} value does not fit 64 bits "
+                                "in the finer unit of the two">(
+                type_name(a->type), type_name(b->type)));
+        return out;
+    }
     const auto op = static_cast<CmpOp>(code);
     BoolCells c(a->length);
     if (!order_rows(
@@ -3342,12 +3393,21 @@ Series cmp_expr_kernel(const Series& sa, const Series& sb, std::int32_t code) {
     return c.finish();
 }
 
-Series extreme_kernel(const Series& sa, const Series& sb, bool least) {
+// Numbers as `t`, which holds each value the kernel takes.
+Series extreme_kernel(const Series& sa, const Series& sb, bool least,
+                      TypeId t) {
     const Series fa = flat_view(sa);
     const Series fb = flat_view(sb);
     const dftu_series* a = fa.handle();
     const dftu_series* b = fb.handle();
     if (!same_rows(a, b)) return {};
+    if (same_kind_of_time(a->type, b->type)) {
+        const Series take_b{dftu_series_compare_series(
+            b, a, least ? DFTU_CMP_LT : DFTU_CMP_GT)};
+        Series out{dftu_series_where(take_b.handle(), b, a)};
+        if (out.valid()) and_validity(a, b, out.handle());
+        return out;
+    }
     const std::int64_t n = a->length;
     const int want = least ? -1 : 1;
     // Row i takes b only when b is strictly beyond a, as duql keeps the
@@ -3369,7 +3429,6 @@ Series extreme_kernel(const Series& sa, const Series& sb, bool least) {
     };
     if (is_num_col(a)) {
         Series out;
-        const TypeId t = promote(a->type, b->type);
         with_num(t, [&](auto xr) {
             with_num(a->type, [&](auto xa) {
                 with_num(b->type, [&](auto xb) {
@@ -4080,6 +4139,49 @@ Series list_contains_kernel(const Series& s, const dftu_scalar& v) {
     return c.finish();
 }
 
+// Whether each list holds the value `sv` has in its row; null where the list
+// or the value is.
+Series list_contains_col_kernel(const Series& s, const Series& sv) {
+    auto parts = list_parts(s);
+    if (!parts) return {};
+    const Series fv = flat_view(sv);
+    const dftu_series* h = parts->list.handle();
+    const dftu_series* e = parts->elems.handle();
+    const dftu_series* v = fv.handle();
+    if (!same_rows(h, v)) return {};
+    const std::int32_t* off = parts->off;
+    BoolCells c(h->length);
+    const auto each_row = [&](auto&& is_equal) {
+        for (std::int64_t i = 0; i < h->length; ++i) {
+            if (!valid_at(h, i) || !valid_at(v, i)) continue;
+            bool hit = false;
+            for (std::int32_t k = off[i]; k < off[i + 1] && !hit; ++k)
+                hit = valid_at(e, k) && is_equal(k, i);
+            c.set(i, hit);
+        }
+    };
+    if (is_num_col(e) && is_num_col(v)) {
+        with_num_cols(e, v, [&](const auto* pe, const auto* pv) {
+            each_row([&](std::int32_t k, std::int64_t i) {
+                const auto o = cmp_numbers(pe[k], pv[i]);
+                return o && *o == 0;
+            });
+        });
+    } else if (is_text_type(e->type) && is_text_type(v->type)) {
+        const TextCol te(e), tv(v);
+        each_row([&](std::int32_t k, std::int64_t i) {
+            return te.at(k) == tv.at(i);
+        });
+    } else if (e->type == TypeId::Bool && v->type == TypeId::Bool) {
+        each_row([&](std::int32_t k, std::int64_t i) {
+            return bit_at(e, k) == bit_at(v, i);
+        });
+    } else {
+        each_row([](std::int32_t, std::int64_t) { return false; });
+    }
+    return c.finish();
+}
+
 Series str_const(dftracer::utils::dstd::StringView t, std::int64_t len,
                  EvalError& error) {
     dftu_scalar sc{};
@@ -4098,7 +4200,10 @@ Series str_fn_eval(const SlotOp& op, const Series& a, const Series* b,
     const std::int64_t i1 = op.scalar2.value.i;
     const char* t = op.text.data();
     const auto tn = static_cast<std::int32_t>(op.text.size());
-    const char fill = op.text.empty() ? ' ' : op.text.front();
+    const auto pad = [&](std::int32_t side) {
+        return Series{tn == 0 ? dftu_series_str_pad(h, i0, side, " ", 1)
+                              : dftu_series_str_pad(h, i0, side, t, tn)};
+    };
     const auto fn = static_cast<StrFn>(op.param);
     switch (fn) {
         case StrFn::IsAlnum:
@@ -4112,11 +4217,11 @@ Series str_fn_eval(const SlotOp& op, const Series& a, const Series* b,
         case StrFn::IsTitle:
             return Series{dftu_series_str_is(h, op.param)};
         case StrFn::PadStart:
-            return Series{dftu_series_str_pad_start(h, i0, fill)};
+            return pad(DFTU_STR_SIDE_START);
         case StrFn::PadEnd:
-            return Series{dftu_series_str_pad_end(h, i0, fill)};
+            return pad(DFTU_STR_SIDE_END);
         case StrFn::Center:
-            return Series{dftu_series_str_center(h, i0, fill)};
+            return pad(DFTU_STR_SIDE_BOTH);
         case StrFn::Zfill:
             return Series{dftu_series_str_zfill(h, i0)};
         case StrFn::RemovePrefix:
@@ -4215,7 +4320,7 @@ Series str_fn_eval(const SlotOp& op, const Series& a, const Series* b,
             bound.kind = DFTU_SCALAR_TAG_I64;
             bound.value.i = i0 < 0 ? -(i0 + 1) : i0;
             Series cond{dftu_series_compare(lens.handle(), DFTU_CMP_GT, bound)};
-            const Series nulls = Series::nulls(TypeId::String, len);
+            const Series nulls = Series::nulls(piece.type(), len);
             if (!cond.handle()) return Series{};
             return Series{dftu_series_where(cond.handle(), piece.handle(),
                                             nulls.handle())};
@@ -4482,19 +4587,33 @@ std::size_t op_room(const SlotOp& op, dstd::Span<const Series> s,
                 mul_bytes(count_of(op.values->length), 2 * LIST_ELEMENT));
         case OpListSum:
         case OpListContains:
+        case OpListContainsCol:
             // The child cast to eight bytes an element, and wide offsets
             // made narrow.
             return add_bytes(made(add_bytes(mul_bytes(list_elements(a, len), 8),
                                             mul_bytes(rows + 1, 4))),
                              list_child_read(a));
         case OpStrMap: {
-            // Lower, upper and the strips fold ASCII in place or shrink; the
-            // case changes can grow a UTF-8 row up to three times.
-            const auto map = static_cast<StrMapOp>(op.param);
-            const bool grows = map == StrMapOp::Capitalize ||
-                               map == StrMapOp::Title ||
-                               map == StrMapOp::Swapcase;
-            return add_bytes(made(grows ? mul_bytes(ta, 3) : ta), dict_base);
+            // The strips shrink a row and the ASCII maps keep its size. The
+            // other case maps hold a copy of the text and one that can be three
+            // times as large, both of exact size, so less than twice `made`.
+            switch (static_cast<StrMapOp>(op.param)) {
+                case StrMapOp::Strip:
+                case StrMapOp::Lstrip:
+                case StrMapOp::Rstrip:
+                case StrMapOp::AsciiLower:
+                case StrMapOp::AsciiUpper:
+                case StrMapOp::AsciiStrip:
+                    return made_text(ta);
+                case StrMapOp::Lower:
+                case StrMapOp::Upper:
+                case StrMapOp::Capitalize:
+                case StrMapOp::Title:
+                case StrMapOp::Swapcase:
+                case StrMapOp::Casefold:
+                    break;
+            }
+            return made_text(mul_bytes(ta, 2));
         }
         case OpStrSlice:
             return made_text(ta);
@@ -4532,10 +4651,11 @@ std::size_t op_room(const SlotOp& op, dstd::Span<const Series> s,
                     else
                         literal += p.text.size();
                 }
-            // A match per byte and one more a row; the groups of disjoint
-            // matches hold each byte once.
+            // Two matches per byte, one of them empty, and one more a row; the
+            // groups of disjoint matches hold each byte once.
             return made(add_bytes(
-                add_bytes(ta, mul_bytes(add_bytes(ta, rows), literal)),
+                add_bytes(
+                    ta, mul_bytes(add_bytes(mul_bytes(ta, 2), rows), literal)),
                 mul_bytes(ta, groups)));
         }
         case OpFormatTime:
@@ -4549,7 +4669,9 @@ std::size_t op_room(const SlotOp& op, dstd::Span<const Series> s,
                 case StrFn::PadEnd:
                 case StrFn::Center:
                 case StrFn::Zfill:
-                    return made_text(add_bytes(ta, mul_bytes(values, i0)));
+                    return made_text(
+                        add_bytes(ta, mul_bytes(mul_bytes(values, i0),
+                                                std::max<std::size_t>(t1, 1))));
                 case StrFn::RemovePrefix:
                 case StrFn::RemoveSuffix:
                 case StrFn::Extract:
@@ -4577,10 +4699,13 @@ std::size_t op_room(const SlotOp& op, dstd::Span<const Series> s,
                     return add_bytes(made(add_bytes(ta, mul_bytes(rows, t1))),
                                      mul_bytes(rows, 3 * SPLIT_PART));
                 case StrFn::Findall: {
-                    // A pattern can match at every byte, even empty, and once
-                    // more at a row's end; a match is a byte at most here.
-                    const std::size_t parts = add_bytes(ta, rows);
-                    return made(add_bytes(ta, mul_bytes(parts, LIST_ELEMENT)));
+                    // A pattern can match nothing before each byte and then the
+                    // byte, and once more at a row's end. A short match is a
+                    // string object in a growing vector, and its offset.
+                    const std::size_t parts = add_bytes(mul_bytes(ta, 2), rows);
+                    return made(add_bytes(
+                        ta, mul_bytes(parts, sizeof(dstd::String) +
+                                                 sizeof(std::int64_t))));
                 }
                 case StrFn::RegexReplace:
                     return made_text(
@@ -4862,13 +4987,21 @@ dstd::Vector<Series> eval_chunk(dstd::Span<const SlotOp> prog,
                         r = dftu_series_str_rstrip(A());
                         break;
                     case StrMapOp::Capitalize:
-                        r = dftu_series_str_case(A(), 0);
+                        r = dftu_series_str_case(A(), DFTU_STR_CAPITALIZE);
                         break;
                     case StrMapOp::Title:
-                        r = dftu_series_str_case(A(), 1);
+                        r = dftu_series_str_case(A(), DFTU_STR_TITLE_CASE);
                         break;
                     case StrMapOp::Swapcase:
-                        r = dftu_series_str_case(A(), 2);
+                        r = dftu_series_str_case(A(), DFTU_STR_SWAPCASE);
+                        break;
+                    case StrMapOp::Casefold:
+                        r = dftu_series_str_case(A(), DFTU_STR_CASEFOLD);
+                        break;
+                    case StrMapOp::AsciiLower:
+                    case StrMapOp::AsciiUpper:
+                    case StrMapOp::AsciiStrip:
+                        r = str_ascii_map(A(), static_cast<StrMapOp>(op.param));
                         break;
                 }
                 s[k] = Series{r};
@@ -4939,10 +5072,11 @@ dstd::Vector<Series> eval_chunk(dstd::Span<const SlotOp> prog,
                 s[k] = neg_kernel(SA());
                 break;
             case OpCmpExpr:
-                s[k] = cmp_expr_kernel(SA(), SB(), op.param);
+                s[k] = cmp_expr_kernel(SA(), SB(), op.param, error);
                 break;
             case OpExtreme:
-                s[k] = extreme_kernel(SA(), SB(), op.param != 0);
+                s[k] = extreme_kernel(SA(), SB(), op.scalar.value.i != 0,
+                                      static_cast<TypeId>(op.param));
                 break;
             case OpConcat:
                 s[k] = Series{dftu_series_str_cat(A(), B())};
@@ -5010,6 +5144,9 @@ dstd::Vector<Series> eval_chunk(dstd::Span<const SlotOp> prog,
             case OpListContains:
                 s[k] = list_contains_kernel(SA(), op.scalar);
                 break;
+            case OpListContainsCol:
+                s[k] = list_contains_col_kernel(SA(), SB());
+                break;
             case OpStrFn:
                 s[k] = str_fn_eval(op, SA(), op.b >= 0 ? &SB() : nullptr, len,
                                    error);
@@ -5065,7 +5202,7 @@ struct Program {
     Program(dstd::Span<const Expr> r, dstd::Span<const Series* const> inputs)
         : roots(r.begin(), r.end()),
           input_types(types_of(inputs)),
-          c(input_types) {}
+          c(input_types, inputs) {}
     Program(const Program&) = delete;
     Program& operator=(const Program&) = delete;
 
@@ -5201,6 +5338,12 @@ dstd::Result<dstd::Vector<Series>> eval_many(
         for (const Expr& root : roots) {
             const Series& in =
                 *inputs[static_cast<std::size_t>(expr_col_index(root))];
+            const TypeId known = root.node()->known;
+            if (known != TypeId::Unknown && known != in.type() &&
+                !has_value(in)) {
+                outs.push_back(Series::nulls(known, in.length()));
+                continue;
+            }
             outs.push_back(in.encoding() == Encoding::Flat ? in.share()
                                                            : in.materialize());
         }

@@ -122,8 +122,8 @@ constexpr std::uint32_t RATIO = INTEGER | REAL | SPAN;
 enum class Rule : std::uint8_t {
     Same,        // the column's type
     Fill,        // the column's type, none for a text fill of a float column
-    Text,        // String
-    Case,        // String, or LargeString for a LargeString or LargeBinary
+    Text,        // String for text, Binary for bytes
+    Case,        // the column's type, for a form that the option names
     Float,       // an integer gives Float64, a float keeps its type
     Int64Out,    // Int64
     BoolOut,     // Bool
@@ -142,7 +142,8 @@ enum class Rule : std::uint8_t {
     DtFormat,    // Int64 and the date types give String, else none
     DtPart,      // Int64 and the date types give Int64, else none
     StrCount,    // Int64
-    Extract,     // String, for a pattern with the capture group `a` names
+    StrMatches,  // Int64, for a pattern that compiles
+    Extract,     // as Text, for a pattern with the capture group `a` names
     Zone,        // a Timestamp in the zone `text` names, else none
     Localize,    // tz_localize: a Zone where the op allows its input, else none
     NumpyScalar,  // numpy's type for a column and a number
@@ -152,8 +153,8 @@ enum class Rule : std::uint8_t {
 
 // How the ops of one family type their column. `a` and `b` are the tokens of
 // their option scalars, none for no option or for a `SCALAR` token, which the
-// rule reads itself. `fill` is set where an op reads its text as one character,
-// so that the text is not empty.
+// rule reads itself. `fill` is set where an op reads its text as one character
+// of one byte.
 struct Family {
     Rule rule;
     std::uint32_t takes;
@@ -251,6 +252,7 @@ constexpr RuleTable make_rules() {
     table.add({Rule::StrCount, TEXTUAL}, "dftu.series.str_count");
     table.add({Rule::Extract, TEXTUAL, DFTU_TOK_I64},
               "dftu.series.str_extract");
+    table.add({Rule::StrMatches, TEXTUAL}, "dftu.series.str_count_matches");
     table.add({Rule::Zone, EVERY}, "dftu.series.with_timezone");
     table.add({Rule::Localize, EVERY, DFTU_TOK_I64}, "dftu.series.tz_localize");
     table.add({Rule::NumpyScalar, EVERY, DFTU_TOK_NONE, DFTU_TOK_I32},
@@ -333,6 +335,11 @@ constexpr bool is_numeric_operand(TypeId t) noexcept {
            t == TypeId::Decimal128 || t == TypeId::Decimal256;
 }
 
+// What a string op gives: text for text, bytes for bytes.
+constexpr TypeId text_type(TypeId t) noexcept {
+    return kind_of(t) == Kind::Bytes ? TypeId::Binary : TypeId::String;
+}
+
 constexpr bool is_number(const dftu_scalar& s) noexcept {
     return s.kind == DFTU_SCALAR_TAG_I64 || s.kind == DFTU_SCALAR_TAG_U64 ||
            s.kind == DFTU_SCALAR_TAG_F64;
@@ -358,20 +365,24 @@ dstd::Optional<DataType> numpy_column(const DataType& x, const DataType* y) {
     return scalar(out == TypeId::Bool ? TypeId::Int8 : out);
 }
 
-// Whether str_extract takes the pattern and the capture group `a` names. The
+// Whether str_extract takes a column of type `t`, the pattern and the capture
+// group `a` names. The
 // pattern that this thread was last given and the group it took are kept, so
 // a deep plan of one extract does not compile its pattern at each op.
-bool extract_accepts(const dftu_scalar& a, dstd::StringView pattern) {
+bool extract_accepts(TypeId t, const dftu_scalar& a, dstd::StringView pattern) {
     const auto group = option_i64(a);
     if (!group) return false;
     static thread_local dstd::String t_pattern;
     static thread_local std::int64_t t_group = -1;
-    if (*group >= 0 && *group <= t_group &&
+    static thread_local bool t_bytes = false;
+    const bool bytes = kind_of(t) == Kind::Bytes;
+    if (*group >= 0 && *group <= t_group && bytes == t_bytes &&
         pattern == dstd::StringView(t_pattern))
         return true;
-    if (!str_extract_accepts(pattern, *group)) return false;
+    if (!str_extract_accepts(t, pattern, *group)) return false;
     t_pattern.assign(pattern);
     t_group = *group;
+    t_bytes = bytes;
     return true;
 }
 
@@ -407,7 +418,7 @@ bool options_read(const Entry& entry, const dftu_scalar& a,
     dftu_op_val v{};
     if (entry.a != DFTU_TOK_NONE && !read_option(entry.a, a, v)) return false;
     if (entry.b != DFTU_TOK_NONE && !read_option(entry.b, b, v)) return false;
-    return !entry.fill || !text.empty();
+    return !entry.fill || text.size() == 1;
 }
 
 // An integer option that the executor reads (see fill_args) and that lies in
@@ -469,13 +480,11 @@ dstd::Optional<DataType> column_op_type(
                 return dstd::nullopt;
             return x;
         case Rule::Text:
-            return scalar(TypeId::String);
+            return scalar(text_type(t));
         case Rule::Case:
-            if (!option_in(a, DFTU_STR_CAPITALIZE, DFTU_STR_SWAPCASE))
+            if (!option_in(a, DFTU_STR_CAPITALIZE, DFTU_STR_CASEFOLD))
                 return dstd::nullopt;
-            return scalar(t == TypeId::LargeString || t == TypeId::LargeBinary
-                              ? TypeId::LargeString
-                              : TypeId::String);
+            return x;
         case Rule::Float:
             if (is_integer(t)) return scalar(TypeId::Float64);
             return x;
@@ -560,9 +569,12 @@ dstd::Optional<DataType> column_op_type(
                 !is_time_unit_option(b))
                 return dstd::nullopt;
             return scalar(TypeId::Int64);
+        case Rule::StrMatches:
+            if (!str_extract_accepts(t, text, 0)) return dstd::nullopt;
+            return scalar(TypeId::Int64);
         case Rule::Extract:
-            if (!extract_accepts(a, text)) return dstd::nullopt;
-            return scalar(TypeId::String);
+            if (!extract_accepts(t, a, text)) return dstd::nullopt;
+            return scalar(text_type(t));
         case Rule::Zone: {
             if (t != TypeId::Timestamp) return dstd::nullopt;
             // A zone that the op would refuse is not typed, and a type check

@@ -79,9 +79,7 @@ def test_a_filter_reads_a_sparse_arg_with_no_index(trace: Path, route: str) -> N
 
 @pytest.mark.parametrize("route", ROUTES)
 def test_a_name_no_row_holds_gives_no_rows_with_no_index(trace: Path, route: str) -> None:
-    # As the indexed viewer: a name no row holds is null in every row. An
-    # indexed scan_file lists every column, so it raises KeyError instead;
-    # with no index the scan cannot know a name is absent before it reads.
+    # As the indexed viewer: a name no row holds is null in every row.
     plan = ROUTES[route](trace)
     assert plan.filter(col("args.zz") > 10).collect().height == 0
     viewer = dftu.trace.TraceViewer(str(trace))
@@ -96,8 +94,47 @@ def test_the_indexed_scan_gives_the_same_rows(trace: Path, tmp_path: Path) -> No
     indexed = dftu.scan_file(str(trace), index_dir=str(index))
     assert "args.n" in indexed.schema
     assert _ks(indexed.filter(col("args.n") > 10)) == KEPT
-    with pytest.raises(KeyError):
-        indexed.filter(col("args.zz") > 10)
+    assert indexed.filter(col("args.zz") > 10).collect().height == 0
+    assert len(_ks(indexed.filter(col("args.zz").is_null()))) == ROWS
+
+
+# Each step stands before a select of names that the schema does not list.
+STEPS: dict[str, Callable[[LazyFrame], LazyFrame]] = {
+    "nothing": lambda p: p,
+    "filter": lambda p: p.filter(col("args.k") > 10),
+    "sort": lambda p: p.sort("args.k"),
+    "with_column": lambda p: p.with_column("m", col("ts") + 1),
+    "filter, sort": lambda p: p.filter(col("args.k") >= 0).sort("args.k"),
+}
+
+
+@pytest.mark.parametrize("step", STEPS)
+def test_an_indexed_scan_names_every_field_after_a_step(
+    trace: Path, tmp_path: Path, step: str
+) -> None:
+    index = str(tmp_path / "idx")
+    viewer = dftu.trace.TraceViewer(str(trace), index_dir=index)
+    viewer.collect()
+    names = ("args.k", "io_cat", "acc_pat", "args.zz")
+    got, want = (
+        STEPS[step](plan).select(*names).collect()
+        for plan in (dftu.scan_file(str(trace), index), viewer.lazy())
+    )
+    assert got.to_dict() == want.to_dict()
+    assert [got[n].dtype for n in names] == [want[n].dtype for n in names]
+    assert got.height > 0
+    assert set(got["args.zz"].to_list()) == {None}
+    assert None not in got["io_cat"].to_list() + got["acc_pat"].to_list()
+
+
+def test_an_indexed_scan_groups_by_every_field(trace: Path, tmp_path: Path) -> None:
+    index = str(tmp_path / "idx")
+    dftu.trace.TraceViewer(str(trace), index_dir=index).collect()
+    plan = dftu.scan_file(str(trace), index).filter(col("args.k") >= 0)
+    got = plan.group_by("io_cat").agg(col("args.k").count().alias("n")).collect()
+    assert got["n"].to_list() == [ROWS]
+    got = plan.group_by("name").agg(col("args.zz").count().alias("n")).collect()
+    assert got["n"].to_list() == [0]
 
 
 def test_a_dropped_column_stays_a_key_error(trace: Path) -> None:

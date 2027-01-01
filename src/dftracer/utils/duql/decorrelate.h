@@ -12,11 +12,11 @@
 namespace dftracer::utils::duql {
 
 /// Columns a decorrelated side adds: key `i` is `CORRELATED_KEY_PREFIX + i`.
-inline constexpr const char* CORRELATED_KEY_PREFIX = "__ck";
+inline constexpr const char* CORRELATED_KEY_PREFIX = "[duql]key_";
 /// The column of a scalar side that holds the sub-query's value.
-inline constexpr const char* CORRELATED_VALUE = "__correlated_value";
+inline constexpr const char* CORRELATED_VALUE = "[duql]value";
 /// The column of a range side that holds the bounded expression.
-inline constexpr const char* CORRELATED_RANGE = "__correlated_range";
+inline constexpr const char* CORRELATED_RANGE = "[duql]range";
 
 /// A bound of a correlated range: the enclosing row's expression, with `^.`
 /// read as the row itself, and whether the bound itself is excluded.

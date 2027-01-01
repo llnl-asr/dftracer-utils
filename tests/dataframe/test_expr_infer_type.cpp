@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
 #include <dataframe/expr_ok.h>
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/types.h>
@@ -291,5 +292,34 @@ TEST_SUITE("expr infer_type") {
                         .has_value());
         CHECK(dftu_utils_test::infer_type_ok(
                   expr_select(col(0), col(1), col(1)), types) == us);
+    }
+
+    TEST_CASE("a default over a block of nulls is read as a column") {
+        const Series nulls = untyped_nulls(3);
+        const Series* const in[] = {&nulls};
+        const Expr parts[] = {col(0), expr_lit(std::int64_t{5})};
+        const auto check = [&](const Expr& root, TypeId type,
+                               std::int64_t want) {
+            const Series out = dftu_utils_test::eval_ok(root, in);
+            REQUIRE(out.type() == type);
+            REQUIRE(out.length() == 3);
+            const Series ints = out.cast(TypeId::Int64);
+            for (std::int64_t r = 0; r < 3; ++r) {
+                CHECK_FALSE(ints.is_null(r));
+                CHECK(ints.data<std::int64_t>()[r] == want);
+            }
+        };
+        // A query over such a block folds the default to its literal.
+        for (const Expr& five : {expr_coalesce(parts), parts[1]}) {
+            check(five, TypeId::Int64, 5);
+            check(five > std::int64_t{3}, TypeId::Bool, 1);
+            check(expr_is_null(five), TypeId::Bool, 0);
+            check(expr_is_null(five, false), TypeId::Bool, 1);
+            check(five + expr_lit(std::int64_t{1}), TypeId::Int64, 6);
+            check((five > std::int64_t{3}) & (five < std::int64_t{9}),
+                  TypeId::Bool, 1);
+            check(expr_select(five > std::int64_t{3}, five, col(0)),
+                  TypeId::Int64, 5);
+        }
     }
 }

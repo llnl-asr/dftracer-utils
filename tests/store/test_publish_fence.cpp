@@ -819,15 +819,16 @@ constexpr internal::FencePoint AFTER_DRAIN[] = {
 constexpr internal::FencePoint AFTER_RECORD[] = {
     internal::FencePoint::FlushRecorded, internal::FencePoint::FenceLeft};
 
-/// A flush that stops at `point` once it wrote its own record: the record
-/// task of the commit interval may record the batch first, so it tries a
-/// few times, each with a new batch.
+/// A flush that stops at `point` once it wrote its own record. The record
+/// task is held, but a record it asked for before may take the first batch,
+/// so the flush tries a few times, each with a new batch.
 struct OwnFlush {
     dstd::Optional<dstd::Thread> thread;
     std::atomic<int> result{-1};
 
     bool start(Store& store, const Namespace& ns, internal::FencePoint point,
                dstd::Span<const internal::FencePoint> after) {
+        engine::CommitterTestHook::hold_record_task(true);
         for (int round = 0; round < 8; ++round) {
             put_one(store, ns, "/d", dstd::fmt<"k{}">(round), "v");
             result.store(-1);
@@ -849,6 +850,7 @@ struct OwnFlush {
             thread.reset();
             internal::set_fence_probe(nullptr);
         }
+        engine::CommitterTestHook::hold_record_task(false);
         return false;
     }
 
@@ -857,6 +859,7 @@ struct OwnFlush {
         thread->join();
         thread.reset();
         internal::set_fence_probe(nullptr);
+        engine::CommitterTestHook::hold_record_task(false);
         return result.load();
     }
 };
@@ -2067,6 +2070,45 @@ TEST_SUITE("store publish fence") {
         Helper reader(into);
         CHECK(value_of(reader, "raw", "/n", "k") == "new");
         CHECK(value_of(reader, "raw", "/o", "k") == "-");
+    }
+
+    TEST_CASE(
+        "an adopt that waited on a replaced lock file takes the new one") {
+        dftu_utils_test::ScopedTestDir root("fence_lock_file_replaced");
+        const dstd::Path from = root.file("from");
+        const dstd::Path into = root.file("into");
+        {
+            Helper i(into);
+            i.ok("put raw /c k into");
+            i.ok("close");
+        }
+        Helper holder(from);
+        holder.ok("put raw /a k 1");
+        holder.ok("close");
+        const auto locked = [](const dstd::Path& path) {
+            auto file = dstd::File::open(
+                path.view(), {.access = dstd::Access::ReadWrite,
+                              .creation = dstd::Creation::IfNeeded});
+            REQUIRE(file.has_value());
+            REQUIRE(file->try_lock().value_or(false));
+            return std::move(*file);
+        };
+        const dstd::Path lock = into / dstd::StringView(".publish.lock");
+        const dstd::Path next = into / dstd::StringView("next.lock");
+        dstd::File old_lock = locked(lock);
+        dstd::File new_lock = locked(next);
+        holder.send(dstd::fmt<"report contended bg adopt {} {}">(from.str(),
+                                                                 into.str()));
+        CHECK(holder.replies(2) ==
+              sorted({at_line(internal::FencePoint::Contended), "OK"}));
+        REQUIRE(dstd::fs::rename(next, lock).has_value());
+        REQUIRE(holder.call("report contended pid").starts_with("OK"));
+        old_lock.close().discard();
+        CHECK(holder.reply() == at_line(internal::FencePoint::Contended));
+        CHECK(data_files_in(from).size() == 1);
+        new_lock.close().discard();
+        CHECK(holder.reply() == "BG OK");
+        CHECK(data_files_in(from).empty());
     }
 
     TEST_CASE("a forced rebuild waits for the fence of another process") {
@@ -3904,6 +3946,30 @@ TEST_SUITE("store publish fence") {
         CHECK(data_files_in(from).size() == 1);
     }
 
+    TEST_CASE("an adopt whose publish lock is its own root lock is refused") {
+        dftu_utils_test::ScopedTestDir root("fence_adopt_root_lock");
+        const dstd::Path from = root.file("from");
+        const dstd::Path into = root.file("into");
+        {
+            Helper i(into);
+            i.ok("put raw /c k into");
+            i.ok("close");
+        }
+        Helper holder(from);
+        holder.ok("put raw /a k 1");
+        holder.ok("close");
+        const dstd::Path into_lock = into / dstd::StringView(".publish.lock");
+        REQUIRE(::unlink(into_lock.c_str()) == 0);
+        REQUIRE(::link(root.file(".from.root.lock").c_str(),
+                       into_lock.c_str()) == 0);
+        holder.send(dstd::fmt<"adopt {} {}">(from.str(), into.str()));
+        const auto refused = holder.line_within(ADOPT_GUARD_MS);
+        REQUIRE(refused.has_value());
+        INFO(*refused);
+        CHECK(refused->starts_with("ERR"));
+        CHECK(data_files_in(from).size() == 1);
+    }
+
     TEST_CASE("a replace whose new root shares the old lock file is refused") {
         dftu_utils_test::ScopedTestDir root("fence_replace_shared_lock");
         const dstd::Path live = root.file("live");
@@ -5439,6 +5505,40 @@ TEST_SUITE("store publish fence") {
         CHECK(sweeper.call(dstd::fmt<"sweep {}">(root.file("dst").str())) ==
               "OK");
         CHECK_FALSE(container_in(root.path(), "dst").has_value());
+    }
+
+    TEST_CASE("a flush shows a record that another flush is still ending") {
+        dftu_utils_test::ScopedTestDir root("fence_flush_shows");
+        Store store = open_store(root.path());
+        const Namespace ns = make_ns(store, "dftu.fence.flushshows");
+        const ScopeKey scope = ScopeKey::file("/d");
+        const auto is_shown = [&](dstd::StringView key) {
+            auto snapshot = store.snapshot();
+            REQUIRE(snapshot.has_value());
+            return text_of(snapshot->get(ns, scope, view_of(key))).has_value();
+        };
+        bool has_run = false;
+        for (int round = 0; round < 8 && !has_run; ++round) {
+            const dstd::String key = dstd::fmt<"k{}">(round);
+            put_one(store, ns, "/d", key, "v");
+            arm_pause(internal::FencePoint::FenceLeft);
+            // The record task of the commit interval may show the row first.
+            const bool was_shown = is_shown(key);
+            std::atomic<int> first{-1};
+            dstd::Thread flusher(
+                [&] { first.store(run(store.flush()).has_value() ? 1 : 0); });
+            has_run = !was_shown && wait_stopped();
+            if (has_run) {
+                CHECK(run(store.flush()).has_value());
+                CHECK(is_shown(key));
+            }
+            release_pause();
+            flusher.join();
+            CHECK(first.load() == 1);
+            internal::set_fence_probe(nullptr);
+        }
+        CHECK(has_run);
+        CHECK(run(store.close()).has_value());
     }
 
     TEST_CASE("a handle in a removed box makes no folder when it writes") {

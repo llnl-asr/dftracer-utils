@@ -127,7 +127,9 @@ def test_str_and_dt_namespaces_match_polars():
     _both(df, s.str.replace("b", "X"), ps.str.replace("b", "X", literal=True))
     _both(df, s.str.slice(0, 1), ps.str.slice(0, 1))
     _both(df, s.str.strip_prefix("d"), ps.str.strip_prefix("d"))
-    _both(df, s.str.count_matches("b"), ps.str.count_matches("b", literal=True))
+    _both(df, s.str.count_matches("b"), ps.str.count_matches("b"))
+    _both(df, s.str.count_matches("b|d"), ps.str.count_matches("b|d"))
+    _both(df, s.str.count_matches("b.", literal=True), ps.str.count_matches("b.", literal=True))
     t = col("t")
     pt = pl.from_epoch(pl.col("t"), time_unit="us")
     for part in (

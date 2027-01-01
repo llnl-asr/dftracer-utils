@@ -565,7 +565,7 @@ void TraceReader::probe_index() {
             dftracer::utils::common::InputFileStat st;
             dftracer::utils::trace::index::SourceStat now;
             if (dftracer::utils::common::stat_input(config_.file_path, st)) {
-                now.mtime = static_cast<std::uint64_t>(st.mtime);
+                now.mtime = static_cast<std::uint64_t>(st.mtime_ns);
                 now.size = st.size;
             }
             if (snapshot->freshness(logical, now) !=

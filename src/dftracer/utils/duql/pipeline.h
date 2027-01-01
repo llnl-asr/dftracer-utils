@@ -39,6 +39,9 @@ struct Roles {
     /// The time is ISO-8601 text in the records and microseconds once
     /// decoded, so a condition on it runs after the scan.
     bool time_text = false;
+    /// The columns that the scan makes from other fields. No record holds them,
+    /// so a condition on one runs after the scan.
+    dstd::Vector<dstd::String> made;
 };
 
 using TermRef = dstd::SharedPtr<const Term>;

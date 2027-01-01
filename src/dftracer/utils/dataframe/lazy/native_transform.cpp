@@ -124,10 +124,8 @@ class GroupTransformCore {
             dstd::Vector<std::uint64_t> ob(n);
             dstd::Vector<std::uint8_t> ook(n, 1);
             NumClass produced = cls;
-            WindowOverflow overflow;
             if (!starts && run_chunked(c, cls, cells, gid, rows, ob.data(),
-                                       ook.data(), produced, overflow)) {
-                if (overflow.hit()) return overflow.error();
+                                       ook.data(), produced)) {
                 out.push_back(make_numeric(ob, ook, produced, declared_[c]));
                 continue;
             }
@@ -141,9 +139,8 @@ class GroupTransformCore {
                     if (shift_ > 0) ring_of(g, c) = steps::Lag<RingCell>{};
                 }
                 produced = step(st, g, c, cls, cells.bits[r], cells.ok[r] != 0,
-                                ob[r], ook[r], overflow);
+                                ob[r], ook[r]);
             }
-            if (overflow.hit()) return overflow.error();
             out.push_back(make_numeric(ob, ook, produced, declared_[c]));
         }
         return out;
@@ -174,12 +171,10 @@ class GroupTransformCore {
     // order then gives every chunk the states its groups enter with, and each
     // chunk runs its rows again from those. The rows get what one pass in row
     // order gives. False, with no state changed, for a small batch, more
-    // groups than per-chunk tables can hold, a float sum or product, or an
-    // integer sum that overflows inside a chunk.
+    // groups than per-chunk tables can hold, or a float sum or product.
     bool run_chunked(std::size_t c, NumClass cls, const NumCells& cells,
                      const std::int32_t* gid, std::int64_t n, std::uint64_t* ob,
-                     std::uint8_t* ook, NumClass& produced,
-                     WindowOverflow& overflow) {
+                     std::uint8_t* ook, NumClass& produced) {
         // A float product of a chunk can overflow or vanish where the row
         // order does not (0 * inf), and a float running sum adds in row order
         // (a Float32 one with Kahan compensation, as pandas does), so both
@@ -197,14 +192,12 @@ class GroupTransformCore {
         struct Part {
             dstd::Vector<std::int32_t> group;
             dstd::Vector<TransformCell> state;
-            WindowOverflow overflow;
             NumClass produced = NumClass::Signed;
         };
         dstd::Vector<Part> parts(static_cast<std::size_t>(chunks));
         // Per chunk, the slot of each group in its Part, -1 before its row.
         dstd::Vector<std::int32_t> slot(static_cast<std::size_t>(chunks) *
                                         groups);
-        std::atomic<bool> local_overflow{false};
         auto pass = [&](bool first) {
             parallel_for(chunks, 1, [&](std::int64_t kb, std::int64_t ke) {
                 for (std::int64_t k = kb; k < ke; ++k) {
@@ -218,9 +211,6 @@ class GroupTransformCore {
                     std::uint8_t scratch_ok = 1;
                     if (first && light_first_pass()) {
                         end_states(p, sk, c, cls, cells, gid, lo, hi);
-                        if (p.overflow.hit())
-                            local_overflow.store(true,
-                                                 std::memory_order_relaxed);
                         continue;
                     }
                     for (std::int64_t r = lo; r < hi; ++r) {
@@ -230,31 +220,22 @@ class GroupTransformCore {
                         p.produced =
                             step(st, g, c, cls, cells.bits[i], cells.ok[i] != 0,
                                  first ? scratch : ob[r],
-                                 first ? scratch_ok : ook[r], p.overflow);
+                                 first ? scratch_ok : ook[r]);
                     }
-                    if (first && p.overflow.hit())
-                        local_overflow.store(true, std::memory_order_relaxed);
                 }
             });
         };
         pass(true);
-        if (local_overflow.load(std::memory_order_relaxed)) return false;
         for (Part& p : parts) {
             for (std::size_t j = 0; j < p.group.size(); ++j) {
                 TransformCell& entering =
                     cell(static_cast<std::size_t>(p.group[j]), c);
                 const TransformCell end = p.state[j];
                 p.state[j] = entering;
-                combine(entering, end, cls, overflow);
+                combine(entering, end, cls);
             }
-            p.overflow = WindowOverflow{};
         }
         pass(false);
-        for (const Part& p : parts)
-            if (p.overflow.hit()) {
-                overflow = p.overflow;
-                break;
-            }
         produced = parts.back().produced;
         return true;
     }
@@ -311,32 +292,21 @@ class GroupTransformCore {
                 st.step.sum_f.add(dstd::bits_double(cells.bits[i]));
             }
         }
-        if (kind_ != GroupwiseOp::CumSum) return;
-        for (const TransformCell& st : p.state) {
-            if (cls == NumClass::Signed && st.step.sum_i.overflowed)
-                p.overflow.set("RUNNING_SUM", "int64");
-            if (cls == NumClass::Unsigned && st.step.sum_u.overflowed)
-                p.overflow.set("RUNNING_SUM", "uint64");
-        }
     }
 
     // `into`, the state of a group before a chunk, after the chunk's rows
     // that ended in `end` (run from a fresh state).
-    void combine(TransformCell& into, const TransformCell& end, NumClass cls,
-                 WindowOverflow& overflow) const {
+    void combine(TransformCell& into, const TransformCell& end,
+                 NumClass cls) const {
         TransformCell::Step& a = into.step;
         const TransformCell::Step& b = end.step;
         const bool smallest = kind_ == GroupwiseOp::CumMin;
         switch (kind_) {
             case GroupwiseOp::CumSum:
                 if (cls == NumClass::Signed) {
-                    a.sum_i.add(b.sum_i.acc);
-                    if (a.sum_i.overflowed)
-                        overflow.set("RUNNING_SUM", "int64");
+                    a.sum_i.merge(b.sum_i);
                 } else if (cls == NumClass::Unsigned) {
-                    a.sum_u.add(b.sum_u.acc);
-                    if (a.sum_u.overflowed)
-                        overflow.set("RUNNING_SUM", "uint64");
+                    a.sum_u.merge(b.sum_u);
                 } else {
                     a.sum_f.merge(b.sum_f);
                 }
@@ -438,7 +408,7 @@ class GroupTransformCore {
     // NaN that they skip a NaN one.
     NumClass step(TransformCell& st, std::size_t g, std::size_t c, NumClass cls,
                   std::uint64_t b, bool ok, std::uint64_t& out,
-                  std::uint8_t& out_ok, WindowOverflow& overflow) {
+                  std::uint8_t& out_ok) {
         const double x = cls == NumClass::Float ? dstd::bits_double(b) : 0.0;
         const bool skips = std::isnan(x) && skips_nan_;
         TransformCell::Step& s = st.step;
@@ -450,13 +420,11 @@ class GroupTransformCore {
                 }
                 if (cls == NumClass::Signed) {
                     s.sum_i.add(static_cast<std::int64_t>(b));
-                    if (s.sum_i.overflowed)
-                        overflow.set("RUNNING_SUM", "int64");
+                    out_ok = s.sum_i.fits();
                     out = static_cast<std::uint64_t>(s.sum_i.acc);
                 } else if (cls == NumClass::Unsigned) {
                     s.sum_u.add(b);
-                    if (s.sum_u.overflowed)
-                        overflow.set("RUNNING_SUM", "uint64");
+                    out_ok = s.sum_u.fits();
                     out = s.sum_u.acc;
                 } else if (skips) {
                     out = b;

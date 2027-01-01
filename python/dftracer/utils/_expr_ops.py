@@ -252,11 +252,17 @@ def _transform_args(spec: ColumnOp) -> tuple[str, int, str, bool, bool]:
 
 
 def _within(expr: Expr, keys: list[str]) -> Expr:
-    """``expr`` with each column op that has no ``over()`` of its own run
-    within the ``keys`` groups, as an aggregate's ``over(keys)`` reads it."""
+    """``expr`` with each column op that reads other rows and has no ``over()``
+    of its own run within the ``keys`` groups, as an aggregate's ``over(keys)``
+    reads it."""
     if isinstance(expr, ColumnOpNode):
-        node = ColumnOpNode(_within(expr.arg, keys), expr.spec)
-        if expr.spec.over is None and expr.spec.agg is None:
+        spec = expr.spec
+        second = spec.column2
+        if second is not None:
+            spec = copy.copy(spec)
+            spec.column2 = _within(second, keys)
+        node = ColumnOpNode(_within(expr.arg, keys), spec)
+        if spec.over is None and spec.agg is None and not _ext.op_info(spec.op)["elementwise"]:
             return node.over(keys)
         return node
     if isinstance(expr, (Col, Lit)):

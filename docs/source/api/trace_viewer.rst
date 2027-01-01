@@ -265,6 +265,8 @@ A key can be wrapped in a transform:
 
 Values matching none fold to an empty string.
 
+Every key column of the result is text, ``pid`` and ``time_bucket`` too.
+
 Aggregation specs are ``op:field`` (or bare ``count``):
 
 .. list-table::
@@ -291,6 +293,8 @@ Aggregation specs are ``op:field`` (or bare ``count``):
      - skewness / kurtosis
    * - ``set_union:field``
      - distinct values per group (``set_field``), joined by ``\x1e``; a float keeps every digit, an empty string is a value, and a string that holds ``\x1e`` fails
+
+In a group with no value of the field, ``sum`` is 0, a percentile is NaN and ``mean``, ``min`` and ``max`` are null.
 
 Reading the result
 -------------------

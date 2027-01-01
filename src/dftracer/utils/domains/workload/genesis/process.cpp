@@ -52,7 +52,7 @@ namespace dftracer::utils::domains::workload::genesis {
 
 namespace {
 
-using Sketch = dataframe::BasicDDSketch<2048>;
+using Sketch = dataframe::DDSketch;
 using fileio::lines::sources::async_streaming_gz_lines;
 
 enum class Kind { Delta, Gauge };
@@ -135,9 +135,9 @@ struct Stats {
         max = std::max(max, v);
         sum += v;
         ++n;
-        const std::size_t before = sketch.store_bins();
+        const std::size_t before = sketch.memory_usage();
         sketch.add(v);
-        return (sketch.store_bins() - before) * sizeof(std::uint32_t);
+        return sketch.memory_usage() - before;
     }
 
     // Adds `o`; the sketch merge is exact. The bytes the store grew by, for
@@ -147,13 +147,13 @@ struct Stats {
         max = std::max(max, o.max);
         sum += o.sum;
         n += o.n;
-        const std::size_t before = sketch.store_bins();
+        const std::size_t before = sketch.memory_usage();
         sketch.merge(o.sketch);
-        return (sketch.store_bins() - before) * sizeof(std::uint32_t);
+        return sketch.memory_usage() - before;
     }
 
     std::uint64_t store_bytes() const {
-        return sketch.store_bins() * sizeof(std::uint32_t);
+        return sketch.memory_usage() - sizeof(Sketch);
     }
 };
 
@@ -529,7 +529,7 @@ void append_stats(string_builder& sb, const Stats& s, bool with_n,
         {"p99", 0.99}};
     for (const auto& [k, q] : QS) {
         sb.append_comma();
-        sb.append_key_value(k, std::clamp(s.sketch.quantile(q), s.min, s.max));
+        sb.append_key_value(k, s.sketch.quantile(q));
     }
     s.sketch.serialize_into(buf);
     sb.append_comma();

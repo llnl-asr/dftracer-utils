@@ -31,6 +31,7 @@
 #include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
+#include <dftracer/utils/dstd/variant.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/builder.h>
 #include <dftracer/utils/duql/query.h>
@@ -374,11 +375,11 @@ coro::detail::Coro run_detached(coro::CoroTask<dstd::Result<void>> task,
 // needs a pool that can still wake it after that pull returns.
 dstd::SharedFuture<dstd::Result<void>> spawn_on_current_executor(
     coro::CoroTask<dstd::Result<void>> task,
-    dstd::Vector<MorselChannel> channels) {
-    auto* current = coro::Executor::current();
+    dstd::Vector<MorselChannel> channels,
+    coro::Executor* current = coro::Executor::current()) {
     if (current && !current->runs_remote_wakeups()) current = nullptr;
-    dftracer::utils::TaskExecutor* const pool =
-        current ? nullptr : dftracer::utils::default_runtime().executor();
+    auto* const pool = current ? dynamic_cast<TaskExecutor*>(current)
+                               : dftracer::utils::default_runtime().executor();
     dftracer::utils::coro::Executor* const exec = current ? current : pool;
     if (task.handle()) task.handle().promise().set_executor(exec);
     auto done = dstd::make_shared<dstd::Promise<dstd::Result<void>>>();
@@ -427,14 +428,17 @@ detail::ScanPlan without_stop(const detail::ScanPlan& plan) {
 // error, if any, once the channel drains. A caller-supplied `max_rows`
 // re-chunks a received morsel into <=max_rows-row sub-morsels instead of
 // handing the whole (one-per-scan-batch) morsel out at once.
-class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
+class StreamViewCursor : public dataframe::lazy_internal::PrefetchCursor {
+    using Scan = coro::CoroTask<dstd::Result<void>>;
+    using Running = dstd::SharedFuture<dstd::Result<void>>;
+
    public:
     StreamViewCursor(
         dstd::SharedPtr<
             coro::UnboundedChannel<dftracer::utils::dataframe::Morsel>>
             channel,
         dstd::SharedPtr<coro::AsyncSemaphore> budget,
-        dstd::SharedFuture<dstd::Result<void>> producer,
+        dstd::Variant<Scan, Running> producer,
         dstd::SharedPtr<std::atomic<bool>> stop,
         dstd::SharedPtr<detail::DynamicPrune> dyn_prune,
         const detail::ScanPlan& plan, dstd::Vector<dstd::String> fnames,
@@ -446,9 +450,29 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
           dyn_prune_(std::move(dyn_prune)),
           plan_(without_stop(plan)),
           fnames_(std::move(fnames)),
-          gate_(std::move(gate)) {}
+          gate_(std::move(gate)) {
+        if (auto* exec = coro::Executor::current())
+            opener_ = exec->shutdown_token();
+    }
 
     ~StreamViewCursor() override { close(); }
+
+    void prefetch() override {
+        if (stop_->load()) return;
+        if (auto* task = dstd::get_if<Scan>(&producer_)) {
+            // A different reader pool can have just one worker, needed
+            // to cancel this scan. Never move its producer onto that pool.
+            if (opener_ && opener_->load()) {
+                close();
+                return;
+            }
+            auto* exec = coro::Executor::current();
+            if (exec && (!opener_ || exec->shutdown_token() != opener_))
+                exec = nullptr;
+            producer_ =
+                spawn_on_current_executor(std::move(*task), {channel_}, exec);
+        }
+    }
 
     // The fold behind `channel_` fans out across scan workers (see
     // ViewSource::open_stream / run_folds), so morsels land here in the order
@@ -465,11 +489,13 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
         // rows.
         if (stop_->load()) co_await coro::stop_here();
         if (!pending_) {
+            prefetch();
+            if (stop_->load()) co_await coro::stop_here();
             auto cancelled = dstd::defer([this] { close(); });
             auto item = co_await receive(pending_bytes_);
             cancelled.release();
             if (!item) {
-                const auto& ended = producer_.get();
+                const auto& ended = dstd::get_if<Running>(&producer_)->get();
                 if (!ended) {
                     if (ended.error().condition() == dstd::Condition::Cancelled)
                         co_await coro::stop_here();
@@ -647,7 +673,8 @@ class StreamViewCursor : public dftracer::utils::dataframe::Cursor {
     dstd::SharedPtr<coro::UnboundedChannel<dftracer::utils::dataframe::Morsel>>
         channel_;
     dstd::SharedPtr<coro::AsyncSemaphore> budget_;
-    dstd::SharedFuture<dstd::Result<void>> producer_;
+    dstd::Variant<Scan, Running> producer_;
+    dstd::SharedPtr<std::atomic<bool>> opener_;
     dstd::SharedPtr<std::atomic<bool>> stop_;
     dstd::SharedPtr<detail::DynamicPrune> dyn_prune_;
     detail::ScanPlan plan_;
@@ -820,7 +847,7 @@ dstd::Optional<dataframe::SourceApplication> ViewSource::aggregation(
                 field = *c;
                 raw_reads.push_back(*c);
             } else {
-                field = "__view_agg_in_" + dstd::to_string(i);
+                field = "[agg]in_" + dstd::to_string(i);
                 dstd::Optional<detail::ComputedColumn> col =
                     computed_from(field, a.input, tokens);
                 if (!col) return dstd::nullopt;
@@ -1161,14 +1188,16 @@ dataframe::DataFrame declared(dataframe::DataFrame f,
     if (schema.fields.empty()) return f;
     dataframe::DataFrame out;
     const std::int64_t n = f.num_rows();
-    dstd::Vector<bool> used(f.names.size(), false);
+    // The place of each column in `out`, for a second field of its name.
+    dstd::Vector<dstd::Optional<std::size_t>> used(f.names.size());
     for (const dataframe::Field& field : schema.fields) {
         const auto it = std::find(f.names.begin(), f.names.end(), field.name);
         out.names.push_back(dstd::SharedString{field.name});
         if (it != f.names.end()) {
             const auto at = static_cast<std::size_t>(it - f.names.begin());
-            used[at] = true;
-            out.columns.push_back(std::move(f.columns[at]));
+            out.columns.push_back(used[at] ? out.columns[*used[at]].share()
+                                           : std::move(f.columns[at]));
+            used[at] = out.columns.size() - 1;
             continue;
         }
         const dataframe::TypeId t = field.type.id;
@@ -1406,12 +1435,15 @@ static dataframe::Schema schema_of(const dataframe::DataFrame& frame) {
 
 dstd::Result<dstd::SharedPtr<const ViewSource::KnownSchema>>
 ViewSource::read_schema() const {
-    std::lock_guard<std::mutex> lock(schema_mu_);
     if (auto held = schema_.get()) return held;
+    // A buffered scan can drive another read of this schema on this thread.
     auto computed = compute_schema(detail::scan::ColumnsFrom::Scan);
     if (!computed) return computed.error();
     auto held = dstd::make_shared<const KnownSchema>(std::move(*computed));
-    schema_.set(held);
+    schema_.update([&](const auto& kept) {
+        if (kept) held = kept;
+        return held;
+    });
     return held;
 }
 
@@ -1523,7 +1555,9 @@ dstd::SharedPtr<const dataframe::Source> ViewSource::with_memory_budget(
 
 bool ViewSource::named_in_rest(dstd::StringView name) const {
     // A select gives each of its columns a place.
-    if (output_ != TraceOutput::Events || !plan_->select.empty()) return false;
+    if (output_ != TraceOutput::Events || !plan_->select.empty() ||
+        !detail::is_row_query(*plan_))
+        return false;
     const bool by_path = detail::plan_by_path(*plan_);
     for (const dataframe::Field& f : plan_->named_columns)
         if (dstd::StringView(
@@ -1602,13 +1636,24 @@ dstd::Result<ViewSource::KnownSchema> ViewSource::event_schema(
                            : dataframe::scalar(dataframe::TypeId::Unknown);
         return item;
     };
+    // Whether the notes have `field` only as lists, and no item of them.
+    const auto is_bare_list = [&](dstd::StringView field) {
+        const auto it = harvested.find(harvested_key(
+            by_path ? field
+                    : dftracer::utils::common::strip_args_prefix(field)));
+        return it != harvested.end() &&
+               it->second.id == dataframe::TypeId::List;
+    };
     auto resolve = [&](dstd::StringView name) {
         const dataframe::TypeId id = detail::row_column_type(name, by_path);
         if (id != dataframe::TypeId::Unknown) return dataframe::scalar(id);
         const dstd::String key = harvested_key(detail::window_inner(name));
         const auto it = harvested.find(key);
         if (after_scan)
-            return it == harvested.end() ? dataframe::scalar(id) : it->second;
+            return it == harvested.end() ||
+                           it->second.id == dataframe::TypeId::List
+                       ? dataframe::scalar(id)
+                       : it->second;
         // A row can hold another type than the catalogs that are there say, but
         // not one of a declared field.
         if (!is_whole &&
@@ -1629,22 +1674,46 @@ dstd::Result<ViewSource::KnownSchema> ViewSource::event_schema(
     };
     // What the column that `sel` reads is, once a scan has ended.
     auto noted = [&](dstd::StringView sel) {
+        if (detail::is_mark(sel))
+            return dataframe::scalar(dataframe::TypeId::Int64);
         if (detail::is_own_token(sel)) sel = detail::window_inner(sel);
         if (detail::row_column_type(sel, by_path) != dataframe::TypeId::List)
             return resolve(detail::canonical_row_column_name(sel, by_path));
         const dstd::StringView field = detail::select_source_field(sel);
+        bool is_known = true;
         if (sel == detail::list_token("a", field)) {
             const auto item = noted_item(field);
             if (item && item->id != dataframe::TypeId::Unknown)
                 return dataframe::list_of(*item);
+            is_known = item.has_value();
         }
         // The type that the reader gives the list.
         const dstd::String reads[] = {dstd::String(sel)};
-        return detail::build_row_frame(dstd::Span<const detail::FoldEvent>{},
-                                       dftracer::utils::dstd::StringIntern(),
-                                       reads, 1.0, by_path)
-            .columns[0]
-            .data_type();
+        dataframe::DataType type =
+            detail::build_row_frame(dstd::Span<const detail::FoldEvent>{},
+                                    dftracer::utils::dstd::StringIntern(),
+                                    reads, 1.0, by_path)
+                .columns[0]
+                .data_type();
+        // Only the items of lists with no item are a guess.
+        if (!is_known && is_bare_list(field))
+            type.fields.front().type.set_untyped(true);
+        else
+            type.set_untyped(!is_known);
+        return type;
+    };
+    // The rows give a list for a field that has only the paths of its items,
+    // unless the plan asks for a scalar.
+    const auto as_rows_give = [&](dstd::StringView sel,
+                                  dataframe::DataType type) {
+        if (detail::is_own_token(sel)) sel = detail::window_inner(sel);
+        const dstd::StringView field = detail::select_source_field(sel);
+        const auto& scalars = plan_->scalar_columns;
+        if (type.id != dataframe::TypeId::Unknown ||
+            std::find(scalars.begin(), scalars.end(), field) != scalars.end() ||
+            (!noted_item(field) && !is_bare_list(field)))
+            return type;
+        return noted(detail::list_token("a", field));
     };
     // open_stream() gives exactly the columns of a non-empty select, so the
     // schema lists those, not the broader row_schema(), under the names that
@@ -1654,8 +1723,19 @@ dstd::Result<ViewSource::KnownSchema> ViewSource::event_schema(
         for (const dstd::String& sel : plan_->select) {
             dstd::String col_name =
                 detail::canonical_row_column_name(sel, by_path);
-            const dataframe::DataType type =
-                after_scan ? noted(sel) : resolve(col_name);
+            const dstd::StringView path = detail::select_source_field(
+                detail::is_own_token(sel) ? detail::window_inner(sel)
+                                          : dstd::StringView(sel));
+            const bool may_hold_lists =
+                sel == path ||
+                sel == detail::value_or_list_token(path, by_path) ||
+                sel == detail::value_or_list_token(detail::own_token(path),
+                                                   by_path);
+            const dstd::StringView read = may_hold_lists ? path : sel;
+            dataframe::DataType type =
+                after_scan ? noted(read) : resolve(col_name);
+            if (after_scan && may_hold_lists)
+                type = as_rows_give(path, std::move(type));
             s.fields.push_back(
                 dataframe::Field{std::move(col_name), type, true});
         }
@@ -1673,14 +1753,8 @@ dstd::Result<ViewSource::KnownSchema> ViewSource::event_schema(
             named.name = detail::canonical_row_column_name(f.name, by_path);
             if (after_scan && named.type.id == dataframe::TypeId::Unknown)
                 named.type = noted(f.name);
-            // The rows give a list there, unless the plan asks for a scalar.
-            const dstd::StringView field = detail::select_source_field(f.name);
-            if (after_scan && named.type.id == dataframe::TypeId::Unknown &&
-                std::find(plan_->scalar_columns.begin(),
-                          plan_->scalar_columns.end(),
-                          field) == plan_->scalar_columns.end() &&
-                noted_item(field))
-                named.type = noted(detail::list_token("a", field));
+            if (after_scan)
+                named.type = as_rows_give(f.name, std::move(named.type));
             if (std::find(names.begin(), names.end(),
                           dstd::StringView(named.name)) == names.end())
                 s.fields.push_back(std::move(named));
@@ -1774,8 +1848,9 @@ dstd::Result<dataframe::DataFrame> ViewSource::frame_without_rows() const {
         auto made = dataframe::lazy_internal::null_column_of(
             f, 0, "collect", "no event has the field");
         dataframe::Series column =
-            made ? std::move(*made)
-                 : dataframe::Series::nulls(dataframe::TypeId::Int64, 0);
+            made ? std::move(*made) : dataframe::untyped_nulls(0);
+        if (f.type.id == dataframe::TypeId::List && f.type.is_untyped())
+            column = dataframe::weak_lists(std::move(column));
         frame.names.emplace_back(f.name);
         frame.columns.push_back(f.type.is_json() ? column.as_json()
                                                  : std::move(column));
@@ -1799,7 +1874,12 @@ ViewSource::no_rows() const {
     const auto planned = planned_schema(detail::scan::ColumnsFrom::Notes);
     if (!planned) co_return planned.error();
     if (!*planned) co_return NoRows();
-    co_return dataframe::lazy_internal::frame_of_no_rows(**planned);
+    auto typed = dataframe::lazy_internal::frame_of_no_rows(**planned);
+    if (typed || output_ != TraceOutput::Events) co_return std::move(typed);
+    auto running = detail::aggregated_no_rows(*plan_);
+    auto made = co_await std::move(running);
+    if (!made) co_return made.error();
+    co_return NoRows(std::move(*made));
 }
 
 bool ViewSource::has_typed_empty() const {
@@ -1971,12 +2051,9 @@ dstd::UniquePtr<dftracer::utils::dataframe::Cursor> ViewSource::open_stream(
     }(scan_view, time_scale, channel, budget, intern, dyn_prune, emit_dyn_,
                       gate, v->cancelled != nullptr);
 
-    dstd::SharedFuture<dstd::Result<void>> producer =
-        spawn_on_current_executor(std::move(task), {channel});
     return dstd::make_unique<StreamViewCursor>(
-        std::move(channel), std::move(budget), std::move(producer),
-        std::move(stop), std::move(dyn_prune), v, std::move(fnames),
-        std::move(gate));
+        std::move(channel), std::move(budget), std::move(task), std::move(stop),
+        std::move(dyn_prune), v, std::move(fnames), std::move(gate));
 }
 
 dstd::Result<dftracer::utils::dataframe::ScanResult> ViewSource::scan(

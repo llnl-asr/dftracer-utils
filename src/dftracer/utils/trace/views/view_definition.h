@@ -15,6 +15,13 @@ namespace dftracer::utils::trace::views {
 
 using dftracer::utils::duql::Query;
 
+// A uint64 in microseconds can round up to 2^64 when read as a double.
+inline bool is_role_time(trace::index::FieldType field, bool is_text,
+                         double micros, bool is_exact_uint = false) {
+    return (field == trace::index::FieldType::String) == is_text &&
+           (is_exact_uint || (micros >= 0 && micros < 0x1p64));
+}
+
 /// Named view definition with optional query filter.
 struct ViewDefinition {
     dstd::String name;            ///< View name.
@@ -54,6 +61,7 @@ struct ViewDefinition {
     dstd::String duration_path;
     double time_factor = 1;
     double duration_factor = 1;
+    trace::index::FieldType time_type = trace::index::FieldType::Int;
     /// A bare name a record lacks reads the field of that name under `args`
     /// (the record schema's `args_fallback`).
     bool args_fallback = true;

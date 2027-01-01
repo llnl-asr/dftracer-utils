@@ -18,6 +18,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/utf8.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/pattern_engine.h>
 #include <dftracer/utils/duql/query.h>
 #include <dftracer/utils/duql/subsumption.h>
 #include <dftracer/utils/json/json_escape.h>
@@ -203,6 +204,7 @@ std::uint64_t identity_hash(const trace::views::detail::ViewPlan& plan,
     k += "s=";
     k += dstd::to_string(plan.record_schema ? plan.record_schema->params_hash()
                                             : 0);
+    k += duql::TEXT_RULES;
     k += "q=";
     k += plan.query ? plan.query->source() : "";
     k += phase_tag(plan);
@@ -249,6 +251,8 @@ struct Manifest {
     /// The parts hold whole records. Older versions could write cut ones and
     /// did not say so.
     bool whole = false;
+    /// The query was read under today's text rules.
+    bool text_rules = false;
     /// The parts hold the metadata records that match too.
     bool all = false;
     /// How many part files were saved, and their sizes added up.
@@ -342,6 +346,9 @@ dstd::Optional<Manifest> read_manifest(dstd::PathView dir) {
     bool flag = false;
     if (root["whole"].get(flag) == simdjson::SUCCESS) m.whole = flag;
     if (root["all"].get(flag) == simdjson::SUCCESS) m.all = flag;
+    dstd::StringView rules;
+    if (root["text_rules"].get(rules) == simdjson::SUCCESS)
+        m.text_rules = rules == duql::TEXT_RULES;
     dstd::StringView query;
     std::int64_t phase = 0;
     simdjson::dom::element w;
@@ -663,6 +670,7 @@ bool manifest_matches(const Manifest& m,
     }
 
     if (m.query.empty()) return true;  // MV keeps every row
+    if (!m.text_rules) return false;
     if (!plan.query) return false;     // query keeps every row, MV does not
     auto mv_q = duql::try_parse(m.query);
     if (!mv_q) return false;
@@ -825,6 +833,7 @@ dstd::Result<void> register_view(dstd::PathView dir,
     j += dstd::fmt<"  \"parts\": {},\n  \"part_bytes\": {},\n">(
         files.size(), total_size(files));
     j += dstd::fmt<"  \"all\": {},\n">(plan.all_records);
+    j += dstd::fmt<"  \"text_rules\": \"{}\",\n">(duql::TEXT_RULES);
     j += "  \"query\": \"";
     append_bytes(j, plan.query ? plan.query->source() : "");
     j += "\",\n";

@@ -17,7 +17,7 @@
 //
 // The store is a dense array with an offset. When the key range exceeds the
 // bin limit, the lowest bins are collapsed (summed into the first bin) to
-// bound memory usage. A store of more than GROWING_STORE_BINS bins starts
+// bound memory usage. Each sign has its own store. A store starts
 // empty and grows with the key range in use, so a sketch that sees a narrow
 // range does not hold the whole limit.
 //
@@ -25,52 +25,93 @@
 // it lives at the dataframe layer so the columnar aggregation engine can feed
 // it a SIMD-computed batch of bucket keys.
 
+#include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/variant.h>
 #include <dftracer/utils/dstd/vector.h>
 
-#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#include <type_traits>
 
 namespace dftracer::utils::dataframe {
 
-/// One occupied histogram bucket: [lower, upper) DDSketch bounds and its count.
-/// A {0, 0} bin carries the count of exact-zero values.
+/// One occupied histogram bucket in ascending order of signed values.
+/// Zero and each infinity have point buckets. NaNs have a final bucket
+/// with two NaN bounds.
 struct HistogramBin {
     double lower;
     double upper;
     std::uint64_t count;
 };
 
-/// `BINS` bounds memory (4 bytes per bin) and the covered value range: at
-/// relative accuracy a, values within a ratio of ((1+a)/(1-a))^BINS keep that
-/// accuracy; smaller values collapse into the lowest bin.
-constexpr int GROWING_STORE_BINS = 256;
-
+/// Each sign has at most BINS logarithmic buckets. Magnitudes below the
+/// covered range share the bucket nearest zero. Zeros have their own count.
 template <int BINS>
 class BasicDDSketch {
    public:
+    static constexpr std::size_t INLINE_BINS = 12;
+
+   private:
+    struct Store {
+        // A few sorted keys cost less than a dense array across a wide gap.
+        struct Small {
+            struct Bin {
+                std::int16_t key;
+                std::uint16_t count;
+            };
+            std::array<Bin, INLINE_BINS> bins{};
+            int used = 0;
+        };
+        using Dense = dstd::Vector<std::uint32_t>;
+        dstd::Variant<Small, Dense> data{Small{}};
+        int offset = 0;
+
+        int width() const;
+        std::size_t capacity() const noexcept;
+        Dense& extend(int lo, int hi, int reserve = 0);
+        template <class Visit>
+        void visit(bool reverse, Visit fn) const;
+        void add(int key, std::uint32_t weight);
+        void merge(const Store& other);
+    };
+
+    struct Extra {
+        Store negative;
+        std::uint64_t minus_inf = 0;
+        std::uint64_t plus_inf = 0;
+        std::uint64_t nan = 0;
+    };
+
+   public:
     static constexpr int MAX_BINS = BINS;
-    static constexpr bool GROWS = BINS > GROWING_STORE_BINS;
+    static constexpr std::size_t NEGATIVE_STORE_BYTES = sizeof(Extra);
+    /// Full stores and their share of the page heap's unused space.
+    static const std::size_t MAX_HEAP_BYTES;
     /// Spare bins reserve_keys adds above the range it was given.
     static constexpr int RESERVE_MARGIN = 32;
 
     explicit BasicDDSketch(double relative_accuracy = 0.01);
 
+    BasicDDSketch(const BasicDDSketch& other);
+    BasicDDSketch& operator=(const BasicDDSketch& other);
+    BasicDDSketch(BasicDDSketch&&) noexcept = default;
+    BasicDDSketch& operator=(BasicDDSketch&&) noexcept = default;
+
     void add(double value, double weight = 1.0);
     /// Add a value whose DDSketch bucket key was precomputed by
     /// `sketch_bucket_keys` (the SIMD bulk path). `key == INT32_MIN` marks an
-    /// exact zero, matching the kernel's sentinel; `value` keeps min / max.
+    /// input without a logarithmic key. The value supplies the sign and
+    /// extrema.
     void add_key(std::int32_t key, double value, std::uint32_t weight = 1);
-    /// Sizes a growing store once for keys in [min_key, max_key], so adds of
-    /// keys in that range never reallocate or shift. A store that must grow
-    /// grows by `RESERVE_MARGIN` bins past max_key. Keys outside the range
-    /// still work. No-op for a fixed store.
+    /// Reserves space for positive keys in [min_key, max_key] without
+    /// changing the range of the stored bins.
     void reserve_keys(int min_key, int max_key);
     void merge(const BasicDDSketch& other);
+    /// Ranks NaNs after all numbers. An empty sketch or NaN level gives NaN.
     double quantile(double q) const;
     void reset();
 
@@ -81,17 +122,28 @@ class BasicDDSketch {
     double log_gamma() const { return log_gamma_; }
     std::uint64_t count() const { return count_; }
     bool empty() const { return count_ == 0; }
-    double min() const { return min_; }
-    double max() const { return max_; }
+    double min() const {
+        return count_ && min_ > max_ ? std::numeric_limits<double>::quiet_NaN()
+                                     : min_;
+    }
+    double max() const {
+        return count_ && min_ > max_ ? std::numeric_limits<double>::quiet_NaN()
+                                     : max_;
+    }
     std::size_t memory_usage() const;
-    /// Bins the store holds now; it only grows, up to MAX_BINS.
-    std::size_t store_bins() const noexcept { return store_.size(); }
+    /// Allocated bins across both signs.
+    std::size_t store_bins() const noexcept {
+        return positive_.capacity() +
+               (extra_ ? extra_->negative.capacity() : 0);
+    }
 
     /// Little-endian bytes: gamma, min, max, count, zero count, offset, bin
-    /// count, then the bins.
+    /// count, then the bins. The high bit of the bin count indicates a second
+    /// section with counts for both infinities and NaN, then the negative
+    /// store's offset, count and bins.
     dstd::Vector<std::uint8_t> serialize() const;
     std::size_t serialized_size() const;
-    /// Writes exactly serialized_size() bytes at `out`.
+    /// Writes exactly @ref serialized_size bytes at `out`.
     void write_to(std::uint8_t* out) const;
     /// Replaces the contents of `buf` (any byte vector) with the bytes.
     template <typename Buf>
@@ -99,6 +151,10 @@ class BasicDDSketch {
         buf.resize(serialized_size());
         write_to(buf.data());
     }
+    /// Returns no value for corrupt input, including a corrupt empty sketch.
+    static dstd::Optional<BasicDDSketch> try_deserialize(
+        const std::uint8_t* data, std::size_t len);
+    /// Returns an empty sketch for corrupt input.
     static BasicDDSketch deserialize(const std::uint8_t* data, std::size_t len);
 
    private:
@@ -109,45 +165,13 @@ class BasicDDSketch {
     std::uint64_t count_;
     std::uint64_t zero_count_;
 
-    /// Collapsing dense store: fixed-size array with offset.
-    /// Logical bin index `k` maps to store_[k - offset_].
-    /// When the key range exceeds MAX_BINS, lowest bins are
-    /// collapsed into store_[0]. A bin saturates at UINT32_MAX.
-    std::conditional_t<GROWS, dstd::Vector<std::uint32_t>,
-                       std::array<std::uint32_t, MAX_BINS>>
-        store_{};
-    int offset_ = 0;
-    int min_key_ = 0;
-    int max_key_ = 0;
-    bool initialized_ = false;
-    int bin_count_ = 0;
-
-    void ensure_bins(int n) {
-        if constexpr (GROWS) {
-            const auto want = static_cast<std::size_t>(n);
-            if (store_.size() >= want) return;
-            store_.resize(std::min<std::size_t>(
-                MAX_BINS,
-                std::max<std::size_t>({want, store_.size() * 2, 16})));
-        }
-    }
-    void grow_to(int n) {
-        if constexpr (GROWS) {
-            if (store_.size() < static_cast<std::size_t>(n))
-                store_.resize(static_cast<std::size_t>(n));
-        }
-    }
-    void add_to_bin(int index, std::uint32_t count);
-    double bin_lower_bound(int index) const;
-    double bin_upper_bound(int index) const;
-    void collapse_to_fit(int new_max_key);
+    Store positive_;
+    dstd::UniquePtr<Extra> extra_;
 };
 
-using DDSketch = BasicDDSketch<128>;
-
-/// The sketch that stored sketches merge into: wide enough that a sketch
-/// written with any bin count merges without a collapse.
-using MergeSketch = BasicDDSketch<2048>;
+// Covers the full range of int64 magnitudes at the default accuracy.
+using DDSketch = BasicDDSketch<2304>;
+using MergeSketch = DDSketch;
 
 /// Merges `src` into `dst` only when `src` has the default relative accuracy.
 /// Sketches of another accuracy do not merge without loss, so they are
@@ -161,8 +185,7 @@ void merge_default_accuracy(BasicDDSketch<BINS>& dst,
     dst.merge(src);
 }
 
-/// Exact-zero sentinel produced by `sketch_bucket_keys` and consumed by
-/// `DDSketch::add_key`; a zero value has no logarithmic bucket.
+/// Sentinel for a zero or nonfinite value with no logarithmic bucket.
 constexpr std::int32_t SKETCH_ZERO_KEY =
     std::numeric_limits<std::int32_t>::min();
 
@@ -170,7 +193,8 @@ constexpr std::int32_t SKETCH_ZERO_KEY =
 /// (`ceil(log(|x|) / log_gamma)`), the sketch's one costly per-value step. The
 /// scatter into bins stays scalar (a histogram increment does not vectorize),
 /// but this hoists every logarithm out of it. `log_gamma` must match the target
-/// sketch (`DDSketch::log_gamma()`); exact zeros map to `SKETCH_ZERO_KEY`.
+/// sketch (`DDSketch::log_gamma()`); zeros and nonfinite inputs map to
+/// `SKETCH_ZERO_KEY`.
 void sketch_bucket_keys(const double* values, std::int64_t n, double log_gamma,
                         std::int32_t* out_keys);
 

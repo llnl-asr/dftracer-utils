@@ -98,7 +98,7 @@ Values random_values(std::mt19937_64& rng, Of of, std::size_t n) {
 
 struct Answer {
     bool null = false;
-    bool fits = true;     // an integer sum inside its type
+    bool fits = true;     // an integer sum inside its type, else a null
     Int i = 0;
     double d = 0.0;
     double slack = 0.0;   // scaled as `d` is
@@ -202,6 +202,7 @@ Answer reference(WindowFunc func, const Values& v,
                 ? Int{std::numeric_limits<std::int64_t>::max()}
                 : static_cast<Int>(std::numeric_limits<std::uint64_t>::max());
         a.fits = mean || (a.i >= low && a.i <= high);
+        a.null = !a.fits;
         a.d = static_cast<double>(a.i) / static_cast<double>(n);
         a.slack = std::fabs(a.d) * 4e-16;
         return a;
@@ -363,22 +364,18 @@ TEST_CASE("window rules - a frame answers from its own rows alone") {
                         CAPTURE(range);
                         const std::int64_t least = seed % 3 == 0 ? 3 : 0;
                         dstd::Vector<Answer> want;
-                        bool fits = true;
-                        for (std::size_t r = 0; r < t.p.size(); ++r) {
+                        for (std::size_t r = 0; r < t.p.size(); ++r)
                             want.push_back(reference(
                                 func, v,
                                 frame_rows(t, r, b.before, b.after, range),
                                 least));
-                            fits = fits && want.back().fits;
-                        }
                         WindowColumn w = column_of(func);
                         w.params.frame = {least, b.before, b.after,
                                           range ? WindowFrameMode::Range
                                                 : WindowFrameMode::Rows,
                                           0.0};
                         const auto out = window_of(in, w, range);
-                        REQUIRE(out.has_value() == fits);
-                        if (!fits) continue;
+                        REQUIRE(out.has_value());
                         const Series col = out->columns.back().materialize();
                         for (std::size_t r = 0; r < want.size(); ++r)
                             check_cell(col, r, want[r]);
@@ -404,18 +401,15 @@ TEST_CASE("window rules - a running sum is a null before the first value") {
                                                      WindowFunc::FrameMax}}) {
                 CAPTURE(static_cast<int>(func));
                 dstd::Vector<Answer> want;
-                bool fits = true;
                 for (std::size_t r = 0; r < t.p.size(); ++r) {
                     want.push_back(
                         reference(same, v, frame_rows(t, r, ALL, 0, false), 0));
-                    fits = fits && want.back().fits;
                     // The first of two equal zeros stays.
                     if (want.back().d == 0.0 && func != WindowFunc::RunningSum)
                         want.back().slack = 1e-300;
                 }
                 const auto out = window_of(in, column_of(func), false);
-                REQUIRE(out.has_value() == fits);
-                if (!fits) continue;
+                REQUIRE(out.has_value());
                 const Series col = out->columns.back().materialize();
                 for (std::size_t r = 0; r < want.size(); ++r)
                     check_cell(col, r, want[r]);
@@ -453,20 +447,15 @@ TEST_CASE("window rules - a rolling reduction answers from its own rows") {
             };
             const auto check = [&](const Series& got, WindowFunc func) {
                 const dstd::Vector<Answer> want = answers(func);
-                const bool fits =
-                    std::all_of(want.begin(), want.end(),
-                                [](const Answer& a) { return a.fits; });
-                REQUIRE(got.valid() == fits);
-                if (!fits) return;
+                REQUIRE(got.valid());
                 for (std::size_t r = 0; r < n; ++r) check_cell(got, r, want[r]);
             };
             for (const auto& [op, func] : ops) {
                 CAPTURE(static_cast<int>(op));
                 const Series got = in.rolling(op, window);
                 check(got, func);
-                if (got.valid())
-                    CHECK(got.type() ==
-                          (op == RollingOp::Mean ? TypeId::Float64 : v.type()));
+                CHECK(got.type() ==
+                      (op == RollingOp::Mean ? TypeId::Float64 : v.type()));
             }
             check(in.rolling_var(window), WindowFunc::FrameVar);
             check(in.rolling_std(window), WindowFunc::FrameStd);

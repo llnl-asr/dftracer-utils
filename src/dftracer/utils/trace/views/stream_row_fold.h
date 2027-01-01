@@ -103,10 +103,11 @@ class StreamRowFold : public Fold {
         dstd::Vector<dstd::String> fields = select_;
         // An arg the scan names `args.k` is captured by its key, as a query
         // names it; captured as `args.k` it would come as one more column.
-        for (const dstd::String& n : named_)
-            fields.push_back(!by_path_ && n.starts_with("args.")
-                                 ? arg_key_of(dstd::StringView(n).substr(5))
-                                 : n);
+        if (select_.empty())
+            for (const dstd::String& n : named_)
+                fields.push_back(!by_path_ && n.starts_with("args.")
+                                     ? arg_key_of(dstd::StringView(n).substr(5))
+                                     : n);
         if (branch_) add_query_reads(branch_->query, fields);
         return row_fold_extra_captures(fields);
     }

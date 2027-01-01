@@ -11,10 +11,14 @@
 #define HWY_TARGET_INCLUDE "dftracer/utils/duql/substr_simd.cpp"
 #include <hwy/foreach_target.h>  // must precede highway.h
 #include <hwy/highway.h>
+// After highway.h: defines per-target helpers.
+#include <dftracer/utils/dstd/mask_bits-inl.h>
 
 HWY_BEFORE_NAMESPACE();
 namespace dftracer::utils::duql::detail {
 namespace HWY_NAMESPACE {
+
+using dstd::HWY_NAMESPACE::mask_bits;
 
 // Needles at or below this length take the SIMD first-byte scan; longer ones
 // fall back to a scalar search (the per-candidate compare dominates, so the
@@ -88,10 +92,7 @@ std::int64_t Find(dstd::StringView hay, dstd::StringView needle) {
                 upper, hwy::HWY_NAMESPACE::Or(v, bit), v);
         }
         const auto eq = hwy::HWY_NAMESPACE::Eq(v, first);
-        alignas(8) std::uint8_t mbytes[8] = {0};
-        hwy::HWY_NAMESPACE::StoreMaskBits(d, eq, mbytes);
-        std::uint64_t bits;
-        std::memcpy(&bits, mbytes, sizeof(bits));
+        std::uint64_t bits = mask_bits(d, eq);
         while (bits != 0) {
             const std::int64_t cand =
                 i + static_cast<std::int64_t>(

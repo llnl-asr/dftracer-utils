@@ -36,7 +36,7 @@ class CacheStore {
         std::uint64_t last_used = 0;
     };
 
-    /// Kept open for the life of the process. ReadWrite creates the folder.
+    /// Retained until eviction or root close. ReadWrite creates the folder.
     /// Null when the store cannot be opened or, for ReadOnly, the folder holds
     /// none. Never throws.
     static dstd::SharedPtr<CacheStore> open(dstd::PathView path, Mode mode);
@@ -89,8 +89,8 @@ class CacheStore {
 /// (bytes, or a size such as "512MB"), 2 GiB when unset or malformed.
 std::uint64_t cache_max_bytes();
 
-/// Closes every cache folder this process kept open.
-void clear_cache_roots();
+/// Releases the retained cache stores of one root or all roots.
+void clear_cache_roots(dstd::PathView root = {});
 
 }  // namespace dftracer::utils::trace::index::cache
 

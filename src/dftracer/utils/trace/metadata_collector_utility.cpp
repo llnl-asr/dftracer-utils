@@ -106,7 +106,7 @@ dstd::Result<dstd::Optional<internal::IndexedFile>> fresh_index_record(
     const bool is_current =
         snapshot->freshness(logical,
                             trace::index::SourceStat{
-                                static_cast<std::uint64_t>(st.mtime),
+                                static_cast<std::uint64_t>(st.mtime_ns),
                                 st.size}) == trace::index::Freshness::Current;
     const bool has_same_size = ref->stat().size == st.size;
     // A clean append keeps its index, which stops at the verified end. A
@@ -134,7 +134,7 @@ dstd::Result<dstd::Optional<internal::IndexedFile>> fresh_index_record(
     const auto members = trace::index::members(*snapshot, *ref);
     if (!members) return unreadable(members.error());
     is_settled = is_current;
-    return Record(internal::IndexedFile{{st.mtime, st.size},
+    return Record(internal::IndexedFile{{st.mtime_ns, st.size},
                                         (*meta)->line_count,
                                         (*meta)->max_bytes,
                                         (*meta)->checkpoint_size,
@@ -158,7 +158,7 @@ coro::CoroTask<dstd::Result<void>> read_metadata(
 
     const dstd::SharedPtr<internal::IndexRoot> root =
         internal::index_root(input.index_path);
-    const dstd::Pair<std::int64_t, std::uint64_t> stamp{input_stat.mtime,
+    const dstd::Pair<std::int64_t, std::uint64_t> stamp{input_stat.mtime_ns,
                                                         input_stat.size};
     const dstd::String file_key(input.file_path.str());
 

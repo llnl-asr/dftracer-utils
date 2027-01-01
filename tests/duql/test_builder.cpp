@@ -520,6 +520,10 @@ TEST_CASE("pipe builder builds the text tree of every stage and expression") {
          "sum(size) };\ndef pos = where size > 0;\nfrom data | "
          "io_rate(1ms) | "
          "pos() | sort b"},
+        {rowset("data")
+             .define("m", {"g"}, fn("sort", {c("g")}))
+             .where(fn("m", {c("dur")}) > 1),
+         "def m(g) = (sort(g)); from data | where m(dur) > 1"},
         {source_param("f").where(c("x") == 1), "from $f | where x == 1"},
         {sources({"a.pfw.gz", "b.pfw.gz"}), R"(from "a.pfw.gz", "b.pfw.gz")"},
         {rowset("all").where(Field("cat") == "POSIX"),

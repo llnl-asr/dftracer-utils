@@ -147,7 +147,8 @@ TEST_SUITE("OpenFileLimit") {
         if (few.count() == ENOUGH_FILES) CHECK(is_right);
     }
 
-    TEST_CASE("a count is right or names the lack of open files") {
+    TEST_CASE("a count is right or names the lack of open files" *
+              doctest::skip(dftu_utils_test::NO_FILES_BLIND_UBSAN)) {
         dftu_utils_test::ScopedTestDir ready("open_file_limit_ready");
         write_folders(ready.path());
         run_counts(ready.path(), ENOUGH_FILES);

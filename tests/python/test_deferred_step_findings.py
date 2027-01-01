@@ -10,7 +10,7 @@ import weakref
 import numpy as np
 import pytest
 
-from dftracer.utils import DataFrame
+from dftracer.utils import DataFrame, col
 from dftracer.utils._apply import Row
 
 BASE = {"k": [1, 2, 3], "g": ["a", "a", "b"], "v": [10, 20, 30]}
@@ -204,3 +204,56 @@ def test_a_waiting_step_with_a_plan_argument_reads_that_plan_as_it_was(step):
     before = joined.collect().to_dicts()
     other.loc[:, column] = 999
     assert joined.collect().to_dicts() == before
+
+
+# -- 6: a row number on a group by whose columns the plan cannot name yet -------------
+
+
+@pytest.mark.parametrize("keys", [[], ["k"]])
+@pytest.mark.parametrize(
+    "last",
+    [
+        lambda f: f.group_by(["i"]).agg(col("n").null_count().alias("h")),
+        lambda f: f.filter(col("n") > 0),
+        lambda f: f.select(["i", "n"]),
+    ],
+)
+def test_a_row_number_does_not_hide_the_columns_of_a_waiting_group_by(keys, last):
+    def query(source):
+        counted = _pivot(source).group_by(keys).agg(col("k").len().alias("n"))
+        return last(counted.with_row_index("i"))
+
+    frame = DataFrame(BASE)
+    assert query(frame.lazy()).collect().to_dicts() == query(frame).to_dicts()
+
+
+@pytest.mark.parametrize(
+    "last",
+    [
+        lambda f, c: f.group_by(["i"]).agg(col(c).sum().alias("h")),
+        lambda f, c: f.filter(col(c) > 0),
+        lambda f, c: f.select(["i", c]),
+        lambda f, c: f.with_columns((col(c) + 1).alias("q")),
+        lambda f, c: f.sort(c),
+        lambda f, c: f,
+    ],
+)
+@pytest.mark.parametrize("name", ["w", "a"])
+@pytest.mark.parametrize("step", ["asof", "interval", "compare_agg"])
+def test_a_row_number_does_not_hide_the_columns_of_a_join_with_a_pivot(step, name, last):
+    side = DataFrame({"k": [1, 2, 3], "w": [100, 200, 300]})
+
+    def query(left, right):
+        if step == "asof":
+            joined = left.asof(right, on="k")
+        elif step == "interval":
+            joined = left.interval(right, "k", "k", "b")
+        else:
+            joined = right.compare_agg(right, on="k")
+        return joined.with_row_index("i")
+
+    made = query(side, _frame())
+    if name not in made.columns:
+        name = made.columns[-1]
+    lazy = last(query(side.lazy(), _plan()), name)
+    assert lazy.collect().to_dicts() == last(made, name).to_dicts()

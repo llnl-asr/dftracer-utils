@@ -5,6 +5,7 @@
 #include <dataframe/heap_room.h>
 #include <dataframe/ints_series.h>
 #include <dataframe/peak_sampler.h>
+#include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/spill_dir.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -21,6 +22,7 @@
 #include <dftracer/utils/memory/config.h>
 #include <doctest/doctest.h>
 #include <few_files.h>
+#include <scoped_env.h>
 #include <task_result.h>
 #include <testing_runtime.h>
 
@@ -448,6 +450,9 @@ TEST_CASE("the tail of a cut morsel counts for what it keeps") {
 }
 
 TEST_CASE("a merge lets go of a run that is at its end") {
+    // A spill on a network disk is compressed.
+    const dftu_utils_test::ScopedEnv raw(common::constants::SPILL_COMPRESS_ENV,
+                                         "off");
     constexpr std::int64_t ROWS = 65536;
     constexpr std::int64_t MORSELS = 48;
     const auto make = [&](std::int64_t at) -> dstd::Optional<DataFrame> {
@@ -541,6 +546,9 @@ TEST_CASE("a large morsel is cut under a hard limit far below its size") {
 }
 
 TEST_CASE("a sort with few open files merges in small groups") {
+    // A spill on a network disk is compressed.
+    const dftu_utils_test::ScopedEnv raw(common::constants::SPILL_COMPRESS_ENV,
+                                         "off");
     constexpr std::int64_t ROWS = 2048;
     Parts parts = numbered_parts(64, ROWS);
     for (DataFrame& part : parts) {

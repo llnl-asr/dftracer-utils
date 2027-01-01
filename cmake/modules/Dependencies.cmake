@@ -756,11 +756,34 @@ function(link_nanoarrow TARGET_NAME LIBRARY_TYPE)
 endfunction()
 
 # ==============================================================================
+# Patched packages
+# ==============================================================================
+
+# In `out`, the arguments that run cmake/patches/`patch`.cmake in the source of
+# a package. CPM names a cached source after all arguments, so the absolute path
+# of the script would give each checkout its own copy: the key is the version
+# and the text of the patch instead.
+function(dftracer_utils_patch_args out version patch)
+  set(script "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../patches/${patch}.cmake")
+  set_property(
+    DIRECTORY
+    APPEND
+    PROPERTY CMAKE_CONFIGURE_DEPENDS "${script}")
+  file(SHA256 "${script}" hash)
+  string(SUBSTRING "${hash}" 0 12 hash)
+  set(${out}
+      CUSTOM_CACHE_KEY ${version}-${hash} PATCH_COMMAND ${CMAKE_COMMAND} -P
+      ${script}
+      PARENT_SCOPE)
+endfunction()
+
+# ==============================================================================
 # Highway (SIMD kernels for the vec engine); runtime-dispatched
 # ==============================================================================
 
 function(need_highway)
   if(NOT highway_ADDED AND NOT TARGET hwy)
+    dftracer_utils_patch_args(highway_patch 1.4.0 highway_cmp0111)
     cpmaddpackage(
       NAME
       highway
@@ -770,10 +793,7 @@ function(need_highway)
       1.4.0
       GIT_TAG
       1.4.0
-      PATCH_COMMAND
-      ${CMAKE_COMMAND}
-      -P
-      ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../patches/highway_cmp0111.cmake
+      ${highway_patch}
       OPTIONS
       "HWY_ENABLE_TESTS OFF"
       "HWY_ENABLE_EXAMPLES OFF"
@@ -827,6 +847,7 @@ function(need_pcre2)
     if(EMSCRIPTEN)
       set(pcre2_jit OFF)
     endif()
+    dftracer_utils_patch_args(pcre2_patch 10.48 pcre2_scan_prefix_repeat)
     cpmaddpackage(
       NAME
       pcre2
@@ -836,6 +857,7 @@ function(need_pcre2)
       10.48
       GIT_TAG
       pcre2-10.48
+      ${pcre2_patch}
       OPTIONS
       "BUILD_SHARED_LIBS OFF"
       "BUILD_STATIC_LIBS ON"
@@ -914,6 +936,13 @@ function(need_vectorscan)
   include(ExternalProject)
 
   set(hs_version 5.4.12)
+  # With libc++ 22 and later an older Boost loses parts of a character set, and
+  # [^\D] matches every character.
+  set(boost_version 1.92.0)
+  set(boost_oldest 1.61)
+  if(APPLE)
+    set(boost_oldest ${boost_version})
+  endif()
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES
                                             "x86_64|AMD64")
     set(hs_fat ON)
@@ -975,13 +1004,16 @@ function(need_vectorscan)
       -DBUILD_CHIMERA=OFF
       -DFAT_RUNTIME=${hs_fat})
 
+  dftracer_utils_patch_args(hs_patch ${hs_version} vectorscan_fixes)
+  list(GET hs_patch 1 hs_source_key)
+
   # Everything that changes the installed library. An existing install is
   # reused only when the fingerprint stored beside it equals this one, so a
   # copy built with other flags, another compiler or another version is
   # rebuilt, never used.
   string(
     SHA256 hs_fingerprint
-    "vectorscan ${hs_version}|${CMAKE_SYSTEM_NAME} ${CMAKE_SYSTEM_PROCESSOR}|${CMAKE_C_COMPILER} ${CMAKE_C_COMPILER_VERSION}|${CMAKE_CXX_COMPILER} ${CMAKE_CXX_COMPILER_VERSION}|${hs_fixed_args}|${hs_args}"
+    "vectorscan ${hs_source_key}|boost ${boost_oldest} ${boost_version}|${CMAKE_SYSTEM_NAME} ${CMAKE_SYSTEM_PROCESSOR}|${CMAKE_C_COMPILER} ${CMAKE_C_COMPILER_VERSION}|${CMAKE_CXX_COMPILER} ${CMAKE_CXX_COMPILER_VERSION}|${hs_fixed_args}|${hs_args}"
   )
   string(SUBSTRING "${hs_fingerprint}" 0 16 hs_fingerprint_short)
   if(DFTRACER_UTILS_DEPS_PREFIX)
@@ -1049,16 +1081,17 @@ function(need_vectorscan)
     endif()
   endif()
 
-  find_package(Boost 1.61 CONFIG QUIET)
+  find_package(Boost ${boost_oldest} CONFIG QUIET)
   if(Boost_FOUND AND TARGET Boost::headers)
     get_target_property(boost_inc Boost::headers INTERFACE_INCLUDE_DIRECTORIES)
     set(boost_args "-DBoost_INCLUDE_DIR=${boost_inc}")
   else()
+    string(REPLACE "." "_" boost_file ${boost_version})
     cpmaddpackage(
       NAME
       boost_headers
       URL
-      https://archives.boost.io/release/1.86.0/source/boost_1_86_0.tar.gz
+      https://archives.boost.io/release/${boost_version}/source/boost_${boost_file}.tar.gz
       DOWNLOAD_ONLY
       YES)
     set(boost_args "-DBOOST_ROOT=${boost_headers_SOURCE_DIR}"
@@ -1071,7 +1104,8 @@ function(need_vectorscan)
     URL
     https://github.com/VectorCamp/vectorscan/archive/refs/tags/vectorscan/${hs_version}.tar.gz
     DOWNLOAD_ONLY
-    YES)
+    YES
+    ${hs_patch})
 
   foreach(lang C CXX)
     if(CMAKE_${lang}_COMPILER_LAUNCHER)
@@ -1089,7 +1123,7 @@ function(need_vectorscan)
   ExternalProject_Add(
     dftracer_utils_vectorscan_ep
     SOURCE_DIR "${vectorscan_SOURCE_DIR}"
-    BINARY_DIR "${CMAKE_BINARY_DIR}/_deps/vectorscan-build"
+    BINARY_DIR "${CMAKE_BINARY_DIR}/_deps/vectorscan-build-${hs_source_key}"
     INSTALL_DIR "${hs_prefix}"
     CMAKE_ARGS ${hs_fixed_args}
                -DCMAKE_INSTALL_PREFIX=${hs_prefix}

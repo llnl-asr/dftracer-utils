@@ -789,11 +789,25 @@ inline MorselResult map_morsel(MorselResult&& in, Fn&& fn) {
     return MorselResult(fn(std::move(**in)));
 }
 
+// A join can start the probe scan on its first pull without consuming rows
+// or starting scans under an unused cursor.
+class PrefetchCursor : public Cursor {
+   public:
+    virtual void prefetch() = 0;
+
+    static void start_scan(Cursor& cursor) {
+        if (auto* scan = dynamic_cast<PrefetchCursor*>(&cursor))
+            scan->prefetch();
+    }
+};
+
 // A cursor that passes each morsel of `in_` through `Derived::apply`, which
 // returns a MorselResult. Derived befriends the base to keep apply private.
 template <class Derived>
-class MapCursor : public Cursor {
+class MapCursor : public PrefetchCursor {
    public:
+    void prefetch() override { start_scan(*in_); }
+
     coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
         auto task = in_->next(max_rows);
         auto m = co_await std::move(task).or_fail();
@@ -893,8 +907,10 @@ coro::AsyncGenerator<dstd::Result<DataFrame>> stream_typed(
 // A cursor that lets its state go at its end, as a caller can keep it long
 // after its last row. `pull` gives the rows. Its end or its error runs `close`
 // once, and each later call gives that end or error again.
-class EndingCursor : public Cursor {
+class EndingCursor : public PrefetchCursor {
    public:
+    void prefetch() override {}
+
     coro::CoroTask<MorselResult> next(std::int64_t max_rows) final {
         if (ended_) co_return last();
         MorselResult out;
@@ -1364,6 +1380,27 @@ class ErrorCursor final : public Cursor {
    private:
     dstd::Error error_;
     bool done_ = false;
+};
+
+// One held morsel, then the rest of `in`, which is null when it has ended.
+class ReplayCursor : public Cursor {
+   public:
+    ReplayCursor(Morsel first, dstd::UniquePtr<Cursor> in)
+        : first_(std::move(first)), in_(std::move(in)) {}
+
+    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+        if (first_) {
+            dstd::Optional<Morsel> m = std::move(first_);
+            first_.reset();
+            co_return std::move(m);
+        }
+        if (!in_) co_return dstd::nullopt;
+        co_return co_await in_->next(max_rows);
+    }
+
+   private:
+    dstd::Optional<Morsel> first_;
+    dstd::UniquePtr<Cursor> in_;
 };
 
 // The columns of `in` picked by index, in that order.

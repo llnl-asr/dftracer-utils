@@ -338,7 +338,7 @@ Under a budget, these also run one morsel at a time:
 - ``forward_fill``, ``diff`` and ``shift`` (by 0 to 1024 rows) of a numeric column.
 
 The running value or the last rows of the morsel before are carried over.
-So the result is the op over the whole column, nulls and wrap-around included.
+So the result is the op over the whole column, nulls and integer sums past the 64-bit type included.
 The same ops over a float column need the whole column, because a float sum depends on its order.
 So do ``rolling_*`` and any other sorting, ranking or reducing column op.
 A ``with_column`` of a column takes the matching rows of the column one morsel at a time.

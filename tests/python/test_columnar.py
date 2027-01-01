@@ -792,6 +792,82 @@ def test_group_by_quantile_percentile():
         assert b.loc[c, "x"] == pytest.approx(want, rel=1e-12)
 
 
+@pytest.mark.parametrize("lazy", [False, True])
+def test_signed_sketch(lazy):
+    frame = _frame(k=[0] * 3 + [1] * 3 + [2] * 5, x=[-3] * 3 + [1, 1, 1000, -9, -1, 0, 1, 9])
+    source = frame.lazy().memory_budget(65536) if lazy else frame
+    result = source.group_by("k").agg(F.x.approx_quantile(0.5).alias("q"), F.x.hist().alias("h"))
+    if lazy:
+        result = result.collect()
+    rows = {r["k"]: r for r in result.to_arrow().to_pylist()}
+    assert rows[0]["q"] == pytest.approx(-3, rel=0.01)
+    assert rows[1]["q"] == pytest.approx(1, rel=0.01)
+    assert rows[2]["q"] == 0
+    window = source.select(F.x.approx_quantile(0.5).over("k").alias("q"))
+    if lazy:
+        window = window.collect()
+    assert window["q"].to_list() == pytest.approx([-3] * 3 + [1] * 3 + [0] * 5, rel=0.01)
+    for value, bucket in zip([-9, -1, 0, 1, 9], rows[2]["h"], strict=True):
+        assert bucket["lo"] <= value <= bucket["hi"]
+        assert bucket["count"] == 1
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_nonfinite_sketch(lazy):
+    import math
+
+    inf, nan = math.inf, math.nan
+    values = [1.0, 2.0, nan, nan, 1.0, nan, inf, inf, 1.0, -inf, -inf, 1.0]
+    frame = _frame(k=[i // 3 for i in range(12)], x=values)
+    source = frame.lazy().memory_budget(65536) if lazy else frame
+    result = source.group_by("k").agg(F.x.approx_quantile(0.5).alias("q"), F.x.median().alias("m"))
+    if lazy:
+        result = result.collect(1)
+    for row in result.to_dicts():
+        assert row["q"] == pytest.approx(row["m"], rel=0.01, nan_ok=True)
+    window = source.select(F.x.approx_quantile(0.5).over("k").alias("q"))
+    if lazy:
+        window = window.collect()
+    assert window["q"].to_list() == pytest.approx(
+        [2] * 3 + [nan] * 3 + [inf] * 3 + [-inf] * 3, rel=0.01, nan_ok=True
+    )
+
+
+def test_sketch_at_int64_limits():
+    frame = _frame(k=[0] * 3 + [1] * 3, x=[7, 7, 2**63 - 1, -7, -7, -(2**63)])
+    result = frame.group_by("k").agg(F.x.approx_quantile(0.5).alias("q"))
+    assert result.sort("k")["q"].to_list() == pytest.approx([7, -7], rel=0.01)
+
+
+def test_trace_signed_sketch(tmp_path):
+    import gzip
+    import json
+
+    from dftracer.utils.trace import TraceViewer
+
+    trace = str(tmp_path / "signed.pfw.gz")
+    with gzip.open(trace, "wt") as out:
+        for i, x in enumerate([-1000, -3, -3, 0, 1, 1, 1, 1000]):
+            record = {
+                "ph": 1,
+                "name": "a" if i < 5 else "b",
+                "cat": "c",
+                "pid": i % 2,
+                "tid": 1,
+                "ts": i + 1,
+                "dur": 1,
+                "args": {"x": x},
+            }
+            print(json.dumps(record), file=out)
+    tv = TraceViewer(trace, str(tmp_path / "idx"))
+    for query in (
+        "group name { q = quantile(x, 0.5) }",
+        "group name, pid { s = sketch(x) } | group name { q = quantile(merge(s), 0.5) }",
+    ):
+        got = tv.duql(query + " | sort name").collect()
+        assert got["q"].to_list() == pytest.approx([-3, 1], rel=0.01)
+
+
 def test_group_by_hist():
     # F.x.hist() emits a per-group DDSketch histogram as a list<struct> column;
     # each group's bin counts sum to its row count.

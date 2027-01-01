@@ -422,6 +422,7 @@ AggQueryResult check(const Fixture& fx, const Ask& ask,
         check_group(p, t->second, ask.quantiles);
     }
     const auto& s = r.stats;
+    CHECK(s.groups == truth.size());
     MESSAGE(dstd::String(what), ": files ", s.files, ", without partials ",
             s.files_without_partials, ", partials read ", s.partials_read,
             ", merged ", s.partials_merged, ", pruned ", s.partials_pruned,

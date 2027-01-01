@@ -6,6 +6,7 @@
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/types.h>
+#include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/result.h>
@@ -30,7 +31,10 @@ namespace dftracer::utils::dataframe::query {
 /// field of a struct element the column `.<field>`. `call` marks the column
 /// that holds that call's values (see call_column()); `index` and `list` mark
 /// the column of that computed index or list literal, likewise. `term` marks
-/// a column that holds the values of that term, computed per batch.
+/// a column that holds the values of that term, computed per batch. `no_value`
+/// marks a column that holds only nulls and whose type nothing tells, which
+/// reads as the literal null. An item of Unknown type marks a list column with
+/// no items.
 struct VectorColumn {
     dstd::String name;
     dataframe::DataType type;
@@ -42,7 +46,11 @@ struct VectorColumn {
     const duql::TIndex* index = nullptr;
     const duql::TList* list = nullptr;
     const duql::Term* term = nullptr;
+    bool no_value = false;
 };
+
+/// Whether `c` holds the values of `t` itself, as one of the marks above says.
+bool holds(const VectorColumn& c, const duql::Term& t);
 
 /// The rows of `parts`, at least one, in one column.
 dstd::Result<dataframe::Series> join_parts(
@@ -87,8 +95,8 @@ dstd::Result<dataframe::Series> lookup(
 /// keys, values, parse_json, split, index_of, sort, unique and join.
 bool is_column_call(duql::Fn fn);
 
-/// Whether `t` runs on columns only through call_column(): such a call, a
-/// computed array index or a list literal.
+/// Whether `t` runs on columns only through call_column(): such a call, min or
+/// max of one operand, a computed array index or a list literal.
 bool is_column_term(const duql::Term& t);
 
 /// The type call_column() gives `t` over arguments of `args` types; for keys
@@ -114,6 +122,12 @@ dataframe::Series call_column(const duql::Term& t,
 /// The key of a JSON scalar, as a typed column of its value would key it; false
 /// for an object, an array, a null and text that is not JSON.
 bool append_json_key(dstd::String& out, dstd::StringView text);
+
+/// Row `r` of a flat column, absent for null, NaN and containers.
+/// A string borrows the column or, for a JSON cell, `owned`.
+dstd::Optional<duql::Ordered> ordered_of(const dataframe::Series& s,
+                                         std::int64_t r,
+                                         dstd::Deque<dstd::String>& owned);
 
 /// The key of row `r` of the FLAT column `s`; false when it has none.
 bool append_cell_key(dstd::String& out, const dataframe::Series& s,

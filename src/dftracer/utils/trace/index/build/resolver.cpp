@@ -247,7 +247,7 @@ dstd::Result<FileDecision> decide(const Snapshot& snapshot,
         common::InputFileStat now;
         if (common::stat_input(f.file_path, now)) {
             size = now.size;
-            mtime = static_cast<std::uint64_t>(now.mtime);
+            mtime = static_cast<std::uint64_t>(now.mtime_ns);
         }
     }
     const auto is_append =
@@ -262,8 +262,9 @@ dstd::Result<FileDecision> decide(const Snapshot& snapshot,
         stored_stat.mtime == trace::index::UNSETTLED_MTIME;
     // The caller just built it.
     const bool is_built = is_unsettled && input.tail_is_current;
-    if (!has_grown && (stored_stat.size != size ||
-                       (stored_stat.mtime != mtime && !is_built))) {
+    if (!has_grown &&
+        (stored_stat.size != size ||
+         (!trace::index::same_mtime(stored_stat.mtime, mtime) && !is_built))) {
         if (!is_unsettled)
             DFTRACER_UTILS_LOG_WARN(
                 "Index stale for {} (source changed since indexing); "
@@ -503,8 +504,7 @@ dstd::Vector<runtime::fs::FoundFile> scanned_entries(
         runtime::fs::FoundFile entry;
         entry.path = result.all_files[i];
         entry.size = result.all_file_sizes[i];
-        entry.mtime_ns =
-            result.all_file_mtimes[i] * runtime::fs::NANOS_PER_SECOND;
+        entry.mtime_ns = result.all_file_mtimes[i];
         out.push_back(std::move(entry));
     }
     return out;
@@ -518,8 +518,7 @@ dstd::Vector<runtime::fs::FoundFile> scanned_entries(
         runtime::fs::FoundFile entry;
         entry.path = item.file_path;
         entry.size = result.all_file_sizes[item.file_index];
-        entry.mtime_ns = result.all_file_mtimes[item.file_index] *
-                         runtime::fs::NANOS_PER_SECOND;
+        entry.mtime_ns = result.all_file_mtimes[item.file_index];
         out.push_back(std::move(entry));
     }
     return out;
@@ -561,7 +560,7 @@ coro::CoroTask<dstd::Result<ResolverResult>> Resolver::operator()(
     const auto add = [&result](const runtime::fs::FoundFile& file) {
         result.all_files.push_back(file.path);
         result.all_file_sizes.push_back(file.size);
-        result.all_file_mtimes.push_back(file.mtime_seconds());
+        result.all_file_mtimes.push_back(file.mtime_ns);
     };
     const auto reserve = [&result](std::size_t count) {
         result.all_files.reserve(count);

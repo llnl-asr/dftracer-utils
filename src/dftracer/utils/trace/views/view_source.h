@@ -14,7 +14,6 @@
 #include <dftracer/utils/trace/views/view_plan_ops.h>
 
 #include <cstdint>
-#include <mutex>
 
 namespace dftracer::utils::trace::views {
 
@@ -325,10 +324,7 @@ class ViewSource : public dftracer::utils::dataframe::Source {
     dstd::Vector<std::int64_t> distinct_key_idx_;
     mutable detail::LockedSharedPtr<const dftracer::utils::dataframe::DataFrame>
         buf_;
-    // The source never changes, so its schema (index metadata reads for a row
-    // query, the buffered result otherwise) is computed once.
-    mutable std::mutex schema_mu_;
-    /// Set under schema_mu_, and read without it.
+    // Concurrent reads keep the first complete schema.
     mutable detail::LockedSharedPtr<const KnownSchema> schema_;
 };
 

@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 

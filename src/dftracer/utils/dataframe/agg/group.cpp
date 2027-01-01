@@ -1425,9 +1425,10 @@ dstd::Result<memory::Reservation> admit_finish(
             if (st.specs[s].op != AggOp::Hist || fi < 0) continue;
             const auto slot = static_cast<std::size_t>(
                 st.field_sketch[static_cast<std::size_t>(fi)]);
-            // bins() grows one temporary vector, including a separate zero bin.
+            // bins() grows one temporary vector, including zero, both
+            // infinities and NaN.
             constexpr std::size_t BIN_BUFFER =
-                (DDSketch::MAX_BINS + 1) * 3 * sizeof(HistogramBin);
+                (2 * DDSketch::MAX_BINS + 4) * 3 * sizeof(HistogramBin);
             const auto room = admit_tables(BIN_BUFFER);
             if (!room) return room.error();
             scratch = std::max(scratch, BIN_BUFFER);
@@ -2032,12 +2033,12 @@ dstd::Result<bool> layout_ok(dstd::Span<const Series* const> keys,
 // A group in a table: the specs' arrays, its count, first row, chain link and
 // hash slot and a key cell a key, as the arrays hold them while they grow,
 // and a growing sketch's store at its full size, which moves, not copies.
-std::size_t table_group_bytes(dstd::Span<const AggSpec> specs,
-                              std::size_t keys) {
+std::size_t table_group_bytes(dstd::Span<const AggSpec> specs, std::size_t keys,
+                              dstd::Span<const Series* const> values) {
     return dstd::bits::add_sat(
         AGG_GROWTH_COPIES *
             (agg_group_bytes(specs) + GROUP_KEY_BYTES + KEY_CELL_BYTES * keys),
-        agg_full_sketch_bytes(specs));
+        agg_full_sketch_bytes(specs, values));
 }
 
 // The pages a packed run holds at once: a partial page a partition on each
@@ -2120,16 +2121,16 @@ struct RoomPlan {
         constexpr std::size_t LANE_TABLE_ROWS_PER_CELL = 16;
         constexpr std::size_t LANE_CELL_BYTES = 40;
         constexpr std::size_t ROW_ID_BYTES = 8;
-        const std::size_t lane_groups = std::min(
-            rows, mul_sat(groups_most, static_cast<std::size_t>(LANES)));
+        const std::size_t lanes =
+            std::min<std::size_t>(LANES, (rows + AGG_GRAIN - 1) / AGG_GRAIN);
+        const std::size_t lane_groups =
+            std::min(rows, mul_sat(groups_most, lanes));
         const std::size_t cells =
             std::min(rows, std::max({lane_groups, LANE_TABLE_CELLS,
                                      rows / LANE_TABLE_ROWS_PER_CELL}));
-        return add_sat(
-            add_sat(held(lane_groups, static_cast<std::size_t>(LANES) + 1,
-                         groups()),
-                    mul_sat(cells, LANE_CELL_BYTES)),
-            mul_sat(rows, ROW_ID_BYTES));
+        return add_sat(add_sat(held(lane_groups, lanes + 1, groups()),
+                               mul_sat(cells, LANE_CELL_BYTES)),
+                       mul_sat(rows, ROW_ID_BYTES));
     }
 
     // This plan for `specs` over `values`: the parts of the keys stay.
@@ -3624,7 +3625,7 @@ dstd::Result<RoomPlan> RoomPlan::with_specs(
         computed_kept_bytes(specs, values, computed);
     if (!made) return made.error();
     RoomPlan out = *this;
-    out.table_group = table_group_bytes(specs, keys);
+    out.table_group = table_group_bytes(specs, keys, values);
     out.output_group = output_group_bytes(specs.size(), keys);
     out.state = agg_empty_bytes(specs);
     out.kept = dstd::bits::add_sat(kept_value_bytes(specs, values), *made);
@@ -5279,7 +5280,8 @@ bool past_budget(dstd::Span<const Series* const> keys,
         std::any_of(specs.begin(), specs.end(),
                     [](const AggSpec& sp) { return sp.op == AggOp::Udaf; });
     if ((!has_udaf && fits(object_bytes(keys, values, specs))) ||
-        fits(table_group_bytes(specs, keys.size())) || agg_specs_serial(specs))
+        fits(table_group_bytes(specs, keys.size(), values)) ||
+        agg_specs_serial(specs))
         return false;
     const dstd::Optional<double> state =
         state_estimate(keys, values, specs, computed, 1);
@@ -5786,10 +5788,12 @@ std::size_t fold_bytes(const AggState& state, std::int64_t rows,
     // each rounded up to the heap's size classes.
     constexpr std::size_t KEY_COPIES = 2;
     constexpr std::size_t KEPT_COPIES = 4;
-    // A row can widen a growing sketch's store to its full size; the store
-    // moves, not copies, as the tables grow.
+    // A merged blob or a dynamic value may carry either sign. A fresh
+    // numeric fold can bound its stores by the input rows.
     const std::size_t full_sketch =
-        state.n_msk * MergeSketch::MAX_BINS * sizeof(std::uint32_t);
+        add_sat(mul_sat(state.n_msk + (state.dyn_has_sketch ? dyn_names : 0),
+                        DDSketch::MAX_HEAP_BYTES),
+                agg_numeric_sketch_bytes(state, values, true));
     std::size_t group = agg_group_bytes(state.specs) +
                         agg_group_object_bytes(state.specs) + GROUP_KEY_BYTES +
                         KEY_CELL_BYTES * keys.size();

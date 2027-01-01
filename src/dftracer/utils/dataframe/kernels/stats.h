@@ -23,10 +23,10 @@ double variance(const Series& v, bool sample = true);
 /// Standard deviation (sqrt of variance).
 double stddev(const Series& v, bool sample = true);
 
-/// Population skewness (Fisher-Pearson g1); 0 when undefined.
+/// Population skewness (Fisher-Pearson g1). NaN when undefined.
 double skewness(const Series& v);
 
-/// Excess kurtosis (population; normal == 0); 0 when undefined.
+/// Population excess kurtosis (normal == 0). NaN when undefined.
 double kurtosis(const Series& v);
 
 /// The pandas sample skewness G1 and sample excess kurtosis G2: NaN below

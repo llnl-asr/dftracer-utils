@@ -2,6 +2,8 @@
 #ifndef DFTRACER_UTILS_DSTD_UTF8_H
 #define DFTRACER_UTILS_DSTD_UTF8_H
 
+#include <dftracer/utils/dstd/string.h>
+
 #include <cstddef>
 #include <cstdint>
 
@@ -34,6 +36,14 @@ inline std::size_t utf8_sequence_size(const unsigned char* p,
     for (std::size_t i = 2; i < need; ++i)
         if (p[i] < 0x80 || p[i] > 0xBF) return 0;
     return need;
+}
+
+/// The bytes of the first letter of `text`, which is not empty: 1 for an ASCII
+/// byte and for a byte that starts no well-formed sequence.
+inline std::size_t utf8_letter_size(StringView text) {
+    const std::size_t size = utf8_sequence_size(
+        reinterpret_cast<const unsigned char*>(text.data()), text.size());
+    return size == 0 ? 1 : size;
 }
 
 /// The code point of the sequence of `size` bytes at `p` that

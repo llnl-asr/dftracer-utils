@@ -38,12 +38,23 @@ from ._agg import (
     reduce_tuples,
     split_aggs,
     to_agg,
+    value_columns,
 )
 from ._aliases import install as _install_aliases
 from ._apply import trace_errors, uses_identity_test, warn_fallback
 from ._dataframe import DataFrame, single_index
 from ._enums import DType, rule_to_units
-from ._expr import AGG_CODE, Agg, AggLeaf, Col, Expr, Named, check_quantile, collect_columns
+from ._expr import (
+    AGG_CODE,
+    Agg,
+    AggLeaf,
+    Col,
+    Expr,
+    Named,
+    check_quantile,
+    collect_columns,
+    has_column_op,
+)
 from ._group_labels import (
     apply_pieces,
     group_frame,
@@ -123,12 +134,15 @@ class GroupBy(GroupTransforms[DataFrame]):
         out._origin = self._origin
         out._rows = self._rows
         out._total = self._total
+        out._undropped = self._undropped
         return out
 
     _single: Optional[str] = None
     _selected: Optional[List[str]] = None
     _rows: Optional[Series] = None
     _total: Optional[int] = None
+    # The frame with the rows of a null key, when some were dropped.
+    _undropped: Optional[DataFrame] = None
     _sort: bool = False
     _as_index: Optional[bool] = None
     _origin: Optional[DataFrame] = None
@@ -236,8 +250,28 @@ class GroupBy(GroupTransforms[DataFrame]):
             out = out.rename(names)
         return out
 
+    def _with_column_ops(self, aggs: list[Agg]) -> tuple[DataFrame, list[Agg]]:
+        """The frame with each aggregated value that holds a column op (``//``,
+        ``%``, ``cum_sum``, ...) made a hidden column first, as a plan does, and
+        ``aggs`` over those columns. Such an op reads the rows of a null key too."""
+        whole = self._batch if self._undropped is None else self._undropped
+        taken = [*self._batch._names(), *self._keys]
+        for a in aggs:
+            taken.append(a.out)
+            for value in (a.value, a.by, *getattr(a, "args", ())):
+                if value is not None:
+                    taken.extend(collect_columns(value))
+        hidden, over = value_columns(aggs, lambda: taken, has_column_op)
+        frame = self._batch
+        for name, value in hidden.items():
+            column = value.apply(whole)
+            if self._rows is not None:
+                column = column.take(self._rows)
+            frame = frame.with_column(name, column)
+        return frame, [to_agg(a) for a in over]
+
     def _engine_agg(self, aggs: list[Agg]) -> DataFrame:
-        native = self._batch
+        native, aggs = self._with_column_ops(aggs)
         # Aggregates over plain columns take the engine's group_by as spec
         # strings, which also runs the ops with no expression code; anything
         # with an expression goes through the expression group-by.
@@ -263,7 +297,7 @@ class GroupBy(GroupTransforms[DataFrame]):
             # no expression code.
             from ._lazyframe import LazyGroupBy
 
-            lazy = LazyGroupBy(self._batch.lazy(), []).agg(*aggs)
+            lazy = LazyGroupBy(native.lazy(), []).agg(*aggs)
             out = lazy.collect()
         else:
             names = list(native.column_names)

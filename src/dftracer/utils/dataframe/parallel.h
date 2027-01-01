@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/dstd/vector.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -115,9 +116,17 @@ void parallel_prefix_scan(std::int64_t n, std::int64_t grain, T identity,
         return;
     }
     const std::int64_t chunks = (n + grain - 1) / grain;
+    // A backend may give many chunks in a call, and others in the second pass.
+    const auto each_chunk = [&](auto&& body) {
+        parallel_for(n, grain, [&](std::int64_t begin, std::int64_t end) {
+            for (std::int64_t b = begin; b < end; b += grain)
+                body(b, std::min(end, b + grain),
+                     static_cast<std::size_t>(b / grain));
+        });
+    };
     dstd::Vector<T> totals(static_cast<std::size_t>(chunks));
-    parallel_for(n, grain, [&](std::int64_t b, std::int64_t e) {
-        totals[static_cast<std::size_t>(b / grain)] = local(b, e);
+    each_chunk([&](std::int64_t b, std::int64_t e, std::size_t c) {
+        totals[c] = local(b, e);
     });
     dstd::Vector<T> offsets(static_cast<std::size_t>(chunks));
     T acc = identity;
@@ -125,8 +134,8 @@ void parallel_prefix_scan(std::int64_t n, std::int64_t grain, T identity,
         offsets[static_cast<std::size_t>(c)] = acc;
         acc = combine(acc, totals[static_cast<std::size_t>(c)]);
     }
-    parallel_for(n, grain, [&](std::int64_t b, std::int64_t e) {
-        apply(b, e, offsets[static_cast<std::size_t>(b / grain)]);
+    each_chunk([&](std::int64_t b, std::int64_t e, std::size_t c) {
+        apply(b, e, offsets[c]);
     });
 }
 

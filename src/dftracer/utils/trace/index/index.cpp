@@ -15,6 +15,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/runtime/fs/fs.h>
 #include <dftracer/utils/store/transaction.h>
 #include <dftracer/utils/trace/index/cache/cache_store.h>
 #include <dftracer/utils/trace/index/event_cost.h>
@@ -48,7 +49,7 @@ bool copy_exists(dftracer::utils::store::ScopeState state) {
 }
 
 bool same_stat(const SourceStat& a, const SourceStat& b) {
-    return a.mtime == b.mtime && a.size == b.size;
+    return a.size == b.size && same_mtime(a.mtime, b.mtime);
 }
 
 dftracer::utils::store::Namespace read_ns(Ext ext) {
@@ -954,6 +955,23 @@ dstd::Expected<dstd::Vector<FileRef>, dstd::Error> Snapshot::files() const {
     return out;
 }
 
+std::uint64_t recorded_mtime_seconds(std::uint64_t recorded) {
+    // A 32-bit count of nanoseconds reaches only the first seconds of 1970.
+    if (recorded <= std::numeric_limits<std::uint32_t>::max() ||
+        recorded == UNSETTLED_MTIME)
+        return recorded;
+    return recorded / runtime::fs::NANOS_PER_SECOND;
+}
+
+bool same_mtime(std::uint64_t recorded, std::uint64_t now_ns) {
+    if (recorded == UNSETTLED_MTIME) return false;
+    if (recorded == now_ns) return true;
+    const auto seconds = recorded_mtime_seconds(recorded);
+    return (recorded == seconds ||
+            now_ns % runtime::fs::NANOS_PER_SECOND == 0) &&
+           seconds == now_ns / runtime::fs::NANOS_PER_SECOND;
+}
+
 bool can_keep_mtime(std::int64_t mtime, std::int64_t now_s) {
     constexpr std::int64_t CLOCK_SLACK_S = 2;
     return mtime >= now_s - CLOCK_SLACK_S && mtime <= now_s + CLOCK_SLACK_S;
@@ -1023,7 +1041,7 @@ bool Snapshot::holds_members(dstd::StringView path,
 dstd::Optional<SourceStat> source_stat(dstd::PathView path) {
     common::InputFileStat stat;
     if (!common::stat_input(path, stat)) return dstd::nullopt;
-    return SourceStat{static_cast<std::uint64_t>(stat.mtime), stat.size, 0};
+    return SourceStat{static_cast<std::uint64_t>(stat.mtime_ns), stat.size, 0};
 }
 
 bool same_source(const SourceStat& a, const SourceStat& b) {
@@ -1040,11 +1058,6 @@ bool IndexAccess::copy_current(const dftracer::utils::store::CopyInfo& info,
 }
 
 namespace {
-
-/// Roots kept open after their last user, so the steps of one query and a
-/// reader that opens the index per file reuse one open store and its page
-/// cache instead of reading the data file footers again.
-constexpr std::size_t INDEX_ROOTS_RETAINED = 64;
 
 class RetainedRoots {
    public:
@@ -1068,7 +1081,7 @@ class RetainedRoots {
         // The stat of the check runs outside the lock.
         if (candidate && IndexAccess::is_current(*candidate)) return *candidate;
         dstd::Path real = real_root(root);
-        const ChangeLock lock(*this);
+        const ChangeLock lock(mutex_, is_changing_);
         const auto known = find(root);
         if (known != roots_.end()) {
             if (!candidate || !IndexAccess::same(known->index, *candidate)) {
@@ -1094,7 +1107,7 @@ class RetainedRoots {
 
     void clear() {
         Held dropped;
-        const ChangeLock lock(*this);
+        const ChangeLock lock(mutex_, is_changing_);
         dropped.swap(roots_);
     }
 
@@ -1102,7 +1115,7 @@ class RetainedRoots {
     void forget(dstd::PathView root) {
         const dstd::Path real = real_root(root);
         Held dropped;
-        const ChangeLock lock(*this);
+        const ChangeLock lock(mutex_, is_changing_);
         for (auto it = roots_.begin(); it != roots_.end();) {
             const auto next = std::next(it);
             if (it->root.str() == root.str() || it->real == real)
@@ -1131,21 +1144,6 @@ class RetainedRoots {
     }
 
    private:
-    /// The lock of a thread that changes the list. The child of a fork reads
-    /// the flag, as it cannot try a shared_mutex that a thread is locking.
-    class ChangeLock {
-       public:
-        explicit ChangeLock(RetainedRoots& table)
-            : lock_(table.mutex_), is_changing_(table.is_changing_) {
-            is_changing_.exchange(true, std::memory_order_acquire);
-        }
-        ~ChangeLock() { is_changing_.store(false, std::memory_order_release); }
-
-       private:
-        std::lock_guard<std::shared_mutex> lock_;
-        std::atomic<bool>& is_changing_;
-    };
-
     struct Entry {
         Entry(dstd::PathView key, dstd::Path folder, Index handle,
               std::uint64_t tick)
@@ -1195,7 +1193,10 @@ RetainedRoots& retained_roots() {
 
 }  // namespace
 
-void release_root(dstd::PathView root) { retained_roots().forget(root); }
+void release_root(dstd::PathView root) {
+    retained_roots().forget(root);
+    cache::clear_cache_roots(root);
+}
 
 coro::CoroTask<dstd::Expected<void, dstd::Error>> close_root(dstd::Path root) {
     auto index = Index::open(root);

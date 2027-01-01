@@ -4,9 +4,11 @@
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/dataframe_handle.h>
+#include <dftracer/utils/dataframe/internal/lazy_plan.h>
 #include <dftracer/utils/dataframe/lazy/common.h>
 #include <dftracer/utils/dataframe/udf_registry.h>
 #include <dftracer/utils/dstd/string_intern.h>
+#include <dftracer/utils/trace/views/native_row_fold.h>
 #include <dftracer/utils/trace/views/stream_rows.h>
 #include <dftracer/utils/trace/views/view_duql_internal.h>
 
@@ -62,11 +64,63 @@ class InnerSource final : public dataframe::Source {
                dataframe::lazy_internal::reads_open_source(inner_);
     }
 
+    // `lf`, a plan over this source, with `asked` named at the scan inside it.
+    dstd::Result<dstd::Optional<dataframe::LazyFrame>> named(
+        const dataframe::LazyFrame& lf,
+        dstd::Span<const dstd::String> asked) const {
+        auto inner = detail::name_scan_columns(inner_, asked, false);
+        if (!inner || !*inner) return inner;
+        if (auto loaded = dataframe::load_schema(**inner); !loaded)
+            return loaded.error();
+        const dstd::Vector<dstd::String> has = field_names(schema_);
+        dataframe::Schema schema = schema_;
+        dstd::Vector<dstd::String> added;
+        for (const dataframe::Field& f : (*inner)->output_schema().fields) {
+            if (std::find(asked.begin(), asked.end(), f.name) == asked.end())
+                continue;
+            if (std::find(has.begin(), has.end(), f.name) != has.end())
+                return dstd::nullopt;
+            schema.fields.push_back(f);
+            added.push_back(f.name);
+        }
+        dstd::Vector<dstd::Pair<dstd::String, dataframe::TypeId>> all;
+        for (const auto& f : schema.fields) all.emplace_back(f.name, f.type.id);
+        // The rows can lack a field that no record holds, and frame_ids()
+        // reads rows that lack a column by position. A field that `fn` takes
+        // away is no field of its rows, so it gets no nulls.
+        const auto whole = [&all, &added](const dstd::SharedPtr<FrameFn>& fn) {
+            return [fn, all, added](dataframe::DataFrame f)
+                       -> dstd::Result<dataframe::DataFrame> {
+                dstd::Vector<dstd::String> held;
+                for (const dstd::String& name : added)
+                    if (f.column_index(name) >= 0) held.push_back(name);
+                auto made = (*fn)(std::move(f));
+                if (!made || made->names.empty()) return made;
+                for (const dstd::String& name : held)
+                    if (made->column_index(name) < 0)
+                        return common::make_error<
+                            "View::duql a step takes the column {} away">(
+                            common::ErrorCode::NotFound, name);
+                return aligned(std::move(*made), all);
+            };
+        };
+        const auto keep = [](const dataframe::LazyFrame&) {
+            return dstd::Optional<dataframe::LazyFrame>{};
+        };
+        return dataframe::detail::rebase_wider(
+            lf,
+            dstd::make_shared<InnerSource>(
+                std::move(**inner), std::move(schema), whole(fn_),
+                shape_ == fn_ ? FrameFn{} : FrameFn(whole(shape_))),
+            keep, keep);
+    }
+
     dstd::Result<dataframe::ScanResult> scan(
         const dataframe::ScanRequest& req) const override {
         dataframe::ScanResult r;
         r.cursor = dstd::make_unique<Rows>(
-            inner_, fn_, shape_, req.projection,
+            dataframe::detail::within_budget(inner_, req.memory_budget), fn_,
+            shape_, req.projection,
             req.projection.empty() ? field_names(schema_) : req.projection);
         r.filters.assign(req.filters.size(), dataframe::Pushed::No);
         return r;
@@ -200,6 +254,16 @@ using MapSource = InnerSource<MapRows>;
 
 }  // namespace
 
+dstd::Result<dstd::Optional<dataframe::LazyFrame>> name_past_steps(
+    const dataframe::LazyFrame& lf, dstd::Span<const dstd::String> asked) {
+    const dataframe::Source* source = dataframe::detail::plan_source(lf).get();
+    if (const auto* map = dynamic_cast<const MapSource*>(source))
+        return map->named(lf, asked);
+    if (const auto* finish = dynamic_cast<const FinishSource*>(source))
+        return finish->named(lf, asked);
+    return dstd::nullopt;
+}
+
 // `f` with the columns `in` names, in order; one its rows lack is null.
 dataframe::DataFrame aligned(
     dataframe::DataFrame f,
@@ -275,14 +339,40 @@ class FoldSource final : public dataframe::Source {
     }
 
    private:
+    // Whether the fold keeps values of a column whose type can change. An
+    // arg_min or arg_max compares the exact values of each block.
+    bool keeps_open_values() const {
+        const auto is_open = [&](std::int32_t i) {
+            return i >= 0 && in_[static_cast<std::size_t>(i)].second ==
+                                 dataframe::TypeId::Unknown;
+        };
+        for (std::size_t k = 0; k < key_types_.size(); ++k)
+            if (is_open(static_cast<std::int32_t>(k))) return true;
+        return std::ranges::any_of(
+            aggs_, [&](const dataframe::query::FoldAgg& a) {
+                return a.op != dataframe::query::FoldOp::Argmin &&
+                       a.op != dataframe::query::FoldOp::Argmax &&
+                       (is_open(a.in) || std::ranges::any_of(a.args, is_open));
+            });
+    }
+
     class Rows final : public dataframe::Cursor {
        public:
-        Rows(const FoldSource& src, dstd::Vector<dstd::String> projection)
-            : batches_(dataframe::lazy_internal::stream_typed(src.inner_)),
+        Rows(const FoldSource& src, const dataframe::ScanRequest& req)
+            : batches_(dataframe::lazy_internal::stream_typed(
+                  dataframe::detail::within_budget(src.inner_,
+                                                   req.memory_budget),
+                  0, src.keeps_open_values())),
               fold_(src.key_types_, src.aggs_),
               in_(src.in_),
-              projection_(std::move(projection)) {
+              projection_(req.projection) {
             for (const auto& f : src.schema_.fields) names_.push_back(f.name);
+            for (std::size_t i = 0; i < src.aggs_.size(); ++i) {
+                const auto op = src.aggs_[i].op;
+                if (op == dataframe::query::FoldOp::Argmin ||
+                    op == dataframe::query::FoldOp::Argmax)
+                    winners_.push_back(src.key_types_.size() + i);
+            }
         }
 
         coro::CoroTask<dataframe::MorselResult> next(
@@ -300,6 +390,9 @@ class FoldSource final : public dataframe::Source {
                 auto finished = fold_.finish(std::move(names_));
                 if (!finished) co_return finished.error();
                 dataframe::DataFrame f = std::move(*finished);
+                for (const auto i : winners_)
+                    if (f.columns[i].is_json())
+                        f.columns[i] = detail::typed_winners(f.columns[i]);
                 auto scanned =
                     detail::scan_projected(std::move(f), projection_);
                 if (!scanned) co_return scanned.error();
@@ -312,6 +405,7 @@ class FoldSource final : public dataframe::Source {
        private:
         coro::AsyncGenerator<dstd::Result<dataframe::DataFrame>> batches_;
         dataframe::query::GroupFold fold_;
+        dstd::Vector<std::size_t> winners_;
         dstd::Vector<dstd::Pair<dstd::String, dataframe::TypeId>> in_;
         dstd::Vector<dstd::String> names_;
         dstd::Vector<dstd::String> projection_;

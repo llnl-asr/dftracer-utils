@@ -735,7 +735,8 @@ PyMethodDef Series_methods[] = {
      "dot(other) -> scalar sum of x[i]*y[i] over non-null pairs (SIMD)."},
     {"sum", series_reduce_scalar<&Series::sum>, METH_NOARGS,
      "Sum of the valid values; a bool column counts True as 1, so (x > "
-     "2).sum() counts the matches. Raises TypeError for a column type with "
+     "2).sum() counts the matches. Returns None if an integer sum is outside "
+     "the 64-bit result range. Raises TypeError for a column type with "
      "no sum (string, most temporal types)."},
     {"min", series_reduce_scalar<&Series::min>, METH_NOARGS,
      "Smallest valid value, None when no value is valid. A bool column gives "
@@ -891,14 +892,16 @@ PyMethodDef Series_methods[] = {
     {"str_matches",
      DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_one<"str_matches", "pattern",
-                       str_kernel<&Series::str_matches>>)),
+                       regex_kernel<&Series::str_matches,
+                                    "str_matches: not a String column">>)),
      METH_VARARGS | METH_KEYWORDS,
      "str_matches(pattern) -> Bool Series where the whole string matches the "
      "duql regex."},
     {"str_search",
      DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_one<"str_search", "pattern",
-                       str_kernel<&Series::str_search>>)),
+                       regex_kernel<&Series::str_search,
+                                    "str_search: not a String column">>)),
      METH_VARARGS | METH_KEYWORDS,
      "str_search(pattern) -> Bool Series where the duql regex matches "
      "anywhere in the string."},
@@ -906,7 +909,7 @@ PyMethodDef Series_methods[] = {
      DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_one<"str_find", "needle", str_kernel<&Series::str_find>>)),
      METH_VARARGS | METH_KEYWORDS,
-     "str_find(needle) -> Int64 Series of the first byte index, or -1."},
+     "str_find(needle) -> Int64 Series of the first character index, or -1."},
     {"str_replace",
      DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_pair<"str_replace", str_pair_kernel<&Series::str_replace>,
@@ -934,11 +937,10 @@ PyMethodDef Series_methods[] = {
      "str_slice_stop(start, stop) -> String Series of characters [start, "
      "stop) as Python slices; a stop of 2**63 - 1 is the end."},
     {"str_pad_start",
-     DFTRACER_UTILS_PYCFUNCTION(str_pad<&Series::str_pad_start, "">),
+     DFTRACER_UTILS_PYCFUNCTION(str_pad<&Series::str_pad_start>),
      METH_VARARGS | METH_KEYWORDS,
      "str_pad_start(width, fill=' ') -> left-padded String Series."},
-    {"str_pad_end",
-     DFTRACER_UTILS_PYCFUNCTION(str_pad<&Series::str_pad_end, "">),
+    {"str_pad_end", DFTRACER_UTILS_PYCFUNCTION(str_pad<&Series::str_pad_end>),
      METH_VARARGS | METH_KEYWORDS,
      "str_pad_end(width, fill=' ') -> right-padded String Series."},
     {"str_zfill",
@@ -983,13 +985,15 @@ PyMethodDef Series_methods[] = {
      DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_one<"str_case", "code", Series_str_case>)),
      METH_VARARGS | METH_KEYWORDS,
-     "str_case(code) -> ASCII case form: 0 capitalize, 1 title, 2 swapcase."},
+     "str_case(code) -> case form of all languages: 0 capitalize, 1 title, "
+     "2 swapcase, 3 casefold."},
     {"str_is",
      DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_one<"str_is", "code", Series_str_is>)),
      METH_VARARGS | METH_KEYWORDS,
      "str_is(code) -> Bool: 0 alnum, 1 alpha, 2 digit, 3 decimal, 4 numeric, "
-     "5 space, 6 lower, 7 upper, 8 title (ASCII; an empty string is false)."},
+     "5 space, 6 lower, 7 upper, 8 title, over the letters of all languages "
+     "(ASCII in a Binary column); an empty string is false."},
     {"str_count",
      DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_one<"str_count", "pat",
@@ -997,13 +1001,21 @@ PyMethodDef Series_methods[] = {
                                           "str_count: not a String column">>)),
      METH_VARARGS | METH_KEYWORDS,
      "str_count(pat) -> Int64 non-overlapping occurrences of the literal."},
+    {"str_count_matches",
+     DFTRACER_UTILS_PYCFUNCTION((
+         core::kw_one<"str_count_matches", "pattern",
+                      regex_kernel<&Series::str_count_matches,
+                                   "str_count_matches: not a String column">>)),
+     METH_VARARGS | METH_KEYWORDS,
+     "str_count_matches(pattern) -> Int64 non-overlapping regex matches."},
     {"str_rfind",
      DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_one<"str_rfind", "needle",
                        str_checked_kernel<&Series::str_rfind,
                                           "str_rfind: not a String column">>)),
      METH_VARARGS | METH_KEYWORDS,
-     "str_rfind(needle) -> Int64 byte index of the last occurrence, or -1."},
+     "str_rfind(needle) -> Int64 character index of the last occurrence, or "
+     "-1."},
     {"str_remove_prefix",
      DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_one<
@@ -1025,24 +1037,18 @@ PyMethodDef Series_methods[] = {
          (core::kw_one<"str_repeat", "n", Series_str_repeat>)),
      METH_VARARGS | METH_KEYWORDS,
      "str_repeat(n) -> each row repeated n times."},
-    {"str_center",
-     DFTRACER_UTILS_PYCFUNCTION(
-         str_pad<&Series::str_center, "str_center: not a String column">),
+    {"str_center", DFTRACER_UTILS_PYCFUNCTION(str_pad<&Series::str_center>),
      METH_VARARGS | METH_KEYWORDS,
-     "str_center(width, fill=' ') -> each row centered in width bytes."},
+     "str_center(width, fill=' ') -> each row centered in width characters."},
     {"str_cat",
      DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_one<"str_cat", "other", Series_str_cat>)),
      METH_VARARGS | METH_KEYWORDS,
      "str_cat(other) -> row-wise concatenation with another String Series."},
-    {"str_findall",
-     DFTRACER_UTILS_PYCFUNCTION(
-         (core::kw_one<"str_findall", "pattern",
-                       str_checked_kernel<&Series::str_findall,
-                                          "str_findall: not a String column, "
-                                          "or the pattern does not compile">>)),
+    {"str_findall", DFTRACER_UTILS_PYCFUNCTION(Series_str_findall),
      METH_VARARGS | METH_KEYWORDS,
-     "str_findall(pattern) -> List<String> of every regex match per row."},
+     "str_findall(pattern, group=0) -> List<String> of the capture group (0 = "
+     "the whole match) of every regex match per row."},
     {"str_partition", DFTRACER_UTILS_PYCFUNCTION(Series_str_partition),
      METH_VARARGS | METH_KEYWORDS,
      "str_partition(sep, from_right=False) -> List<String> of (head, sep, "

@@ -8,7 +8,8 @@
 #include <dftracer/utils/dstd/string_arena.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/utf8.h>
-#include <dftracer/utils/json/path_index.h>
+#include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/json/path_walk.h>
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/json/value_access.h>
 #include <simdjson.h>
@@ -796,62 +797,26 @@ Value Value::operator[](dstd::StringView key) {
 }
 
 dstd::Optional<Value> Value::find_path(dstd::StringView path) {
-    if (*start_ == '[') {
-        const std::size_t dot = path.find('.');
-        std::size_t want = 0;
-        if (!detail::read_digit_key(path.substr(0, dot), want))
-            return dstd::nullopt;
-        dstd::Optional<Value> hit;
-        for_each_element_while([&](Value item) {
-            if (want-- > 0) return true;
-            hit = dot == dstd::StringView::npos
-                      ? dstd::Optional<Value>(std::move(item))
-                      : item.find_path(path.substr(dot + 1));
-            return false;
-        });
-        return hit;
-    }
-    if (*start_ != '{' || !fresh_for_read()) return dstd::nullopt;
-    simdjson::ondemand::object object;
-    if (!note(*owner_, Access::inner(*this).get_object().get(object)))
+    if ((*start_ != '{' && *start_ != '[') || !fresh_for_read())
         return dstd::nullopt;
-    state_ = SPENT;
-    // One pass for each key length the object holds, the shortest first. A
-    // pass that ends without a value has seen the next length, and the member
-    // of the whole path: a scalar reads as well after the parser passed it.
-    dstd::Optional<Value> flat;
-    constexpr std::size_t NONE = dstd::StringView::npos;
-    std::size_t size = std::min(path.find('.'), path.size());
-    while (size != NONE) {
-        std::size_t next = NONE;
-        for (auto field_result : object) {
-            simdjson::ondemand::field field;
-            if (!note(*owner_, std::move(field_result).get(field)))
-                return dstd::nullopt;
-            const auto name = detail::read_key(field, owner_->strings);
-            if (!name || name->size() < size || !path.starts_with(*name))
-                continue;
-            const bool whole = name->size() == path.size();
-            if (!whole && path[name->size()] != '.') continue;
-            if (name->size() > size) {
-                next = std::min(next, name->size());
-                if (whole && !flat)
-                    flat = Access::make(owner_, field.value(), false);
-                continue;
-            }
-            Value member = Access::make(owner_, field.value(), false);
-            if (whole) return member;
-            if (auto hit = member.find_path(path.substr(size + 1))) return hit;
-            if (!usable(*owner_)) return dstd::nullopt;
-        }
-        size = next;
-        if (size == path.size() && *flat->start_ != '{' && *flat->start_ != '[')
-            return flat;
-        bool has_members = false;
-        if (size != NONE && !note(*owner_, object.reset().get(has_members)))
-            return dstd::nullopt;
+    static thread_local dstd::Vector<detail::PathKey> keys;
+    static thread_local dstd::Vector<detail::PendingMember> pending;
+    keys.clear();
+    for (std::size_t begin = 0, i = 0; i <= path.size(); ++i) {
+        if (i < path.size() && path[i] != '.') continue;
+        keys.push_back({begin, i});
+        begin = i + 1;
     }
-    return dstd::nullopt;
+    auto name = [&](simdjson::ondemand::field& field) {
+        return detail::read_key(field, owner_->strings);
+    };
+    state_ = SPENT;
+    detail::OnDemandPathWalk walk(path, keys, name, pending);
+    OnDemand out;
+    const detail::WalkStep step = walk.descend(Access::inner(*this), 0, out);
+    if (step == detail::WalkStep::Error) owner_->broken = true;
+    if (step != detail::WalkStep::Found) return dstd::nullopt;
+    return Access::make(owner_, out, false);
 }
 
 bool Value::is_malformed() const { return owner_->broken; }

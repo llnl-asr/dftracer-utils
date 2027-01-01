@@ -400,6 +400,24 @@ TEST_CASE("a part with no values takes the zone of the others") {
     }
 }
 
+TEST_CASE("a part with no values takes the list type of the others") {
+    const std::int64_t items[] = {5, 4};
+    const Series lists = Series::list(dstd::Vector<std::int32_t>{0, 2},
+                                      Series::flat_i64(items, 2));
+    for (auto type : {TypeId::Int64, TypeId::Bool, TypeId::String}) {
+        const Series none = Series::nulls(type, 2);
+        for (const bool is_first : {false, true}) {
+            const Series out = dftu_utils_test::ok(
+                is_first ? joined(none, lists) : joined(lists, none));
+            CHECK(out.data_type() == lists.data_type());
+            CHECK(out.null_count() == 2);
+            CHECK(out.is_null(is_first ? 0 : 1));
+            CHECK(out.child(0).length() == 2);
+        }
+    }
+    CHECK_FALSE(joined(lists, Series::flat_i64(items, 1)));
+}
+
 TEST_CASE("nulls builds wide strings and binary without a width") {
     for (auto t : {TypeId::LargeString, TypeId::LargeBinary}) {
         const Series s = Series::nulls(t, 3);

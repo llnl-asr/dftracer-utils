@@ -18,7 +18,9 @@
 #include <dftracer/utils/dstd/tuple.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/runtime.h>
+#include <dftracer/utils/trace/index/gzip/gzip_indexer.h>
 #include <dftracer/utils/trace/views/fold.h>
+#include <dftracer/utils/trace/views/native_row_fold.h>
 #include <dftracer/utils/trace/views/view_plan_ops.h>
 #include <dftracer/utils/trace/views/view_scan.h>
 #include <dftracer/utils/trace/views/view_source.h>
@@ -271,6 +273,53 @@ TEST_SUITE("trace scan - streaming row query") {
     }
 
 #if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("a join starts both trace readers on its first pull") {
+        TestEnvironment left_env(200), right_env(200);
+        auto input = [](TestEnvironment& env) {
+            const auto file = create_mixed_trace(env, 1, 0);
+            const auto plan = views::detail::scan::from_file(
+                file, determine_index_path(file));
+            REQUIRE(run(views::detail::scan::collect_frame(plan)).num_rows() ==
+                    1);
+            return views::detail::scan::collect(plan).select({"pid"});
+        };
+        const auto joined = input(left_env).join(input(right_env), {"pid"},
+                                                 dataframe::JoinHow::Inner);
+        static std::atomic<int> started;
+        static std::atomic<bool> overlapped;
+        started = 0;
+        overlapped = false;
+        views::detail::g_scan_unit_probe = [](const views::detail::ScanUnit&,
+                                              bool sealed) {
+            if (sealed || ++started != 1) return;
+            coro::BlockingRegion wait;
+            for (int i = 0; i < 2000 && started < 2; ++i) ::usleep(1000);
+            overlapped = started >= 2;
+        };
+        const auto reset =
+            dstd::defer([] { views::detail::g_scan_unit_probe = nullptr; });
+        CHECK(run(joined.collect()).num_rows() == 1);
+        CHECK(overlapped.load());
+    }
+
+    TEST_CASE("a running scan reports a file removed after the index check") {
+        TestEnvironment env(200);
+        const auto file = create_mixed_trace(env, 1, 0);
+        ViewSource source(
+            views::detail::scan::from_file(file, determine_index_path(file)));
+        dataframe::ScanRequest req;
+        req.projection = {"ts"};
+        trace::index::gzip::g_archive_checked_probe = [](dstd::PathView path) {
+            dstd::fs::remove(path).discard();
+        };
+        const auto reset = dstd::defer(
+            [] { trace::index::gzip::g_archive_checked_probe = nullptr; });
+        auto scan = ok(source.scan(req));
+        const auto result =
+            default_runtime().submit(scan.cursor->next(1)).get();
+        expect_refused(result, file.str(), common::ErrorCode::Io);
+    }
+
     TEST_CASE("a stop during a same-trace join releases both scans") {
         TestEnvironment env(200);
         const auto rows =
@@ -994,6 +1043,84 @@ TEST_SUITE("trace scan - streaming row query") {
         for (std::int64_t i = 0; i < proj.num_rows(); ++i) {
             const dstd::String cat = bstr(proj, i, "cat");
             CHECK((cat == "POSIX" || cat == "STDIO"));
+        }
+    }
+
+    TEST_CASE("JSON winners give nulls and booleans their own values") {
+        auto typed = [](dstd::Span<const dstd::StringView> values) {
+            return views::detail::typed_winners(
+                dataframe::Series::strings(values).as_json());
+        };
+        const dstd::StringView missing[] = {"null", "null"};
+        auto none = typed(missing);
+        CHECK_FALSE(none.is_json());
+        CHECK(none.type() == dataframe::TypeId::String);
+        CHECK(none.null_count() == 2);
+        const dstd::StringView bools[] = {"true", "false", "null"};
+        auto flags = typed(bools);
+        CHECK(flags.type() == dataframe::TypeId::Bool);
+        CHECK(flags.null_count() == 1);
+        const dstd::StringView mixed[] = {"true", "1", "\"a\""};
+        CHECK(typed(mixed).is_json());
+    }
+
+    TEST_CASE("a stopped opening pool cancels the first and later pulls") {
+        ViewSource source(shared_plan());
+        dataframe::ScanRequest req;
+        req.projection = {"pid"};
+        Runtime owner(1);
+        auto open =
+            [&]() -> coro::CoroTask<dstd::Result<dataframe::ScanResult>> {
+            co_return source.scan(req);
+        };
+        auto scan = ok(owner.block_on(open()));
+        owner.shutdown();
+        for (int i = 0; i < 2; ++i) {
+            const auto next =
+                default_runtime().submit(scan.cursor->next(1)).get();
+            expect_condition(next, dstd::Condition::Cancelled);
+        }
+    }
+
+    TEST_CASE("take zero releases the scan and its side before returning") {
+        const auto& s = shared_trace();
+        const auto counter = dstd::make_shared<ScanCounter>();
+        const auto view = View::from_file(s.gz, s.idx).count_scans(counter);
+        const auto plan = view.duql(
+            "let q = group k = ts { v = max(dur) }; "
+            "take 0 | derive c = dur -> q(k).v");
+        const auto holders = counter.use_count();
+        CHECK(run(plan.collect()).num_rows() == 0);
+        CHECK(counter.use_count() == holders);
+        default_runtime().wait_all();
+        CHECK(counter->events_scanned.load() == 0);
+    }
+
+    TEST_CASE("the first pull sees a change since the scan opened") {
+        TestEnvironment env(200);
+        const auto file = create_mixed_trace(env, 1, 0);
+        const auto index = determine_index_path(file);
+        const auto plan = views::detail::scan::from_file(file, index);
+        REQUIRE(run(views::detail::scan::collect_frame(plan)).num_rows() == 1);
+        ViewSource source(plan);
+        dataframe::ScanRequest req;
+        req.projection = {"ts"};
+        auto scan = ok(source.scan(req));
+        SUBCASE("deleted") {
+            REQUIRE(ok(dstd::fs::remove(file)));
+            const auto result =
+                default_runtime().submit(scan.cursor->next(1)).get();
+            expect_refused(result, file.str(), common::ErrorCode::NotFound);
+        }
+        SUBCASE("replaced") {
+            REQUIRE(create_mixed_trace(env, 2, 1) == file);
+            auto first = run(scan.cursor->next(1));
+            REQUIRE(first);
+            CHECK(first->rows == 1);
+            auto rest = run(scan.cursor->next(0));
+            REQUIRE(rest);
+            CHECK(rest->rows == 2);
+            CHECK_FALSE(run(scan.cursor->next(0)));
         }
     }
 

@@ -177,7 +177,7 @@ TEST_CASE(
     auto side = dstd::make_shared<dataframe::DataFrame>();
     const double run[] = {std::numeric_limits<double>::quiet_NaN(), 1.5};
     const std::int64_t ts[] = {10, 20};
-    side->names = dstd::make_shared_strings({"run", "__correlated_range"});
+    side->names = dstd::make_shared_strings({"run", "[duql]range"});
     side->columns.push_back(dataframe::Series::flat_f64(run, 2));
     side->columns.push_back(dataframe::Series::flat_i64(ts, 2));
     const Query in =
@@ -305,7 +305,7 @@ TEST_CASE("a range sub-query reads the rows between the enclosing bounds") {
     const std::uint8_t dur_valid[] = {0b110111};
     const std::uint8_t ts_valid[] = {0b101111};
     side->names = dstd::make_shared_strings(
-        {"__correlated_value", "__ck0", "__correlated_range"});
+        {"[duql]value", "[duql]key_0", "[duql]range"});
     side->columns.push_back(dataframe::Series::flat_i64(dur, 6, dur_valid));
     side->columns.push_back(dataframe::Series::flat_i64(pid, 6));
     side->columns.push_back(dataframe::Series::flat_i64(ts, 6, ts_valid));
@@ -414,11 +414,12 @@ TEST_CASE("a range sub-query reads the rows between the enclosing bounds") {
     const auto [op, ol] = lookup_of(
         "derive v = (from data | where pid == ^.pid and ts between ^.lo and "
         "^.hi | agg { v = sum(dur) })");
-    const auto overflow =
-        dftracer::utils::dataframe::query::lookup_column(*ol, keys, 7);
-    REQUIRE(!overflow.has_value());
-    CHECK(dstd::String(overflow.error().message()).find("overflows int64") !=
-          dstd::String::npos);
+    // A sum past int64 is a null, as in a group, and the others keep theirs.
+    const dataframe::Series past = dftu_utils_test::ok(
+        dftracer::utils::dataframe::query::lookup_column(*ol, keys, 7));
+    CHECK(past.type() == dataframe::TypeId::Int64);
+    CHECK(ints(past)[0] == "null");
+    CHECK(past.null_count() < 7);
     side->columns[0] = dataframe::Series::flat_i64(dur, 6, dur_valid);
 
     const std::int64_t one_lo[] = {10, 0};

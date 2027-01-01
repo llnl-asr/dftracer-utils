@@ -178,6 +178,8 @@ dstd::Vector<Call> calls() {
           "dftu.series.str_remove_suffix", "dftu.series.str_slice_stop",
           "dftu.series.str_zfill"})
         add(op, int_scalar(1), "a");
+    add("dftu.series.str_count_matches", int_scalar(1), "a.");
+    add("dftu.series.str_count_matches", int_scalar(1), "(");
     add("dftu.series.str_extract", int_scalar(1), "(a)");
     add("dftu.series.str_extract", int_scalar(0), "a");
     add("dftu.series.str_extract", int_scalar(2), "(a)");

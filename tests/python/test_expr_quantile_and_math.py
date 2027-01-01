@@ -176,7 +176,7 @@ def test_expr_pow_floordiv_mod():
 
 
 @pytest.mark.parametrize("dtype", ["int8", "int64", "uint64"])
-def test_expr_floordiv_and_mod_by_zero_match_the_series_and_pandas(dtype):
+def test_expr_floordiv_and_mod_match_the_series_and_pandas_and_are_null_by_zero(dtype):
     pd = pytest.importorskip("pandas")
     x = np.array([7, 9, 0, 5], dtype=dtype)
     y = np.array([0, 2, 0, 3], dtype=dtype)
@@ -186,19 +186,156 @@ def test_expr_floordiv_and_mod_by_zero_match_the_series_and_pandas(dtype):
     five = np.array(5, dtype=dtype)
     with np.errstate(all="ignore"):
         cases = [
-            (col("a") // col("b"), df["a"] // df["b"], pa // pb),
-            (col("a") % col("b"), df["a"] % df["b"], pa % pb),
-            (col("a").floordiv(col("b")), df["a"] // df["b"], pa // pb),
-            (col("a").mod(col("b")), df["a"] % df["b"], pa % pb),
-            (col("a") // 0, df["a"] // 0, pa // 0),
-            (col("a") % 0, df["a"] % 0, pa % 0),
+            (col("a") // col("b"), df["a"] // df["b"], (pa // pb).mask(pb == 0)),
+            (col("a") % col("b"), df["a"] % df["b"], (pa % pb).mask(pb == 0)),
+            (col("a").floordiv(col("b")), df["a"] // df["b"], (pa // pb).mask(pb == 0)),
+            (col("a").mod(col("b")), df["a"] % df["b"], (pa % pb).mask(pb == 0)),
+            (col("a") // 0, df["a"] // 0, pa.mask(pa.notna())),
+            (col("a") % 0, df["a"] % 0, pa.mask(pa.notna())),
             # pandas makes a constant over a nullable column Float64; the
             # Series form keeps numpy's integers there.
-            (5 // col("b"), 5 // df["b"], five // y),
-            (5 % col("b"), 5 % df["b"], five % y),
+            (5 // col("b"), 5 // df["b"], pd.Series(five // y, dtype=nullable).mask(pb == 0)),
+            (5 % col("b"), 5 % df["b"], pd.Series(five % y, dtype=nullable).mask(pb == 0)),
         ]
     for expr, series, want in cases:
-        assert expr.apply(df).to_list() == series.to_list() == want.tolist()
+        got = expr.apply(df)
+        assert got.to_list() == series.to_list() == [None if v is pd.NA else v for v in want]
+        assert got.dtype.name.lower() == series.dtype.name.lower() == dtype
+
+
+@pytest.mark.parametrize("dtype", ["int8", "int64", "uint64"])
+def test_whole_numbers_by_zero_give_null_in_each_form(dtype):
+    x = np.array([7, 9, 0, 5], dtype=dtype)
+    y = np.array([0, 2, 0, 3], dtype=dtype)
+    df = DataFrame({"a": Series(x), "b": Series(y)})
+    a, b = df["a"], df["b"]
+    floor, rest = [None, 4, None, 1], [None, 1, None, 2]
+    cases = [
+        (col("a") // col("b"), a // b, floor),
+        (col("a") % col("b"), a % b, rest),
+        (col("a").floordiv(col("b")), a.floordiv(b), floor),
+        (col("a").mod(col("b")), a.mod(b), rest),
+        (col("a") // 0, a // 0, [None] * 4),
+        (col("a") % 0, a % 0, [None] * 4),
+        (5 // col("b"), 5 // b, [None, 2, None, 1]),
+        (5 % col("b"), 5 % b, [None, 1, None, 2]),
+    ]
+    for expr, series, want in cases:
+        assert expr.apply(df).to_list() == series.to_list() == want
+        assert series.dtype == expr.apply(df).dtype
+        assert series.dtype.is_integer
+
+
+def test_whole_numbers_by_zero_give_null_in_the_other_series_and_frame_forms():
+    a, b = Series([7, 9, None, 5]), Series([0, 2, 0, 3])
+    floor, rest = [None, 4, None, 1], [None, 1, None, 2]
+    assert [s.to_list() for s in a.divmod(b)] == [floor, rest]
+    assert [s.to_list() for s in b.rdivmod(9)] == [[None, 4, None, 3], [None, 1, None, 0]]
+    whole, left = a.copy(), a.copy()
+    whole //= b
+    left %= b
+    assert (whole.to_list(), left.to_list()) == (floor, rest)
+    frame = DataFrame({"a": a, "b": b})
+    assert (frame // 0).to_dict() == {"a": [None] * 4, "b": [None] * 4}
+    assert (frame % frame).to_dict() == {"a": [0, 0, None, 0], "b": [None, 0, None, 0]}
+    frame //= 0
+    assert frame.to_dict() == {"a": [None] * 4, "b": [None] * 4}
+
+
+def test_whole_numbers_by_zero_give_null_on_each_route():
+    n = 5000
+    df = DataFrame(
+        {
+            "k": [i % 3 for i in range(n)],
+            "a": [i - 2500 for i in range(n)],
+            "b": [i % 4 for i in range(n)],
+        }
+    )
+    rows = [(i % 3, i - 2500, i % 4) for i in range(n)]
+    for expr, op in ((col("a") // col("b"), "//"), (col("a") % col("b"), "%")):
+        want = [None if b == 0 else (a // b if op == "//" else a % b) for _, a, b in rows]
+        plan = df.lazy().with_column("x", expr)
+        assert df.with_columns(x=expr)["x"].to_list() == want
+        assert plan.collect()["x"].to_list() == want
+        assert plan.memory_budget(65536).collect(64)["x"].to_list() == want
+        kept = [a for (_, a, _), w in zip(rows, want) if w is None]
+        assert df.filter(expr.is_null())["a"].to_list() == kept
+        assert df.lazy().filter(expr.is_null()).collect()["a"].to_list() == kept
+        sums = {
+            k: sum(w for (g, _, _), w in zip(rows, want) if g == k and w is not None)
+            for k in range(3)
+        }
+        counts = {
+            k: sum(g == k and w is not None for (g, _, _), w in zip(rows, want)) for k in range(3)
+        }
+        aggs = [expr.sum().alias("s"), expr.count().alias("n")]
+        for out in (df.group_by("k").agg(*aggs), df.lazy().group_by("k").agg(*aggs).collect()):
+            assert dict(zip(out["k"], out["s"])) == sums
+            assert dict(zip(out["k"], out["n"])) == counts
+        over = [sums[k] for k, _, _ in rows]
+        assert df.with_columns(x=expr.sum().over("k"))["x"].to_list() == over
+        assert df.query(duql=f"a {op} b IS NULL")["a"].to_list() == kept
+
+
+@pytest.mark.parametrize("dtype", ["int64", "uint64", "Int64", None])
+def test_whole_numbers_by_zero_give_null_in_eval_text(dtype):
+    x, y = [7, 9, 0, 5], [0, 2, 0, 3]
+    if dtype is None:
+        df = DataFrame({"x": x, "y": y})
+    else:
+        pd = pytest.importorskip("pandas")
+        df = DataFrame.from_pandas(pd.DataFrame({"x": x, "y": y}, dtype=dtype))
+    for text, want in {
+        "x // y": [None, 4, None, 1],
+        "x % y": [None, 1, None, 2],
+        "7 // y": [None, 3, None, 2],
+        "7 % y": [None, 1, None, 1],
+        "x // 0": [None] * 4,
+        "x % 0": [None] * 4,
+        "x // y.min()": [None] * 4,
+        "x + x.sum() // 0": [None] * 4,
+        "x + x.sum() % y.min()": [None] * 4,
+        "(x // y).fillna(0)": [0, 4, 0, 1],
+        "(x // y) % 3": [None, 1, None, 1],
+        "(7 // y) // 0": [None] * 4,
+        "(7 // y) // (y - y)": [None] * 4,
+        "(x % y) // y": [None, 0, None, 0],
+    }.items():
+        for got in (df.eval(text), df.eval(f"z = {text}")["z"]):
+            assert got.to_list() == want, text
+            assert got.dtype == df["x"].dtype, text
+    assert df.eval("x.sum() // 0") is None
+    assert df.eval("x.sum() % y.min()") is None
+    assert df.query("x // y > 0")["x"].to_list() == [9, 5]
+
+
+def test_a_float_floor_division_by_zero_stays_infinite_in_eval_text():
+    df = DataFrame({"f": [7.0, -7.0, 1.0], "y": [0, 0, 2]})
+    inf = float("inf")
+    assert df.eval("f // y").to_list() == [inf, -inf, 0.0]
+    assert df.eval("7.0 // y").to_list() == [inf, inf, 3.0]
+    assert df.eval("(y // y) // 1.0").to_list() == [None, None, 1.0]
+
+
+def test_the_least_int64_by_minus_one_wraps_as_other_integer_arithmetic():
+    least = -(2**63)
+    df = DataFrame({"a": Series([least, 7]), "b": Series([-1, -1])})
+    for floor, rest in (
+        (df["a"] // df["b"], df["a"] % df["b"]),
+        (df["a"] // -1, df["a"] % -1),
+        ((col("a") // col("b")).apply(df), (col("a") % col("b")).apply(df)),
+    ):
+        assert floor.to_list() == [least, -7]
+        assert rest.to_list() == [0, 0]
+
+
+def test_floats_by_zero_keep_their_answers():
+    df = DataFrame({"a": Series([7.0, -7.0, 0.0]), "b": Series([0.0, 0.0, 0.0])})
+    for floor in (df["a"] // df["b"], (col("a") // col("b")).apply(df), df["a"] // 0):
+        got = floor.to_list()
+        assert got[:2] == [float("inf"), float("-inf")] and math.isnan(got[2])
+    for rest in (df["a"] % df["b"], (col("a") % col("b")).apply(df)):
+        assert rest.to_list() == [None, None, None]
 
 
 def test_expr_str_find_is_null_on_a_miss_and_series_keeps_minus_one():

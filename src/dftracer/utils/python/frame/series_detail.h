@@ -239,34 +239,52 @@ PyObject* str_pair_kernel(PyObject* self, PyObject* args) {
     });
 }
 
-// A kernel of a width and a one-character fill, which refuses a column with
-// `Refusal` unless that is empty.
-template <Series (Series::*Method)(std::int64_t, char) const,
+// Raises a ValueError with the reason and the offset when @p pattern does not
+// compile for a column of the type of @p a; false, with no error, when it does.
+bool raise_pattern_failure(const Series& a, dstd::StringView pattern);
+
+// The result of a regex kernel over @p a as a Series object. A kernel that
+// refused gives the ValueError of raise_pattern_failure, else @p message.
+PyObject* regex_result(Series&& out, const Series& a, dstd::StringView pattern,
+                       const char* message);
+
+// A regex kernel of one pattern.
+template <Series (Series::*Method)(dstd::StringView) const,
           core::detail::FormatString Refusal>
+PyObject* regex_kernel(PyObject* self, PyObject* arg) {
+    return with_held(self, [&](Series& a) -> PyObject* {
+        dstd::StringView pattern;
+        if (!as_str_view(arg, &pattern)) return nullptr;
+        return regex_result(kernel(a, [&] { return (a.*Method)(pattern); }), a,
+                            pattern, Refusal.text);
+    });
+}
+
+// A kernel of a width and a fill of one character.
+template <Series (Series::*Method)(std::int64_t, dstd::StringView) const>
 PyObject* str_pad(PyObject* self, PyObject* args, PyObject* kwds) {
     return with_held(self, [&](Series& a) -> PyObject* {
         long long width = 0;
         PyObject* fill = nullptr;
         if (!parse_kw<"L|O">(args, kwds, {"width", "fill"}, &width, &fill))
             return nullptr;
-        char f = ' ';
+        dstd::StringView text = " ";
         if (fill) {
-            dstd::StringView text;
             if (!as_str_view(fill, &text)) return nullptr;
-            if (text.empty()) {
-                PyErr_SetString(PyExc_ValueError,
-                                "fill must be a non-empty string");
+            if (PyUnicode_GetLength(fill) != 1) {
+                PyErr_SetString(PyExc_TypeError,
+                                "the fill must be one character");
                 return nullptr;
             }
-            f = text[0];
         }
-        Series out = kernel(a, [&] {
-            return (a.*Method)(static_cast<std::int64_t>(width), f);
-        });
-        if constexpr (Refusal.text[0] == '\0')
-            return make_series(std::move(out));
-        else
-            return series_or_error(std::move(out), Refusal.text);
+        return series_or_error(
+            kernel(a,
+                   [&] {
+                       return (a.*Method)(static_cast<std::int64_t>(width),
+                                          text);
+                   }),
+            "cannot pad: not a String column, a fill of more than one byte "
+            "for a Binary column, or a result over 2 GiB");
     });
 }
 
@@ -278,6 +296,10 @@ Series named_like(Series out, const Series& a, const Series& b);
 
 // Defined in series/reduce.cpp.
 PyObject* scalar_to_py(dftu_scalar v);
+
+// Whether `a` and `b` count two kinds of time, with the ValueError that an
+// expression raises for them set.
+bool refuses_two_kinds_of_time(TypeId a, TypeId b);
 
 // No-argument reducers that call a Series member and wrap the result. Method is
 // the member (returning dftu_scalar / double / int64), bound as a template
@@ -414,6 +436,7 @@ PyObject* Series_str_split(PyObject* self, PyObject* args, PyObject* kwds);
 PyObject* Series_str_slice_stop(PyObject* self, PyObject* args);
 PyObject* Series_str_zfill(PyObject* self, PyObject* arg);
 PyObject* Series_str_extract(PyObject* self, PyObject* args);
+PyObject* Series_str_findall(PyObject* self, PyObject* args, PyObject* kwds);
 PyObject* Series_str_regex_replace(PyObject* self, PyObject* args);
 PyObject* Series_list_get(PyObject* self, PyObject* arg);
 PyObject* Series_str_case(PyObject* self, PyObject* arg);

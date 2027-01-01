@@ -53,8 +53,10 @@ using Strings = dstd::Vector<dstd::String>;
 coro::CoroTask<void> leaf() { co_await coro::yield(); }
 coro::CoroTask<void> late() { co_await coro::yield(); }
 coro::CoroTask<int> ready() { co_return 1; }
+// The time can pass before the sleep suspends. The yield always waits.
 coro::CoroTask<void> asleep() {
     co_await coro::sleep(std::chrono::milliseconds(1));
+    co_await coro::yield();
 }
 
 // Spawns `late` after the task it awaited is done.

@@ -530,9 +530,13 @@ class SeriesPandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin):
         """``(codes, uniques)``: ``uniques`` is :meth:`unique` (the distinct
         values, sorted, nulls dropped) and ``codes`` each value's position in
         it, -1 for a null (pandas numbers uniques by first occurrence)."""
-        s = self._s()
+        s = drop_levels(self._s())
         uniques = s.drop_nulls().unique()
-        codes = cast("Series", uniques.search_sorted(s.fill_null(0) if s.null_count else s))
+        if not (s.dtype.is_numeric or s.dtype.is_float):
+            rows = positions(len(uniques)).cast("int64")
+            lookup = with_levels(rows, [default_name(0)], [uniques])
+            return drop_levels(lookup.reindex(s, fill_value=-1)), uniques
+        codes = cast("Series", uniques.search_sorted(s))
         if s.null_count:
             codes = codes.mask(s.is_null(), -1)
         return codes, uniques
@@ -940,7 +944,7 @@ class SeriesPandasMixin(LabelAlignMixin, LevelsMixin, TimeIndexMixin):
         s = self._s()
         # pandas gives NaN below two complete pairs; the engine's readout 0.
         pairs = s.is_not_null().logical(0, other.is_not_null())
-        if int(pairs.astype("int64").sum()) < 2:
+        if pairs.sum() < 2:
             return float("nan")
         frame = DataFrame.from_dict({"x": s, "y": other})
         if agg == "corr":

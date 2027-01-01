@@ -109,6 +109,19 @@ class TestInlineInPlugin:
         ref = collections.Counter((i // 100) * 100 for i in range(n))
         assert got == dict(ref)
 
+    def test_an_op_in_a_part_that_never_runs_compiles(self):
+        @jit.plugin
+        class DeadOp:
+            counts = jit.map(key=jit.i64, value=jit.count())
+
+            @jit.each_event
+            def step(self, e):
+                if 0:
+                    self.counts[(bucket100(e.dur),)] += 1
+                self.counts[(e.dur,)] += 1
+
+        assert "dftu_jitop_bucket100(" in DeadOp._jit_plugin.source
+
 
 @jit.op
 def triple(x: jit.i64) -> jit.i64:

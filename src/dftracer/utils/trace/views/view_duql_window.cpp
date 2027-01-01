@@ -3,6 +3,7 @@
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
+#include <dftracer/utils/dataframe/query/group_fold.h>
 #include <dftracer/utils/dataframe/query/overlap.h>
 #include <dftracer/utils/dataframe/query/vectorize.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -41,7 +42,7 @@ Status Applier::stage(const duql::PipelineSample& s) {
         return {};
     }
     const dstd::Vector<dstd::String> before = names();
-    const dstd::String row = "__duql_row";
+    const dstd::String row = "[duql]row";
     v_ = v_.with_lazy(v_.lazy().with_row_index(std_str(row)));
     cols_.insert(cols_.begin(),
                  {row, dataframe::scalar(dataframe::TypeId::Int64), false});
@@ -67,7 +68,8 @@ double Applier::us_per_time_unit() const {
 }
 
 Status Applier::stage(const duql::PipelineTimeRange& t) {
-    if (scan_ && !t.overlap && std::isfinite(t.low) && std::isfinite(t.high)) {
+    if (scan_ && !t.overlap && std::isfinite(t.low) && std::isfinite(t.high) &&
+        !detail::scan_plan_of(v_)->time_range) {
         v_ = v_.time_range(t.low * us_per_time_unit(),
                            t.high * us_per_time_unit());
         lines.push_back(dstd::fmt<"scan time_range {} .. {} (pushed)">(
@@ -244,6 +246,7 @@ dstd::Result<dataframe::DataType> Applier::sum_type(dstd::StringView in,
     const dataframe::TypeId t = type_of(in).id;
     if (t != dataframe::TypeId::Unknown && !is_number(t))
         return refuse<"'{}' in a window needs numbers">(text);
+    if (t == dataframe::TypeId::Unknown) return dataframe::scalar(t);
     return dataframe::scalar(is_integer(t) ? dataframe::TypeId::Int64
                                            : dataframe::TypeId::Float64);
 }
@@ -288,7 +291,7 @@ dstd::Result<dstd::String> Applier::call_input(bool count_if, duql::TermRef arg,
                                                bool skip_nested) {
     dstd::String in;
     if (count_if) {
-        in = dstd::fmt<"__duql_in_{}">(i);
+        in = dstd::fmt<"[duql]in_{}">(i);
         auto condition = compile(arg, dstd::String(text), true);
         if (!condition) return condition.error();
         if (auto done = with_column(
@@ -301,13 +304,13 @@ dstd::Result<dstd::String> Applier::call_input(bool count_if, duql::TermRef arg,
             return done.error();
     } else if (arg) {
         auto column =
-            source({"", arg, dstd::String(text)}, dstd::fmt<"__duql_in_{}">(i));
+            source({"", arg, dstd::String(text)}, dstd::fmt<"[duql]in_{}">(i));
         if (!column) return column.error();
         in = std::move(*column);
         const dataframe::TypeId t = type_of(in).id;
         if (skip_nested &&
             (t == dataframe::TypeId::List || t == dataframe::TypeId::Struct)) {
-            in = dstd::fmt<"__duql_skip_{}">(i);
+            in = dstd::fmt<"[duql]skip_{}">(i);
             if (auto done = with_column(
                     in, dataframe::expr_lit_null(dataframe::TypeId::Int64),
                     text);
@@ -316,7 +319,7 @@ dstd::Result<dstd::String> Applier::call_input(bool count_if, duql::TermRef arg,
         } else if (skip_nested && t == dataframe::TypeId::Unknown &&
                    std::find(scalar_reads_.begin(), scalar_reads_.end(), in) ==
                        scalar_reads_.end()) {
-            dstd::String skipped = dstd::fmt<"__duql_skip_{}">(i);
+            dstd::String skipped = dstd::fmt<"[duql]skip_{}">(i);
             skip_nested_rows(in, skipped, text);
             in = std::move(skipped);
         }
@@ -352,22 +355,32 @@ Status Applier::window_arg(WindowPasses& p, const duql::PipelineWinCall& c,
     WinSpec s{c.fn == duql::WinFn::Argmax ? DFTU_WINDOW_FRAME_ARG_MAX
                                           : DFTU_WINDOW_FRAME_ARG_MIN,
               dstd::String(in), dstd::String(c.column), type_of(in)};
-    auto by = source({"", c.by, c.text}, dstd::fmt<"__duql_by_{}">(i));
+    auto by = source({"", c.by, c.text}, dstd::fmt<"[duql]by_{}">(i));
     if (!by) return by.error();
     s.by = std::move(*by);
-    // A list or object compares as no value, as in a group.
+    // The window compares columns of one type, so numbers that lost digits and
+    // values of mixed kinds compare by a column in the order of a group.
     const dataframe::TypeId t = type_of(s.by).id;
-    if (t == dataframe::TypeId::List || t == dataframe::TypeId::Struct) {
-        s.by = dstd::fmt<"__duql_skip_by_{}">(i);
-        if (auto done = with_column(
-                s.by, dataframe::expr_lit_null(dataframe::TypeId::Int64),
-                c.text);
-            !done)
-            return done.error();
-    } else if (t == dataframe::TypeId::Unknown) {
-        dstd::String skipped = dstd::fmt<"__duql_skip_by_{}">(i);
-        skip_nested_rows(s.by, skipped, c.text);
-        s.by = std::move(skipped);
+    if (const auto lost = lost_column(s.by);
+        lost || t == dataframe::TypeId::Unknown ||
+        t == dataframe::TypeId::String || t == dataframe::TypeId::List ||
+        t == dataframe::TypeId::Struct) {
+        dstd::Vector<dataframe::query::VectorColumn> next = cols_;
+        dstd::String out = dstd::fmt<"[duql]order_{}">(i);
+        next.push_back(
+            {out, dataframe::scalar(dataframe::TypeId::Binary), false});
+        map_rows(
+            [at = *index(s.by), lost = lost ? index(*lost) : dstd::nullopt,
+             out](
+                dataframe::DataFrame f) -> dstd::Result<dataframe::DataFrame> {
+                f.columns.push_back(dataframe::query::order_column(
+                    f.columns[at], lost ? &f.columns[*lost] : nullptr));
+                f.names.emplace_back(out);
+                return f;
+            },
+            std::move(next),
+            dstd::fmt<"per batch {} = order of {}">(out, s.by));
+        s.by = std::move(out);
     }
     return window_framed(p, std::move(s), c);
 }
@@ -427,7 +440,7 @@ Status Applier::window_call(WindowPasses& p, const duql::PipelineWinCall& c,
                             reads_values(c.fn));
     if (!input) return input.error();
     const dstd::String in = std::move(*input);
-    const dstd::String tmp = dstd::fmt<"__duql_fill_{}">(i);
+    const dstd::String tmp = dstd::fmt<"[duql]fill_{}">(i);
     const dstd::String text(c.text);
     switch (c.fn) {
         case duql::WinFn::RowNumber:
@@ -444,7 +457,7 @@ Status Applier::window_call(WindowPasses& p, const duql::PipelineWinCall& c,
                 {c.fn == duql::WinFn::Lag ? DFTU_WINDOW_LAG : DFTU_WINDOW_LEAD,
                  in, dstd::String(c.column), type_of(in), c.offset});
             if (c.fallback) {
-                const dstd::String edge = dstd::fmt<"__duql_edge_{}">(i);
+                const dstd::String edge = dstd::fmt<"[duql]edge_{}">(i);
                 p.forward.push_back(
                     {p.forward.back().func, p.pos, edge, i64, c.offset});
                 p.edges.emplace_back(edge, &c);
@@ -605,14 +618,14 @@ Status Applier::window_peers(WindowPasses& p, bool peers) {
     const dataframe::DataType i64 = dataframe::scalar(dataframe::TypeId::Int64);
     if (peers) {
         dataframe::Expr peer =
-            dataframe::expr_cmp(dataframe::CmpOp::Eq, col("__duql_rn"),
+            dataframe::expr_cmp(dataframe::CmpOp::Eq, col("[duql]rn"),
                                 dataframe::detail::expr_scalar_i(1));
         for (std::size_t k = 0; k < p.sort_keys.size(); ++k)
             peer = dataframe::expr_logical(
                 dataframe::LogicalOp::Or, peer,
-                differs(p.sort_keys[k], dstd::fmt<"__duql_prev_{}">(k)));
+                differs(p.sort_keys[k], dstd::fmt<"[duql]prev_{}">(k)));
         if (auto done =
-                with_column("__duql_peer",
+                with_column("[duql]peer",
                             dataframe::expr_select(
                                 peer, dataframe::expr_lit(std::int64_t{1}),
                                 dataframe::expr_lit(std::int64_t{0})),
@@ -620,9 +633,9 @@ Status Applier::window_peers(WindowPasses& p, bool peers) {
             !done)
             return done;
         if (auto done = with_column(
-                "__duql_start",
+                "[duql]start",
                 dataframe::expr_select(
-                    peer, col("__duql_rn"),
+                    peer, col("[duql]rn"),
                     dataframe::expr_lit_null(dataframe::TypeId::Int64)),
                 "peer start row");
             !done)
@@ -630,13 +643,13 @@ Status Applier::window_peers(WindowPasses& p, bool peers) {
         for (const auto* c : p.ranks)
             p.last.push_back(c->fn == duql::WinFn::Rank
                                  ? WinSpec{DFTU_WINDOW_FILL_FORWARD,
-                                           "__duql_start",
+                                           "[duql]start",
                                            dstd::String(c->column), i64}
-                                 : WinSpec{DFTU_WINDOW_FRAME_SUM, "__duql_peer",
+                                 : WinSpec{DFTU_WINDOW_FRAME_SUM, "[duql]peer",
                                            dstd::String(c->column), i64, 0, 0});
         if (!p.dist.empty())
             p.last.push_back(
-                {DFTU_WINDOW_FRAME_SUM, "__duql_peer", "__duql_dr", i64, 0, 0});
+                {DFTU_WINDOW_FRAME_SUM, "[duql]peer", "[duql]dr", i64, 0, 0});
     } else {
         for (const auto* c : p.ranks)
             if (auto done = with_column(dstd::String(c->column),
@@ -645,8 +658,7 @@ Status Applier::window_peers(WindowPasses& p, bool peers) {
                 !done)
                 return done;
         if (!p.dist.empty())
-            return with_column("__duql_dr",
-                               dataframe::expr_lit(std::int64_t{1}),
+            return with_column("[duql]dr", dataframe::expr_lit(std::int64_t{1}),
                                "peer group");
     }
     return {};
@@ -655,7 +667,7 @@ Status Applier::window_peers(WindowPasses& p, bool peers) {
 Status Applier::stage(const duql::PipelineWindow& w) {
     leave_scan("window");
     const dstd::Vector<dstd::String> before = names();
-    const dstd::String pos = "__duql_pos";
+    const dstd::String pos = "[duql]pos";
     row_index(pos);
     WindowPasses p;
     p.pos = pos;
@@ -672,7 +684,7 @@ Status Applier::stage(const duql::PipelineWindow& w) {
         p.sort_keys = c.keys;
         lines.push_back(dstd::fmt<"sort_by_multi {}">(joined(c.by)));
         v_ = v_.sort_by_multi(std_strs(c.by), std::move(c.desc));
-        ord = "__duql_ord";
+        ord = "[duql]ord";
         row_index(ord);
         for (const auto& k : w.order) {
             if (!sort_text.empty()) sort_text += ", ";
@@ -683,16 +695,16 @@ Status Applier::stage(const duql::PipelineWindow& w) {
     for (std::size_t i = 0; i < w.calls.size(); ++i)
         if (auto done = window_call(p, w.calls[i], i); !done) return done;
     const dataframe::DataType i64 = dataframe::scalar(dataframe::TypeId::Int64);
-    const dstd::String pid = "__duql_pid";
+    const dstd::String pid = "[duql]pid";
     if (!p.partition.empty())
         p.forward.push_back({DFTU_WINDOW_FIRST_VALUE, pos, pid, i64});
     const bool peers =
         (!p.ranks.empty() || !p.dist.empty()) && !p.sort_keys.empty();
     if (peers) {
-        p.forward.push_back({DFTU_WINDOW_ROW_NUMBER, "", "__duql_rn", i64});
+        p.forward.push_back({DFTU_WINDOW_ROW_NUMBER, "", "[duql]rn", i64});
         for (std::size_t k = 0; k < p.sort_keys.size(); ++k)
             p.forward.push_back({DFTU_WINDOW_LAG, p.sort_keys[k],
-                                 dstd::fmt<"__duql_prev_{}">(k),
+                                 dstd::fmt<"[duql]prev_{}">(k),
                                  type_of(p.sort_keys[k]), 1});
     }
     window_op(part, ord, p.forward);
@@ -710,11 +722,11 @@ Status Applier::stage(const duql::PipelineWindow& w) {
     }
     if (auto done = window_peers(p, peers); !done) return done;
     if (!p.reverse.empty()) {
-        if (auto done = with_column("__duql_rev", dataframe::expr_neg(col(ord)),
+        if (auto done = with_column("[duql]rev", dataframe::expr_neg(col(ord)),
                                     dstd::fmt<"-{}">(ord));
             !done)
             return done;
-        window_op(part, "__duql_rev", p.reverse);
+        window_op(part, "[duql]rev", p.reverse);
     }
     window_op(part, ord, p.last);
     for (const auto* c : p.dist)
@@ -723,7 +735,7 @@ Status Applier::stage(const duql::PipelineWindow& w) {
                                                : DFTU_WINDOW_CUME_DIST,
              "", dstd::String(c->column),
              dataframe::scalar(dataframe::TypeId::Float64)});
-    window_op(part, "__duql_dr", p.distribution);
+    window_op(part, "[duql]dr", p.distribution);
     if (!p.partition.empty())
         if (auto done = partition_aggs(p.partition, pid); !done) return done;
     lines.push_back(dstd::fmt<"sort_by_multi {}">(pos));

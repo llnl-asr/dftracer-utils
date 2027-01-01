@@ -570,8 +570,8 @@ bool window_needs_stats(dstd::Vector<WindowSpecInfo>& specs, PartitionStats& st,
 // chunk may end inside a partition and the next one is given what the
 // functions need from the rows before it, so memory is a chunk and its
 // result, whatever the size of a partition:
-//   running functions (sum, product, min, max, forward fill) get a seed row
-//   that holds their value so far (set_aside), or are summed on from their
+//   running functions (product, min, max, forward fill) get a seed row that
+//   holds their value so far (set_aside), and a running sum goes on from its
 //   state (fold_on); counts and ranks are shifted by
 //   the rows already emitted; lag, lead, delta, rate and the frames that are a
 //   function of their rows alone (min, max, count, integer sums, quantiles,
@@ -791,6 +791,12 @@ class WindowStreamCursor : public EndingCursor {
                              std::move(frame), name_, sch_);
             DataFrame out = co_await std::move(running).or_fail();
             DataFrame res = out.slice(ctx_n, emit);
+            for (SpecState& s : specs_)
+                if (s.kind == Kind::Dense)
+                    s.ctx_rank = ctx_n > 0
+                                     ? out.columns[result_index(s.info)]
+                                           .data<std::int64_t>()[ctx_n - 1]
+                                     : 0;
             if (!aside_.empty()) {
                 const std::size_t at = ncols - (has_rest(sch_) ? 1 : 0);
                 const auto drop = [&](auto& list) {
@@ -877,8 +883,9 @@ class WindowStreamCursor : public EndingCursor {
         WindowSpecInfo info;
         Acc acc = Acc::None;
         Kind kind = Kind::Kernel;
-        int slot = -1;  // the column's slot in PartitionStats
+        int slot = -1;              // the column's slot in PartitionStats
         std::int64_t last_i = 0;
+        std::int64_t ctx_rank = 0;  // the kernel's rank of the last context row
         // percent_rank
         std::int64_t rank_pos = 0;
         std::int64_t rank_last = 1;
@@ -1040,12 +1047,10 @@ class WindowStreamCursor : public EndingCursor {
                 break;
             }
             case DFTU_WINDOW_RUNNING_SUM:
-                if (vt == TypeId::Int64 || vt == TypeId::Uint64)
-                    s.acc = Acc::Seed;
-                else if (narrow_int(vt) || vt == TypeId::Float64)
-                    s.acc = Acc::Fold;
-                else
-                    return false;
+                // A row of the sum cannot seed the next chunk: a sum past its
+                // type is null.
+                if (!any_int(vt) && vt != TypeId::Float64) return false;
+                s.acc = Acc::Fold;
                 n.acc = true;
                 n.acc_cols.push_back(w.value);
                 break;
@@ -1865,8 +1870,7 @@ class WindowStreamCursor : public EndingCursor {
     }
 
     void native_whole(SpecState& s, dstd::Span<const Series> cols,
-                      DataFrame& res, std::size_t ue, const RowInfo& row,
-                      WindowOverflow& overflow) {
+                      DataFrame& res, std::size_t ue, const RowInfo& row) {
         const WindowSpecInfo& w = s.info;
         const TypeId vt = cols[static_cast<std::size_t>(w.value)].type();
         NumClass cls = NumClass::Signed;
@@ -1912,11 +1916,8 @@ class WindowStreamCursor : public EndingCursor {
                         : rounded_mean(c.sum.sum,
                                        static_cast<std::uint64_t>(c.nonnull)));
             } else if (w.func == DFTU_WINDOW_FRAME_SUM) {
-                if (cls == NumClass::Unsigned ? !c.sum.fits_u64()
-                                              : !c.sum.fits_i64())
-                    overflow.set("FRAME_SUM", cls == NumClass::Unsigned
-                                                  ? "uint64"
-                                                  : "int64");
+                okv[r] = cls == NumClass::Unsigned ? c.sum.fits_u64()
+                                                   : c.sum.fits_i64();
                 bits[r] = cls == NumClass::Unsigned
                               ? c.sum.u64()
                               : static_cast<std::uint64_t>(c.sum.i64());
@@ -1950,7 +1951,6 @@ class WindowStreamCursor : public EndingCursor {
         bool any = false;
         for (const SpecState& s : specs_) any = any || s.kind >= Kind::Percent;
         if (!any) return {};
-        WindowOverflow overflow;
         const auto un = static_cast<std::size_t>(n);
         RowInfo row;
         dstd::Vector<char>& new_part = row.new_part;
@@ -2039,13 +2039,13 @@ class WindowStreamCursor : public EndingCursor {
                     native_distribution(s, res, ue, row);
                     break;
                 case Kind::Whole:
-                    native_whole(s, cols, res, ue, row, overflow);
+                    native_whole(s, cols, res, ue, row);
                     break;
                 case Kind::Session:
                     native_session(s, cols, res, ue, new_part);
                     break;
                 case Kind::Frame: {
-                    auto framed = native_frame(s, cols, res, ue, row, overflow);
+                    auto framed = native_frame(s, cols, res, ue, row);
                     if (!framed) return framed;
                     break;
                 }
@@ -2068,7 +2068,6 @@ class WindowStreamCursor : public EndingCursor {
                     break;
             }
         }
-        if (overflow.hit()) return overflow.error();
         if (need_tie_) {
             const dstd::Vector<Series> okc = key_columns(cols, order_);
             last_order_key_ = row_key(okc, emit - 1, refusal);
@@ -2113,8 +2112,7 @@ class WindowStreamCursor : public EndingCursor {
     // so it keeps none of them.
     dstd::Result<void> native_frame(SpecState& s, dstd::Span<const Series> cols,
                                     DataFrame& res, std::size_t emit,
-                                    const RowInfo& row,
-                                    WindowOverflow& overflow) {
+                                    const RowInfo& row) {
         const WindowSpecInfo& w = s.info;
         const Series& vcol = cols[static_cast<std::size_t>(w.value)];
         NumClass cls = NumClass::Signed;
@@ -2349,11 +2347,8 @@ class WindowStreamCursor : public EndingCursor {
                 bits[r] = dstd::double_bits(rounded_mean(
                     s.win_isum.sum, static_cast<std::uint64_t>(cnt)));
             } else if (sum_fn) {
-                if (cls == NumClass::Unsigned ? !s.win_isum.fits_u64()
-                                              : !s.win_isum.fits_i64())
-                    overflow.set("FRAME_SUM", cls == NumClass::Unsigned
-                                                  ? "uint64"
-                                                  : "int64");
+                okv[r] = cls == NumClass::Unsigned ? s.win_isum.fits_u64()
+                                                   : s.win_isum.fits_i64();
                 bits[r] = cls == NumClass::Unsigned
                               ? s.win_isum.u64()
                               : static_cast<std::uint64_t>(s.win_isum.i64());
@@ -2527,8 +2522,7 @@ class WindowStreamCursor : public EndingCursor {
     // from the state of the rows before them, and the state is then that of the
     // partition of the last row, which begins at `start`.
     static void fold_on(SpecState& s, const Series& value, std::int64_t run,
-                        std::int64_t start, Series& out,
-                        WindowOverflow& overflow) {
+                        std::int64_t start, Series& out) {
         const ColumnReader v(value);
         switch (v.kind()) {
             case ColumnReader::Kind::Float:
@@ -2538,12 +2532,10 @@ class WindowStreamCursor : public EndingCursor {
             case ColumnReader::Kind::Unsigned:
                 fold_on(s.run_u, s.run_any, v, run, start, out,
                         [&](std::int64_t i) { return v.get_uint(i); });
-                if (s.run_u.overflowed) overflow.set("RUNNING_SUM", "uint64");
                 break;
             default:
                 fold_on(s.run_i, s.run_any, v, run, start, out,
                         [&](std::int64_t i) { return v.get_int(i); });
-                if (s.run_i.overflowed) overflow.set("RUNNING_SUM", "int64");
                 break;
         }
     }
@@ -2567,7 +2559,7 @@ class WindowStreamCursor : public EndingCursor {
                     ops::set_null(valid, static_cast<std::size_t>(i));
             for (std::int64_t i = 0; i < run; ++i) {
                 feed(i);
-                if (any)
+                if (any && steps::has_value_of(step))
                     rows[static_cast<std::size_t>(i)] = steps::value_of(step);
                 else
                     ops::set_null(valid, static_cast<std::size_t>(i));
@@ -2589,7 +2581,6 @@ class WindowStreamCursor : public EndingCursor {
                              dstd::Span<const Series> fcols, DataFrame& res,
                              const Key& key, KeyRefusal& refusal,
                              std::int64_t n, std::int64_t emit) {
-        WindowOverflow overflow;
         const std::int64_t ctx_n = ctx_rows_;
         const bool continuing = e_ > 0 && key(0) == last_key_;
         std::int64_t run = 0;
@@ -2643,7 +2634,8 @@ class WindowStreamCursor : public EndingCursor {
                     });
                 } else if (is_dense) {
                     col = patched(col, run, [&](std::int64_t v) {
-                        return v - 1 + s.last_i;
+                        return v - std::max<std::int64_t>(s.ctx_rank, 1) +
+                               s.last_i;
                     });
                 }
             }
@@ -2651,10 +2643,9 @@ class WindowStreamCursor : public EndingCursor {
                 s.last_i = col.data<std::int64_t>()[emit - 1];
             if (s.acc == Acc::Fold)
                 fold_on(s, cols[static_cast<std::size_t>(s.info.value)], run,
-                        start, col, overflow);
+                        start, col);
         }
 
-        if (overflow.hit()) return overflow.error();
         auto natived = native(cols, res, n, emit, continuing, key, refusal);
         if (!natived) return natived;
 

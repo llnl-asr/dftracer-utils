@@ -384,6 +384,9 @@ struct CommitterTestHook {
     static void fail_next_record(bool fail);
     /// Fails the next sync of a data file without touching the file.
     static void fail_next_sync(bool fail);
+    /// While held, the record task records nothing, so only a flush or a
+    /// close does. Works with test probes on.
+    static void hold_record_task(bool hold);
     /// PendingBatch objects alive now, which is zero once every batch was
     /// either recorded or discarded.
     static std::uint64_t live_batches();

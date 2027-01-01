@@ -872,13 +872,15 @@ class View : public dataframe::LazyOps<View> {
     /// Keep the data events that start in [begin, end) (raw ts). Busy,
     /// concurrency, utilization and active instead take every event that
     /// overlaps the window, clipped to it, and utilization divides by
-    /// end - begin. Metadata records are not windowed.
+    /// the length of the window. Repeated calls intersect their ranges.
+    /// Metadata records are not windowed.
     View time_range(double begin, double end) const;
     /// Key each event by the bucket of its start. Occupancy aggregates clip
     /// an event to every bucket it overlaps instead, and utilization divides
     /// by the bucket width.
     View time_bucket(std::uint64_t interval_us) const;
     View time_bucket(std::uint64_t interval_us, std::uint64_t origin_us) const;
+    /// Align to the earliest non-negative event time before filtering.
     View time_bucket_min(std::uint64_t interval_us) const;
     /// Grid, in microseconds, that the occupancy aggregates (busy,
     /// concurrency, utilization, active) snap interval edges to; 0 is the
@@ -966,6 +968,8 @@ class View : public dataframe::LazyOps<View> {
         dstd::String ts = "ts", dstd::String dur = "dur",
         dstd::String name = "name",
         dstd::Vector<dstd::String> group = {}) const;
+    /// All shards need the same numeric bucket origin. A local minimum
+    /// from @ref time_bucket_min fails with InvalidArgument.
     dataframe::LazyResult<dstd::String> aggregate_partial() const;
     static dataframe::DataFrame merge_flamegraph_partials(
         dstd::Span<const dstd::StringView> partials);
@@ -1172,9 +1176,19 @@ class View : public dataframe::LazyOps<View> {
         const View& v);
     friend detail::ScanPlan detail::scan_plan_of(const View& v);
     friend dstd::Result<detail::SavedView> detail::saved_view_of(const View& v);
+    // `mode` holds what a `text` with no explain prefix asks for, and then
+    // what `text` asks for. A plain explain neither scans nor writes.
     dstd::Result<dstd::Pair<View, dstd::Vector<dstd::String>>> duql_plan(
         dstd::StringView text, const duql::Params& params,
-        duql::ExplainMode* mode = nullptr) const;
+        duql::ExplainMode& mode) const;
+    // What planning does when a file has no catalog and a term needs the types
+    // of its fields: stop, build the catalogs first, or leave the types open.
+    enum class NoCatalog : std::uint8_t { Stop, Build, Open };
+    // Sets `is_stopped` when another NoCatalog may plan what this one did not:
+    // Stop found no catalog, or Build found no file.
+    dstd::Result<dstd::Pair<View, dstd::Vector<dstd::String>>> duql_plan_typed(
+        dstd::StringView text, const duql::Params& params,
+        duql::ExplainMode& mode, NoCatalog policy, bool& is_stopped) const;
 
     detail::ScanPlan plan_;
     dataframe::LazyFrame lf_;

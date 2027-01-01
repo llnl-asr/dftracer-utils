@@ -812,7 +812,15 @@ dataframe::LazyFrame terminal_plan(detail::scan::ScanPlan v, TraceOutput output,
         .memory_budget(budget);
 }
 
-dataframe::LazyResult<dstd::String> partial_result(dataframe::LazyFrame plan) {
+dataframe::LazyResult<dstd::String> partial_result(detail::ScanPlan scan,
+                                                   TraceOutput output,
+                                                   ContainmentArgs tree = {}) {
+    const bool needs_origin = scan->bucket_origin_min && scan->time_bucket_us;
+    auto plan = terminal_plan(std::move(scan), output, std::move(tree));
+    if (needs_origin)
+        plan = dataframe::detail::fail_plan(
+            plan, dstd::Error(common::ErrorCode::InvalidArgument,
+                              "partial: pass a numeric origin to time_bucket"));
     return {
         {std::move(plan)}, [](dstd::Vector<dataframe::DataFrame> frames) {
             return dataframe::detail::ready(detail::partial_of(frames.front()));
@@ -944,16 +952,15 @@ dataframe::LazyResult<dstd::String> View::flamegraph_partial(
     auto v = timed_plan(absorbed("flamegraph_partial", Need::EventsHead),
                         "flamegraph");
     if (!v) return failed_result<dstd::String>(lf_, v.error());
-    return partial_result(
-        terminal_plan(*v, TraceOutput::FlamegraphPartial,
-                      {std::move(partition), std::move(ts), std::move(dur),
-                       std::move(name), std::move(group)}));
+    return partial_result(*v, TraceOutput::FlamegraphPartial,
+                          {std::move(partition), std::move(ts), std::move(dur),
+                           std::move(name), std::move(group)});
 }
 
 dataframe::LazyResult<dstd::String> View::aggregate_partial() const {
     auto v = absorbed("aggregate_partial", Need::Aggregate);
     if (!v) return failed_result<dstd::String>(lf_, v.error());
-    return partial_result(terminal_plan(*v, TraceOutput::AggregatePartial));
+    return partial_result(*v, TraceOutput::AggregatePartial);
 }
 
 dataframe::DataFrame View::merge_flamegraph_partials(
@@ -1409,6 +1416,10 @@ View View::rescanned() const {
 
 View View::memory_budget(std::uint64_t bytes) const {
     detail::scan::ScanPlan next = detail::scan::memory_budget(plan_, bytes);
+    const auto* src = dynamic_cast<const ViewSource*>(
+        dataframe::detail::plan_source(lf_).get());
+    if (!src || src->output() != TraceOutput::Events)
+        return View(std::move(next), lf_.memory_budget(bytes));
     dataframe::LazyFrame lf =
         dataframe::detail::rebase(lf_, dstd::make_shared<ViewSource>(next))
             .memory_budget(bytes);

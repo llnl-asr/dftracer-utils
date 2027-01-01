@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/map.h>
@@ -910,6 +911,23 @@ TEST_SUITE("View duql joins") {
         CHECK(text_of(column_texts(f, "n")) == text_of(counts));
     }
 
+    TEST_CASE("members of arguments named as the times outlive an overlap") {
+        TestEnvironment env(10);
+        const View v = view_of(write_records(
+            env, "tsarg",
+            {R"({"ph":1,"name":"phase","cat":"c","pid":1,"tid":7,"ts":0,"dur":9})",
+             R"({"ph":1,"name":"call","cat":"c","pid":1,"tid":8,"ts":5,"dur":1,"args":{"ts":{"x":42},"dur":{"y":43}}})"}));
+        const auto f = flat_frame(v.duql(
+            "let ph = where name == \"phase\" | select pid, ts, dur, ptid = "
+            "tid; where name == \"call\" | lookup ph on pid overlap | "
+            "select ts, ptid, x = ts.x, y = dur.y"));
+        REQUIRE(f.num_rows() == 1);
+        CHECK(cell_text(f, 0, "ts") == "5");
+        CHECK(cell_text(f, 0, "ptid") == "7");
+        CHECK(cell_text(f, 0, "x") == "42");
+        CHECK(cell_text(f, 0, "y") == "43");
+    }
+
     TEST_CASE("overlap lookup errors and explain") {
         TestEnvironment env(10);
         const OverlapData d = overlap_data(20, 10, 1);
@@ -1670,7 +1688,7 @@ TEST_SUITE("View duql joins") {
         CHECK(has(dftu_utils_test::ok(
                       v.explain_duql("where dur > (from data | where name == "
                                      "^.name | agg { m = mean(dur) })")),
-                  {"__sub_0", "__ck0"}));
+                  {"__sub_0", "[duql]key_0"}));
     }
 
     // A top-level `in` reads its side's distinct rows under the memory
@@ -1831,6 +1849,107 @@ TEST_SUITE("View duql joins") {
                 CHECK(sizes == base);
                 CHECK(sv == d.plain);
             }
+        }
+    }
+
+    TEST_CASE("an as-of lookup compares a negative beside a uint64 by value") {
+        TestEnvironment env(10);
+        const View v = view_of(write_records(
+            env, "neg",
+            {R"({"ph":1,"name":"a","cat":"c","pid":1,"tid":1,"ts":5000,"dur":1,"args":{"a":-3,"r":0}})",
+             R"({"ph":1,"name":"a","cat":"c","pid":1,"tid":1,"ts":5001,"dur":1,"args":{"a":null,"r":1}})"}));
+        const auto v0 = [&](dstd::StringView direction) {
+            return column_texts(
+                flat_frame(v.duql(
+                    dstd::fmt<"lookup (from data | select k0 = pid, t0 = "
+                              "ts, v0 = args.r) on pid == k0 asof args.a "
+                              "== t0 {} | select args.a, v0">(direction))),
+                "v0");
+        };
+        CHECK(v0("forward") == dstd::Vector<dstd::String>{"0", "null"});
+        CHECK(v0("backward") == dstd::Vector<dstd::String>{"null", "null"});
+        CHECK(v0("nearest") == dstd::Vector<dstd::String>{"0", "null"});
+    }
+
+    TEST_CASE("a query of no row keeps its columns and types") {
+        TestEnvironment env(10);
+        const dstd::Path gz = write_records(
+            env, "none",
+            {R"({"ph":1,"name":"a","cat":"c","pid":1,"tid":1,"ts":1,"dur":1,"args":{"r":1,"l":[1,2]}})",
+             R"({"ph":1,"name":"a","cat":"c","pid":1,"tid":1,"ts":2,"dur":1,"args":{"r":2,"l":[3]}})"});
+        for (const char* text :
+             {"where args.r > 9 | lookup (from data | group k = args.r { v = "
+              "max(args.r) }) on args.r == k | lookup (from data | group m = "
+              "args.r { w = max(args.r) }) on args.r == m | select args.r, v, "
+              "w",
+              "where args.r > 9 | select c = first(args.l), d = last(args.l), "
+              "e = first(args.none)",
+              "where args.r > 9 | select c = args.l[-1], d = args.l[args.r], "
+              "e = args.none[-1]"}) {
+            CAPTURE(text);
+            const auto f = flat_frame(view_of(gz).duql(text));
+            CHECK(f.num_rows() == 0);
+            REQUIRE(f.columns.size() == 3);
+            for (const auto& c : f.columns)
+                CHECK(c.type() == dataframe::TypeId::Int64);
+        }
+        const auto lists = flat_frame(
+            view_of(gz).duql("where args.r > 9 | select c = args.l"));
+        CHECK(lists.columns.at(0).type() == dataframe::TypeId::List);
+    }
+
+    TEST_CASE("a list that a query reads is no column of a fresh trace") {
+        TestEnvironment env(10);
+        const dstd::Path gz = write_records(
+            env, "lists",
+            {R"({"ph":1,"name":"a","cat":"c","pid":1,"tid":1,"ts":1,"dur":1,"args":{"r":1,"l":[1,2],"z":[]}})",
+             R"({"ph":1,"name":"a","cat":"c","pid":1,"tid":1,"ts":2,"dur":1,"args":{"r":2,"l":[3],"z":[]}})"});
+        std::size_t at = 0;
+        const auto fresh = [&](dstd::StringView text) {
+            const auto index = env.dir() / dstd::fmt<"no_index{}">(at++);
+            return flat_frame(View::from_file(gz, index).duql(text));
+        };
+        const auto names_of = [](const dataframe::DataFrame& f) {
+            auto names = dstd::to_strings(f.names);
+            std::ranges::sort(names);
+            return names;
+        };
+        for (const char* text :
+             {"derive c = args.l[-1]", "derive c = args.l[0]",
+              "derive c = first(args.l), d = last(args.l)",
+              "derive c = args.r + 1, d = args.l",
+              "derive c = 1 | where args.l[-1] == 3",
+              "derive c = args.l[-1] | distinct"}) {
+            CAPTURE(text);
+            const auto got = names_of(fresh(text));
+            CHECK(got == names_of(flat_frame(view_of(gz).duql(text))));
+            CHECK(std::ranges::find(got, "args.l") == got.end());
+            CHECK(std::ranges::find(got, "args.r") != got.end());
+        }
+        const auto named =
+            names_of(fresh("derive c = args.l[-1] | select c, args.l"));
+        CHECK(std::ranges::find(named, "args.l") != named.end());
+        const auto none =
+            fresh("where args.r > 9 | select z = args.z, r = args.r");
+        CHECK(none.columns.at(0).type() == dataframe::TypeId::List);
+        CHECK(none.columns.at(1).type() == dataframe::TypeId::Int64);
+    }
+
+    TEST_CASE("a cast reads the sum of a window by its type") {
+        TestEnvironment env(10);
+        const dstd::Path gz = write_records(
+            env, "sum",
+            {R"({"ph":1,"name":"a","cat":"c","pid":1,"tid":1,"ts":1,"dur":1,"args":{"r":1}})",
+             R"({"ph":1,"name":"a","cat":"c","pid":1,"tid":1,"ts":2,"dur":1,"args":{"r":2}})"});
+        for (const char* window :
+             {"window sort args.r { w = sum(args.r) }",
+              "window sort args.r { w = running_sum(args.r) }"}) {
+            CAPTURE(window);
+            const auto f = flat_frame(view_of(gz).duql(
+                dstd::fmt<"{} | where args.r >= 0 | select c = float(w), w">(
+                    window)));
+            CHECK(f.columns.at(0).type() == dataframe::TypeId::Float64);
+            CHECK(f.columns.at(1).type() == dataframe::TypeId::Int64);
         }
     }
 }

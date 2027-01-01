@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/internal/errors.h>
+#include <dftracer/utils/dataframe/internal/numpy_types.h>
 #include <dftracer/utils/dataframe/internal/scalar.h>
+#include <dftracer/utils/dataframe/kernels/elementwise.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/lazy/numeric.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -19,10 +21,10 @@ namespace {
 
 std::atomic<std::uint64_t> g_scan_morsels{0};
 
-// What a morsel needs of the rows before it: the last valid value the op
-// produced (a running op: the value after it equals the op over the rows
-// so far), or the last rows of its input (a positional op).
-enum class Carry { Output, Input };
+// What a morsel needs of the rows before it: their exact sum, the last valid
+// value the op produced (a running op: the value after it equals the op over
+// the rows so far), or the last rows of its input (a positional op).
+enum class Carry { Sum, Output, Input };
 
 struct ScanOp {
     dstd::StringView name;
@@ -33,7 +35,7 @@ struct ScanOp {
 };
 
 constexpr ScanOp SCAN_OPS[] = {
-    {"dftu.series.cumsum", true, Carry::Output},
+    {"dftu.series.cumsum", true, Carry::Sum},
     {"dftu.series.cum_prod", true, Carry::Output},
     {"dftu.series.cummax", true, Carry::Output},
     {"dftu.series.cummin", true, Carry::Output},
@@ -44,8 +46,8 @@ constexpr ScanOp SCAN_OPS[] = {
 
 // Runs the series op on each morsel of one column with the carried rows in
 // front, then drops them from the result. The op runs on the real kernel, so
-// the types, the nulls and the wrap-around of an integer sum are those of the
-// op over the whole column. Every other column passes through shared.
+// the types, the nulls and the wrap-around of an integer product are those of
+// the op over the whole column. Every other column passes through shared.
 class ColumnScanCursor : public EndingCursor {
    public:
     ColumnScanCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<Field> in_fields,
@@ -99,10 +101,20 @@ class ColumnScanCursor : public EndingCursor {
    private:
     MorselResult scan(Morsel&& m) {
         g_scan_morsels.fetch_add(1, std::memory_order_relaxed);
+        if (carry_mode_ == Carry::Sum) {
+            Series& column = m.columns[column_];
+            const TypeId wide = running_type(column.type());
+            column = cumsum_on(
+                (column.type() == wide ? column.share() : column.cast(wide))
+                    .materialize(),
+                sum_);
+            m.ordering = Ordering::Unordered;
+            return MorselResult(std::move(m));
+        }
         const std::int64_t held = carry_.valid() ? carry_.length() : 0;
-        // A carried output wider than the column (a running sum of Int32 is
-        // Int64) meets the next morsel in its own type; the widened cells sum
-        // to the same values.
+        // A carried output wider than the column (a running product of Int32
+        // is Int64) meets the next morsel in its own type; the widened cells
+        // multiply to the same values.
         const Series col = held > 0 && carry_mode_ == Carry::Output &&
                                    carry_.type() != m.columns[column_].type()
                                ? m.columns[column_].cast(carry_.type())
@@ -153,6 +165,7 @@ class ColumnScanCursor : public EndingCursor {
     std::int64_t keep_;
     std::int64_t shift_;
     Series carry_;
+    IntegerSum sum_;
     // The first morsel, when it has no rows, for its types.
     dstd::Optional<Morsel> typed_;
     bool sent_ = false;

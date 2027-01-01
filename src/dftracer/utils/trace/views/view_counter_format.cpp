@@ -4,6 +4,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/json/fmt.h>
 #include <dftracer/utils/json/json_escape.h>
 #include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/schema.h>
@@ -23,8 +24,9 @@ using json::append_json_escaped;
 namespace {
 
 void append_number(double v, dstd::String& out) {
-    if (v == static_cast<double>(static_cast<std::int64_t>(v)) && v < 9.0e15 &&
-        v > -9.0e15) {
+    if (!std::isfinite(v)) {
+        out += json::double_text(v);
+    } else if (v < 9.0e15 && v > -9.0e15 && std::trunc(v) == v) {
         out += dstd::to_string(static_cast<std::int64_t>(v));
     } else {
         out += dstd::exact_fixed_text(v);

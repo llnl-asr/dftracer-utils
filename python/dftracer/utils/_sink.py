@@ -187,26 +187,27 @@ _EVENT_HASHES = ("hhash", "fhash", "shash")
 
 
 def _events_problem(schema: Mapping[str, DType]) -> str | None:
-    """Why ``schema`` is not the event envelope, or ``None`` when it is."""
+    """Why ``schema`` is not the event envelope, or ``None`` when it is. The
+    native writer checks a column of no known type when it has the rows."""
     missing = [name for name in _EVENT_TEXT + _EVENT_INT if name not in schema]
     if missing:
         return f"the plan has no column {', '.join(repr(m) for m in missing)}"
     for name in _EVENT_TEXT:
-        if not schema[name].is_text:
+        if not (schema[name].is_text or schema[name] == DType.UNKNOWN):
             return f"column {name!r} is {schema[name].name.lower()}, not text"
     for name in _EVENT_INT + (("dur",) if "dur" in schema else ()):
-        if not schema[name].is_integer:
+        if not (schema[name].is_integer or schema[name] == DType.UNKNOWN):
             return f"column {name!r} is {schema[name].name.lower()}, not an integer"
     for name, dtype in schema.items():
         if name in _EVENT_TEXT or name in _EVENT_INT or name == "dur":
             continue
         if name in _EVENT_HASHES:
-            if not dtype.is_text:
+            if not (dtype.is_text or dtype == DType.UNKNOWN):
                 return f"column {name!r} is {dtype.name.lower()}, not text"
             continue
         if not name.startswith("args.") or len(name) == len("args."):
             return f"column {name!r} is not part of an event (name, cat, pid, tid, ts, ph, dur, hhash, fhash, shash, args.<key>)"
-        if dtype not in _RECORD_DTYPES:
+        if dtype not in _RECORD_DTYPES and dtype != DType.UNKNOWN:
             return f"column {name!r} has a type an event cannot carry"
     return None
 
@@ -499,12 +500,11 @@ def run_sink(
         raise FileExistsError(f"{target} already exists; pass mode='overwrite' to replace it")
 
     schema = dict(schema) if schema is not None else plan.schema
-    unknown = not schema
     missing_keys = [k for k in keys if schema and k not in schema]
     if missing_keys:
         raise ValueError(f"partition_by names {missing_keys}, which are not columns of the plan")
     problem = (
-        "the plan's columns are not known before it runs" if unknown else _events_problem(schema)
+        _events_problem(schema) if schema else "the plan's columns are not known before it runs"
     )
     if kind == "events" and problem is not None:
         raise ValueError(f"a trace needs the event envelope: {problem}")
@@ -513,7 +513,8 @@ def run_sink(
     if kind == "records":
         table = name if name is not None else output_stem(target)
         used: Mapping[str, Any]
-        if unknown:
+        if not schema or DType.UNKNOWN in schema.values():
+            # The native writer reads the fields off the first rows.
             used = {k: v for k, v in _schema_header({}, table, meta or {}).items() if k != "fields"}
         else:
             used = _carried_header(header, schema, table, name, meta)

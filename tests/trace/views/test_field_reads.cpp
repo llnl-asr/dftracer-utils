@@ -1404,7 +1404,7 @@ TEST_SUITE("trace fields held at the root and in the args") {
         const dstd::StringView fields[] = {R"("args":{"l":[1]})",
                                            R"("args":{"l":[2]})"};
         const dstd::String pivot =
-            " | drop x, ts | pivot name in [\"r\"] { n = count() }";
+            " | drop x, args.z, ts | pivot name in [\"r\"] { n = count() }";
         const dstd::String counts[] = {"n.r"};
         const auto check = [&](Mode mode, dstd::StringView first) {
             INFO("first stage: ", dstd::String(first));

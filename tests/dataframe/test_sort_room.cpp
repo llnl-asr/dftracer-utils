@@ -12,6 +12,7 @@
 #include <dftracer/utils/common/spill_dir.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/reshape.h>
+#include <dftracer/utils/dataframe/internal/rest_column.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -335,7 +336,8 @@ TEST_CASE("a spilled sort keeps each encoding's values and dictionary order") {
     }
 }
 
-TEST_CASE("a spilled eager sort treats repeated names and __rest as data") {
+TEST_CASE(
+    "a spilled eager sort treats repeated names and the rest name as data") {
     default_runtime();
     dstd::Vector<std::int64_t> row(4096);
     for (std::size_t i = 0; i < row.size(); ++i)
@@ -344,7 +346,7 @@ TEST_CASE("a spilled eager sort treats repeated names and __rest as data") {
     fields.push_back(ints(dstd::Vector<std::int64_t>(row.size(), 5)));
     fields.push_back(ints(row));
     const auto df = test_types::frame(
-        {"x", "x", "__rest", "pair"}, ints(row),
+        {"x", "x", dstd::String(REST_COLUMN), "pair"}, ints(row),
         ints(dstd::Vector<std::int64_t>(row.size(), 3)), ints(row),
         Series::structs({"f", "f"}, std::move(fields)));
     const auto want = dftu_utils_test::ok(df.sort_by("x", true));

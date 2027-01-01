@@ -10,10 +10,12 @@
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/when_all.h>
 #include <dftracer/utils/dataframe/agg.h>
+#include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dstd/buffer_room.h>
 #include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/file.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/map.h>
@@ -50,6 +52,7 @@
 #include <dftracer/utils/trace/index/gzip/checkpoint_indexer.h>
 #include <dftracer/utils/trace/index/gzip/gzip_indexer.h>
 #include <dftracer/utils/trace/index/index.h>
+#include <dftracer/utils/trace/index/plan/file_index_data.h>
 #include <dftracer/utils/trace/index/plan/prune.h>
 #include <dftracer/utils/trace/index/plan/view_resolver.h>
 #include <dftracer/utils/trace/index/source.h>
@@ -177,10 +180,11 @@ static dstd::Result<void> project_event(simdjson::dom::parser& parser,
     out += '{';
     bool first = true;
     dstd::String key;
-    for (const auto& name : select) {
+    for (const auto& sel : select) {
+        const dstd::StringView name = select_source_field(sel);
         json::JsonValue val = root.at_column(name);
         if (!val.exists() && args_fallback && !common::has_args_prefix(name))
-            val = root.at_column("args." + name);
+            val = root.at_column(dstd::fmt<"args.{}">(name));
         if (!val.exists()) continue;
         const dstd::StringView shown = common::column_key_view(name, key);
         constexpr dstd::StringView BEFORE = ",\"";
@@ -202,7 +206,10 @@ static dstd::Result<void> project_event(simdjson::dom::parser& parser,
 }
 
 bool collect_bootstrap_eligible(const ViewPlan& plan) {
-    if (plan.files.empty() || plan.time_range) return false;
+    // A lookup needs effective_query to bind its rows before the fold.
+    if (plan.files.empty() || plan.time_range || plan.cancelled ||
+        plan.build_step)
+        return false;
     if (plan.query && !query_evaluable_by_fold(*plan.query)) return false;
     // The pass applies plan.query, not the schema's data rowset filter that
     // effective_query adds.
@@ -244,6 +251,7 @@ coro::CoroTask<void> build_bootstrap_artifacts(
 struct BootstrapSource {
     dstd::SharedPtr<dstd::File> fd;
     std::uint64_t size = 0;
+    std::uint64_t mtime_ns = 0;
     std::uint64_t hash = 0;
 };
 
@@ -258,10 +266,11 @@ dstd::Result<BootstrapSource> open_bootstrap_source(
         if (!opened) return opened.error();
         shared = dstd::make_shared<dstd::File>(std::move(*opened));
     }
-    const auto size = shared->size();
-    if (!size) return size.error();
+    const auto info = shared->stat();
+    if (!info) return info.error();
     out.fd = std::move(shared);
-    out.size = *size;
+    out.size = info->size;
+    out.mtime_ns = info->mtime_ns;
     out.hash = fileio::calculate_file_hash(*out.fd, out.size);
     return out;
 }
@@ -329,7 +338,6 @@ struct BootstrapBuild {
 };
 
 BootstrapBuild open_bootstrap_build(BootstrapRoot& root, dstd::PathView file,
-                                    std::uint64_t mtime,
                                     const BootstrapSource& source) {
     BootstrapBuild out;
     if (!root.index) {
@@ -338,7 +346,8 @@ BootstrapBuild open_bootstrap_build(BootstrapRoot& root, dstd::PathView file,
     }
     const dstd::String logical = fileio::get_logical_path(file);
     auto started = root.index->build(
-        logical, trace::index::SourceStat{mtime, source.size, source.hash});
+        logical,
+        trace::index::SourceStat{source.mtime_ns, source.size, source.hash});
     if (started)
         out.build.emplace(std::move(*started));
     else
@@ -467,11 +476,7 @@ coro::CoroTask<dstd::Result<bool>> try_export_bootstrap(const ViewPlan& plan,
             co_return false;
         }
         const BootstrapSource& source = *opened;
-        auto started = open_bootstrap_build(
-            root, f.file_path,
-            static_cast<std::uint64_t>(
-                fileio::get_file_modification_time(f.file_path)),
-            source);
+        auto started = open_bootstrap_build(root, f.file_path, source);
         dftracer::utils::dstd::StringIntern intern;
         const auto& schema = plan_record_schema(plan);
         dftracer::utils::trace::index::extensions::BloomFold bloom(
@@ -983,11 +988,7 @@ coro::CoroTask<dstd::Result<BootstrapFile>> bootstrap_file(
     // The scan opens the file again, and its failure is an error.
     if (!opened) co_return out;
     const BootstrapSource& source = *opened;
-    auto started = open_bootstrap_build(
-        *root, f.file_path,
-        static_cast<std::uint64_t>(
-            fileio::get_file_modification_time(f.file_path)),
-        source);
+    auto started = open_bootstrap_build(*root, f.file_path, source);
     if (!started.build) {
         DFTRACER_UTILS_LOG_ERROR("bootstrap index write failed for {}: {}",
                                  f.file_path, started.failure);
@@ -1136,8 +1137,10 @@ coro::CoroTask<dstd::Result<void>> bootstrap_workers(coro::Scope& scope,
         done.push_back(
             scope.spawn_future([run]() { return bootstrap_worker(run); }));
     auto results = co_await coro::when_all(std::move(done));
-    for (auto& r : results)
-        if (!r.has_value()) co_return r.error();
+    dstd::Optional<dstd::Error> error;
+    for (const auto& r : results)
+        if (!r.has_value() && !error) error = r.error();
+    if (error) co_return *error;
     co_return dstd::Result<void>{};
 }
 
@@ -1286,6 +1289,12 @@ class ViewDirLock {
 
 coro::CoroTask<dstd::Result<ExportStats>> run_materialize(
     const ViewPlan& plan, const ProgressFn* progress) {
+    if (plan.bucket_origin_min && plan.time_bucket_us) {
+        ViewPlan resolved = plan;
+        auto origin = co_await set_bucket_origin(resolved);
+        if (!origin) co_return origin.error();
+        co_return co_await run_materialize(resolved, progress);
+    }
     ensure_schema(plan);
     if (auto resolved = resolve_record_schema(plan); !resolved)
         co_return resolved.error();
@@ -1422,28 +1431,52 @@ coro::CoroTask<dstd::Result<bool>> try_serve_aggregate_no_scan(
     co_return from_partials;
 }
 
-// Resolve a min-aligned bucket origin to the trace's minimum timestamp, read
-// from the index zone maps (no event scan), in the post-time_scale unit the
-// fold buckets in. Idempotent: a plan not requesting min alignment (or with no
-// bucket) is returned unchanged, so terminals can call it defensively. A
-// missing/locked index leaves the origin at 0 (absolute). No descriptor or
-// memory left is an error, as the origin would be a later one.
 dstd::Result<ViewPlan> resolve_bucket_origin(const ViewPlan& plan) {
     if (!plan.bucket_origin_min || plan.time_bucket_us == 0) return plan;
+    ViewPlan resolved = plan;
+    coro::BlockingRegion blocking;
+    auto result = default_runtime().block_on(
+        coro::named("bucket_origin", set_bucket_origin(resolved)));
+    if (!result) return result.error();
+    return resolved;
+}
+
+coro::CoroTask<dstd::Result<void>> set_bucket_origin(ViewPlan& plan) {
+    if (!plan.bucket_origin_min || plan.time_bucket_us == 0)
+        co_return dstd::Result<void>{};
+    const auto cancelled = [] {
+        return dstd::Error{dstd::Condition::Cancelled,
+                           "the bucket origin scan was cancelled"};
+    };
     std::uint64_t global_min = std::numeric_limits<std::uint64_t>::max();
     const bool by_path = plan_by_path(plan);
     const trace::index::Roles& roles = plan_record_schema(plan).roles;
     dstd::Map<dstd::String, trace::index::Snapshot> snapshots;
-    // The least time of one file; a file whose index cannot be read is left
-    // out, and the origin falls back to 0 if none resolve.
-    auto file_minimum = [&](const ViewFile& f) -> dstd::Result<void> {
+    ViewPlan missing;
+    auto read_minimum =
+        [&](const ViewFile& f,
+            const common::InputFileStat* now) -> dstd::Result<bool> {
         auto held = held_snapshot(plan, snapshots, f.index_path);
         if (!held) return held.error();
         const trace::index::Snapshot& snapshot = **held;
         const auto found = snapshot.file(fileio::get_logical_path(f.file_path));
         if (!found) return found.error();
         const auto& file = *found;
-        if (!file) return {};
+        if (!file) return false;
+        if (!f.pinned_c_end) {
+            if (!now) {
+                // A metadata-only file contributes no events to the minimum.
+                if (by_path) return false;
+                const auto stats = trace::index::scalar_stats(snapshot, *file);
+                if (!stats) return stats.error();
+                return *stats && (*stats)->stats.total_events == 0;
+            }
+            if (file->stat().size != now->size ||
+                !trace::index::same_mtime(
+                    file->stat().mtime,
+                    static_cast<std::uint64_t>(now->mtime_ns)))
+                return false;
+        }
         const bool is_past =
             f.pinned_c_end > 0 &&
             (f.pinned_uc_begin > 0 || file->stat().size != f.pinned_c_end);
@@ -1460,55 +1493,106 @@ dstd::Result<ViewPlan> resolve_bucket_origin(const ViewPlan& plan) {
                                     f.pinned_uc_begin);
         };
         if (by_path) {
-            auto ranges = trace::index::extensions::kinds::chunk_value_ranges(
-                snapshot, *file, roles.time);
-            if (!ranges) return ranges.error();
-            dstd::Optional<double> lowest;
-            for (const auto& [chunk, range] : *ranges) {
-                if (is_in_view(chunk))
-                    lowest =
-                        std::min(lowest.value_or(range.first), range.first);
+            // A zone over converted numbers may include numeric text or
+            // omit a fractional timestamp. ISO zones already hold micros.
+            const auto& schema = plan_record_schema(plan);
+            const auto* field = schema.field_at(roles.time);
+            if (field && field->type != trace::index::FieldType::String) {
+                trace::index::plan::FileIndexData data;
+                data.snapshot = &snapshot;
+                data.file = &*file;
+                data.by_path = true;
+                data.converted_by = &schema;
+                if (data.evidence_name(roles.time) != roles.time) return false;
             }
-            if (lowest && *lowest >= 0)
-                global_min = std::min(
-                    global_min,
-                    static_cast<std::uint64_t>(std::llround(
-                        *lowest * trace::index::micros_per(roles.time_unit))));
-            return {};
+            auto minima = trace::index::extensions::kinds::chunk_time_minima(
+                snapshot, *file, roles.time,
+                trace::index::micros_per(roles.time_unit));
+            if (!minima) return minima.error();
+            bool has_time = false;
+            for (const auto& [chunk, first] : *minima) {
+                if (!is_in_view(chunk)) continue;
+                if (!first) return false;
+                global_min = std::min(global_min, *first);
+                has_time = true;
+            }
+            if (has_time) return true;
+            const auto catalog = trace::index::read_extension_current(
+                snapshot, *file, trace::index::store::IndexExtension::Catalog);
+            if (!catalog.has_value()) return catalog.error();
+            if (!*catalog || plan_record_schema(plan).args_fallback)
+                return false;
+            const auto path =
+                trace::index::catalog_path(snapshot, *file, roles.time);
+            if (!path) return path.error();
+            return !path->has_value();
         }
-        if (is_past) {
-            auto bounds = trace::index::extensions::kinds::chunk_time_bounds(
-                snapshot, *file);
-            if (!bounds) return bounds.error();
-            for (const auto& [chunk, range] : *bounds)
-                if (is_in_view(chunk))
-                    global_min = std::min(global_min, range.first);
-            return {};
+        auto bounds =
+            trace::index::extensions::kinds::chunk_time_bounds(snapshot, *file);
+        if (!bounds) return bounds.error();
+        bool has_time = false;
+        for (const auto& [chunk, range] : *bounds) {
+            if (!is_in_view(chunk) || range.first > range.second) continue;
+            global_min = std::min(global_min, range.first);
+            has_time = true;
         }
-        const auto b =
-            dftracer::utils::trace::index::extensions::kinds::file_time_bounds(
-                snapshot, *file);
-        if (!b) return b.error();
-        if (b->valid && b->min_timestamp_us < global_min)
-            global_min = b->min_timestamp_us;
-        return {};
+        if (has_time) return true;
+        // Metadata records do not enter the event count or the time bounds.
+        const auto stats = trace::index::scalar_stats(snapshot, *file);
+        if (!stats) return stats.error();
+        return *stats && (*stats)->stats.total_events == 0;
     };
     for (const auto& f : plan.files) {
-        if (f.index_path.empty() ||
-            !common::input_exists(trace::index::store_of(f.index_path)))
-            continue;
-        auto read = file_minimum(f);
-        if (!read && dstd::is_out_of_resources(read.error()))
-            return read.error();
+        if (is_cancelled(plan)) co_return cancelled();
+        common::InputFileStat now;
+        const bool available =
+            f.pinned_c_end || common::stat_input(f.file_path, now);
+        if (global_min == 0 && available) continue;
+        if (!f.index_path.empty() &&
+            common::input_exists(trace::index::store_of(f.index_path))) {
+            auto read = read_minimum(f, available ? &now : nullptr);
+            if (!read.has_value() && dstd::is_out_of_resources(read.error()))
+                co_return read.error();
+            if (read.value_or(false)) continue;
+        }
+        if (!available)
+            co_return dstd::Error::from_format<"File does not exist: {}">(
+                common::ErrorCode::NotFound, f.file_path);
+        missing.files.push_back(f);
     }
-    ViewPlan p = plan;
-    p.bucket_origin_min = false;
-    p.bucket_origin_us =
-        global_min == std::numeric_limits<std::uint64_t>::max()
-            ? 0
+    if (!missing.files.empty() && global_min != 0) {
+        // The anchor belongs to the trace, before any filter or window.
+        missing.record_schema = plan.record_schema;
+        missing.names_schema = plan.names_schema;
+        missing.index_snapshots = plan.index_snapshots;
+        missing.cancelled = plan.cancelled;
+        missing.memory_budget = plan.memory_budget;
+        missing.scan_counter = plan.scan_counter;
+        missing.timed = true;
+        missing.agg.emplace_back(
+            AggOp::Min,
+            by_path
+                ? clip_token(0, std::numeric_limits<std::uint64_t>::max(), "ts")
+                : dstd::String("ts"),
+            "first");
+        // An old aggregate may still describe the file before a rewrite.
+        ensure_schema(missing);
+        auto first = co_await collect_frames(missing);
+        if (!first) co_return first.error();
+        if (is_cancelled(plan)) co_return cancelled();
+        if (first->num_rows() && !first->columns.front().is_null(0)) {
+            global_min = std::min(
+                global_min, dataframe::read_u64(first->columns.front(), 0));
+        }
+    }
+    plan.bucket_origin_min = false;
+    if (global_min == std::numeric_limits<std::uint64_t>::max()) global_min = 0;
+    plan.bucket_origin_us =
+        plan.time_scale == 1.0
+            ? global_min
             : static_cast<std::uint64_t>(static_cast<double>(global_min) *
-                                         p.time_scale);
-    return p;
+                                         plan.time_scale);
+    co_return dstd::Result<void>{};
 }
 
 coro::CoroTask<dstd::Result<IndexRecords>> run_collect_index_records(
@@ -1985,8 +2069,11 @@ dstd::Result<dataframe::AggStatePtr> decode_partials(
         auto decoded = dataframe::agg_deserialize(dstd::String(p.substr(1)));
         if (!decoded) return decoded.error();
         dataframe::AggStatePtr st = std::move(*decoded);
-        if (!state) {
+        if (!state || dataframe::agg_group_count(*state) == 0) {
             state = std::move(st);
+        } else if (dataframe::agg_group_count(*st) == 0) {
+            if (auto checked = dataframe::agg_check(*st); !checked)
+                return checked.error();
         } else {
             // Partials come in shard order and number their rows from 0.
             dataframe::agg_rows_after(*st, *state);
@@ -2021,6 +2108,13 @@ dstd::Result<dataframe::AggStatePtr> empty_engine_state(const ViewPlan& plan) {
 // merged rollup.
 coro::CoroTask<dstd::Result<void>> run_materialize_partials(
     const ViewPlan& plan, dstd::Vector<dstd::StringView> partials) {
+    if (plan.bucket_origin_min && plan.time_bucket_us) {
+        ViewPlan resolved = plan;
+        auto origin = co_await set_bucket_origin(resolved);
+        if (!origin) co_return origin.error();
+        co_return co_await run_materialize_partials(resolved,
+                                                    std::move(partials));
+    }
     if (auto resolved = resolve_record_schema(plan); !resolved)
         co_return resolved.error();
     ensure_schema(plan);
@@ -2037,6 +2131,11 @@ coro::CoroTask<dstd::Result<void>> run_materialize_partials(
 
 dstd::Result<dstd::Optional<dataframe::DataFrame>> run_reconstruct_if_cached(
     const ViewPlan& plan) {
+    if (plan.bucket_origin_min && plan.time_bucket_us) {
+        auto origin = resolve_bucket_origin(plan);
+        if (!origin) return origin.error();
+        return run_reconstruct_if_cached(*origin);
+    }
     if (plan.group_by.empty() && plan.agg.empty())
         return dstd::Optional<dataframe::DataFrame>();
     if (auto resolved = resolve_record_schema(plan); !resolved)
@@ -2202,6 +2301,10 @@ void add_materialize_branch(ViewSessionState& state,
     h.make_consumer = []() -> BranchConsumer {
         return [](json::Value&, dstd::StringView) {};
     };
+    if (plan->bucket_origin_min)
+        add_pre_scan(state, [plan](const ScanPlan&) {
+            return set_bucket_origin(*plan);
+        });
     h.finalize = [plan]() -> dstd::Result<void> {
         const dstd::Path rdir =
             dftracer::utils::trace::index::cache::rollup_cache_path(*plan);
@@ -2404,6 +2507,10 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
                 full->agg = br.agg->agg;
                 if (br.agg->query) full->query = br.agg->query;
             }
+            if (full->bucket_origin_min) {
+                auto origin = co_await set_bucket_origin(*full);
+                if (!origin) co_return origin.error();
+            }
             full->schema.reset();
             full->resolver.reset();
             ensure_schema(*full);
@@ -2550,9 +2657,18 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
         dstd::make_shared<dftracer::utils::dstd::StringIntern>();
     dftracer::utils::dstd::StringIntern& intern = *intern_owner;
 
+    // The shared scan binds only its own filter. Each branch evaluates its
+    // filter in its fold, so its key sets must not narrow the shared scan.
+    dstd::Vector<const duql::Query*> branch_filters;
+    auto bind_filter = [&](const ViewPlan& branch) -> dstd::Result<void> {
+        if (!branch.query || !branch.build_step) return {};
+        branch_filters.push_back(&*branch.query);
+        return bind_lookups(branch.build_step);
+    };
     dstd::Vector<dstd::UniquePtr<StreamRowFold>> streams;
     streams.reserve(state->stream_branches.size());
     for (const StreamBranch& sb : state->stream_branches) {
+        if (auto bound = bind_filter(*sb.plan); !bound) co_return bound.error();
         const bool keep_metadata = metadata_rows(*sb.plan);
         dstd::Vector<dstd::String> named;
         for (const dataframe::Field& f : sb.plan->named_columns)
@@ -2572,6 +2688,9 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
     // several calls.
     dstd::Vector<dstd::Optional<AggQuery>> undecided(agg_b.size());
     for (std::size_t i = 0; i < agg_b.size(); ++i) {
+        if (agg_b[i]->apply_query)
+            if (auto bound = bind_filter(*agg_b[i]->agg_plan); !bound)
+                co_return bound.error();
         auto rules = scan_rules(*agg_b[i]->agg_plan);
         if (!rules) co_return rules.error();
         if (rules->undecided) {
@@ -2595,7 +2714,12 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
     if (!raw_b.empty()) {
         auto branches = dstd::make_shared<dstd::Vector<const BranchHooks*>>();
         branches->reserve(raw_b.size());
-        for (const auto* sb : raw_b) branches->push_back(sb->br);
+        for (const auto* sb : raw_b) {
+            branches->push_back(sb->br);
+            const auto& predicate = sb->br->predicate;
+            if (predicate && predicate->has_expressions())
+                branch_filters.push_back(&*predicate);
+        }
         raw_fold = dstd::make_unique<BranchDriverFold>(
             std::move(branches), gate_metadata, avdef.args_fallback);
     }
@@ -2648,6 +2772,9 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
         auto again_stats = co_await std::move(again);
         if (!again_stats) co_return again_stats.error();
     }
+    for (const auto* query : branch_filters)
+        if (auto checked = check_lookups(*query); !checked)
+            co_return checked.error();
     for (std::size_t i = 0; i < agg_b.size(); ++i) {
         dataframe::AggState& branch_state =
             rule_aggs[i] ? rule_aggs[i]->state() : aggs[i]->state();
@@ -2682,6 +2809,12 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
 // the group cardinality.
 coro::CoroTask<dstd::Result<ExportStats>> run_export_counters(
     const ViewPlan& plan, ExportSink& sink) {
+    if (plan.bucket_origin_min && plan.time_bucket_us) {
+        ViewPlan resolved = plan;
+        auto origin = co_await set_bucket_origin(resolved);
+        if (!origin) co_return origin.error();
+        co_return co_await run_export_counters(resolved, sink);
+    }
     ensure_schema(plan);
     auto made = make_vdef(plan, /*for_aggregation=*/true);
     if (!made) co_return made.error();

@@ -112,6 +112,12 @@ CursorResult make_window(dstd::UniquePtr<Cursor> in,
 LazyFrame sort_keeping_ties(const LazyFrame& plan,
                             dstd::Vector<dstd::String> by);
 
+// `plan` with the number of each row, in input order, in a first column `name`.
+LazyFrame with_row_numbers(const LazyFrame& plan, dstd::StringView name);
+
+// Whether each morsel of `lf` has the types that its schema gives.
+bool has_sure_types(const LazyFrame& lf);
+
 /// How many window partitions went to disk since the process started, because
 /// their rows passed their share of the budget. For tests.
 std::uint64_t window_spills();

@@ -96,8 +96,9 @@ class Value {
 
     /// The value that the keys of `path` reach below this one, or empty when
     /// they reach none. `path` splits at each dot, and a key of the text may
-    /// hold dots itself: in `io.size` the member `io` wins over `io.size`, and
-    /// the first member of a name that leads to a value wins over a later one.
+    /// hold dots itself: in `io.size` the member `io` wins over `io.size`. Of
+    /// the members that one part of the path reaches only the first counts, so
+    /// `a.b.c` is empty in `{"a":{"b":{}},"a.b":{"c":1}}`.
     /// Keys are compared with the decoded names. A decimal key such as `0` is
     /// the index of an array element. It reads this value as
     /// @ref for_each_member does, so a child value is read once.

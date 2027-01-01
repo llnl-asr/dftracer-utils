@@ -549,6 +549,8 @@ STR_CASES = [
     ("pad", "S", (4,), {}),
     ("zfill", "S", (4,), {}),
     ("count", "S", ("a",), {}),
+    ("count", "S", ("a|b",), {}),
+    ("count", "S", (r"\w",), {}),
     ("repeat", "S", (2,), {}),
     ("capitalize", "S", (), {}),
     ("title", "S", (), {}),

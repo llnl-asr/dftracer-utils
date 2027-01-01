@@ -1072,6 +1072,8 @@ struct NumberMeet {
 
 }  // namespace
 
+bool has_value(const Series& c) { return has_values(c); }
+
 TypeId meet_number_types(dstd::Span<const Series* const> parts) {
     NumberMeet meet;
     // The integers are read only when no other number decides.
@@ -2040,6 +2042,7 @@ static dstd::Result<Series> concat_cells(dstd::Span<const Series* const> parts,
     // A part with no values takes the type of the parts that have some. When no
     // part has one, a part of no type gives way first and text next, since a
     // caller can name no type but text for a column of nulls.
+    // The items of lists take no nested type, as JoinedColumn has it.
     auto all_null = [](const Series& m) {
         return m.length() > 0 && m.null_count() == m.length();
     };
@@ -2084,8 +2087,7 @@ static dstd::Result<Series> concat_cells(dstd::Span<const Series* const> parts,
     const bool nested = is_nested(t);
     if (!like.is_json())
         for (Series& m : mats)
-            if (m.type() != t && all_null(m) &&
-                (!nested || is_text(m.type())) &&
+            if (m.type() != t && all_null(m) && !(nested && child) &&
                 !wide_type_of({m.type(), m.is_json()}, {t, false})) {
                 m = null_column_like(like, m.length());
                 if (!m.valid())

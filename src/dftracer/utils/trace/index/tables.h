@@ -67,6 +67,8 @@ enum class ColumnType : std::uint8_t {
     Integer = 8,
     /// Number or Float64, and in some records what Integer can have.
     OpenNumber = 9,
+    /// Only lists of which the notes of a scan have no item, and nulls.
+    BareList = 10,
 };
 
 /// The type of a catalog path from the bitmask of PathType values seen for

@@ -97,7 +97,6 @@ struct PreparedFile {
     dstd::String logical_path;
     dstd::Path index_path;
     std::uint64_t file_hash = 0;
-    std::uint64_t file_mtime = 0;
     std::int64_t file_mtime_ns = 0;
     std::uint64_t file_size = 0;
     /// The parse worker takes the caller's open descriptor, if it passed one.
@@ -299,7 +298,6 @@ static coro::CoroTask<void> parse_and_write_worker(
                 stat_result = co_await runtime::io::fstat(fd, &input_stat);
             if (stat_result == 0) {
                 pf.file_size = static_cast<std::uint64_t>(input_stat.st_size);
-                pf.file_mtime = static_cast<std::uint64_t>(input_stat.st_mtime);
                 pf.file_mtime_ns = common::stat_mtime_ns(input_stat);
             }
             if (!admitted) {
@@ -397,7 +395,9 @@ static coro::CoroTask<void> parse_and_write_worker(
                 const bool may_be_current =
                     known && admission->look != Look::First &&
                     pf.file_size == known->stat().size &&
-                    pf.file_mtime == known->stat().mtime;
+                    trace::index::same_mtime(
+                        known->stat().mtime,
+                        static_cast<std::uint64_t>(pf.file_mtime_ns));
                 const bool may_append = known &&
                                         admission->look != Look::Last &&
                                         pf.file_size > known->stat().size;
@@ -496,10 +496,15 @@ static coro::CoroTask<void> parse_and_write_worker(
                 const trace::index::RecordSchema& schema = *schema_found;
                 // The build exists before the folds, so one that spills
                 // writes its runs into the file it is parsing.
-                auto started = writer->index->build(
-                    pf.logical_path,
-                    trace::index::SourceStat{pf.file_mtime, pf.file_size,
-                                             pf.file_hash});
+                // A new tier must match the exact stat on the members,
+                // including a whole-second timestamp from an older writer.
+                const auto source =
+                    tier_only && known
+                        ? known->stat()
+                        : trace::index::SourceStat{
+                              static_cast<std::uint64_t>(pf.file_mtime_ns),
+                              pf.file_size, pf.file_hash};
+                auto started = writer->index->build(pf.logical_path, source);
                 if (!started) {
                     result.error_message =
                         dstd::String(started.error().message());

@@ -118,10 +118,6 @@ bool append_json_key(dstd::String& out, dstd::StringView text) {
     }
 }
 
-namespace {
-
-// Row `r` of a FLAT column as duql orders it; nullopt for null, NaN and
-// containers. A JSON cell's string is kept in `owned`.
 dstd::Optional<duql::Ordered> ordered_of(const dataframe::Series& s,
                                          std::int64_t r,
                                          dstd::Deque<dstd::String>& owned) {
@@ -184,6 +180,8 @@ dstd::Optional<duql::Ordered> ordered_of(const dataframe::Series& s,
             return dstd::nullopt;
     }
 }
+
+namespace {
 
 bool integral(dataframe::TypeId t) {
     switch (t) {

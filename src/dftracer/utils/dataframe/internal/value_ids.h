@@ -35,10 +35,9 @@ struct KeyRange {
     std::size_t width = 0;
 };
 
-/// Fills `out` when `h` is a long integer column that key_group_ids would
-/// give raw range ids, the same ids, and the range with its null id is at
-/// most `most_width` ids wide. False for any other column; a scan that meets
-/// a wider range stops there.
+/// Fills `out` for an integer column with a short range, including on
+/// inputs too small for the parallel raw-id path. Stops when the range
+/// including its null id exceeds `most_width`.
 bool key_range(const dftu_series& h, std::int64_t n, std::size_t most_width,
                KeyRange& out);
 

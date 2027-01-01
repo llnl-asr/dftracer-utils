@@ -132,6 +132,14 @@ struct Layout {
     dstd::Vector<Field> rfields;
 };
 
+// The view of a key or time column, which must have an order.
+dstd::Result<ColumnReader> key_reader(const Series& c, dstd::StringView who) {
+    if (!ColumnReader::supports(c.type()))
+        return invalid_argument<"{}: a column of type {} has no order">(
+            who, dstd::String(type_name(c.type())));
+    return ColumnReader(c);
+}
+
 struct LeftBlock {
     Morsel m;
     dstd::Vector<ColumnReader> by;
@@ -157,7 +165,15 @@ dstd::Result<void> check_field_types(
     };
     const Field* lt = field_named(lf, lt_name);
     const Field* rt = field_named(rf, rt_name);
-    if (known(lt) && known(rt) && lt->type.id != rt->type.id)
+    // The interval join has a second time, and compares no numbers of
+    // different types.
+    const bool is_asof = right_also.empty();
+    const auto meets = [&](const Field& l, const Field& r) {
+        return is_asof && (ops::asof_as_is(l.type.id, r.type.id) ||
+                           ops::asof_as_doubles(l.type, r.type));
+    };
+    if (known(lt) && known(rt) && lt->type.id != rt->type.id &&
+        !meets(*lt, *rt))
         return invalid_argument<"{}: point/ts column types differ">(who);
     for (const dstd::String& n : right_also) {
         const Field* f = field_named(rf, n);
@@ -168,7 +184,7 @@ dstd::Result<void> check_field_types(
         const Field* l = field_named(lf, n);
         const Field* r = field_named(rf, n);
         if (known(l) && known(r) &&
-            !ops::key_types_match(l->type.id, r->type.id))
+            !ops::key_types_match(l->type.id, r->type.id) && !meets(*l, *r))
             return invalid_argument<"{}: equi column types differ">(who);
         for (const Field* f : {l, r})
             if (known(f) && !ColumnReader::supports(f->type.id))
@@ -176,7 +192,11 @@ dstd::Result<void> check_field_types(
                     "{}: column '{}' of type {} has no order">(
                     who, n, dstd::String(type_name(f->type.id)));
     }
-    if (known(lt) &&
+    // JSON can hold numbers, which only a column of numbers beside it reads.
+    const bool can_meet =
+        is_asof && known(lt) && lt->type.is_json() &&
+        (!known(rt) || ops::asof_as_doubles(lt->type, rt->type));
+    if (known(lt) && !can_meet &&
         (!ColumnReader::supports(lt->type.id) || is_bytes_type(lt->type.id)))
         return invalid_argument<"{}: time columns must be numeric">(who);
     return {};
@@ -205,38 +225,153 @@ dstd::Result<dstd::Vector<dstd::String>> joined_names(
     return out;
 }
 
+// `name`, made longer until no column of `taken` has it.
+dstd::String free_name(dstd::String name,
+                       dstd::Span<const dstd::String> taken) {
+    while (std::find(taken.begin(), taken.end(), name) != taken.end())
+        name += '_';
+    return name;
+}
+
+// The rows of a plan as morsels of its columns `names`.
+class PlanCursor final : public Cursor {
+   public:
+    PlanCursor(LazyFrame plan, dstd::Span<const dstd::String> names)
+        : plan_(std::move(plan)), names_(names.begin(), names.end()) {}
+
+    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+        if (!plan_) co_return dstd::nullopt;
+        if (!gen_) gen_.emplace(stream_typed(*plan_, max_rows));
+        auto df = co_await gen_->next();
+        if (!df) {
+            gen_.reset();
+            plan_.reset();
+            co_return dstd::nullopt;
+        }
+        if (!*df) co_return df->error();
+        co_return ordered(**df);
+    }
+
+   private:
+    MorselResult ordered(const DataFrame& df) {
+        if (map_.empty()) {
+            for (const dstd::String& n : names_) {
+                const int at = column_index_of(df.names, n);
+                if (at < 0)
+                    return common::make_error<
+                        "asof: the right plan has no '{}' column">(
+                        common::ErrorCode::Internal, n);
+                map_.push_back(static_cast<std::size_t>(at));
+            }
+        }
+        Morsel out;
+        out.rows = df.num_rows();
+        out.columns.reserve(map_.size());
+        for (std::size_t at : map_)
+            out.columns.push_back(df.columns[at].share());
+        return MorselResult(std::move(out));
+    }
+
+    // The stream reads the plan, so the plan goes after it.
+    dstd::Optional<LazyFrame> plan_;
+    dstd::Vector<dstd::String> names_;
+    dstd::Vector<std::size_t> map_;
+    dstd::Optional<coro::AsyncGenerator<dstd::Result<DataFrame>>> gen_;
+};
+
+// Adds the columns `at` of `in`, as doubles, after its own columns.
+class DoublesCursor final : public MapCursor<DoublesCursor> {
+   public:
+    DoublesCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<std::size_t> at)
+        : MapCursor(std::move(in)), at_(std::move(at)) {}
+
+   private:
+    friend class MapCursor<DoublesCursor>;
+
+    MorselResult apply(Morsel m) const {
+        for (const std::size_t c : at_) {
+            dstd::Optional<memory::Reservation> room;
+            if (asks_room(nullptr)) {
+                const std::size_t need = spill::cast_bytes(m.columns[c], like_);
+                room = room_beside(nullptr, need);
+                if (!room)
+                    return dstd::Unexpected(
+                        dstd::Error::from_format<
+                            "asof: no memory for {} bytes of a key as doubles">(
+                            dstd::Condition::OutOfMemory, need));
+            }
+            m.columns.push_back(m.columns[c].cast(TypeId::Float64));
+        }
+        return MorselResult(std::move(m));
+    }
+
+    dstd::Vector<std::size_t> at_;
+    Series like_ = Series::nulls(TypeId::Float64, 0);
+};
+
+// Puts the types of the next rows of `in` in `types`, which hold those that its
+// plan declares. A side of no row keeps them, and only names the unknown ones.
+coro::CoroTask<dstd::Result<void>> peek_types(dstd::UniquePtr<Cursor>& in,
+                                              std::int64_t max_rows,
+                                              dstd::Vector<DataType>& types) {
+    dstd::Optional<Morsel> first;
+    while (in && (!first || first->rows == 0)) {
+        auto task = in->next(max_rows);
+        auto m = co_await std::move(task).or_fail();
+        if (m)
+            first = std::move(m);
+        else
+            in.reset();
+    }
+    if (first) {
+        const std::size_t count = std::min(types.size(), first->columns.size());
+        for (std::size_t c = 0; c < count; ++c) {
+            const DataType got = first->columns[c].data_type();
+            if (first->rows > 0 ||
+                (types[c].id == TypeId::Unknown && !got.is_untyped()))
+                types[c] = got;
+        }
+        in = dstd::make_unique<ReplayCursor>(std::move(*first), std::move(in));
+    }
+    co_return dstd::Result<void>{};
+}
+
 // Reads the right side in sorted order, one morsel at a time, as Segs.
 class RightFeed {
    public:
-    RightFeed(LazyFrame sorted, const Layout& lay,
-              dstd::Vector<dstd::String> rsch)
-        : plan_(std::move(sorted)), lay_(lay), rsch_(std::move(rsch)) {}
+    // `rows` has the columns of the plan, then those that `lay` names beyond
+    // them.
+    void open(dstd::UniquePtr<Cursor> rows, const Layout& lay) {
+        rows_ = std::move(rows);
+        lay_ = lay;
+    }
 
     coro::CoroTask<dstd::Result<bool>> fill(std::int64_t max_rows) {
         while (!seg_ || i_ >= seg_->rows) {
-            if (done_) co_return false;
-            if (!gen_) gen_.emplace(stream_typed(*plan_, max_rows));
-            auto next_df = co_await gen_->next();
-            if (!next_df) {
-                close();
+            if (!rows_) {
                 if (!has_proto_) {
                     auto proto = empty_proto();
                     if (!proto) co_return proto.error();
                 }
                 co_return false;
             }
-            if (!*next_df) co_return next_df->error();
-            const DataFrame* df = &**next_df;
-            auto ordered_cols = ordered(*df);
-            if (!ordered_cols) co_return ordered_cols.error();
-            dstd::Vector<Series> cols = std::move(*ordered_cols);
+            auto task = rows_->next(max_rows);
+            auto m = co_await std::move(task).or_fail();
+            if (!m) {
+                close();
+                continue;
+            }
+            for (Series& c : m->columns)
+                if (!c.is_flat()) c = c.materialize();
             if (!has_proto_) {
                 has_proto_ = true;
                 for (std::size_t c : lay_.rout)
-                    add_proto(cols[c].take(dstd::Vector<std::int64_t>{}));
+                    add_proto(m->columns[c].take(dstd::Vector<std::int64_t>{}));
             }
-            if (df->num_rows() == 0) continue;
-            seg_ = make_seg(std::move(cols), df->num_rows());
+            if (m->rows == 0) continue;
+            auto made = make_seg(std::move(m->columns), m->rows);
+            if (!made) co_return made.error();
+            seg_ = std::move(*made);
             i_ = 0;
             ++morsels_;
         }
@@ -251,43 +386,31 @@ class RightFeed {
     std::uint64_t null_row() const { return null_row_; }
     // The morsels read so far, which names the one in seg().
     std::int64_t morsels() const { return morsels_; }
-    // Lets the plan, its stream and its files go. No row comes after it.
+    // Lets the rows and their files go. No row comes after it.
     void close() {
-        gen_.reset();
-        plan_.reset();
+        rows_.reset();
         seg_.reset();
-        done_ = true;
     }
 
    private:
-    dstd::Result<dstd::Vector<Series>> ordered(const DataFrame& df) {
-        if (map_.empty()) {
-            for (const dstd::String& n : rsch_) {
-                const int at = column_index_of(df.names, n);
-                if (at < 0)
-                    return common::make_error<
-                        "asof: the right plan has no '{}' column">(
-                        common::ErrorCode::Internal, n);
-                map_.push_back(static_cast<std::size_t>(at));
-            }
-        }
-        dstd::Vector<Series> cols;
-        cols.reserve(map_.size());
-        for (std::size_t at : map_)
-            cols.push_back(df.columns[at].is_flat()
-                               ? df.columns[at].share()
-                               : df.columns[at].materialize());
-        return cols;
-    }
-
-    SegPtr make_seg(dstd::Vector<Series> cols, std::int64_t rows) const {
+    dstd::Result<SegPtr> make_seg(dstd::Vector<Series> cols,
+                                  std::int64_t rows) const {
         auto s = dstd::make_shared<Seg>();
         s->rows = rows;
         count_bytes(*s, cols);
-        for (std::size_t c : lay_.rby) s->keys.emplace_back(cols[c]);
-        s->t.emplace(cols[lay_.rt]);
+        for (const std::size_t c : lay_.rby) {
+            auto key = key_reader(cols[c], "asof");
+            if (!key) return key.error();
+            s->keys.push_back(std::move(*key));
+        }
+        auto time = key_reader(cols[lay_.rt], "asof");
+        if (!time) return time.error();
+        s->t = std::move(*time);
         if (lay_.has_hi) s->hi.emplace(cols[lay_.rhi]);
         for (std::size_t c : lay_.rout) s->width.add(cols[c]);
+        cols.erase(
+            cols.begin() + static_cast<std::ptrdiff_t>(lay_.rfields.size()),
+            cols.end());
         s->cols = std::move(cols);
         return s;
     }
@@ -299,6 +422,7 @@ class RightFeed {
     }
 
     dstd::Result<void> empty_proto() {
+        has_proto_ = true;
         for (std::size_t c : lay_.rout) {
             auto column = null_column_of(lay_.rfields[c], 0, "asof",
                                          "the right side has no rows");
@@ -308,12 +432,8 @@ class RightFeed {
         return {};
     }
 
-    // The right plan, until it is read.
-    dstd::Optional<LazyFrame> plan_;
+    dstd::UniquePtr<Cursor> rows_;  // null once they are read
     Layout lay_;
-    dstd::Vector<dstd::String> rsch_;
-    dstd::Vector<std::size_t> map_;
-    dstd::Optional<coro::AsyncGenerator<dstd::Result<DataFrame>>> gen_;
     SegPtr seg_;
     // No column when the output takes none of the right side.
     dstd::Vector<Series> proto_;
@@ -321,21 +441,30 @@ class RightFeed {
     std::uint64_t null_row_ = 0;
     std::int64_t morsels_ = 0;
     std::int64_t i_ = 0;
-    bool done_ = false;
 };
 
-// The shared frame of the two joins: both sides arrive sorted by (by, time),
-// the left row by row, the right through RightFeed. A subclass decides, for
-// each left row, which right rows pair with it.
+// The two sides of an ordered join, not sorted yet: `left` has the columns
+// `lsch`, and `right` those of `rsch`.
+struct Sides {
+    dstd::UniquePtr<Cursor> left;
+    LazyFrame right;
+    dstd::Vector<dstd::String> lsch;
+    dstd::Vector<dstd::String> rsch;
+    Layout lay;
+};
+
+// The shared frame of the two joins: both sides are sorted by (by, time), and
+// the left is read row by row, the right through RightFeed. A subclass decides,
+// for each left row, which right rows pair with it.
 class OrderedJoin : public EndingCursor {
    public:
-    OrderedJoin(dstd::UniquePtr<Cursor> left, LazyFrame right_sorted,
-                const Layout& lay, dstd::Vector<dstd::String> rsch,
-                dstd::Vector<dstd::String> names, std::uint64_t budget,
-                dstd::String who)
-        : left_(std::move(left)),
-          feed_(std::move(right_sorted), lay, std::move(rsch)),
-          lay_(lay),
+    OrderedJoin(Sides sides, dstd::Vector<dstd::String> names,
+                std::uint64_t budget, dstd::String who)
+        : left_(std::move(sides.left)),
+          right_(std::move(sides.right)),
+          lsch_(std::move(sides.lsch)),
+          rsch_(std::move(sides.rsch)),
+          lay_(std::move(sides.lay)),
           names_(std::move(names)),
           budget_(budget),
           who_(std::move(who)),
@@ -349,6 +478,119 @@ class OrderedJoin : public EndingCursor {
     // An output row's place in out_left_ and in out_ref_.
     static constexpr std::size_t OUTPUT_INDEX_BYTES =
         sizeof(std::int64_t) + sizeof(Ref);
+
+    // Sorts both sides. The types of the rows come first: they have to fit, and
+    // an asof join sorts the keys that it compares as doubles as those.
+    coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) override {
+        dstd::Vector<std::size_t> left_keys = lay_.lby;
+        left_keys.push_back(lay_.lt);
+        dstd::Vector<std::size_t> right_keys = lay_.rby;
+        right_keys.push_back(lay_.rt);
+        // The interval join takes ties in lo in the order of hi.
+        if (lay_.has_hi) right_keys.push_back(lay_.rhi);
+        dstd::Vector<std::uint8_t> doubles(right_keys.size(), 0);
+        dstd::UniquePtr<Cursor> right;
+        dstd::Vector<DataType> left_types(lsch_.size());
+        auto peeking = peek_types(left_, max_rows, left_types);
+        co_await std::move(peeking).or_fail();
+        dstd::Vector<DataType> right_types;
+        for (const Field& f : lay_.rfields) right_types.push_back(f.type);
+        const auto meets = [&](std::size_t k) {
+            return !lay_.has_hi &&
+                   ops::asof_as_doubles(left_types[left_keys[k]],
+                                        right_types[right_keys[k]]);
+        };
+        bool is_sorted_by_plan = lay_.has_hi || has_sure_types(*right_);
+        for (std::size_t k = 0; k < right_keys.size(); ++k)
+            is_sorted_by_plan =
+                is_sorted_by_plan && !meets(k) &&
+                right_types[right_keys[k]].id != TypeId::Unknown;
+        if (!is_sorted_by_plan) {
+            right = dstd::make_unique<PlanCursor>(
+                with_row_numbers(*right_, free_name("[asof]row", rsch_)),
+                rsch_);
+            auto peeking_right = peek_types(right, max_rows, right_types);
+            co_await std::move(peeking_right).or_fail();
+            for (std::size_t k = 0; k < doubles.size(); ++k)
+                doubles[k] = meets(k) ? 1 : 0;
+        }
+        if (auto met = check_key_types(left_types, right_types); !met)
+            co_return met.error();
+        memory::detail::Scope scope{run_};
+        if (left_) {
+            auto sorted =
+                sort_side(std::move(left_), lsch_, left_keys, doubles);
+            if (!sorted) co_return sorted.error();
+            left_ = std::move(*sorted);
+        }
+        if (right) {
+            auto sorted =
+                sort_side(std::move(right), rsch_, right_keys, doubles);
+            if (!sorted) co_return sorted.error();
+            right = std::move(*sorted);
+        } else if (is_sorted_by_plan) {
+            dstd::Vector<dstd::String> by;
+            for (const std::size_t at : right_keys) by.push_back(rsch_[at]);
+            right = dstd::make_unique<PlanCursor>(
+                sort_keeping_ties(*right_, std::move(by)), rsch_);
+        }
+        right_.reset();
+        const std::size_t by_count = lay_.lby.size();
+        lay_.lt = left_keys[by_count];
+        lay_.rt = right_keys[by_count];
+        left_keys.resize(by_count);
+        right_keys.resize(by_count);
+        lay_.lby = std::move(left_keys);
+        lay_.rby = std::move(right_keys);
+        feed_.open(std::move(right), lay_);
+        co_return dstd::Result<void>{};
+    }
+
+    // The checks of the eager op on the types of both sides, also when one has
+    // no row.
+    dstd::Result<void> check_key_types(
+        dstd::Span<const DataType> left_types,
+        dstd::Span<const DataType> right_types) const {
+        const auto fields = [](dstd::Span<const dstd::String> names,
+                               dstd::Span<const DataType> types) {
+            dstd::Vector<Field> out;
+            for (std::size_t c = 0; c < names.size(); ++c)
+                out.push_back(Field{names[c], types[c], true});
+            return out;
+        };
+        dstd::Vector<dstd::String> by;
+        for (const std::size_t at : lay_.lby) by.push_back(lsch_[at]);
+        dstd::Vector<dstd::String> right_also;
+        if (lay_.has_hi) right_also.push_back(rsch_[lay_.rhi]);
+        return check_field_types(
+            fields(lsch_, left_types), fields(rsch_, right_types), who_,
+            lsch_[lay_.lt], rsch_[lay_.rt], by, right_also);
+    }
+
+    // `in`, which has the columns `names`, sorted by those at `keys`. Each key
+    // that `doubles` names moves to a column of its own at the end.
+    CursorResult sort_side(dstd::UniquePtr<Cursor> in,
+                           dstd::Span<const dstd::String> names,
+                           dstd::Span<std::size_t> keys,
+                           dstd::Span<const std::uint8_t> doubles) const {
+        dstd::Vector<dstd::String> held(names.begin(), names.end());
+        dstd::Vector<dstd::String> by;
+        dstd::Vector<std::size_t> cast;
+        for (std::size_t k = 0; k < keys.size(); ++k) {
+            if (doubles[k] != 0) {
+                cast.push_back(keys[k]);
+                keys[k] = held.size();
+                held.push_back(free_name(dstd::fmt<"[asof]{}">(k), held));
+            }
+            by.push_back(held[keys[k]]);
+        }
+        if (!cast.empty())
+            in = dstd::make_unique<DoublesCursor>(std::move(in),
+                                                  std::move(cast));
+        dstd::Vector<bool> descending(by.size(), false);
+        return make_sort_merge(std::move(in), std::move(held), std::move(by),
+                               std::move(descending), budget_);
+    }
 
     coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
         max_rows_ = max_rows;
@@ -374,6 +616,7 @@ class OrderedJoin : public EndingCursor {
     // Lets the inputs, the held rows and every file go.
     void close() override {
         left_.reset();
+        right_.reset();
         feed_.close();
         lb_.reset();
         rep_.reset();
@@ -423,7 +666,7 @@ class OrderedJoin : public EndingCursor {
     bool right_due(const LeftBlock& L, std::int64_t r, const Seg& s,
                    std::int64_t j) const {
         return same_group(L, r, s, j) && !s.t->is_missing(j) &&
-               s.t->compare(j, *L.t, r) <= 0;
+               ops::compare_values(*s.t, j, *L.t, r) <= 0;
     }
 
     // Doubles the room of the output index. Under the hard cap the room is
@@ -469,16 +712,18 @@ class OrderedJoin : public EndingCursor {
     }
 
     coro::CoroTask<dstd::Result<bool>> load_left() {
-        for (;;) {
+        while (left_) {
             auto task = left_->next(max_rows_);
             auto m = co_await std::move(task).or_fail();
             if (!m) co_return false;
             if (m->rows == 0) continue;
             auto b = dstd::make_shared<LeftBlock>();
-            for (std::size_t c : lay_.lby) b->by.emplace_back(m->columns[c]);
-            b->t.emplace(m->columns[lay_.lt]);
-            for (const Series& c : m->columns) b->width.add(c);
             b->m = std::move(*m);
+            if (auto read = read_keys(*b); !read) co_return read.error();
+            dstd::Vector<Series>& cols = b->m.columns;
+            cols.erase(cols.begin() + static_cast<std::ptrdiff_t>(lsch_.size()),
+                       cols.end());
+            for (const Series& c : cols) b->width.add(c);
             lb_ = std::move(b);
             li_ = 0;
             bool filled = false;
@@ -493,15 +738,32 @@ class OrderedJoin : public EndingCursor {
             }
             co_return true;
         }
+        co_return false;
+    }
+
+    dstd::Result<void> read_keys(LeftBlock& b) const {
+        for (const std::size_t c : lay_.lby) {
+            auto key = key_reader(b.m.columns[c], who_);
+            if (!key) return key.error();
+            b.by.push_back(std::move(*key));
+        }
+        auto time = key_reader(b.m.columns[lay_.lt], who_);
+        if (!time) return time.error();
+        b.t = std::move(*time);
+        return {};
+    }
+
+    bool types_fit(TypeId l, TypeId r) const {
+        return lay_.has_hi ? ops::key_types_match(l, r) : ops::asof_as_is(l, r);
     }
 
     dstd::Result<void> check_types(const LeftBlock& L, const Seg& s) const {
-        if (L.t->type() != s.t->type())
+        if (!types_fit(L.t->type(), s.t->type()))
             return invalid_argument<"{}: point/ts column types differ">(who_);
         if (s.hi && L.t->type() != s.hi->type())
             return invalid_argument<"{}: point/lo/hi types differ">(who_);
         for (std::size_t k = 0; k < L.by.size(); ++k)
-            if (!ops::key_types_match(L.by[k].type(), s.keys[k].type()))
+            if (!types_fit(L.by[k].type(), s.keys[k].type()))
                 return invalid_argument<"{}: equi column types differ">(who_);
         if (L.t->is_bytes())
             return invalid_argument<"{}: time columns must be numeric">(who_);
@@ -751,8 +1013,12 @@ class OrderedJoin : public EndingCursor {
         return out;
     }
 
+    memory::Pool& run_ = memory::detail::current_pool();
     dstd::UniquePtr<Cursor> left_;
+    dstd::Optional<LazyFrame> right_;  // until the sides are sorted
     RightFeed feed_;
+    dstd::Vector<dstd::String> lsch_;
+    dstd::Vector<dstd::String> rsch_;
     Layout lay_;
     dstd::Vector<dstd::String> names_;
     std::uint64_t budget_;
@@ -781,12 +1047,10 @@ class OrderedJoin : public EndingCursor {
 // are kept.
 class AsofCursor final : public OrderedJoin {
    public:
-    AsofCursor(dstd::UniquePtr<Cursor> left, LazyFrame right_sorted,
-               const Layout& lay, dstd::Vector<dstd::String> rsch,
-               dstd::Vector<dstd::String> names, std::uint64_t budget,
-               AsofDirection direction, dstd::Optional<double> tolerance)
-        : OrderedJoin(std::move(left), std::move(right_sorted), lay,
-                      std::move(rsch), std::move(names), budget, "asof"),
+    AsofCursor(Sides sides, dstd::Vector<dstd::String> names,
+               std::uint64_t budget, AsofDirection direction,
+               dstd::Optional<double> tolerance)
+        : OrderedJoin(std::move(sides), std::move(names), budget, "asof"),
           direction_(direction),
           tolerance_(tolerance) {}
 
@@ -822,8 +1086,8 @@ class AsofCursor final : public OrderedJoin {
         }
         Held fwd;
         if (direction_ != AsofDirection::Backward) {
-            if (have_back_ &&
-                back_last_.seg->t->compare(back_last_.i, lt, r) == 0) {
+            if (have_back_ && ops::compare_values(*back_last_.seg->t,
+                                                  back_last_.i, lt, r) == 0) {
                 fwd = back_first_;
             } else {
                 auto filling = feed_.fill(max_rows_);
@@ -882,12 +1146,9 @@ class AsofCursor final : public OrderedJoin {
 // goes to a run file, which each later point reads page by page.
 class IntervalCursor final : public OrderedJoin {
    public:
-    IntervalCursor(dstd::UniquePtr<Cursor> left, LazyFrame right_sorted,
-                   const Layout& lay, dstd::Vector<dstd::String> rsch,
-                   dstd::Vector<dstd::String> names, std::uint64_t budget,
-                   bool outer)
-        : OrderedJoin(std::move(left), std::move(right_sorted), lay,
-                      std::move(rsch), std::move(names), budget, "interval"),
+    IntervalCursor(Sides sides, dstd::Vector<dstd::String> names,
+                   std::uint64_t budget, bool outer)
+        : OrderedJoin(std::move(sides), std::move(names), budget, "interval"),
           outer_(outer),
           kept_(lay_.rout) {
         kept_.push_back(lay_.rhi);
@@ -1571,7 +1832,7 @@ CursorResult make_ordered_join(dstd::UniquePtr<Cursor>& in,
     const char* who = asof ? ASOF_WHO : INTERVAL_WHO;
     Layout lay;
     dstd::Vector<dstd::String> by;
-    dstd::Vector<dstd::String> lkeys, rkeys, skip;
+    dstd::Vector<dstd::String> skip;
     dstd::String ltime, rtime;
     dstd::String rhi;
     if (asof) {
@@ -1617,30 +1878,19 @@ CursorResult make_ordered_join(dstd::UniquePtr<Cursor>& in,
     if (!joined) return joined.error();
     const dstd::Vector<dstd::String> names = std::move(*joined);
 
-    lkeys = by;
-    lkeys.push_back(ltime);
-    rkeys = by;
-    rkeys.push_back(rtime);
-    // The interval join takes ties in lo in the order of hi.
-    if (lay.has_hi) rkeys.push_back(rhi);
-    auto sorted_made = make_sort_merge(
-        std::move(in), dstd::Vector<dstd::String>(sch.begin(), sch.end()),
-        lkeys, dstd::Vector<bool>(lkeys.size(), false), budget);
-    if (!sorted_made) return sorted_made.error();
-    dstd::UniquePtr<Cursor> sorted_left = std::move(*sorted_made);
-    LazyFrame sorted_right = sort_keeping_ties(other, rkeys);
+    Sides sides{std::move(in), other,
+                dstd::Vector<dstd::String>(sch.begin(), sch.end()), rsch,
+                std::move(lay)};
     if (asof) {
         const auto direction = static_cast<AsofDirection>(args->i32_at(4));
         dstd::Optional<double> tol;
         const double t = args->f64_at(5);
         if (t >= 0) tol = t;
-        return dstd::make_unique<AsofCursor>(std::move(sorted_left),
-                                             std::move(sorted_right), lay, rsch,
-                                             names, budget, direction, tol);
+        return dstd::make_unique<AsofCursor>(std::move(sides), names, budget,
+                                             direction, tol);
     }
-    return dstd::make_unique<IntervalCursor>(
-        std::move(sorted_left), std::move(sorted_right), lay, rsch, names,
-        budget, args->i32_at(6) != 0);
+    return dstd::make_unique<IntervalCursor>(std::move(sides), names, budget,
+                                             args->i32_at(6) != 0);
 }
 
 namespace {

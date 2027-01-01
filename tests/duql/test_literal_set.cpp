@@ -2,11 +2,13 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/literal_set.h>
 #include <doctest/doctest.h>
 #include <sys/mman.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 
@@ -79,4 +81,34 @@ TEST_CASE("a line longer than 4 GiB is not scanned") {
     CHECK(set.scan(dstd::StringView(static_cast<const char*>(data), size)) ==
           nullptr);
     ::munmap(data, size);
+}
+
+TEST_CASE("a thread scans with any literal set after any other one") {
+    if (!duql::LiteralSet::AVAILABLE) return;
+    // Sets of other sizes and lengths need other parts of the scratch memory.
+    dstd::Vector<duql::LiteralSet> sets;
+    for (const std::size_t count : {1, 2, 9, 70, 700})
+        for (const std::size_t length : {4, 12, 90}) {
+            dstd::Vector<dstd::String> text;
+            for (std::size_t i = 0; i < count; ++i) {
+                dstd::String one = dstd::fmt<"{}_">(i);
+                one.append(length, static_cast<char>('a' + i % 20));
+                text.push_back(std::move(one));
+            }
+            dstd::Vector<dstd::StringView> views(text.begin(), text.end());
+            sets.push_back(duql::LiteralSet::make(views));
+        }
+    dstd::String line(500, '.');
+    line += "0_";
+    line.append(90, 'a');
+    line.append(500, '.');
+    for (const duql::LiteralSet& first : sets)
+        for (const duql::LiteralSet& second : sets)
+            dstd::Thread([&] {
+                for (const duql::LiteralSet* set : {&first, &second}) {
+                    const std::uint64_t* found = set->scan(line);
+                    CHECK(found != nullptr);
+                    if (found) CHECK((found[0] & 1) == 1);
+                }
+            }).join();
 }

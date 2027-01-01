@@ -36,11 +36,13 @@ dstd::StringView key_text(dstd::StringView path, std::size_t end, bool column,
 
 // The value `segments[i..]` reach below `node`. A member whose name spells
 // several keys joined by dots is tried after the shorter ones, so a nested
-// value wins, and a miss below a member backtracks to a longer name. The first
-// member of a repeated name is its value.
+// value wins, and a miss below a member backtracks to a longer name, except
+// through a key the walk reached before. The first member of a repeated name is
+// its value.
 JsonValue descend(const JsonValue& node,
                   dstd::Span<const detail::PathKey> segments, std::size_t i,
-                  dstd::StringView joined) {
+                  dstd::StringView joined, detail::ReachedKeys& reached) {
+    if (!reached.first(i)) return JsonValue();
     if (i == segments.size()) return node;
     if (node.is_array()) {
         std::size_t idx = 0;
@@ -49,7 +51,7 @@ JsonValue descend(const JsonValue& node,
                                     idx))
             return JsonValue();
         const JsonValue item = node[idx];
-        return item.exists() ? descend(item, segments, i + 1, joined)
+        return item.exists() ? descend(item, segments, i + 1, joined, reached)
                              : JsonValue();
     }
     simdjson::dom::object obj;
@@ -61,8 +63,8 @@ JsonValue descend(const JsonValue& node,
             joined.substr(from, segments[j].end - from);
         for (const auto field : obj) {
             if (field.key != name) continue;
-            JsonValue found =
-                descend(JsonValue(field.value), segments, j + 1, joined);
+            JsonValue found = descend(JsonValue(field.value), segments, j + 1,
+                                      joined, reached);
             if (found.exists()) return found;
             break;
         }
@@ -72,10 +74,11 @@ JsonValue descend(const JsonValue& node,
 
 JsonValue walk(const JsonValue& root, dstd::StringView path, bool column) {
     if (!root.exists()) return JsonValue();
+    detail::ReachedKeys reached;
     if (detail::plain_key(path)) {
         const detail::PathKey whole{0, path.size()};
         return descend(root, dstd::Span<const detail::PathKey>(&whole, 1), 0,
-                       path);
+                       path, reached);
     }
     // Callers walk once per record, so the buffers live on the thread.
     static thread_local dstd::String scratch;
@@ -83,7 +86,7 @@ JsonValue walk(const JsonValue& root, dstd::StringView path, bool column) {
     static thread_local dstd::Vector<detail::PathKey> keys;
     if (!detail::join_path(path, column, false, joined, keys, scratch))
         return JsonValue();
-    return descend(root, keys, 0, joined);
+    return descend(root, keys, 0, joined, reached);
 }
 
 }  // namespace
@@ -141,7 +144,8 @@ bool detail::join_path(dstd::StringView path, bool column, bool rest,
 JsonValue detail::walk_keys(const JsonValue& root, dstd::StringView joined,
                             dstd::Span<const PathKey> keys) {
     if (!root.exists()) return JsonValue();
-    return descend(root, keys, 0, joined);
+    ReachedKeys reached;
+    return descend(root, keys, 0, joined, reached);
 }
 
 JsonValue JsonValue::at(dstd::StringView path) const {

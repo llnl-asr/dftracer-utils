@@ -16,7 +16,9 @@ Its pandas column and ours are the same code (``df[df["v"] > 0.5]``, ``groupby("
 They are checked for the same result and timed side by side, see :doc:`../runtime/performance`.
 
 A float group ``sum`` or ``mean`` adds with plain adds in an order the frame fixes: fixed chunks of rows, or fixed lanes of rows, merged in a fixed order, so all threads read the rows at once.
-Its bits are the same on every run and for any thread count, but can differ from pandas' bits, which come from a Kahan sum in row order.
+For a frame collected whole, its bits are the same on every run and for any thread count.
+They can differ from pandas' bits, which come from a Kahan sum in row order.
+A lazy plan that reads its rows in batches, or a trace, can also differ from the whole frame in the last digits.
 Most often only the last digits differ, by about 1e-15 of the sum of the group's magnitudes.
 When large values of both signs cancel, more digits can differ.
 A partial sum that passes the largest double where the rows in order do not is not the result.
@@ -158,7 +160,11 @@ Column labels must be strings.
 - ``inner`` gives the common labels in the order of the first.
 - ``left`` and ``right`` give one side's labels.
 
-A repeated label meets every row that has it (the first object's rows outermost), and labels that are equal stay as they are.
+A repeated label meets every row that has it.
+The first object's rows are outermost, except in a right join, where the second object's rows are outermost.
+Equal indexes stay as they are.
+With ``a.add(b, fill_value=0)``, the Series align before addition.
+A missing value becomes zero only if the other Series has a value there.
 
 A DataFrame aligns:
 
@@ -450,15 +456,16 @@ These forms are supported.
   Inside a call argument, such as ``@f(not True)``, it raises.
 - Arithmetic on constants, such as ``x * (2 + 3)`` or ``x + @n * 2``, folds with Python's rules, as pandas does.
   A zero divisor of two constants, such as ``1 / 0``, raises ``ZeroDivisionError``.
-  An integer column ``//`` or ``%`` a constant 0 gives 0, as pandas does on ``Int64``.
-  A number ``//`` or ``%`` an integer column, such as ``7 // y``, keeps the column's integer type, and a zero divisor gives null.
-  pandas gives that type only when no divisor row is 0, and ``Float64`` with inf or NA when one is.
+  A whole number ``//`` or ``%`` zero is null, where pandas gives 0 on ``Int64`` and inf or NaN on a NumPy integer column.
+  The integer type stays, where pandas widens a NumPy column to ``float64`` when a divisor row is 0.
   A folded integer that does not fit in int64 raises, such as a ``clip`` bound.
   An ``isin`` item can go up to the uint64 limit.
   An argument of constants, such as ``@f(2 * 3)``, reaches the function as one number.
 - ``in`` and ``not in`` a list of constants, and ``x.isin([...])``.
   An item may be arithmetic on constants, such as ``x.isin([1 + 1])``.
   The list holds numbers, bools or strings, and an empty list matches nothing.
+  A list variable can hold dates, datetimes, times or timedeltas too, and a column of another kind of time raises, where pandas matches nothing.
+  A date matches a timestamp at its midnight, and a datetime with a zone matches one without as UTC, where pandas matches neither.
 - ``True`` and ``False`` in a comparison, as a Bool value or as 1 and 0 against a number.
 - ``x is None``.
 - ``abs``, ``min``, ``max``, ``int``, ``float``, ``round`` (whole numbers) and ``len``.
@@ -503,9 +510,11 @@ These forms are supported.
 - On an integer column, ``fillna``, ``clip``, ``where`` and ``mask`` keep its type.
   A whole float, such as ``x.fillna(2.0)``, counts as its integer.
   When the column holds a null, pandas holds it as a nullable type.
+  A null that the expression itself makes counts too, such as ``(x // y).fillna(0.5)`` with a zero in ``y``, except on NumPy columns of a frame from pandas, which hold it as a NaN in ``Float64``.
   Then a value the type cannot hold, such as ``x.fillna(0.5)``, ``x.clip(0, 2.5)`` or ``u.fillna(-1)`` on a ``UInt64`` column, raises the error and message of pandas.
   pandas raises only when a row is replaced, but the engine raises before it reads a row.
   A column with no null widens as a NumPy column does in pandas, such as ``x.clip(1.5, 2.5)`` to ``Float64``.
+  An integer column of an Arrow type, such as ``int64[pyarrow]``, widens so too, so ``x.clip(0.5, 2.5)`` is ``Float64``, where pandas cuts the bounds to 0 and 2.
   A ``clip`` bound that no value of the type passes, such as ``u.clip(-1)``, replaces nothing, as in pandas.
 
 Nulls propagate as the column operators
@@ -555,6 +564,8 @@ Left out, and why
 
 NaN and null
 ------------
+
+An integer ``//`` or ``%`` by zero is null, and ``.fill_null(0)`` on the result gives 0.
 
 A float column can hold a null and a NaN, and they are two different things.
 A null is a missing value.

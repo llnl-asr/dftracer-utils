@@ -9,8 +9,10 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/json/fmt.h>
 #include <dftracer/utils/json/json_escape.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -177,9 +179,12 @@ inline void append_cell_json(dstd::String& s, const dataframe::Series& c,
         case TypeId::Float32:
         case TypeId::Float64: {
             const double v = dataframe::read_f64(c, i);
-            s += (v == static_cast<double>(static_cast<std::int64_t>(v)))
-                     ? dstd::int_text(static_cast<std::int64_t>(v))
-                     : dstd::fixed_text(v);
+            if (!std::isfinite(v))
+                s += json::double_text(v);
+            else if (v >= -0x1p63 && v < 0x1p63 && std::trunc(v) == v)
+                s += dstd::int_text(static_cast<std::int64_t>(v));
+            else
+                s += dstd::fixed_text(v);
             break;
         }
         case TypeId::Decimal128:

@@ -45,6 +45,22 @@ dstd::Path determine_index_path(dstd::PathView input,
     return index::index_root_in(input.parent());
 }
 
+dstd::String io_category_duql() {
+    dstd::String out = "case(";
+    const auto add = [&out](const auto& names, IOCategory category) {
+        dstd::fmt_append<"{}, {}, ">(out, posix_ops::name_in_query(names),
+                                     static_cast<int>(category));
+    };
+    add(posix_ops::FILE_READ, IOCategory::Read);
+    add(posix_ops::FILE_WRITE, IOCategory::Write);
+    add(posix_ops::SYNC, IOCategory::Sync);
+    add(posix_ops::METADATA, IOCategory::Metadata);
+    add(posix_ops::PCTL, IOCategory::Pctl);
+    add(posix_ops::IPC, IOCategory::Ipc);
+    dstd::fmt_append<"{})">(out, static_cast<int>(IOCategory::Other));
+    return out;
+}
+
 dstd::StringView to_lower_ascii(dstd::StringView s, dstd::String& storage) {
     bool has_upper = false;
     for (char c : s) {

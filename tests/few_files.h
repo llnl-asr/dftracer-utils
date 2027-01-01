@@ -13,6 +13,14 @@
 
 namespace dftu_utils_test {
 
+// UBSan needs a pipe to look at an object, so it reports good ones when no file
+// can be opened. A case that leaves none is skipped there.
+#ifdef DFTRACER_UTILS_TEST_UBSAN
+inline constexpr bool NO_FILES_BLIND_UBSAN = true;
+#else
+inline constexpr bool NO_FILES_BLIND_UBSAN = false;
+#endif
+
 // No more than count() files can be open while this lives: `most`, or fewer
 // when the process may not have so many.
 class FewFiles {

@@ -198,6 +198,13 @@ dstd::Result<dstd::Optional<duql::Query>> phase_query(const ViewPlan& plan) {
 
 }  // namespace
 
+dstd::Result<void> bind_lookups(const dstd::SharedPtr<const BuildStep>& step) {
+    if (!step) return {};
+    auto ran = step->run(dstd::nullopt);
+    if (!ran) return ran.error();
+    return {};
+}
+
 dstd::Result<dstd::Optional<duql::Query>> effective_query(
     const ViewPlan& plan) {
     if (auto resolved = resolve_record_schema(plan); !resolved)
@@ -326,12 +333,14 @@ dstd::Result<void> add_time_conditions(const ViewPlan& plan,
                 vdef.time_path));
     // ISO-8601 text times are compared after decoding, not on the raw record.
     const auto* time_field = plan_record_schema(plan).field_at(vdef.time_path);
-    if (time_field &&
-        time_field->type == dftracer::utils::trace::index::FieldType::String)
-        return {};
+    if (time_field) vdef.time_type = time_field->type;
+    if (vdef.time_type == trace::index::FieldType::String) return {};
     const dstd::String field = dstd::fmt<"`{}`">(vdef.time_path);
     dstd::Vector<dstd::String> conds;
     auto bound = [&](dstd::StringView op, double v) {
+        // DUQL integer literals are signed. The window still checks bounds
+        // outside that range on the record.
+        if (!(v > -0x1p63 && v < 0x1p63)) return;
         conds.push_back(dstd::fmt<"{} {} {}">(
             field, op, dstd::to_string(static_cast<long long>(v))));
     };
@@ -381,7 +390,7 @@ dstd::Result<ViewDefinition> make_vdef(const ViewPlan& plan,
         if (vdef.record_schema)
             for (const auto& p : vdef.paths)
                 vdef.path_fields.push_back(schema.field_at(p));
-        if (!roles.time.empty()) {
+        if (plan.timed && !roles.time.empty()) {
             vdef.time_path = roles.time;
             vdef.time_factor = trace::index::micros_per(roles.time_unit);
             vdef.duration_path = roles.duration;

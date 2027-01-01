@@ -175,6 +175,13 @@ TEST_CASE("rename_columns refuses a dyn collision per morsel") {
         collect_result(scan().rename_columns({"b"}, {"x"})).has_value());
 }
 
+TEST_CASE("a rename onto a plan column says which rename did it") {
+    const auto refused = collect_result(scan().rename_columns({"x"}, {"a"}));
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error().format().find("rename_columns: column name 'a'") !=
+          dstd::String::npos);
+}
+
 TEST_CASE("rename_columns refuses lists of different lengths") {
     dftu_utils_test::expect_error(
         scan().rename_columns({"a", "b"}, {"c"}).status(),

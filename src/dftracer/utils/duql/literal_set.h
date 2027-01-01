@@ -47,6 +47,7 @@ class LiteralSet {
 
    private:
     dstd::SharedPtr<hs_database> db_;
+    std::uint64_t db_id_ = 0;
     std::size_t size_ = 0;
 };
 

@@ -6,7 +6,9 @@
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 
+#include <atomic>
 #include <cstddef>
+#include <mutex>
 
 namespace dftracer::utils::trace::index {
 
@@ -17,6 +19,24 @@ inline constexpr dstd::StringView LOOKUPS_DIR = "lookups";
 inline constexpr dstd::StringView PHASE_SEEDS_DIR = "phase_seeds";
 inline constexpr dstd::StringView VIEWS_DIR = "views";
 inline constexpr dstd::StringView VIEW_PARTS_DIR = "parts";
+// Separate limits for idle index stores and query cache stores.
+inline constexpr std::size_t INDEX_ROOTS_RETAINED = 64;
+// A fork can interrupt a change to a retained list. The child checks the
+// flag before it takes the list, without touching an inherited lock.
+template <class Mutex>
+class ChangeLock {
+   public:
+    ChangeLock(Mutex& mutex, std::atomic<bool>& is_changing)
+        : lock_(mutex), is_changing_(is_changing) {
+        is_changing_.exchange(true, std::memory_order_acquire);
+    }
+    ~ChangeLock() { is_changing_.store(false, std::memory_order_release); }
+
+   private:
+    std::lock_guard<Mutex> lock_;
+    std::atomic<bool>& is_changing_;
+};
+
 inline constexpr dstd::StringView SHARDS_DIR = "shards";
 // `shards/run-<id>/<n>` is a shard of one build, `shards/<n>` one of a rank.
 inline constexpr dstd::StringView SHARD_RUN_PREFIX = "run-";

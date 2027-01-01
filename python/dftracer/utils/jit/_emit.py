@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import ast
 import builtins
-import inspect
 import textwrap
 from typing import (
     TYPE_CHECKING,
@@ -13,7 +12,7 @@ from typing import (
 )
 
 from .._c_text import c_str_literal as _c_str_literal
-from .._jit_errors import Source
+from .._jit_errors import Source, names_in_scope
 from .._jit_op import Op
 from . import _channels, _flow
 from ._channels import PortDecl as _PortDecl
@@ -1070,8 +1069,7 @@ def referenced_ops(fn: Callable[..., object]) -> dict[str, Op]:
     """The ``@jit.op`` transforms the each_event body can reach by name, from its
     globals and closure - so calling one inlines that op into the plugin."""
     try:
-        cv = inspect.getclosurevars(fn)
+        scope = names_in_scope(fn)
     except TypeError:
         return {}
-    scope = {**cv.globals, **cv.nonlocals}
     return {name: val for name, val in scope.items() if isinstance(val, Op)}

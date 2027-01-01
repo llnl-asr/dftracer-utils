@@ -9,6 +9,7 @@
 #define DFTRACER_UTILS_DATAFRAME_INTERNAL_SIMD_LOOPS_INL_H
 #endif
 
+#include <dftracer/utils/dstd/mask_bits-inl.h>
 #include <hwy/highway.h>
 
 #include <cstddef>
@@ -19,15 +20,7 @@ HWY_BEFORE_NAMESPACE();
 namespace dftracer::utils::dataframe {
 namespace HWY_NAMESPACE {
 
-/// The lanes of mask `m` as the low bits of a word.
-template <class D, class M>
-HWY_INLINE std::uint64_t lane_bits(D d, M m) {
-    std::uint64_t bits = 0;
-    hwy::HWY_NAMESPACE::StoreMaskBits(d, m,
-                                      reinterpret_cast<std::uint8_t*>(&bits));
-    const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);
-    return lanes >= 64 ? bits : bits & ((std::uint64_t{1} << lanes) - 1);
-}
+using dstd::HWY_NAMESPACE::mask_bits;
 
 /// Packs `mask_at(row)` for every whole block of 64 rows into the bitmap
 /// `out`, a word per block so each store is byte aligned, and returns the rows
@@ -40,7 +33,7 @@ HWY_INLINE std::int64_t pack_mask_blocks(D d, std::int64_t n, std::uint8_t* out,
     for (; i + 64 <= n; i += 64) {
         std::uint64_t bits = 0;
         for (std::size_t c = 0; c < 64; c += lanes)
-            bits |= lane_bits(d, mask_at(i + static_cast<std::int64_t>(c)))
+            bits |= mask_bits(d, mask_at(i + static_cast<std::int64_t>(c)))
                     << c;
         std::memcpy(out + (i >> 3), &bits, 8);
     }

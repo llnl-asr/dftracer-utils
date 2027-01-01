@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
@@ -226,5 +227,25 @@ TEST_SUITE("View unified F filter") {
         dftu_utils_test::expect_error(
             refused.status(),
             dftracer::utils::common::ErrorCode::InvalidArgument);
+    }
+
+    TEST_CASE("a query text reads the fields the scan makes") {
+        const auto& s = shared_trace();
+        const View base = View::from_file(dstd::Path(s.gz), s.idx);
+        for (const char* text :
+             {"io_cat == 1", "io_cat == 6", "io_cat in [1, 7]",
+              "acc_pat == '0'", "acc_pat == '1'"}) {
+            CAPTURE(text);
+            CHECK(run(base.filter(Query::from_string(text).value())
+                          .lazy()
+                          .collect())
+                      .num_rows() ==
+                  run(base.duql(dstd::fmt<"where {}">(text)).lazy().collect())
+                      .num_rows());
+        }
+        CHECK(run(base.filter(Query::from_string("acc_pat == '0'").value())
+                      .lazy()
+                      .collect())
+                  .num_rows() == run(base.lazy().collect()).num_rows());
     }
 }

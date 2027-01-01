@@ -254,7 +254,7 @@ dstd::Result<void> GroupByOp::write_split(const AggState& state, Split& to,
     };
     auto set_large = [&](std::size_t limit) {
         large.clear();
-        state_bytes = agg_approx_bytes(state);
+        state_bytes = agg_approx_bytes(state) + agg_sketch_spill_bytes(state);
         for (std::size_t g = 0; state.has_qv && g < groups; ++g) {
             if (kept_bytes(lists_of(g)) <= limit) continue;
             large.push_back(static_cast<std::int64_t>(g));

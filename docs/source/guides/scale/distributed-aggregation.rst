@@ -38,6 +38,13 @@ The pattern
 
 No rank rescans the trace files to produce the combined result.
 
+For time buckets, pass the same numeric origin to every rank and the coordinator.
+For example, use ``time_bucket(100, 20)`` for buckets that start at 20, 120, 220 and so on.
+The default origin is zero.
+A rank cannot find the first time across all shards on its own.
+Both ``aggregate_partial()`` and ``flamegraph_partial()`` reject Python's ``time_bucket(100, "min")`` and C++'s ``time_bucket_min(100)``.
+``ShardedView`` and ``DaskTraceViewer`` find the minimum across all shards before they start the partials.
+
 .. tab-set::
 
    .. tab-item:: C++

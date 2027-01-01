@@ -113,7 +113,7 @@ void Applier::fill_hidden(
     dstd::Vector<dataframe::query::VectorColumn> next = cols_;
     for (const auto& [name, value] : side) {
         const dataframe::DataType& theirs = cols_[*index(value)].type;
-        for (auto& hidden : hidden_reads(name)) {
+        for (auto& hidden : hidden_reads(name, cols_)) {
             if (const auto i = index(hidden)) {
                 dataframe::DataType& own = next[*i].type;
                 if (own != theirs)
@@ -181,7 +181,7 @@ Status Applier::join_side(const duql::PipelineLookup& l) {
             return refuse<"'lookup {}': '{}' has no column '{}'">(
                 l.name, l.name, column);
         right.push_back(side_cols[*r].name);
-        auto from = source(item, dstd::fmt<"__duql_lk_{}">(k));
+        auto from = source(item, dstd::fmt<"[duql]lk_{}">(k));
         if (!from) return from.error();
         left.push_back(std::move(*from));
         if (!keys_text.empty()) keys_text += ", ";
@@ -242,8 +242,8 @@ Status Applier::join_side(const duql::PipelineLookup& l) {
                 next.push_back({c.name, c.type});
                 added.push_back(c.name);
             }
-            if (!hidden_reads(c.name).empty())
-                values.emplace_back(c.name, "__duql_hv_" + c.name);
+            if (!hidden_reads(c.name, cols_).empty())
+                values.emplace_back(c.name, "[duql]hv_" + c.name);
         }
     }
     bool memory = false;
@@ -309,19 +309,24 @@ Status Applier::join_side(const duql::PipelineLookup& l) {
 
 dstd::Result<dataframe::DataType> Applier::asof_type(
     dstd::StringView what, dstd::StringView side,
-    const dataframe::DataType& rows, const dataframe::DataType& other) {
+    const dataframe::DataType& rows, const dataframe::DataType& other) const {
     if (rows.id == dataframe::TypeId::Unknown &&
-        other.id == dataframe::TypeId::Unknown)
+        other.id == dataframe::TypeId::Unknown && !ctx_.only_explains)
         return refuse<
             "'lookup {} ... asof': {} has no known type; convert it with "
             "int(), float() or string()">(side, what);
     if (rows == other) return rows;
-    if (rows.id == dataframe::TypeId::Unknown) return other;
-    if (other.id == dataframe::TypeId::Unknown) return rows;
-    if (is_number(rows.id) && is_number(other.id))
-        return dataframe::scalar(is_integer(rows.id) && is_integer(other.id)
-                                     ? dataframe::TypeId::Int64
-                                     : dataframe::TypeId::Float64);
+    const auto open = dataframe::scalar(dataframe::TypeId::Unknown);
+    if (rows.id == dataframe::TypeId::Unknown ||
+        other.id == dataframe::TypeId::Unknown)
+        return open;
+    if (is_integer(rows.id) && is_integer(other.id)) return open;
+    // A column of JSON has the numbers of a field that also holds other values.
+    const auto has_numbers = [](const dataframe::DataType& t) {
+        return is_number(t.id) || t.is_json();
+    };
+    if (has_numbers(rows) && has_numbers(other))
+        return dataframe::scalar(dataframe::TypeId::Float64);
     return refuse<"'lookup {} ... asof': {} is {} in the rows and {} in '{}'">(
         side, what, dataframe::type_name(rows.id),
         dataframe::type_name(other.id), side);
@@ -355,7 +360,7 @@ dstd::Result<Applier::SideValues> Applier::side_values(
                     "{} in '{}'">(l.name, clause, own_name,
                                   dataframe::type_name(own.id),
                                   dataframe::type_name(theirs.id), l.name);
-            out.names[c] = "__duql_av_" + own_name;
+            out.names[c] = "[duql]av_" + own_name;
             out.fills.emplace_back(own_name, out.names[c]);
         } else {
             out.added.push_back(own_name);
@@ -365,6 +370,17 @@ dstd::Result<Applier::SideValues> Applier::side_values(
     }
     return out;
 }
+
+namespace {
+
+// `e` as `to`, the type that asof_type gives; as it is when that one is open,
+// as the asof op compares integers of two types, and columns of a type that
+// only the rows tell, by value.
+dataframe::Expr as_shared(dataframe::TypeId to, dataframe::Expr e) {
+    return to == dataframe::TypeId::Unknown ? e : dataframe::expr_cast(to, e);
+}
+
+}  // namespace
 
 Status Applier::asof_lookup(
     const duql::PipelineLookup& l, const duql::PipelineAsof& a,
@@ -393,25 +409,27 @@ Status Applier::asof_lookup(
     dataframe::LazyFrame side = std::move(*planned);
     for (std::size_t k = 0; k < left.size(); ++k) {
         const dataframe::DataType lt = cols_[*index(left[k])].type;
-        const dataframe::DataType st = side_cols[side_key[k]].type;
+        // The type of a key of only nulls is a guess.
+        const bool is_guess = side_cols[side_key[k]].no_value &&
+                              lt.id != dataframe::TypeId::Unknown;
+        const dataframe::DataType st =
+            is_guess ? lt : side_cols[side_key[k]].type;
         const auto shared = asof_type(dstd::fmt<"key '{}'">(l.keys[k].second),
                                       dstd::String(l.name), lt, st);
         if (!shared) return shared.error();
         const dataframe::DataType to = *shared;
-        const dstd::String from = dstd::fmt<"__duql_lk_{}">(k);
-        if (auto done =
-                with_column(from, dataframe::expr_cast(to.id, col(left[k])),
-                            dstd::String(l.keys[k].first.text));
+        const dstd::String from = dstd::fmt<"[duql]lk_{}">(k);
+        if (auto done = with_column(from, as_shared(to.id, col(left[k])),
+                                    dstd::String(l.keys[k].first.text));
             !done)
             return done;
         side = side.with_column(
             std_str(side_names[side_key[k]]),
-            dataframe::expr_cast(
-                to.id,
-                dataframe::expr_col(static_cast<std::int32_t>(side_key[k]))));
+            as_shared(to.id, dataframe::expr_col(
+                                 static_cast<std::int32_t>(side_key[k]))));
         equi.push_back(from);
     }
-    auto time_column = source(a.time, "__duql_at");
+    auto time_column = source(a.time, "[duql]at");
     if (!time_column) return time_column.error();
     const dstd::String time_src = std::move(*time_column);
     const auto time_shared =
@@ -419,19 +437,18 @@ Status Applier::asof_lookup(
                   cols_[*index(time_src)].type, side_cols[*t].type);
     if (!time_shared) return time_shared.error();
     const dataframe::DataType time_type = *time_shared;
-    if (!is_number(time_type.id))
+    if (time_type.id != dataframe::TypeId::Unknown && !is_number(time_type.id))
         return refuse<"'lookup {} ... asof': time '{}' is {}, not a number">(
             l.name, a.time.text, dataframe::type_name(time_type.id));
-    const dstd::String time = "__duql_at";
-    if (auto done =
-            with_column(time, dataframe::expr_cast(time_type.id, col(time_src)),
-                        dstd::String(a.time.text));
+    const dstd::String time = "[duql]at";
+    if (auto done = with_column(time, as_shared(time_type.id, col(time_src)),
+                                dstd::String(a.time.text));
         !done)
         return done;
     side = side.with_column(
         std_str(side_names[*t]),
-        dataframe::expr_cast(
-            time_type.id, dataframe::expr_col(static_cast<std::int32_t>(*t))));
+        as_shared(time_type.id,
+                  dataframe::expr_col(static_cast<std::int32_t>(*t))));
 
     auto gathered = side_values(l, "asof", side_key, *t);
     if (!gathered) return gathered.error();
@@ -448,7 +465,7 @@ Status Applier::asof_lookup(
         if (!values.names[c].empty()) renamed[c] = values.names[c];
     side = side.rename(std_strs(renamed));
 
-    const dstd::String pos = "__duql_pos";
+    const dstd::String pos = "[duql]pos";
     row_index(pos);
     dstd::Vector<dstd::String> out = names();
     for (const auto& n : values.names)
@@ -507,10 +524,10 @@ Status Applier::overlap_lookup(
     const dstd::Vector<dstd::String> before = names();
     dstd::Vector<std::size_t> side_key;
     for (const auto& r : right) side_key.push_back(*side_index(r));
-    auto time_column = source(o.time, "__duql_ot");
+    auto time_column = source(o.time, "[duql]ot");
     if (!time_column) return time_column.error();
     const dstd::String time = std::move(*time_column);
-    auto duration_column = source(o.duration, "__duql_od");
+    auto duration_column = source(o.duration, "[duql]od");
     if (!duration_column) return duration_column.error();
     const dstd::String duration = std::move(*duration_column);
 
@@ -559,6 +576,8 @@ Status Applier::overlap_lookup(
     }();
     const dstd::Vector<dstd::String> value_names = values.names;
     const dstd::Vector<dstd::String> left_names(left.begin(), left.end());
+    dstd::Vector<dstd::Pair<dstd::String, dataframe::TypeId>> in;
+    for (const auto& c : cols_) in.emplace_back(c.name, c.type.id);
     dstd::SharedPtr<Sides> strong = main_ ? ctx_.sides : nullptr;
     dstd::WeakPtr<Sides> weak = ctx_.sides;
     finish(
@@ -576,7 +595,7 @@ Status Applier::overlap_lookup(
             for (const auto& c : (*held)->columns)
                 side.columns.push_back(c.share());
             side = dataframe::query::flat_frame(std::move(side));
-            rows = dataframe::query::flat_frame(std::move(rows));
+            rows = dataframe::query::flat_frame(aligned(std::move(rows), in));
             auto find = [](const dataframe::DataFrame& f,
                            dstd::StringView n) -> const dataframe::Series* {
                 for (std::size_t i = 0; i < f.names.size(); ++i)
@@ -682,8 +701,11 @@ Status Applier::overlap_lookup(
 dstd::Result<dataframe::DataType> Applier::unify(dstd::StringView name,
                                                  const dataframe::DataType& a,
                                                  const dataframe::DataType& b) {
-    if (a.id == dataframe::TypeId::Unknown) return b;
-    if (b.id == dataframe::TypeId::Unknown) return a;
+    // The values of both sides tell the type of an open column.
+    if (a.id == dataframe::TypeId::Unknown)
+        return dataframe::is_nested(b.id) ? b : a;
+    if (b.id == dataframe::TypeId::Unknown)
+        return dataframe::is_nested(a.id) ? a : b;
     if (a == b) return a;
     if (is_number(a.id) && is_number(b.id))
         return dataframe::scalar(is_integer(a.id) && is_integer(b.id)
@@ -695,35 +717,180 @@ dstd::Result<dataframe::DataType> Applier::unify(dstd::StringView name,
                                dataframe::type_name(b.id));
 }
 
-View Applier::align(View v,
-                    dstd::Span<const dataframe::query::VectorColumn> cols,
+namespace {
+
+// `c` as a column of `type` when one is known, a list or object of another type
+// as null.
+dstd::Result<dataframe::Series> as_type(const dataframe::Series& c,
+                                        const dataframe::DataType& type) {
+    if (type.id == dataframe::TypeId::Unknown || c.data_type() == type)
+        return c.share();
+    if (dataframe::is_nested(c.type()) || dataframe::is_nested(type.id))
+        return null_cell(type).take(dstd::Vector<std::int64_t>(
+            static_cast<std::size_t>(c.length()), 0));
+    const dataframe::Expr in = dataframe::expr_col(0);
+    const dataframe::Series* inputs[] = {&c};
+    return dataframe::eval(
+        type.id == dataframe::TypeId::String
+            ? dataframe::expr_convert(dataframe::ConvertOp::String, in)
+            : dataframe::expr_cast(type.id, in),
+        inputs);
+}
+
+}  // namespace
+
+View Applier::align(View v, dstd::Vector<dataframe::query::VectorColumn> cols,
                     dstd::Span<const dataframe::query::VectorColumn> want) {
-    auto at = [&](dstd::StringView n) -> dstd::Optional<std::size_t> {
-        for (std::size_t i = 0; i < cols.size(); ++i)
-            if (cols[i].name == n) return i;
-        return dstd::nullopt;
-    };
+    // The columns only a batch can give: those of a type that the plan does not
+    // know, and lists and objects.
+    dstd::Vector<dstd::Pair<dstd::String, dataframe::DataType>> by_batch;
     dstd::Vector<dstd::String> order;
     for (const auto& w : want) {
         order.push_back(w.name);
-        const auto i = at(w.name);
-        const dataframe::TypeId to = w.type.id == dataframe::TypeId::Unknown
-                                         ? dataframe::TypeId::String
-                                         : w.type.id;
-        if (!i) {
-            v = v.with_column(std_str(w.name), dataframe::expr_lit_null(to));
+        const auto it = std::find_if(cols.begin(), cols.end(),
+                                     [&](auto& c) { return c.name == w.name; });
+        const bool is_there = it != cols.end();
+        const bool is_open = w.type.id == dataframe::TypeId::Unknown;
+        if (is_there && !is_open && it->type == w.type) continue;
+        if (is_open || dataframe::is_nested(w.type.id) ||
+            (is_there && (it->type.id == dataframe::TypeId::Unknown ||
+                          dataframe::is_nested(it->type.id)))) {
+            by_batch.emplace_back(w.name, w.type);
+            if (is_there)
+                it->type = w.type;
+            else
+                cols.push_back({w.name, w.type});
             continue;
         }
-        if (cols[*i].type == w.type) continue;
+        if (!is_there) {
+            v = v.with_column(std_str(w.name),
+                              dataframe::expr_lit_null(w.type.id));
+            cols.push_back({w.name, w.type});
+            continue;
+        }
         const dataframe::Expr c =
-            dataframe::expr_col(static_cast<std::int32_t>(*i));
+            dataframe::expr_col(static_cast<std::int32_t>(it - cols.begin()));
         v = v.with_column(
             std_str(w.name),
-            to == dataframe::TypeId::String
+            w.type.id == dataframe::TypeId::String
                 ? dataframe::expr_convert(dataframe::ConvertOp::String, c)
-                : dataframe::expr_cast(to, c));
+                : dataframe::expr_cast(w.type.id, c));
+        it->type = w.type;
     }
-    return v.with_lazy(v.lazy().select(std_strs(order)));
+    if (by_batch.empty()) return v.with_lazy(v.lazy().select(std_strs(order)));
+    dataframe::Schema schema;
+    for (const auto& w : want)
+        schema.fields.push_back(dataframe::Field{w.name, w.type, true});
+    return v.with_lazy(map_source(
+        v.lazy(), std::move(schema),
+        [by_batch = std::move(by_batch), order = std::move(order)](
+            dataframe::DataFrame f) -> dstd::Result<dataframe::DataFrame> {
+            const std::int64_t n = f.num_rows();
+            dataframe::DataFrame out;
+            for (const dstd::String& name : order) {
+                const std::int64_t at = f.column_index(name);
+                const auto typed = std::find_if(
+                    by_batch.begin(), by_batch.end(),
+                    [&](const auto& b) { return b.first == name; });
+                out.names.emplace_back(name);
+                if (typed == by_batch.end() && at >= 0) {
+                    out.columns.push_back(
+                        f.columns[static_cast<std::size_t>(at)].share());
+                    continue;
+                }
+                const dataframe::DataType type =
+                    typed == by_batch.end()
+                        ? dataframe::scalar(dataframe::TypeId::Unknown)
+                        : typed->second;
+                if (at < 0) {
+                    out.columns.push_back(
+                        type.id == dataframe::TypeId::Unknown
+                            ? dataframe::untyped_nulls(n)
+                            : null_cell(type).take(dstd::Vector<std::int64_t>(
+                                  static_cast<std::size_t>(n), 0)));
+                    continue;
+                }
+                auto column =
+                    as_type(f.columns[static_cast<std::size_t>(at)], type);
+                if (!column) return column.error();
+                out.columns.push_back(std::move(*column));
+            }
+            return out;
+        }));
+}
+
+void Applier::show_named(
+    View& v, dstd::Vector<dataframe::query::VectorColumn>& cols,
+    dstd::Span<const dataframe::query::VectorColumn> others) const {
+    const auto has = [](dstd::Span<const dataframe::query::VectorColumn> in,
+                        dstd::StringView n) {
+        return std::any_of(in.begin(), in.end(),
+                           [&](const auto& c) { return c.name == n; });
+    };
+    bool is_new = false;
+    dstd::Vector<dstd::String> names;
+    for (auto& c : cols) {
+        const dstd::String field(detail::window_inner(c.name));
+        if (c.name == detail::own_token(field) &&
+            (!schema_.args_fallback || common::has_args_prefix(field)) &&
+            has(others, field) && !has(cols, field)) {
+            c.name = field;
+            is_new = true;
+        }
+        names.push_back(c.name);
+    }
+    if (is_new) v = v.with_lazy(v.lazy().rename(std_strs(names)));
+}
+
+void Applier::add_hidden(
+    View& v, dstd::Vector<dataframe::query::VectorColumn>& cols,
+    dstd::Span<const dataframe::query::VectorColumn> others) const {
+    const auto has = [&](dstd::StringView n) {
+        return std::any_of(cols.begin(), cols.end(),
+                           [&](const auto& c) { return c.name == n; });
+    };
+    const std::size_t n_shown = cols.size();
+    for (std::size_t i = 0; i < n_shown; ++i) {
+        const dstd::StringView name = cols[i].name;
+        dstd::Vector<dstd::String> reads = hidden_reads(name, others);
+        const dstd::StringView path = detail::select_source_field(name);
+        if (detail::is_own_token(name) && schema_.args_fallback &&
+            detail::member_object(name).empty() &&
+            common::has_args_prefix(path)) {
+            dstd::String bare(name.substr(0, name.size() - path.size()));
+            bare += common::strip_args_prefix(path);
+            if (std::any_of(others.begin(), others.end(),
+                            [&](const auto& c) { return c.name == bare; }))
+                reads.push_back(std::move(bare));
+            else if (!detail::is_mark(name))
+                reads = hidden_reads(path, others);
+        }
+        for (dstd::String& hidden : reads) {
+            if (has(hidden) || has(detail::window_inner(hidden))) continue;
+            v = v.with_column(
+                std_str(hidden),
+                dataframe::expr_col(static_cast<std::int32_t>(i)));
+            cols.push_back({std::move(hidden), cols[i].type});
+        }
+    }
+    if (!schema_.args_fallback) return;
+    for (const auto& other : others) {
+        const dstd::String name(detail::select_source_field(other.name));
+        if (has(other.name) || other.name != detail::item_mark_token(name))
+            continue;
+        dstd::Vector<dataframe::Expr> marks;
+        detail::each_list_parent(
+            dstd::fmt<"args.{}">(name), [&](dstd::StringView parent) {
+                const dstd::String mark = detail::list_mark_token(parent);
+                for (std::size_t i = 0; i < cols.size(); ++i)
+                    if (cols[i].name == mark)
+                        marks.push_back(
+                            dataframe::expr_col(static_cast<std::int32_t>(i)));
+            });
+        if (marks.empty()) continue;
+        v = v.with_column(std_str(other.name), dataframe::expr_coalesce(marks));
+        cols.push_back({other.name, other.type});
+    }
 }
 
 dstd::Result<UnionRows> Applier::build_union(const duql::PipelineUnion& u) {
@@ -732,8 +899,15 @@ dstd::Result<UnionRows> Applier::build_union(const duql::PipelineUnion& u) {
         unions_.erase(it);
         return out;
     }
+    // A stage before the union can ask for its columns.
+    dstd::Span<const duql::PipelineStage> after = later_;
+    for (std::size_t i = 0; i < later_.size(); ++i)
+        if (std::get_if<duql::PipelineUnion>(&later_[i]) == &u)
+            after = later_.subspan(i + 1);
+    Joined joined{readers_after(after), joined_.traces};
+    joined.traces.push_back(detail::scan_plan_of(v_));
     dstd::Vector<dstd::String> text;
-    auto built = build(ctx_, *u.other, true, text);
+    auto built = build(ctx_, *u.other, text, false, false, &joined);
     if (!built) return built.error();
     return UnionRows{std::move(*built), std::move(text)};
 }
@@ -750,13 +924,17 @@ dstd::Vector<dstd::String> Applier::union_columns(
 }
 
 Status Applier::stage(const duql::PipelineUnion& u) {
-    leave_scan("union");
+    if (auto done = end_scan("union"); !done) return done;
     auto built = build_union(u);
     if (!built) return built.error();
     Built other = std::move(built->rows);
     lines.push_back(dstd::fmt<"union from {}:">(
         input_text(u.other->input, ctx_.sides->program)));
     for (const auto& line : built->lines) lines.push_back("  " + line);
+    show_named(other.view, other.cols, cols_);
+    show_named(v_, cols_, other.cols);
+    add_hidden(other.view, other.cols, cols_);
+    add_hidden(v_, cols_, other.cols);
     dstd::Vector<dataframe::query::VectorColumn> want;
     // A name the scan read for the stages is a name of the other rows too:
     // their column of it, else their arg. As a column of theirs it is visible.
@@ -767,33 +945,31 @@ Status Applier::stage(const duql::PipelineUnion& u) {
     for (const auto& c : cols_)
         if (!detail::is_own_token(c.name) ||
             theirs_at(detail::window_inner(c.name)) == other.cols.end())
-            want.push_back({c.name, c.type});
-    const std::size_t n_theirs = other.cols.size();
-    for (std::size_t i = 0; i < n_theirs; ++i)
-        for (const auto& hidden : hidden_reads(other.cols[i].name)) {
-            if (theirs_at(detail::window_inner(hidden)) != other.cols.end())
-                continue;
-            other.view = other.view.with_column(
-                std_str(hidden),
-                dataframe::expr_col(static_cast<std::int32_t>(i)));
-            other.cols.push_back({hidden, other.cols[i].type});
-        }
+            want.push_back({c.name, c.type, c.json, c.record});
     for (const auto& c : other.cols) {
         auto it = std::find_if(want.begin(), want.end(),
                                [&](const auto& w) { return w.name == c.name; });
-        if (it == want.end())
-            want.push_back({c.name, c.type});
-        else {
+        if (it == want.end()) {
+            want.push_back({c.name, c.type, c.json, c.record});
+        } else {
+            it->json = it->json || c.json;
+            it->record = it->record && c.record;
             auto shared = unify(c.name, it->type, c.type);
-            // A hidden column refuses no union: it reads as text there.
-            if (!shared && !detail::is_own_token(c.name)) return shared.error();
-            it->type = shared ? std::move(*shared)
-                              : dataframe::scalar(dataframe::TypeId::String);
+            // The plain type of an arg can be that of a root value only.
+            const bool by_root = is_typed_by_root(c.name);
+            if (!shared && !by_root && !detail::is_own_token(c.name))
+                return shared.error();
+            // A hidden column refuses no union: beside plain values a list
+            // reads null, and values of two types read as text.
+            const bool is_list = dataframe::is_nested(it->type.id);
+            if (shared)
+                it->type = std::move(*shared);
+            else if (!is_list && !dataframe::is_nested(c.type.id))
+                it->type = dataframe::scalar(dataframe::TypeId::String);
+            else if (is_list != by_root)
+                it->type = c.type;
         }
     }
-    for (auto& w : want)
-        if (w.type.id == dataframe::TypeId::Unknown)
-            w.type = dataframe::scalar(dataframe::TypeId::String);
     View mine = align(v_, cols_, want);
     View theirs = align(other.view, other.cols, want);
     v_ = v_.with_lazy(mine.lazy().concat(theirs.lazy()));

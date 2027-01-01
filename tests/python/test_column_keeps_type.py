@@ -441,7 +441,7 @@ def test_a_number_past_every_double_is_a_json_cell(tmp_path: Path, budget: int) 
     lazy.sink_trace(out)
     events = [_strict(line) for line in out.read_text().splitlines() if line.startswith("{")]
     cells = [e["args"]["k"] for e in events if "k" in e.get("args", {})]
-    assert Counter(_strict(c) if isinstance(c, str) else c for c in cells) == want
+    assert Counter(cells) == want
 
     count = col("args.k").count().alias("n")
     for frame in (lazy.collect(), lazy.group_by("args.k").agg(count).collect()):

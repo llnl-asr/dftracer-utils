@@ -12,7 +12,7 @@ namespace dftracer::utils::duql {
 /// Structured parse error with source location.
 struct DuqlError {
     dstd::String message;    ///< Error description.
-    std::size_t column = 0;  ///< Column in the line (0-indexed).
+    std::size_t column = 0;  ///< Letters before it in the line.
     dstd::String source;     ///< The source line holding the error.
     dstd::String indicator;  ///< Caret/tilde indicator line.
     std::size_t line = 1;    ///< Line of the error (1-indexed).

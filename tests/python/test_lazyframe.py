@@ -15,6 +15,7 @@ pa = pytest.importorskip("pyarrow")
 from dftracer.utils import DataFrame, LazyFrame, col, lazy  # noqa: E402
 from dftracer.utils import dftracer_utils_ext as _ext  # noqa: E402
 from dftracer.utils.errors import DFTUtilsNotFoundError  # noqa: E402
+from dftracer.utils.trace import TraceViewer  # noqa: E402
 
 _HAS_ARROW = hasattr(_ext, "LazyFrame")
 pytestmark = pytest.mark.skipif(not _HAS_ARROW, reason="extension built without Arrow support")
@@ -207,3 +208,20 @@ def test_head_by_keeps_first_n_rows_per_key_in_input_order():
         with Runtime(threads=threads) as rt:
             lf = LazyFrame(big.lazy(), rt)
             assert _dict(lf.head_by("k", 3).collect(1000)) == want
+
+
+@pytest.mark.parametrize("name", ["[rest]", "[rest_right]", "__rest", "[duql]gid", "[own]f"])
+def test_a_column_named_as_a_hidden_one_is_a_plain_column(name, tmp_path):
+    data = {name: [42, 43], "f": [0, 1]}
+    df = _df(data)
+    assert _dict(df.lazy().collect()) == data
+    assert _dict(df.lazy().select([name]).collect()) == {name: [42, 43]}
+    joined = df.lazy().join(_df({"f": [1], name: [7]}).lazy(), on="f").collect()
+    assert _dict(joined) == {name: [43], "f": [1], f"{name}_right": [7]}
+    assert _dict(df.lazy().group_by(name).agg({"f": "sum"}).sort_by(name).collect())[name] == [
+        42,
+        43,
+    ]
+    path = str(tmp_path / "t.pfw.gz")
+    df.lazy().sink_table(path)
+    assert _dict(TraceViewer(path).collect()) == data

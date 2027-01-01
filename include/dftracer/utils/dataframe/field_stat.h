@@ -534,17 +534,17 @@ struct FieldStat {
         return std::sqrt(variance(sample));
     }
     double skewness() const {
-        if (n < 1) return 0.0;
+        if (n == 0) return std::numeric_limits<double>::quiet_NaN();
         const double dn = static_cast<double>(n);
         const double c2 = cm2 / dn;
-        if (c2 <= 0.0) return 0.0;
+        if (c2 <= 0.0) return std::numeric_limits<double>::quiet_NaN();
         return (cm3 / dn) / std::pow(c2, 1.5);
     }
     double kurtosis() const {
-        if (n < 1) return 0.0;
+        if (n == 0) return std::numeric_limits<double>::quiet_NaN();
         const double dn = static_cast<double>(n);
         const double c2 = cm2 / dn;
-        if (c2 <= 0.0) return 0.0;
+        if (c2 <= 0.0) return std::numeric_limits<double>::quiet_NaN();
         return (cm4 / dn) / (c2 * c2) - 3.0;
     }
     /// The pandas estimators: the sample skewness G1 (needs three values) and

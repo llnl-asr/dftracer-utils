@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/error.h>
@@ -11,6 +10,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/evaluator.h>
 #include <dftracer/utils/duql/lookup.h>
+#include <dftracer/utils/duql/numbers.h>
 #include <dftracer/utils/json/json.h>
 #include <dftracer/utils/json/record_parser.h>
 #include <dftracer/utils/json/value.h>
@@ -44,51 +44,15 @@ bool in_window(bool has_ts, double ts, double dur, const ViewDefinition& view) {
     if (!view.window) return true;
     if (!has_ts) return false;
     const auto [begin, end] = *view.window;
+    if (begin >= end) return false;
     // A zero-duration event overlaps only where it starts.
     if (!view.window_overlap || dur <= 0) return begin <= ts && ts < end;
     return ts < end && ts + dur > begin;
 }
 
-// The time a schema time field holds, in microseconds; empty when it holds
-// no number and no ISO-8601 text.
-dstd::Optional<double> role_time(simdjson::dom::element t,
-                                 const ViewDefinition& view) {
-    double ts = 0;
-    if (t.get_double().get(ts) == simdjson::SUCCESS)
-        return ts * view.time_factor;
-    dstd::StringView text;
-    if (t.get_string().get(text) != simdjson::SUCCESS) return dstd::nullopt;
-    const auto us = dftracer::utils::trace::index::iso8601_micros(text);
-    if (!us) return dstd::nullopt;
-    return static_cast<double>(*us);
-}
-
-// The value the raw keys of a schema path reach, as has_path reads them.
-JsonValue at_raw_path(simdjson::dom::element root, dstd::StringView path) {
-    static thread_local dstd::String scratch;
-    return JsonValue(root).at_column(
-        dftracer::utils::common::column_name_view(path, scratch));
-}
-
-// The window test for a schema's time field, in its unit.
-bool in_role_window(simdjson::dom::element root, const ViewDefinition& view) {
-    const JsonValue t = at_raw_path(root, view.time_path);
-    if (!t.exists()) return false;
-    const auto ts = role_time(t.raw(), view);
-    if (!ts) return false;
-    double dur = 0;
-    if (view.window_overlap && !view.duration_path.empty()) {
-        const JsonValue d = at_raw_path(root, view.duration_path);
-        double v = 0;
-        if (d.exists() && d.raw().get_double().get(v) == simdjson::SUCCESS)
-            dur = v * view.duration_factor;
-    }
-    return in_window(true, *ts, dur, view);
-}
-
+// Only the dftracer decoder uses the DOM scan.
 bool in_window(simdjson::dom::element root, const ViewDefinition& view) {
     if (!view.window) return true;
-    if (!view.time_path.empty()) return in_role_window(root, view);
     double ts = 0, dur = 0;
     const bool has_ts = root["ts"].get_double().get(ts) == simdjson::SUCCESS;
     if (view.window_overlap &&
@@ -176,17 +140,25 @@ dstd::Optional<double> number_of(json::Value& v) {
 
 bool in_role_window(json::Value& root, const ViewDefinition& view) {
     auto time = [&](json::Value& t) -> dstd::Optional<double> {
-        if (t.type() == json::Value::Type::String) {
+        const bool is_text = t.type() == json::Value::Type::String;
+        double us;
+        bool is_exact_uint = false;
+        if (is_text) {
             const auto text = t.as_string();
-            const auto us =
-                text ? dftracer::utils::trace::index::iso8601_micros(*text)
-                     : dstd::nullopt;
-            if (!us) return dstd::nullopt;
-            return static_cast<double>(*us);
+            if (!text) return dstd::nullopt;
+            const auto start = trace::index::iso8601_micros(*text);
+            if (!start) return dstd::nullopt;
+            us = static_cast<double>(*start);
+        } else {
+            const auto d = number_of(t);
+            if (!d) return dstd::nullopt;
+            us = *d * view.time_factor;
+            if (us == 0x1p64 && view.time_factor == 1)
+                is_exact_uint = duql::parse_integer(t.raw()).has_value();
         }
-        const auto d = number_of(t);
-        if (!d) return dstd::nullopt;
-        return *d * view.time_factor;
+        if (!is_role_time(view.time_type, is_text, us, is_exact_uint))
+            return dstd::nullopt;
+        return us;
     };
     const auto ts = json::at_raw_path(root, view.time_path, time);
     if (!ts || !*ts) return false;
@@ -302,10 +274,8 @@ void PathNotes::add_to(detail::ScannedCatalogs& into) const {
     }
 }
 
-namespace {
-
 // A lookup that failed on a record left its error in its slot, since the
-// evaluator returns one value per record; the scan raises it between chunks.
+// evaluator returns one value per record.
 dstd::Result<void> check_lookups(const duql::Query& query) {
     if (const auto failure =
             duql::lookup_failure(duql::detail::QueryAccess::root(query)))
@@ -313,6 +283,8 @@ dstd::Result<void> check_lookups(const duql::Query& query) {
                                   failure->message);
     return {};
 }
+
+namespace {
 
 struct LineScan {
     const ViewScannerInput& input;
@@ -428,6 +400,10 @@ void scan_event(LineScan& ls, json::Value& event, dstd::StringView line) {
         if (json::detail::ValueAccess::broken(event)) {
             ls.pool.discard_last();
             ++batch.lines_invalid;
+            return;
+        }
+        if (!input.view.time_path.empty() && !ls.pool.back().has_time_role) {
+            ls.pool.discard_last();
             return;
         }
         batch.values_unconverted += ls.pool.back().unconverted;

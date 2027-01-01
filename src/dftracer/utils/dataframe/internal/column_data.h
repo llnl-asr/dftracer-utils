@@ -274,7 +274,7 @@ inline void and_validity(const dftu_series* a, const dftu_series* b,
     std::int64_t nulls = 0;
     for (std::int64_t i = 0; i < out->length; ++i)
         if (!((dst[i >> 3] >> (i & 7)) & 1)) ++nulls;
-    out->validity = std::move(v);
+    if (nulls != 0) out->validity = std::move(v);
     out->null_count = nulls;
 }
 

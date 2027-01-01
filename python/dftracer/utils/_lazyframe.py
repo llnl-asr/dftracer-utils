@@ -15,7 +15,6 @@ a column that frame lacks is an error then.
 
 from __future__ import annotations
 
-import copy
 import functools
 from typing import (
     TYPE_CHECKING,
@@ -54,6 +53,7 @@ from ._agg import (
     select_aggs,
     split_aggs,
     to_agg,
+    value_columns,
 )
 from ._aliases import install as _install_aliases
 from ._dataframe import (
@@ -711,8 +711,9 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
                 missing = [k for k in names if k not in current]
                 if missing:
                     raise KeyError(f"rename: no column named {missing[0]!r}")
-            native = _ext.LazyFrame.rename_columns(self, list(names), list(names.values()))
-            return self._renamed(native, names)
+            plan = self._with_scan_names(names)
+            native = _ext.LazyFrame.rename_columns(plan, list(names), list(names.values()))
+            return plan._renamed(native, names)
         native = _ext.LazyFrame.rename(self, list(names))
         current = list(_ext.LazyFrame.schema(self))
         if len(current) == len(names):
@@ -911,7 +912,8 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
         ``(by, on)`` with the spilling sort and merged under the plan's budget
         (:meth:`memory_budget`, else the automatic one), holding only the right
         rows of the current ``by`` group window, so neither plan is collected.
-        Rows come out ordered by ``(by, on)``, as the eager join returns them."""
+        Rows come out ordered by ``(by, on)``, as the eager join returns them.
+        Two number types compare as in :meth:`DataFrame.asof`."""
         return self._new(
             _ext.LazyFrame.asof(self, _as_plan(other), on, as_names(by), direction, tolerance)
         )
@@ -1412,48 +1414,6 @@ def _spec_strings(
     return strings
 
 
-def _value_columns(
-    plan: LazyFrame, flat: Sequence[str | Agg], taken: Iterable[str]
-) -> tuple[LazyFrame, list[str | Agg]]:
-    """``plan`` with each computed value, second column or UDAF argument of
-    ``flat`` made a hidden column first, and ``flat`` over those columns: the
-    streaming group-by aggregates columns by name, as ``LazyFrame.group_by``
-    over expressions does in the engine. The group-by drops the hidden
-    columns, since only keys and outputs leave it."""
-    used: set[str] | None = None
-    made: dict[int, Col] = {}
-
-    def named(e: Expr | None) -> Expr | None:
-        nonlocal plan, used
-        if e is None or type(e) is Col:
-            return e
-        hit = made.get(id(e))
-        if hit is None:
-            if used is None:
-                used = {*plan.columns, *taken}
-            name = free_name(f"__dftu_value_{len(made)}__", used)
-            used.add(name)
-            plan = plan.with_column(name, e)
-            hit = made[id(e)] = Col(name)
-        return hit
-
-    out: list[str | Agg] = []
-    for spec in flat:
-        if isinstance(spec, UdafAgg):
-            args = tuple(cast("Expr", named(a)) for a in spec.args)
-            if any(a is not b for a, b in zip(args, spec.args)):
-                spec = UdafAgg(spec.name, spec.handle, args, spec.out)
-        elif isinstance(spec, Agg):
-            value, by = named(spec.value), named(spec.by)
-            if value is not spec.value or by is not spec.by:
-                # The output keeps the name the computed value gave it.
-                out_name = spec.out
-                spec = copy.copy(spec)
-                spec.value, spec.by, spec._out = value, by, out_name
-        out.append(spec)
-    return plan, out
-
-
 def _agg_columns(specs: Iterable[str | Agg]) -> list[str]:
     """The columns ``specs`` aggregate."""
     names: list[str] = []
@@ -1698,7 +1658,10 @@ class LazyGroupBy(_LazyReduceVerbs, GroupTransforms[LazyFrame]):
         outs = [to_agg(s).out for s in flat]
         # A hidden value name never takes a name an aggregate reads, so a
         # missing input stays missing.
-        source, flat = _value_columns(source, flat, [*self._keys, *outs, *inputs])
+        plan = source
+        hidden, flat = value_columns(flat, lambda: [*plan.columns, *self._keys, *outs, *inputs])
+        for name, value in hidden.items():
+            source = source.with_column(name, value)
         strings = _spec_strings(flat, computed)
         out = self._grouped(_ext.LazyFrame.group_by(source, self._keys, strings))
         if not computed:
@@ -2170,7 +2133,8 @@ def scan_file(path: str, index_dir: str = "", format: str = "") -> LazyFrame:
     ``index_dir`` is the index directory an :class:`Indexer` built for the file
     (``Indexer([path], index_dir=...)``); the scan skips the chunks that index
     proves hold no matching row. Empty means the index beside the file. A file
-    with no index, or one that changed since it was indexed, is read whole.
+    with no index, or one that changed since it was indexed, is read whole. A
+    field of a trace that no record holds is a column of nulls.
     """
     return _ext.scan_file(path, index_dir, format)
 

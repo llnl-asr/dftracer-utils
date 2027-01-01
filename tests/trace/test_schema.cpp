@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -70,9 +71,12 @@ struct ArgsGen {
 };
 
 // The value a column walk finds at `segs[i..]` below `node`: a shorter member
-// name first, the first member of a name, an index into a list.
+// name first, the first member of a name, an index into a list. The value it
+// reaches first at the first `i` names, for each i in `reached`, owns them.
 bool walk(simdjson::dom::element node, dstd::Span<const dstd::String> segs,
-          std::size_t i, simdjson::dom::element& found) {
+          std::size_t i, simdjson::dom::element& found,
+          dstd::Set<std::size_t>& reached) {
+    if (!reached.insert(i).second) return false;
     if (i == segs.size()) {
         found = node;
         return true;
@@ -87,7 +91,7 @@ bool walk(simdjson::dom::element node, dstd::Span<const dstd::String> segs,
         }
         simdjson::dom::element el;
         if (node.at(index).get(el)) return false;
-        return walk(el, segs, i + 1, found);
+        return walk(el, segs, i + 1, found, reached);
     }
     if (!node.is_object()) return false;
     dstd::String name;
@@ -96,7 +100,7 @@ bool walk(simdjson::dom::element node, dstd::Span<const dstd::String> segs,
         name += segs[j];
         for (auto field : simdjson::dom::object(node)) {
             if (dstd::StringView(field.key) != dstd::StringView(name)) continue;
-            if (walk(field.value, segs, j + 1, found)) return true;
+            if (walk(field.value, segs, j + 1, found, reached)) return true;
             break;
         }
     }
@@ -168,8 +172,10 @@ void check_column_walks(dstd::StringView args) {
         for (const dstd::String& key : keys) {
             CAPTURE(key);
             simdjson::dom::element want;
-            const bool scalar = walk(ref_root, split_key(key), 0, want) &&
-                                !want.is_object() && !want.is_array();
+            dstd::Set<std::size_t> reached;
+            const bool scalar =
+                walk(ref_root, split_key(key), 0, want, reached) &&
+                !want.is_object() && !want.is_array();
             const ArgsValueProxy got = ev->args[key];
             const bool held = ev->args.raw().find(key) != ev->args.raw().end();
             CHECK(held == scalar);
@@ -386,21 +392,28 @@ TEST_SUITE("event-format") {
         "a flat key two paths reach holds the value of the shorter names") {
         // The args the scan gives for each: a path walk tries the shorter
         // member name first, so of two values at one key the one whose first
-        // differing member has the shorter name wins, a container too.
+        // differing member has the shorter name wins, a container too. What
+        // loses its key leaves nothing below it.
         const dstd::Pair<const char*, const char*> cases[] = {
-            {R"({"q":0,"a":{"b":1},"a.b":{"c":2}})", "a.b.c=2 a.b=1 q=0"},
+            {R"({"q":0,"a":{"b":1},"a.b":{"c":2}})", "a.b=1 q=0"},
             {R"({"a.b":5,"a":{"b":1}})", "a.b=1"},
             {R"({"a":{"b":{"c":1}},"a.b":5})", "a.b.c=1"},
             {R"({"a.b":5,"a":{"b":{"c":1}}})", "a.b.c=1"},
             {R"({"a":{"b":{}},"a.b":5})", ""},
-            {R"({"a":{"b.c":5},"a.b":{"c":{"d":1}}})", "a.b.c.d=1 a.b.c=5"},
+            {R"({"a":{"b.c":5},"a.b":{"c":{"d":1}}})", "a.b.c=5"},
             {R"({"a.b":{"c":2},"a":{"b":{"c":3}}})", "a.b.c=3"},
             {R"({"a":[5],"a.0":7})", "a.0=5"},
             {R"({"a.0":7,"a":[5]})", "a.0=5"},
             {R"({"a.b":null,"a":{"b":1}})", "a.b=1"},
             {R"({"a.b":{},"a":{"b":1}})", "a.b=1"},
-            {R"({"a":{"b":1},"b":0,"a.b":{"c":2},"a.b":3})",
-             "a.b.c=2 a.b=1 b=0"},
+            {R"({"a":{"b":9},"a.b":[1,2]})", "a.b=9"},
+            {R"({"a.b":[1,2],"a":{"b":{"0":9}}})", "a.b.0=9"},
+            {R"({"a":{"b":[]},"a.b":[1,2]})", ""},
+            {R"({"a":{"b":{"x":7}},"a.b":{"x":5,"y":1}})", "a.b.x=7"},
+            {R"({"a":{"c":1},"a.b":{"x":1}})", "a.b.x=1 a.c=1"},
+            // The one that beats a.b.c loses a.b itself.
+            {R"({"a.b.c":3,"a.b":{"c":2},"a":{"b":1}})", "a.b.c=3 a.b=1"},
+            {R"({"a":{"b":1},"b":0,"a.b":{"c":2},"a.b":3})", "a.b=1 b=0"},
         };
         const auto render = [](const DFTracerEvent& ev) {
             dstd::Vector<dstd::String> kv;

@@ -113,6 +113,9 @@ Opt<T> read(const Series& s, TypeId t) {
 Opt<std::int64_t> as_ints(const Series& s) {
     return read<std::int64_t>(s, TypeId::Int64);
 }
+Opt<std::uint64_t> as_uints(const Series& s) {
+    return read<std::uint64_t>(s, TypeId::Uint64);
+}
 Opt<double> as_dbls(const Series& s) {
     return read<double>(s, TypeId::Float64);
 }
@@ -372,11 +375,14 @@ TEST_CASE("coalesce takes the first present operand in order") {
 
     const Series u = uints({U64_MAX, dstd::nullopt});
     const Series i = ints({1, 2});
-    CHECK(as_ints(run(
-              dataframe::expr_coalesce(
-                  dftu_utils_test::span_of<dftracer::utils::dataframe::Expr>(
-                      {c0(), c1()})),
-              {&u, &i})) == Opt<std::int64_t>{dstd::nullopt, 2});
+    const Expr both[] = {c0(), c1()};
+    // Int64 for any values, also where none is negative.
+    CHECK(as_ints(run(dataframe::expr_coalesce(both), {&u, &i})) ==
+          Opt<std::int64_t>{dstd::nullopt, 2});
+    CHECK(as_ints(run(dataframe::expr_coalesce(both), {&i, &u})) ==
+          Opt<std::int64_t>{1, 2});
+    CHECK(as_uints(run(dataframe::expr_coalesce(both), {&u, &u})) ==
+          Opt<std::uint64_t>{U64_MAX, dstd::nullopt});
 
     const Series s = strs({dstd::nullopt, "x"});
     const Series t = strs({"y", "z"});
@@ -390,6 +396,22 @@ TEST_CASE("coalesce takes the first present operand in order") {
                     dftu_utils_test::span_of<dftracer::utils::dataframe::Expr>(
                         {c0(), c1()})),
                 {&s, &i}));
+}
+
+TEST_CASE("a column of nulls reads as the type that is known of it") {
+    const Series none = ints({dstd::nullopt, dstd::nullopt});
+    const Series some = ints({dstd::nullopt, 1});
+    const Series text = strs({"a", dstd::nullopt});
+    const Expr column = dataframe::expr_typed_col(0, TypeId::String);
+    CHECK(dataframe::expr_col_index(column) == 0);
+    const Expr args[] = {column, dataframe::expr_lit_str("z")};
+    const Expr e = dataframe::expr_coalesce(args);
+    CHECK(as_strs(run(e, {&none})) == Opt<dstd::String>{"z", "z"});
+    CHECK(as_strs(run(e, {&text})) == Opt<dstd::String>{"a", "z"});
+    CHECK(refused(e, {&some}));
+    const std::int32_t to_one[] = {1};
+    CHECK(as_strs(run(dataframe::expr_remap_cols(e, to_one), {&text, &none})) ==
+          Opt<dstd::String>{"z", "z"});
 }
 
 TEST_CASE("coalesce of no operands ends the process" * doctest::skip()) {
@@ -427,12 +449,31 @@ TEST_CASE("least and greatest are null when any operand is null") {
                       {c0(), c1()}),
                   true),
               {&u, &i})) == Opt<std::int64_t>{-1});
-    CHECK(as_ints(run(
-              dataframe::expr_extreme(
-                  dftu_utils_test::span_of<dftracer::utils::dataframe::Expr>(
-                      {c0(), c1()}),
-                  false),
-              {&u, &i})) == Opt<std::int64_t>{dstd::nullopt});
+    const Expr both[] = {c0(), c1()};
+    CHECK(as_uints(run(dataframe::expr_extreme(both, false), {&u, &i})) ==
+          Opt<std::uint64_t>{U64_MAX});
+    const Series more = uints({U64_MAX, 1, 5});
+    const Series less = ints({-1, 7, 5});
+    CHECK(as_uints(run(dataframe::expr_extreme(both, false), {&more, &less})) ==
+          Opt<std::uint64_t>{U64_MAX, 7, 5});
+    CHECK(as_ints(run(dataframe::expr_extreme(both, true), {&more, &less})) ==
+          Opt<std::int64_t>{-1, 1, 5});
+    Expr orders[] = {c0(), c1(), dataframe::expr_col(2)};
+    const Series third = ints({3, -9, 6});
+    dstd::Vector<std::int32_t> at{0, 1, 2};
+    do {
+        for (std::size_t k = 0; k < 3; ++k)
+            orders[k] = dataframe::expr_col(at[k]);
+        CHECK(as_uints(run(dataframe::expr_extreme(orders, false),
+                           {&more, &less, &third})) ==
+              Opt<std::uint64_t>{U64_MAX, 7, 6});
+        CHECK(as_ints(run(dataframe::expr_extreme(orders, true),
+                          {&more, &less, &third})) ==
+              Opt<std::int64_t>{-1, -9, 5});
+    } while (std::next_permutation(at.begin(), at.end()));
+    const Expr three[] = {c0(), c1(), dataframe::lit(0.5)};
+    CHECK(as_dbls(run(dataframe::expr_extreme(three, false), {&u, &i})) ==
+          Opt<double>{static_cast<double>(U64_MAX)});
 
     const Series big = ints({9007199254740993});
     const Series d = dbls({9007199254740992.0});
@@ -458,6 +499,24 @@ TEST_CASE("least and greatest are null when any operand is null") {
                       {c0(), c1()}),
                   true),
               {&s, &t})) == Opt<dstd::String>{"a", "B"});
+}
+
+TEST_CASE("least and greatest refuse two columns of a type with no order") {
+    const dstd::Vector<std::int64_t> low{1, 5};
+    const dstd::Vector<std::int64_t> high{2, 4};
+    const Series a = dataframe::test_types::make_decimal128(low, 10, 2);
+    const Series b = dataframe::test_types::make_decimal128(high, 10, 2);
+    const Expr both[] = {c0(), c1()};
+    const dstd::Vector<const Series*> in{&a, &b};
+    for (const bool least : {true, false}) {
+        const auto got =
+            dataframe::eval(dataframe::expr_extreme(both, least), in);
+        REQUIRE_FALSE(got.has_value());
+        CHECK(got.error().format().find("least/greatest of decimal") !=
+              dstd::String::npos);
+        CHECK(got.error().format().find("has no ordering") !=
+              dstd::String::npos);
+    }
 }
 
 TEST_CASE("concat joins strings and is null when any operand is null") {
@@ -870,6 +929,43 @@ TEST_CASE("list functions") {
 
     const Series i = ints({1});
     CHECK(refused(dataframe::expr_list_size(c0()), {&i}));
+}
+
+TEST_CASE("a list contains the value of its row") {
+    const Series l =
+        make_list({0, 3, 3, 3, 5}, ints({1, 2, 3, 4, dstd::nullopt}),
+                  {true, true, false, true});
+    const Expr has = dataframe::expr_list_contains_col(c0(), c1());
+    const auto rows = [&](const Series& list, const Series& value) {
+        return as_bools(run(has, {&list, &value}));
+    };
+    CHECK(rows(l, ints({2, 2, 2, 2})) ==
+          Opt<bool>{true, false, dstd::nullopt, false});
+    CHECK(rows(l, dbls({2.5, 1.0, 1.0, 4.0})) ==
+          Opt<bool>{false, false, dstd::nullopt, true});
+    CHECK(rows(l, ints({dstd::nullopt, dstd::nullopt, 1, 4})) ==
+          Opt<bool>{dstd::nullopt, dstd::nullopt, dstd::nullopt, true});
+    CHECK(rows(l, strs({"1", "1", "1", "4"})) ==
+          Opt<bool>{false, false, dstd::nullopt, false});
+    const Series top = make_list({0, 1, 2}, uints({U64_MAX, 1}), {true, true});
+    CHECK(rows(top, ints({-1, 1})) == Opt<bool>{false, true});
+    const Series text =
+        make_list({0, 2, 3}, strs({"a", "", "b"}), {true, true});
+    CHECK(rows(text, strs({"", "a"})) == Opt<bool>{true, false});
+    const Series flags =
+        make_list({0, 1, 2}, bools({true, false}), {true, true});
+    CHECK(rows(flags, bools({true, true})) == Opt<bool>{true, false});
+    const Series one = ints({1});
+    CHECK(refused(has, {&one, &one}));
+}
+
+TEST_CASE("select of a signed and a UInt64 column needs a cast") {
+    const Series cond = bools({true, false});
+    const Series u = uints({1, 2});
+    const Series i = ints({3, 4});
+    CHECK(refused(dataframe::expr_select(c0(), dataframe::expr_col(1),
+                                         dataframe::expr_col(2)),
+                  {&cond, &u, &i}));
 }
 
 TEST_CASE("literals broadcast to a column of their type") {

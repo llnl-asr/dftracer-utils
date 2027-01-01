@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/agg/lower.h>
+#include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/value_key.h>
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/fatal.h>
@@ -11,11 +12,14 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/heap_page.h>
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -141,6 +145,10 @@ dstd::Vector<dstd::String> agg_group_key(const AggState& st, std::int64_t g) {
 
 // A string up to this long lives inside the std::string object.
 static const std::size_t SSO_CAPACITY = dstd::String().capacity();
+
+static const std::size_t FULL_STORE_BYTES =
+    memory::detail::page_small_block_bytes(
+        DDSketch::MAX_BINS * sizeof(std::uint32_t), alignof(std::uint32_t));
 
 namespace {
 
@@ -281,27 +289,109 @@ std::size_t agg_approx_bytes(const AggState& st) {
                      cells.carry.capacity() *
                          sizeof(dstd::Pair<std::uint32_t, std::int64_t>);
         if (st.dyn_has_sketch)
-            for (const dstd::Vector<DynSketchCell>& cells : st.dyn_sketch)
+            for (const auto& cells : st.dyn_sketch) {
+                total += cap_bytes(cells);
                 for (const DynSketchCell& c : cells)
-                    total += sizeof(DynSketchCell) + c.sketch.memory_usage() -
-                             sizeof(c.sketch);
+                    total += c.sketch.memory_usage() - sizeof(c.sketch);
+            }
     }
     return total;
 }
 
+std::size_t agg_sketch_spill_bytes(const AggState& st) {
+    std::size_t total = 0;
+    auto count = [&](const DDSketch& sketch) {
+        const auto bytes = sizeof(std::uint32_t) + sketch.serialized_size();
+        const auto live = sketch.memory_usage();
+        if (bytes > live) total += bytes - live;
+    };
+    for (const auto& sketch : st.sketches) count(sketch);
+    for (const auto& sketch : st.msk) count(sketch);
+    for (const auto& cells : st.dyn_sketch)
+        for (const auto& cell : cells) count(cell.sketch);
+    return total;
+}
+
 std::size_t agg_sketch_growth_bytes(const AggState& st) {
-    return dstd::bits::mul_sat(
-        static_cast<std::size_t>(agg_group_count(st)),
-        st.n_msk * MergeSketch::MAX_BINS * sizeof(std::uint32_t));
+    std::size_t total = 0;
+    auto count = [&](const DDSketch& sketch) {
+        const auto held = sketch.memory_usage() - sizeof(sketch);
+        total = dstd::bits::add_sat(
+            total, DDSketch::MAX_HEAP_BYTES -
+                       std::min(held, DDSketch::MAX_HEAP_BYTES));
+    };
+    for (const auto& sketch : st.sketches) count(sketch);
+    for (const auto& sketch : st.msk) count(sketch);
+    for (const auto& cells : st.dyn_sketch)
+        for (const auto& cell : cells) count(cell.sketch);
+    return total;
+}
+
+std::size_t agg_numeric_sketch_bytes(const AggState& st,
+                                     dstd::Span<const Series* const> values,
+                                     bool per_row) {
+    if (!st.n_sketch) return 0;
+    auto bound = [&](std::size_t field) -> std::size_t {
+        const auto col = static_cast<std::size_t>(st.field_vc[field]);
+        const auto* v = col < values.size() ? values[col] : nullptr;
+        if (!v || !v->is_flat() ||
+            value_domain(v->type()) != ValueDomain::Numeric)
+            return DDSketch::MAX_HEAP_BYTES;
+        double lo = std::numeric_limits<double>::infinity(), hi = 0;
+        for (std::int64_t i = 0; i < v->length(); ++i) {
+            if (v->is_null(i)) continue;
+            const double x = read_f64(*v, i);
+            if (x < 0 || !std::isfinite(x)) return DDSketch::MAX_HEAP_BYTES;
+            if (x == 0) continue;
+            lo = std::min(lo, x);
+            hi = std::max(hi, x);
+        }
+        if (hi == 0) return 0;
+        std::size_t rows_to_grow = DDSketch::INLINE_BINS + 1;
+        if (per_row) {
+            const auto slot = static_cast<std::size_t>(st.field_sketch[field]);
+            for (auto i = slot; i < st.sketches.size(); i += st.n_sketch) {
+                const auto& s = st.sketches[i];
+                if (s.empty()) continue;
+                if (s.store_bins() || s.count() >= DDSketch::INLINE_BINS)
+                    return FULL_STORE_BYTES;
+                rows_to_grow = std::min(
+                    rows_to_grow, DDSketch::INLINE_BINS + 1 -
+                                      static_cast<std::size_t>(s.count()));
+                lo = std::min(lo, s.min());
+                hi = std::max(hi, s.max());
+            }
+        }
+        if (lo < std::numeric_limits<double>::min()) return FULL_STORE_BYTES;
+        // Allow a neighbouring key at either edge for the SIMD logarithm.
+        static const double LOG_GAMMA = DDSketch{}.log_gamma();
+        const double first = std::ceil(std::log(lo) / LOG_GAMMA) - 1;
+        const double last = std::ceil(std::log(hi) / LOG_GAMMA) + 1;
+        if (per_row) {
+            // Morsels can fold into the same group. Inside one common key
+            // range a dense store needs at least INLINE_BINS + 1 rows.
+            // An outlier can open a whole store on its own.
+            constexpr int HALF = DDSketch::MAX_BINS / 2;
+            if (first < -HALF || last >= HALF) return FULL_STORE_BYTES;
+            return (FULL_STORE_BYTES + rows_to_grow - 1) / rows_to_grow;
+        }
+        // The whole column bounds every group. A store doubles its
+        // capacity only when the new span needs it.
+        const auto width = static_cast<std::size_t>(last - first + 1);
+        const auto bins = std::min<std::size_t>(2 * width, DDSketch::MAX_BINS);
+        return memory::detail::page_small_block_bytes(
+            bins * sizeof(std::uint32_t), alignof(std::uint32_t));
+    };
+    std::size_t bytes = 0;
+    for (std::size_t field = 0; field < st.field_sketch.size(); ++field)
+        if (st.field_sketch[field] >= 0)
+            bytes = dstd::bits::add_sat(bytes, bound(field));
+    return bytes;
 }
 
 std::size_t agg_group_object_bytes(dstd::Span<const AggSpec> specs) {
     AggStatePtr st = agg_new(dstd::Vector<AggSpec>(specs.begin(), specs.end()));
-    // A growing sketch's store starts on its first value, at this size.
-    MergeSketch first;
-    first.add(1.0);
-    const std::size_t msk_bytes = first.memory_usage();
-    return st->n_sketch * sizeof(DDSketch) + st->n_msk * msk_bytes +
+    return (st->n_sketch + st->n_msk) * sizeof(DDSketch) +
            st->n_qv * sizeof(dstd::Vector<double>) +
            st->n_kmv * sizeof(KmvMap) + st->n_lst * sizeof(ListItems) +
            st->n_ss * sizeof(SpaceSavingMap) +
@@ -309,9 +399,27 @@ std::size_t agg_group_object_bytes(dstd::Span<const AggSpec> specs) {
            st->n_occ * sizeof(AggState::OccDeltas);
 }
 
-std::size_t agg_full_sketch_bytes(dstd::Span<const AggSpec> specs) {
+std::size_t agg_full_sketch_bytes(dstd::Span<const AggSpec> specs,
+                                  dstd::Span<const Series* const> values) {
     AggStatePtr st = agg_new(dstd::Vector<AggSpec>(specs.begin(), specs.end()));
-    return st->n_msk * MergeSketch::MAX_BINS * sizeof(std::uint32_t);
+    std::size_t bytes = agg_numeric_sketch_bytes(*st, values, false);
+    dstd::String scratch;
+    for (const auto col : st->msk_val_col) {
+        const auto at = static_cast<std::size_t>(col);
+        const Series* v = at < values.size() ? values[at] : nullptr;
+        bool has_negative =
+            !v || !v->is_flat() ||
+            (v->type() != TypeId::String && v->type() != TypeId::LargeString);
+        if (!has_negative)
+            for (std::int64_t i = 0; i < v->length(); ++i)
+                if (!v->is_null(i) &&
+                    sketch_may_have_negative_bins(v->string_at(i), scratch)) {
+                    has_negative = true;
+                    break;
+                }
+        bytes += has_negative ? DDSketch::MAX_HEAP_BYTES : FULL_STORE_BYTES;
+    }
+    return bytes;
 }
 
 namespace {

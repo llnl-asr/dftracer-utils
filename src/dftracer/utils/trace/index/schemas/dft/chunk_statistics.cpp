@@ -160,7 +160,8 @@ std::uint64_t text_bytes(std::size_t capacity) noexcept {
 
 template <class V>
 std::uint64_t map_heap_bytes(const StatMap<V>& m,
-                             ChunkStatistics::HeapMemo::Map& memo) noexcept {
+                             ChunkStatistics::HeapMemo::Map& memo,
+                             bool for_encode) noexcept {
     using Map = dstd::StringViewMap<V>;
     const auto& entries = m.values();
     if (memo.entries != entries.data() || entries.size() < memo.size ||
@@ -180,6 +181,14 @@ std::uint64_t map_heap_bytes(const StatMap<V>& m,
     if constexpr (std::is_same_v<V, dstd::String>)
         for (const auto& entry : entries)
             values += text_bytes(entry.second.capacity());
+    if constexpr (std::is_same_v<V, DDSketch>)
+        for (const auto& [name, sketch] : entries) {
+            auto bytes = sketch.memory_usage();
+            if (for_encode)
+                bytes = std::max(
+                    bytes, sizeof(std::uint32_t) + sketch.serialized_size());
+            values += bytes - sizeof(DDSketch);
+        }
     return values + entries.capacity() * sizeof(typename Map::value_type) +
            m.bucket_count() * sizeof(typename Map::bucket_type) + memo.text;
 }
@@ -192,12 +201,12 @@ ChunkStatistics::HeapMemo& ChunkStatistics::HeapMemo::operator=(
     return *this;
 }
 
-std::uint64_t ChunkStatistics::heap_bytes() const noexcept {
+std::uint64_t ChunkStatistics::heap_bytes(bool for_encode) const noexcept {
     HeapMemo::Map* memo = heap_memo.maps;
     // Each map keeps its own memo, by its place in the list.
-    auto sum = [memo](const auto&... maps) mutable {
+    auto sum = [memo, for_encode](const auto&... maps) mutable {
         std::uint64_t n = 0;
-        ((n += map_heap_bytes(maps, *memo++)), ...);
+        ((n += map_heap_bytes(maps, *memo++, for_encode)), ...);
         return n;
     };
     return sum(category_counts, name_counts, pid_tid_counts,
@@ -205,6 +214,8 @@ std::uint64_t ChunkStatistics::heap_bytes() const noexcept {
                name_duration_sums, name_duration_sum_sqs, name_category,
                cat_duration_sketches, cat_duration_sums, pid_duration_sketches,
                pid_duration_sums) +
+           (for_encode ? duration_sketch.serialized_size()
+                       : duration_sketch.memory_usage() - sizeof(DDSketch)) +
            timestamp_histogram.bins().capacity() *
                sizeof(timestamp_histogram.bins()[0]);
 }
@@ -401,21 +412,24 @@ dstd::Vector<std::uint8_t> ChunkStatistics::serialize_sketch_map(
     dstd::Vector<std::uint8_t> buf;
     auto num = static_cast<std::uint32_t>(sketches.size());
 
-    // NOTE(perf): pre-reserve header + estimated ~512 bytes per sketch entry
-    buf.reserve(sizeof(std::uint32_t) + num * 512);
+    std::size_t bytes = sizeof(std::uint32_t);
+    for (const auto& [key, sketch] : sketches)
+        bytes +=
+            2 * sizeof(std::uint32_t) + key.size() + sketch.serialized_size();
+    buf.reserve(bytes);
 
     dstd::append_u32_le(buf, num);
 
-    dstd::Vector<std::uint8_t> sketch_blob;
     for (const auto& [key, sketch] : sketches) {
-        sketch.serialize_into(sketch_blob);
         auto key_size = static_cast<std::uint32_t>(key.size());
-        auto blob_size = static_cast<std::uint32_t>(sketch_blob.size());
+        auto blob_size = static_cast<std::uint32_t>(sketch.serialized_size());
 
         dstd::append_u32_le(buf, key_size);
         buf.insert(buf.end(), key.data(), key.data() + key_size);
         dstd::append_u32_le(buf, blob_size);
-        buf.insert(buf.end(), sketch_blob.begin(), sketch_blob.end());
+        const auto at = buf.size();
+        buf.resize(at + blob_size);
+        sketch.write_to(buf.data() + at);
     }
 
     return buf;

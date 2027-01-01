@@ -277,10 +277,20 @@ static const char *text_of(const dftracer::utils::dstd::Error &error) {
     return error.message().empty() ? error.name().data() : error.c_str();
 }
 
+// Raises `type` with `text`. A byte that is no UTF-8, such as one of a file
+// name, shows as an escape.
+static void raise_text(PyObject *type, dstd::StringView text) {
+    PyObject *message = PyUnicode_DecodeUTF8(
+        text.data(), static_cast<Py_ssize_t>(text.size()), "backslashreplace");
+    if (message == nullptr) return;
+    PyErr_SetObject(type, message);
+    Py_DECREF(message);
+}
+
 void set_py_error(const dftracer::utils::dstd::Error &error) {
     if (set_exit_cancel(error)) return;
     if (raise_held(error)) return;
-    PyErr_SetString(py_error_type_for(error), text_of(error));
+    raise_text(py_error_type_for(error), text_of(error));
 }
 
 void set_py_error(const dftracer::utils::dstd::Error &error,
@@ -294,15 +304,15 @@ void set_typed_py_error(const std::exception &e) {
     if (const auto *de = dynamic_cast<const PyErrorException *>(&e)) {
         if (set_exit_cancel(de->error())) return;
         if (raise_held(de->error())) return;
-        PyErr_SetString(py_error_type_for(de->error()), text_of(de->error()));
+        raise_text(py_error_type_for(de->error()), text_of(de->error()));
     } else if (dynamic_cast<const std::invalid_argument *>(&e)) {
-        PyErr_SetString(g_dft_value_error, e.what());
+        raise_text(g_dft_value_error, e.what());
     } else if (dynamic_cast<const std::out_of_range *>(&e)) {
-        PyErr_SetString(PyExc_KeyError, e.what());
+        raise_text(PyExc_KeyError, e.what());
     } else if (dynamic_cast<const std::bad_alloc *>(&e)) {
         PyErr_NoMemory();
     } else {
-        PyErr_SetString(g_dft_error, e.what());
+        raise_text(g_dft_error, e.what());
     }
 }
 

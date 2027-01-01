@@ -18,8 +18,8 @@ namespace dftracer::utils::dataframe {
 
 /// The plan column that carries, as one Struct, the columns a scan returns
 /// beyond the plan's schema. Never part of a collected frame or a public
-/// schema.
-inline constexpr dstd::StringView REST_COLUMN = "__rest";
+/// schema. The first byte is no UTF-8, so no user column has this name.
+inline constexpr dstd::StringView REST_COLUMN = "\xFF[rest]";
 
 /// A flat Struct of `rows` rows over `fields` named `names`. Unlike
 /// Series::structs it keeps the length of a struct with no fields.

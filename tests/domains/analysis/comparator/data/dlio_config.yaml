@@ -3,35 +3,35 @@ train:
     type: mixture
     n_components: 2
     components:
-      - weight: 0.19899424879725694
+      - weight: 0.19902954308570803
         params:
           type: normal
-          mean: 0.0001823823530715676
-          stdev: 3.4343146038708205e-05
-      - weight: 0.8010057512027424
+          mean: 0.00018236621967613714
+          stdev: 3.4341661335064215e-05
+      - weight: 0.8009704569142915
         params:
           type: normal
-          mean: 0.00038967849300656853
-          stdev: 0.00010999362180306444
-    max_bound: 0.0005726425395781332
+          mean: 0.00038964191443924083
+          stdev: 0.00010996474097144207
+    max_bound: 0.0005725852753241754
 reader:
   preprocess_time:
     type: mixture
     n_components: 3
     components:
-      - weight: 0.2731550111161462
+      - weight: 0.2764127006541685
         params:
           type: normal
-          mean: 0.00012283580877489554
-          stdev: 2.0027633266408587e-05
-      - weight: 0.5522680965754156
+          mean: 0.00012303662606388995
+          stdev: 2.013980085212332e-05
+      - weight: 0.5478965479958456
         params:
           type: normal
-          mean: 0.00020175216303682032
-          stdev: 3.663843887149761e-05
-      - weight: 0.1745768923084375
+          mean: 0.00020191974898184923
+          stdev: 3.623481059405333e-05
+      - weight: 0.1756907513499854
         params:
           type: normal
-          mean: 0.00027041060712004375
-          stdev: 1.2285961260357298e-05
-    max_bound: 0.00027872835803603014
+          mean: 0.0002704358889048761
+          stdev: 1.2211527535184592e-05
+    max_bound: 0.00027870048520022657

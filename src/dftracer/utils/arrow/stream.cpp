@@ -235,14 +235,13 @@ class LazyBody final : public StreamBody {
         dstd::Result<void> named_ok = detail::check_field_names(st);
         if (!named_ok) return fail(named_ok.error().c_str(), EINVAL);
         if (!open_) {
-            // Every batch has the schema of the first one; a batch of another
-            // layout is converted to it, which copies the text it changes.
-            if (!is_first) {
-                dstd::Result<Series> shaped =
-                    conform_batch(std::move(st), *fixed_.get());
-                if (!shaped) return fail(shaped.error().c_str(), EIO);
-                st = std::move(*shaped);
-            }
+            // Every batch has the schema that prepare() fixed; a batch of
+            // another layout is converted to it, which copies the text it
+            // changes.
+            dstd::Result<Series> shaped =
+                conform_batch(std::move(st), *fixed_.get());
+            if (!shaped) return fail(shaped.error().c_str(), EIO);
+            st = std::move(*shaped);
             detail::column_array(st, out);
             return 0;
         }
@@ -341,6 +340,16 @@ int LazyBody::prepare() {
             dstd::Result<void> named =
                 detail::column_schema(joined_first_, fixed_.get());
             if (!named) return fail(named.error().c_str(), EINVAL);
+            // Only the rows tell the type of such a column, and a block of
+            // nulls can come before its text, which a scan gives as views.
+            for (std::size_t i = 0;
+                 first.num_rows() > 0 && i < declared_.fields.size(); ++i) {
+                ArrowSchema* column = fixed_->children[i];
+                if (declared_.fields[i].type.id == dataframe::TypeId::Unknown &&
+                    dstd::StringView(column->format) == "u" &&
+                    ArrowSchemaSetFormat(column, "vu") != NANOARROW_OK)
+                    return fail("to_arrow_stream: out of memory", ENOMEM);
+            }
             detail::set_frame_metadata(first, fixed_.get());
             hold_first(std::move(first));
         } else {

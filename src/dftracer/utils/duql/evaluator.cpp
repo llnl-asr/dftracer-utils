@@ -1554,14 +1554,18 @@ struct MapRecord {
                 return Truth::Unknown;
             return leaf(it->second.value);
         }
-        bool array = false;
+        bool is_array = false;
         for (const auto& [key, cell] : fields) {
+            if (cell.kind == Cell::Kind::Array && key == f.path) {
+                is_array = true;
+                continue;
+            }
             if (!is_position_of(key, f.path)) continue;
-            array = true;
+            is_array = true;
             if (scalar(cell) && leaf(cell.value) == Truth::Yes)
                 return Truth::Yes;
         }
-        return array ? Truth::No : Truth::Unknown;
+        return is_array ? Truth::No : Truth::Unknown;
     }
 
     Value get(const TField& f) const {

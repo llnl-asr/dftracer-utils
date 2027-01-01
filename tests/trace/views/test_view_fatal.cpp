@@ -149,8 +149,8 @@ TEST_SUITE("View misuse") {
         dstd::Vector<trace::views::detail::FoldEvent> events{ev};
         trace::views::detail::AggInputSpec spec;
         spec.select = {"name"};
-        spec.bucket_ts_src = "name";
-        spec.bucket_interval = 1.0;
+        spec.bucket.src_col = "name";
+        spec.bucket.width = 1;
         (void)trace::views::detail::build_agg_input_frame(events, intern, spec,
                                                           nullptr);
     }

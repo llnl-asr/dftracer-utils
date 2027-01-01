@@ -7,6 +7,7 @@
 #include <dftracer/utils/dataframe/agg/lower.h>
 #include <dftracer/utils/dataframe/field_stat.h>
 #include <dftracer/utils/dataframe/internal/float_key.h>
+#include <dftracer/utils/dataframe/internal/lost_digits.h>
 #include <dftracer/utils/dataframe/internal/numpy_types.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/sketch.h>
@@ -177,6 +178,13 @@ std::size_t agg_group_bytes(dstd::Span<const AggSpec> specs);
 inline constexpr std::size_t GROUP_KEY_BYTES = 56;
 inline constexpr std::size_t KEY_CELL_BYTES = sizeof(dstd::String) + 1;
 
+/// Reads just the base64 header of a sketch for memory planning. A short or
+/// invalid header needs room for both signs.
+bool sketch_may_have_negative_bins(dstd::StringView encoded,
+                                   dstd::String& scratch);
+/// Extra bytes when a sketch with few keys writes every bin between them.
+std::size_t agg_sketch_spill_bytes(const AggState& st);
+
 /// The part of agg_approx_bytes in the arrays that have cells for each group
 /// and in the tables that find the keys, spare capacity included.
 std::size_t agg_cell_bytes(const AggState& st);
@@ -203,9 +211,16 @@ std::size_t agg_group_object_bytes(dstd::Span<const AggSpec> specs);
 /// which a state makes at its first accumulate.
 std::size_t agg_udaf_group_bytes(dstd::Span<const AggSpec> specs);
 
+/// Heap bound per group, or per input row of a fresh fold, for the numeric
+/// sketch columns in @p values.
+std::size_t agg_numeric_sketch_bytes(const AggState& st,
+                                     dstd::Span<const Series* const> values,
+                                     bool per_row);
+
 /// The bytes a group's growing sketches of `specs` take when their stores hold
 /// all their bins: 0 for specs that keep no growing sketch.
-std::size_t agg_full_sketch_bytes(dstd::Span<const AggSpec> specs);
+std::size_t agg_full_sketch_bytes(dstd::Span<const AggSpec> specs,
+                                  dstd::Span<const Series* const> values = {});
 
 /// How many group-bys began a fold in the fixed lanes since the process
 /// began. For tests.
@@ -556,6 +571,14 @@ inline OrderKey order_key(FieldStatDomain d, std::uint64_t bits) {
     return {bits, static_cast<std::uint8_t>(dom + 1)};
 }
 
+/// The key of the integer that converts to the double of `bits` and lost `lost`
+/// in it.
+inline OrderKey order_key_of_lost(std::uint64_t bits, std::int64_t lost) {
+    const RestoredInteger v(std::bit_cast<double>(bits), lost);
+    return order_key(
+        v.is_unsigned ? FieldStatDomain::U64 : FieldStatDomain::I64, v.bits);
+}
+
 /// The order of two keys, the winner first: negative when `a` beats `b`, 0 on a
 /// tie. A NaN loses to a number and ties with a NaN.
 inline int key_order(ArgDir dir, OrderKey a, OrderKey b) {
@@ -666,8 +689,11 @@ inline constexpr std::size_t DESERIALIZE_GROWTH = 2;
 inline constexpr std::size_t DYN_SKETCH_CELL_MIN = 56;
 
 /// The growth of a blob read back that may hold dyn sketch cells.
-inline constexpr std::size_t DYN_SKETCH_GROWTH = std::max(
-    DESERIALIZE_GROWTH, sizeof(DynSketchCell) / DYN_SKETCH_CELL_MIN + 1);
+inline constexpr std::size_t DYN_SKETCH_GROWTH =
+    std::max(DESERIALIZE_GROWTH,
+             (sizeof(DynSketchCell) + DDSketch::NEGATIVE_STORE_BYTES) /
+                     DYN_SKETCH_CELL_MIN +
+                 1);
 
 /// The fewest bytes a dyn stat cell takes in a blob, its 4-byte id, the
 /// domain byte and the compact mask. Read back, the cell holds a whole stat.
@@ -1003,12 +1029,13 @@ class AggState : public dstd::HeapObject {
     // `arg_by_col`/`arg_val_col` are raw indices into the `values` array passed
     // to accumulate.
     bool has_arg = false;
-    std::size_t n_arg = 0;                  // (by_col, direction) slots
-    std::size_t n_arg_repr = 0;             // ArgMax/ArgMin specs
-    dstd::Vector<int> spec_arg;             // spec -> slot, or -1
-    dstd::Vector<int> spec_arg_repr;        // spec -> repr index, or -1
-    dstd::Vector<std::int32_t> arg_by_col;  // slot -> by_col
-    dstd::Vector<ArgDir> arg_dir;           // slot -> direction
+    std::size_t n_arg = 0;                    // (by_col, direction) slots
+    std::size_t n_arg_repr = 0;               // ArgMax/ArgMin specs
+    dstd::Vector<int> spec_arg;               // spec -> slot, or -1
+    dstd::Vector<int> spec_arg_repr;          // spec -> repr index, or -1
+    dstd::Vector<std::int32_t> arg_by_col;    // slot -> by_col
+    dstd::Vector<std::int32_t> arg_lost_col;  // slot -> AggSpec::args, or -1
+    dstd::Vector<ArgDir> arg_dir;             // slot -> direction
     dstd::Vector<dstd::Vector<int>> arg_slot_reprs;  // slot -> reprs, ascending
     dstd::Vector<std::int32_t> arg_val_col;          // repr -> value_col
     dstd::Vector<std::uint64_t> arg_by;              // groups * n_arg
@@ -1637,6 +1664,7 @@ class AggState : public dstd::HeapObject {
         spec_arg.assign(specs.size(), -1);
         spec_arg_repr.assign(specs.size(), -1);
         arg_by_col.clear();
+        arg_lost_col.clear();
         arg_dir.clear();
         arg_slot_reprs.clear();
         arg_val_col.clear();
@@ -1647,12 +1675,15 @@ class AggState : public dstd::HeapObject {
             if (sp.op != AggOp::ArgMax && sp.op != AggOp::ArgMin) continue;
             const ArgDir dir =
                 sp.op == AggOp::ArgMax ? ArgDir::Max : ArgDir::Min;
+            const std::int32_t lost = sp.args.empty() ? -1 : sp.args.front();
             int slot = find_slot(n_arg, [&](std::size_t k) {
-                return arg_by_col[k] == sp.by_col && arg_dir[k] == dir;
+                return arg_by_col[k] == sp.by_col && arg_lost_col[k] == lost &&
+                       arg_dir[k] == dir;
             });
             if (slot < 0) {
                 slot = static_cast<int>(n_arg++);
                 arg_by_col.push_back(sp.by_col);
+                arg_lost_col.push_back(lost);
                 arg_dir.push_back(dir);
                 arg_slot_reprs.emplace_back();
             }
@@ -2761,6 +2792,7 @@ class AggState : public dstd::HeapObject {
         spec_arg = other.spec_arg;
         spec_arg_repr = other.spec_arg_repr;
         arg_by_col = other.arg_by_col;
+        arg_lost_col = other.arg_lost_col;
         arg_dir = other.arg_dir;
         arg_slot_reprs = other.arg_slot_reprs;
         arg_val_col = other.arg_val_col;

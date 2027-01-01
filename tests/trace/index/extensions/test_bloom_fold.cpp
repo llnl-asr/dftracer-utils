@@ -2260,11 +2260,15 @@ TEST_SUITE("BloomTierWork") {
         auto build = start_build(env.dir() / "idx");
         BloomFold fold(intern, config);
         dstd::Vector<dstd::String> lines;
-        for (int i = 0; i < NAMES; ++i)
+        int rows = 0;
+        SUBCASE("one duration per name") { rows = NAMES; }
+        SUBCASE("two distant durations per name") { rows = 2 * NAMES; }
+        for (int i = 0; i < rows; ++i)
             lines.push_back(
                 dstd::fmt<"{\"ph\":1,\"name\":\"a_name_past_inline_{}\","
                           "\"cat\":\"POSIX\",\"pid\":1,\"tid\":1,\"ts\":{},"
-                          "\"dur\":2}">(i, i));
+                          "\"dur\":{}}">(i % NAMES, i,
+                                         i < NAMES ? 2 : 1000000000));
         auto events = events_of(lines, intern);
         ScanUnit unit;
         unit.file_path = dstd::Path("f.pfw.gz");
@@ -2273,8 +2277,9 @@ TEST_SUITE("BloomTierWork") {
         const auto* chunks = fold.file_chunks("f.pfw.gz");
         REQUIRE(chunks != nullptr);
         REQUIRE(chunks->size() == 1);
-        const std::uint64_t held =
-            chunks->begin()->second.statistics.heap_bytes();
+        const auto& stats = chunks->begin()->second.statistics;
+        const std::uint64_t held = stats.heap_bytes();
+        const auto encoded = stats.serialize_name_duration_sketches().size();
         REQUIRE(held > (std::uint64_t{4} << 20));
         ProbeReset probes;
         Runtime rt(2);
@@ -2282,6 +2287,7 @@ TEST_SUITE("BloomTierWork") {
         rt.shutdown();
         dftu_utils_test::ok(fold.write(build));
         INFO("held ", held, " window ", g_window_peak.load());
+        CHECK(g_window_peak.load() >= 2 * encoded);
         CHECK(g_window_peak.load() >= 2 * held);
     }
 

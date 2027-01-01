@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/cap_guard.h>
+#include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/memory_config.h>
 #include <dftracer/utils/dataframe/internal/governor.h>
 #include <dftracer/utils/dataframe/internal/holder.h>
@@ -17,6 +18,7 @@
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
 #include <memory/child.h>
+#include <scoped_env.h>
 #include <testing_runtime.h>
 #include <unistd.h>
 
@@ -617,6 +619,9 @@ TEST_CASE("a spill write counts its copies against the promise") {
 }
 
 TEST_CASE("a spill write asks for what its promise lacks past the budget") {
+    // A spill on a network disk is compressed.
+    const dftu_utils_test::ScopedEnv raw(common::constants::SPILL_COMPRESS_ENV,
+                                         "off");
     const Text row(4 * MIB);
     auto writer = spill::Writer::create();
     REQUIRE(writer);

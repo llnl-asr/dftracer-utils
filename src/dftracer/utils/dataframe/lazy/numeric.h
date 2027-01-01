@@ -13,28 +13,6 @@ namespace dftracer::utils::dataframe::lazy_internal {
 
 enum class NumClass { Signed, Unsigned, Float };
 
-// The first window step of one call that overflowed its type. The call reads
-// it once after its row loop and fails with @ref error, so the loop itself
-// carries no result.
-struct WindowOverflow {
-    dstd::StringView func;
-    dstd::StringView type;
-    bool is_set = false;
-
-    void set(dstd::StringView f, dstd::StringView t) noexcept {
-        if (!is_set) {
-            is_set = true;
-            func = f;
-            type = t;
-        }
-    }
-    bool hit() const noexcept { return is_set; }
-    dstd::Unexpected<dstd::Error> error() const {
-        return common::make_error(common::ErrorCode::InvalidArgument,
-                                  steps::overflow_message(func, type));
-    }
-};
-
 inline bool num_class(TypeId t, NumClass& cls) {
     switch (t) {
         case TypeId::Int8:

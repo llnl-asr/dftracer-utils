@@ -2420,4 +2420,11 @@ std::size_t page_class_for(std::size_t size, std::size_t align) noexcept {
     return class_for(size, align);
 }
 
+std::size_t page_small_block_bytes(std::size_t size,
+                                   std::size_t align) noexcept {
+    const auto slots = SMALL_LAYOUTS[page_class_for(size, align)].capacity;
+    const auto blocks = USABLE_PAGES * slots;
+    return round_up((HEAP_SPAN_SIZE + blocks - 1) / blocks, MIN_ALIGN);
+}
+
 }  // namespace dftracer::utils::memory::detail

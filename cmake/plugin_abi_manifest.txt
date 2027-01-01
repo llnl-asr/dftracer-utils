@@ -287,6 +287,7 @@ enum DFTU_SCALAR_TAG_U64 1
 enum DFTU_STR_ALNUM 0
 enum DFTU_STR_ALPHA 1
 enum DFTU_STR_CAPITALIZE 0
+enum DFTU_STR_CASEFOLD 3
 enum DFTU_STR_DECIMAL 3
 enum DFTU_STR_DIGIT 2
 enum DFTU_STR_FN_CAT 27
@@ -322,7 +323,11 @@ enum DFTU_STR_FN_TRANSLATE 30
 enum DFTU_STR_FN_WRAP 31
 enum DFTU_STR_FN_ZFILL 12
 enum DFTU_STR_LOWER 6
+enum DFTU_STR_MAP_ASCII_LOWER 9
+enum DFTU_STR_MAP_ASCII_STRIP 11
+enum DFTU_STR_MAP_ASCII_UPPER 10
 enum DFTU_STR_MAP_CAPITALIZE 5
+enum DFTU_STR_MAP_CASEFOLD 8
 enum DFTU_STR_MAP_LOWER 0
 enum DFTU_STR_MAP_LSTRIP 3
 enum DFTU_STR_MAP_RSTRIP 4
@@ -337,6 +342,9 @@ enum DFTU_STR_PRED_LIKE 3
 enum DFTU_STR_PRED_MATCHES 4
 enum DFTU_STR_PRED_SEARCH 5
 enum DFTU_STR_PRED_STARTS_WITH 1
+enum DFTU_STR_SIDE_BOTH 2
+enum DFTU_STR_SIDE_END 1
+enum DFTU_STR_SIDE_START 0
 enum DFTU_STR_SPACE 5
 enum DFTU_STR_SWAPCASE 2
 enum DFTU_STR_TITLE 8
@@ -1502,6 +1510,7 @@ typedef dftu_str_class int32_t
 typedef dftu_str_fn int32_t
 typedef dftu_str_map_op int32_t
 typedef dftu_str_pred_op int32_t
+typedef dftu_str_side int32_t
 typedef dftu_task struct dftu_task
 typedef dftu_time_unit int32_t
 typedef dftu_trace_writer struct dftu_trace_writer

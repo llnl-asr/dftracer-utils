@@ -137,26 +137,22 @@ dstd::Result<DataFrame> group_agg_expr(
     dstd::Span<const Expr> keys, dstd::Span<const AggExprSpec> specs,
     dstd::Span<const Series* const> inputs,
     dstd::Span<const dstd::String> key_names) {
-    // The value expressions (all numeric) compile into one program so a shared
-    // subexpression is computed once (CSE); deduping identical value nodes maps
-    // them to one evaluated column, folded into a single shared FieldStat.
+    // The value expressions compile into one program so a shared subexpression
+    // is computed once (CSE); deduping identical value nodes maps them to one
+    // column, folded into a single shared FieldStat. A node read both as a
+    // number and as its raw value takes two columns, as agg_value_key does.
+    using ColumnOf =
+        dstd::HashMap<const ExprNode*, std::int32_t, dstd::PtrHash>;
     dstd::Vector<Expr> value_roots;
-    dstd::HashMap<const ExprNode*, std::int32_t, dstd::PtrHash> value_col;
-    auto dedup = [&](const Expr& e) -> std::int32_t {
-        const ExprNode* np = e.node().get();
-        auto it = value_col.find(np);
-        if (it != value_col.end()) return it->second;
-        const std::int32_t idx = static_cast<std::int32_t>(value_roots.size());
-        value_roots.push_back(e);
-        value_col.emplace(np, idx);
-        return idx;
+    ColumnOf number_col;
+    ColumnOf raw_col;
+    auto dedup = [&](const Expr& e, bool raw) -> std::int32_t {
+        const auto next = static_cast<std::int32_t>(value_roots.size());
+        const auto [it, is_new] =
+            (raw ? raw_col : number_col).try_emplace(e.node().get(), next);
+        if (is_new) value_roots.push_back(e);
+        return it->second;
     };
-    // The ops agg_uses_raw_value() names read their value as a String repr, so
-    // it is String-typed in the common case; the numeric expr evaluator cannot
-    // produce a String column, so a bare column reference bypasses it and
-    // shares the input column directly (mirroring the key's dodge below). Only
-    // a bare ref is supported for them - a computed expression is not.
-    dstd::Vector<std::int32_t> raw_cols;  // input column indices
     dstd::Vector<AggSpec> col_specs;
     col_specs.reserve(specs.size());
     for (const AggExprSpec& sp : specs) {
@@ -167,31 +163,17 @@ dstd::Result<DataFrame> group_agg_expr(
         cs.interp = sp.interp;
         cs.form = sp.form;
         cs.fn = sp.fn;
-        if (sp.op == AggOp::Count || !sp.value.valid()) {
-            cs.value_col = -1;
-        } else if (agg_uses_raw_value(sp.op) || sp.op == AggOp::Udaf) {
-            const std::int32_t ci = expr_col_index(sp.value);
-            if (ci < 0)
-                return common::make_error(
-                    common::ErrorCode::InvalidArgument,
-                    "group_agg_expr: this aggregate's value must be a bare "
-                    "column reference");
-            raw_cols.push_back(ci);
-            cs.value_col = static_cast<std::int32_t>(raw_cols.size() - 1);
-        } else {
-            cs.value_col = dedup(sp.value);
-        }
+        const bool raw = agg_uses_raw_value(sp.op) || sp.op == AggOp::Udaf;
+        cs.value_col = sp.op == AggOp::Count || !sp.value.valid()
+                           ? -1
+                           : dedup(sp.value, raw);
         if (sp.op == AggOp::Udaf)
             for (const Expr& arg : sp.args) {
-                const std::int32_t ci = expr_col_index(arg);
-                if (ci < 0)
+                if (!arg.valid())
                     return common::make_error(
                         common::ErrorCode::InvalidArgument,
-                        "group_agg_expr: a udaf argument must be a bare "
-                        "column reference");
-                raw_cols.push_back(ci);
-                cs.args.push_back(
-                    static_cast<std::int32_t>(raw_cols.size() - 1));
+                        "group_agg_expr: a udaf argument is not there");
+                cs.args.push_back(dedup(arg, true));
             }
         // The agg_uses_by_col() ops read a second column via by_col; leaving
         // it -1 would index values[SIZE_MAX] at accumulate.
@@ -200,18 +182,18 @@ dstd::Result<DataFrame> group_agg_expr(
                 return common::make_error(
                     common::ErrorCode::InvalidArgument,
                     "group_agg_expr: this aggregate requires a `by` column");
-            cs.by_col = dedup(sp.by);
+            cs.by_col = dedup(sp.by, false);
         }
         col_specs.push_back(std::move(cs));
     }
 
     // A bare column reference is taken directly, any type (a String counter arg
     // aggregates like the eager group_by: numeric reducers skip it, first/last/
-    // count still work). Only genuinely computed values run through the numeric
+    // count still work). Only genuinely computed values run through the
     // evaluator, and the group-by evaluates them a row window at a time, so no
     // full-length computed column is held.
     dstd::Vector<const Series*> values(value_roots.size(), nullptr);
-    dstd::Vector<Expr> roots(value_roots.size() + raw_cols.size());
+    dstd::Vector<Expr> roots(value_roots.size());
     for (std::size_t i = 0; i < value_roots.size(); ++i) {
         const std::int32_t ci = expr_col_index(value_roots[i]);
         if (ci >= 0)
@@ -219,18 +201,6 @@ dstd::Result<DataFrame> group_agg_expr(
         else
             roots[i] = value_roots[i];
     }
-    // raw_col indices are 0-based within raw_cols; offset them past the
-    // values once both column counts are known.
-    const std::int32_t raw_base = static_cast<std::int32_t>(values.size());
-    for (AggSpec& cs : col_specs) {
-        if (agg_uses_raw_value(cs.op) ||
-            (cs.op == AggOp::Udaf && cs.value_col >= 0))
-            cs.value_col += raw_base;
-        for (std::int32_t& a : cs.args) a += raw_base;
-    }
-
-    for (std::int32_t ci : raw_cols)
-        values.push_back(inputs[static_cast<std::size_t>(ci)]);
 
     // Each key may be any type (e.g. a string category): a bare column
     // reference shares that input column directly; only a computed key routes

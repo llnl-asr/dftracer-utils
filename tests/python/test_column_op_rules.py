@@ -158,8 +158,8 @@ OPTION_CASES = [
     *[("s", op, {"a": 5, "text": "0"}, "ok") for op in ("str_pad_start", "str_pad_end")],
     *[("s", op, {"a": 5, "text": ""}, "err") for op in ("str_pad_start", "str_pad_end")],
     *[("s", op, {"a": 5.5, "text": "0"}, "err") for op in ("str_pad_start", "str_pad_end")],
-    *[("s", "str_case", {"a": mode}, "ok") for mode in (0, 1, 2)],
-    *[("s", "str_case", {"a": mode}, "err") for mode in (-1, 3, 7, 15, 0.5)],
+    *[("s", "str_case", {"a": mode}, "ok") for mode in (0, 1, 2, 3)],
+    *[("s", "str_case", {"a": mode}, "err") for mode in (-1, 4, 7, 15, 0.5)],
     ("x", "fill_nan", {"a": 0.0}, "ok"),
     ("x", "fill_nan", {"a": "x"}, "err"),
 ]

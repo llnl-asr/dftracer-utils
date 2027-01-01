@@ -844,7 +844,9 @@ enum class StrPredOp : std::int32_t {
     Search = 5,
 };
 
-/// Mirrors dftu_str_map_op: a String -> String map with no argument.
+/// Mirrors dftu_str_map_op: a String -> String map with no argument. The Ascii
+/// ones are duql's lower(), upper() and trim(); the others are Python's str
+/// methods and know the letters of all languages.
 enum class StrMapOp : std::int32_t {
     Lower = 0,
     Upper = 1,
@@ -854,6 +856,10 @@ enum class StrMapOp : std::int32_t {
     Capitalize = 5,
     Title = 6,
     Swapcase = 7,
+    Casefold = 8,
+    AsciiLower = 9,
+    AsciiUpper = 10,
+    AsciiStrip = 11,
 };
 
 /// Mirrors dftu_str_fn: a string method that takes text, integers or a second

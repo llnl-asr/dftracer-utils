@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/frame_values.h>
+#include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/frame_ops.h>
+#include <dftracer/utils/dataframe/internal/dataframe_handle.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/dstd/algorithm.h>
@@ -355,6 +357,38 @@ TEST_CASE("asof - an exact ts match is taken") {
     CHECK(str_col(out, "val") == dstd::Vector<S>{"exact"});
 }
 
+TEST_CASE("asof - an integer time beside a double time") {
+    const DataFrame ints = frame({"ts"}, i64s({3, 1, 12}));
+    const DataFrame floats =
+        frame({"ts", "val"}, f64s({10.0, 2.5, 3.0}), strs({"a", "b", "c"}));
+    const auto check = [](const DataFrame& l, const DataFrame& r,
+                          AsofDirection dir, dstd::Vector<S> want) {
+        CHECK(str_col(asof_g(l, r, dir), "val") == want);
+        // The C function gives the same rows.
+        dftu_dataframe* left = dataframe_handle_wrap(l.share());
+        dftu_dataframe* right = dataframe_handle_wrap(r.share());
+        dftu_dataframe* out =
+            dftu_dataframe_asof(left, right, "ts", nullptr, 0,
+                                static_cast<dftu_asof_direction>(dir), -1);
+        REQUIRE(out);
+        CHECK(str_col(dataframe_handle_view(out), "val") == want);
+        for (dftu_dataframe* h : {left, right, out}) dftu_dataframe_free(h);
+    };
+    check(ints, floats, AsofDirection::Backward, {{}, "c", "a"});
+    check(ints, floats, AsofDirection::Forward, {"b", "c", {}});
+    check(ints, floats, AsofDirection::Nearest, {"b", "c", "a"});
+    check(frame({"ts"}, f64s({9.5, 2.0})),
+          frame({"ts", "val"}, i64s({10, 2}), strs({"a", "b"})),
+          AsofDirection::Backward, {"b", "b"});
+    constexpr std::int64_t PAST = std::int64_t{1} << 53;
+    check(frame({"ts"}, i64s({PAST})),
+          frame({"ts", "val"}, i64s({PAST + 1}), strs({"a"})),
+          AsofDirection::Backward, {{}});
+    check(frame({"ts"}, i64s({PAST + 1})),
+          frame({"ts", "val"}, f64s({9007199254740992.0}), strs({"a"})),
+          AsofDirection::Forward, {"a"});
+}
+
 TEST_CASE("asof - errors") {
     const DataFrame l = ts_frame({1});
     const DataFrame r = ts_vals({1}, {"a"});
@@ -368,7 +402,7 @@ TEST_CASE("asof - errors") {
                         AsofDirection::Backward, dstd::nullopt),
         dftracer::utils::common::ErrorCode::NotFound);
     dftu_utils_test::expect_error(
-        dataframe::asof(frame({"ts"}, f64s({1.0})), r, "ts", {},
+        dataframe::asof(frame({"ts"}, strs({"1"})), r, "ts", {},
                         AsofDirection::Backward, dstd::nullopt),
         dftracer::utils::common::ErrorCode::InvalidArgument);
     dftu_utils_test::expect_error(
@@ -751,4 +785,52 @@ TEST_CASE("interval matches a nested-loop reference") {
                     CHECK(i64_col_checked(out, "lid") == lids);
                     CHECK(i64_col_checked(out, "rid") == rids);
                 }
+}
+
+TEST_CASE("asof - times and keys of two number types compare by value") {
+    constexpr std::uint64_t TOP = std::numeric_limits<std::uint64_t>::max();
+    const DataFrame l = frame({"ts", "k"}, i64s({-3, 7, NI}), i64s({-3, 7, 7}));
+    const DataFrame r = frame({"ts", "k", "val"}, u64s({5, 9, TOP - 2}),
+                              u64s({TOP - 2, 7, 7}), strs({"a", "b", "c"}));
+    const DataFrame times =
+        frame({"ts", "val"}, r.columns[0].share(), r.columns[2].share());
+    const auto pick = [&](AsofDirection dir) {
+        return str_col(asof_g(l, times, dir), "val");
+    };
+    CHECK(pick(AsofDirection::Forward) == dstd::Vector<S>{"a", "b", NS});
+    CHECK(pick(AsofDirection::Backward) == dstd::Vector<S>{NS, "a", NS});
+    CHECK(pick(AsofDirection::Nearest) == dstd::Vector<S>{"a", "a", NS});
+    const auto by = [&](const DataFrame& left, const DataFrame& right,
+                        AsofDirection dir) {
+        return dftu_utils_test::ok(dataframe::asof(
+            left, right, "ts", dftu_utils_test::span_of<dstd::String>({"k"}),
+            dir, dstd::nullopt));
+    };
+    const DataFrame keyed = by(l, r, AsofDirection::Forward);
+    CHECK(str_col(keyed, "val") == dstd::Vector<S>{NS, "b", NS});
+    CHECK(i64_col_checked(keyed, "k") == dstd::Vector<I>{-3, 7, 7});
+    const DataFrame turned =
+        by(frame({"ts", "k"}, r.columns[0].share(), r.columns[1].share()),
+           frame({"ts", "k", "val"}, i64s({-3, 7}), i64s({-3, 7}),
+                 strs({"x", "y"})),
+           AsofDirection::Backward);
+    CHECK(str_col(turned, "val") == dstd::Vector<S>{"y", "y", NS});
+    CHECK(turned.column("k").type() == TypeId::Uint64);
+    // A time past int64 keeps its own place and distance.
+    constexpr std::int64_t MOST = std::numeric_limits<std::int64_t>::max();
+    const DataFrame at_top = frame({"ts"}, i64s({MOST}));
+    const DataFrame past = frame(
+        {"ts", "val"}, u64s({std::uint64_t{1} << 63, TOP}), strs({"p", "q"}));
+    CHECK(str_col(asof_g(at_top, past, AsofDirection::Backward), "val") ==
+          dstd::Vector<S>{NS});
+    CHECK(str_col(asof_g(at_top, past, AsofDirection::Forward, 1.0), "val") ==
+          dstd::Vector<S>{"p"});
+    CHECK(str_col(asof_g(at_top, past, AsofDirection::Forward, 0.5), "val") ==
+          dstd::Vector<S>{NS});
+    const DataFrame least = frame(
+        {"ts", "val"}, i64s({std::numeric_limits<std::int64_t>::min(), MOST}),
+        strs({"l", "m"}));
+    CHECK(str_col(
+              asof_g(frame({"ts"}, u64s({TOP})), least, AsofDirection::Nearest),
+              "val") == dstd::Vector<S>{"m"});
 }

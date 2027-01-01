@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_DATAFRAME_QUERY_GROUP_FOLD_H
 
 #include <dftracer/utils/dataframe/agg.h>
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/sketch.h>
 #include <dftracer/utils/dataframe/types.h>
@@ -36,7 +37,9 @@ enum class FoldOp : std::uint8_t {
 /// the columns `args` (`in` is -1 for a UDAF with no argument). The others
 /// skip a null input: COUNT_DISTINCT counts distinct values by value
 /// equality; COLLECT lists the values in input order; `arg_max` and `arg_min`
-/// give `in` at the row with the greatest or least `by`, the first on ties;
+/// give `in` at the row with the greatest or least `by`, the first on ties, and
+/// `lost`, or -1, is an Int64 column of what the doubles of `by` lost of the
+/// integers they hold;
 /// SKETCH gives the values' DDSketch and MERGE the merge of stored sketches,
 /// both as base64 text; MERGE_QUANTILE the `param` quantile of that merge;
 /// PLUGIN the registered reducer `plugin` over the group's values, `params`
@@ -47,6 +50,7 @@ struct FoldAgg {
     dataframe::AggOp engine = dataframe::AggOp::Count;
     std::int32_t in = -1;
     std::int32_t by = -1;
+    std::int32_t lost = -1;
     double param = 0;
     dataframe::DataType type;
     dstd::String plugin;
@@ -75,7 +79,6 @@ class GroupFold {
     dstd::Result<dataframe::DataFrame> finish(dstd::Vector<dstd::String> names);
 
    private:
-    struct Ord;
     struct Arg;
     using Sketch = dataframe::MergeSketch;
 
@@ -84,7 +87,8 @@ class GroupFold {
                                   dstd::Span<const std::int64_t> gid);
     dstd::Result<dstd::Vector<dataframe::Series>> columns_without_rows();
     void arg(std::size_t a, const dataframe::Series& in,
-             const dataframe::Series& by, dstd::Span<const std::int64_t> gid);
+             const dataframe::Series& by, const dataframe::Series* lost,
+             dstd::Span<const std::int64_t> gid);
     void sketches(std::size_t a, const dataframe::Series& in,
                   dstd::Span<const std::int64_t> gid);
     dstd::Vector<std::int64_t> collect_members(
@@ -112,8 +116,15 @@ class GroupFold {
     dstd::Vector<std::int64_t> part_rows_;
     dstd::Vector<dstd::Vector<dstd::Vector<std::int64_t>>> members_;
     dstd::Vector<dstd::Vector<Arg>> args_;
+    dstd::Vector<dataframe::JoinedColumn> arg_types_;
     dstd::Vector<dstd::Vector<dstd::UniquePtr<Sketch>>> sketches_;
 };
+
+/// A Binary column that sorts by its bytes as `arg_max` and `arg_min` of a
+/// GroupFold order `by`, with `lost` as in @ref FoldAgg or null. A null, NaN,
+/// list or object is null.
+dataframe::Series order_column(const dataframe::Series& by,
+                               const dataframe::Series* lost);
 
 }  // namespace dftracer::utils::dataframe::query
 

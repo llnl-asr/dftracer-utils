@@ -1729,35 +1729,37 @@ def test_reverse_uint64_floordiv_and_mod_stay_exact():
     want = np.array([big + 1], dtype=np.uint64) % np.array([big, 3], dtype=np.uint64)
     got = (big + 1) % s
     assert got.dtype == DType.UINT64
-    # An integer zero divisor gives 0, as numpy and pandas' nullable arrays do.
-    assert got.to_list() == [int(want[0]), int(want[1]), 0]
-    assert ((big + 1) // s).to_list() == [1, (big + 1) // 3, 0]
+    # An integer zero divisor gives null, where numpy and pandas' nullable arrays give 0.
+    assert got.to_list() == [int(want[0]), int(want[1]), None]
+    floor = (big + 1) // s
+    assert floor.dtype == DType.UINT64
+    assert floor.to_list() == [1, (big + 1) // 3, None]
 
 
 @pytest.mark.parametrize("dtype", ["int8", "int32", "int64", "uint8", "uint64"])
 @pytest.mark.parametrize("op", [operator.floordiv, operator.mod])
-def test_an_integer_series_by_a_zero_is_zero_as_numpy(dtype, op):
+def test_an_integer_series_matches_numpy_and_is_null_by_a_zero(dtype, op):
     x = np.array([7, 9, 5, 0], dtype=dtype)
     y = np.array([0, 2, 0, 3], dtype=dtype)
     a, b = Series.from_pandas(pd.Series(x)), Series.from_pandas(pd.Series(y))
     name = "floordiv" if op is operator.floordiv else "mod"
     with np.errstate(all="ignore"):
         cases = [
-            (op(a, b), op(x, y)),
-            (getattr(a, name)(b), op(x, y)),
-            (op(a, 0), op(x, np.array(0, dtype=dtype))),
-            (getattr(a, name)(0), op(x, np.array(0, dtype=dtype))),
-            (op(5, b), op(np.array(5, dtype=dtype), y)),
-            (getattr(b, "r" + name)(5), op(np.array(5, dtype=dtype), y)),
+            (op(a, b), op(x, y), y),
+            (getattr(a, name)(b), op(x, y), y),
+            (op(a, 0), op(x, np.array(0, dtype=dtype)), np.zeros_like(y)),
+            (getattr(a, name)(0), op(x, np.array(0, dtype=dtype)), np.zeros_like(y)),
+            (op(5, b), op(np.array(5, dtype=dtype), y), y),
+            (getattr(b, "r" + name)(5), op(np.array(5, dtype=dtype), y), y),
         ]
-    for got, want in cases:
-        assert got.to_list() == want.tolist()
+    for got, want, by in cases:
+        assert got.to_list() == [None if d == 0 else v for v, d in zip(want.tolist(), by)]
         assert got.dtype.name.lower() == str(want.dtype)
     nullable = op(
         pd.array(x, dtype=dtype.capitalize().replace("Ui", "UI")),
         pd.array(y, dtype=dtype.capitalize().replace("Ui", "UI")),
     )
-    assert op(a, b).to_list() == list(nullable)
+    assert op(a, b).to_list() == [None if d == 0 else v for v, d in zip(nullable, y)]
 
 
 def test_map_matches_float16_keys():

@@ -41,6 +41,7 @@ def run(tmp_path, monkeypatch, extra):
 
     monkeypatch.setattr(ladder, "read_file", read_file)
     monkeypatch.setattr(ladder, "run_measured", run_measured)
+    monkeypatch.setattr(ladder, "perf_usable", lambda tmpdir: False)
     out = tmp_path / "out.tsv"
     argv = [
         "--build",

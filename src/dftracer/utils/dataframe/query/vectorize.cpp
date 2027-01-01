@@ -3,6 +3,7 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
+#include <dftracer/utils/dataframe/internal/expr_handle.h>
 #include <dftracer/utils/dataframe/query/vectorize.h>
 #include <dftracer/utils/dstd/algorithm.h>
 #include <dftracer/utils/dstd/fatal.h>
@@ -56,13 +57,24 @@ struct V {
     Expr e;
     K k = K::Nul;
     const duql::TConst* constant = nullptr;
-    K elem = K::Other;  ///< The element kind of a LIST.
+    K elem = K::Other;  ///< The element kind of a LIST, ANY with no element.
+    bool is_unsigned = false;  ///< An INT whose type has no negative value.
 };
 
 bool numeric(K k) { return k == K::Int || k == K::Uint || k == K::Float; }
 
 // A value an arithmetic or comparison may take: numeric, or decided per batch.
 bool number_like(K k) { return numeric(k) || k == K::Any; }
+
+// The kind that holds values of both kinds, as the column kernels join their
+// types; none when no kind does.
+dstd::Optional<K> meet(K a, K b) {
+    if (a == K::Nul || a == b) return b;
+    if (b == K::Nul) return a;
+    if (a == K::Any || b == K::Any) return K::Any;
+    if (!numeric(a) || !numeric(b)) return dstd::nullopt;
+    return a == K::Float || b == K::Float ? K::Float : K::Int;
+}
 
 K kind_of(TypeId t) {
     switch (t) {
@@ -92,6 +104,10 @@ K kind_of(TypeId t) {
         default:
             return K::Other;
     }
+}
+
+bool is_small_unsigned(TypeId t) {
+    return t == TypeId::Uint8 || t == TypeId::Uint16 || t == TypeId::Uint32;
 }
 
 // The kind of a column of type `t`; Unknown is decided per batch.
@@ -153,9 +169,32 @@ class Vectorizer {
     }
 
     static V null() { return {}; }
+    // Column `i`, which holds only nulls: as a whole term it keeps its type.
+    static V null_column(std::size_t i) {
+        return {dataframe::expr_col(static_cast<std::int32_t>(i))};
+    }
     static V boolean(bool b) { return {dataframe::expr_lit_bool(b), K::Bool}; }
+    // `v` in the common kind `k`. A column of numbers is a float in each batch
+    // when it is one in any.
     static Expr as(const V& v, K k) {
-        return v.k == K::Nul ? dataframe::expr_lit_null(type_of(k)) : v.e;
+        if (v.k == K::Nul) return dataframe::expr_lit_null(type_of(k));
+        if (k == K::Uint && v.is_unsigned)
+            // A cast takes no literal, so the conversion makes a column of it.
+            return dataframe::expr_cast(
+                TypeId::Uint64, v.constant ? dataframe::expr_convert(
+                                                 dataframe::ConvertOp::Int, v.e)
+                                           : v.e);
+        if (k != K::Float || (v.constant && v.k == K::Float)) return v.e;
+        return dataframe::expr_convert(dataframe::ConvertOp::Float, v.e);
+    }
+
+    // Column `i` in its type, which a batch with no value may lack.
+    Expr column_expr(std::size_t i) const {
+        const auto index = static_cast<std::int32_t>(i);
+        const TypeId type = columns_[i].type.id;
+        return type == TypeId::String || type == TypeId::Bool
+                   ? dataframe::expr_typed_col(index, type)
+                   : dataframe::expr_col(index);
     }
     static Expr as_bool(const V& v) {
         return v.k == K::Bool ? v.e : dataframe::expr_lit_null(TypeId::Bool);
@@ -224,13 +263,14 @@ class Vectorizer {
                 else if constexpr (std::is_same_v<T, bool>)
                     return {dataframe::expr_lit_bool(v), K::Bool, &c};
                 else if constexpr (std::is_same_v<T, std::int64_t>)
-                    return {dataframe::expr_lit(v), K::Int, &c};
+                    return {dataframe::expr_lit(v), K::Int, &c, K::Other,
+                            v >= 0};
                 else if constexpr (std::is_same_v<T, std::uint64_t>) {
                     if (v > static_cast<std::uint64_t>(
                                 std::numeric_limits<std::int64_t>::max()))
                         return no_kernel("an integer literal above int64");
                     return {dataframe::expr_lit(static_cast<std::int64_t>(v)),
-                            K::Int, &c};
+                            K::Int, &c, K::Other, true};
                 } else if constexpr (std::is_same_v<T, double>)
                     return {dataframe::expr_lit(v), K::Float, &c};
                 else
@@ -245,8 +285,10 @@ class Vectorizer {
         if (!c) return null();
         const VectorColumn& col = columns_[*c];
         if (col.json) return fail(dstd::fmt<"'{}' is a json field">(col.name));
-        V v{dataframe::expr_col(static_cast<std::int32_t>(*c)),
-            column_kind(col.type.id)};
+        if (col.no_value)
+            return consumed == f.steps.size() ? null_column(*c) : null();
+        const K k = column_kind(col.type.id);
+        V v{column_expr(*c), k};
         const dataframe::DataType* type = &col.type;
         v.elem = element(*type);
         for (std::size_t i = consumed; i < f.steps.size(); ++i) {
@@ -256,13 +298,21 @@ class Vectorizer {
             v.k = kind_of(type->id);
             v.elem = element(*type);
         }
+        v.is_unsigned = is_small_unsigned(type->id);
         if (v.k == K::Other) return null();
         return v;
     }
 
     static K element(const dataframe::DataType& t) {
         if (kind_of(t.id) != K::List || t.fields.empty()) return K::Other;
-        return kind_of(t.fields.front().type.id);
+        return column_kind(t.fields.front().type.id);
+    }
+
+    // Whether `t` is a field that no column names.
+    bool is_absent(const duql::Term& t) const {
+        const auto* f = std::get_if<duql::TField>(&t.node);
+        std::size_t consumed = 0;
+        return f && !field_column(*f, consumed);
     }
 
     // Whether `t` has a value: a field with a column, and for a column read
@@ -341,7 +391,8 @@ class Vectorizer {
     // `a op b` over values of one domain; null across domains.
     static V compare(CmpOp op, const V& a, const V& b) {
         if (!comparable(a.k, b.k)) return null();
-        if (b.constant && a.k == b.k && (a.k == K::Int || a.k == K::Float)) {
+        if (b.constant && !a.constant && a.k == b.k &&
+            (a.k == K::Int || a.k == K::Float)) {
             const auto& c = b.constant->value;
             const dftu_scalar s =
                 a.k == K::Float
@@ -360,25 +411,41 @@ class Vectorizer {
         return {dataframe::expr_logical(op, as_bool(a), as_bool(b)), K::Bool};
     }
 
+    static bool any_uint64(dstd::Span<const V> vs) {
+        return std::any_of(vs.begin(), vs.end(),
+                           [](const V& v) { return v.k == K::Uint; });
+    }
+
+    // The kind that the operands of a choice give by their types alone: the
+    // values differ from batch to batch. A UInt64 stays one when no other
+    // operand can be negative.
+    static dstd::Optional<K> meet_all(dstd::Span<const V> vs) {
+        dstd::Optional<K> out = K::Nul;
+        for (const V& v : vs)
+            if (out) out = meet(*out, v.k);
+        const bool no_sign = std::all_of(vs.begin(), vs.end(), [](const V& v) {
+            return v.k == K::Nul || v.k == K::Uint || v.is_unsigned;
+        });
+        return out == K::Int && no_sign && any_uint64(vs) ? K::Uint : out;
+    }
+
+    static bool have_one_item_kind(dstd::Span<const V> lists) {
+        K item = K::Any;
+        for (const V& v : lists) {
+            if (v.k != K::List || v.elem == K::Any || v.elem == item) continue;
+            if (item != K::Any) return false;
+            item = v.elem;
+        }
+        return true;
+    }
+
     // One kind for the operands of a value-choosing form, or a compile error.
     K common(dstd::Span<const V> vs, dstd::StringView what) const {
-        K out = K::Nul;
-        for (const V& v : vs) {
-            if (v.k == K::Nul) continue;
-            if (out == K::Nul || out == v.k) {
-                out = v.k;
-            } else if (out == K::Any || v.k == K::Any) {
-                out = K::Any;
-            } else if (numeric(out) && numeric(v.k)) {
-                out = out == K::Float || v.k == K::Float ? K::Float : K::Int;
-            } else {
-                fail(dstd::fmt<
-                     "{} chooses between values of different types; convert "
-                     "them with int(), float() or string()">(what));
-                return K::Nul;
-            }
-        }
-        return out;
+        const auto k = meet_all(vs);
+        if (k && (*k != K::List || have_one_item_kind(vs))) return *k;
+        fail(dstd::fmt<"{} chooses between values of different types; convert "
+                       "them with int(), float() or string()">(what));
+        return K::Nul;
     }
 
     V node(const duql::TBinary& b) {
@@ -395,7 +462,13 @@ class Vectorizer {
                 break;
         }
         if (auto op = cmp_op(b.op)) return compare(*op, l, r);
-        if (!number_like(l.k) || !number_like(r.k)) return null();
+        const auto is_operand = [](const V& v) {
+            return v.k == K::Nul || number_like(v.k);
+        };
+        if (!is_operand(l) || !is_operand(r)) return null();
+        // Nulls, of a number type.
+        if (l.k == K::Nul || r.k == K::Nul)
+            return {dataframe::expr_lit_null(TypeId::Int64)};
         return {dataframe::expr_arith(arith_op(b.op), l.e, r.e),
                 l.k == K::Any || r.k == K::Any ? K::Any
                                                : arith_kind(b.op, l.k, r.k)};
@@ -405,7 +478,7 @@ class Vectorizer {
         const K k = common(vs, what);
         dstd::Vector<Expr> args;
         for (const V& v : vs)
-            if (v.k != K::Nul) args.push_back(v.e);
+            if (v.k != K::Nul) args.push_back(as(v, k));
         if (args.empty()) return null();
         if (args.size() == 1) return {args.front(), k};
         return {dataframe::expr_coalesce(args), k};
@@ -489,9 +562,10 @@ class Vectorizer {
     V node(const duql::TLookup& l) {
         for (std::size_t i = 0; i < columns_.size(); ++i)
             if (columns_[i].lookup == &l) {
-                const K k = kind_of(columns_[i].type.id);
-                if (k == K::Other || k == K::List) return null();
-                return {dataframe::expr_col(static_cast<std::int32_t>(i)), k};
+                const K k = column_kind(columns_[i].type.id);
+                if (k == K::Other || k == K::List || columns_[i].no_value)
+                    return null();
+                return {column_expr(i), k};
             }
         return fail(dstd::fmt<"a lookup into '{}' runs on columns only "
                               "through lookup()">(l.name));
@@ -525,16 +599,23 @@ class Vectorizer {
             return fail(
                 "parse_json() gives a json value, which only json() "
                 "and a whole select or derive item read here");
-        V v{dataframe::expr_col(static_cast<std::int32_t>(i)),
-            kind_of(columns_[i].type.id)};
+        if (columns_[i].no_value) return null_column(i);
+        const K k = column_kind(columns_[i].type.id);
+        V v{column_expr(i), k};
         v.elem = element(columns_[i].type);
+        v.is_unsigned = is_small_unsigned(columns_[i].type.id);
         if (v.k == K::Other) return null();
         return v;
     }
 
-    V column_call(const duql::TCall& c) {
+    dstd::Optional<std::size_t> call_index(const duql::TCall& c) const {
         for (std::size_t i = 0; i < columns_.size(); ++i)
-            if (columns_[i].call == &c) return column_value(i);
+            if (columns_[i].call == &c) return i;
+        return dstd::nullopt;
+    }
+
+    V column_call(const duql::TCall& c) {
+        if (const auto i = call_index(c)) return column_value(*i);
         return fail(
             dstd::fmt<"{}() runs on columns only through call_column()">(
                 fn_name(c)));
@@ -624,11 +705,35 @@ class Vectorizer {
         return dataframe::expr_coalesce(cond_or_false);
     }
 
-    V choose(const V& cond, const V& a, const V& b) {
-        const V ab[] = {a, b};
-        const K k = common(ab, "if()");
+    // The value of the first pair whose condition holds, else the last: the
+    // arguments of if() and case().
+    V choose(const duql::TCall& c) {
+        dstd::Vector<V> conds;
+        dstd::Vector<V> values;
+        for (std::size_t i = 0; i + 1 < c.args.size(); i += 2) {
+            conds.push_back(arg(c, i));
+            values.push_back(arg(c, i + 1));
+        }
+        values.push_back(arg(c, c.args.size() - 1));
+        const K k = common(values, "if()");
         if (k == K::Nul) return null();
-        return {dataframe::expr_select(yes(cond), as(a, k), as(b, k)), k};
+        // The values are of one type, so a UInt64 past int64 is null beside a
+        // signed one.
+        const auto arm = [k](const V& v) {
+            return k == K::Int && v.k == K::Uint
+                       ? dataframe::expr_convert(dataframe::ConvertOp::Int, v.e)
+                       : as(v, k);
+        };
+        Expr out = arm(values.back());
+        for (std::size_t i = conds.size(); i-- > 0;)
+            out = dataframe::expr_select(yes(conds[i]), arm(values[i]), out);
+        return {std::move(out), k};
+    }
+
+    // What round() gives: an integer column keeps its type, but an unsigned one
+    // rounded to tens or more is signed.
+    static K round_kind(K k, std::int64_t digits) {
+        return k == K::Uint && digits < 0 ? K::Int : k;
     }
 
     V node(const duql::TCall& c) {
@@ -641,13 +746,8 @@ class Vectorizer {
                 return coalesce(std::move(vs), "coalesce()");
             }
             case duql::Fn::If:
-                return choose(arg(c, 0), arg(c, 1), arg(c, 2));
-            case duql::Fn::Case: {
-                V out = arg(c, c.args.size() - 1);
-                for (std::size_t i = c.args.size() - 1; i >= 2; i -= 2)
-                    out = choose(arg(c, i - 2), arg(c, i - 1), out);
-                return out;
-            }
+            case duql::Fn::Case:
+                return choose(c);
             case duql::Fn::Abs: {
                 const V v = arg(c, 0);
                 if (!numeric(v.k)) return null();
@@ -681,36 +781,37 @@ class Vectorizer {
                     if (!numeric(d.k)) return null();
                     if (!numeric(v.k)) return null();
                     const auto n = const_int(d);
-                    if (!n)
-                        return {dataframe::expr_round_col(v.e, d.e),
-                                v.k == K::Float ? K::Float : K::Int};
+                    if (!n) return {dataframe::expr_round_col(v.e, d.e), v.k};
                     digits = *n;
                 }
                 if (!numeric(v.k)) return null();
                 return {dataframe::expr_round(v.e, digits),
-                        v.k == K::Float ? K::Float : K::Int};
+                        round_kind(v.k, digits)};
             }
             case duql::Fn::Min:
             case duql::Fn::Max: {
                 if (c.args.size() == 1) {
+                    if (const auto i = call_index(c)) return column_value(*i);
                     if (arg(c, 0).k == K::List)
                         return no_kernel("min() and max() of a list");
                     return null();
                 }
-                dstd::Vector<Expr> args;
-                K k = K::Nul;
+                dstd::Vector<V> vs;
                 for (const auto& a : c.args) {
-                    const V v = (*this)(*a);
-                    if (v.k == K::Nul) return null();
-                    const bool same = k == K::Nul || comparable(k, v.k);
-                    if (!same || v.k == K::Bool || v.k == K::List ||
-                        v.k == K::Other)
+                    vs.push_back((*this)(*a));
+                    const K k = vs.back().k;
+                    if (k == K::Nul || k == K::Bool || k == K::List ||
+                        k == K::Other)
                         return null();
-                    k = k == K::Nul || k == v.k ? v.k : K::Float;
-                    args.push_back(v.e);
                 }
-                return {dataframe::expr_extreme(args, c.fn == duql::Fn::Min),
-                        k};
+                const auto k = meet_all(vs);
+                if (!k) return null();
+                dstd::Vector<Expr> args;
+                for (const V& v : vs) args.push_back(as(v, *k));
+                const bool least = c.fn == duql::Fn::Min;
+                return {
+                    dataframe::expr_extreme(args, least),
+                    !least && *k == K::Int && any_uint64(vs) ? K::Uint : *k};
             }
             case duql::Fn::Log:
             case duql::Fn::Exp: {
@@ -751,13 +852,14 @@ class Vectorizer {
             case duql::Fn::Trim: {
                 const V v = arg(c, 0);
                 if (v.k != K::Str) return null();
-                return {
-                    dataframe::expr_str_map(
-                        c.fn == duql::Fn::Lower   ? dataframe::StrMapOp::Lower
-                        : c.fn == duql::Fn::Upper ? dataframe::StrMapOp::Upper
-                                                  : dataframe::StrMapOp::Strip,
-                        v.e),
-                    K::Str};
+                return {dataframe::expr_str_map(
+                            c.fn == duql::Fn::Lower
+                                ? dataframe::StrMapOp::AsciiLower
+                            : c.fn == duql::Fn::Upper
+                                ? dataframe::StrMapOp::AsciiUpper
+                                : dataframe::StrMapOp::AsciiStrip,
+                            v.e),
+                        K::Str};
             }
             case duql::Fn::StartsWith:
             case duql::Fn::EndsWith: {
@@ -799,8 +901,8 @@ class Vectorizer {
                                 v.e, dataframe::detail::expr_scalar_d(
                                          std::get<double>(p.constant->value))),
                             K::Bool};
-                return no_kernel(
-                    "contains() of a list with a non-numeric literal");
+                if (p.k == K::List || p.k == K::Other) return null();
+                return {dataframe::expr_list_contains_col(v.e, p.e), K::Bool};
             }
             case duql::Fn::Substr: {
                 const V v = arg(c, 0);
@@ -844,14 +946,15 @@ class Vectorizer {
             case duql::Fn::First:
             case duql::Fn::Last: {
                 const V v = arg(c, 0);
-                if (v.k != K::List || v.elem == K::Other) return null();
+                if (v.k != K::List || v.elem == K::Other || v.elem == K::Any)
+                    return null();
                 return {dataframe::expr_list_get(
                             v.e, c.fn == duql::Fn::First ? 0 : -1),
                         v.elem};
             }
             case duql::Fn::Sum: {
                 const V v = arg(c, 0);
-                if (v.k != K::List || !numeric(v.elem)) return null();
+                if (v.k != K::List) return null();
                 return {dataframe::expr_list_sum(v.e),
                         v.elem == K::Float ? K::Float : K::Int};
             }
@@ -868,7 +971,7 @@ class Vectorizer {
                 }
                 const V v = arg(c, 0);
                 if (v.k == K::Nul)
-                    return std::holds_alternative<duql::TField>(c.args[0]->node)
+                    return is_absent(*c.args[0])
                                ? null()
                                : V{dataframe::expr_lit_str("null"), K::Str};
                 if (v.k == K::List || v.k == K::Other)
@@ -906,9 +1009,11 @@ class Vectorizer {
             case duql::Fn::Int:
             case duql::Fn::Float: {
                 const V v = arg(c, 0);
-                if (v.k == K::Nul || v.k == K::List || v.k == K::Other)
-                    return null();
                 const bool i = c.fn == duql::Fn::Int;
+                if (v.k == K::Nul || v.k == K::List || v.k == K::Other) {
+                    const K k = i ? K::Int : K::Float;
+                    return {dataframe::expr_lit_null(type_of(k)), k};
+                }
                 if (i && v.k == K::Int) return v;
                 if (!i && v.k == K::Float) return v;
                 return {dataframe::expr_convert(i ? dataframe::ConvertOp::Int
@@ -980,13 +1085,34 @@ class Vectorizer {
 
 }  // namespace
 
+bool holds(const VectorColumn& c, const duql::Term& t) {
+    const auto is = [&](const auto* mark) {
+        using Node = std::remove_cvref_t<decltype(*mark)>;
+        return mark && mark == std::get_if<Node>(&t.node);
+    };
+    return is(c.quant) || is(c.lookup) || is(c.call) || is(c.index) ||
+           is(c.list) || c.term == &t;
+}
+
+// Whether `t` is an item of a list, which has the type of a field no record
+// holds when nothing tells the type of the items.
+static bool is_item(const duql::Term& t) {
+    if (std::holds_alternative<duql::TIndex>(t.node)) return true;
+    if (const auto* f = std::get_if<duql::TField>(&t.node))
+        return f->neg_at < f->steps.size();
+    const auto* c = std::get_if<duql::TCall>(&t.node);
+    return c && (c->fn == duql::Fn::First || c->fn == duql::Fn::Last);
+}
+
 dstd::Result<dataframe::Expr> vectorize(const duql::Term& t,
                                         dstd::Span<const VectorColumn> columns,
                                         bool args_fallback) {
     Vectorizer vz(columns, args_fallback);
     V v = vz.whole(t);
     if (vz.failed()) return unsupported(vz.error());
-    if (v.k == K::Nul) return dataframe::expr_lit_null(TypeId::Bool);
+    if (v.k == K::Nul && !v.e.valid())
+        return dataframe::expr_lit_null(is_item(t) ? TypeId::Int64
+                                                   : TypeId::Bool);
     return std::move(v.e);
 }
 
@@ -1225,6 +1351,8 @@ struct ListParts {
 };
 
 dstd::Optional<ListParts> list_parts(const dataframe::Series& s) {
+    // A text column has offsets too.
+    if (!is_list_type(s.data_type())) return dstd::nullopt;
     ListParts p{s.is_flat() ? s.share() : s.materialize(), {}, {}};
     const std::int64_t n = p.list.length();
     if (const auto* o = p.list.offsets()) {
@@ -1578,6 +1706,35 @@ dataframe::Series sort_column(const dataframe::Series& arg) {
         });
 }
 
+// The least (`want` -1) or greatest (1) element of each row; null of no element
+// and where one is null.
+dataframe::Series extreme_column(const dataframe::Series& arg, int want) {
+    auto p = list_parts(arg);
+    const std::int64_t n = arg.length();
+    const Cells cells(p->child);
+    dstd::Vector<std::int64_t> take(static_cast<std::size_t>(n), -1);
+    for (std::int64_t r = 0; r < n; ++r) {
+        if (p->list.is_null(r)) continue;
+        const std::int64_t hi = p->off[static_cast<std::size_t>(r) + 1];
+        std::int64_t best = -1;
+        for (std::int64_t e = p->off[static_cast<std::size_t>(r)]; e < hi;
+             ++e) {
+            // NaN compares with nothing, not even with itself.
+            const auto o =
+                cells.null(e)
+                    ? dstd::nullopt
+                    : cmp_cell(cells.at(e), cells.at(best < 0 ? e : best));
+            if (!o) {
+                best = -1;
+                break;
+            }
+            if (best < 0 || *o * want > 0) best = e;
+        }
+        take[static_cast<std::size_t>(r)] = best;
+    }
+    return p->child.take(take);
+}
+
 // The first of each run of equal elements, in order; nulls are equal.
 dataframe::Series unique_column(const dataframe::Series& arg) {
     auto p = list_parts(arg);
@@ -1688,7 +1845,9 @@ bool is_column_call(duql::Fn fn) {
 
 bool is_column_term(const duql::Term& t) {
     if (const auto* c = std::get_if<duql::TCall>(&t.node))
-        return is_column_call(c->fn);
+        return is_column_call(c->fn) ||
+               (c->args.size() == 1 &&
+                (c->fn == duql::Fn::Min || c->fn == duql::Fn::Max));
     return std::holds_alternative<duql::TIndex>(t.node) ||
            std::holds_alternative<duql::TList>(t.node);
 }
@@ -1756,10 +1915,15 @@ dstd::Optional<dataframe::DataType> call_type_of(
                 for (const auto& f : args[0].fields) fields.push_back(f.type);
             }
             if (fields.empty()) return dstd::nullopt;
-            K k = kind_of(fields.front().id);
+            K k = K::Nul;
             for (const auto& f : fields) {
+                if (f.id == TypeId::Unknown || f.is_untyped()) continue;
                 const K x = kind_of(f.id);
                 if (x == k) continue;
+                if (k == K::Nul) {
+                    k = x;
+                    continue;
+                }
                 if (numeric(x) && numeric(k)) {
                     k = K::Float;
                     continue;
@@ -1797,6 +1961,13 @@ dstd::Optional<dataframe::DataType> call_type_of(
                 return dstd::nullopt;
             }
             return dataframe::list_of(args[0].fields.front().type);
+        case duql::Fn::Min:
+        case duql::Fn::Max: {
+            if (!is_list_type(args[0])) return dstd::nullopt;
+            const dataframe::DataType& elem = args[0].fields.front().type;
+            if (!scalar_kind(kind_of(elem.id))) return dstd::nullopt;
+            return elem;
+        }
         case duql::Fn::Join:
             if (!is_list_type(args[0]) || kind_of(args[1].id) != K::Str)
                 return dstd::nullopt;
@@ -1845,6 +2016,10 @@ dataframe::Series call_column(const duql::Term& t,
             return sort_column(args[0]);
         case duql::Fn::Unique:
             return unique_column(args[0]);
+        case duql::Fn::Min:
+            return extreme_column(args[0], -1);
+        case duql::Fn::Max:
+            return extreme_column(args[0], 1);
         case duql::Fn::Join:
             return join_column(args[0], args[1]);
         case duql::Fn::Udf:

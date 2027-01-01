@@ -25,6 +25,7 @@
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/syntax/lexer.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/json/parser.h>
 #include <dftracer/utils/memory/budget.h>
@@ -56,6 +57,7 @@
 #include <dftracer/utils/trace/views/view_source.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <limits>
@@ -451,7 +453,7 @@ dstd::Result<void> ensure_indexes_fresh(dstd::Span<const ViewFile> files) {
                     found.snapshot->freshness(
                         logical,
                         trace::index::SourceStat{
-                            static_cast<std::uint64_t>(file_stat.mtime),
+                            static_cast<std::uint64_t>(file_stat.mtime_ns),
                             file_stat.size}) ==
                         trace::index::Freshness::Current) {
                     confirmed.push_back(std::move(key));
@@ -714,6 +716,11 @@ struct ColTypeMap : dftracer::utils::dstd::StringViewMap<
     bool is_whole = true;
 };
 
+bool is_list(trace::index::store::ColumnType type) {
+    return type == trace::index::store::ColumnType::List ||
+           type == trace::index::store::ColumnType::BareList;
+}
+
 // The catalog stats of many files by path or column name.
 struct PathStats
     : dftracer::utils::dstd::StringViewMap<trace::index::store::PathStat> {
@@ -748,7 +755,9 @@ ColTypeMap typed(PathStats& stats, ColumnsFrom from) {
         // A path of only nulls can be an item of a list too.
         if (type == ColumnType::Unknown &&
             (stat.type >= PathType::Mixed || from == ColumnsFrom::Scan))
-            type = ColumnType::List;
+            type = from == ColumnsFrom::Notes && stat.type == PathType::Array
+                       ? ColumnType::BareList
+                       : ColumnType::List;
         if (type != ColumnType::Unknown) out.emplace(path, type);
     }
     return out;
@@ -763,10 +772,14 @@ bool is_of_revision(const ScannedCatalog& entry, const ViewFile& f,
     const auto& read = entry.revision;
     if (file && snapshot.holds_members(file->path(), read)) return true;
     if (read.hash != 0) return false;
+    // An index of a file that may still change records no time of it.
+    const bool is_stamped =
+        file && file->stat().mtime != trace::index::UNSETTLED_MTIME;
     const auto now =
-        file ? dstd::Optional<trace::index::SourceStat>(file->stat())
-             : trace::index::source_stat(f.file_path);
-    return now && now->mtime == read.mtime && now->size == read.size;
+        is_stamped ? dstd::Optional<trace::index::SourceStat>(file->stat())
+                   : trace::index::source_stat(f.file_path);
+    return now && now->size == read.size &&
+           trace::index::same_mtime(now->mtime, read.mtime);
 }
 
 // The plan's scanned catalog of `f`, when it is of the revision the index holds
@@ -1019,7 +1032,7 @@ dstd::Result<dstd::Vector<dstd::String>> columns(const ScanPlan& plan,
     dstd::Vector<dstd::String> out;
     out.reserve(m->size());
     for (auto& [name, t] : *m)
-        if (t != trace::index::store::ColumnType::List) out.emplace_back(name);
+        if (!is_list(t)) out.emplace_back(name);
     std::sort(out.begin(), out.end());
     return out;
 }
@@ -1083,10 +1096,6 @@ dstd::SharedPtr<detail::ViewPlan> catalog_scan_plan(const ScanPlan& plan) {
     only->scan_counter = plan->scan_counter;
     return only;
 }
-
-}  // namespace
-
-namespace {
 
 // One scan of the files of a plan that have no catalog yet.
 struct CatalogScan {
@@ -1162,11 +1171,13 @@ coro::CoroTask<dstd::Result<void>> run_catalog_scan(
     const dstd::Vector<detail::Fold*> folds{&scan->fold};
     auto running = detail::run_folds(*scan->only, folds, scan->intern, nullptr,
                                      nullptr, false);
-    auto ran = co_await std::move(running);
+    const auto ran = co_await std::move(running);
+    // Checked first: a cancelled scan can also have failed.
+    const bool has_run = ran.has_value();
     if (scan->cancel_seen->load(std::memory_order_acquire))
         co_return dstd::Error{dstd::Condition::Cancelled,
                               "the catalog scan was cancelled"};
-    if (!ran) co_return ran.error();
+    if (!has_run) co_return ran.error();
     // The index is the truth: keep only what it still lacks, for the members
     // it still holds.
     Snapshots snapshots;
@@ -1255,11 +1266,14 @@ dstd::Result<dstd::Vector<SchemaLeaf>> schema_tree(const ScanPlan& plan) {
     return catalog_tree(plan);
 }
 
-dstd::Result<dstd::Vector<SchemaLeaf>> catalog_tree(const ScanPlan& plan,
-                                                    bool has_containers) {
+namespace {
+
+using CatalogPaths = dstd::HashMap<dstd::String, trace::index::store::PathStat>;
+
+// Adds the catalogs of the files of `plan` to `into`.
+dstd::Result<void> add_catalogs(const ScanPlan& plan, CatalogPaths& into) {
     if (auto resolved = detail::resolve_record_schema(*plan); !resolved)
         return resolved.error();
-    dstd::HashMap<dstd::String, trace::index::store::PathStat> merged;
     Snapshots snapshots;
     auto past_pin = catalog_scan_plan(plan);
     const auto scanned = plan->scanned_catalogs->get();
@@ -1267,8 +1281,7 @@ dstd::Result<dstd::Vector<SchemaLeaf>> catalog_tree(const ScanPlan& plan,
         if (f.index_path.empty()) continue;
         const auto found = find_file_index(plan.get(), snapshots, f);
         if (!found) return found.error();
-        if (!found->file) continue;
-        if (is_file_past_pin(f, *found->file)) {
+        if (found->file && is_file_past_pin(f, *found->file)) {
             past_pin->files.push_back(f);
             continue;
         }
@@ -1276,32 +1289,60 @@ dstd::Result<dstd::Vector<SchemaLeaf>> catalog_tree(const ScanPlan& plan,
             scanned.get(), f, *found->snapshot, found->file,
             [&](dstd::StringView path,
                 const trace::index::store::PathStat& stat) {
-                trace::index::extensions::add_path_stat(merged, path, stat);
+                trace::index::extensions::add_path_stat(into, path, stat);
             });
         if (!listed.has_value()) return listed.error();
     }
-    if (!past_pin->files.empty()) {
-        // The stored catalog also counts the rows after the pin.
-        dftracer::utils::dstd::StringIntern intern;
-        trace::index::extensions::CatalogFold fold(intern, 0, false);
-        const dstd::Vector<detail::Fold*> folds{&fold};
-        auto ran = default_runtime().block_on(
-            coro::named("view_scan_catalog",
-                        [&]() -> coro::CoroTask<dstd::Result<ExportStats>> {
-                            co_return co_await detail::run_folds(
-                                *past_pin, folds, intern, nullptr, nullptr);
-                        }()));
-        if (!ran) return ran.error();
-        for (const auto& [path, stat] : fold.paths())
-            trace::index::extensions::add_path_stat(merged, path, stat);
-    }
+    if (past_pin->files.empty()) return {};
+    // The stored catalog also counts the rows after the pin.
+    dftracer::utils::dstd::StringIntern intern;
+    trace::index::extensions::CatalogFold fold(intern, 0, false);
+    const std::array<detail::Fold*, 1> folds{&fold};
+    const auto ran = default_runtime().block_on(coro::named(
+        "view_scan_catalog",
+        detail::run_folds(*past_pin, folds, intern, nullptr, nullptr)));
+    if (!ran) return ran.error();
+    for (const auto& [path, stat] : fold.paths())
+        trace::index::extensions::add_path_stat(into, path, stat);
+    return {};
+}
+
+// The type of the plain values at a path that also holds an empty list or
+// object, else the type of the path.
+trace::index::store::PathType value_type(
+    const trace::index::store::PathStat& stat) {
+    using trace::index::store::PathType;
+    if (stat.type != PathType::Mixed) return stat.type;
+    PathType type = PathType::NullValue;
+    for (const PathType t :
+         {PathType::Bool, PathType::Int, PathType::Uint, PathType::Double,
+          PathType::String, PathType::Mixed})
+        if (stat.seen & (1U << static_cast<unsigned>(t)))
+            type = trace::index::store::join(type, t);
+    return type == PathType::NullValue ? stat.type : type;
+}
+
+}  // namespace
+
+dstd::Result<dstd::Vector<SchemaLeaf>> catalog_tree(
+    const ScanPlan& plan, bool has_containers,
+    dstd::Span<const ScanPlan> also) {
+    CatalogPaths merged;
+    if (auto added = add_catalogs(plan, merged); !added) return added.error();
+    for (const ScanPlan& other : also)
+        if (auto added = add_catalogs(other, merged); !added)
+            return added.error();
     dstd::Map<dstd::String, SchemaLeaf> leaves;
     for (auto& [path, stat] : merged)
         if (has_containers ||
             (stat.type != trace::index::store::PathType::Object &&
              stat.type != trace::index::store::PathType::Array))
-            leaves[path] =
-                SchemaLeaf{path, path_type_name(stat.type), stat.count, {}, {}};
+            leaves[path] = SchemaLeaf{
+                path,
+                path_type_name(has_containers ? value_type(stat) : stat.type),
+                stat.count,
+                {},
+                {}};
     const trace::index::RecordSchema& schema =
         detail::plan_record_schema(*plan);
     for (const auto& f : schema.fields) {
@@ -1334,7 +1375,7 @@ dstd::Result<dstd::Vector<ColumnInfo>> schema(const ScanPlan& plan) {
     dstd::Vector<ColumnInfo> out;
     out.reserve(harvested->size());
     for (auto& [name, t] : *harvested)
-        if (t != trace::index::store::ColumnType::List)
+        if (!is_list(t))
             out.push_back(ColumnInfo{
                 dstd::String(name),
                 dstd::String(trace::index::store::column_type_name(t))});
@@ -1370,11 +1411,11 @@ dstd::Result<dstd::SharedPtr<const detail::CatalogForms>> catalog_forms(
                                     : Form::Json;
         // A row that no catalog tells of can still widen these.
         if ((m.is_whole || (by_path && field)) && form == Form::None)
-            form = t == CT::Int64                      ? Form::Int
-                   : t == CT::Float64                  ? Form::Float
-                   : t == CT::String                   ? Form::Text
-                   : t == CT::List || t == CT::Unknown ? Form::None
-                                                       : Form::Number;
+            form = t == CT::Int64                   ? Form::Int
+                   : t == CT::Float64               ? Form::Float
+                   : t == CT::String                ? Form::Text
+                   : is_list(t) || t == CT::Unknown ? Form::None
+                                                    : Form::Number;
         if (form == Form::None) continue;
         out->emplace(by_path ? detail::column_name_of(name)
                              : detail::listed_column_name(name),
@@ -1427,6 +1468,9 @@ dstd::Result<ColumnTypes> column_types(const ScanPlan& plan, ColumnsFrom from) {
                 type.id = dataframe::TypeId::String;
                 type.set_json(true);
                 break;
+            case CT::BareList:
+                type = dataframe::list_of(type);
+                break;
             case CT::List:
             case CT::Unknown:
                 break;
@@ -1441,7 +1485,48 @@ dstd::Result<TimeMetric> time_metric(const ScanPlan& plan) {
     return trace::read_time_metric(plan->files.front().file_path);
 }
 
+namespace {
+
+// `q` with each column that the scan of `plan` makes as an expression over the
+// fields of the event, which is what a filter of the scan reads.
+Query over_fields(const ScanPlan& plan, Query q) {
+    if (std::ranges::none_of(q.fields(), detail::is_made_field) ||
+        !detail::resolve_record_schema(*plan) || detail::plan_by_path(*plan))
+        return q;
+    using duql::syntax::Tok;
+    const dstd::String text = q.to_string();
+    const auto tokens = duql::syntax::lex(text);
+    if (!tokens) return q;
+    dstd::String out;
+    std::size_t copied = 0;
+    for (std::size_t i = 0; i + 1 < tokens->size(); ++i) {
+        const auto& token = (*tokens)[i];
+        const Tok next = (*tokens)[i + 1].kind;
+        // One step of a longer path is no column.
+        if ((token.kind != Tok::Name && token.kind != Tok::Qname) ||
+            !detail::is_made_field(token.text) || next == Tok::Dot ||
+            next == Tok::Lbracket ||
+            (i > 0 && (*tokens)[i - 1].kind == Tok::Dot))
+            continue;
+        const std::size_t quotes = token.kind == Tok::Qname ? 2 : 0;
+        out.append(
+            dstd::StringView(text).substr(copied, token.offset - copied));
+        if (token.text == "io_cat")
+            out += trace::internal::io_category_duql();
+        else
+            out += "\"0\"";
+        copied = token.offset + token.text.size() + quotes;
+    }
+    if (copied == 0) return q;
+    out.append(dstd::StringView(text).substr(copied));
+    auto made = Query::from_string(out);
+    return made ? std::move(*made) : std::move(q);
+}
+
+}  // namespace
+
 ScanPlan filter(const ScanPlan& plan, Query q) {
+    q = over_fields(plan, std::move(q));
     auto next = clone(plan);
     if (next->query) {
         next->query = duql::conjoin(*next->query, q);
@@ -1463,7 +1548,11 @@ ScanPlan time_range(const ScanPlan& plan, double begin, double end) {
         return failed_plan(plan, role.error());
     auto next = clone(plan);
     next->timed = true;
-    next->time_range = dstd::make_pair(begin, end);
+    if (plan->time_range) {
+        begin = std::max(begin, plan->time_range->first);
+        end = std::min(end, plan->time_range->second);
+    }
+    next->time_range = dstd::make_pair(begin, std::max(begin, end));
     return next;
 }
 
@@ -1473,6 +1562,9 @@ ScanPlan time_bucket(const ScanPlan& plan, std::uint64_t interval_us) {
     auto next = clone(plan);
     next->timed = true;
     next->time_bucket_us = interval_us;
+    next->bucket_origin_us = 0;
+    next->bucket_origin_min = false;
+    next->has_bucket_origin = false;
     strip_redundant_time_bucket(*next);
     return next;
 }
@@ -1485,6 +1577,7 @@ ScanPlan time_bucket(const ScanPlan& plan, std::uint64_t interval_us,
     next->timed = true;
     next->time_bucket_us = interval_us;
     next->bucket_origin_us = origin_us;
+    next->has_bucket_origin = true;
     next->bucket_origin_min = false;
     strip_redundant_time_bucket(*next);
     return next;
@@ -1497,6 +1590,7 @@ ScanPlan time_bucket_min(const ScanPlan& plan, std::uint64_t interval_us) {
     next->timed = true;
     next->time_bucket_us = interval_us;
     next->bucket_origin_min = true;
+    next->has_bucket_origin = true;
     strip_redundant_time_bucket(*next);
     return next;
 }

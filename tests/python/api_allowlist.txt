@@ -178,6 +178,7 @@ Series.str_cat | needs-token:STR_ARG | -
 Series.str_center | needs-token:STR_ARG | -
 Series.str_contains | needs-token:STR_ARG | -
 Series.str_count | needs-token:STR_ARG | -
+Series.str_count_matches | needs-token:STR_ARG | -
 Series.str_ends_with | needs-token:STR_ARG | -
 Series.str_eq | needs-token:STR_ARG | -
 Series.str_extract | needs-token:STR_ARG | -
@@ -419,6 +420,8 @@ Str.ljust | needs-token:INT_CHAR | -
 Str.rjust | needs-token:INT_CHAR | -
 Str.capitalize | python-semantics | one kernel with a fixed case code; a row cannot hold a constant argument yet
 Str.swapcase | python-semantics | one kernel with a fixed case code; a row cannot hold a constant argument yet
+Str.count_matches | python-semantics | the literal keyword picks one of two kernels
+Str.casefold | python-semantics | one kernel with a fixed case code; a row cannot hold a constant argument yet
 Str.title | python-semantics | one kernel with a fixed case code; a row cannot hold a constant argument yet
 Str.to_titlecase | python-semantics | one kernel with a fixed case code; a row cannot hold a constant argument yet
 Str.isalnum | python-semantics | one kernel with a fixed class code; a row cannot hold a constant argument yet

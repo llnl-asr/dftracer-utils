@@ -226,8 +226,13 @@ class SinkSource final : public Source {
         if (auto loaded = dataframe::load_schema(inner_); !loaded)
             return loaded.error();
         Output output;
-        if (!detail::declared_names(inner_).empty()) {
-            auto bound = target_.bind(inner_.output_schema());
+        const Schema schema = inner_.output_schema();
+        // Only the rows tell the type of such a column.
+        const bool is_typed = std::ranges::none_of(
+            schema.fields,
+            [](const Field& f) { return f.type.id == TypeId::Unknown; });
+        if (is_typed && !detail::declared_names(inner_).empty()) {
+            auto bound = target_.bind(schema);
             if (!bound) return bound.error();
             output = std::move(*bound);
         }

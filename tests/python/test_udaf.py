@@ -151,10 +151,17 @@ def test_an_argument_the_udaf_refuses_is_a_value_error():
     del plugins
 
 
-def test_a_computed_argument_is_refused_not_miscomputed():
+@pytest.mark.parametrize("arg", ["plus", "column_op"])
+def test_a_computed_argument_equals_the_computed_column(arg):
     plugins = Plugins([_PLUGIN])
-    with pytest.raises(ValueError, match="bare column"):
-        _df().group_by("k").agg(dft.udaf["p50"](col("v") + 1.0))
+    value = col("v") + 1.0 if arg == "plus" else col("v") // 0.5
+    out = _df().group_by("k").agg(dft.udaf["p50"](value).alias("m"))
+    made = _df().with_columns(made=value).group_by("k").agg(dft.udaf["p50"](col("made")).alias("m"))
+    assert out.columns == ["k", "m"]
+    assert out.to_dict() == made.to_dict()
+    if arg == "plus":
+        got = dict(zip(out["k"], out["m"]))
+        assert got == {k: _p50(v) + 1.0 for k, v in _groups().items()}
     del plugins
 
 

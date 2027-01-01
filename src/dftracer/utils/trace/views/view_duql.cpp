@@ -15,6 +15,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/fields.h>
 #include <dftracer/utils/duql/pipeline.h>
+#include <dftracer/utils/duql/syntax/parser.h>
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/plan/rowsets.h>
@@ -32,6 +33,7 @@
 #include <algorithm>
 #include <atomic>
 #include <mutex>
+#include <tuple>
 #include <utility>
 
 namespace dftracer::utils::trace::views {
@@ -41,7 +43,7 @@ namespace duql_detail {
 Applier::Applier(
     View v, const trace::index::RecordSchema& schema, const Ctx& ctx,
     Reads reads, dstd::SharedPtr<const detail::BuildStep> step,
-    dstd::Vector<std::size_t> collected, bool main,
+    dstd::Vector<std::size_t> collected, bool main, Joined joined,
     dstd::Optional<dstd::Vector<dataframe::query::VectorColumn>> frame)
     : collected_(std::move(collected)),
       main_(main),
@@ -54,7 +56,10 @@ Applier::Applier(
       arrays_(std::move(reads.arrays)),
       scalars_(std::move(reads.scalars)),
       objects_(std::move(reads.objects)),
-      closed_(reads.closed) {
+      ordered_(std::move(reads.ordered)),
+      joined_(std::move(joined)),
+      closed_(reads.closed),
+      pivots_(reads.pivots) {
     if (!frame) {
         columns_from_view(true);
         return;
@@ -73,6 +78,12 @@ Status Applier::apply(const duql::PipelineStage& stage) {
     const Status done =
         std::visit([this](const auto& s) { return this->stage(s); }, stage);
     const bool ok = done.has_value();
+    const auto* distinct = std::get_if<duql::PipelineDistinct>(&stage);
+    if (std::holds_alternative<duql::PipelineSelect>(stage) ||
+        std::holds_alternative<duql::PipelineGroup>(stage) ||
+        std::holds_alternative<duql::PipelinePivot>(stage) ||
+        (distinct && !distinct->items.empty()))
+        has_scan_rows_ = false;
     if (auto kept = status(); !kept) return kept;
     if (!ok) return done;
     dstd::Vector<dstd::String> rest;
@@ -83,7 +94,17 @@ Status Applier::apply(const duql::PipelineStage& stage) {
     return {};
 }
 
-Status Applier::finish_columns() { return drop_hidden(detail::is_own_token); }
+Status Applier::finish_columns(bool for_union) {
+    if (scan_ && !detail::scan_plan_of(v_)->ordered) v_ = ctx_.order(v_);
+    return drop_hidden(
+        [for_union, args_fallback = schema_.args_fallback](dstd::StringView n) {
+            const bool is_kept =
+                for_union &&
+                (!args_fallback ||
+                 common::has_args_prefix(detail::select_source_field(n)));
+            return detail::is_own_token(n) && !is_kept;
+        });
+}
 
 Status Applier::drop_hidden(dstd::Function<bool(dstd::StringView)> is_dropped) {
     dstd::Vector<dstd::String> kept = names();
@@ -111,7 +132,8 @@ Status Applier::drop_hidden(dstd::Function<bool(dstd::StringView)> is_dropped) {
 
 const dstd::Vector<SchemaLeaf>& Applier::tree() {
     if (!tree_) {
-        auto leaves = detail::catalog_leaves(v_);
+        auto leaves = detail::scan::catalog_tree(detail::scan_plan_of(v_), true,
+                                                 joined_.traces);
         if (leaves) {
             tree_ = std::move(*leaves);
         } else {
@@ -165,17 +187,54 @@ bool calls_udaf(const duql::Pipeline& p) {
     return false;
 }
 
+// Whether the rows of `p` have the columns of its trace.
+bool keeps_trace_columns(const duql::Pipeline& p) {
+    return p.input.kind != duql::InputKind::Side && p.scan_select.empty() &&
+           std::none_of(p.stages.begin(), p.stages.end(), sets_columns);
+}
+
+// Appends the traces that the unions of `stages` add to the rows of a trace
+// read under `schema`.
+Status add_union_traces(const Ctx& ctx,
+                        dstd::Span<const duql::PipelineStage> stages,
+                        const trace::index::RecordSchema& schema,
+                        dstd::Vector<detail::ScanPlan>& traces) {
+    for (const auto& stage : stages) {
+        if (sets_columns(stage)) break;
+        const auto* u = std::get_if<duql::PipelineUnion>(&stage);
+        if (!u || !keeps_trace_columns(*u->other)) continue;
+        const View other = ctx.input(u->other->input);
+        if (auto kept = other.status(); !kept) return kept.error();
+        const trace::index::RecordSchema& theirs = ctx.schema(other);
+        if (theirs.decoder == schema.decoder &&
+            theirs.args_fallback == schema.args_fallback)
+            traces.push_back(detail::scan_plan_of(other));
+        if (auto done = add_union_traces(ctx, u->other->stages, schema, traces);
+            !done)
+            return done;
+    }
+    return {};
+}
+
 }  // namespace
 
-// `p` as a View over its input: its build step, when it reads lookups, then
-// its scan filter and projection, then its stages. With `table`, the scan
-// ends, so the columns are the stages' own. The `main` plan owns the sides.
-dstd::Result<Built> build(const Ctx& ctx, const duql::Pipeline& p, bool table,
+bool sets_columns(const duql::PipelineStage& stage) {
+    const auto* distinct = std::get_if<duql::PipelineDistinct>(&stage);
+    return std::holds_alternative<duql::PipelineSelect>(stage) ||
+           std::holds_alternative<duql::PipelineGroup>(stage) ||
+           std::holds_alternative<duql::PipelinePivot>(stage) ||
+           std::holds_alternative<duql::PipelineCallTree>(stage) ||
+           (distinct && !distinct->items.empty());
+}
+
+dstd::Result<Built> build(const Ctx& ctx, const duql::Pipeline& p,
                           dstd::Vector<dstd::String>& lines, bool main,
-                          bool ordered) {
+                          bool ordered, const Joined* in_union) {
     View v = ctx.input(p.input);
     if (auto kept = v.status(); !kept) return kept.error();
-    if (ordered && p.input.kind != duql::InputKind::Side) v = ctx.order(v);
+    if ((ordered || (p.stages.empty() && (!main || !p.scan_select.empty()))) &&
+        p.input.kind != duql::InputKind::Side)
+        v = ctx.order(v);
     dstd::Optional<dstd::Vector<dataframe::query::VectorColumn>> side_cols;
     if (p.input.kind == duql::InputKind::Side) {
         const std::size_t i = p.input.side;
@@ -209,7 +268,7 @@ dstd::Result<Built> build(const Ctx& ctx, const duql::Pipeline& p, bool table,
                      pipeline = &p](dstd::Optional<duql::Query> query)
             -> dstd::Result<dstd::Optional<duql::Query>> {
             if (!once->prepared.load(std::memory_order_acquire)) {
-                const std::lock_guard<std::mutex> lock(once->mu);
+                const auto lock = lock_side(once->mu);
                 if (!once->prepared.load(std::memory_order_relaxed)) {
                     dstd::SharedPtr<Sides> sides = strong;
                     if (!sides) {
@@ -246,25 +305,42 @@ dstd::Result<Built> build(const Ctx& ctx, const duql::Pipeline& p, bool table,
             f.base, l.name));
     });
     const trace::index::RecordSchema& records = ctx.schema(v);
-    Reads fields = referenced_fields(
-        p.stages,
-        [&](const duql::PipelineStage& stage) {
-            const auto* l = std::get_if<duql::PipelineLookup>(&stage);
-            return l ? lookup_columns(ctx, *l, records.args_fallback)
-                     : dstd::Vector<dstd::String>();
-        },
-        records.decoder == dftracer::utils::trace::index::Decoder::Path);
+    const bool is_open = keeps_trace_columns(p);
+    Joined share;
+    if (in_union && is_open) share = *in_union;
+    if (!side_cols && p.scan_select.empty())
+        if (auto done = add_union_traces(ctx, p.stages, records, share.traces);
+            !done)
+            return done.error();
+    const bool by_path =
+        records.decoder == dftracer::utils::trace::index::Decoder::Path;
+    const auto added = [&](const duql::PipelineStage& stage) {
+        const auto* l = std::get_if<duql::PipelineLookup>(&stage);
+        return l ? lookup_columns(ctx, *l, records.args_fallback)
+                 : dstd::Vector<dstd::String>();
+    };
+    Reads fields = referenced_fields(p.stages, added, by_path);
+    if (in_union && is_open) {
+        Reads later =
+            referenced_fields(share.later, added, by_path, fields.defined);
+        if (records.args_fallback)
+            for (auto* names : {&later.fields, &later.arrays, &later.scalars,
+                                &later.objects, &later.ordered})
+                for (dstd::String& f : *names)
+                    if (f != "args")
+                        f = detail::canonical_row_column_name(f, by_path);
+        fields.add(later);
+    }
     if (!p.scan_select.empty()) {
         lines.push_back(dstd::fmt<"scan select: {}">(joined(p.scan_select)));
         dstd::Vector<dstd::String> select;
         dstd::Optional<dstd::Vector<SchemaLeaf>> tree;
-        const bool by_path =
-            records.decoder == dftracer::utils::trace::index::Decoder::Path;
         for (const auto& f : p.scan_select) {
             const bool array =
                 std::find(fields.arrays.begin(), fields.arrays.end(),
                           dstd::String(f)) != fields.arrays.end();
-            if (!array && p.stages.empty()) {
+            if (!array && p.stages.empty() &&
+                detail::row_column_type(f) != dataframe::TypeId::Unknown) {
                 select.push_back(dstd::String(f));
                 continue;
             }
@@ -273,17 +349,35 @@ dstd::Result<Built> build(const Ctx& ctx, const duql::Pipeline& p, bool table,
                 if (!leaves) return leaves.error();
                 tree = std::move(*leaves);
             }
-            for (auto& r :
-                 scan_reads(*tree, dstd::String(f), array, fields.arrays,
-                            ctx.schema(v).args_fallback, false,
-                            detail::row_key_source(f, by_path).kind ==
-                                detail::RowKeySource::Kind::Arg))
-                select.push_back(std::move(r));
+            auto columns =
+                scan_reads(*tree, dstd::String(f), array, fields.arrays,
+                           records.args_fallback, false,
+                           detail::row_key_source(f, by_path).kind ==
+                               detail::RowKeySource::Kind::Arg);
+            // With no stage to read its members, an object is one column.
+            // scan_reads may have added the name to the arrays.
+            const bool is_list =
+                std::find(fields.arrays.begin(), fields.arrays.end(),
+                          dstd::String(f)) != fields.arrays.end();
+            if (p.stages.empty() && !is_list && columns.size() > 1)
+                columns = {dstd::String(f)};
+            // The column of a bare name also holds the values of the root.
+            const bool is_arg_only =
+                !records.args_fallback || common::has_args_prefix(f) ||
+                !lists_field(*tree, f, false, records.args_fallback);
+            if (columns.size() == 1 && !is_list && is_arg_only &&
+                std::find(fields.ordered.begin(), fields.ordered.end(), f) !=
+                    fields.ordered.end())
+                columns.push_back(detail::lost_token(
+                    detail::canonical_row_column_name(columns[0], by_path)));
+            for (auto& c : columns)
+                if (std::find(select.begin(), select.end(), c) == select.end())
+                    select.push_back(std::move(c));
         }
         v = v.select(std::move(select));
         fields.fields.clear();
     }
-    if (p.stages.empty() && !table) {
+    if (p.stages.empty() && !in_union) {
         if (auto loaded = dataframe::load_schema(v.lazy()); !loaded)
             return loaded.error();
         dstd::Vector<dataframe::query::VectorColumn> cols;
@@ -293,7 +387,7 @@ dstd::Result<Built> build(const Ctx& ctx, const duql::Pipeline& p, bool table,
     }
     const trace::index::RecordSchema& schema = ctx.schema(v);
     Applier a(std::move(v), schema, ctx, std::move(fields), step, reads, main,
-              std::move(side_cols));
+              std::move(share), std::move(side_cols));
     if (auto kept = a.status(); !kept) return kept.error();
     if (!p.scan_select.empty()) a.selected_at_scan();
     for (std::size_t i = 0; i < p.stages.size(); ++i) {
@@ -301,8 +395,10 @@ dstd::Result<Built> build(const Ctx& ctx, const duql::Pipeline& p, bool table,
             dstd::Span<const duql::PipelineStage>(p.stages).subspan(i + 1));
         if (auto done = a.apply(p.stages[i]); !done) return done.error();
     }
-    if (table) a.end_scan("union");
-    if (auto done = a.finish_columns(); !done) return done.error();
+    if (in_union)
+        if (auto done = a.end_scan("union"); !done) return done.error();
+    if (auto done = a.finish_columns(in_union && is_open); !done)
+        return done.error();
     if (auto kept = a.status(); !kept) return kept.error();
     for (auto& l : a.lines) lines.push_back(std::move(l));
     dstd::Vector<dataframe::query::VectorColumn> cols = a.columns();
@@ -327,6 +423,7 @@ dstd::Result<dstd::Optional<dataframe::LazyFrame>> detail::name_scan_columns(
     };
     const auto* src = dynamic_cast<const ViewSource*>(
         dataframe::detail::plan_source(lf).get());
+    if (!src && !held_only) return name_past_steps(lf, asked);
     if (!src || !src->undeclared_columns()) return dstd::nullopt;
     const detail::ScanPlan& plan = src->scan_plan();
     if (plan->table || !plan->select.empty()) return dstd::nullopt;
@@ -381,8 +478,7 @@ dstd::Result<dstd::Optional<dataframe::LazyFrame>> detail::name_scan_columns(
     if (!bare) return none(bare.error());
     if (held_only && *bare) return dstd::nullopt;
     if (*bare && !at_right.empty()) return dstd::nullopt;
-    // An index built since `src` listed its columns lists them now, and a
-    // name it does not hold is no column, as on the indexed scan.
+    // An index built since `src` listed its columns lists them now.
     dataframe::Schema now;
     if (!*bare) {
         const ViewSource listed(plan);
@@ -415,7 +511,12 @@ dstd::Result<dstd::Optional<dataframe::LazyFrame>> detail::name_scan_columns(
             }
             // A base the left side lacks is renamed by nothing.
             if (is_base) continue;
-            return dstd::nullopt;
+            // A field of only lists, or one no record holds: only the rows
+            // tell its type, as without an index.
+            named.push_back(dataframe::Field{
+                name, dataframe::scalar(dataframe::TypeId::Unknown), true});
+            left_names.push_back(name);
+            continue;
         }
         named.push_back(*listed);
         left_names.push_back(name);
@@ -495,12 +596,40 @@ View detail::with_named_columns(const View& v,
 
 dstd::Result<dstd::Pair<View, dstd::Vector<dstd::String>>> View::duql_plan(
     dstd::StringView text, const duql::Params& params,
-    duql::ExplainMode* mode) const {
+    duql::ExplainMode& mode) const {
+    for (const NoCatalog policy : {NoCatalog::Stop, NoCatalog::Build}) {
+        bool is_stopped = false;
+        auto planned = duql_plan_typed(text, params, mode, policy, is_stopped);
+        if (planned || !is_stopped) return planned;
+    }
+    // A missing file is the error of the run, not of the plan.
+    bool is_stopped = false;
+    return duql_plan_typed(text, params, mode, NoCatalog::Open, is_stopped);
+}
+
+dstd::Result<dstd::Pair<View, dstd::Vector<dstd::String>>>
+View::duql_plan_typed(dstd::StringView text, const duql::Params& params,
+                      duql::ExplainMode& mode, NoCatalog policy,
+                      bool& is_stopped) const {
     if (auto kept = lf_.status(); !kept) return kept.error();
     if (auto resolved = detail::resolve_record_schema(*plan_); !resolved)
         return resolved.error();
+    const auto build_catalog =
+        [&is_stopped](const detail::ScanPlan& plan) -> dstd::Result<void> {
+        auto built = detail::scan::ensure_catalog(plan);
+        if (!built)
+            is_stopped |=
+                built.error().condition() == dstd::Condition::NotFound;
+        return built;
+    };
+    if (policy == NoCatalog::Build)
+        if (auto built = build_catalog(plan_); !built) return built.error();
     const trace::index::RecordSchema& schema =
         detail::plan_record_schema(*plan_);
+    const auto is_plain_explain = [&mode](duql::ExplainMode written) {
+        return (written == duql::ExplainMode::None ? mode : written) ==
+               duql::ExplainMode::Plan;
+    };
     Ctx ctx;
     ctx.roles = trace::index::duql_roles(schema);
     const duql::PluginCatalog plugins = registry_plugins();
@@ -515,8 +644,10 @@ dstd::Result<dstd::Pair<View, dstd::Vector<dstd::String>>> View::duql_plan(
             error.message = "the leaf paths could not be read";
             return dstd::Unexpected(std::move(error));
         };
-        if (auto ensured = detail::scan::ensure_catalog(plan_); !ensured)
-            return fail(ensured.error());
+        const auto parsed = duql::syntax::parse(text);
+        if (!parsed || !is_plain_explain(parsed->explain))
+            if (auto ensured = detail::scan::ensure_catalog(plan_); !ensured)
+                return fail(ensured.error());
         auto without = detail::scan::file_without_catalog(plan_);
         if (!without) return fail(without.error());
         if (*without)
@@ -539,8 +670,15 @@ dstd::Result<dstd::Pair<View, dstd::Vector<dstd::String>>> View::duql_plan(
         return refuse(p.error().format());
     }
     if (auto rejected = reject_resolved(*p); !rejected) return rejected.error();
+    const bool only_explains = is_plain_explain(p->explain);
+    if (only_explains) policy = NoCatalog::Open;
+    if (policy == NoCatalog::Stop) ctx.lacks_types = &is_stopped;
+    ctx.only_explains = only_explains;
     ctx.sides = dstd::make_shared<Sides>(std::move(*p));
     ctx.order = [](const View& in) {
+        const auto* src = dynamic_cast<const ViewSource*>(
+            dataframe::detail::plan_source(in.lazy()).get());
+        if (!src || src->output() != TraceOutput::Events) return in;
         return in.reshape("duql", [](const detail::ScanPlan& s) {
             return detail::scan::ordered(s);
         });
@@ -549,11 +687,21 @@ dstd::Result<dstd::Pair<View, dstd::Vector<dstd::String>>> View::duql_plan(
                        dstd::SharedPtr<const detail::BuildStep> step) {
         return in.reshape("duql", [&](const detail::ScanPlan& s) {
             auto next = dstd::make_shared<detail::ViewPlan>(*s);
-            next->build_step = step;
+            if (s->build_step) {
+                // Chained duql calls keep both filters on the same scan.
+                auto both = dstd::make_shared<detail::BuildStep>();
+                both->run = [first = s->build_step,
+                             step](dstd::Optional<duql::Query> query) {
+                    return first->run(std::move(query)).and_then(step->run);
+                };
+                next->build_step = std::move(both);
+            } else {
+                next->build_step = step;
+            }
             return detail::ScanPlan(std::move(next));
         });
     };
-    ctx.input = [this](const duql::Input& in) -> View {
+    ctx.input = [this, policy, &build_catalog](const duql::Input& in) -> View {
         switch (in.kind) {
             case duql::InputKind::Data: {
                 // The query plans over a scan source of its own, so a schema
@@ -570,21 +718,24 @@ dstd::Result<dstd::Pair<View, dstd::Vector<dstd::String>>> View::duql_plan(
             case duql::InputKind::All:
             case duql::InputKind::Side: {
                 auto all = dstd::make_shared<detail::ViewPlan>();
-                all->files = plan_->files;
-                all->record_schema = plan_->record_schema;
-                all->names_schema = plan_->names_schema;
-                all->rollup_root = plan_->rollup_root;
-                all->views_root = plan_->views_root;
-                all->memory_budget = plan_->memory_budget;
-                all->cancelled = plan_->cancelled;
-                all->scan_counter = plan_->scan_counter;
+                const auto kept = [](auto& plan) {
+                    return std::tie(plan.files, plan.record_schema,
+                                    plan.names_schema, plan.scanned_catalogs,
+                                    plan.rollup_root, plan.views_root,
+                                    plan.memory_budget, plan.cancelled,
+                                    plan.scan_counter);
+                };
+                kept(*all) = kept(std::as_const(*plan_));
                 all->all_records = true;
                 return detail::view_of(std::move(all));
             }
             case duql::InputKind::File: {
                 dstd::Path file(in.path);
                 dstd::Path index = internal::determine_index_path(file);
-                return View::from_file(std::move(file), std::move(index));
+                View v = View::from_file(std::move(file), std::move(index));
+                if (policy != NoCatalog::Build) return v;
+                auto built = build_catalog(v.plan_);
+                return built ? v : v.failed(built.error());
             }
         }
         return *this;
@@ -622,7 +773,7 @@ dstd::Result<dstd::Pair<View, dstd::Vector<dstd::String>>> View::duql_plan(
         const duql::Side& side = sides.program.sides[i];
         dstd::Vector<dstd::String> side_lines;
         auto built =
-            build(ctx, side.pipeline, false, side_lines, false,
+            build(ctx, side.pipeline, side_lines, false,
                   std::find(asof.begin(), asof.end(), i) != asof.end());
         if (!built) return built.error();
         Built b = std::move(*built);
@@ -654,8 +805,9 @@ dstd::Result<dstd::Pair<View, dstd::Vector<dstd::String>>> View::duql_plan(
         // A column whose type only the data gives (a dftracer arg) takes it
         // from the side's rows: all of them when a table reads them anyway,
         // its distinct rows for a key set, else the first TYPE_PROBE_ROWS, so
-        // a joined side stays uncapped.
-        if (std::any_of(sides.columns[i].begin(), sides.columns[i].end(),
+        // a joined side stays uncapped. A plain explain leaves it open.
+        if (!only_explains &&
+            std::any_of(sides.columns[i].begin(), sides.columns[i].end(),
                         [](const dataframe::query::VectorColumn& c) {
                             return c.type.id == dataframe::TypeId::Unknown;
                         })) {
@@ -670,8 +822,11 @@ dstd::Result<dstd::Pair<View, dstd::Vector<dstd::String>>> View::duql_plan(
             for (auto& c : sides.columns[i])
                 for (std::size_t k = 0; k < (*frame)->names.size(); ++k)
                     if (c.type.id == dataframe::TypeId::Unknown &&
-                        dstd::StringView((*frame)->names[k]) == c.name)
+                        dstd::StringView((*frame)->names[k]) == c.name) {
                         c.type = (*frame)->columns[k].data_type();
+                        c.no_value =
+                            !dataframe::has_value((*frame)->columns[k]);
+                    }
         }
         dstd::String state("stored in the index");
         if (!sides.stored[i]) {
@@ -684,10 +839,11 @@ dstd::Result<dstd::Pair<View, dstd::Vector<dstd::String>>> View::duql_plan(
         if (!sides.stored[i])
             for (auto& l : side_lines) lines.push_back(dstd::fmt<"  {}">(l));
     }
-    auto main = build(ctx, sides.program.main, false, lines, true);
+    auto main = build(ctx, sides.program.main, lines, true);
     if (!main) return main.error();
     if (auto kept = main->view.status(); !kept) return kept.error();
-    if (mode) *mode = sides.program.explain;
+    if (sides.program.explain != duql::ExplainMode::None)
+        mode = sides.program.explain;
     return dstd::Pair<View, dstd::Vector<dstd::String>>{std::move(main->view),
                                                         std::move(lines)};
 }
@@ -718,7 +874,7 @@ dstd::Result<dstd::String> explain_text(
 
 View View::duql(dstd::StringView text, const duql::Params& params) const {
     duql::ExplainMode mode = duql::ExplainMode::None;
-    auto planned = duql_plan(text, params, &mode);
+    auto planned = duql_plan(text, params, mode);
     if (!planned) return failed(planned.error());
     if (mode == duql::ExplainMode::None) return std::move(planned->first);
     // An `explain` prefix makes the query give its own plan, one row per line
@@ -751,8 +907,8 @@ View View::duql(const duql::Pipe& pipe) const {
 
 dstd::Result<dstd::String> View::explain_duql(
     dstd::StringView text, const duql::Params& params) const {
-    duql::ExplainMode mode = duql::ExplainMode::None;
-    auto planned = duql_plan(text, params, &mode);
+    duql::ExplainMode mode = duql::ExplainMode::Plan;
+    auto planned = duql_plan(text, params, mode);
     if (!planned) return planned.error();
     return explain_text(*planned, mode);
 }

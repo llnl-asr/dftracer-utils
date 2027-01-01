@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/utf8.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/hs_scan.h>
 #include <dftracer/utils/duql/pattern_engine.h>
 #include <dftracer/utils/duql/substr_simd.h>
 #include <pcre2.h>
@@ -22,6 +23,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <utility>
 
@@ -33,14 +35,28 @@ namespace detail {
 
 struct RegexCode {
     pcre2_code* code = nullptr;
+    // The ASCII classes, which are faster and give the same answers for a value
+    // that is all ASCII. Null when the pattern has no class.
+    pcre2_code* ascii_code = nullptr;
     std::size_t groups = 0;
+    // What `bytes_pattern` compiles, at its first use.
+    dstd::String source;
+    bool whole = false;
+    std::once_flag bytes_once;
+    PatternPtr bytes;
 #ifdef DFTRACER_UTILS_ENABLE_VECTORSCAN
     hs_database_t* hs = nullptr;
+    std::uint64_t hs_id = 0;
+    // Whether every value is valid for Vectorscan, UTF-8 or not.
+    bool any_bytes = false;
     bool ascii_only = false;
+    // ^ matches after a newline that ends the value; not so in Vectorscan.
+    bool multiline = false;
     bool gap = false;
 #endif
     ~RegexCode() {
         pcre2_code_free(code);
+        pcre2_code_free(ascii_code);
 #ifdef DFTRACER_UTILS_ENABLE_VECTORSCAN
         hs_free_database(hs);
 #endif
@@ -79,13 +95,24 @@ class DialectScan {
     }
 
     dstd::Vector<dstd::String> literals() {
-        if (icase_ || branches_) return {};
+        if (icase_ || branches_ || rare_) return {};
         std::sort(
             found_.begin(), found_.end(),
             [](const auto& a, const auto& b) { return a.size() > b.size(); });
         if (found_.size() > 2) found_.resize(2);
         return found_;
     }
+
+    // Whether the pattern has a form that only PCRE2 reads right, such as \cX,
+    // an octal escape or an empty \Q\E. It gives no literal, and no other
+    // reader of the pattern text may be asked about it.
+    bool rare() const { return rare_; }
+
+    // Whether the pattern ignores case, in part or all of it.
+    bool ignores_case() const { return icase_; }
+
+    // Whether a ^ may match after a newline, in part or all of the pattern.
+    bool multiline() const { return multiline_; }
 
    private:
     dstd::StringView p_;
@@ -94,7 +121,9 @@ class DialectScan {
     dstd::Vector<dstd::String> found_;
     dstd::String run_;
     bool icase_ = false;
+    bool multiline_ = false;
     bool branches_ = false;
+    bool rare_ = false;
 
     void fail(dstd::String msg) {
         if (!error_) error_ = PatternError{std::move(msg), i_};
@@ -144,6 +173,33 @@ class DialectScan {
         }
     }
 
+    // The end of the {n}, {n,}, {,m} or {n,m} at `at`, or 0 for none: the rule
+    // of PCRE2, which takes blanks in it and reads any other brace as text.
+    // `optional` tells whether it allows no copy at all.
+    std::size_t repeat_end(std::size_t at, bool& optional) {
+        std::size_t i = at + 1;
+        const auto skip_all = [&](auto is) {
+            const std::size_t from = i;
+            while (i < p_.size() && is(p_[i])) ++i;
+            return p_.substr(from, i - from);
+        };
+        const auto blank = [](char c) { return c == ' ' || c == '\t'; };
+        bool blanks = !skip_all(blank).empty();
+        const dstd::StringView low = skip_all(dstd::is_ascii_digit);
+        blanks |= !skip_all(blank).empty();
+        bool number = !low.empty();
+        if (i < p_.size() && p_[i] == ',') {
+            ++i;
+            blanks |= !skip_all(blank).empty();
+            number |= !skip_all(dstd::is_ascii_digit).empty();
+            blanks |= !skip_all(blank).empty();
+        }
+        if (!number || i >= p_.size() || p_[i] != '}') return 0;
+        if (blanks || low.empty()) rare_ = true;
+        optional = low.find_first_not_of('0') == dstd::StringView::npos;
+        return i + 1;
+    }
+
     // 0: none or optional (?, *, {0,...}); 1: exactly once; 2: at least once.
     int quantifier() {
         if (i_ >= p_.size()) return 1;
@@ -156,17 +212,11 @@ class DialectScan {
             q = 2;
             ++i_;
         } else if (c == '{') {
-            const auto close = p_.find('}', i_);
-            if (close == dstd::StringView::npos) return 1;
-            const dstd::StringView body = p_.substr(i_ + 1, close - i_ - 1);
-            if (body.empty() ||
-                !(dstd::is_ascii_digit(body[0]) || body[0] == ','))
-                return 1;
-            q = body[0] == ',' ||
-                        (body[0] == '0' && (body.size() == 1 || body[1] == ','))
-                    ? 0
-                    : 2;
-            i_ = close + 1;
+            bool optional = false;
+            const std::size_t end = repeat_end(i_, optional);
+            if (end == 0) return 1;
+            q = optional ? 0 : 2;
+            i_ = end;
         } else {
             return 1;
         }
@@ -187,14 +237,37 @@ class DialectScan {
             ++i_;
             return false;
         }
-        if (c == '*' || c == '+' || c == '?' || c == '{') {
+        bool optional;
+        if (c == '*' || c == '+' || c == '?' ||
+            (c == '{' && repeat_end(i_, optional) != 0)) {
             fail("quantifier without a target");
             return false;
         }
+        if (c == '{') rare_ = true;
         const std::size_t start = i_;
         i_ = next_char(p_, i_);
         lit.assign(p_.substr(start, i_ - start));
         return true;
+    }
+
+    // Moves past up to `most` characters that `is` accepts.
+    template <class Is>
+    void skip(std::size_t most, Is is) {
+        for (; most > 0 && i_ < p_.size() && is(p_[i_]); --most) ++i_;
+    }
+
+    void skip_char() {
+        if (i_ < p_.size()) i_ = next_char(p_, i_);
+    }
+
+    // Moves past "{...}", in which only PCRE2 takes blanks. An unclosed brace
+    // is an error of PCRE2.
+    void skip_braces() {
+        const std::size_t end = std::min(p_.find('}', i_), p_.size() - 1) + 1;
+        if (p_.substr(i_, end - i_).find_first_of(" \t") !=
+            dstd::StringView::npos)
+            rare_ = true;
+        i_ = end;
     }
 
     bool escape(dstd::String& lit) {
@@ -221,50 +294,120 @@ class DialectScan {
             case 'G':
                 fail("\\G");
                 return false;
-            case 'Q': {
-                const auto end = p_.find("\\E", i_ + 2);
-                const std::size_t stop =
-                    end == dstd::StringView::npos ? p_.size() : end;
-                lit.assign(p_.substr(i_ + 2, stop - i_ - 2));
-                i_ = end == dstd::StringView::npos ? p_.size() : end + 2;
+            case 'Q':
+                lit.assign(quoted());
                 return !lit.empty();
-            }
-            case 'p':
-            case 'P':
-            case 'x': {
-                i_ += 2;
-                if (i_ < p_.size() && p_[i_] == '{') {
-                    const auto close = p_.find('}', i_);
-                    i_ =
-                        close == dstd::StringView::npos ? p_.size() : close + 1;
-                } else if (e == 'x') {
-                    i_ = std::min(i_ + 2, p_.size());
-                } else if (i_ < p_.size()) {
-                    ++i_;
-                }
-                return false;
-            }
             default:
                 break;
         }
+        const std::size_t start = i_ + 1;
         i_ += 2;
-        if (dstd::is_ascii_alnum(e)) return false;
-        lit.assign(1, e);
-        return true;
+        const bool braces = i_ < p_.size() && p_[i_] == '{';
+        switch (e) {
+            case 'E':
+                rare_ = true;
+                break;
+            case 'c':
+                rare_ = true;
+                skip_char();
+                break;
+            case '0':
+                rare_ = true;
+                skip(2, [](char c) { return c >= '0' && c <= '7'; });
+                break;
+            case 'o':
+                rare_ = true;
+                if (braces) skip_braces();
+                break;
+            case 'N':
+                // \N{2} is a quantifier, \N{U+41} a character.
+                if (braces && p_.substr(i_).find('+') < p_.find('}', i_) - i_) {
+                    rare_ = true;
+                    skip_braces();
+                }
+                break;
+            case 'p':
+            case 'P':
+                if (braces)
+                    skip_braces();
+                else
+                    skip_char();
+                break;
+            case 'x':
+                if (braces) {
+                    skip_braces();
+                    break;
+                }
+                skip(2, dstd::is_ascii_xdigit);
+                if (i_ - start != 3) rare_ = true;
+                break;
+            default:
+                if (dstd::is_ascii_alnum(e)) break;
+                i_ = next_char(p_, start);
+                if (i_ - start != 1) rare_ = true;
+                lit.assign(p_.substr(start, i_ - start));
+                return true;
+        }
+        return false;
+    }
+
+    // The text of the \Q...\E at i_, or of a \Q that nothing ends.
+    dstd::StringView quoted() {
+        const std::size_t start = i_ + 2;
+        const std::size_t end = std::min(p_.find("\\E", start), p_.size());
+        i_ = std::min(end + 2, p_.size());
+        if (end == start) rare_ = true;
+        return p_.substr(start, end - start);
+    }
+
+    // The end of the [:name:], [.x.] or [=x=] at `at`, or 0 for none: the rule
+    // of PCRE2, which takes other text after "[:" as members of the class.
+    std::size_t posix_end(std::size_t at) const {
+        const char mark = at + 1 < p_.size() ? p_[at + 1] : '\0';
+        if (mark != ':' && mark != '.' && mark != '=') return 0;
+        for (std::size_t i = at + 2; i + 1 < p_.size(); ++i) {
+            const char c = p_[i];
+            const char next = p_[i + 1];
+            if (c == '\\' && (next == ']' || next == '\\'))
+                ++i;
+            else if (c == ']' || (c == '[' && next == mark))
+                return 0;
+            else if (c == mark && next == ']')
+                return i + 2;
+        }
+        return 0;
     }
 
     void char_class() {
         ++i_;
-        if (i_ < p_.size() && p_[i_] == '^') ++i_;
+        bool negated = false;
+        while (i_ < p_.size()) {
+            if (p_.substr(i_, 2) == "\\E") {
+                rare_ = true;
+                i_ += 2;
+            } else if (p_.substr(i_, 4) == "\\Q\\E") {
+                rare_ = true;
+                i_ += 4;
+            } else if (p_[i_] == '^' && !negated) {
+                negated = true;
+                ++i_;
+            } else {
+                break;
+            }
+        }
         if (i_ < p_.size() && p_[i_] == ']') ++i_;
         while (i_ < p_.size() && p_[i_] != ']') {
-            if (p_[i_] == '\\') {
-                i_ += 2;
-            } else if (p_.substr(i_, 2) == "[:") {
-                const auto close = p_.find(":]", i_ + 2);
-                i_ = close == dstd::StringView::npos ? p_.size() : close + 2;
+            const dstd::StringView two = p_.substr(i_, 2);
+            if (two == "\\Q") {
+                rare_ = true;
+                quoted();
+            } else if (p_[i_] == '\\') {
+                if (two == "\\c" || two == "\\E") rare_ = true;
+                i_ = std::min<std::size_t>(i_ + (two == "\\c" ? 3 : 2),
+                                           p_.size());
             } else {
-                ++i_;
+                const std::size_t end = p_[i_] == '[' ? posix_end(i_) : 0;
+                i_ = end != 0 ? end : i_ + 1;
             }
         }
         if (i_ >= p_.size()) {
@@ -350,6 +493,7 @@ class DialectScan {
                 off = true;
             } else if (f == 'i' || f == 'm' || f == 's') {
                 if (f == 'i' && !off) icase_ = true;
+                if (f == 'm' && !off) multiline_ = true;
             } else {
                 fail(dstd::fmt<"inline option '{}'">(f));
                 return false;
@@ -406,18 +550,37 @@ ThreadMatch& thread_match() {
     return tm;
 }
 
-// pcre2_match at `offset`; the ovector stays in the thread's match data.
-MatchResult run_regex(const RegexCode& code, dstd::StringView s,
-                      std::size_t offset, pcre2_match_data*& md) {
-    ThreadMatch& tm = thread_match();
-    md = tm.for_groups(code.groups);
-    const int rc =
-        pcre2_match(code.code, reinterpret_cast<PCRE2_SPTR>(s.data()), s.size(),
-                    offset, 0, md, tm.context);
-    if (rc >= 0) return MatchResult::Yes;
-    if (rc == PCRE2_ERROR_NOMATCH) return MatchResult::No;
-    return MatchResult::Limit;
-}
+// One value under a regex, on the code that is fastest for it.
+class ValueMatch {
+   public:
+    ValueMatch(const RegexCode& code, dstd::StringView s,
+               ThreadMatch& tm = thread_match())
+        : s_(s),
+          code_(code.ascii_code && dstd::is_ascii(s) ? code.ascii_code
+                                                     : code.code),
+          context_(tm.context),
+          md_(tm.for_groups(code.groups)) {}
+
+    /// The first match from `offset` on, one that is not empty at `offset`
+    /// itself when `advance`.
+    MatchResult at(std::size_t offset, bool advance = false) {
+        const int rc = pcre2_match(
+            code_, reinterpret_cast<PCRE2_SPTR>(s_.data()), s_.size(), offset,
+            advance ? PCRE2_NOTEMPTY_ATSTART : 0, md_, context_);
+        if (rc >= 0) return MatchResult::Yes;
+        if (rc == PCRE2_ERROR_NOMATCH) return MatchResult::No;
+        return MatchResult::Limit;
+    }
+
+    /// The group bounds of the last match.
+    const PCRE2_SIZE* bounds() const { return pcre2_get_ovector_pointer(md_); }
+
+   private:
+    dstd::StringView s_;
+    const pcre2_code* code_;
+    pcre2_match_context* context_;
+    pcre2_match_data* md_;
+};
 
 bool has_required(const CompiledPattern& p, dstd::StringView s) {
     for (const auto& lit : p.required)
@@ -427,22 +590,66 @@ bool has_required(const CompiledPattern& p, dstd::StringView s) {
 
 bool scan_utf8(dstd::StringView s, bool& wide);
 
-#ifdef DFTRACER_UTILS_ENABLE_VECTORSCAN
-struct ThreadScratch {
-    hs_scratch_t* scratch = nullptr;
-    ~ThreadScratch() { hs_free_scratch(scratch); }
-};
+// Whether `pattern` has a class that PCRE2_UCP widens: \w \d \s \b, their
+// negations or a POSIX class. True too for such text in \Q...\E.
+bool has_class(dstd::StringView pattern) {
+    constexpr dstd::StringView CLASS_ESCAPES = "wWdDsSbB";
+    for (std::size_t i = 0; i + 1 < pattern.size(); ++i) {
+        const char next = pattern[i + 1];
+        if (pattern[i] == '[' && next == ':') return true;
+        if (pattern[i] != '\\') continue;
+        if (CLASS_ESCAPES.find(next) != dstd::StringView::npos) return true;
+        ++i;
+    }
+    return false;
+}
 
+// `pattern` with [:lower:] and [:upper:] spelled \p{Ll} and \p{Lu}. Under
+// PCRE2_UCP they are the same class, but only \p{..} matches both cases when
+// the pattern ignores case.
+dstd::String spell_cased_classes(dstd::StringView pattern) {
+    struct Spelling {
+        dstd::StringView posix;
+        dstd::StringView property;
+    };
+    static constexpr Spelling SPELLINGS[] = {
+        {"[:lower:]", "\\p{Ll}"},
+        {"[:^lower:]", "\\P{Ll}"},
+        {"[:upper:]", "\\p{Lu}"},
+        {"[:^upper:]", "\\P{Lu}"},
+    };
+    dstd::String out;
+    out.reserve(pattern.size());
+    while (!pattern.empty()) {
+        std::size_t taken = 1;
+        if (pattern.starts_with("\\Q"))
+            taken = std::min(pattern.find("\\E"), pattern.size());
+        else if (pattern.starts_with("\\c"))
+            taken = std::min<std::size_t>(3, pattern.size());
+        else if (pattern[0] == '\\')
+            taken = std::min<std::size_t>(2, pattern.size());
+        dstd::StringView text = pattern.substr(0, taken);
+        for (const auto& s : SPELLINGS) {
+            if (!pattern.starts_with(s.posix)) continue;
+            taken = s.posix.size();
+            text = s.property;
+        }
+        out += text;
+        pattern.remove_prefix(taken);
+    }
+    return out;
+}
+
+#ifdef DFTRACER_UTILS_ENABLE_VECTORSCAN
 int hit(unsigned, unsigned long long, unsigned long long, unsigned, void* ctx) {
     *static_cast<bool*>(ctx) = true;
     return 1;
 }
 
-// Vectorscan and PCRE2 disagree on Unicode property escapes and \X, on case
-// folding of \p{Lu} and \p{Ll}, and on case folding of some non-ASCII
-// letters. Property patterns with case folding never use Vectorscan; other
-// property patterns, \X, and case-folded patterns with non-ASCII literals keep
-// non-ASCII values on PCRE2.
+// Vectorscan and PCRE2 disagree outside ASCII on properties, \X, the classes,
+// \h, \v and the case of some letters (U+017F is an s, U+212A a k), so such a
+// pattern keeps a non-ASCII value on PCRE2. A property with case folding
+// differs in ASCII too and never uses Vectorscan.
 enum class HsUse { All, AsciiOnly, Never };
 
 // Whether `pattern` has an unbounded dot gap (`.*`, `.+`, `.{n,}`), the shape
@@ -467,40 +674,55 @@ bool has_dot_gap(dstd::StringView pattern) {
     return false;
 }
 
-HsUse hs_use(dstd::StringView pattern, bool icase) {
-    bool wide_literal = false;
-    bool props = false;
-    bool inline_flags = false;
+// Whether `pattern` can match a letter with a case outside ASCII: s, k or one
+// that is not ASCII. Vectorscan folds an ASCII letter inside ASCII only. True
+// when in doubt.
+bool folds_past_ascii(dstd::StringView pattern) {
+    constexpr dstd::StringView WIDE_CASE = "sSkK";
+    constexpr dstd::StringView NUMBERED = "0123456789xocN";
     for (std::size_t i = 0; i < pattern.size(); ++i) {
         const char c = pattern[i];
-        if (static_cast<unsigned char>(c) >= 0x80) wide_literal = true;
-        if (c == '(' && i + 1 < pattern.size() && pattern[i + 1] == '?')
-            inline_flags = true;
-        if (c != '\\' || i + 1 == pattern.size()) continue;
-        switch (pattern[++i]) {
-            case 'p':
-            case 'P':
-            case 'X':
-                props = true;
-                break;
-            case 'x':
-            case 'o':
-            case 'N':
-                wide_literal = true;
-                break;
-            default:
-                break;
+        if (static_cast<unsigned char>(c) >= 0x80 ||
+            WIDE_CASE.find(c) != dstd::StringView::npos)
+            return true;
+        if (i + 1 == pattern.size()) break;
+        const char next = pattern[i + 1];
+        if (c == '\\') {
+            if (NUMBERED.find(next) != dstd::StringView::npos) return true;
+        } else if (c == '-' && i > 0) {
+            const char low = pattern[i - 1];
+            if (next == '\\' || (i > 1 && pattern[i - 2] == '\\')) return true;
+            for (const char wide : WIDE_CASE)
+                if (low <= wide && wide <= next) return true;
         }
     }
-    const bool folds = icase || inline_flags;
-    if (props && folds) return HsUse::Never;
-    if (props || (wide_literal && folds)) return HsUse::AsciiOnly;
-    return HsUse::All;
+    return false;
 }
 
-hs_database_t* compile_hs(dstd::StringView pattern, bool icase, bool whole) {
+// `icase` when the pattern ignores case in any part of it.
+HsUse hs_use(dstd::StringView pattern, bool icase, bool bytes) {
+    constexpr dstd::StringView BLANKS = "hHvV";
+    bool props = false;
+    bool blanks = false;
+    for (std::size_t i = 0; i + 1 < pattern.size(); ++i) {
+        if (pattern[i] != '\\') continue;
+        const char next = pattern[++i];
+        props |= next == 'p' || next == 'P' || next == 'X';
+        blanks |= BLANKS.find(next) != dstd::StringView::npos;
+    }
+    if (props && (icase || bytes)) return HsUse::Never;
+    if (bytes) return HsUse::All;
+    return props || blanks || has_class(pattern) ||
+                   (icase && folds_past_ascii(pattern))
+               ? HsUse::AsciiOnly
+               : HsUse::All;
+}
+
+hs_database_t* compile_hs(dstd::StringView pattern, bool icase, bool whole,
+                          bool bytes) {
     if (pattern.find('\0') != dstd::StringView::npos) return nullptr;
-    unsigned flags = HS_FLAG_SINGLEMATCH | HS_FLAG_UTF8 | HS_FLAG_ALLOWEMPTY;
+    unsigned flags = HS_FLAG_SINGLEMATCH | HS_FLAG_ALLOWEMPTY;
+    if (!bytes) flags |= HS_FLAG_UTF8;
     if (icase) flags |= HS_FLAG_CASELESS;
     dstd::String text(pattern);
     if (whole) text = dstd::fmt<"\\A(?:{})\\z">(text);
@@ -514,31 +736,19 @@ hs_database_t* compile_hs(dstd::StringView pattern, bool icase, bool whole) {
     return db;
 }
 
-// hs_alloc_scratch allocates and checks on every call, so scan first and
-// grow the scratch only when the scan reports it missing or too small.
-hs_error_t hs_scan_grow(const hs_database_t* db, dstd::StringView s,
-                        match_event_handler fn, void* ctx) {
-    thread_local ThreadScratch ts;
-    const char* data = s.empty() ? "" : s.data();
-    const auto n = static_cast<unsigned>(s.size());
-    hs_error_t rc = hs_scan(db, data, n, 0, ts.scratch, fn, ctx);
-    if (rc != HS_INVALID || hs_alloc_scratch(db, &ts.scratch) != HS_SUCCESS)
-        return rc;
-    return hs_scan(db, data, n, 0, ts.scratch, fn, ctx);
-}
-
 bool hs_match(const RegexCode& code, dstd::StringView s, MatchResult& out) {
     bool found = false;
-    const hs_error_t rc = hs_scan_grow(code.hs, s, hit, &found);
+    const hs_error_t rc = hs_scan_sized(code.hs, code.hs_id, s, hit, &found);
     if (rc != HS_SUCCESS && rc != HS_SCAN_TERMINATED) return false;
     out = found ? MatchResult::Yes : MatchResult::No;
     return true;
 }
 
 bool hs_allowed(const RegexCode& code, dstd::StringView s) {
+    if (s.size() > UINT32_MAX) return false;
+    if (code.multiline && s.ends_with('\n')) return false;
     bool wide;
-    return s.size() <= UINT32_MAX && scan_utf8(s, wide) &&
-           !(wide && code.ascii_only);
+    return code.any_bytes || (scan_utf8(s, wide) && !(wide && code.ascii_only));
 }
 
 // A PCRE2 match that reached its work limit, again on Vectorscan for the
@@ -646,21 +856,40 @@ PatternResult compile_contains(dstd::StringView text, bool icase) {
     return make(std::move(p));
 }
 
-PatternResult compile_regex(dstd::StringView pattern, bool icase, bool whole) {
+PatternResult compile_regex(dstd::StringView pattern, bool icase, bool whole,
+                            bool bytes) {
     DialectScan scan(pattern);
     if (auto err = scan.run())
         return dftracer::utils::dstd::Unexpected(PatternError{
             dstd::fmt<"the duql regex dialect has no {}">(err->message),
             err->offset});
-    std::uint32_t options =
-        PCRE2_UTF | PCRE2_MATCH_INVALID_UTF | PCRE2_NEVER_BACKSLASH_C;
+    // With (?m), ^ matches after a newline that ends the value too, as in
+    // Python.
+    std::uint32_t options = PCRE2_NEVER_BACKSLASH_C | PCRE2_ALT_CIRCUMFLEX;
+    if (!bytes) options |= PCRE2_UTF | PCRE2_MATCH_INVALID_UTF;
     if (icase) options |= PCRE2_CASELESS;
     if (whole) options |= PCRE2_ANCHORED | PCRE2_ENDANCHORED;
     int err = 0;
     PCRE2_SIZE offset = 0;
+    const auto build = [&](dstd::StringView text, std::uint32_t extra) {
+        pcre2_code* built =
+            pcre2_compile(reinterpret_cast<PCRE2_SPTR>(text.data()),
+                          text.size(), options | extra, &err, &offset, nullptr);
+        // Without JIT support the interpreter runs; results are the same but
+        // for an empty match before a byte that is no UTF-8. Under Valgrind the
+        // JIT code lives in anonymous pages that Memcheck cannot attribute, so
+        // its reads of the match buffer report as uninitialised.
+#ifndef DFTRACER_UTILS_VALGRIND_MODE
+        if (built) pcre2_jit_compile(built, PCRE2_JIT_COMPLETE);
+#endif
+        return built;
+    };
     auto code = dstd::make_shared<RegexCode>();
-    code->code = pcre2_compile(reinterpret_cast<PCRE2_SPTR>(pattern.data()),
-                               pattern.size(), options, &err, &offset, nullptr);
+    code->code = build(pattern, 0);
+    if (code->code && !bytes && (scan.rare() || has_class(pattern))) {
+        code->ascii_code = code->code;
+        code->code = build(spell_cased_classes(pattern), PCRE2_UCP);
+    }
     if (!code->code) {
         PCRE2_UCHAR buf[256];
         pcre2_get_error_message(err, buf, sizeof(buf));
@@ -670,15 +899,17 @@ PatternResult compile_regex(dstd::StringView pattern, bool icase, bool whole) {
     std::uint32_t groups = 0;
     pcre2_pattern_info(code->code, PCRE2_INFO_CAPTURECOUNT, &groups);
     code->groups = groups;
-    // Without JIT support the interpreter runs; results are the same. Under
-    // Valgrind the JIT code lives in anonymous pages that Memcheck cannot
-    // attribute, so its reads of the match buffer report as uninitialised.
-#ifndef DFTRACER_UTILS_VALGRIND_MODE
-    pcre2_jit_compile(code->code, PCRE2_JIT_COMPLETE);
-#endif
+    code->source.assign(pattern);
+    code->whole = whole;
 #ifdef DFTRACER_UTILS_ENABLE_VECTORSCAN
-    const HsUse use = hs_use(pattern, icase);
-    if (use != HsUse::Never) code->hs = compile_hs(pattern, icase, whole);
+    const HsUse use =
+        scan.rare() ? HsUse::Never
+                    : hs_use(pattern, icase || scan.ignores_case(), bytes);
+    if (use != HsUse::Never)
+        code->hs = compile_hs(pattern, icase, whole, bytes);
+    code->hs_id = next_hs_id();
+    code->any_bytes = bytes;
+    code->multiline = scan.multiline();
     code->ascii_only = use == HsUse::AsciiOnly;
     code->gap = has_dot_gap(pattern);
 #endif
@@ -688,6 +919,16 @@ PatternResult compile_regex(dstd::StringView pattern, bool icase, bool whole) {
     p.regex = std::move(code);
     if (!icase) p.required = scan.literals();
     return make(std::move(p));
+}
+
+const CompiledPattern* bytes_pattern(const CompiledPattern& p) {
+    if (p.kind != Kind::Regex) return &p;
+    RegexCode& code = *p.regex;
+    std::call_once(code.bytes_once, [&] {
+        auto built = compile_regex(code.source, p.icase, code.whole, true);
+        if (built) code.bytes = std::move(*built);
+    });
+    return code.bytes.get();
 }
 
 namespace {
@@ -729,8 +970,7 @@ bool detail::valid_utf8(dstd::StringView s) {
 MatchResult detail::match_regex_pcre2(const CompiledPattern& p,
                                       dstd::StringView s) {
     if (!has_required(p, s)) return MatchResult::No;
-    pcre2_match_data* md = nullptr;
-    return run_regex(*p.regex, s, 0, md);
+    return ValueMatch(*p.regex, s).at(0);
 }
 
 MatchResult detail::match_regex(const CompiledPattern& p, dstd::StringView s) {
@@ -742,8 +982,7 @@ MatchResult detail::match_regex(const CompiledPattern& p, dstd::StringView s) {
         if (hs_allowed(rc, s) && hs_match(rc, s, r)) return r;
     }
 #endif
-    pcre2_match_data* md = nullptr;
-    const MatchResult r = run_regex(rc, s, 0, md);
+    const MatchResult r = ValueMatch(rc, s).at(0);
 #ifdef DFTRACER_UTILS_ENABLE_VECTORSCAN
     if (r == MatchResult::Limit) [[unlikely]]
         return exact_after_limit(rc, s);
@@ -755,32 +994,35 @@ MatchResult extract(const CompiledPattern& p, dstd::StringView s,
                     std::size_t group, dstd::StringView& out) {
     if (p.kind != Kind::Regex || group > p.regex->groups || !has_required(p, s))
         return MatchResult::No;
-    pcre2_match_data* md = nullptr;
-    const MatchResult r = run_regex(*p.regex, s, 0, md);
+    ValueMatch m(*p.regex, s);
+    const MatchResult r = m.at(0);
     if (r != MatchResult::Yes) return r;
-    const PCRE2_SIZE* ov = pcre2_get_ovector_pointer(md);
+    const PCRE2_SIZE* ov = m.bounds();
     if (ov[2 * group] == PCRE2_UNSET) return MatchResult::No;
     out = s.substr(ov[2 * group], ov[2 * group + 1] - ov[2 * group]);
     return MatchResult::Yes;
 }
 
 MatchResult findall(const CompiledPattern& p, dstd::StringView s,
+                    std::size_t group,
                     const dstd::Function<void(dstd::StringView)>& fn) {
-    if (p.kind != Kind::Regex || !has_required(p, s)) return MatchResult::No;
+    if (p.kind != Kind::Regex || group > p.regex->groups || !has_required(p, s))
+        return MatchResult::No;
+    ValueMatch m(*p.regex, s);
     std::size_t offset = 0;
+    bool empty = false;
     bool any = false;
-    while (offset <= s.size()) {
-        pcre2_match_data* md = nullptr;
-        const MatchResult r = run_regex(*p.regex, s, offset, md);
-        if (r == MatchResult::Limit) return r;
-        if (r == MatchResult::No) break;
-        const PCRE2_SIZE* ov = pcre2_get_ovector_pointer(md);
-        fn(s.substr(ov[0], ov[1] - ov[0]));
+    MatchResult r;
+    while ((r = m.at(offset, empty)) == MatchResult::Yes) {
+        const PCRE2_SIZE* ov = m.bounds();
+        const PCRE2_SIZE* g = ov + 2 * group;
+        fn(g[0] == PCRE2_UNSET ? dstd::StringView()
+                               : s.substr(g[0], g[1] - g[0]));
         any = true;
-        offset = ov[1] > ov[0]      ? ov[1]
-                 : ov[1] < s.size() ? next_char(s, ov[1])
-                                    : s.size() + 1;
+        offset = ov[1];
+        empty = ov[1] == ov[0];
     }
+    if (r == MatchResult::Limit) return r;
     return any ? MatchResult::Yes : MatchResult::No;
 }
 
@@ -908,15 +1150,13 @@ MatchResult regex_replace(const CompiledPattern& p, const Substitution& sub,
         out.assign(s);
         return MatchResult::No;
     }
-    std::size_t offset = 0;
+    ValueMatch m(*p.regex, s);
     std::size_t copied = 0;
+    bool empty = false;
     bool any = false;
-    while (offset <= s.size()) {
-        pcre2_match_data* md = nullptr;
-        const MatchResult r = run_regex(*p.regex, s, offset, md);
-        if (r == MatchResult::Limit) return r;
-        if (r == MatchResult::No) break;
-        const PCRE2_SIZE* ov = pcre2_get_ovector_pointer(md);
+    MatchResult r;
+    while ((r = m.at(copied, empty)) == MatchResult::Yes) {
+        const PCRE2_SIZE* ov = m.bounds();
         out.append(s.substr(copied, ov[0] - copied));
         for (const auto& piece : sub.pieces) {
             if (!piece.is_group) {
@@ -928,17 +1168,10 @@ MatchResult regex_replace(const CompiledPattern& p, const Substitution& sub,
             }
         }
         copied = ov[1];
+        empty = ov[1] == ov[0];
         any = true;
-        if (ov[1] > ov[0]) {
-            offset = ov[1];
-        } else if (ov[1] < s.size()) {
-            offset = next_char(s, ov[1]);
-            out.append(s.substr(ov[1], offset - ov[1]));
-            copied = offset;
-        } else {
-            break;
-        }
     }
+    if (r == MatchResult::Limit) return r;
     if (!any) {
         out.assign(s);
         return MatchResult::No;

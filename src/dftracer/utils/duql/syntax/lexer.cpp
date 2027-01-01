@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/utf8.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/syntax/lexer.h>
 
@@ -15,6 +16,14 @@ bool name_start(char c) { return dstd::is_ascii_alpha(c) || c == '_'; }
 bool name_char(char c) { return dstd::is_ascii_alnum(c) || c == '_'; }
 
 bool digit(char c) { return dstd::is_ascii_digit(c); }
+
+std::size_t letter_count(dstd::StringView s) {
+    std::size_t n = 0;
+    for (std::size_t i = 0; i < s.size();
+         i += dstd::utf8_letter_size(s.substr(i)))
+        ++n;
+    return n;
+}
 
 constexpr dstd::StringView DURATION_UNITS[] = {"ns", "us", "ms", "s",
                                                "m",  "h",  "d"};
@@ -33,10 +42,12 @@ duql::DuqlError make_error(dstd::StringView source, std::size_t offset,
         }
     std::size_t line_end = source.find('\n', line_start);
     if (line_end == dstd::StringView::npos) line_end = source.size();
-    const std::size_t column = offset - line_start;
+    const std::size_t column =
+        letter_count(source.substr(line_start, offset - line_start));
     dstd::String indicator(column, ' ');
     indicator += '^';
-    for (std::size_t i = 1; i < length; ++i) indicator += '~';
+    const std::size_t marked = letter_count(source.substr(offset, length));
+    for (std::size_t i = 1; i < marked; ++i) indicator += '~';
     return duql::DuqlError{
         std::move(message), column,
         dstd::String(source.substr(line_start, line_end - line_start)),
@@ -234,8 +245,13 @@ dftracer::utils::dstd::Expected<dstd::Vector<Token>, duql::DuqlError> lex(
             default:
                 break;
         }
+        const std::size_t size = dstd::utf8_letter_size(src.substr(start));
+        const auto byte = static_cast<unsigned char>(c);
+        const dstd::String shown = size == 1 && byte >= 0x80
+                                       ? dstd::fmt<"\\x{:02x}">(byte)
+                                       : dstd::String(src.substr(start, size));
         return dftracer::utils::dstd::Unexpected(make_error(
-            src, start, 1, dstd::fmt<"Unexpected character '{}'">(c)));
+            src, start, size, dstd::fmt<"Unexpected character '{}'">(shown)));
     }
     out.push_back({Tok::End, src.substr(src.size(), 0), src.size(), adjacent});
     return out;

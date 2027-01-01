@@ -372,9 +372,11 @@ class TraceViewer(SinkVerbs, LazyOps, _ext.TraceViewer):
 
     @_trace_only
     def time_range(self, begin: float, end: float) -> TraceViewer:
-        """Keep the events that start in ``[begin, end)``. Busy, concurrency,
-        utilization and active take every event overlapping the window,
-        clipped to it; utilization divides by ``end - begin``."""
+        """Keep events that start in ``[begin, end)`` and all earlier ranges.
+
+        Busy, concurrency, utilization and active clip overlapping events
+        to the intersection. Utilization divides by its length.
+        """
         return self._trace(_ext.TraceViewer.time_range(self, float(begin), float(end)))
 
     @_trace_only
@@ -385,8 +387,9 @@ class TraceViewer(SinkVerbs, LazyOps, _ext.TraceViewer):
     ) -> TraceViewer:
         """Bucket events by time; a bare number is microseconds, a string
         (``"1ms"``) is converted. ``normalize_to`` aligns the buckets: an int
-        origin, ``"min"`` for the trace's first timestamp (from the index), or
-        ``None`` for 0."""
+        origin, ``"min"`` for the earliest non-negative event time before
+        filtering, or ``None`` for 0. For :meth:`aggregate_partial`, pass the
+        same numeric origin to all shards or use the default on all of them."""
         us = int(round(coerce_duration(interval_us, 1e6, "interval_us")))
         return self._trace(_ext.TraceViewer.time_bucket(self, us, normalize_to))
 
@@ -625,7 +628,8 @@ class TraceViewer(SinkVerbs, LazyOps, _ext.TraceViewer):
     ) -> LazyResult[bytes]:
         """A mergeable flamegraph of this viewer's files, for a distributed
         run; merge with :meth:`merge_flamegraph_partials`. Partition by pid so
-        a lane stays on one rank."""
+        a lane stays on one rank. If you set time buckets, pass a numeric
+        origin to each rank. A local minimum raises ValueError."""
         plan = _ext.TraceViewer.flamegraph_partial(
             self, list(partition), ts, dur, name, list(group)
         )
@@ -638,8 +642,11 @@ class TraceViewer(SinkVerbs, LazyOps, _ext.TraceViewer):
 
     @_trace_only
     def aggregate_partial(self) -> LazyResult[bytes]:
-        """A mergeable partial of this aggregation for a distributed run;
-        merge with :meth:`merge_partials`."""
+        """Return a partial for :meth:`merge_partials`.
+
+        Each shard must use the same bucket origin. A shard cannot find
+        the global minimum, so ``time_bucket(width, "min")`` raises ValueError.
+        """
         return LazyResult(
             [self._new(_ext.TraceViewer.aggregate_partial(self))], lambda f: partial_bytes(f[0])
         )

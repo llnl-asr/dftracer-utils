@@ -81,27 +81,6 @@ inline Series pow_scalar(const Series& a, T value, bool reverse = false) {
         dftu_series_pow_scalar(a.handle(), to_scalar(value), reverse)};
 }
 
-/// @ref Series::floordiv and @ref Series::mod, except that an integer result
-/// by a zero divisor is 0, as numpy and pandas' nullable integer arrays give.
-inline Series floordiv_or_zero(const Series& a, const Series& b) {
-    return Series{dftu_series_floordiv_or_zero(a.handle(), b.handle())};
-}
-inline Series mod_or_zero(const Series& a, const Series& b) {
-    return Series{dftu_series_mod_or_zero(a.handle(), b.handle())};
-}
-template <class T>
-inline Series floordiv_or_zero_scalar(const Series& a, T value,
-                                      bool reverse = false) {
-    return Series{dftu_series_floordiv_or_zero_scalar(
-        a.handle(), to_scalar(value), reverse)};
-}
-template <class T>
-inline Series mod_or_zero_scalar(const Series& a, T value,
-                                 bool reverse = false) {
-    return Series{
-        dftu_series_mod_or_zero_scalar(a.handle(), to_scalar(value), reverse)};
-}
-
 /// Nulls filled from the nearest present value before (ffill) or after
 /// (bfill) them; a leading (trailing) run with none stays null.
 Series ffill(const Series& v);

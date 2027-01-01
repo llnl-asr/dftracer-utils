@@ -19,6 +19,7 @@
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/trace/event.h>
 #include <dftracer/utils/trace/index/record_schema.h>
+#include <dftracer/utils/trace/internal/key_owners.h>
 #include <simdjson.h>
 
 #include <algorithm>
@@ -263,6 +264,7 @@ struct FoldEvent {
     std::uint64_t dur = 0;
     RecordPhase phase = RecordPhase::Unknown;
     bool has_dur = false;
+    bool has_time_role = false;
     /// A record decoded by exact path (decode_record): every field is in
     /// `args` under its path, and the fixed fields above are unset.
     bool by_path = false;
@@ -292,7 +294,8 @@ struct FoldEvent {
     /// an array or object whose `args` entry is its canonical JSON text (a
     /// declared json field). Of a capture, JsonArray or JsonObject marks a
     /// container whose items the list and the specials of its side hold
-    /// flattened.
+    /// flattened. List is no value: it tells an array with items at its key
+    /// from an object with number keys and from a dotted key.
     enum class Special : std::uint8_t {
         NullValue,
         FalseValue,
@@ -301,6 +304,7 @@ struct FoldEvent {
         EmptyObject,
         JsonArray,
         JsonObject,
+        List,
     };
     /// The list of an event that holds a value: `args`, `top_fields` or
     /// `arg_captures`.
@@ -363,13 +367,28 @@ void for_each_arg_key(const FoldEvent& ev,
     }
 }
 
-/// The special `ev` holds under `key_id` on `side`, or nullptr.
+/// The value that `ev` holds as a special under `key_id` on `side`, or
+/// nullptr.
 inline const FoldEvent::Special* find_special(const FoldEvent& ev,
                                               std::uint32_t key_id,
                                               FoldEvent::Side side) {
     for (const auto& s : ev.specials)
-        if (s.key == key_id && s.side == side) return &s.kind;
+        if (s.key == key_id && s.side == side &&
+            s.kind != FoldEvent::Special::List)
+            return &s.kind;
     return nullptr;
+}
+
+/// Whether the record has an array under `key_id` on `side`.
+inline bool holds_list(const FoldEvent& ev, std::uint32_t key_id,
+                       FoldEvent::Side side) {
+    using S = FoldEvent::Special;
+    for (const auto& s : ev.specials)
+        if (s.key == key_id && s.side == side &&
+            (s.kind == S::List || s.kind == S::EmptyArray ||
+             s.kind == S::JsonArray))
+            return true;
+    return false;
 }
 
 /// Whether `ev` holds a value or a special under `key_id` on `side`.
@@ -394,7 +413,9 @@ class HeldKeys {
         for (std::size_t i = 0; i < value_count_; ++i)
             if (values[i].first == key_id) return true;
         for (std::size_t i = 0; i < special_count_; ++i)
-            if (ev_.specials[i].key == key_id && ev_.specials[i].side == side_)
+            if (ev_.specials[i].key == key_id &&
+                ev_.specials[i].side == side_ &&
+                ev_.specials[i].kind != FoldEvent::Special::List)
                 return true;
         return false;
     }
@@ -479,49 +500,33 @@ DFTRACER_UTILS_ALWAYS_INLINE inline bool name_has_dot(dstd::StringView name) {
            (p[0] == '.' || p[size / 2] == '.' || p[size - 1] == '.');
 }
 
-/// Keeps one value per flattened key while a decoder fills `args`: the value
-/// a path walk such as JsonValue::at_column reaches. The walk tries a shorter
-/// member name first and same-named members in line order, so of two values
-/// at one key the one whose first differing member has the shorter name, or
-/// comes first, wins; a container at the key beats a value that is not
-/// nested deeper. A record with no member name that holds a dot pays one test
-/// per leaf. A record whose keys and paths repeat those of the last record
-/// that kept every value pays one compare per value.
+/// Keeps, of the values a decoder fills a record with, those that own their
+/// flattened key (@ref internal::KeyOwners): the decoder enters each member,
+/// notes each value, list and container before it adds the entries of it, and
+/// finish() takes out what lost. A record with no member name that holds a dot
+/// pays one test per value. A record whose keys and paths repeat those of the
+/// last one that did not pays one compare per value, and loses the same.
 class FlatKeyGuard {
    public:
     /// What the keys of a walk are: the values a decoder adds to `args` and
     /// `specials`, its schema leaves, which a leaf walk names by key, or both.
     enum class Keys : std::uint8_t { Values, Leaves, Both };
 
-    /// Start a walk whose key ids `intern` names. A walk of Keys::Leaves or
-    /// Keys::Both holds the schema leaves of `ev` from here on.
+    /// Start a walk that fills `ev` and whose key ids `intern` names. The
+    /// leaves that `ev` holds already own their keys in a walk of Keys::Leaves.
     void clear(const dftracer::utils::dstd::StringIntern& intern,
-               Keys keys = Keys::Values, const FoldEvent* ev = nullptr) {
+               const FoldEvent& ev, Keys keys = Keys::Values) {
         intern_ = &intern;
         keys_ = keys;
-        leaf_base_ = ev ? ev->schema_leaves.size() : 0;
+        listed_leaves_ = ev.schema_leaves.size();
+        leaf_base_ = keys == Keys::Leaves ? 0 : listed_leaves_;
         depth_ = 0;
         literals_ = 0;
         next_ = 0;
         entered_literal_ = false;
-        last_ = nullptr;
-        slot_ = NONE;
-        empty_.clear();
-        // Only a walk that went active leaves the rest set.
-        if (!active_) return;
         active_ = false;
+        empty_.clear();
         lost_.clear();
-        trail_.clear();
-        pos_ = 0;
-        at_.clear();
-        cur_log_.clear();
-        cur_present_ = 0;
-        dropped_ = false;
-        rejected_ = false;
-        held_.clear();
-        if (!held_at_.empty()) held_at_.clear();
-        containers_.clear();
-        if (!containers_at_.empty()) containers_at_.clear();
     }
 
     /// A member of the path walked: its name spans [begin, end) of the key,
@@ -561,250 +566,135 @@ class FlatKeyGuard {
     DFTRACER_UTILS_ALWAYS_INLINE bool literal() const { return literals_ > 0; }
 
     /// Whether the walk has entered a member name with a dot since clear().
-    /// Until it has, admit() takes every value without its steps.
     bool entered_literal() const { return entered_literal_; }
 
-    /// Whether the value at `key_id` of the path walked now goes in. A stored
-    /// value it beats is taken out by finish().
-    DFTRACER_UTILS_ALWAYS_INLINE bool admit(FoldEvent& ev,
-                                            std::uint32_t key_id) {
-        // An inactive guard has no value of note_leaf() to set.
-        if (!active_ && !literal()) return true;
-        last_ = nullptr;
-        slot_ = NONE;
-        if (active_ && fast_ && same_as_log(key_id)) {
-            take_logged(ev, key_id);
-            return true;
+    /// The value, list or container at `key_id` of the path walked now is next:
+    /// the entries the decoder adds to `ev` up to the next call are its own.
+    DFTRACER_UTILS_ALWAYS_INLINE void note(const FoldEvent& ev,
+                                           std::uint32_t key_id) {
+        if (!active_) {
+            if (!literal()) return;
+            activate(ev);
         }
-        return admit_tracked(ev, key_id);
+        if (fast_ && !same_as_log(key_id)) leave_log();
+        if (!fast_) log_step(key_id);
+        const bool values = keys_ != Keys::Leaves;
+        at_.push_back({values ? ev.args.size() : 0,
+                       values ? ev.specials.size() : 0, NONE});
     }
 
     /// The `key_size` of an array element, which has no member name.
     static constexpr std::size_t NO_MEMBER = static_cast<std::size_t>(-1);
 
-    /// As enter(), admit() and leave() for the value at `key_id` of the member
+    /// As enter(), note() and leave() for the value at `key_id` of the member
     /// that is the last `key_size` bytes of `path`, or of the path walked now
     /// with NO_MEMBER. A plain name before the first dotted one takes no step.
-    DFTRACER_UTILS_ALWAYS_INLINE bool admit_member(FoldEvent& ev,
-                                                   std::uint32_t key_id,
-                                                   dstd::StringView path,
-                                                   std::size_t key_size) {
-        if (key_size == NO_MEMBER) return admit(ev, key_id);
+    DFTRACER_UTILS_ALWAYS_INLINE void note_member(const FoldEvent& ev,
+                                                  std::uint32_t key_id,
+                                                  dstd::StringView path,
+                                                  std::size_t key_size) {
+        if (key_size == NO_MEMBER) return note(ev, key_id);
         if (!active_ && !literal() &&
             !name_has_dot(dstd::StringView(path.data() + path.size() - key_size,
                                            key_size)))
-            return true;
+            return;
         const std::size_t mark = enter(path, key_size);
-        const bool in = admit(ev, key_id);
+        note(ev, key_id);
         leave(mark);
-        return in;
     }
 
-    /// The members of the path walked now, for admit_at() to take later.
+    /// The members of the path walked now, for note_at() to take later.
     dstd::Span<const Step> steps() const {
         return dstd::Span<const Step>(steps_.data(), depth_);
     }
 
-    /// As admit(), for a value whose path was walked as `steps`.
-    bool admit_at(FoldEvent& ev, std::uint32_t key_id,
-                  dstd::Span<const Step> steps) {
+    /// As note(), for a value whose path was walked as `steps`.
+    void note_at(const FoldEvent& ev, std::uint32_t key_id,
+                 dstd::Span<const Step> steps) {
         if (steps_.size() < steps.size()) steps_.resize(steps.size());
         for (std::size_t i = 0; i < steps.size(); ++i) steps_[i] = steps[i];
         depth_ = steps.size();
         literals_ = depth_ ? steps_[depth_ - 1].literals : 0;
-        return admit(ev, key_id);
+        note(ev, key_id);
     }
 
-    /// The value at `key_id` that admit() let in last left nothing in `args`,
-    /// such as one that does not convert; it still holds its key.
+    /// The value at `key_id`, noted last, adds no entry, such as one that does
+    /// not convert or a container read only in part; it still owns its key.
     void hold_empty(std::uint32_t key_id) {
         if (!active_) empty_.push_back(key_id);
     }
 
-    /// The schema leaf of the value admit() let in last goes at `at` of the
-    /// decoder's leaf list, for finish() or lost() to take out if it loses.
+    /// The schema leaf of the value noted last goes at `at` of the decoder's
+    /// leaf list, for finish() or lost() to take out if it loses.
     DFTRACER_UTILS_ALWAYS_INLINE void note_leaf(std::size_t at) {
-        if (last_) last_->leaf = at;
-        if (slot_ != NONE) at_[slot_].leaf = at;
+        if (active_) at_.back().leaf = at;
     }
 
-    /// The key ids and leaf places of the values that lost after they went in.
+    static constexpr std::size_t NONE = static_cast<std::size_t>(-1);
+
+    /// The place of the value noted last among those that can lose, or NONE.
+    std::size_t last() const { return active_ ? at_.size() - 1 : NONE; }
+
+    /// A value that lost: its last() and the place of its leaf, or NONE.
     struct Lost {
-        std::uint32_t id;
+        std::size_t place;
         std::size_t leaf;
     };
+    /// The values that lost, in the order of last(), after finish().
     dstd::Span<const Lost> lost() const { return lost_; }
 
     /// Take out the values that lost, once the record is decoded, and their
     /// leaves when they are in `ev.schema_leaves`.
     DFTRACER_UTILS_ALWAYS_INLINE void finish(FoldEvent& ev,
                                              bool own_leaves = true) {
-        // Only an active walk logs its record or drops a value.
-        if (active_) finish_active(ev, own_leaves);
+        if (active_ && !(fast_ && log_lost_.empty())) settle(ev, own_leaves);
     }
 
    private:
-    void finish_active(FoldEvent& ev, bool own_leaves) {
-        if (!fast_) {
-            log_valid_ = !dropped_ && !rejected_;
-            if (log_valid_) {
-                log_.swap(cur_log_);
-                log_steps_.swap(trail_);
-                log_intern_ = intern_->identity();
-                log_present_ = cur_present_;
-            }
-        }
-        if (!dropped_) return;
-        dropped_ = false;
-        if (own_leaves) {
-            for (const Lost& l : lost_)
-                if (l.leaf < ev.schema_leaves.size())
-                    ev.schema_leaves[l.leaf].first = NO_ID;
-            ev.schema_leaves.resize(static_cast<std::size_t>(
-                std::remove_if(ev.schema_leaves.begin(), ev.schema_leaves.end(),
-                               [](const FoldEvent::SchemaLeaf& s) {
-                                   return s.first == NO_ID;
-                               }) -
-                ev.schema_leaves.begin()));
-        }
-        ev.args.resize(static_cast<std::size_t>(
-            std::remove_if(
-                ev.args.begin(), ev.args.end(),
-                [](const FoldEvent::Arg& a) { return a.first == NO_ID; }) -
-            ev.args.begin()));
-        ev.specials.resize(static_cast<std::size_t>(
-            std::remove_if(ev.specials.begin(), ev.specials.end(),
-                           [](const FoldEvent::SpecialValue& s) {
-                               return s.key == NO_ID;
-                           }) -
-            ev.specials.begin()));
-    }
-
-    static constexpr std::uint32_t NO_ID =
-        dftracer::utils::dstd::StringIntern::NO_ID;
-    static constexpr std::size_t NONE = static_cast<std::size_t>(-1);
-
-    // The members of a path as a span of trail_. An empty span is a value
-    // held before the first dotted name, which no later value beats.
-    struct Path {
-        std::size_t begin;
-        std::size_t size;
-    };
-    // A value that went in, and where its entries are, when they are there.
-    struct Held {
-        std::uint32_t id;
-        dstd::StringView key;
-        Path path;
-        std::size_t arg;
-        std::size_t special;
-        std::size_t leaf;
-    };
-
-    // Whether the walk reaches a value through `a` before one through `b`: at
-    // the first member where they differ, `a` has the shorter name or, with
-    // a name of the same size, comes first.
-    bool reached_first(Path a, Path b) const {
-        const std::size_t n = std::min(a.size, b.size);
-        for (std::size_t i = 0; i < n; ++i) {
-            const Step& x = trail_[a.begin + i];
-            const Step& y = trail_[b.begin + i];
-            if (x.order == y.order) continue;
-            if (x.end != y.end) return x.end < y.end;
-            return x.order < y.order;
-        }
-        return a.size < b.size;
-    }
-
-    // A value admit() took, with the places of its entries in this record.
+    // The entries of a value: those from `arg` and `special` up to the ones of
+    // the next value, and its leaf.
     struct At {
-        std::uint32_t id;
         std::size_t arg;
         std::size_t special;
         std::size_t leaf;
     };
-
-    At here(const FoldEvent& ev, std::uint32_t id) const {
-        const bool values = keys_ != Keys::Leaves;
-        return {id, values ? ev.args.size() : NONE,
-                values ? ev.specials.size() : NONE, NONE};
-    }
-
-    // The key of a value the last kept record held or took, and the span of
-    // log_steps_ it was walked as. Ids hold for the intern log_intern_ names.
-    struct Logged {
+    // The key of a value noted, and the span of steps it was walked as.
+    struct Noted {
         std::uint32_t id;
         std::size_t steps_at;
         std::size_t steps;
     };
 
-    DFTRACER_UTILS_ALWAYS_INLINE void take_logged(const FoldEvent& ev,
-                                                  std::uint32_t key_id) {
-        at_.push_back(here(ev, key_id));
-        slot_ = at_.size() - 1;
-        ++pos_;
-    }
+    // A value put in before the first dotted name; `is_listed` marks a leaf
+    // that the event held at clear().
+    struct Present {
+        std::uint32_t id;
+        bool is_listed;
+        bool operator==(const Present&) const = default;
+    };
 
-    bool admit_tracked(FoldEvent& ev, std::uint32_t key_id) {
-        if (!active_) activate(ev);
-        if (fast_) {
-            if (same_as_log(key_id)) {
-                take_logged(ev, key_id);
-                return true;
-            }
-            replay(ev);
-        }
-        return admit_held(ev, steps(), here(ev, key_id));
-    }
-
-    void activate(FoldEvent& ev) {
-        active_ = true;
-        fast_ = log_valid_ && intern_->identity() == log_intern_;
-        present_args_ = ev.args.size();
-        present_specials_ = ev.specials.size();
-        present_leaves_ = ev.schema_leaves.size();
-        if (fast_) {
-            std::size_t k = 0;
-            bool same = true;
-            each_present(ev, [&](std::uint32_t id, std::size_t, std::size_t,
-                                 std::size_t) {
-                same = same && k < log_present_ && log_[k].id == id;
-                ++k;
-            });
-            if (same && k == log_present_) return;
-            fast_ = false;
-        }
-        each_present(ev, [&](std::uint32_t id, std::size_t arg,
-                             std::size_t special, std::size_t leaf) {
-            hold_present(id, arg, special, leaf);
-        });
-    }
-
-    // Calls fn(id, arg, special, leaf) for each value present when the walk
-    // first passed a dotted name.
+    // Calls fn(Present) for each such value.
     template <class Fn>
-    void each_present(const FoldEvent& ev, Fn&& fn) const {
-        if (keys_ != Keys::Leaves) {
-            for (std::size_t i = 0; i < present_args_; ++i)
-                if (ev.args[i].first != NO_ID)
-                    fn(ev.args[i].first, i, NONE, NONE);
-            for (std::size_t i = 0; i < present_specials_; ++i)
-                if (ev.specials[i].side == FoldEvent::Side::Args &&
-                    ev.specials[i].key != NO_ID)
-                    fn(ev.specials[i].key, NONE, i, NONE);
-        }
-        if (keys_ != Keys::Values)
-            for (std::size_t i = leaf_base_; i < present_leaves_; ++i)
-                if (ev.schema_leaves[i].first != NO_ID)
-                    fn(ev.schema_leaves[i].first, NONE, NONE, i);
-        for (const std::uint32_t id : empty_) fn(id, NONE, NONE, NONE);
+    void each_present(const FoldEvent& ev, Fn&& fn) const;
+    void activate(const FoldEvent& ev);
+    void leave_log();
+    void settle(FoldEvent& ev, bool own_leaves);
+    void judge(const FoldEvent& ev);
+    void add_owner(dstd::StringView key, dstd::Span<const Step> steps);
+    void drop_lost(FoldEvent& ev, bool own_leaves);
+
+    void log_step(std::uint32_t key_id) {
+        noted_.push_back({key_id, noted_steps_.size(), depth_});
+        noted_steps_.insert(noted_steps_.end(), steps_.begin(),
+                            steps_.begin() + depth_);
     }
 
     // Whether the value at `id` of the path walked now is the next value of
     // the log.
     DFTRACER_UTILS_ALWAYS_INLINE bool same_as_log(std::uint32_t id) const {
-        const std::size_t k = log_present_ + pos_;
+        const std::size_t k = at_.size();
         if (k >= log_.size()) return false;
-        const Logged& l = log_[k];
+        const Noted& l = log_[k];
         if (l.id != id || l.steps != depth_) return false;
         // A Step is four 32-bit fields with no padding, two words to compare.
         static_assert(sizeof(Step) == 16);
@@ -821,219 +711,41 @@ class FlatKeyGuard {
         return true;
     }
 
-    // The tracking the values taken through the log would have built.
-    void replay(FoldEvent& ev) {
-        fast_ = false;
-        each_present(ev, [&](std::uint32_t id, std::size_t arg,
-                             std::size_t special, std::size_t leaf) {
-            hold_present(id, arg, special, leaf);
-        });
-        for (std::size_t k = 0; k < pos_; ++k) {
-            const Logged& l = log_[log_present_ + k];
-            admit_held(
-                ev,
-                dstd::Span<const Step>(log_steps_.data() + l.steps_at, l.steps),
-                at_[k]);
-        }
-        last_ = nullptr;
-    }
-
-    void log_key(std::uint32_t id, std::size_t steps_at, std::size_t steps) {
-        cur_log_.push_back({id, steps_at, steps});
-    }
-
-    void hold_present(std::uint32_t id, std::size_t arg, std::size_t special,
-                      std::size_t leaf) {
-        if (id == NO_ID) return;
-        log_key(id, trail_.size(), 0);
-        ++cur_present_;
-        if (Held* h = find_held(id)) {
-            if (h->arg == NONE) h->arg = arg;
-            if (h->special == NONE) h->special = special;
-            if (h->leaf == NONE) h->leaf = leaf;
-            return;
-        }
-        const dstd::StringView key = intern_->resolve(id);
-        const Path none{trail_.size(), 0};
-        add_held({id, key, none, arg, special, leaf});
-        note_containers(key, none, nullptr);
-    }
-
-    bool admit_held(FoldEvent& ev, dstd::Span<const Step> steps, At at) {
-        const std::uint32_t id = at.id;
-        const dstd::StringView key = intern_->resolve(id);
-        const Path path{trail_.size(), steps.size()};
-        for (const Step& s : steps) trail_.push_back(s);
-        log_key(id, path.begin, path.size);
-        bool in = true;
-        if (const Path* container = find_container(key))
-            in = !reached_first(*container, path);
-        const Held held{id, key, path, at.arg, at.special, at.leaf};
-        if (Held* h = find_held(id)) {
-            if (!reached_first(path, h->path)) {
-                in = false;
-            } else if (in) {
-                drop(ev, *h);
-                *h = held;
-            }
-        } else if (in) {
-            add_held(held);
-        }
-        note_containers(key, path, &ev);
-        // note_containers erases only shorter keys, so this one is there.
-        if (in) last_ = find_held(id);
-        rejected_ = rejected_ || !in;
-        return in;
-    }
-
-    // The containers whose path is the part of `key` before a dot that no
-    // member name holds. Each takes out a value at its path that it beats.
-    void note_containers(dstd::StringView key, Path path, FoldEvent* ev) {
-        std::size_t covered = 0;
-        for (std::size_t at = 0; at < key.size(); ++at) {
-            if (key[at] != '.') continue;
-            while (covered < path.size &&
-                   trail_[path.begin + covered].end <= at)
-                ++covered;
-            if (covered < path.size && trail_[path.begin + covered].begin <= at)
-                continue;
-            const dstd::StringView prefix = key.substr(0, at);
-            const Path part{path.begin, covered};
-            if (Path* container = find_container(prefix)) {
-                if (!reached_first(part, *container)) continue;
-                *container = part;
-            } else {
-                add_container(prefix, part);
-            }
-            if (!ev) continue;
-            Held* held = find_held(prefix);
-            if (!held || !reached_first(part, held->path)) continue;
-            drop(*ev, *held);
-            erase_held(*held);
-        }
-    }
-
-    // Up to INDEX_AT entries, a scan finds a key faster than a hash does.
-    static constexpr std::size_t INDEX_AT = 32;
-
-    Held* find_held(std::uint32_t id) {
-        if (!held_at_.empty()) {
-            const auto it = held_at_.find(id);
-            return it == held_at_.end() ? nullptr : &held_[it->second];
-        }
-        for (Held& h : held_)
-            if (h.id == id) return &h;
-        return nullptr;
-    }
-
-    Held* find_held(dstd::StringView key) {
-        if (!held_at_.empty()) {
-            // A held value has an interned key, so a key not interned holds
-            // none.
-            const std::uint32_t id = intern_->find(key);
-            return id == NO_ID ? nullptr : find_held(id);
-        }
-        for (Held& h : held_)
-            if (h.key == key) return &h;
-        return nullptr;
-    }
-
-    void add_held(const Held& held) {
-        held_.push_back(held);
-        if (!held_at_.empty()) {
-            held_at_.emplace(held.id, held_.size() - 1);
-        } else if (held_.size() > INDEX_AT) {
-            for (std::size_t i = 0; i < held_.size(); ++i)
-                held_at_.emplace(held_[i].id, i);
-        }
-    }
-
-    void erase_held(Held& held) {
-        const auto at = static_cast<std::size_t>(&held - held_.data());
-        if (!held_at_.empty()) held_at_.erase(held.id);
-        if (at + 1 != held_.size()) {
-            held_[at] = held_.back();
-            if (!held_at_.empty()) held_at_[held_[at].id] = at;
-        }
-        held_.pop_back();
-    }
-
-    struct Container {
-        dstd::StringView key;
-        Path path;
-    };
-
-    Path* find_container(dstd::StringView key) {
-        if (!containers_at_.empty()) {
-            const auto it = containers_at_.find(key);
-            return it == containers_at_.end() ? nullptr
-                                              : &containers_[it->second].path;
-        }
-        for (Container& c : containers_)
-            if (c.key == key) return &c.path;
-        return nullptr;
-    }
-
-    void add_container(dstd::StringView key, Path path) {
-        containers_.push_back({key, path});
-        if (!containers_at_.empty()) {
-            containers_at_.emplace(key, containers_.size() - 1);
-        } else if (containers_.size() > INDEX_AT) {
-            for (std::size_t i = 0; i < containers_.size(); ++i)
-                containers_at_.emplace(containers_[i].key, i);
-        }
-    }
-
-    // Mark the entries of `held` for finish() to take out.
-    void drop(FoldEvent& ev, const Held& held) {
-        if (held.arg < ev.args.size() && ev.args[held.arg].first == held.id)
-            ev.args[held.arg].first = NO_ID;
-        if (held.special < ev.specials.size() &&
-            ev.specials[held.special].key == held.id &&
-            ev.specials[held.special].side == FoldEvent::Side::Args)
-            ev.specials[held.special].key = NO_ID;
-        lost_.push_back({held.id, held.leaf});
-        dropped_ = true;
-    }
-
     const dftracer::utils::dstd::StringIntern* intern_ = nullptr;
     Keys keys_ = Keys::Values;
+    // Whether the walk has noted a value below a dotted name; the values
+    // before it are the first `present_*` entries of the event.
     bool active_ = false;
-    bool dropped_ = false;
-    bool rejected_ = false;
+    bool entered_literal_ = false;
     std::size_t leaf_base_ = 0;
+    std::size_t listed_leaves_ = 0;
     std::size_t present_args_ = 0;
     std::size_t present_specials_ = 0;
     std::size_t present_leaves_ = 0;
     std::uint32_t next_ = 0;
-    bool entered_literal_ = false;
-    Held* last_ = nullptr;
-    std::size_t slot_ = NONE;
-    // The path walked now is steps_[0, depth_); the rest is spare room.
-    std::size_t depth_ = 0;
     // The dotted names on the path walked now.
     std::uint32_t literals_ = 0;
+    // The path walked now is steps_[0, depth_); the rest is spare room.
+    std::size_t depth_ = 0;
     dstd::Vector<Step> steps_;
-    dstd::Vector<Step> trail_;
-    dstd::Vector<Lost> lost_;
     // Keys whose value went in before activation and left no value.
     dstd::Vector<std::uint32_t> empty_;
-    dstd::Vector<Held> held_;
-    dstd::HashMap<std::uint32_t, std::size_t> held_at_;
-    dstd::Vector<Container> containers_;
-    dstd::HashMap<dstd::StringView, std::size_t> containers_at_;
-    // The present values, then the values taken, of the last record that
-    // kept every value, and of this one; and whether this one matches it.
+    dstd::Vector<At> at_;
+    dstd::Vector<Lost> lost_;
+    // The last record judged: the keys of its present values, the values it
+    // noted and the places of those that lost. While `fast_`, this record
+    // repeats them.
     bool log_valid_ = false;
     bool fast_ = false;
-    std::size_t pos_ = 0;
-    std::size_t log_present_ = 0;
-    std::size_t cur_present_ = 0;
     std::uint64_t log_intern_ = 0;
-    dstd::Vector<Logged> log_;
+    dstd::Vector<Present> log_present_;
+    dstd::Vector<Noted> log_;
     dstd::Vector<Step> log_steps_;
-    dstd::Vector<Logged> cur_log_;
-    dstd::Vector<At> at_;
+    dstd::Vector<std::size_t> log_lost_;
+    // The values noted, once this record left the log.
+    dstd::Vector<Noted> noted_;
+    dstd::Vector<Step> noted_steps_;
+    internal::KeyOwners owners_;
 };
 
 /// Calls `key` on each interned key id of `ev` (name, category, arg keys,
@@ -1091,7 +803,7 @@ constexpr std::size_t field_count() {
 inline void reset_fold_event(FoldEvent& ev) {
     // Field by field, as a move of a whole event that the compiler leaves out
     // of line costs each record more. A new field needs its reset here.
-    static_assert(field_count<FoldEvent>() == 18,
+    static_assert(field_count<FoldEvent>() == 19,
                   "reset_fold_event resets every field of FoldEvent");
     ev.cat_id = 0xFFFFFFFF;
     ev.name_id = 0xFFFFFFFF;
@@ -1103,6 +815,7 @@ inline void reset_fold_event(FoldEvent& ev) {
     ev.dur = 0;
     ev.phase = RecordPhase::Unknown;
     ev.has_dur = false;
+    ev.has_time_role = false;
     ev.by_path = false;
     ev.loose = 0;
     ev.unconverted = 0;

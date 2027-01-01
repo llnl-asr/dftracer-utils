@@ -5,6 +5,8 @@ lazy results, collect_all and sessions."""
 import gzip
 import json
 import os
+import subprocess
+import sys
 
 import pytest
 
@@ -119,6 +121,258 @@ class TestDuqlPipeline:
         plan = tv.explain_duql(cats + 'where name -> cats.c == "POSIX"')
         assert "side cats: from data" in plan
         assert "name in (keys of cats) (pushed)" in plan
+
+    def test_metadata_schema_during_concurrent_collects(self, tmp_path):
+        path = tmp_path / "metadata.pfw.gz"
+        with gzip.open(path, "wt") as out:
+            for i in range(8):
+                row = {"name": "CM", "ph": 4, "pid": 0, "tid": 0, "ts": i, "args": {"value": i}}
+                print(json.dumps(row), file=out)
+        code = """
+import sys
+from dftracer.utils.runtime import Runtime
+from dftracer.utils.trace import TraceViewer
+Runtime(threads=1)
+plan = TraceViewer(sys.argv[1]).phase("metadata").lazy().head(5)
+pending = [plan.collect_async() for _ in range(8)]
+for handle in pending:
+    assert handle.get()["name"].to_list() == ["CM"] * 5
+"""
+        subprocess.run([sys.executable, "-c", code, str(path)], timeout=30, check=True)
+
+    def test_count_after_membership_in_the_same_trace(self, tv):
+        q = "where name in (from data | select k = name) | agg { n = count() }"
+        assert tv.duql(q).collect().to_dict() == {"n": [32]}
+
+    @pytest.mark.parametrize(
+        "prefix",
+        [
+            "where args.size in (from data | where dur > 300 | select k = args.size)",
+            "let t = select k = args.size, v = dur; where args.size -> t(k).v > 300",
+            'where dur > (from data | where name == "write" | agg { d = max(dur) })',
+        ],
+        ids=["in", "arrow", "scalar"],
+    )
+    def test_grouped_lookup_binds_each_filter_before_the_shared_scan(self, tv, prefix):
+        query = (
+            prefix + " | group cat { n = count() }"
+            " | lookup (from data | group k = cat { v = count() }) on cat == k"
+        )
+        for _ in range(2):
+            assert _rows(tv.duql(query).collect(), ["cat", "n", "v"]) == [
+                ("APP", 8, 16),
+                ("POSIX", 8, 16),
+            ]
+
+    def test_chained_queries_keep_the_first_lookup_when_the_second_reads_all(self, tv):
+        first = tv.duql("where args.size in (from data | where dur > 300 | select k = args.size)")
+        second = first.duql(
+            "where tid in (from all | where tid == 1 | select k = tid) | group cat { n = count() }"
+        )
+        assert _rows(second.collect(), ["cat", "n"]) == [("APP", 4), ("POSIX", 4)]
+
+    def test_shared_scan_binds_the_right_side_and_keeps_the_left_filter_local(self, tv):
+        query = (
+            "where dur in (from data | where dur > 300 | select k = dur)"
+            " and tid in (from data | where tid == 1 | select k = tid)"
+            " | group cat { n = count() }"
+            ' | lookup (from data | where name in (from data | where cat == "APP" | select name)'
+            " | group k = cat { v = count() }) on cat == k"
+        )
+        assert _rows(tv.duql(query).collect(), ["cat", "n", "v"]) == [
+            ("APP", 4, 16),
+            ("POSIX", 4, None),
+        ]
+
+    def test_shared_scan_binds_streamed_and_grouped_filters(self, tv):
+        rows = tv.duql('where name in (from data | where cat == "APP" | select name)')
+        grouped = tv.duql(
+            'where name in (from data | where cat == "POSIX" | select name)'
+            " | group cat { n = count() }"
+        )
+        selected, counts = dft.collect_all([rows, grouped])
+        assert selected["cat"].to_list() == ["APP"] * 16
+        assert counts.to_dict() == {"cat": ["POSIX"], "n": [16]}
+
+    @pytest.mark.parametrize("route", ["group", "stream", "session"])
+    def test_shared_scan_reports_a_conflicting_lookup(self, tv, route):
+        query = "let t = select k = cat, v = args.size; where (cat -> t(k).v) + 0 > 100"
+        with pytest.raises(DFTUtilsValueError, match="rows with different values"):
+            if route == "group":
+                tv.duql(
+                    query + " | group cat { n = count() }"
+                    " | lookup (from data | group k = cat { v = count() }) on cat == k"
+                ).collect()
+            elif route == "stream":
+                dft.collect_all([tv.duql(query), tv.select("ts")])
+            else:
+                with tv.session() as session:
+                    session.collect(tv.duql(query))
+                    session.collect(tv.group_by("cat").agg("count"))
+
+    @pytest.mark.parametrize(("expr", "want"), [('max("a")', "a"), ("sum(1)", 64), ("min(7)", 7)])
+    def test_aggregate_of_a_literal_across_files(self, trace, tmp_path, expr, want):
+        other = tmp_path / "second.pfw.gz"
+        with open(trace, "rb") as f:
+            other.write_bytes(f.read())
+        tv = TraceViewer([trace, str(other)])
+        query = f"agg {{ g = {expr} }}"
+        assert tv.duql(query).collect().to_dict() == {"g": [want]}
+        assert tv.duql(query).collect(1).to_dict() == {"g": [want]}
+
+    @pytest.mark.parametrize(
+        ("parts", "lo", "hi", "low_at", "high_at", "dtype"),
+        [
+            ([["z", "", None], ["\u00e9", "z"]], "", "\u00e9", 1, 3, DType.STRING),
+            ([[None, -4], [3, 3]], -4, 3, 1, 2, DType.INT64),
+            ([[2**63 + 3], [2**63 + 2]], 2**63 + 2, 2**63 + 3, 1, 0, DType.UINT64),
+            ([[-2.5], [0.125]], -2.5, 0.125, 0, 1, DType.FLOAT64),
+            ([[-4], [1.5]], -4.0, 1.5, 0, 1, DType.FLOAT64),
+            ([[1.5], [-4]], -4.0, 1.5, 1, 0, DType.FLOAT64),
+            ([[1], [2**63 + 1]], 1, 2**63 + 1, 0, 1, DType.UINT64),
+            ([[None], [None]], None, None, None, None, DType.INT64),
+        ],
+    )
+    def test_extremes_across_files(self, tmp_path, parts, lo, hi, low_at, high_at, dtype):
+        tv = self._parts(tmp_path, parts)
+        query = (
+            "group pid { lo = min(args.s), hi = max(args.s),"
+            " a = arg_min(ts, args.s), b = arg_max(ts, args.s) }"
+        )
+        saved = f"let q = {query}; select pid, lo = pid -> q.lo, hi = pid -> q.hi | take 1"
+        for view in (tv, tv.memory_budget(1)):
+            frame = view.duql(query).collect(1)
+            assert frame.to_dict() == {
+                "pid": [1],
+                "lo": [lo],
+                "hi": [hi],
+                "a": [low_at],
+                "b": [high_at],
+            }
+            assert frame.schema["lo"] == frame.schema["hi"] == dtype
+        for _ in range(2):
+            frame = tv.duql(saved).collect()
+            assert frame.to_dict() == {"pid": [1], "lo": [lo], "hi": [hi]}
+            assert frame.schema["lo"] == frame.schema["hi"] == dtype
+        assert "cached, 1 rows" in tv.explain_duql(saved)
+
+    @staticmethod
+    def _parts(tmp_path, parts, second_group=0):
+        paths = []
+        i = 0
+        for part, values in enumerate(parts):
+            path = tmp_path / f"part{part}.pfw.gz"
+            with gzip.open(path, "wt") as f:
+                for value in values:
+                    row = {"ph": "X", "name": "x", "cat": "c", "ts": i, "dur": 1, "tid": 1}
+                    row.update(
+                        pid=2 if second_group and i >= second_group else 1,
+                        args={"r": i, "s": value},
+                    )
+                    f.write(json.dumps(row) + "\n")
+                    i += 1
+            paths.append(str(path))
+        return TraceViewer(paths, index_dir=str(tmp_path / "index"))
+
+    def test_extremes_after_filtering_out_the_only_number(self, tmp_path):
+        tv = self._parts(tmp_path, [[1, None]])
+        query = "where args.r > 0 | group pid { lo = min(args.s), hi = max(args.s) }"
+        for _ in range(2):
+            result = tv.duql(query).collect()
+            assert result.schema["lo"] == result.schema["hi"] == DType.INT64
+            assert result.to_dict() == {"pid": [1], "lo": [None], "hi": [None]}
+
+    def test_no_winner_keeps_the_computed_number_type(self, tmp_path):
+        tv = self._parts(tmp_path, [[0.0, 0.0]])
+        query = "derive x = args.s / args.s | group pid { lo = min(x), hi = max(x) }"
+        for _ in range(2):
+            result = tv.duql(query).collect()
+            assert result.schema["lo"] == result.schema["hi"] == DType.FLOAT64
+            assert result.to_dict() == {"pid": [1], "lo": [None], "hi": [None]}
+
+    def test_cold_extremes_compare_signed_and_unsigned_before_the_cast(self, tmp_path):
+        tv = self._parts(tmp_path, [[-1, 2**63 - 1], [2**63 + 1]])
+        query = (
+            "group pid { lo = min(args.s), hi = max(args.s),"
+            " a = arg_min(ts, args.s), b = arg_max(ts, args.s) }"
+        )
+        frame = tv.duql(query).collect(1)
+        assert frame.to_dict() == {
+            "pid": [1],
+            "lo": [-1.0],
+            "hi": [float(2**63)],
+            "a": [0],
+            "b": [2],
+        }
+        assert frame.schema["lo"] == frame.schema["hi"] == DType.FLOAT64
+
+    def test_extremes_compare_values_in_a_mixed_field(self, tmp_path):
+        tv = self._parts(tmp_path, [["z", "10"], [1, 3, 10, -1, 2]], second_group=5)
+        query = (
+            "group pid { lo = min(args.s), hi = max(args.s),"
+            " a = arg_min(ts, args.s), b = arg_max(ts, args.s) }"
+        )
+        for _ in range(2):
+            frame = tv.duql(query).collect()
+            assert frame.to_dict() == {
+                "pid": [1, 2],
+                "lo": [1, -1],
+                "hi": ["z", 2],
+                "a": [2, 5],
+                "b": [0, 6],
+            }
+            assert frame.schema["lo"] == DType.INT64
+
+    def test_text_extremes_skip_nulls_across_files(self, tmp_path):
+        tv = self._parts(tmp_path, [["z", "", None], ["\u00e9", "z", None, None]], second_group=5)
+        query = "group pid { lo = min(args.s), hi = max(args.s) }"
+        want = {"pid": [1, 2], "lo": ["", None], "hi": ["\u00e9", None]}
+        assert tv.duql(query).collect().to_dict() == want
+        assert tv.memory_budget(1).duql(query).collect(1).to_dict() == want
+        empty = "where args.r > 9 | skip 1 | agg { g = min(lower(args.s)) }"
+        assert tv.duql(empty).collect().to_dict() == {"g": [None]}
+
+    @pytest.mark.parametrize(
+        ("query", "count", "extra"),
+        [
+            (
+                "lookup (from data | select k = tid, t = ts, v = args.size)"
+                " on pid == k asof ts == t | agg { n = count() }",
+                "n",
+                {},
+            ),
+            (
+                "agg { g = count() } | derive c = (from data | agg { m = max(args.size) })",
+                "g",
+                {"c": 1800},
+            ),
+        ],
+        ids=["asof", "scalar"],
+    )
+    @pytest.mark.parametrize(("take", "readers"), [(0, 1), (1, 2)])
+    def test_take_with_a_side_on_one_worker(self, trace, query, count, extra, take, readers):
+        code = """
+import json, sys
+from dftracer.utils import collect_all
+from dftracer.utils.runtime import Runtime
+from dftracer.utils.trace import TraceViewer
+Runtime(threads=1)
+path, query, readers = sys.argv[1:]
+TraceViewer(path).collect()
+plan = TraceViewer(path).duql(query)
+results = [plan.collect()] if readers == "1" else collect_all([plan] * int(readers))
+print(json.dumps([r.to_dicts() for r in results]))
+"""
+        query = f"take {take} | {query}"
+        row = {count: take, **extra}
+        ran = subprocess.run(
+            [sys.executable, "-c", code, trace, query, str(readers)],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+        assert json.loads(ran.stdout) == [[row]] * readers
 
     def test_folded_aggregates_and_array_functions(self, tv):
         q = (

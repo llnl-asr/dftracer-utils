@@ -155,6 +155,10 @@ dstd::Result<DataFrame> concat(dstd::Span<const DataFrame* const> parts,
 /// with rows of nulls only has no say.
 TypeId meet_number_types(dstd::Span<const Series* const> parts);
 
+/// Whether a row of `c` is not null. Stops at the first one where the column
+/// counts its nulls row by row.
+bool has_value(const Series& c);
+
 struct ColumnJoin;
 
 /// Vertical when every part has the names and column types of the first part,
@@ -168,6 +172,7 @@ class JoinedColumn {
    public:
     /// `name` is for the errors.
     explicit JoinedColumn(dstd::StringView name = {}) : name_(name) {}
+    void set_name(dstd::StringView name) { name_ = name; }
 
     /// Takes the next part. Whether the joined column now has another type for
     /// values of an earlier part.

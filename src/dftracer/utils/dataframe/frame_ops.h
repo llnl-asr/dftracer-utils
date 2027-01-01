@@ -199,12 +199,14 @@ dstd::Result<DataFrame> gap_fill(
 /// null or NaN time, no candidate or a match farther than `tolerance` (in the
 /// units of `on`; a fraction bounds integer times by its floor) gives
 /// null right values, and a null or NaN right time is never a candidate. A
-/// null key matches only a null key (pandas merge_asof). The output holds
-/// every left column, then the right columns but `on` and `by` (a colliding
-/// name gets "_right"),
-/// rows ordered by (by, time) with ties in left row order. Non-numeric or
-/// unequal time or key types are an InvalidArgument error, and an unknown
-/// column is a NotFound error.
+/// null key matches nothing, a null one included. The output holds every left
+/// column, then the right columns but `on` and `by` (a colliding name gets
+/// "_right"), rows ordered by (by, time) with ties in left row order. Times or
+/// keys of two integer types compare by value, and other two number types as
+/// doubles, where an integer past 2^53 is the double nearest to it. A JSON
+/// column beside numbers counts as its numbers, and its other values as null. A
+/// non-numeric time or other unequal types are an InvalidArgument error, and an
+/// unknown column is a NotFound error.
 dstd::Result<DataFrame> asof(const DataFrame& left, const DataFrame& right,
                              dstd::StringView on,
                              dstd::Span<const dstd::String> by,

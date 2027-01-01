@@ -74,10 +74,8 @@ class ArgNames {
 /// Fills the flat args of one args object while a decoder walks it. Two paths
 /// reach one dotted key only through an object with a member name and the
 /// same name with more after a dot. Up to such a member each value goes
-/// straight in; from it on the values wait, and finish() keeps at each key the
-/// one a path walk reaches, which tries a shorter member name first: of two
-/// values, the one whose first differing member has the shorter name, an
-/// object or a list too.
+/// straight in; from it on the values wait, and finish() keeps those that own
+/// their key (@ref internal::KeyOwners).
 class FlatArgs {
    public:
     explicit FlatArgs(ArgsMap& args) : args_(&args) {}
@@ -130,19 +128,17 @@ class FlatArgs {
     template <bool SLOW, class T>
     DFTRACER_UTILS_ALWAYS_INLINE void scalar(dstd::StringView key, T&& value) {
         if constexpr (SLOW)
-            add(key, false, ArgsValue(std::forward<T>(value)));
+            add(key, ArgsValue(std::forward<T>(value)));
         else
             args_->insert(key, std::forward<T>(value));
-    }
-    /// An object or a list at `key`, before its members.
-    template <bool SLOW>
-    DFTRACER_UTILS_ALWAYS_INLINE void open(dstd::StringView key) {
-        if constexpr (SLOW) add(key, true, ArgsValue{});
     }
     /// An object or a list at `key` that has no member.
     template <bool SLOW>
     DFTRACER_UTILS_ALWAYS_INLINE void empty(dstd::StringView key) {
-        if constexpr (!SLOW) note_empty(key);
+        if constexpr (SLOW)
+            add(key, dstd::nullopt);
+        else
+            note_empty(key);
     }
 
     /// The calls above for a walk that checks for the slow walk at each call.
@@ -169,11 +165,11 @@ class FlatArgs {
         else
             scalar<false>(key, std::forward<T>(value));
     }
-    DFTRACER_UTILS_ALWAYS_INLINE void open(dstd::StringView key) {
-        if (slow_) open<true>(key);
-    }
     DFTRACER_UTILS_ALWAYS_INLINE void empty(dstd::StringView key) {
-        if (!slow_) empty<false>(key);
+        if (slow_)
+            empty<true>(key);
+        else
+            empty<false>(key);
     }
     /// The args object is read: each waiting key takes its value.
     DFTRACER_UTILS_ALWAYS_INLINE void finish() {
@@ -212,12 +208,13 @@ class FlatArgs {
     void engage();
     void push(std::size_t size);
     void pop();
-    void add(dstd::StringView key, bool container, ArgsValue&& value);
+    // An object or a list with no member has no value.
+    void add(dstd::StringView key, dstd::Optional<ArgsValue>&& value);
     void note_empty(dstd::StringView key);
     void name_sizes(dstd::StringView key,
                     dstd::Vector<std::uint32_t>& out) const;
-    void put_plain(dstd::StringView key, bool container,
-                   ArgsValue&& value) const;
+    void put_plain(dstd::StringView key,
+                   dstd::Optional<ArgsValue>&& value) const;
     void settle();
 
     ArgsMap* args_;
@@ -236,7 +233,6 @@ inline ArgNames::ArgNames(const FlatArgs& flat, std::size_t start)
 /// unbounded, so "tags.0.model.size" round-trips.
 inline void flatten_arg(dstd::String& prefix, const JsonValue& v,
                         FlatArgs& flat) {
-    flat.open(prefix);
     bool any = false;
     const auto value = [&](const JsonValue& cv) {
         if (cv.is_object() || cv.is_array())
@@ -452,7 +448,6 @@ bool flatten_arg_ondemand(dstd::String& prefix, simdjson::ondemand::value val,
             flat.scalar<SLOW>(prefix, dstd::String(text.value_unsafe()));
         return SLOW;
     }
-    flat.open<SLOW>(prefix);
     bool any = false;
     bool slow = SLOW;
     if (type == simdjson::ondemand::json_type::object) {

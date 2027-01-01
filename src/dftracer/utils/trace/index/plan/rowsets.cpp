@@ -49,7 +49,7 @@ static dstd::Result<dstd::Optional<FileRef>> current_file(
     common::InputFileStat st;
     SourceStat now;
     if (common::stat_input(f.trace, st)) {
-        now.mtime = static_cast<std::uint64_t>(st.mtime);
+        now.mtime = static_cast<std::uint64_t>(st.mtime_ns);
         now.size = st.size;
     }
     const dstd::String logical = fileio::get_logical_path(f.trace);

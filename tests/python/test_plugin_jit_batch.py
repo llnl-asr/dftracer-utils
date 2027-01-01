@@ -10,7 +10,7 @@ import os
 
 import pytest
 
-from dftracer.utils import jit
+from dftracer.utils import errors, jit
 from dftracer.utils.plugins import Plugins
 from dftracer.utils.runtime import Runtime
 
@@ -602,3 +602,106 @@ def test_unsigned_scan_columns_subtract_below_zero(trace, threads):
     }
     assert want["diff"] < 0
     assert _values(_run(Below, trace, threads), want) == want
+
+
+def test_batch_sum_overflow_refuses_fields_and_ports(tmp_path):
+    _write(tmp_path / "t.pfw.gz", [(1, 10, 2**64 - 1, 1, 1, 1), (1, 11, 1, 1, 1, 1)])
+
+    @jit.plugin
+    class IntegerTotal:
+        total: int = 0
+
+        @jit.each_batch
+        def step(self, df):
+            self.total += df["dur"].sum()
+
+    @jit.plugin
+    class FloatTotal:
+        total: float = 0.0
+
+        @jit.each_batch
+        def step(self, df):
+            self.total += df["dur"].sum()
+
+    @jit.plugin
+    class PortTotal:
+        total: jit.Latest[int] = jit.latest()
+        seen: int = 0
+
+        @jit.each_batch
+        def step(self, df):
+            self.seen += df["dur"].count()
+            self.total.set(df["dur"].sum())
+
+    for plugin in (IntegerTotal, FloatTotal, PortTotal):
+        with pytest.raises(errors.DFTUtilsValueError, match=r"sum\(\) overflow"):
+            _run(plugin, str(tmp_path))
+
+
+@pytest.mark.parametrize("name", ["sum", "min", "max"])
+def test_a_batch_value_past_the_signed_range_is_refused_by_an_int_field(tmp_path, name):
+    _write(tmp_path / "t.pfw.gz", [(1, 10, 2**63, 1, 1, 1)])
+
+    @jit.plugin
+    class Sum:
+        ints: int = 0
+
+        @jit.each_batch
+        def step(self, df):
+            self.ints += df["dur"].sum()
+
+    @jit.plugin
+    class Min:
+        ints: jit.Latest[int] = jit.latest()
+        seen: int = 0
+
+        @jit.each_batch
+        def step(self, df):
+            self.seen += df["dur"].count()
+            self.ints.set(df["dur"].min())
+
+    @jit.plugin
+    class Max:
+        ints: jit.Latest[int] = jit.latest()
+        seen: int = 0
+
+        @jit.each_batch
+        def step(self, df):
+            self.seen += df["dur"].count()
+            self.ints.set(df["dur"].max())
+
+    plugin = {"sum": Sum, "min": Min, "max": Max}[name]
+    with pytest.raises(errors.DFTUtilsValueError, match=rf"{name}\(\) overflow in batch"):
+        _run(plugin, str(tmp_path))
+
+
+def test_a_float_field_takes_a_batch_sum_past_the_signed_range(tmp_path):
+    _write(tmp_path / "t.pfw.gz", [(1, 10, 2**63, 1, 1, 1)])
+
+    @jit.plugin
+    class Floats:
+        total: float = 0.0
+
+        @jit.each_batch
+        def step(self, df):
+            self.total += df["dur"].sum()
+
+    assert _value(_run(Floats, str(tmp_path)), "total") == 2.0**63
+
+
+def test_an_event_total_past_the_signed_range_is_null(tmp_path):
+    _write(tmp_path / "t.pfw.gz", [(1, 10, 2**63 - 1, 1, 1, 1), (1, 11, 1, 1, 1, 1)])
+
+    @jit.plugin
+    class Total:
+        ints: int = 0
+        floats: float = 0.0
+
+        @jit.each_event
+        def step(self, e):
+            self.ints += e.dur
+            self.floats += e.dur
+
+    got = _run(Total, str(tmp_path))
+    assert _value(got, "ints") is None
+    assert _value(got, "floats") == 2.0**63

@@ -313,8 +313,21 @@ TEST_SUITE("vec") {
             Series::flat(TypeId::Uint64, big_v, 2).handle(),
             Series::flat_i64(zero_v, 2).handle())};
         CHECK(as_float.type() == TypeId::Float64);
-        CHECK(std::isinf(as_float.data<double>()[0]));
+        // Two whole numbers are null by zero, though they meet as Float64.
+        CHECK(as_float.is_null(0));
         CHECK(as_float.data<double>()[1] == -5.0);
+        const Series wide = Series::flat(TypeId::Uint64, big_v, 2);
+        const Series zeros = Series::flat_i64(zero_v, 2);
+        const Series by_zero = wide.floordiv(zeros);
+        CHECK(by_zero.type() == TypeId::Float64);
+        CHECK(by_zero.is_null(0));
+        CHECK(by_zero.data<double>()[1] == -5.0);
+        const Series left_signed = zeros.floordiv(
+            Series{dftu_series_mul_scalar(wide.handle(), dataframe::i64(0))});
+        CHECK(left_signed.null_count() == 2);
+        const double real_v[2] = {5.0, 9.0};
+        CHECK(std::isinf(
+            Series::flat_f64(real_v, 2).floordiv(zeros).data<double>()[0]));
         Series as_float_mod = Series{dftu_series_mod_or_zero(
             Series::flat(TypeId::Uint64, big_v, 2).handle(),
             Series::flat_i64(zero_v, 2).handle())};
@@ -408,9 +421,9 @@ TEST_SUITE("vec") {
         CHECK(s.str_repeat(2).string_at(2) == "ab1ab1");
         CHECK(s.str_repeat(0).string_at(2) == "");
         CHECK_FALSE(s.str_repeat(-1).valid());
-        CHECK(s.str_center(7, '*').string_at(2) == "**ab1**");
-        CHECK(s.str_center(6, '*').string_at(2) == "*ab1**");
-        CHECK(s.str_center(2, '*').string_at(0) == "hello world");
+        CHECK(s.str_center(7, "*").string_at(2) == "**ab1**");
+        CHECK(s.str_center(6, "*").string_at(2) == "*ab1**");
+        CHECK(s.str_center(2, "*").string_at(0) == "hello world");
         Series cat = s.str_cat(
             Series::strings(dftu_utils_test::span_of<dstd::StringView>(
                 {"!", "!", "!", "!", "!"})));
@@ -1557,12 +1570,12 @@ TEST_SUITE("vec") {
 
         Series ps = Series::strings(dftu_utils_test::span_of<dstd::StringView>(
                                         {"7", "abcd"}))
-                        .str_pad_start(3, '*');
+                        .str_pad_start(3, "*");
         CHECK(ps.string_at(0) == "**7");
         CHECK(ps.string_at(1) == "abcd");  // already >= width
         Series pe =
             Series::strings(dftu_utils_test::span_of<dstd::StringView>({"7"}))
-                .str_pad_end(3, '*');
+                .str_pad_end(3, "*");
         CHECK(pe.string_at(0) == "7**");
         Series zf = Series::strings(dftu_utils_test::span_of<dstd::StringView>(
                                         {"42", "-5"}))
@@ -3347,6 +3360,43 @@ TEST_SUITE("vec") {
         dstd::Vector<std::int64_t> cs{1, 2, 3, 4};
         Series cm = dataframe::cumsum(Series::flat_i64(cs.data(), 4));
         CHECK(cm.data<std::int64_t>()[3] == 10);
+    }
+
+    TEST_CASE("cumsum - a sum past its type is a null that comes back") {
+        constexpr std::int64_t HUGE_VALUE = std::int64_t{1} << 62;
+        // Long enough for the scan in parallel chunks too.
+        for (const std::int64_t n : {std::int64_t{6}, std::int64_t{3} << 20}) {
+            CAPTURE(n);
+            dstd::Vector<std::int64_t> v(static_cast<std::size_t>(n), 0);
+            v[0] = v[static_cast<std::size_t>(n / 2)] = HUGE_VALUE;
+            v[static_cast<std::size_t>(n - 2)] = -HUGE_VALUE;
+            v[static_cast<std::size_t>(n - 1)] = 5;
+            dstd::Vector<std::uint8_t> all(static_cast<std::size_t>(n / 8 + 1),
+                                           0xFF);
+            all[0] = 0xFD;  // row 1 is null
+            for (const std::uint8_t* valid :
+                 {static_cast<const std::uint8_t*>(nullptr),
+                  static_cast<const std::uint8_t*>(all.data())}) {
+                const Series sum =
+                    dataframe::cumsum(Series::flat_i64(v.data(), n, valid));
+                REQUIRE(sum.type() == TypeId::Int64);
+                const std::int64_t holes = valid ? 1 : 0;
+                CHECK(sum.null_count() == n - 2 - n / 2 + holes);
+                CHECK(sum.is_null(1) == (valid != nullptr));
+                CHECK(sum.data<std::int64_t>()[n / 2 - 1] == HUGE_VALUE);
+                CHECK(sum.is_null(n / 2));
+                CHECK(sum.is_null(n - 3));
+                CHECK(sum.data<std::int64_t>()[n - 2] == HUGE_VALUE);
+                CHECK(sum.data<std::int64_t>()[n - 1] == HUGE_VALUE + 5);
+            }
+        }
+        const std::uint64_t u[] = {std::uint64_t{1} << 63,
+                                   std::uint64_t{1} << 63, 0};
+        const Series sum =
+            dataframe::cumsum(Series::flat(TypeId::Uint64, u, 3));
+        CHECK(sum.data<std::uint64_t>()[0] == u[0]);
+        CHECK(sum.is_null(1));
+        CHECK(sum.is_null(2));
     }
 
     TEST_CASE("take with a negative index gathers a null (join OUTER fill)") {

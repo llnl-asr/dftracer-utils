@@ -17,13 +17,14 @@ namespace {
 
 using IndexNames = dstd::Vector<dstd::SharedString>;
 
-void set_names(DataFrame& out, IndexNames names) {
+void set_names(DataFrame& out, IndexNames names, bool is_implicit = false) {
     if (names.empty()) {
         out.row_index.reset();
         return;
     }
     out.row_index =
         dstd::make_unique<RowIndex>(RowIndex::make(std::move(names)));
+    out.row_index->is_implicit = is_implicit;
 }
 
 // Whether `name` is a label of the row index of `in` that `pred` accepts.
@@ -139,7 +140,7 @@ void apply_index_keep(const DataFrame& in, DataFrame& out) {
     names.reserve(in.row_index->names.size());
     for (const dstd::SharedString& n : in.row_index->names)
         if (out.column_index(n) >= 0) names.push_back(n);
-    set_names(out, std::move(names));
+    set_names(out, std::move(names), in.row_index->is_implicit);
 }
 
 void apply_index_keys(const DataFrame& in, dstd::Span<const dstd::String> keys,
@@ -149,6 +150,13 @@ void apply_index_keys(const DataFrame& in, dstd::Span<const dstd::String> keys,
         return;
     }
     apply_index_names(keys, out);
+    if (out.row_index)
+        out.row_index->is_implicit =
+            in.row_index->is_implicit ||
+            std::ranges::all_of(in.row_index->names,
+                                [](const dstd::SharedString& n) {
+                                    return is_hidden_index_name(n);
+                                });
 }
 
 void apply_index_renamed(const DataFrame& in, DataFrame& out) {
@@ -163,7 +171,7 @@ void apply_index_renamed(const DataFrame& in, DataFrame& out) {
         if (i >= 0 && static_cast<std::size_t>(i) < out.names.size())
             names.push_back(out.names[static_cast<std::size_t>(i)]);
     }
-    set_names(out, std::move(names));
+    set_names(out, std::move(names), in.row_index->is_implicit);
 }
 
 void apply_index_joined(const DataFrame& left, const DataFrame& right,
@@ -198,7 +206,10 @@ void apply_index_concat(dstd::Span<const DataFrame* const> parts,
             return;
         }
     }
-    set_names(out, IndexNames(shared.begin(), shared.end()));
+    set_names(out, IndexNames(shared.begin(), shared.end()),
+              std::ranges::all_of(parts, [](const DataFrame* p) {
+                  return p->row_index->is_implicit;
+              }));
 }
 
 DataFrame DataFrame::share() const {

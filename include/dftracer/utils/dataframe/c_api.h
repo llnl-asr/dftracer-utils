@@ -279,14 +279,16 @@ DFTU_EXPORT const int32_t* dftu_series_offsets(const dftu_series* col);
 DFTU_EXPORT const int64_t* dftu_series_offsets64(const dftu_series* col);
 
 /** Arrow-layout validity bitmap (1 = valid, one bit per row) of a FLAT or VIEW
- * column, or NULL when the column has no validity buffer (it may still hold
- * nulls: a slice that starts inside a byte or an import that keeps a bitmap
- * elsewhere reports them through dftu_series_is_null). NULL as well for a NULL
- * column or another encoding (CONSTANT, DICTIONARY, SELECTION, CHUNKED), whose
- * nulls are per row and come from dftu_series_is_null. Writes the bit offset of
- * row 0 (the bit of row 0 inside the returned byte) to `*bit_offset`, 0 when
- * there is no bitmap; writes nothing when `bit_offset` is NULL. Borrowed: valid
- * while `col` lives, with the unused high bits of the last byte undefined. */
+ * column, or NULL when the column has no validity buffer. A bitmap that marks
+ * no null is not kept, so its column gives NULL. A column with none may still
+ * hold nulls (a slice that starts inside a byte or an import that keeps a
+ * bitmap elsewhere reports them through dftu_series_is_null). NULL as well for
+ * a NULL column or another encoding (CONSTANT, DICTIONARY, SELECTION, CHUNKED),
+ * whose nulls are per row and come from dftu_series_is_null. Writes the bit
+ * offset of row 0 (the bit of row 0 inside the returned byte) to `*bit_offset`,
+ * 0 when there is no bitmap; writes nothing when `bit_offset` is NULL.
+ * Borrowed: valid while `col` lives, with the unused high bits of the last byte
+ * undefined. */
 DFTU_EXPORT const uint8_t* dftu_series_validity(const dftu_series* col,
                                                 int64_t* bit_offset);
 
@@ -463,9 +465,10 @@ DFTU_EXPORT dftu_series* dftu_series_div_scalar(const dftu_series* a,
                                                 dftu_scalar s);
 
 /** Floor division, remainder and power with Python's rules: the quotient
- * floors toward minus infinity, the remainder takes the divisor's sign. An
- * integer zero divisor is null; a float zero divisor gives inf or NaN in a
- * floor division and null in a remainder. A negative integer exponent is
+ * floors toward minus infinity, the remainder takes the divisor's sign. A zero
+ * divisor of two integers is null, in a Float64 result (Int64 with Uint64) too;
+ * with a float operand it gives inf or NaN in a floor division and null in a
+ * remainder. A negative integer exponent is
  * null. Uint64 when both operands are unsigned and one is Uint64 (in floor
  * division and remainder, a non-negative integer scalar counts as unsigned),
  * Int64 for other integral operands (Bool included), else Float64. The scalar
@@ -477,8 +480,9 @@ DFTU_EXPORT dftu_series* dftu_series_mod(const dftu_series* a,
 DFTU_EXPORT dftu_series* dftu_series_pow(const dftu_series* a,
                                          const dftu_series* b);
 /** dftu_series_floordiv and dftu_series_mod, except that an integer result
- * by a zero divisor is 0, as pandas' nullable integer arrays give. A float
- * result follows dftu_series_floordiv and dftu_series_mod. */
+ * by a zero divisor is 0, as pandas' nullable integer arrays give. No operator
+ * or expression uses these; they give null. A float result follows
+ * dftu_series_floordiv and dftu_series_mod. */
 DFTU_EXPORT dftu_series* dftu_series_floordiv_or_zero(const dftu_series* a,
                                                       const dftu_series* b);
 DFTU_EXPORT dftu_series* dftu_series_mod_or_zero(const dftu_series* a,
@@ -525,8 +529,8 @@ DFTU_EXPORT dftu_series* dftu_series_compare(const dftu_series* v,
  * NaN is unequal to every value. Two times of one kind (dates and timestamps,
  * durations, times of day) compare as times when their units differ. String /
  * Binary columns compare their bytes (every op, in byte order). NULL for
- * unequal lengths, a type with no order, or a time that does not fit 64 bits in
- * the finer unit of the two. */
+ * unequal lengths, a type with no order, times of two kinds, or a time that
+ * does not fit 64 bits in the finer unit of the two. */
 DFTU_EXPORT dftu_series* dftu_series_compare_series(const dftu_series* a,
                                                     const dftu_series* b,
                                                     dftu_cmp_op op);
@@ -607,11 +611,16 @@ DFTU_EXPORT dftu_series* dftu_series_str_starts_with(const dftu_series* v,
 DFTU_EXPORT dftu_series* dftu_series_str_ends_with(const dftu_series* v,
                                                    const char* suffix,
                                                    int32_t suffix_len);
-/* The regex kernels below take a pattern in the duql regex dialect (the
- * common subset of RE2, PCRE2 and Vectorscan: no backreferences, lookaround,
- * atomic or possessive groups, recursion or callouts), match strings as
- * UTF-8, and bound each match by a work limit: a row that reaches it is null.
- * A pattern outside the dialect fails to compile. */
+/* A string kernel below that gives a String column gives a Binary one for a
+ * Binary column, and a List<Binary> for a List<String>: its rows need not be
+ * UTF-8. The case and the character classes of a Binary column are ASCII.
+ *
+ * The regex kernels take a pattern in the duql regex dialect (the common subset
+ * of RE2, PCRE2 and Vectorscan: no backreferences, lookaround, atomic or
+ * possessive groups, recursion or callouts), match strings as UTF-8, and bound
+ * each match by a work limit: a row that reaches it is null. The classes (\w,
+ * \d, \s, \b, POSIX) know the letters of all languages. In a Binary column a
+ * character is one byte. A pattern outside the dialect fails to compile. */
 
 /** The capture `group` (0 = the whole match) of the first `pattern` match in
  * each row, as a String column; null where the row is null or does not
@@ -624,11 +633,11 @@ DFTU_EXPORT dftu_series* dftu_series_str_extract(const dftu_series* v,
 /** Replaces every non-overlapping match of the regex `pattern` in each row
  * with `to`, scanning left to right, as a String column. In `to`, `$n` and
  * `${n}` insert group n, `${name}` the named group, `$$` a dollar sign; a
- * group that took no part inserts nothing. An empty match inserts `to` and
- * advances one character. A row with no match is unchanged; a null row, or a
- * row whose match reaches the work limit, is null. NULL if the pattern fails
- * to compile or `to` is invalid (a group the pattern lacks, or a `$` followed
- * by anything else). */
+ * group that took no part inserts nothing. A match that is not empty can follow
+ * an empty one at the same place, as in Python's re.sub. A row with no match is
+ * unchanged; a null row, or a row whose match reaches the work limit, is null.
+ * NULL if the pattern fails to compile or `to` is invalid (a group the pattern
+ * lacks, or a `$` followed by anything else). */
 DFTU_EXPORT dftu_series* dftu_series_str_regex_replace(const dftu_series* v,
                                                        const char* pattern,
                                                        int32_t pattern_len,
@@ -656,17 +665,14 @@ DFTU_EXPORT dftu_series* dftu_series_str_like(const dftu_series* v,
  * preserved. FLAT input is vectorized (Highway); DICTIONARY is scalar. */
 DFTU_EXPORT dftu_series* dftu_series_str_len_bytes(const dftu_series* v);
 /** Per-row UTF-8 codepoint count (non-continuation bytes) as an Int64 column,
- * nulls preserved. */
+ * nulls preserved. The bytes of a Binary column. */
 DFTU_EXPORT dftu_series* dftu_series_str_len_chars(const dftu_series* v);
-/** Byte index of the first occurrence of literal `needle`, or -1, per row, as
- * an Int64 column. */
+/** Character index of the first occurrence of literal `needle`, or -1, per
+ * row, as an Int64 column. The byte index for a Binary column. */
 DFTU_EXPORT dftu_series* dftu_series_str_find(const dftu_series* v,
                                               const char* needle,
                                               int32_t needle_len);
 
-/** ASCII case fold ('A'-'Z' <-> 'a'-'z'); non-ASCII bytes pass through
- * unchanged. Returns a String column, nulls preserved. FLAT input folds the
- * byte buffer with Highway. */
 /** FNV-1a 64-bit hash of each row's bytes as a UInt64 column; null rows stay
  * null. Matches the host's own fnv1a over the same bytes, so a plugin can
  * derive the trace's fhash/hhash columns itself. */
@@ -681,10 +687,14 @@ DFTU_EXPORT dftu_series* dftu_series_hex64_parse(const dftu_series* v);
  * inverse of dftu_series_hex64_parse. Returns NULL on any other input type. */
 DFTU_EXPORT dftu_series* dftu_series_hex64_format(const dftu_series* v);
 
+/** The lower / upper case of each row, as Python's str.lower and str.upper: the
+ * letters of all languages, with the maps that change the length of a row. A
+ * byte that is not valid UTF-8 stays as it is, and a Binary column changes only
+ * its ASCII letters. A column of the input's type, nulls preserved. */
 DFTU_EXPORT dftu_series* dftu_series_to_lowercase(const dftu_series* v);
 DFTU_EXPORT dftu_series* dftu_series_to_uppercase(const dftu_series* v);
-/** Trim ASCII whitespace from both/left/right ends. String column, nulls
- * preserved. */
+/** Trim the white space of Python's str.isspace from both/left/right ends (of a
+ * Binary column, ASCII white space). String column, nulls preserved. */
 DFTU_EXPORT dftu_series* dftu_series_str_strip(const dftu_series* v);
 DFTU_EXPORT dftu_series* dftu_series_str_lstrip(const dftu_series* v);
 DFTU_EXPORT dftu_series* dftu_series_str_rstrip(const dftu_series* v);
@@ -711,14 +721,25 @@ DFTU_EXPORT dftu_series* dftu_series_str_slice(const dftu_series* v,
 DFTU_EXPORT dftu_series* dftu_series_str_slice_stop(const dftu_series* v,
                                                     int64_t start,
                                                     int64_t stop);
-/** Left/right pad to `width` bytes with `fill` (rows already >= width are
- * unchanged). String column, nulls preserved. */
+/** The sides that dftu_series_str_pad pads. */
+typedef int32_t dftu_str_side;
+enum { DFTU_STR_SIDE_START = 0, DFTU_STR_SIDE_END = 1, DFTU_STR_SIDE_BOTH = 2 };
+/** Each row padded on `side` (a dftu_str_side) to `width` characters with the
+ * one character `fill`; both sides follow Python's str.center. A row of `width`
+ * characters or more is unchanged. String column, nulls preserved. In a Binary
+ * column a character is one byte. NULL when `fill` is not one character, or the
+ * result does not fit 32-bit offsets. */
+DFTU_EXPORT dftu_series* dftu_series_str_pad(const dftu_series* v,
+                                             int64_t width, int32_t side,
+                                             const char* fill,
+                                             int32_t fill_len);
+/** dftu_series_str_pad on the start / end with a `fill` of one byte. */
 DFTU_EXPORT dftu_series* dftu_series_str_pad_start(const dftu_series* v,
                                                    int64_t width, char fill);
 DFTU_EXPORT dftu_series* dftu_series_str_pad_end(const dftu_series* v,
                                                  int64_t width, char fill);
-/** Left-pad with '0' to `width` bytes, after an optional leading sign (Python
- * zfill). String column, nulls preserved. */
+/** Left-pad with '0' to `width` characters (bytes of a Binary column), after an
+ * optional leading sign (Python zfill). String column, nulls preserved. */
 DFTU_EXPORT dftu_series* dftu_series_str_zfill(const dftu_series* v,
                                                int64_t width);
 /** Split each row on the literal `sep` into a List<String> column, nulls
@@ -744,23 +765,28 @@ DFTU_EXPORT dftu_series* dftu_series_list_len(const dftu_series* v);
 DFTU_EXPORT dftu_series* dftu_series_list_get(const dftu_series* v,
                                               int64_t index);
 
-/** The ASCII case forms of dftu_series_str_case: the first letter upper and
- * the rest lower (CAPITALIZE), each run of letters so (TITLE_CASE), every
- * letter's case flipped (SWAPCASE). Bytes outside ASCII are left as they are.
- */
+/** The case forms of dftu_series_str_case, as Python's str methods over the
+ * letters of all languages: the first letter upper and the rest lower
+ * (CAPITALIZE), each run of letters so (TITLE_CASE), every letter's case
+ * flipped (SWAPCASE), the form to compare without case (CASEFOLD). A byte that
+ * is not valid UTF-8 stays as it is, and a Binary column stays Binary and
+ * changes only its ASCII letters. */
 typedef int32_t dftu_str_case;
 enum {
     DFTU_STR_CAPITALIZE = 0,
     DFTU_STR_TITLE_CASE = 1,
-    DFTU_STR_SWAPCASE = 2
+    DFTU_STR_SWAPCASE = 2,
+    DFTU_STR_CASEFOLD = 3
 };
 /** `op` is a dftu_str_case. */
 DFTU_EXPORT dftu_series* dftu_series_str_case(const dftu_series* v, int32_t op);
 
 /** The character classes of dftu_series_str_is, Python's str.isalnum /
  * isalpha / isdigit / isdecimal / isnumeric / isspace / islower / isupper /
- * istitle over ASCII (DIGIT, DECIMAL and NUMERIC coincide there): a Bool
- * column, false for an empty string, null where the row is. */
+ * istitle over the characters of all languages (DIGIT, DECIMAL and NUMERIC
+ * differ outside ASCII): a Bool column, false for an empty string and for a row
+ * that is not valid UTF-8, null where the row is. A Binary column follows
+ * Python's bytes, where only ASCII has a class. */
 typedef int32_t dftu_str_class;
 enum {
     DFTU_STR_ALNUM = 0,
@@ -777,11 +803,17 @@ enum {
 DFTU_EXPORT dftu_series* dftu_series_str_is(const dftu_series* v, int32_t cls);
 
 /** Non-overlapping occurrences of the literal `pat` per row, Int64 (an empty
- * pattern counts len + 1, as Python). */
+ * pattern counts the characters + 1, as Python). */
 DFTU_EXPORT dftu_series* dftu_series_str_count(const dftu_series* v,
                                                const char* pat,
                                                int32_t pat_len);
-/** Byte index of the LAST `needle` per row, or -1, as Int64. */
+/** Non-overlapping matches of the duql regex `pattern` per row, Int64; a row
+ * that reaches the match work limit is null. NULL for a pattern that does not
+ * compile. */
+DFTU_EXPORT dftu_series* dftu_series_str_count_matches(const dftu_series* v,
+                                                       const char* pattern,
+                                                       int32_t pattern_len);
+/** As dftu_series_str_find, for the LAST `needle` per row. */
 DFTU_EXPORT dftu_series* dftu_series_str_rfind(const dftu_series* v,
                                                const char* needle,
                                                int32_t needle_len);
@@ -795,12 +827,11 @@ DFTU_EXPORT dftu_series* dftu_series_str_remove_suffix(const dftu_series* v,
 /** Each row repeated `n` times (n >= 0). */
 DFTU_EXPORT dftu_series* dftu_series_str_repeat(const dftu_series* v,
                                                 int64_t n);
-/** Each row centered in `width` bytes with `fill` on both sides (Python's
- * str.center placement). */
+/** dftu_series_str_pad on both sides with a `fill` of one byte. */
 DFTU_EXPORT dftu_series* dftu_series_str_center(const dftu_series* v,
                                                 int64_t width, char fill);
 /** Row-wise concatenation `a[i] + b[i]` of two String columns of one length;
- * null where either is. */
+ * null where either is. Binary where either column is. */
 DFTU_EXPORT dftu_series* dftu_series_str_cat(const dftu_series* a,
                                              const dftu_series* b);
 /** Every non-overlapping match of the duql regex `pattern` per row, as a
@@ -810,6 +841,13 @@ DFTU_EXPORT dftu_series* dftu_series_str_cat(const dftu_series* a,
 DFTU_EXPORT dftu_series* dftu_series_str_findall(const dftu_series* v,
                                                  const char* pattern,
                                                  int32_t pattern_len);
+/** As dftu_series_str_findall, the capture `group` of every match (0 = the
+ * whole match), empty text for a group that took no part. NULL if `group` is
+ * negative or past the pattern's groups. */
+DFTU_EXPORT dftu_series* dftu_series_str_findall_group(const dftu_series* v,
+                                                       const char* pattern,
+                                                       int32_t pattern_len,
+                                                       int64_t group);
 /** Each row split at the first (`from_right` zero) or last occurrence of the
  * literal `sep` into a three-element List<String> (head, sep, tail); with no
  * occurrence (row, "", "") or ("", "", row) from the right, as Python. */
@@ -1056,7 +1094,8 @@ DFTU_EXPORT dftu_series* dftu_series_list_join(const dftu_series* v,
  * A reduction the engine does not define (an op other than SUM/MIN/MAX, or a
  * type the op has no meaning for) returns an ERR scalar, never a value: check
  * `kind == DFTU_SCALAR_TAG_ERR` before reading the result. A column with no
- * valid value reduces to 0, as before. MIN and MAX skip a float NaN; a column
+ * valid value reduces to 0. An integer sum outside the result range gives
+ * DFTU_SCALAR_TAG_NULL. MIN and MAX skip a float NaN. A column
  * of only NaN gives NaN. */
 /** Aggregation ops. A bitmask (power-of-two values) so group_by can compute
  * several in one pass; dftu_series_reduce takes a single flag (SUM/MIN/MAX). */
@@ -1187,7 +1226,8 @@ DFTU_EXPORT dftu_series* dftu_series_unique_nulls(const dftu_series* v,
 
 /** Elementwise transforms -> a new FLAT column (caller owns); abs of a Bool
  * column shares the input in its own encoding. abs/clip/round are SIMD;
- * fillna clears nulls; cumsum is a running sum. */
+ * fillna clears nulls; cumsum is a running sum, null where an integer sum does
+ * not fit its 64-bit type (a later sum that fits has its value). */
 DFTU_EXPORT dftu_series* dftu_series_abs(const dftu_series* v);
 DFTU_EXPORT dftu_series* dftu_series_clip(const dftu_series* v, dftu_scalar lo,
                                           dftu_scalar hi);
@@ -1335,7 +1375,9 @@ DFTU_EXPORT dftu_series* dftu_series_drop_nans(const dftu_series* v);
 
 /** Bit-packed Bool mask, true where `v`'s value is present in the `values`
  * column (a hash-set probe). NULL rows are never in the set. Numeric `v`
- * matches numeric `values`; String `v` matches String `values`. */
+ * matches numeric `values`; String `v` matches String `values`. Two columns of
+ * one kind of time match as times, whatever their units; NULL for two kinds of
+ * time, such as a Timestamp and a Duration. */
 DFTU_EXPORT dftu_series* dftu_series_is_in(const dftu_series* v,
                                            const dftu_series* values);
 
@@ -1421,7 +1463,9 @@ enum {
     DFTU_STR_PRED_SEARCH = 5
 };
 
-/** A String -> String map with no argument (dftu_expr_str_map). */
+/** A String -> String map with no argument (dftu_expr_str_map). The ASCII ones
+ * are duql's lower(), upper() and trim(), which change and trim only ASCII; the
+ * others are the Series functions of the same names. */
 typedef int32_t dftu_str_map_op;
 enum {
     DFTU_STR_MAP_LOWER = 0,
@@ -1431,7 +1475,11 @@ enum {
     DFTU_STR_MAP_RSTRIP = 4,
     DFTU_STR_MAP_CAPITALIZE = 5,
     DFTU_STR_MAP_TITLE = 6,
-    DFTU_STR_MAP_SWAPCASE = 7
+    DFTU_STR_MAP_SWAPCASE = 7,
+    DFTU_STR_MAP_CASEFOLD = 8,
+    DFTU_STR_MAP_ASCII_LOWER = 9,
+    DFTU_STR_MAP_ASCII_UPPER = 10,
+    DFTU_STR_MAP_ASCII_STRIP = 11
 };
 
 /** A string method with text, integer or second-column operands, evaluated
@@ -1601,6 +1649,8 @@ DFTU_EXPORT dftu_series* dftu_dataframe_mask(const dftu_duql* q,
  * dftu_dataframe: an opaque handle to a named set of columns (the frame-level
  * counterpart to dftu_series). Frame ops take and return dftu_dataframe*; each
  * returned handle is owned by the caller and freed with dftu_dataframe_free.
+ * Column names must be valid UTF-8: the engine names its own hidden columns
+ * with other bytes, and a frame op may drop a column with such a name.
  */
 #ifndef DFTU_TYPEDEF_DFTU_DATAFRAME
 #define DFTU_TYPEDEF_DFTU_DATAFRAME
@@ -1829,9 +1879,10 @@ enum {
     DFTU_GROUPWISE_CUMPROD = 18
 };
 /** `kind` (a dftu_groupwise_op) over the groups of the `n_keys` `keys`
- * columns. CUMSUM / CUMPROD (Int64 or UInt64 over an integer column, wrapping)
- * / CUMMAX / CUMMIN / DIFF / PCT_CHANGE / RANK take every numeric non-key
- * column, SHIFT every non-key column, each output under the column's own name;
+ * columns. CUMSUM / CUMPROD (Int64 or UInt64 over an integer column: a sum that
+ * does not fit is null, a product wraps) / CUMMAX / CUMMIN / DIFF / PCT_CHANGE
+ * / RANK take every numeric non-key column, SHIFT every non-key column, each
+ * output under the column's own name;
  * CUMCOUNT / NGROUP are one Int64 column of that name; HEAD / TAIL / NTH keep
  * the input columns of the selected rows; FFILL / BFILL fill each non-key
  * column's nulls within the group from the nearest present value before /
@@ -2113,9 +2164,11 @@ DFTU_EXPORT dftu_expr* dftu_expr_date_part(const dftu_expr* a, int32_t part,
 DFTU_EXPORT dftu_expr* dftu_expr_format_time(const dftu_expr* a,
                                              const char* fmt, int32_t fmt_len,
                                              int64_t ns_per_unit);
-/** Per-row byte length, or codepoint count when `chars` is nonzero. */
+/** Per-row byte length, or codepoint count when `chars` is nonzero; the bytes
+ * of a Binary column in both. */
 DFTU_EXPORT dftu_expr* dftu_expr_str_len(const dftu_expr* a, int32_t chars);
-/** Byte index of the first `needle` per row, or -1. */
+/** Character index of the first `needle` per row, or -1; the byte index in a
+ * Binary column. */
 DFTU_EXPORT dftu_expr* dftu_expr_str_find(const dftu_expr* a,
                                           const char* needle,
                                           int32_t needle_len);
@@ -2157,7 +2210,8 @@ DFTU_EXPORT dftu_expr* dftu_expr_lit_null(int32_t type);
 DFTU_EXPORT dftu_expr* dftu_expr_arith(int32_t op, const dftu_expr* a,
                                        const dftu_expr* b);
 DFTU_EXPORT dftu_expr* dftu_expr_neg(const dftu_expr* a);
-/** `a <cmp> b` (cmp is a dftu_cmp_op), exact across integers and doubles. */
+/** `a <cmp> b` (cmp is a dftu_cmp_op), exact across integers and doubles and
+ * across the units and zones of two times of one kind. */
 DFTU_EXPORT dftu_expr* dftu_expr_cmp_expr(int32_t cmp, const dftu_expr* a,
                                           const dftu_expr* b);
 DFTU_EXPORT dftu_expr* dftu_expr_coalesce(const dftu_expr* const* args,
@@ -2762,8 +2816,10 @@ DFTU_EXPORT dftu_dataframe* dftu_dataframe_gap_fill(
 
 /** As-of join of `left` to `right` on the time column `on` within the `by`
  * partition (n_by names); `tolerance` is in the units of `on`, and a
- * negative or NaN one means unbounded. NULL on a NULL handle, an unknown
- * column, a bad `direction` or a type mismatch. */
+ * negative or NaN one means unbounded. Times or keys of two number types
+ * compare as integers when both are, else as doubles, where an integer past
+ * 2^53 is the double nearest to it. NULL on a NULL handle, an unknown column, a
+ * bad `direction` or a type mismatch. */
 DFTU_EXPORT dftu_dataframe* dftu_dataframe_asof(
     const dftu_dataframe* left, const dftu_dataframe* right, const char* on,
     const char* const* by, int32_t n_by, dftu_asof_direction direction,

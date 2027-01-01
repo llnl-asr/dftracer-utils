@@ -37,6 +37,8 @@ class Pool;
 namespace dftracer::utils::trace::index::gzip {
 
 #if DFTRACER_UTILS_TEST_PROBES
+/// Runs after checking the archive path, before opening the archive.
+inline std::atomic<void (*)(dstd::PathView)> g_archive_checked_probe{nullptr};
 /// Times the finished records of a file went into its build while it was read.
 /// For tests.
 inline std::atomic<std::uint64_t> g_member_flushes{0};
@@ -178,9 +180,8 @@ class GzipIndexer : public CheckpointIndexer {
     static constexpr std::uint64_t DEFAULT_CHECKPOINT_SIZE =
         common::constants::indexer::DEFAULT_CHECKPOINT_SIZE;
 
-    /// Checks what the constructor requires: a non-empty existing `gz_path` and
-    /// a non-zero `ckpt_size`. The constructor ends the process on arguments
-    /// that fail it.
+    /// Checks for a non-empty existing path and a non-zero checkpoint size.
+    /// A later open can still fail if the file changes.
     static dstd::Result<void> check_arguments(dstd::PathView gz_path,
                                               std::uint64_t ckpt_size);
 

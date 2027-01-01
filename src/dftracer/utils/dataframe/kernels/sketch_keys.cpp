@@ -39,15 +39,22 @@ void BucketKeysImpl(const double* values, std::size_t n, double inv_log_gamma,
         const auto k = hwy::HWY_NAMESPACE::Ceil(hwy::HWY_NAMESPACE::Mul(
             hwy::HWY_NAMESPACE::Log(d, hwy::HWY_NAMESPACE::Abs(v)), inv));
         const auto kz = hwy::HWY_NAMESPACE::IfThenElse(
-            hwy::HWY_NAMESPACE::Eq(v, zero), zkey, k);
+            hwy::HWY_NAMESPACE::And(hwy::HWY_NAMESPACE::IsFinite(v),
+                                    hwy::HWY_NAMESPACE::Ne(v, zero)),
+            k, zkey);
         hwy::HWY_NAMESPACE::StoreU(hwy::HWY_NAMESPACE::DemoteTo(di32, kz), di32,
                                    out + i);
     }
     for (; i < n; ++i) {
         const double x = values[i];
-        out[i] = x == 0.0 ? SKETCH_ZERO_KEY
-                          : static_cast<std::int32_t>(std::ceil(
-                                std::log(std::abs(x)) * inv_log_gamma));
+        if (x == 0.0 || !std::isfinite(x)) {
+            out[i] = SKETCH_ZERO_KEY;
+            continue;
+        }
+        const double key = std::ceil(std::log(std::abs(x)) * inv_log_gamma);
+        out[i] = key >= INT32_MAX  ? INT32_MAX
+                 : key > INT32_MIN ? static_cast<std::int32_t>(key)
+                                   : SKETCH_ZERO_KEY;
     }
 }
 

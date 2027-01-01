@@ -15,10 +15,14 @@
 #define HWY_TARGET_INCLUDE "dftracer/utils/dataframe/kernels/string_simd.cpp"
 #include <hwy/foreach_target.h>  // must precede highway.h
 #include <hwy/highway.h>
+// After highway.h: defines per-target helpers.
+#include <dftracer/utils/dstd/mask_bits-inl.h>
 
 HWY_BEFORE_NAMESPACE();
 namespace dftracer::utils::dataframe {
 namespace HWY_NAMESPACE {
+
+using dstd::HWY_NAMESPACE::mask_bits;
 
 using hn_u8 = std::uint8_t;
 
@@ -86,6 +90,31 @@ HWY_INLINE auto aux_mask(D d, V v) {
         return is_alpha(d, v);  // Title (the other kinds never ask)
 }
 
+// The bytes of strsimd::is_aside.
+template <int K, class D, class V>
+HWY_INLINE auto aside_mask(D d, V v) {
+    const auto high = hwy::HWY_NAMESPACE::Ge(
+        v, hwy::HWY_NAMESPACE::Set(d, hn_u8{strsimd::FIRST_NON_ASCII}));
+    if constexpr (K == static_cast<int>(strsimd::BitKind::Space))
+        return hwy::HWY_NAMESPACE::Or(high, in_range(d, v, 0x1C, 0x1F));
+    else
+        return high;
+}
+
+// A byte that breaks the class or that the ASCII rules cannot judge. The
+// first four kinds already count every byte outside ASCII as bad.
+template <int K, class D, class V>
+HWY_INLINE auto stop_mask(D d, V v, V pv, V veq) {
+    using strsimd::BitKind;
+    if constexpr (K == static_cast<int>(BitKind::Lower) ||
+                  K == static_cast<int>(BitKind::Upper) ||
+                  K == static_cast<int>(BitKind::Title))
+        return hwy::HWY_NAMESPACE::Or(bad_mask<K>(d, v, pv, veq),
+                                      aside_mask<K>(d, v));
+    else
+        return bad_mask<K>(d, v, pv, veq);
+}
+
 // `v` with the case flipped where a letter starts a word (`pv` holds the byte
 // before each lane).
 template <class D, class V>
@@ -107,22 +136,12 @@ HWY_INLINE void block_words(const hn_u8* cur, const hn_u8* prev, hn_u8 eq,
     const Tag d;
     const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);
     const auto veq = hwy::HWY_NAMESPACE::Set(d, eq);
-    const std::uint64_t lane_mask =
-        lanes >= 64 ? ~std::uint64_t{0} : ((std::uint64_t{1} << lanes) - 1);
     std::uint64_t b = 0, a = 0;
     for (std::size_t c = 0; c < 64; c += lanes) {
         const auto v = hwy::HWY_NAMESPACE::LoadU(d, cur + c);
         const auto pv = has_prev ? hwy::HWY_NAMESPACE::LoadU(d, prev + c) : v;
-        std::uint64_t cb = 0;
-        hwy::HWY_NAMESPACE::StoreMaskBits(d, bad_mask<K>(d, v, pv, veq),
-                                          reinterpret_cast<std::uint8_t*>(&cb));
-        b |= (cb & lane_mask) << c;
-        if constexpr (has_aux) {
-            std::uint64_t ca = 0;
-            hwy::HWY_NAMESPACE::StoreMaskBits(
-                d, aux_mask<K>(d, v), reinterpret_cast<std::uint8_t*>(&ca));
-            a |= (ca & lane_mask) << c;
-        }
+        b |= mask_bits(d, stop_mask<K>(d, v, pv, veq)) << c;
+        if constexpr (has_aux) a |= mask_bits(d, aux_mask<K>(d, v)) << c;
     }
     *bad = b;
     *aux = a;
@@ -159,6 +178,13 @@ void bits_blocks(const hn_u8* p, std::size_t n, std::size_t w0, std::size_t w1,
         bad[w] = b;
         if (aux) aux[w] = a;
     }
+}
+
+template <class D, class V>
+HWY_INLINE bool all_ascii(D d, V v) {
+    return hwy::HWY_NAMESPACE::AllTrue(
+        d, hwy::HWY_NAMESPACE::Lt(
+               v, hwy::HWY_NAMESPACE::Set(d, hn_u8{strsimd::FIRST_NON_ASCII})));
 }
 
 // Calls `f(std::integral_constant<int, K>{})` for the BitKind `kind`.
@@ -202,13 +228,16 @@ void ClassBits(int kind, const hn_u8* p, std::size_t n, std::size_t w0,
 }
 
 // Case maps: a letter's case is bit 5, so each flips it with an xor under a
-// mask. Title also reads the previous byte (an unaligned load one back).
+// mask. Title also reads the previous byte (an unaligned load one back). True
+// when every byte is ASCII.
 template <int K>
-void case_blocks(const hn_u8* in, hn_u8* out, std::size_t n) {
+bool case_blocks(const hn_u8* in, hn_u8* out, std::size_t n) {
     using strsimd::CaseKind;
     const Tag d;
     const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);
     const auto flip = hwy::HWY_NAMESPACE::Set(d, hn_u8{0x20});
+    auto seen = hwy::HWY_NAMESPACE::Zero(d);
+    hn_u8 seen_tail = 0;
     std::size_t i = 0;
     if constexpr (K == static_cast<int>(CaseKind::Title)) {
         if (n >= lanes) {
@@ -217,16 +246,19 @@ void case_blocks(const hn_u8* in, hn_u8* out, std::size_t n) {
             std::memcpy(tmp + 1, in, lanes - 1);
             const auto v = hwy::HWY_NAMESPACE::LoadU(d, in);
             const auto pv = hwy::HWY_NAMESPACE::LoadU(d, tmp);
+            seen = v;
             hwy::HWY_NAMESPACE::StoreU(title_case(d, v, pv, flip), d, out);
             i = lanes;
         }
         for (; i + lanes <= n; i += lanes) {
             const auto v = hwy::HWY_NAMESPACE::LoadU(d, in + i);
             const auto pv = hwy::HWY_NAMESPACE::LoadU(d, in + i - 1);
+            seen = hwy::HWY_NAMESPACE::Or(seen, v);
             hwy::HWY_NAMESPACE::StoreU(title_case(d, v, pv, flip), d, out + i);
         }
         for (; i < n; ++i) {
             const hn_u8 c = in[i];
+            seen_tail |= c;
             const hn_u8 p = i != 0 ? in[i - 1] : hn_u8{0};
             const bool prev_cased = dstd::is_ascii_alpha(static_cast<char>(p));
             const bool upper = dstd::is_ascii_upper(static_cast<char>(c));
@@ -241,6 +273,7 @@ void case_blocks(const hn_u8* in, hn_u8* out, std::size_t n) {
             const auto m = K == static_cast<int>(CaseKind::Swapcase)
                                ? is_alpha(d, v)
                                : in_range(d, v, 'A', 'Z');
+            seen = hwy::HWY_NAMESPACE::Or(seen, v);
             hwy::HWY_NAMESPACE::StoreU(
                 hwy::HWY_NAMESPACE::IfThenElse(
                     m, hwy::HWY_NAMESPACE::Xor(v, flip), v),
@@ -248,27 +281,27 @@ void case_blocks(const hn_u8* in, hn_u8* out, std::size_t n) {
         }
         for (; i < n; ++i) {
             const hn_u8 c = in[i];
+            seen_tail |= c;
             const bool hit = K == static_cast<int>(CaseKind::Swapcase)
                                  ? dstd::is_ascii_alpha(static_cast<char>(c))
                                  : dstd::is_ascii_upper(static_cast<char>(c));
             out[i] = hit ? static_cast<hn_u8>(c ^ 0x20) : c;
         }
     }
+    return seen_tail < strsimd::FIRST_NON_ASCII && all_ascii(d, seen);
 }
 
-void CaseMap(int kind, const hn_u8* in, hn_u8* out, std::size_t n) {
+bool CaseMap(int kind, const hn_u8* in, hn_u8* out, std::size_t n) {
     using strsimd::CaseKind;
     switch (static_cast<CaseKind>(kind)) {
         case CaseKind::Swapcase:
-            case_blocks<0>(in, out, n);
-            break;
+            return case_blocks<0>(in, out, n);
         case CaseKind::Title:
-            case_blocks<1>(in, out, n);
-            break;
+            return case_blocks<1>(in, out, n);
         case CaseKind::Lower:
-            case_blocks<2>(in, out, n);
-            break;
+            return case_blocks<2>(in, out, n);
     }
+    return true;
 }
 
 // ---- Row-wise predicates for long strings --------------------------------
@@ -314,10 +347,11 @@ HWY_INLINE bool sb_aux(hn_u8 c) {
 
 // Rows [r0, r1) of a flat string column whose bytes start at data + lo: sets
 // bit i of `res` when row i is non-empty, has no bad byte and (for the cased
-// kinds) holds at least one cased byte.
+// kinds) holds at least one cased byte, and bit i of `aside` when a byte of
+// strsimd::is_aside is in the vector that stopped the scan.
 template <int K, class Off>
 void rows_range(const hn_u8* data, const Off* off, std::int64_t lo,
-                std::int64_t r0, std::int64_t r1, hn_u8* res) {
+                std::int64_t r0, std::int64_t r1, hn_u8* res, hn_u8* aside) {
     using strsimd::BitKind;
     constexpr bool is_title = K == static_cast<int>(BitKind::Title);
     constexpr bool has_aux = K == static_cast<int>(BitKind::Lower) ||
@@ -330,6 +364,9 @@ void rows_range(const hn_u8* data, const Off* off, std::int64_t lo,
         const std::size_t s = static_cast<std::size_t>(off[i] - lo);
         const std::size_t t = static_cast<std::size_t>(off[i + 1] - lo);
         if (s >= t) continue;  // an empty string is in no class
+        const auto set_aside = [&] {
+            aside[i >> 3] |= static_cast<hn_u8>(1u << (i & 7));
+        };
         bool good = true;
         bool cased = false;
         std::size_t pos = s;
@@ -337,6 +374,10 @@ void rows_range(const hn_u8* data, const Off* off, std::int64_t lo,
             // The first byte has no previous byte: it breaks the rule when
             // lower.
             if (dstd::is_ascii_lower(static_cast<char>(p[s]))) continue;
+            if (p[s] >= strsimd::FIRST_NON_ASCII) {
+                set_aside();
+                continue;
+            }
             cased = dstd::is_ascii_alpha(static_cast<char>(p[s]));
             pos = s + 1;
         }
@@ -345,8 +386,10 @@ void rows_range(const hn_u8* data, const Off* off, std::int64_t lo,
             const auto v = hwy::HWY_NAMESPACE::LoadU(d, p + at);
             const auto pv =
                 is_title ? hwy::HWY_NAMESPACE::LoadU(d, p + at - 1) : v;
-            if (!hwy::HWY_NAMESPACE::AllFalse(d, bad_mask<K>(d, v, pv, veq))) {
+            if (!hwy::HWY_NAMESPACE::AllFalse(d, stop_mask<K>(d, v, pv, veq))) {
                 good = false;
+                if (!hwy::HWY_NAMESPACE::AllFalse(d, aside_mask<K>(d, v)))
+                    set_aside();
                 return;
             }
             if constexpr (has_aux)
@@ -372,12 +415,12 @@ void rows_range(const hn_u8* data, const Off* off, std::int64_t lo,
                            : v;
             };
             const auto m = hwy::HWY_NAMESPACE::Or(
-                hwy::HWY_NAMESPACE::Or(bad_mask<K>(d, v0, pv(0, v0), veq),
-                                       bad_mask<K>(d, v1, pv(1, v1), veq)),
-                hwy::HWY_NAMESPACE::Or(bad_mask<K>(d, v2, pv(2, v2), veq),
-                                       bad_mask<K>(d, v3, pv(3, v3), veq)));
+                hwy::HWY_NAMESPACE::Or(stop_mask<K>(d, v0, pv(0, v0), veq),
+                                       stop_mask<K>(d, v1, pv(1, v1), veq)),
+                hwy::HWY_NAMESPACE::Or(stop_mask<K>(d, v2, pv(2, v2), veq),
+                                       stop_mask<K>(d, v3, pv(3, v3), veq)));
             if (!hwy::HWY_NAMESPACE::AllFalse(d, m)) {
-                good = false;
+                for (std::size_t k = 0; good && k < 4; ++k) one(j + k * lanes);
                 break;
             }
             if constexpr (has_aux)
@@ -402,6 +445,11 @@ void rows_range(const hn_u8* data, const Off* off, std::int64_t lo,
                 for (; j < t; ++j) {
                     const hn_u8 prev =
                         (is_title && j > s) ? p[j - 1] : hn_u8{0};
+                    if (strsimd::is_aside(static_cast<BitKind>(K), p[j])) {
+                        good = false;
+                        set_aside();
+                        break;
+                    }
                     if (sb_bad<K>(p[j], prev)) {
                         good = false;
                         break;
@@ -419,23 +467,23 @@ void rows_range(const hn_u8* data, const Off* off, std::int64_t lo,
 template <class Off>
 void class_rows_dispatch(int kind, const hn_u8* data, const Off* off,
                          std::int64_t lo, std::int64_t r0, std::int64_t r1,
-                         hn_u8* res) {
+                         hn_u8* res, hn_u8* aside) {
     if (static_cast<strsimd::BitKind>(kind) == strsimd::BitKind::Eq)
         return;  // not a row predicate
     with_bit_kind(kind, [&](auto k) {
-        rows_range<decltype(k)::value>(data, off, lo, r0, r1, res);
+        rows_range<decltype(k)::value>(data, off, lo, r0, r1, res, aside);
     });
 }
 
 void ClassRows32(int kind, const hn_u8* data, const std::int32_t* off,
-                 std::int64_t lo, std::int64_t r0, std::int64_t r1,
-                 hn_u8* res) {
-    class_rows_dispatch(kind, data, off, lo, r0, r1, res);
+                 std::int64_t lo, std::int64_t r0, std::int64_t r1, hn_u8* res,
+                 hn_u8* aside) {
+    class_rows_dispatch(kind, data, off, lo, r0, r1, res, aside);
 }
 void ClassRows64(int kind, const hn_u8* data, const std::int64_t* off,
-                 std::int64_t lo, std::int64_t r0, std::int64_t r1,
-                 hn_u8* res) {
-    class_rows_dispatch(kind, data, off, lo, r0, r1, res);
+                 std::int64_t lo, std::int64_t r0, std::int64_t r1, hn_u8* res,
+                 hn_u8* aside) {
+    class_rows_dispatch(kind, data, off, lo, r0, r1, res, aside);
 }
 
 void LenBytes32(const std::int32_t* off, std::int64_t* out, std::size_t n) {
@@ -492,16 +540,19 @@ void CharCounts32(const hn_u8* data, const std::int32_t* off, std::int64_t n,
     }
 }
 
-void AsciiFold(const hn_u8* in, hn_u8* out, std::size_t n, hn_u8 lo, hn_u8 hi,
+bool AsciiFold(const hn_u8* in, hn_u8* out, std::size_t n, hn_u8 lo, hn_u8 hi,
                int add) {
     const hwy::HWY_NAMESPACE::ScalableTag<hn_u8> d;
     const auto vlo = hwy::HWY_NAMESPACE::Set(d, lo);
     const auto vhi = hwy::HWY_NAMESPACE::Set(d, hi);
     const auto vadd = hwy::HWY_NAMESPACE::Set(d, static_cast<hn_u8>(add));
     const std::size_t lanes = hwy::HWY_NAMESPACE::Lanes(d);
+    auto seen = hwy::HWY_NAMESPACE::Zero(d);
+    hn_u8 seen_tail = 0;
     std::size_t i = 0;
     for (; i + lanes <= n; i += lanes) {
         const auto v = hwy::HWY_NAMESPACE::LoadU(d, in + i);
+        seen = hwy::HWY_NAMESPACE::Or(seen, v);
         const auto m = hwy::HWY_NAMESPACE::And(hwy::HWY_NAMESPACE::Ge(v, vlo),
                                                hwy::HWY_NAMESPACE::Le(v, vhi));
         hwy::HWY_NAMESPACE::StoreU(hwy::HWY_NAMESPACE::IfThenElse(
@@ -510,8 +561,10 @@ void AsciiFold(const hn_u8* in, hn_u8* out, std::size_t n, hn_u8 lo, hn_u8 hi,
     }
     for (; i < n; ++i) {
         const hn_u8 c = in[i];
+        seen_tail |= c;
         out[i] = (c >= lo && c <= hi) ? static_cast<hn_u8>(c + add) : c;
     }
+    return seen_tail < strsimd::FIRST_NON_ASCII && all_ascii(d, seen);
 }
 
 const char* TargetNameFn() { return hwy::TargetName(HWY_TARGET); }
@@ -584,6 +637,7 @@ void class_bits_scalar(BitKind kind, const std::uint8_t* p, std::size_t n,
                     is_bad = x == eq;
                     break;
             }
+            if (kind != BitKind::Eq) is_bad |= is_aside(kind, x);
             b |= std::uint64_t{is_bad} << c;
             a |= std::uint64_t{is_aux} << c;
         }
@@ -592,10 +646,12 @@ void class_bits_scalar(BitKind kind, const std::uint8_t* p, std::size_t n,
     }
 }
 
-void case_map_scalar(CaseKind kind, const std::uint8_t* in, std::uint8_t* out,
+bool case_map_scalar(CaseKind kind, const std::uint8_t* in, std::uint8_t* out,
                      std::size_t n) {
+    std::uint8_t seen = 0;
     for (std::size_t i = 0; i < n; ++i) {
         const std::uint8_t c = in[i];
+        seen |= c;
         bool flip = false;
         switch (kind) {
             case CaseKind::Swapcase:
@@ -617,6 +673,7 @@ void case_map_scalar(CaseKind kind, const std::uint8_t* in, std::uint8_t* out,
         }
         out[i] = flip ? static_cast<std::uint8_t>(c ^ 0x20) : c;
     }
+    return seen < FIRST_NON_ASCII;
 }
 
 std::atomic<int> g_force_scalar{-1};
@@ -646,12 +703,10 @@ void class_bits(BitKind kind, const std::uint8_t* p, std::size_t n,
     (static_cast<int>(kind), p, n, w0, w1, eq, bad, aux);
 }
 
-void case_map(CaseKind kind, const std::uint8_t* in, std::uint8_t* out,
+bool case_map(CaseKind kind, const std::uint8_t* in, std::uint8_t* out,
               std::size_t n) {
-    if (scalar_forced())
-        case_map_scalar(kind, in, out, n);
-    else
-        HWY_DYNAMIC_DISPATCH(CaseMap)(static_cast<int>(kind), in, out, n);
+    if (scalar_forced()) return case_map_scalar(kind, in, out, n);
+    return HWY_DYNAMIC_DISPATCH(CaseMap)(static_cast<int>(kind), in, out, n);
 }
 
 namespace {
@@ -663,15 +718,16 @@ std::atomic<int> g_pred_strategy{-1};
 template <class Off>
 void class_rows_scalar(BitKind kind, const std::uint8_t* data, const Off* off,
                        std::int64_t lo, std::int64_t r0, std::int64_t r1,
-                       std::uint8_t* res) {
+                       std::uint8_t* res, std::uint8_t* aside) {
     const std::uint8_t* p = data + lo;
     for (std::int64_t i = r0; i < r1; ++i) {
         const std::size_t s = static_cast<std::size_t>(off[i] - lo);
         const std::size_t t = static_cast<std::size_t>(off[i + 1] - lo);
         if (s >= t) continue;
-        bool bad_any = false, aux_any = false;
+        bool bad_any = false, aux_any = false, aside_any = false;
         for (std::size_t j = s; j < t; ++j) {
             const std::uint8_t x = p[j];
+            aside_any |= is_aside(kind, x);
             switch (kind) {
                 case BitKind::Alnum:
                     bad_any |= !(dstd::is_ascii_alpha(static_cast<char>(x)) ||
@@ -711,7 +767,9 @@ void class_rows_scalar(BitKind kind, const std::uint8_t* data, const Off* off,
         }
         const bool has_aux = kind == BitKind::Lower || kind == BitKind::Upper ||
                              kind == BitKind::Title;
-        if (!bad_any && (!has_aux || aux_any))
+        if (aside_any)
+            aside[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
+        else if (!bad_any && (!has_aux || aux_any))
             res[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
     }
 }
@@ -732,24 +790,29 @@ void set_pred_strategy(PredStrategy s) {
     g_pred_strategy.store(static_cast<int>(s), std::memory_order_relaxed);
 }
 
+template <class Kernel, class Off>
+static void class_rows_with(Kernel kernel, BitKind kind,
+                            const std::uint8_t* data, const Off* off,
+                            std::int64_t lo, std::int64_t r0, std::int64_t r1,
+                            std::uint8_t* res, std::uint8_t* aside) {
+    if (scalar_forced())
+        class_rows_scalar(kind, data, off, lo, r0, r1, res, aside);
+    else
+        kernel(static_cast<int>(kind), data, off, lo, r0, r1, res, aside);
+}
+
 void class_rows(BitKind kind, const std::uint8_t* data, const std::int32_t* off,
                 std::int64_t lo, std::int64_t r0, std::int64_t r1,
-                std::uint8_t* res) {
-    if (scalar_forced())
-        class_rows_scalar(kind, data, off, lo, r0, r1, res);
-    else
-        HWY_DYNAMIC_DISPATCH(ClassRows32)
-    (static_cast<int>(kind), data, off, lo, r0, r1, res);
+                std::uint8_t* res, std::uint8_t* aside) {
+    class_rows_with(HWY_DYNAMIC_DISPATCH(ClassRows32), kind, data, off, lo, r0,
+                    r1, res, aside);
 }
 
 void class_rows(BitKind kind, const std::uint8_t* data, const std::int64_t* off,
                 std::int64_t lo, std::int64_t r0, std::int64_t r1,
-                std::uint8_t* res) {
-    if (scalar_forced())
-        class_rows_scalar(kind, data, off, lo, r0, r1, res);
-    else
-        HWY_DYNAMIC_DISPATCH(ClassRows64)
-    (static_cast<int>(kind), data, off, lo, r0, r1, res);
+                std::uint8_t* res, std::uint8_t* aside) {
+    class_rows_with(HWY_DYNAMIC_DISPATCH(ClassRows64), kind, data, off, lo, r0,
+                    r1, res, aside);
 }
 
 const char* target_name() { return HWY_DYNAMIC_DISPATCH(TargetNameFn)(); }
@@ -765,9 +828,9 @@ void char_counts(const std::uint8_t* data, const std::int32_t* off,
     HWY_DYNAMIC_DISPATCH(CharCounts32)(data, off, n, out);
 }
 
-void ascii_fold(const std::uint8_t* in, std::uint8_t* out, std::size_t n,
+bool ascii_fold(const std::uint8_t* in, std::uint8_t* out, std::size_t n,
                 std::uint8_t lo, std::uint8_t hi, int add) {
-    HWY_DYNAMIC_DISPATCH(AsciiFold)(in, out, n, lo, hi, add);
+    return HWY_DYNAMIC_DISPATCH(AsciiFold)(in, out, n, lo, hi, add);
 }
 
 }  // namespace strsimd

@@ -78,7 +78,7 @@ bool fill_args(
                 used_text = true;
                 break;
             case DFTU_TOK_CHAR:
-                if (!text || used_text || text->empty()) return false;
+                if (!text || used_text || text->size() != 1) return false;
                 v.ch = text->front();
                 used_text = true;
                 break;

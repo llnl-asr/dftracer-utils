@@ -94,8 +94,8 @@ Pass the quantiles you want; each becomes a result column:
 
 The map materializes to a ``count`` column plus one f64 column per quantile,
 named ``p50``, ``p90``, ``p99`` (a non-integer like ``0.999`` becomes
-``p99_9``). The estimates are approximate. DDSketch holds ~1% relative error, which is
-what makes them mergeable and O(1) in memory.
+``p99_9``). The sketch uses bounded memory. Its estimates have at most 1%
+relative error in the :doc:`range of the sketch <../analysis/statistics>`.
 
 What the compiler does for you
 ------------------------------
@@ -104,6 +104,12 @@ What the compiler does for you
   (plain annotated fields or ``jit.map`` attributes).
   It has one ``@jit.each_event`` method (what to do per event) or one ``@jit.each_batch`` method (what to do per
   batch of columns).
+  In a plugin batch, an integer column's ``sum()`` must fit its signed or
+  unsigned 64-bit result, and an ``int`` field or port takes a ``sum()``,
+  ``min()`` or ``max()`` only up to the largest signed 64-bit integer.
+  Otherwise the plugin stops with ``sum() overflow in batch`` before it updates
+  a field or sends the value.
+  A total over batches or events that leaves the signed 64-bit range is null.
   Optional ``@jit.finalize`` and ``@jit.task`` methods run
   after the scan.
 

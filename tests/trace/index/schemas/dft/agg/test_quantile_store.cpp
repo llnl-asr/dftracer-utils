@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/quantile_reference.h>
 #include <dftracer/utils/dataframe/sketch.h>
+#include <dftracer/utils/dstd/base64.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/detail/heap.h>
@@ -13,6 +14,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <random>
 
 using namespace dftracer::utils;
@@ -24,7 +26,7 @@ constexpr double ACCURACY = 0.01;
 // A sketch quantile is within 0.0101 of any value in its bucket at accuracy
 // 0.01. The SIMD key kernel may put a value on the neighbouring bucket at an
 // edge, one gamma (0.0202) from a scalar sketch, so that bound is 0.021.
-// The data spans about 1030 of the 2048 bins, so nothing collapses.
+// The data spans about 1030 of the 2304 bins, so nothing collapses.
 constexpr double TRUE_BOUND = 0.011;
 constexpr double DIRECT_BOUND = 0.021;
 constexpr double QS[] = {0.0, 0.01, 0.25, 0.5, 0.9, 0.99, 1.0};
@@ -167,6 +169,18 @@ TEST_CASE("every merge shape matches a sketch of all values") {
     }
 }
 
+TEST_CASE("0.1.2 reserved bins in an all-zero trace sketch") {
+    const auto bytes = dstd::base64_decode(
+        "AXsUrkfheoQ/NAAAAP1KgVq/UvA/"
+        "AAAAAAAAAAAAAAAAAAAAAEEAAAAAAAAAQQAAAAAAAAABAAAAAQAAAAAAAAA=");
+    REQUIRE(bytes);
+    auto s = trace::index::schemas::dft::agg::QuantileStore::deserialize(
+        reinterpret_cast<const std::uint8_t*>(bytes->data()), bytes->size());
+    REQUIRE(s);
+    CHECK(s->count() == 65);
+    CHECK(s->quantile(0.5) == 0);
+}
+
 TEST_CASE("serialize round trip") {
     for (std::size_t n : {0, 1, 64, 65, 3000}) {
         auto v = lognormal(n, 21);
@@ -224,6 +238,34 @@ TEST_CASE("add_many matches adding one value at a time") {
     small.add_many(dstd_span(v, 0).first(20));
     CHECK(small.is_exact());
     CHECK(small.count() == 20);
+}
+
+TEST_CASE("signed trace quantiles reach the aggregate sketch") {
+    dstd::Vector<double> values(100, -3);
+    values.push_back(-1e12);
+    values.push_back(1000);
+    trace::index::schemas::dft::agg::QuantileStore store;
+    store.add_many(values);
+    check_sketch_like(store, values);
+    dataframe::DDSketch out;
+    store.add_to(out);
+    CHECK(out.count() == values.size());
+    CHECK(out.min() == -1e12);
+    CHECK(out.max() == 1000);
+    CHECK(rel(out.quantile(0.5), -3) <= ACCURACY);
+}
+
+TEST_CASE("rebinning the largest finite magnitudes keeps them finite") {
+    for (double sign : {-1., 1.}) {
+        trace::index::schemas::dft::agg::QuantileStore store(0.02);
+        for (int i = 0; i < 100; ++i)
+            store.add(sign * std::numeric_limits<double>::max());
+        dataframe::DDSketch out;
+        store.add_to(out);
+        CHECK(std::isfinite(out.min()));
+        CHECK(std::isfinite(out.max()));
+        CHECK(out.min() * sign > 1e308);
+    }
 }
 
 TEST_CASE("conversion sizes the sketch once") {

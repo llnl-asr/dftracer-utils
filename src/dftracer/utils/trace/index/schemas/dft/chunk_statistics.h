@@ -163,9 +163,10 @@ struct ChunkStatistics {
     double duration_variance() const;
     /// Heap bytes the statistics hold: each map's entries and buckets by
     /// capacity, the keys and texts past the inline size, and the timestamp
-    /// bins. Sums the texts of only the keys added since the last call, so
+    /// bins. For encoding, allow for compact sketches written as dense bins.
+    /// Sums the texts of only the keys added since the last call, so
     /// do not call it on one object from two threads at once.
-    std::uint64_t heap_bytes() const noexcept;
+    std::uint64_t heap_bytes(bool for_encode = false) const noexcept;
 
     /// Text bytes of the keys heap_bytes() summed, per map. An emplace only
     /// adds entries, which the next call sums; a map that changed otherwise

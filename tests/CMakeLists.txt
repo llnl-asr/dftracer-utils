@@ -44,6 +44,10 @@ target_link_libraries(
   testing_utilities
   PUBLIC dftracer_utils
   PRIVATE doctest::doctest)
+if(DFTRACER_UTILS_ENABLE_UBSAN)
+  target_compile_definitions(testing_utilities
+                             PUBLIC DFTRACER_UTILS_TEST_UBSAN=1)
+endif()
 # The tests write their .gz input with the system zlib. A test that includes a
 # private gzip header of ours also gets zlib-ng, whose zng_ names do not clash.
 target_link_libraries(testing_utilities PUBLIC ZLIB::ZLIB dftracer::zlib)

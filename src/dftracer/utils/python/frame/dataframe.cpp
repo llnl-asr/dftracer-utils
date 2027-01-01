@@ -180,6 +180,8 @@ struct DataFrameObject {
     // each call rebuilds a DataFrame view of this object.
     dftracer::utils::dstd::SharedPtr<dftracer::utils::dataframe::LabelCache>
         label_cache;
+    // RowIndex::is_implicit.
+    bool index_is_implicit;
     // The name lookup of `names`, reset where `names` is assigned.
     NameLookup name_lookup;
 };
@@ -227,6 +229,7 @@ PyObject* make_dataframe(DataFrame&& b) {
     new (&self->label_cache) dftracer::utils::dstd::SharedPtr<
         dftracer::utils::dataframe::LabelCache>();
     new (&self->name_lookup) NameLookup();
+    self->index_is_implicit = b.row_index && b.row_index->is_implicit;
     if (b.row_index) {
         self->index_names = std::move(b.row_index->names);
         self->label_cache = std::move(b.row_index->cache);
@@ -270,6 +273,7 @@ DataFrame to_dataframe(const DataFrameObject* self) {
         b.row_index = dftracer::utils::dstd::make_unique<dataframe::RowIndex>();
         b.row_index->names = self->index_names;
         b.row_index->cache = self->label_cache;
+        b.row_index->is_implicit = self->index_is_implicit;
     }
     return b;
 }
@@ -436,6 +440,7 @@ PyObject* DataFrame_replace(PyObject* self, PyObject* other) {
         b->name_lookup.reset();
         b->index_names = o->index_names;
         b->label_cache = o->label_cache;
+        b->index_is_implicit = o->index_is_implicit;
         b->st = std::move(st);
         Py_RETURN_NONE;
     });
@@ -454,6 +459,13 @@ PyObject* DataFrame_index_names(PyObject* self, PyObject*) {
     DataFrameObject* b = as_native<DataFrameObject>(self);
     if (!b) return nullptr;
     return str_list_from(b->index_names);
+}
+
+// _index_is_implicit() -> bool: RowIndex::is_implicit.
+PyObject* DataFrame_index_is_implicit(PyObject* self, PyObject*) {
+    DataFrameObject* b = as_native<DataFrameObject>(self);
+    if (!b) return nullptr;
+    return PyBool_FromLong(b->index_is_implicit);
 }
 
 // with_index(names) -> DataFrame: this frame's columns under the row index
@@ -1854,6 +1866,9 @@ PyMethodDef DataFrame_methods[] = {
     {"index_names", DataFrame_index_names, METH_NOARGS,
      "index_names() -> list[str]\n\nThe row index columns, in order; [] "
      "when the frame has no index."},
+    {"_index_is_implicit", DataFrame_index_is_implicit, METH_NOARGS,
+     "_index_is_implicit() -> bool\n\nWhether an op such as pivot made the row "
+     "index from rows that had only their positions as labels."},
     {"with_index", DataFrame_with_index, METH_O,
      "with_index(names) -> DataFrame\n\nThe same columns under the row index "
      "`names` ([] drops the index)."},

@@ -261,7 +261,8 @@ double count_of(const View& v, std::uint64_t& scanned) {
 
 // The key of a rollup that counts "size > 100" of `t`, without the words that
 // an old key lacks.
-dstd::String over_100_key(const SizedTrace& t, bool has_reads, bool has_rows) {
+dstd::String over_100_key(const SizedTrace& t, bool has_reads, bool has_rows,
+                          bool has_text) {
     dstd::String key;
     const auto add = [&](dstd::StringView s) {
         key.append(s);
@@ -272,13 +273,14 @@ dstd::String over_100_key(const SizedTrace& t, bool has_reads, bool has_rows) {
     add("3");
     if (has_reads) add("reads=root");
     add("integers=exact");
+    if (has_text) add("text=unicode");
     add(dstd::to_string(
         dftu_utils_test::ok(
             dftracer::utils::trace::index::get_schema("dftracer"))
             ->params_hash()));
     add(t.gz.str());
     add(dstd::to_string(st.size));
-    add(dstd::to_string(static_cast<long long>(st.mtime)));
+    add(dstd::to_string(static_cast<long long>(st.mtime_ns)));
     add("size > 100");
     add(dstd::to_string(static_cast<int>(Phase::Any)));
     if (has_rows) add("rows=data");
@@ -1040,6 +1042,25 @@ source: |
         check_export(wide, t.over(100, false), true);
     }
 
+    TEST_CASE("MV - a view of the old text rules serves only every row") {
+        const SizedTrace t(IndexMode::Full);
+        const View wide = t.view().duql("size > 100");
+        dftu_utils_test::ok(wide.materialize().get());
+        REQUIRE(t.view_dirs().size() == 1);
+        drop_manifest_key(t.view_dirs().front(), "text_rules");
+        check_export(t.view().duql("size > 120"), t.over(120, false), false);
+
+        const SizedTrace all(IndexMode::Full);
+        dftu_utils_test::ok(all.view().materialize().get());
+        REQUIRE(all.view_dirs().size() == 1);
+        drop_manifest_key(all.view_dirs().front(), "text_rules");
+        StringSink out;
+        const View narrow = all.view().duql("size > 120");
+        const auto st = dftu_utils_test::ok(narrow.sink_json(out).get());
+        CHECK(sorted_lines(out) == all.over(120, false));
+        CHECK(st.served_from_mv);
+    }
+
     TEST_CASE("MV - a view of another manifest version serves nothing") {
         const SizedTrace t(IndexMode::Full);
         const View wide = t.view().duql("size > 100");
@@ -1306,6 +1327,29 @@ source: |
             ::unsetenv("DFTRACER_UTILS_CACHE_MAX_BYTES");
             CHECK_FALSE(dstd::fs::exists(archive).value());
             check_export(wide, t.over(100, false), true);
+        }
+        SUBCASE("with a part that is a link to a file outside the views") {
+            TestEnvironment beside(1);
+            const dstd::Path linked = t.views / "linked";
+            save(linked);
+            const dstd::Path part =
+                dftracer::utils::trace::index::view_parts_dir(linked) /
+                "part.pfw.gz";
+            const dstd::Path outside = beside.dir() / "part.pfw.gz";
+            const auto bytes = dftu_utils_test::ok(dstd::fs::file_size(part));
+            dftu_utils_test::ok(dstd::fs::rename(part, outside));
+            REQUIRE(dstd::fs::create_symlink(outside, part).has_value());
+            dftu_utils_test::ok(
+                indexed_files_helpers::register_parts(wide, linked));
+            const auto manifest =
+                dftu_utils_test::ok(dstd::fs::file_size(linked / "manifest"));
+            // Room for one part and the manifest that the view had before.
+            ::setenv("DFTRACER_UTILS_CACHE_MAX_BYTES",
+                     dstd::to_string(manifest + bytes + bytes / 2).c_str(), 1);
+            save(t.views / "newer");
+            ::unsetenv("DFTRACER_UTILS_CACHE_MAX_BYTES");
+            CHECK_FALSE(dstd::fs::exists(linked).value());
+            CHECK(dstd::fs::exists(t.views / "newer").value());
         }
         SUBCASE("with two links to a folder outside the views") {
             TestEnvironment beside(1);
@@ -1704,10 +1748,10 @@ source: |
         }
     }
 
-    TEST_CASE("rollup - one saved under the old key of both is not used") {
-        // An old key lacks the word on the rows, or the one on bare names.
-        for (const bool has_rows : {false, true}) {
-            CAPTURE(has_rows);
+    TEST_CASE("rollup - one saved under an old key is not used") {
+        // An old key lacks the word on bare names, on the rows or on text.
+        for (const int lost : {0, 1, 2}) {
+            CAPTURE(lost);
             const SizedTrace t(IndexMode::Full);
             const dstd::Path root = t.env.dir() / "rollups";
             const auto planned = [&](dstd::StringView query) {
@@ -1733,7 +1777,7 @@ source: |
             const dstd::Path today = t.env.dir() / "today";
             save(t.view().rollup_root(today).duql("size > 100"));
             REQUIRE(only_sig(*open(today)) ==
-                    rollup_sig(over_100_key(t, true, true)));
+                    rollup_sig(over_100_key(t, true, true, true)));
 
             // The state of another query stands for the wrong rollup.
             save(planned("size > 120"));
@@ -1741,7 +1785,8 @@ source: |
                 const auto db = open(root);
                 const auto wrong = dftu_utils_test::ok(
                     trace::index::cache::read_rollup(*db, only_sig(*db)));
-                const dstd::String old = over_100_key(t, !has_rows, has_rows);
+                const dstd::String old =
+                    over_100_key(t, lost != 0, lost != 1, lost != 2);
                 dftu_utils_test::ok(trace::index::cache::persist_rollup(
                     *db, rollup_sig(old), dstd::hash::xxh3_64(old), 0, {},
                     *wrong));

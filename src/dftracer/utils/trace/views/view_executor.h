@@ -86,11 +86,9 @@ coro::CoroTask<dstd::Result<ExportStats>> run_export_trace(
     const ViewPlan& plan, const TraceWriteOptions& opts,
     const ProgressFn* progress = nullptr);
 
-/// Resolve a min-aligned bucket origin (plan.bucket_origin_min) to the trace's
-/// minimum timestamp, read from the index zone maps (no event scan). A no-op
-/// (returns `plan` unchanged) when min alignment or bucketing is not
-/// requested, so callers can apply it defensively. An error only when the
-/// process has no descriptor or memory left.
+/// Scan only the files whose indexes cannot establish the trace minimum.
+coro::CoroTask<dstd::Result<void>> set_bucket_origin(ViewPlan& plan);
+/// For synchronous terminals only.
 dstd::Result<ViewPlan> resolve_bucket_origin(const ViewPlan& plan);
 
 /// The no-scan fast paths, in order: the first-touch raw-gzip bootstrap, then
@@ -120,7 +118,8 @@ coro::CoroTask<dstd::Result<dataframe::DataFrame>> run_collect_rows(
 
 /// Whether every key column (positions of `key_idx` in plan.select) is a plain
 /// field or arg the distinct scan can key from the event. False for a computed
-/// or token column (io_cat, acc_pat, window, clip, list, agg-engine tokens).
+/// or token column (io_cat, acc_pat, window, clip, list, agg-engine tokens),
+/// and when `plan` selects a column of `plan.named_columns`.
 bool distinct_keyable(const ViewPlan& plan,
                       dstd::Span<const std::int64_t> key_idx);
 

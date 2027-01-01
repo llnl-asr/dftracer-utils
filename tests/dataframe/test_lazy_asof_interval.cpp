@@ -552,11 +552,11 @@ TEST_CASE("asof refuses what the eager op refuses") {
         left.asof(in.right.lazy(), "nope", {}, AsofDirection::Backward)
             .status(),
         dftracer::utils::common::ErrorCode::NotFound);
-    const Inputs fl = make_inputs(3, 10, 10, TimeKind::Float, false);
-    dftu_utils_test::expect_error(
-        left.asof(fl.right.lazy(), "ts", {}, AsofDirection::Backward).status(),
-        dftracer::utils::common::ErrorCode::InvalidArgument);
     const Inputs text = make_inputs(3, 10, 10, TimeKind::Int, true);
+    dftu_utils_test::expect_error(
+        left.asof(text.right.lazy(), "ts", {"g"}, AsofDirection::Backward)
+            .status(),
+        dftracer::utils::common::ErrorCode::InvalidArgument);
     dftu_utils_test::expect_error(
         budgeted(text.left, SMALL_BUDGET)
             .asof(text.right.lazy(), "g", {}, AsofDirection::Backward)
@@ -1599,4 +1599,430 @@ TEST_CASE(
     expect_same(morsels(in.left.lazy().asof(in.right.lazy(), "ts", {"g"},
                                             AsofDirection::Nearest, 4.0)),
                 eager);
+}
+
+TEST_CASE("asof compares two number types by value in any budget") {
+    dstd::Vector<I> ts, k;
+    dstd::Vector<std::uint64_t> rt, rk;
+    constexpr std::uint64_t TOP = std::numeric_limits<std::uint64_t>::max();
+    for (std::int64_t i = 0; i < 500; ++i) {
+        ts.push_back(i % 11 == 0 ? I{} : I{i - 250});
+        k.push_back(I{i % 4 - 2});
+        rt.push_back(i % 9 == 0 ? TOP - static_cast<std::uint64_t>(i)
+                                : static_cast<std::uint64_t>(i / 3));
+        rk.push_back(i % 2 ? static_cast<std::uint64_t>(i % 4 - 2)
+                           : static_cast<std::uint64_t>(i % 4));
+    }
+    const auto uints = [](dstd::Span<const std::uint64_t> v) {
+        return Series::flat(TypeId::Uint64, v.data(),
+                            static_cast<std::int64_t>(v.size()));
+    };
+    Inputs in;
+    in.left = frame({"g", "ts"}, i64s(k), i64s(ts));
+    in.right = frame({"g", "ts", "id"}, uints(rk), uints(rt), i64s(ts));
+    for (const bool turned : {false, true}) {
+        if (turned) {
+            const DataFrame left = in.left.share();
+            in.left = frame({"g", "ts"}, uints(rk), uints(rt));
+            in.right = frame({"g", "ts", "id"}, left.columns[0].share(),
+                             left.columns[1].share(), left.columns[1].share());
+        }
+        for (const AsofDirection dir :
+             {AsofDirection::Backward, AsofDirection::Forward,
+              AsofDirection::Nearest}) {
+            CAPTURE(turned);
+            CAPTURE(static_cast<int>(dir));
+            const DataFrame eager = dftu_utils_test::ok(
+                dataframe::asof(in.left, in.right, "ts",
+                                dftu_utils_test::span_of<dstd::String>({"g"}),
+                                dir, dstd::nullopt));
+            expect_same(run_asof(in, SMALL_BUDGET, {"g"}, dir, dstd::nullopt),
+                        eager);
+            expect_same(run_asof(in, 1, {"g"}, dir, dstd::nullopt), eager);
+        }
+    }
+}
+
+namespace {
+
+enum class Kind { Int, Uint, Float, Json };
+
+// `v` as a column of `kind`. A JSON one has 7 and 7.0, and text among them.
+Series numbers(Kind kind, dstd::Span<const I> v) {
+    const auto n = static_cast<std::int64_t>(v.size());
+    dstd::Vector<double> doubles(v.size());
+    dstd::Vector<std::uint64_t> uints(v.size());
+    dstd::Vector<S> text(v.size());
+    dstd::Vector<bool> valid(v.size());
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        valid[i] = v[i].has_value();
+        if (!v[i]) continue;
+        doubles[i] = static_cast<double>(*v[i]) + (i % 3 == 0 ? 0.5 : 0);
+        uints[i] = static_cast<std::uint64_t>(*v[i]);
+        text[i] = i % 11 == 0  ? dstd::String(R"("x")")
+                  : i % 3 == 1 ? dstd::fmt<"{}.0">(*v[i])
+                               : dstd::fmt<"{}">(*v[i]);
+    }
+    const auto bits = bits_of(valid);
+    switch (kind) {
+        case Kind::Int:
+            return i64s(dstd::Vector<I>(v.begin(), v.end()));
+        case Kind::Uint:
+            return Series::flat(TypeId::Uint64, uints.data(), n, bits.data());
+        case Kind::Float:
+            return Series::flat(TypeId::Float64, doubles.data(), n,
+                                bits.data());
+        default:
+            return strs(std::move(text)).as_json();
+    }
+}
+
+DataFrame keys_as_doubles(const DataFrame& d) {
+    DataFrame out = d.share();
+    for (std::size_t c = 0; c < 2; ++c)
+        out.columns[c] = out.columns[c].cast(TypeId::Float64);
+    return out;
+}
+
+// A plan of `d` in parts of `rows` rows. Without `is_typed` only the rows tell
+// the types.
+LazyFrame plan_of(const DataFrame& d, bool is_typed, std::int64_t rows) {
+    if (is_typed) return d.lazy();
+    dstd::Vector<DataFrame> parts;
+    for (std::int64_t at = 0; at < d.num_rows(); at += rows)
+        parts.push_back(d.slice(at, rows));
+    return LazyFrame::scan(dstd::make_shared<const test_types::UntypedSource>(
+        parts, d.names.size()));
+}
+
+// The rows of an asof join by their numbers in both inputs.
+dstd::Vector<dstd::String> row_numbers(dstd::Span<const DataFrame> parts) {
+    dstd::Vector<dstd::String> out;
+    for (const DataFrame& p : parts) {
+        const DataFrame numbered =
+            frame({"v", "id"}, p.column("v").share(), p.column("id").share());
+        for (dstd::String& k : row_keys(numbered)) out.push_back(std::move(k));
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("asof orders keys and times by the numbers that it compares") {
+    std::mt19937 rng(77);
+    const auto pick = [&](int n) {
+        return static_cast<std::int64_t>(rng() % static_cast<unsigned>(n));
+    };
+    constexpr std::int64_t PAST = std::int64_t{1} << 53;
+    dstd::Vector<I> lg, lt, rg, rt, lv, rv;
+    for (std::int64_t i = 0; i < 400; ++i) {
+        const auto time = [&] {
+            if (pick(15) == 0) return I{};
+            // Integers past 2^53 that are one double tie.
+            return pick(8) == 0 ? I{PAST + 3 - pick(4)} : I{pick(300)};
+        };
+        lg.push_back(pick(12) == 0 ? I{} : I{pick(4) * 6});
+        rg.push_back(pick(12) == 0 ? I{} : I{pick(4) * 6});
+        lt.push_back(time());
+        rt.push_back(time());
+        lv.push_back(I{i});
+        rv.push_back(I{i});
+    }
+    constexpr Kind KINDS[] = {Kind::Int, Kind::Uint, Kind::Float, Kind::Json};
+    for (const Kind l : KINDS)
+        for (const Kind r : KINDS) {
+            if (l == r || (l <= Kind::Uint && r <= Kind::Uint)) continue;
+            // Plain keys, then keys that have two types as the times do.
+            for (const bool mixed_keys : {false, true}) {
+                Inputs in;
+                in.left = frame({"g", "ts", "v"},
+                                numbers(mixed_keys ? l : Kind::Int, lg),
+                                numbers(l, lt), i64s(lv));
+                in.right = frame({"g", "ts", "id"},
+                                 numbers(mixed_keys ? r : Kind::Int, rg),
+                                 numbers(r, rt), i64s(rv));
+                for (const AsofDirection dir :
+                     {AsofDirection::Backward, AsofDirection::Forward,
+                      AsofDirection::Nearest}) {
+                    CAPTURE(static_cast<int>(l));
+                    CAPTURE(static_cast<int>(r));
+                    CAPTURE(mixed_keys);
+                    CAPTURE(static_cast<int>(dir));
+                    const dstd::String by[] = {"g"};
+                    const DataFrame want[] = {
+                        dftu_utils_test::ok(dataframe::asof(
+                            keys_as_doubles(in.left), keys_as_doubles(in.right),
+                            "ts", by, dir, 40.5))};
+                    const DataFrame eager[] = {
+                        dftu_utils_test::ok(dataframe::asof(
+                            in.left, in.right, "ts", by, dir, 40.5))};
+                    CHECK(row_numbers(eager) == row_numbers(want));
+                    CHECK(eager[0].columns[1].data_type() ==
+                          in.left.columns[1].data_type());
+                    for (const std::uint64_t budget :
+                         {memory::NO_SPILL_BUDGET, std::uint64_t{1} << 30,
+                          SMALL_BUDGET, std::uint64_t{1}})
+                        for (const int typed : {0, 1, 2, 3}) {
+                            CAPTURE(budget);
+                            CAPTURE(typed);
+                            const LazyFrame right =
+                                plan_of(in.right, (typed & 1) != 0, 90);
+                            const auto got = morsels(
+                                plan_of(in.left, (typed & 2) != 0, 70)
+                                    .memory_budget(budget)
+                                    .asof(right, "ts", {"g"}, dir, 40.5));
+                            CHECK(row_numbers(got) == row_numbers(want));
+                            for (const DataFrame& part : got)
+                                CHECK(part.columns[1].data_type() ==
+                                      in.left.columns[1].data_type());
+                        }
+                }
+            }
+        }
+}
+
+TEST_CASE("asof keeps columns that have the names of its hidden ones") {
+    const double at[] = {2.0};
+    const DataFrame right =
+        frame({"ts", "[asof]row", "[asof]1"}, Series::flat_f64(at, 1),
+              i64s({I{99}}), i64s({I{98}}));
+    for (const bool is_typed : {false, true}) {
+        const DataFrame left =
+            frame({"ts", "[asof]0"}, i64s({I{3}, I{1}}), i64s({I{0}, I{1}}));
+        const LazyFrame plan = plan_of(left, is_typed, 2)
+                                   .asof(plan_of(right, is_typed, 1), "ts", {},
+                                         AsofDirection::Backward);
+        const DataFrame got = dftu_utils_test::ok(plan.collect().get());
+        REQUIRE(got.num_rows() == 2);
+        CHECK(got.column("[asof]0").data<std::int64_t>()[0] == 1);
+        CHECK(got.column("[asof]0").data<std::int64_t>()[1] == 0);
+        CHECK(got.column("[asof]row").is_null(0));
+        CHECK(got.column("[asof]row").data<std::int64_t>()[1] == 99);
+        CHECK(got.column("[asof]1").data<std::int64_t>()[1] == 98);
+    }
+}
+
+TEST_CASE("an ordered join of two number types with an empty side") {
+    const DataFrame ints = frame({"ts", "v"}, i64s({3, 1}), i64s({0, 1}));
+    const DataFrame floats = frame({"ts", "id"}, f64s({2, 4}), i64s({0, 1}));
+    for (const bool is_typed : {false, true})
+        for (const std::uint64_t budget : {SMALL_BUDGET, std::uint64_t{1}}) {
+            const auto rows_of = [&](const DataFrame& l, const DataFrame& r) {
+                std::int64_t rows = 0;
+                for (const DataFrame& part :
+                     morsels(plan_of(l, is_typed, 1)
+                                 .memory_budget(budget)
+                                 .asof(r.lazy(), "ts", {},
+                                       AsofDirection::Backward))) {
+                    rows += part.num_rows();
+                    CHECK(part.names.size() == 3);
+                }
+                return rows;
+            };
+            CHECK(rows_of(ints, floats.slice(0, 0)) == 2);
+            CHECK(rows_of(ints, floats) == 2);
+        }
+    CHECK(morsels(budgeted(ints.slice(0, 0), SMALL_BUDGET)
+                      .asof(floats.lazy(), "ts", {}, AsofDirection::Backward))
+              .size() <= 1);
+}
+
+TEST_CASE("asof settles one type for a key whose morsels have two") {
+    const auto json = [](dstd::Vector<S> v) {
+        return strs(std::move(v)).as_json();
+    };
+    const auto part = [](Series ts, dstd::Vector<I> id) {
+        return frame({"ts", "v"}, std::move(ts), i64s(std::move(id)));
+    };
+    const DataFrame ints_then_floats[] = {
+        part(i64s({I{10}, I{2}}), {I{0}, I{1}}), part(f64s({1.5}), {I{2}})};
+    const DataFrame ints_then_json[] = {
+        part(i64s({I{10}, I{2}}), {I{0}, I{1}}),
+        part(json({dstd::String("1.5"), dstd::String("9")}), {I{2}, I{3}})};
+    const dstd::Span<const DataFrame> mixed[] = {ints_then_floats,
+                                                 ints_then_json};
+    const DataFrame sides[] = {
+        frame({"ts", "id"}, i64s({I{9}, I{1}, I{2}, I{10}}),
+              i64s({I{0}, I{1}, I{2}, I{3}})),
+        frame({"ts", "id"}, f64s({9.5, 1.0, 1.5}), i64s({I{0}, I{1}, I{2}}))};
+    for (const auto& parts : mixed)
+        for (const DataFrame& side : sides)
+            for (const bool is_limited : {false, true})
+                for (const bool is_left : {false, true})
+                    for (const std::uint64_t budget :
+                         {std::uint64_t{1} << 30, SMALL_BUDGET,
+                          std::uint64_t{1}}) {
+                        CAPTURE(&parts - mixed);
+                        CAPTURE(&side - sides);
+                        CAPTURE(is_limited);
+                        CAPTURE(is_left);
+                        CAPTURE(budget);
+                        LazyFrame open = LazyFrame::scan(
+                            dstd::make_shared<const test_types::UntypedSource>(
+                                parts, 2));
+                        if (is_limited) open = open.slice(0, 100);
+                        const DataFrame whole =
+                            dftu_utils_test::ok(open.collect().get());
+                        const DataFrame eager[] = {dftu_utils_test::ok(
+                            is_left ? dataframe::asof(whole, side, "ts", {},
+                                                      AsofDirection::Backward,
+                                                      dstd::nullopt)
+                                    : dataframe::asof(side, whole, "ts", {},
+                                                      AsofDirection::Backward,
+                                                      dstd::nullopt))};
+                        const LazyFrame plan =
+                            is_left ? open.memory_budget(budget).asof(
+                                          side.lazy(), "ts", {},
+                                          AsofDirection::Backward)
+                                    : budgeted(side, budget)
+                                          .asof(open, "ts", {},
+                                                AsofDirection::Backward);
+                        CHECK(row_numbers(morsels(plan)) == row_numbers(eager));
+                    }
+}
+
+namespace {
+
+struct NoMorselSource : test_types::PartsSource {
+    using PartsSource::PartsSource;
+    dstd::Result<ScanResult> scan(const ScanRequest& req) const override {
+        ScanResult r;
+        r.cursor = dstd::make_unique<test_types::FramePartsCursor>(
+            dstd::make_shared<const dstd::Vector<DataFrame>>(),
+            dstd::Vector<std::int64_t>{});
+        r.filters.assign(req.filters.size(), Pushed::No);
+        return r;
+    }
+};
+
+}  // namespace
+
+TEST_CASE("asof with a side of no morsel follows its declared types") {
+    const DataFrame none_ints[] = {frame({"ts", "id"}, i64s({}), i64s({}))};
+    const auto open = [](Series ts) {
+        const DataFrame parts[] = {
+            frame({"ts", "v"}, std::move(ts), i64s({I{0}, I{1}, I{2}}))};
+        return LazyFrame::scan(
+            dstd::make_shared<const test_types::UntypedSource>(parts, 2));
+    };
+    const auto text = [] {
+        return strs({dstd::String("10"), dstd::String("9"), dstd::String("2")});
+    };
+    for (const std::uint64_t budget :
+         {memory::NO_SPILL_BUDGET, std::uint64_t{1} << 30, std::uint64_t{1}}) {
+        CAPTURE(budget);
+        for (const bool has_morsel : {false, true}) {
+            CAPTURE(has_morsel);
+            const LazyFrame right =
+                has_morsel
+                    ? none_ints[0].lazy()
+                    : LazyFrame::scan(dstd::make_shared<const NoMorselSource>(
+                          none_ints, 2));
+            const LazyFrame numbers =
+                open(text().as_json())
+                    .memory_budget(budget)
+                    .asof(right, "ts", {}, AsofDirection::Backward);
+            const DataFrame got = dftu_utils_test::ok(numbers.collect().get());
+            const Series ids = got.column("v").materialize();
+            const std::int64_t* v = ids.data<std::int64_t>();
+            REQUIRE(got.num_rows() == 3);
+            CHECK(v[0] == 2);
+            CHECK(v[1] == 1);
+            CHECK(v[2] == 0);
+            CHECK_FALSE(open(text())
+                            .memory_budget(budget)
+                            .asof(right, "ts", {}, AsofDirection::Backward)
+                            .collect()
+                            .get());
+            CHECK_FALSE(open(text())
+                            .memory_budget(budget)
+                            .interval(right, "ts", "ts", "id", {}, true)
+                            .collect()
+                            .get());
+        }
+    }
+}
+
+TEST_CASE("asof with an empty side of no declared type follows its morsel") {
+    const DataFrame parts[] = {
+        frame({"ts", "v"},
+              strs({dstd::String("10"), dstd::String("9"), dstd::String("2")})
+                  .as_json(),
+              i64s({I{0}, I{1}, I{2}}))};
+    const DataFrame none[] = {frame({"ts", "id"}, i64s({}), i64s({}))};
+    const auto open = [](const auto& frames) {
+        return LazyFrame::scan(
+            dstd::make_shared<const test_types::UntypedSource>(frames, 2));
+    };
+    const DataFrame eager[] = {dftu_utils_test::ok(dataframe::asof(
+        parts[0], none[0], "ts", {}, AsofDirection::Backward, dstd::nullopt))};
+    for (const std::uint64_t budget :
+         {memory::NO_SPILL_BUDGET, std::uint64_t{1} << 30, std::uint64_t{1}}) {
+        CAPTURE(budget);
+        const DataFrame lazy[] = {dftu_utils_test::ok(
+            open(parts)
+                .memory_budget(budget)
+                .asof(open(none), "ts", {}, AsofDirection::Backward)
+                .collect()
+                .get())};
+        CHECK(row_numbers(lazy) == row_numbers(eager));
+    }
+}
+
+TEST_CASE("a side of no row and no declared type still has to fit") {
+    const auto text = [](dstd::Vector<S> v) { return strs(std::move(v)); };
+    const DataFrame ints[] = {
+        frame({"ts", "v"}, i64s({I{3}, I{1}}), i64s({I{0}, I{1}}))};
+    const DataFrame no_ints[] = {frame({"ts", "v"}, i64s({}), i64s({}))};
+    const DataFrame texts[] = {
+        frame({"ts", "id"}, text({dstd::String("a")}), i64s({I{1}}))};
+    const DataFrame no_texts[] = {frame({"ts", "id"}, text({}), i64s({}))};
+    const auto open = [](dstd::Span<const DataFrame> parts) {
+        return LazyFrame::scan(
+            dstd::make_shared<const test_types::UntypedSource>(parts, 2));
+    };
+    const dstd::Pair<const DataFrame*, const DataFrame*> cases[] = {
+        {ints, no_texts}, {no_ints, texts}, {no_ints, no_texts}};
+    for (const auto& [left, right] : cases) {
+        CAPTURE(left->num_rows());
+        CAPTURE(right->num_rows());
+        REQUIRE_FALSE(dataframe::asof(*left, *right, "ts", {},
+                                      AsofDirection::Backward, dstd::nullopt));
+        for (const std::uint64_t budget :
+             {memory::NO_SPILL_BUDGET, std::uint64_t{1} << 30,
+              std::uint64_t{1}}) {
+            CAPTURE(budget);
+            CHECK_FALSE(
+                open({left, 1})
+                    .memory_budget(budget)
+                    .asof(open({right, 1}), "ts", {}, AsofDirection::Backward)
+                    .collect()
+                    .get());
+            CHECK_FALSE(
+                open({left, 1})
+                    .memory_budget(budget)
+                    .interval(open({right, 1}), "ts", "ts", "id", {}, true)
+                    .collect()
+                    .get());
+        }
+    }
+    // A side that gives no morsel has only the types that it declares.
+    const LazyFrame silent[] = {
+        LazyFrame::scan(dstd::make_shared<const NoMorselSource>(no_ints, 2)),
+        ints[0].lazy().filter(dataframe::col(1) > std::int64_t{99})};
+    for (const LazyFrame& left : silent)
+        for (const std::uint64_t budget :
+             {std::uint64_t{1} << 30, std::uint64_t{1}}) {
+            CAPTURE(&left - silent);
+            CAPTURE(budget);
+            CHECK_FALSE(
+                left.memory_budget(budget)
+                    .asof(open(texts), "ts", {}, AsofDirection::Backward)
+                    .collect()
+                    .get());
+            CHECK_FALSE(left.memory_budget(budget)
+                            .interval(open(texts), "ts", "ts", "id", {}, true)
+                            .collect()
+                            .get());
+        }
 }

@@ -29,6 +29,14 @@ std::uint64_t expr_fingerprint(const Expr& e);
 // entry keeps the column reference.
 Expr expr_rebind_cols(const Expr& e, dstd::Span<const Expr> by_index);
 
+// expr_col of a column known to be String or Bool (`type`): an input that holds
+// only nulls may have another type and reads as nulls of `type`.
+Expr expr_typed_col(std::int32_t index, TypeId type);
+
+// As expr_list_contains with an expression for the value: null where the list
+// or the value is null.
+Expr expr_list_contains_col(const Expr& a, const Expr& value);
+
 // Whether `e` calls a UDF that is volatile.
 bool expr_is_volatile(const Expr& e);
 

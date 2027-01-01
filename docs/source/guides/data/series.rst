@@ -157,7 +157,8 @@ An int outside a narrow integer column's range raises ``OverflowError``.
 Two columns meet at numpy's common type, such as Int16 for Int8 and UInt8 and Float32 for Float32 and Int16.
 Float16 computes in Float32 and rounds back to Float16.
 An integer to a negative integer power raises ``ValueError``.
-An integer ``//`` or ``%`` by zero gives a missing value, where pandas gives ``inf`` for ``//`` and ``NaN`` for ``%``.
+An integer ``//`` or ``%`` by zero is null on every route, where pandas gives ``inf`` or ``NaN`` for a NumPy type and 0 for a nullable one.
+Call ``.fill_null(0)`` on the result to get 0.
 
 Reducers
 ---------
@@ -182,17 +183,24 @@ Reducers
 
          // Reducers that can carry any domain return a typed Scalar; read it
          // with .i64() / .f64() / .as<T>() (no raw union access).
-         std::int64_t total = dur.sum().i64();
-         double avg = dur.mean();
+         auto total = dur.sum();
+         if (total && total->tag() != DFTU_SCALAR_TAG_NULL) {
+             std::int64_t ticks = total->i64();
+         }
+         auto avg = dur.mean();
          double p99 = dur.quantile(0.99);
          double spread = dur.stddev();      // stddev(bool sample = true)
          double var = dur.variance();
          std::int64_t n = dur.count();
-         std::int64_t hi = dur.max().i64();
+         auto hi = dur.max();
 
 Also available on both sides: ``min``, ``product`` / ``prod``, ``median``,
 ``sem``, ``skewness``, ``kurtosis``, ``mode``, ``all``, ``any``, ``arg_min``,
 ``arg_max``, and ``nunique`` (``n_unique`` in Python).
+
+An integer sum outside the range of its signed or unsigned 64-bit result gives ``None`` in Python and a null scalar in C and C++.
+Only the final total must fit.
+For example, ``Series([2**63 - 1, 1, -1]).sum()`` gives ``2**63 - 1``.
 
 Bool and string reductions:
 
@@ -356,7 +364,7 @@ This includes ``rolling_var``, ``rolling_std``, ``rolling_median`` and ``rolling
 A moving window gives what the same function gives for its rows alone.
 
 - ``rolling_sum``, ``rolling_min`` and ``rolling_max`` of an integer column are exact integers.
-  A sum that leaves the 64-bit type is an error.
+  A sum that leaves the 64-bit type is null.
   Every other column gives Float64.
   The ``rolling(n)`` object, of a column or of a group-by, gives Float64 for integers too, as pandas does.
 - ``rolling_min`` and ``rolling_max`` take a number before a ``NaN``, as ``min`` and ``max`` do.
@@ -364,6 +372,8 @@ A moving window gives what the same function gives for its rows alone.
 - A ``NaN`` makes ``rolling_sum`` and ``rolling_mean`` ``NaN`` only while it is in the window.
 
 ``cum_sum`` and ``cum_prod`` are ``NaN`` from the first ``NaN`` on, and ``cum_min`` and ``cum_max`` take a number before a ``NaN``.
+A ``cum_sum`` of integers that leaves the 64-bit type is null, and a later sum that fits has its value.
+pandas and Polars wrap around there.
 ``forward_fill`` and ``backward_fill`` keep a ``NaN`` as a value, and ``ffill`` and ``bfill`` fill it like a null.
 All of these, the ``rolling_*`` functions and ``rank`` give the same answer and type with ``over()``.
 
@@ -533,7 +543,7 @@ take an ``Expr`` argument such as ``col("fname").starts_with(col("prefix"))``
 to compare row by row.
 ``replace`` and eager ``Series.str`` methods take literal arguments only.
 The C++ builders are ``expr_str_pred_col``, ``expr_str_replace_col``,
-``expr_str_substr_col``, ``expr_round_col``, and ``expr_str_extract_col``.
+``expr_str_substr_col``, ``expr_round_col``, ``expr_str_extract_col``, and ``expr_list_contains_col``.
 The C ABI provides ``dftu_expr_str_pred_col``, ``dftu_expr_str_replace_col``,
 ``dftu_expr_str_substr_col``, and ``dftu_expr_round_col``.
 

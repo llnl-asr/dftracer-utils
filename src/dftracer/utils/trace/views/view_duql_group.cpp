@@ -56,6 +56,7 @@ dstd::Optional<dataframe::TypeId> Applier::agg_type(
         case duql::AggFn::Argmax:
         case duql::AggFn::Argmin:
             if (in && (is_number(*in) || *in == dataframe::TypeId::String ||
+                       *in == dataframe::TypeId::LargeString ||
                        *in == dataframe::TypeId::Bool))
                 return in;
             return dstd::nullopt;
@@ -168,6 +169,9 @@ dstd::Result<dstd::String> Applier::trace_refusal(
                    c->type.id != dataframe::TypeId::Uint64))
             return dstd::fmt<"key '{}' is not a string or integer field">(
                 k.text);
+        // A record holds a letter or a number, the column the number of both.
+        if (c->name == "ph")
+            return dstd::fmt<"key '{}' is a letter in some records">(k.text);
         for (const auto& s : seen)
             if (s == c->name) return dstd::String("a field is a key twice");
         seen.push_back(c->name);
@@ -192,7 +196,7 @@ Status Applier::stage(const duql::PipelineGroup& group) {
     dstd::Vector<dstd::Pair<dstd::String, dstd::String>> sums;
     for (const auto& a : group.aggs)
         if (a.fn == duql::AggFn::Sum) {
-            dstd::String valid = "__duql_valid_" + dstd::to_string(sums.size());
+            dstd::String valid = "[duql]valid_" + dstd::to_string(sums.size());
             duql::PipelineAgg hidden;
             hidden.name = valid;
             hidden.fn = duql::AggFn::Mean;
@@ -365,7 +369,7 @@ Status Applier::trace_group(
     dstd::Vector<AggSpec> specs;
     for (std::size_t i = 0; i < g.aggs.size(); ++i) {
         const auto& a = g.aggs[i];
-        dstd::String out = "__duql_agg_" + dstd::to_string(i);
+        dstd::String out = "[duql]agg_" + dstd::to_string(i);
         specs.emplace_back(*trace_op(a),
                            a.arg ? *trace_field(a.arg) : dstd::String(), out,
                            "", a.q);
@@ -388,7 +392,7 @@ Status Applier::trace_group(
         if (g.aggs[i].fn != duql::AggFn::Busy &&
             g.aggs[i].fn != duql::AggFn::Active)
             continue;
-        const dstd::String out = "__duql_agg_" + dstd::to_string(i);
+        const dstd::String out = "[duql]agg_" + dstd::to_string(i);
         if (auto done = with_column(
                 out,
                 dataframe::expr_binary(
@@ -474,7 +478,7 @@ dataframe::DataType Applier::plugin_type(dstd::CStringView name) {
 }
 
 Status Applier::hop_rows(const duql::PipelineBucket& b) {
-    const dstd::String time = "__duql_time";
+    const dstd::String time = "[duql]time";
     auto compiled = compile(column_item(dstd::String(roles_.time)).term,
                             dstd::String(roles_.time));
     if (!compiled) return compiled.error();
@@ -493,7 +497,7 @@ Status Applier::hop_rows(const duql::PipelineBucket& b) {
     const double width = b.width;
     const double origin = b.origin;
     dstd::Vector<dataframe::query::VectorColumn> next = cols_;
-    next.push_back({"__duql_bucket", dataframe::scalar(out_type)});
+    next.push_back({"[duql]bucket", dataframe::scalar(out_type)});
     const auto windows =
         static_cast<std::size_t>(std::max(1.0, std::ceil(width / step)));
     map_rows(
@@ -550,7 +554,7 @@ Status Applier::hop_rows(const duql::PipelineBucket& b) {
                 out.names.emplace_back(f.names[j]);
                 out.columns.push_back(f.columns[j].take(parent));
             }
-            out.names.emplace_back("__duql_bucket");
+            out.names.emplace_back("[duql]bucket");
             out.columns.push_back(
                 exact ? dataframe::Series::flat_i64(starts_i.data(), m)
                       : dataframe::Series::flat_f64(starts_f.data(), m));
@@ -574,15 +578,15 @@ Status Applier::frame_group(
         } else {
             auto compiled = compile(bucket->key, dstd::String(bucket->text));
             if (!compiled) return compiled.error();
-            if (auto done = with_column("__duql_bucket", *compiled,
+            if (auto done = with_column("[duql]bucket", *compiled,
                                         dstd::String(bucket->text));
                 !done)
                 return done;
         }
-        keys.push_back("__duql_bucket");
+        keys.push_back("[duql]bucket");
     }
     for (std::size_t k = 0; k < g.keys.size(); ++k) {
-        auto column = source(g.keys[k], dstd::fmt<"__duql_key_{}">(k));
+        auto column = source(g.keys[k], dstd::fmt<"[duql]key_{}">(k));
         if (!column) return column.error();
         keys.push_back(std::move(*column));
     }
@@ -592,10 +596,10 @@ Status Applier::frame_group(
     bool folded = false;
     for (std::size_t i = 0; i < g.aggs.size(); ++i) {
         const auto& a = g.aggs[i];
-        const dstd::String out = "__duql_agg_" + dstd::to_string(i);
+        const dstd::String out = "[duql]agg_" + dstd::to_string(i);
         if (a.by) {
             auto column = source({"", a.by, duql::term_text(*a.by)},
-                                 dstd::fmt<"__duql_by_{}">(i));
+                                 dstd::fmt<"[duql]by_{}">(i));
             if (!column) return column.error();
             by[i] = std::move(*column);
         }
@@ -609,7 +613,7 @@ Status Applier::frame_group(
         dstd::Vector<dstd::String> udaf_args;
         for (std::size_t k = 0; k < a.rest.size(); ++k) {
             auto column = source({"", a.rest[k], duql::term_text(*a.rest[k])},
-                                 dstd::fmt<"__duql_in_{}_{}">(i, k + 1));
+                                 dstd::fmt<"[duql]in_{}_{}">(i, k + 1));
             if (!column) return column.error();
             udaf_args.push_back(std::move(*column));
         }
@@ -631,7 +635,7 @@ Status Applier::frame_group(
                 spec.op = dataframe::Agg::CountValid;
                 if (!a.arg) {
                     // A key-less Count with no input gives null.
-                    spec.column = "__duql_one";
+                    spec.column = "[duql]one";
                     if (!index(spec.column))
                         if (auto done = with_column(
                                 dstd::String(spec.column),
@@ -642,8 +646,24 @@ Status Applier::frame_group(
                 break;
                 DFTRACER_UTILS_DUQL_SPEC_OP(CountIf, CountValid)
                 DFTRACER_UTILS_DUQL_SPEC_OP(Sum, Sum)
-                DFTRACER_UTILS_DUQL_SPEC_OP(Min, Min)
-                DFTRACER_UTILS_DUQL_SPEC_OP(Max, Max)
+            case duql::AggFn::Min:
+            case duql::AggFn::Max: {
+                const bool is_min = a.fn == duql::AggFn::Min;
+                const auto type = type_of(in).id;
+                // An unindexed arg can be text. The numeric engine cannot
+                // reduce it, but arg_min(x, x) and arg_max(x, x) can.
+                if (type == dataframe::TypeId::String ||
+                    type == dataframe::TypeId::LargeString ||
+                    type == dataframe::TypeId::Unknown) {
+                    by[i] = in;
+                    fold[i].op = is_min ? dataframe::query::FoldOp::Argmin
+                                        : dataframe::query::FoldOp::Argmax;
+                } else {
+                    spec.op =
+                        is_min ? dataframe::Agg::Min : dataframe::Agg::Max;
+                }
+                break;
+            }
                 DFTRACER_UTILS_DUQL_SPEC_OP(Mean, Mean)
                 DFTRACER_UTILS_DUQL_SPEC_OP(Var, Var)
                 DFTRACER_UTILS_DUQL_SPEC_OP(Std, Std)
@@ -721,6 +741,7 @@ void Applier::fold_group(dstd::Span<const dstd::String> keys,
     for (std::size_t i = 0; i < fold.size(); ++i) {
         if (!specs[i].column.empty()) fold[i].in = at(specs[i].column);
         if (!by[i].empty()) fold[i].by = at(by[i]);
+        if (const auto lost = lost_column(by[i])) fold[i].lost = at(*lost);
         for (const auto& arg : specs[i].args) fold[i].args.push_back(at(arg));
     }
     dataframe::Schema schema;
@@ -763,7 +784,7 @@ void Applier::fold_group(dstd::Span<const dstd::String> keys,
                 break;
         }
         schema.fields.push_back(
-            dataframe::Field{dstd::fmt<"__duql_agg_{}">(i), f.type, true});
+            dataframe::Field{dstd::fmt<"[duql]agg_{}">(i), f.type, true});
     }
     lines.push_back(dstd::fmt<"group fold over {} (one pass, in input order)">(
         joined(read)));
@@ -922,10 +943,10 @@ dstd::Result<bool> fill_missing_rows(const FillSpec& spec,
         const dstd::Vector<std::int64_t> none(static_cast<std::size_t>(n), 0);
         const dstd::Vector<std::int64_t> ones(static_cast<std::size_t>(m), 1);
         auto flagged_rows = f.with_column(
-            "__duql_added", dataframe::Series::flat_i64(none.data(), n));
+            "[duql]added", dataframe::Series::flat_i64(none.data(), n));
         if (!flagged_rows) return flagged_rows.error();
         flagged = std::move(*flagged_rows);
-        add.names.emplace_back("__duql_added");
+        add.names.emplace_back("[duql]added");
         add.columns.push_back(dataframe::Series::flat_i64(ones.data(), m));
     }
     const dataframe::DataFrame* const both[] = {base, &add};
@@ -933,13 +954,22 @@ dstd::Result<bool> fill_missing_rows(const FillSpec& spec,
     if (!joined_rows) return joined_rows.error();
     out = std::move(*joined_rows);
     dstd::Vector<dstd::String> keep = strings_of(f.names);
-    if (carry) keep.push_back("__duql_added");
+    if (carry) keep.push_back("[duql]added");
     auto kept = out.select(std_strs(keep));
     if (!kept) return kept.error();
     auto ordered = kept->sort_by_multi(std_strs(key_names), false);
     if (!ordered) return ordered.error();
     out = std::move(*ordered);
     return true;
+}
+
+// Whether a linear fill makes the column `name` of type `type` doubles.
+bool is_on_a_line(const FillSpec& spec, dstd::StringView name,
+                  dataframe::TypeId type) {
+    return spec.mode == duql::syntax::FillMode::Linear &&
+           dataframe::is_numeric_dispatchable(type) &&
+           std::find(spec.counts.begin(), spec.counts.end(), name) ==
+               spec.counts.end();
 }
 
 void fill_carry(const FillSpec& spec, const dataframe::DataFrame& f,
@@ -982,8 +1012,8 @@ void fill_carry(const FillSpec& spec, const dataframe::DataFrame& f,
             out.columns[c] = col.take(pick);
             continue;
         }
-        const dataframe::Series num = col.cast(dataframe::TypeId::Float64);
-        const double* v = num.data<double>();
+        const dataframe::Series flat = col.materialize();
+        const double* v = flat.data<double>();
         dstd::Vector<double> value(v, v + total);
         dstd::Vector<std::uint8_t> valid(
             static_cast<std::size_t>((total + 7) / 8), 0);
@@ -1006,19 +1036,17 @@ void fill_carry(const FillSpec& spec, const dataframe::DataFrame& f,
                     if (!col.is_null(r)) last = r;
                 } else if (last >= 0 && before[i] >= 0) {
                     const std::int64_t p = before[i];
-                    const double t = (position[r] - position[p]) /
-                                     (position[last] - position[p]);
+                    // Multiplied first: a quotient such as 1 / 49 is rounded.
                     value[static_cast<std::size_t>(r)] =
-                        v[p] + (v[last] - v[p]) * t;
+                        v[p] + (v[last] - v[p]) * (position[r] - position[p]) /
+                                   (position[last] - position[p]);
                     valid[static_cast<std::size_t>(r / 8)] |=
                         static_cast<std::uint8_t>(1U << (r % 8));
                 }
             }
         }
-        out.columns[c] =
-            dataframe::Series::flat(dataframe::TypeId::Float64, value.data(),
-                                    total, valid.data())
-                .cast(col.type());
+        out.columns[c] = dataframe::Series::flat(
+            dataframe::TypeId::Float64, value.data(), total, valid.data());
     }
 }
 
@@ -1039,9 +1067,21 @@ void Applier::finish_fill(const duql::PipelineGroup& g,
     const double width = spec.width;
     const double origin = spec.origin;
     const duql::syntax::FillMode mode = spec.mode;
+    dataframe::Schema schema = view_schema();
+    // No field when the schema failed to load, which the stage reports.
+    for (std::size_t c = 1 + spec.n_keys; c < schema.fields.size(); ++c)
+        if (is_on_a_line(spec, cols_[c].name, cols_[c].type.id)) {
+            cols_[c].type = dataframe::scalar(dataframe::TypeId::Float64);
+            schema.fields[c].type = cols_[c].type;
+        }
     finish(
         [spec = std::move(spec)](
             dataframe::DataFrame f) -> dstd::Result<dataframe::DataFrame> {
+            // Also with no gap: the data must not decide the type.
+            for (std::size_t c = 1 + spec.n_keys; c < f.columns.size(); ++c)
+                if (is_on_a_line(spec, f.names[c], f.columns[c].type()))
+                    f.columns[c] =
+                        f.columns[c].cast(dataframe::TypeId::Float64);
             dataframe::DataFrame out;
             auto added = fill_missing_rows(spec, f, out);
             if (!added.has_value()) return added.error();
@@ -1059,7 +1099,8 @@ void Applier::finish_fill(const duql::PipelineGroup& g,
                                                      : "",
             b.low ? dstd::fmt<" from {} to {}">(number_text(*b.low),
                                                 number_text(*b.high))
-                  : dstd::String()));
+                  : dstd::String()),
+        std::move(schema));
 }
 
 }  // namespace dftracer::utils::trace::views::duql_detail

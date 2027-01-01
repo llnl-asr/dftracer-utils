@@ -48,7 +48,7 @@ dstd::Optional<InputStats> index_input_stats(
         const dstd::String logical = fileio::get_logical_path(f.file_path);
         common::InputFileStat now;
         if (!common::stat_input(f.file_path, now)) return dstd::nullopt;
-        const SourceStat now_stat{static_cast<std::uint64_t>(now.mtime),
+        const SourceStat now_stat{static_cast<std::uint64_t>(now.mtime_ns),
                                   now.size};
         if (snapshot.freshness(logical, now_stat) !=
             trace::index::Freshness::Current)

@@ -3,6 +3,9 @@
 #define DFTRACER_UTILS_MEMORY_PRESSURE_H
 
 #include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string_view>
 
 namespace dftracer::utils::memory::detail {
 
@@ -19,6 +22,19 @@ std::size_t read_limit_memory() noexcept;
 /// The memory limit of the process cgroup, or of the nearest ancestor that
 /// has one. Zero when there is none, always on macOS.
 std::size_t read_process_limit() noexcept;
+
+/// A cgroup v1 limit from here up means no limit.
+inline constexpr std::uint64_t CGROUP_NO_LIMIT = std::uint64_t{1} << 60;
+
+/// The bytes the cgroup of the process can still take, its file cache counted
+/// as free. The level with the least room wins; empty with no limit.
+std::optional<std::size_t> read_cgroup_room(std::string_view proc_file,
+                                            std::string_view root);
+
+/// The smaller of the free memory of the machine and the room of the cgroup,
+/// each empty when it is not known. 1 GiB when neither is, never zero.
+std::size_t available_within(std::optional<std::size_t> machine,
+                             std::optional<std::size_t> room) noexcept;
 
 /// Available memory with no cgroup limit: MemAvailable on Linux, the free,
 /// inactive and speculative pages on macOS, else 1 GiB. Opens files and

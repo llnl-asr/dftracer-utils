@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_DSTD_ALGORITHM_H
 #define DFTRACER_UTILS_DSTD_ALGORITHM_H
 
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/vector.h>
 
 #include <algorithm>
@@ -52,6 +53,7 @@ void stable_sort(It first, It last, Compare comp = {}) {
         const Diff hi = std::min(lo + RUN, n);
         for (Diff i = lo + 1; i < hi; ++i) {
             T x = std::move(first[i]);
+            DFTRACER_UTILS_KEEP_TAKEN_VALUE();
             Diff j = i;
             for (; j > lo && comp(x, first[j - 1]); --j)
                 first[j] = std::move(first[j - 1]);

@@ -116,7 +116,9 @@ network file system, and ``~/.cache/dftracer-utils/spill`` is last, because a ho
 folder has a quota. A RAM-backed directory is never chosen, since
 the spilled data would stay in memory.
 
-With no usable directory the first spill fails. When the variable is set, only the
+With no usable directory the first spill fails. When all that is found is
+RAM-backed, a sort, a group-by and the result of a collect or of an operation on
+a table stay in memory up to the hard limit instead. When the variable is set, only the
 directories in it are used, and the error names each one and its cause.
 
 A query stops before it fills a disk. By default a directory is full once 80% of

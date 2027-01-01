@@ -110,6 +110,9 @@ std::uint64_t join_probe_pauses();
 /// probe held.
 extern std::atomic<std::uint64_t> g_join_pairs_listed;
 extern std::atomic<std::uint64_t> g_join_list_bytes;
+/// Stands for the most items that the lists of one nest batch hold when it is
+/// not 0.
+extern std::atomic<std::size_t> g_join_most_items;
 #endif
 
 /// An InvalidArgument error for a key type with no value for each row.
@@ -254,6 +257,8 @@ class HashJoin {
     /// NO_SPILL_BUDGET sets no limit. An OutOfMemory error, with `at` not
     /// moved, when a hard cap the caller set has no room for one row. A Right
     /// or Outer join keeps this error: each later probe and flush gives it.
+    /// A Nest also stops before its lists pass the items that 32-bit offsets
+    /// count, and one longer list is an InvalidArgument error.
     dstd::Result<DataFrame> probe_some(
         const DataFrame& left, ProbePlace& at, std::uint64_t bytes,
         dstd::Span<std::uint8_t> left_matched = {});

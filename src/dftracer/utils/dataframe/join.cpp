@@ -594,6 +594,18 @@ std::uint64_t capped_share(std::uint64_t bytes) {
                : std::min<std::uint64_t>(bytes, cap / share::OUTPUT);
 }
 
+// What the 32-bit offsets of a list column can count.
+constexpr std::size_t MOST_LIST_ITEMS =
+    std::numeric_limits<std::int32_t>::max();
+
+// The items that the lists of one nest batch hold at most.
+std::size_t most_list_items() {
+#if DFTRACER_UTILS_TEST_PROBES
+    if (const std::size_t set = g_join_most_items.load()) return set;
+#endif
+    return MOST_LIST_ITEMS;
+}
+
 // The pairs to list at most after a probe that gave `gave`: twice that, so
 // the work follows the pairs that leave, and it grows again when they fit.
 std::int64_t grown_from(std::int64_t gave, std::int64_t most) {
@@ -833,6 +845,7 @@ dstd::Vector<Field> fields_of(const DataFrame& f) {
 #if DFTRACER_UTILS_TEST_PROBES
 std::atomic<std::uint64_t> g_join_pairs_listed{0};
 std::atomic<std::uint64_t> g_join_list_bytes{0};
+std::atomic<std::size_t> g_join_most_items{0};
 #endif
 
 dstd::Result<memory::Reservation> join_room(std::size_t bytes) {
@@ -1413,7 +1426,12 @@ dstd::Result<dstd::Vector<Field>> join_out_fields(
 dstd::Result<DataFrame> HashJoin::probe(const DataFrame& left,
                                         dstd::Span<std::uint8_t> left_matched) {
     ProbePlace at;
-    return probe_some(left, at, memory::NO_SPILL_BUDGET, left_matched);
+    auto out = probe_some(left, at, memory::NO_SPILL_BUDGET, left_matched);
+    if (out && at.left < left.num_rows())
+        return invalid_argument<
+            "join: the lists of {} left rows have more than the {} items that "
+            "one list column holds">(left.num_rows(), most_list_items());
+    return out;
 }
 
 const RowSpread& HashJoin::right_spread(
@@ -2411,6 +2429,18 @@ dstd::Result<DataFrame> HashJoin::probe_values(
             at.kept = {};
         return out;
     };
+    // The key of right row `row` and its columns, for an error.
+    const auto key_of = [&](std::int64_t row) -> dstd::Result<dstd::String> {
+        dstd::String key;
+        if (auto made = value_key(key, index_.keys, row); !made.has_value())
+            return made.error();
+        // The text of the key and the error copy it.
+        DFTRACER_UTILS_TRY_VOID(
+            dstd::detail::probe_allocation(3 * key.size(), alignof(char)));
+        dstd::String on;
+        dstd::fmt_append_join<", ">(on, right_on_);
+        return dstd::fmt<"{} of '{}'">(duql::key_text(key), on);
+    };
     // The left columns of the rows that leave.
     auto left_rows = [&]() -> dstd::Result<DataFrame> {
         if (taken < n) return try_slice({}, left, from, taken);
@@ -2460,6 +2490,7 @@ dstd::Result<DataFrame> HashJoin::probe_values(
         // Whether `rows` may still become every right row in order, which is
         // shared and not copied.
         bool in_order = true;
+        const std::size_t most_items = most_list_items();
         for (std::int64_t i = 0; i < taken; ++i) {
             const std::int64_t h = hs[static_cast<std::size_t>(i)];
             if (!left_matched.empty() && h < 0) {
@@ -2468,10 +2499,27 @@ dstd::Result<DataFrame> HashJoin::probe_values(
             }
             const std::size_t before = rows.size();
             if (h >= 0) {
+                // No list is longer than the right side.
+                const bool can_pass =
+                    before + static_cast<std::size_t>(nright) > most_items;
+                const std::size_t more =
+                    capped || can_pass ? member_count(views, h, typed) : 0;
+                if (before + more > most_items) {
+                    if (fitted.left > 0) break;
+                    DFTRACER_UTILS_TRY(
+                        const dstd::String key,
+                        key_of(typed
+                                   ? h
+                                   : index_.by_value
+                                         .values()[static_cast<std::size_t>(h)]
+                                         .second.front()));
+                    return invalid_argument<
+                        "join: nest key {} has {} right rows, and one list "
+                        "column holds {}">(key, more, most_items);
+                }
                 // A list this long grows its row index to three times that.
                 if (capped) {
-                    const std::size_t need =
-                        (before + member_count(views, h, typed)) * PAIR_BYTES;
+                    const std::size_t need = (before + more) * PAIR_BYTES;
                     if (!admit(room, need)) {
                         if (fitted.left > 0) break;
                         return no_room(need);
@@ -2570,19 +2618,11 @@ dstd::Result<DataFrame> HashJoin::probe_values(
     for (std::int64_t i = 0; i < taken; ++i) {
         const std::int64_t h = hs[static_cast<std::size_t>(i)];
         if (h < 0 || conflicts[static_cast<std::size_t>(h)] < 0) continue;
-        dstd::String key;
-        if (auto made = value_key(key, index_.keys, h); !made.has_value())
-            return made.error();
-        // The text of the key and the error copy it.
-        DFTRACER_UTILS_TRY_VOID(
-            dstd::detail::probe_allocation(3 * key.size(), alignof(char)));
-        dstd::String on;
-        dstd::fmt_append_join<", ">(on, right_on_);
+        DFTRACER_UTILS_TRY(const dstd::String key, key_of(h));
         return invalid_argument<
-            "join: lookup key {} of '{}' has right rows with different "
-            "values of '{}'">(duql::key_text(key), on,
-                              right_.names[static_cast<std::size_t>(
-                                  conflicts[static_cast<std::size_t>(h)])]);
+            "join: lookup key {} has right rows with different values of "
+            "'{}'">(key, right_.names[static_cast<std::size_t>(
+                             conflicts[static_cast<std::size_t>(h)])]);
     }
     const JoinRightLayout layout =
         right_layout<dstd::SharedString, dstd::SharedString>(
@@ -2757,9 +2797,9 @@ static dstd::Result<DataFrame> join_raw(const DataFrame& left,
     const auto fields = join_out_fields(fields_of(left), fields_of(right),
                                         left_on, right_on, how, suffix);
     if (!fields) return fields.error();
-    // A lookup or nest gives each left row once.
+    // The lists of a nest stay in memory in any case.
     const std::uint64_t budget =
-        by_value(how) ? memory::NO_SPILL_BUDGET : *found_budget;
+        how == JoinHow::Nest ? memory::NO_SPILL_BUDGET : *found_budget;
     const std::uint64_t share = lazy_internal::output_share(budget);
     exec::PartHolder parts(budget);
     // The first piece has the types of a result with no row.
@@ -2796,7 +2836,10 @@ static dstd::Result<DataFrame> join_raw(const DataFrame& left,
     {
         const HashJoin done = std::move(*hj);
     }
-    auto out = exec::join_held(std::move(parts), "join");
+    // A nest gives more than one piece when its lists do not fit one column.
+    auto out = how == JoinHow::Nest
+                   ? named("join", exec::join_parts_now(parts.take()))
+                   : exec::join_held(std::move(parts), "join");
     if (!out) return out.error();
     // The concat joins text as views of the narrow type.
     const auto typed = match_offsets(*out, *fields);

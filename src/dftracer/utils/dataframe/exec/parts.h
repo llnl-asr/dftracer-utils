@@ -2,8 +2,10 @@
 #ifndef DFTRACER_UTILS_DATAFRAME_EXEC_PARTS_H
 #define DFTRACER_UTILS_DATAFRAME_EXEC_PARTS_H
 
+#include <dftracer/utils/common/spill_dir_internal.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/holder.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -27,11 +29,15 @@ inline constexpr bool CAN_MAP_FILES = true;
 
 /// The first part that would exceed `budget` and all later parts share one
 /// unlinked spill file, where files can be mapped. Nested columns stay in
-/// memory.
+/// memory, and so does each part when no spill can leave it.
 class PartHolder {
    public:
-    explicit PartHolder(std::uint64_t budget)
-        : budget_(CAN_MAP_FILES ? budget : memory::NO_SPILL_BUDGET) {}
+    /// `can_spill` is as for @ref Holder.
+    explicit PartHolder(
+        std::uint64_t budget,
+        Holder::CanSpill can_spill = common::detail::has_spill_disk)
+        : budget_(CAN_MAP_FILES ? budget : memory::NO_SPILL_BUDGET),
+          can_spill_(can_spill) {}
 
     /// A part that goes to the file is made flat first. An OutOfMemory error
     /// names the operation `who`, when it is not empty. `place` is that of the
@@ -41,8 +47,8 @@ class PartHolder {
                            std::int64_t place = -1);
     /// The parts by their places, or as they came when they have none.
     dstd::Vector<DataFrame> take();
-    /// Whether a part went to the file.
-    bool spilled() const { return file_ != nullptr; }
+    /// Whether the parts passed the budget, in the file or in memory.
+    bool is_over_budget() const { return is_over_budget_; }
 
    private:
     struct Part {
@@ -51,9 +57,11 @@ class PartHolder {
     };
 
     std::uint64_t budget_;
+    Holder::CanSpill can_spill_;
     dstd::Vector<Part> parts_;
     dstd::UniquePtr<spill::PartFile> file_;
     std::uint64_t held_ = 0;
+    bool is_over_budget_ = false;
     spill::BufferExtents seen_;
 };
 

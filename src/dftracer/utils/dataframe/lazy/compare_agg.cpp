@@ -228,10 +228,11 @@ class CompareAggCursor : public EndingCursor {
             if (rtypes.empty()) rnames = dstd::to_strings(df->names);
             note_types(rtypes, df->columns);
             dstd::Vector<Series> cols;
-            for (const Series& c : df->columns)
-                cols.push_back(c.encoding() == Encoding::Flat
-                                   ? c.share()
-                                   : c.materialize());
+            for (const Series& c : df->columns) {
+                auto flat = named("compare_agg", try_materialize(*c.handle()));
+                if (!flat) co_return flat.error();
+                cols.push_back(std::move(*flat));
+            }
             auto added = rspool->add(std::move(cols), df->num_rows());
             if (!added) co_return added;
             auto governed = govern(*lspool, *rspool);

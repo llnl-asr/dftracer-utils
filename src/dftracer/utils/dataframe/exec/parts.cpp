@@ -21,7 +21,10 @@ dstd::Result<void> PartHolder::add(DataFrame&& df, dstd::StringView who,
         if (!file_)
             held_ = dstd::bits::add_sat<std::uint64_t>(
                 held_, spill::new_buffer_bytes(df.columns, seen_));
-        if (held_ > budget_) {
+        is_over_budget_ = held_ > budget_;
+        if (is_over_budget_ && !file_ && !can_spill_()) {
+            budget_ = memory::NO_SPILL_BUDGET;
+        } else if (is_over_budget_) {
             if (!file_) {
                 auto file = spill::PartFile::create();
                 if (!file) return file.error();
@@ -133,7 +136,7 @@ dstd::Result<DataFrame> join_parts_now(dstd::Vector<DataFrame> parts) {
 
 dstd::Result<DataFrame> join_held(PartHolder held, dstd::StringView who) {
     dstd::Vector<DataFrame> parts = held.take();
-    if (held.spilled() || parts.size() < 2)
+    if (held.is_over_budget() || parts.size() < 2)
         return join_parts_now(std::move(parts));
     dstd::Vector<const DataFrame*> each;
     each.reserve(parts.size());

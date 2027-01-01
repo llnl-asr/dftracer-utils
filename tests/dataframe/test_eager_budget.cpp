@@ -185,6 +185,22 @@ TEST_CASE("a filtering join past the budget keeps its rows") {
     }
 }
 
+TEST_CASE("a lookup past the budget keeps its rows and their order") {
+    constexpr std::int64_t KEYS = 5'000;
+    const DataFrame left = input(20'000, 2 * KEYS);
+    dstd::Vector<std::int64_t> k;
+    dstd::Vector<dstd::String> name;
+    for (std::int64_t i = 0; i < KEYS; ++i) {
+        k.push_back(i);
+        name.push_back(dstd::fmt<"the name of {}">(i));
+    }
+    const DataFrame right =
+        frame({"k", "name", "n"}, i64s(k), Series::strings(name), i64s(k));
+    const Names on{"k"};
+    check_spills([&] { return left.join(right, on, on, JoinHow::Lookup); },
+                 MIB / 8);
+}
+
 TEST_CASE("the unmatched right rows of a join past the budget leave in order") {
     const DataFrame left = input(50, 7);
     DataFrame right = input(20'000, 20'000);
@@ -212,6 +228,30 @@ TEST_CASE("a join with many matches keeps the heap near the budget") {
     const std::size_t peak = dftu_utils_test::peak_of(
         [&] { rows = ok(left.join(right, on, on)).num_rows(); });
     CHECK(rows == 600'000);
+    CHECK(peak < 6 * MIB);
+}
+
+TEST_CASE("a lookup of many rows keeps the heap near the budget") {
+    constexpr std::int64_t ROWS = 400'000;
+    constexpr std::int64_t KEYS = 1'000;
+    dstd::Vector<std::int64_t> lk;
+    dstd::Vector<std::int64_t> rk;
+    for (std::int64_t i = 0; i < ROWS; ++i) lk.push_back(i % KEYS);
+    for (std::int64_t i = 0; i < KEYS; ++i) rk.push_back(i);
+    const DataFrame left = frame({"k"}, i64s(lk));
+    const DataFrame right = frame({"k", "a", "b", "c", "d"}, i64s(rk), i64s(rk),
+                                  i64s(rk), i64s(rk), i64s(rk));
+    const Names on{"k"};
+    const SpillDir dir;
+    default_runtime().wait_all();
+    // The values of the right side take 12.8 MB.
+    const BudgetGuard guard(MIB);
+    std::int64_t rows = 0;
+    const std::size_t peak = dftu_utils_test::peak_of([&] {
+        rows = ok(left.join(right, on, on, JoinHow::Lookup)).num_rows();
+    });
+    CHECK(rows == ROWS);
+    CAPTURE(peak);
     CHECK(peak < 6 * MIB);
 }
 

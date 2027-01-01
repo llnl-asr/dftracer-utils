@@ -143,6 +143,13 @@ set_tests_properties(c_abi_guard PROPERTIES RUN_SERIAL TRUE)
 # compiler for every number, so a shape change shows as one changed line.
 # python3 is required and not optional: without it there is no manifest.
 find_package(Python3 3.8 COMPONENTS Interpreter REQUIRED)
+# The Python that a test asks uv for. By its path, uv follows no folder link of
+# its own, which Windows refuses in a session of its ssh server.
+if(Python3_VERSION VERSION_GREATER_EQUAL 3.10)
+  set(UV_TEST_PYTHON "${Python3_EXECUTABLE}")
+else()
+  set(UV_TEST_PYTHON ">=3.10")
+endif()
 file(GLOB_RECURSE DFTRACER_UTILS_ABI_HEADER_DEPS
      ${CMAKE_SOURCE_DIR}/include/dftracer/*.h)
 set(PLUGIN_ABI_MANIFEST_SRC

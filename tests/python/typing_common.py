@@ -40,9 +40,11 @@ def run_mypy(tmp_path: Path, *paths: Path, extra=()) -> subprocess.CompletedProc
     return subprocess.run(
         [
             "uvx",
-            *(extra or ("--python", sys.executable)),
+            "--python",
+            sys.executable,
             MYPY,
             "--strict",
+            *extra,
             "--cache-dir",
             str(tmp_path / "mypy_cache"),
             *map(str, paths),

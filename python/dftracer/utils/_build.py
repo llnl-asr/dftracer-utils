@@ -365,9 +365,10 @@ def _publish(tmp: Path, out: Path, *, is_cached: bool) -> None:
 def _compile(src: Path, out: Path, extra_flags: Sequence[str], *, is_cached: bool) -> None:
     # Built in a folder beside the final name and renamed, so a process or thread that
     # builds the same source at the same time never loads a half-written library.
+    # cl opens no path past 260 characters, so the folder does not repeat the name.
     tc = toolchain()
     with tempfile.TemporaryDirectory(
-        prefix=f".{out.stem}.", dir=out.parent, ignore_cleanup_errors=True
+        prefix=".build.", dir=out.parent, ignore_cleanup_errors=True
     ) as folder:
         tmp = Path(folder) / out.name
         cmd = [tc.cxx, *tc.flags]

@@ -1170,6 +1170,21 @@ TEST_SUITE("spill errors") {
         }
     }
 
+    TEST_CASE("a spool that gave its morsels away has no row in them") {
+        dstd::Vector<std::int64_t> a{1, 2, 3};
+        spill::Spool spool(std::uint64_t{1} << 20);
+        dstd::Vector<Series> cols;
+        cols.push_back(Series::flat_i64(a.data(), 3));
+        dftu_utils_test::ok(spool.add(std::move(cols), 3));
+        for (const std::int64_t want : {3, 0}) {
+            const auto reader = dftu_utils_test::ok(spool.last_reader());
+            std::int64_t rows = 0;
+            while (auto m = run(reader->next(0))) rows += m->rows;
+            CHECK(rows == want);
+            CHECK(spool.memory_bytes() == 0);
+        }
+    }
+
     TEST_CASE("a spool offers its bytes until it has a reader") {
         for (const bool reverse : {false, true}) {
             CAPTURE(reverse);

@@ -255,6 +255,7 @@ class SpoolReader : public Cursor {
         if (held_) {
             *held_ -= columns_bytes(m.columns);
             out = std::move(m);
+            m.rows = 0;
             return true;
         }
         Morsel o;

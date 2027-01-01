@@ -7,6 +7,7 @@
 #include <dataframe/cap_guard.h>
 #include <dataframe/disk_room.h>
 #include <dataframe/frame_values.h>
+#include <dataframe/most_read.h>
 #include <dataframe/op_inputs.h>
 #include <dataframe/peak_sampler.h>
 #include <dataframe/refuse_steps.h>
@@ -341,17 +342,63 @@ TEST_CASE("a join refuses its arguments in the same words when it is large") {
         [&] { return compare_agg(left, other, 1); },
         [&] { return compare_agg(lists, lists, 1); },
     };
-    for (std::size_t i = 0; i < std::size(calls); ++i) {
-        CAPTURE(i);
-        const auto& call = calls[i];
+    // Found while the rows are joined, so the stream finds them on its own:
+    // one key whose rows differ, and values for cells that the left side holds.
+    const DataFrame twice =
+        ok(right.slice(0, 301).rename(Names{"k", "from", "to", "name", "q"}));
+    const DataFrame once = right.slice(0, 300);
+    const dstd::Function<Made()> late_calls[] = {
+        [&] { return joined(left, twice, {"k"}, {"k"}, JoinHow::Lookup); },
+        [&] { return joined(left, once, {"k"}, {"k"}, JoinHow::Lookup); },
+    };
+    const auto check = [](const dstd::Function<Made()>& call,
+                          std::size_t budget) {
         const Made want = call();
-        const BudgetGuard guard(16 << 10);
+        const BudgetGuard guard(budget);
         const Made got = call();
         REQUIRE_FALSE(want);
         REQUIRE_FALSE(got);
         CHECK(got.error().code() == want.error().code());
         CHECK(got.error().message() == want.error().message());
+    };
+    for (std::size_t i = 0; i < std::size(calls); ++i) {
+        CAPTURE(i);
+        check(calls[i], 16 << 10);
     }
+    for (std::size_t i = 0; i < std::size(late_calls); ++i) {
+        CAPTURE(i);
+        const std::uint64_t before = exec::g_eager_streams;
+        check(late_calls[i], 8 << 10);
+        CHECK(exec::g_eager_streams == before + 1);
+    }
+}
+
+TEST_CASE("an interval join of few rows and a side of none stays in memory") {
+    const DataFrame rows = table(7, 3, 0);
+    const DataFrame none = rows.slice(0, 0);
+    // With a far ask to refuse, the small ones are counted too.
+    for (const int far : {0, 1000})
+        for (const std::int64_t n : {1, 3, 7})
+            for (const bool is_left : {true, false}) {
+                CAPTURE(far);
+                CAPTURE(n);
+                CAPTURE(is_left);
+                const DataFrame few = rows.slice(0, n);
+                const DataFrame& left = is_left ? few : none;
+                const DataFrame& right = is_left ? none : few;
+                const BudgetGuard guard(16 << 10);
+                const std::uint64_t before = exec::g_eager_streams;
+                g_refused_ask = far;
+                const auto end = dstd::defer([] { g_refused_ask = 0; });
+                const dftu_utils_test::Most most(
+                    [] { return memory::root_pool().reserved(); });
+                const DataFrame out =
+                    ok(interval(left, right, "t", "t", "hi", BY_K, false));
+                CHECK(out.num_rows() == 0);
+                // The root counts in whole MiB.
+                CHECK(most.bytes() <= 1 << 20);
+                CHECK(exec::g_eager_streams == before);
+            }
 }
 
 TEST_CASE("a join that does not fit keeps the index of the left table") {

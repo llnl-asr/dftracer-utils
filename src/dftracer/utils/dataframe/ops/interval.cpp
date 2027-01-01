@@ -135,7 +135,7 @@ dstd::Result<DataFrame> interval_in_memory(const DataFrame& left,
     });
     DFTRACER_UTILS_TRY_VOID(named("interval", refused.result()));
     for (RowVector* list : {&active, &ordered, &lorder, &rorder}) {
-        work.hold(work.data() - list->capacity() * sizeof(std::int64_t));
+        work.hold(work.data() - ops::list_bytes(*list));
         list->release();
     }
     return ops::gather_joined(at.columns, left_rows, right_rows, "interval",

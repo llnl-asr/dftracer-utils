@@ -10,6 +10,7 @@
 #include <dataframe/frame_values.h>
 #include <dataframe/hooked_source.h>
 #include <dataframe/morsel_stream.h>
+#include <dataframe/most_read.h>
 #include <dataframe/peak_sampler.h>
 #include <dataframe/refuse_steps.h>
 #include <dftracer/utils/common/constants.h>
@@ -191,33 +192,6 @@ std::size_t query_bytes() {
         if (p.path == "root/query/plan") out += p.reserved;
     return out;
 }
-
-// The most that `read` gives at a request for heap memory.
-class Most {
-   public:
-    explicit Most(std::size_t (*read)()) : before_(read()) {
-        g_read = read;
-        g_most.store(before_);
-        memory::detail::set_request_probe([](std::size_t, bool) noexcept {
-            const std::size_t now = g_read();
-            std::size_t most = g_most.load();
-            while (now > most && !g_most.compare_exchange_weak(most, now)) {
-            }
-            return true;
-        });
-    }
-    ~Most() { memory::detail::set_request_probe(nullptr); }
-    Most(const Most&) = delete;
-    Most& operator=(const Most&) = delete;
-
-    // Beside those of before.
-    std::size_t bytes() const { return g_most.load() - before_; }
-
-   private:
-    static inline std::atomic<std::size_t> g_most{0};
-    static inline std::size_t (*g_read)() = nullptr;
-    std::size_t before_;
-};
 
 dstd::UniquePtr<GraceJoin> on_disk(const DataFrame& left,
                                    const DataFrame& right, JoinHow how,
@@ -496,10 +470,10 @@ TEST_CASE("a join asks beside its promise with no hard cap") {
         std::size_t probed = 0;
         const DataFrame rows = right.share();
         {
-            const Most most(promised);
+            const dftu_utils_test::Most most(promised);
             HashJoin join = make_join(rows, JoinHow::Inner, promise);
             built = most.bytes();
-            const Most of_probe(promised);
+            const dftu_utils_test::Most of_probe(promised);
             ProbePlace at;
             ok(join.probe_some(left, at, std::uint64_t{1} << 20));
             probed = of_probe.bytes();
@@ -523,7 +497,7 @@ TEST_CASE("a join from disk asks for each index with no hard cap") {
     const DataFrame right = numbered(keys[0].right, "r");
     const auto join =
         on_disk(numbered(keys[0].same, "l"), right, JoinHow::Inner, BUDGET);
-    const Most most(promised);
+    const dftu_utils_test::Most most(promised);
     CHECK_FALSE(ok(all_of(*join)).empty());
     // More than an output piece, which is a quarter of the budget, and no more
     // than the budget that each part fits.
@@ -550,7 +524,7 @@ TEST_CASE("rows that wait on disk for their type count their places") {
                 .group_by(dstd::Vector<dstd::String>{"k"},
                           {GroupAgg{Agg::Last, "v", "v"}});
         const std::uint64_t written = common::spill_bytes().written;
-        const Most most(reserved);
+        const dftu_utils_test::Most most(reserved);
         const auto rows = test_types::morsels(plan);
         REQUIRE(rows.size() == 1);
         CHECK(rows[0].num_rows() == 1);

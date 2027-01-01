@@ -378,8 +378,8 @@ class HashJoin {
 
     JoinHow how() const noexcept { return how_; }
     const DataFrame& right() const noexcept { return right_; }
-    /// The join with `left` makes no more than this, as far as the index tells.
-    /// Exact sizes do not matter past Holder::MOST_FLOOR.
+    /// Up to Holder::MOST_FLOOR, a bound on what the join with `left` makes, as
+    /// far as the index tells. More says only that it can pass that floor.
     std::uint64_t most_bytes(const DataFrame& left);
     /// From here on its memory counts against `promise`, as for @ref make.
     void count_against(const memory::Reservation* promise) noexcept {

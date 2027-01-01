@@ -119,8 +119,8 @@ dstd::Result<DataFrame> asof_in_memory(
     const ColumnReader& rts = rkeys.back();
     const std::int64_t L = left.num_rows();
     // Two lists of the left rows.
-    const std::uint64_t lists = 2 * ops::list_bytes(L);
-    DFTRACER_UTILS_TRY_VOID(work.take(lists, "match its rows"));
+    DFTRACER_UTILS_TRY_VOID(
+        work.take(2 * ops::list_bytes(L), "match its rows"));
 
     RowVector match;
     DFTRACER_UTILS_TRY_VOID(
@@ -178,9 +178,9 @@ dstd::Result<DataFrame> asof_in_memory(
     for (std::size_t i = 0; i < right_rows.size(); ++i)
         right_rows[i] = match[static_cast<std::size_t>(lorder[i])];
     match.release();
+    work.hold(work.data() + ops::list_bytes(right_rows) -
+              ops::list_bytes(rorder));
     rorder.release();
-    work.hold(work.data() + lists - ops::list_bytes(L) -
-              ops::list_bytes(right.num_rows()));
     return ops::gather_joined(at.columns, lorder, right_rows, "asof", work);
 }
 

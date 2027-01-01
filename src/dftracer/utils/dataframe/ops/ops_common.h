@@ -282,6 +282,11 @@ inline std::uint64_t list_bytes(std::int64_t rows) {
     return static_cast<std::uint64_t>(rows) * sizeof(std::int64_t);
 }
 
+/// What `list` takes, which can be more than its rows do.
+inline std::uint64_t list_bytes(const RowVector& list) {
+    return list.capacity() * sizeof(std::int64_t);
+}
+
 /// The equi keys of both sides, the row order of each by them and the
 /// ordering column, and the right runs of equal equi key.
 struct EquiPlan {
@@ -309,8 +314,7 @@ inline dstd::Result<EquiPlan> equi_plan(
                        named(who, order_rows(keys->lkeys, left.num_rows())));
     DFTRACER_UTILS_TRY(plan.rorder,
                        named(who, order_rows(keys->rkeys, right.num_rows())));
-    work.hold(work.data() + list_bytes(left.num_rows()) +
-              list_bytes(right.num_rows()));
+    work.hold(work.data() + list_bytes(plan.lorder) + list_bytes(plan.rorder));
     DFTRACER_UTILS_TRY(plan.rparts,
                        named(who, right_partitions(keys->requi, plan.rorder,
                                                    keys->rkeys.back(), work)));

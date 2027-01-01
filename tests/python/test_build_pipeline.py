@@ -20,9 +20,9 @@ only_windows = pytest.mark.skipif(sys.platform != "win32", reason="a rule of Win
 def test_the_error_of_the_compiler_comes_first(tmp_path):
     # The source cannot be kept beside the library, which matters less.
     (tmp_path / "broken.cpp").mkdir()
-    with pytest.raises(_build.BuildError, match="no_such_type"):
+    with pytest.raises(_build.BuildError, match="no_such_name"):
         _build.compile_source(
-            "no_such_type x;", "broken", out=tmp_path / f"broken{_build.LIBRARY_SUFFIX}"
+            "int x = no_such_name;", "broken", out=tmp_path / f"broken{_build.LIBRARY_SUFFIX}"
         )
     assert os.listdir(tmp_path) == ["broken.cpp"]
 
@@ -33,6 +33,16 @@ def test_an_output_needs_no_suffix(tmp_path):
         tmp_path / "plain"
     )
     assert (tmp_path / "plain").is_file()
+
+
+@requires_cxx
+def test_a_long_name_builds(tmp_path):
+    # With the folder it stays below the 260 characters that Windows allows by default.
+    name = "p" * (220 - len(str(tmp_path)))
+    assert name
+    out = tmp_path / f"{name}{_build.LIBRARY_SUFFIX}"
+    assert _build.compile_source("int unused;", name, out=out) == str(out)
+    assert out.is_file()
 
 
 @requires_cxx

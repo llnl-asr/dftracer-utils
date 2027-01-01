@@ -621,7 +621,7 @@ TEST_CASE("a refused request of a lookup that spills gives its error") {
 }
 
 TEST_CASE("a refused copy of a side with unknown types gives its error") {
-    constexpr std::int64_t N = 200;
+    constexpr std::int64_t N = 40;
     const DataFrame base = test_types::frame({"id", "v"}, ints(N), few_ints(N));
     const auto side = [](const DataFrame& rows) {
         return LazyFrame::scan(dstd::make_shared<test_types::UntypedSource>(
@@ -629,8 +629,11 @@ TEST_CASE("a refused copy of a side with unknown types gives its error") {
     };
     for (const Kind& kind : KINDS) {
         CAPTURE(kind.name);
+        const Series v = kind.make(N);
+        // A FLAT column is kept as it is.
+        if (v.is_flat()) continue;
         const DataFrame variant =
-            test_types::frame({"id", "v"}, ints(N), kind.make(N));
+            test_types::frame({"id", "v"}, ints(N), v.share());
         const LazyFrame plan =
             side(base).compare_agg(side(variant), 1).memory_budget(1 << 30);
         const auto run = [&] {

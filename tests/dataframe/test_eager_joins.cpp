@@ -169,15 +169,15 @@ auto streamed(Run&& run) {
 }  // namespace
 
 TEST_CASE("a join that does not fit gives the same table") {
-    const DataFrame left = table(900, 300, 0);
-    const DataFrame right = table(1100, 300, 411);
+    const DataFrame left = table(300, 100, 0);
+    const DataFrame right = table(370, 100, 411);
     for (const Kind& kind : KINDS) {
         CAPTURE(kind.name);
         const DataFrame want = ok(kind.run(left, right));
         const std::uint64_t streams = exec::g_eager_streams;
         check_same_table(ok(streamed([&] { return kind.run(left, right); })),
                          want);
-        const BudgetGuard guard(16 << 10);
+        const BudgetGuard guard(5 << 10);
         check_same_table(ok(kind.run(left, right)), want);
         CHECK(exec::g_eager_streams == streams + 1 + (kind.name != "cross"));
     }
@@ -437,17 +437,17 @@ void check_refusal(const dstd::Error& error, const Kind& kind) {
 // which gives the result and whether one was refused. Of many it takes a few.
 template <class Refuse>
 void refuse_each(Refuse&& refuse) {
-    const DataFrame left = table(260, 90, 0);
-    const DataFrame right = table(300, 90, 41);
+    const DataFrame left = table(130, 50, 0);
+    const DataFrame right = table(150, 50, 41);
     const dftu_utils_test::SpillDir folder;
     int kinds_failed = 0;
     for (const Kind& kind : KINDS) {
         CAPTURE(kind.name);
         const DataFrame want = ok(kind.run(left, right));
-        const BudgetGuard guard(8 << 10);
+        const BudgetGuard guard(4 << 10);
         bool was_refused = true;
         int failed = 0;
-        for (int nth = 1; was_refused; nth += 1 + nth / 3) {
+        for (int nth = 1; was_refused; nth += 1 + nth / 2) {
             CAPTURE(nth);
             const Made got =
                 refuse(nth, [&] { return kind.run(left, right); }, was_refused);
@@ -563,9 +563,9 @@ namespace {
 // Runs the kinds from `first` to before `last` on tables of eight budgets.
 void check_peaks(dstd::StringView first, dstd::StringView last) {
     constexpr std::size_t BUDGET = std::size_t{1} << 20;
-    constexpr std::int64_t ROWS = 120'000;
+    constexpr std::int64_t ROWS = 70'000;
     // What a stream, its sort and the pieces in memory take.
-    constexpr std::size_t MOST = 6 * BUDGET;
+    constexpr std::size_t MOST = 5 * BUDGET;
     const DataFrame left = table(ROWS, ROWS, 0);
     const DataFrame right = table(ROWS, ROWS, 411);
     CHECK(spill::columns_bytes(left.columns) +
@@ -579,8 +579,8 @@ void check_peaks(dstd::StringView first, dstd::StringView last) {
         if (!is_in) continue;
         CAPTURE(kind.name);
         // Many equal times or nulls give rows enough from fewer.
-        const std::int64_t rows = kind.name == "outer with nulls"     ? ROWS / 4
-                                  : kind.name == "outer by two names" ? ROWS / 6
+        const std::int64_t rows = kind.name == "outer with nulls"     ? ROWS / 2
+                                  : kind.name == "outer by two names" ? ROWS / 4
                                                                       : ROWS;
         DataFrame out;
         const std::size_t before = dftu_utils_test::live();

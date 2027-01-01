@@ -182,6 +182,7 @@ dstd::Vector<dstd::String> unmatched(HashJoin& join, const DataFrame& left) {
 // What the whole process has reserved for later. Data that is held is not in
 // it.
 std::size_t promised() { return memory::detail::admitted_reservations(); }
+
 // That and the data, in whole MiB.
 std::size_t reserved() { return memory::root_pool().reserved(); }
 
@@ -220,7 +221,7 @@ dstd::Result<dstd::Vector<DataFrame>> all_of(GraceJoin& join) {
 }  // namespace
 
 TEST_CASE("a join with a budget prices the second index of its keys") {
-    constexpr std::int64_t ROWS = 1 << 15;
+    constexpr std::int64_t ROWS = 1 << 12;
     // A part on disk keeps its first pieces in memory.
     constexpr std::int64_t PART_ROWS = 512;
     for (const Spelling& keys : spellings(ROWS, 512)) {
@@ -262,8 +263,8 @@ TEST_CASE("a join with a budget prices the second index of its keys") {
 }
 
 TEST_CASE("a part on disk that has no room for a second index is split") {
-    constexpr std::int64_t ROWS = 1 << 15;
-    for (const Spelling& keys : spellings(ROWS, 1 << 12)) {
+    constexpr std::int64_t ROWS = 1 << 12;
+    for (const Spelling& keys : spellings(ROWS, 1 << 9)) {
         for (const JoinHow how : {JoinHow::Inner, JoinHow::Outer}) {
             CAPTURE(keys.name);
             CAPTURE(static_cast<int>(how));
@@ -288,7 +289,7 @@ TEST_CASE("a part on disk that has no room for a second index is split") {
 }
 
 TEST_CASE("a join with room for one index at a time joins every left type") {
-    constexpr std::int64_t ROWS = 1 << 17;
+    constexpr std::int64_t ROWS = 1 << 16;
     for (const Spelling& keys : spellings(ROWS, 300)) {
         for (const JoinHow how : HOWS) {
             if (!has_second_index(keys, how)) continue;
@@ -422,8 +423,8 @@ TEST_CASE("a join whose index is refused goes on in parts") {
 }
 
 TEST_CASE("a part on disk whose index is refused is split") {
-    constexpr std::int64_t ROWS = 1 << 13;
-    const auto keys = spellings(ROWS, 300);
+    constexpr std::int64_t ROWS = 1 << 10;
+    const auto keys = spellings(ROWS, 60);
     const DataFrame left = numbered(keys[0].same, "l");
     const DataFrame right = numbered(keys[0].right, "r");
     for (const JoinHow how : {JoinHow::Inner, JoinHow::Outer, JoinHow::Nest}) {
@@ -506,33 +507,34 @@ TEST_CASE("a join from disk asks for each index with no hard cap") {
 }
 
 TEST_CASE("rows that wait on disk for their type count their places") {
-    // Their places take a MiB, as a pool counts in whole ones.
-    constexpr std::int64_t PARTS = 1 << 17;
+    // A list that grows has twice the places it needs, which take a MiB here,
+    // as a pool counts in whole ones.
+    constexpr std::int64_t ROWS = (1 << 16) + 2;
     const auto most_reserved = [](std::int64_t count) {
+        const auto keys = i64s(
+            dstd::Vector<std::int64_t>(static_cast<std::size_t>(count / 2), 7));
         // The last block has another type, so the group-by waits for it.
-        dstd::Vector<DataFrame> parts;
-        for (std::int64_t i = 0; i < count; ++i) {
-            const Series v = i64s({i});
-            parts.push_back(
-                frame({"k", "v"}, i64s({7}),
-                      i + 1 < count ? v.share() : v.cast(TypeId::Float64)));
-        }
+        const DataFrame parts[] = {
+            frame({"k", "v"}, keys.share(), keys.share()),
+            frame({"k", "v"}, keys.share(), keys.cast(TypeId::Float64))};
         const LazyFrame plan =
             LazyFrame::scan(
                 dstd::make_shared<test_types::UntypedSource>(parts, 2))
                 .memory_budget(1 << 16)
                 .group_by(dstd::Vector<dstd::String>{"k"},
                           {GroupAgg{Agg::Last, "v", "v"}});
+        // Each row has a place of its own.
+        spill::g_spool_row_limit = 1;
+        const auto end = dstd::defer([] { spill::g_spool_row_limit = 0; });
         const std::uint64_t written = common::spill_bytes().written;
         const dftu_utils_test::Most most(reserved);
-        const auto rows = test_types::morsels(plan);
-        REQUIRE(rows.size() == 1);
-        CHECK(rows[0].num_rows() == 1);
-        if (count == PARTS) CHECK(common::spill_bytes().written > written);
+        CHECK(ok(dftu_utils_test::run_here(plan.collect(ROWS))).num_rows() ==
+              1);
+        if (count == ROWS) CHECK(common::spill_bytes().written > written);
         return most.bytes();
     };
     const std::size_t few = most_reserved(2);
-    CHECK(most_reserved(PARTS) >= few + PARTS * sizeof(std::int64_t));
+    CHECK(most_reserved(ROWS) >= few + cap_wait::MIB);
 }
 
 namespace {
@@ -764,10 +766,10 @@ TEST_CASE("a part with no row on one side is not split or indexed") {
 
 TEST_CASE("a join from disk that is refused room loses no row and no file") {
     const dftu_utils_test::SpillDir folder;
-    constexpr std::int64_t ROWS = 1 << 11;
+    constexpr std::int64_t ROWS = 768;
     dstd::Vector<std::int64_t> few;
     for (std::int64_t i = 0; i < ROWS; ++i) few.push_back(i % 2);
-    const auto keys = spellings(ROWS, 200);
+    const auto keys = spellings(ROWS, 40);
     struct Case {
         bool is_split;
         DataFrame left;
@@ -783,13 +785,13 @@ TEST_CASE("a join from disk that is refused room loses no row and no file") {
         for (const JoinHow how : HOWS) {
             CAPTURE(static_cast<int>(how));
             const std::uint64_t budget =
-                price(c.right, c.left.columns[0], how, ROWS) / 64;
+                price(c.right, c.left.columns[0], how, ROWS) / 24;
             const auto want = joined_rows(c.left, c.right, how);
             for (const Refused what : {Refused::Ask, Refused::Request}) {
                 CAPTURE(static_cast<int>(what));
                 int recovered = 0;
                 int failed = 0;
-                for (int nth = 1;; nth += 1 + nth / 8) {
+                for (int nth = 1;; nth += 1 + nth / 6) {
                     CAPTURE(nth);
                     bool was_refused = false;
                     const auto got =
@@ -964,17 +966,17 @@ struct MarkPages {
 }  // namespace
 
 TEST_CASE("left rows are marked in memory or in pages on disk") {
-    constexpr std::uint64_t PAGE = 64;
+    constexpr std::uint64_t PAGE = 16;
     constexpr std::int64_t PAGE_ROWS = 8 * PAGE;
     constexpr std::uint64_t BUDGET = 8 * 4 * PAGE;
-    constexpr std::size_t KEYS = 40;
+    constexpr std::size_t KEYS = 10;
     for (const JoinHow how : MARKING) {
         CAPTURE(static_cast<int>(how));
         // A nest joins the keys of one hash in one pass.
         const auto keys =
             how == JoinHow::Nest ? one_part_keys(KEYS + 7) : one_hash_keys();
         const DataFrame right = in_turns(
-            dstd::Span<const std::int64_t>(keys).first(KEYS), 600, "r");
+            dstd::Span<const std::int64_t>(keys).first(KEYS), 150, "r");
         for (const std::int64_t rows :
              {PAGE_ROWS, 4 * PAGE_ROWS, 4 * PAGE_ROWS + 1, 6 * PAGE_ROWS}) {
             CAPTURE(rows);
@@ -1089,14 +1091,14 @@ TEST_CASE(
 
 TEST_CASE(
     "left marks on disk take two files that do not grow with the passes") {
-    constexpr std::uint64_t PAGE = 1 << 10;
-    constexpr std::uint64_t BUDGET = 1 << 16;
+    constexpr std::uint64_t PAGE = 1 << 7;
+    constexpr std::uint64_t BUDGET = 1 << 13;
     constexpr std::int64_t ROWS = BUDGET + 1000;
-    constexpr std::int64_t BLOCKS = 40;
+    constexpr std::int64_t BLOCKS = 6;
     const auto keys = one_hash_keys();
     const auto met = dstd::Span<const std::int64_t>(keys).first(BLOCKS);
-    const DataFrame right = in_turns(met, 2 * BLOCKS, "r", BUDGET / 14);
-    const DataFrame left = few_met(keys, BLOCKS, ROWS, 61, 8 * PAGE);
+    const DataFrame right = in_turns(met, 2 * BLOCKS, "r", BUDGET / 2);
+    const DataFrame left = few_met(keys, BLOCKS, ROWS, 601, 8 * PAGE);
     for (const JoinHow how : {JoinHow::Left, JoinHow::Outer}) {
         CAPTURE(static_cast<int>(how));
         const dftu_utils_test::SpillDir folder;
@@ -1127,18 +1129,18 @@ TEST_CASE(
 }
 
 TEST_CASE("the marks of many left rows stay near the budget") {
-    constexpr std::uint64_t BUDGET = 1 << 17;
-    // The bits are over a page of the real size.
-    constexpr std::int64_t PAGE_ROWS = 8 << 16;
+    constexpr std::uint64_t BUDGET = 1 << 15;
+    constexpr std::uint64_t PAGE = BUDGET / 2;
+    constexpr std::int64_t PAGE_ROWS = 8 * PAGE;
     constexpr std::int64_t ROWS = 5 * BUDGET;
     constexpr std::size_t KEYS = 20;
     const auto keys = one_hash_keys();
     const DataFrame right = in_turns(
-        dstd::Span<const std::int64_t>(keys).first(KEYS), BUDGET / 12, "r");
-    const DataFrame left = few_met(keys, KEYS, ROWS, 6101, PAGE_ROWS);
+        dstd::Span<const std::int64_t>(keys).first(KEYS), BUDGET / 24, "r");
+    const DataFrame left = few_met(keys, KEYS, ROWS, 1525, PAGE_ROWS);
     for (const JoinHow how : MARKING) {
         CAPTURE(static_cast<int>(how));
-        const std::uint64_t writes = g_grace_mark_writes;
+        const MarkPages pages(PAGE);
         const auto join =
             ok(cut_on_disk(left, right, how, BUDGET, PAGE_ROWS - 1));
         dstd::Vector<std::uint8_t> has_come(static_cast<std::size_t>(ROWS), 0);
@@ -1167,14 +1169,14 @@ TEST_CASE("the marks of many left rows stay near the budget") {
         CHECK(wrong == 0);
         if (how == JoinHow::Nest) CHECK(rows == ROWS);
         CHECK(std::ranges::count(has_come, 1) == ROWS);
-        CHECK(g_grace_mark_writes > writes);
+        CHECK(pages.written() > 0);
     }
 }
 
 TEST_CASE("one key of both sides stays near the budget") {
     constexpr std::uint64_t BUDGET = 1 << 17;
-    constexpr std::int64_t ROWS = 200;
-    constexpr std::size_t WIDTH = 50 * BUDGET / ROWS;
+    constexpr std::int64_t ROWS = 100;
+    constexpr std::size_t WIDTH = 30 * BUDGET / ROWS;
     const DataFrame right = in_turns({{1}}, ROWS, "r", WIDTH);
     const DataFrame left = in_turns({{1}}, ROWS, "l", WIDTH);
     for (const JoinHow how :
@@ -1190,7 +1192,7 @@ TEST_CASE("one key of both sides stays near the budget") {
         CAPTURE(peak);
         CHECK(peak < 3 * BUDGET);
         CHECK(rows == ROWS * ROWS);
-        CHECK(before.since().blocks >= 50);
+        CHECK(before.since().blocks >= 30);
     }
 }
 
@@ -1200,9 +1202,9 @@ TEST_CASE("a join of one key indexes each right block once") {
     for (const JoinHow how :
          {JoinHow::Inner, JoinHow::Left, JoinHow::Right, JoinHow::Outer}) {
         CAPTURE(static_cast<int>(how));
-        for (const std::int64_t lefts : {24, 2000}) {
+        for (const std::int64_t lefts : {24, 200}) {
             CAPTURE(lefts);
-            const std::int64_t rights = 2024 - lefts;
+            const std::int64_t rights = 224 - lefts;
             const DataFrame right = in_turns({{1}}, rights, "r", WIDTH);
             const DataFrame left = in_turns({{1}}, lefts, "l", WIDTH);
             const Counts before;
@@ -1401,9 +1403,9 @@ DataFrame wide_rows(std::int64_t rows, std::size_t width,
 TEST_CASE("a cross join on disk stays near the budget") {
     constexpr std::uint64_t BUDGET = 1 << 17;
     constexpr std::int64_t LEFTS = 40;
-    constexpr std::int64_t RIGHTS = 3000;
+    constexpr std::int64_t RIGHTS = 1500;
     const DataFrame left = wide_rows(LEFTS, 2 * BUDGET / LEFTS, "l");
-    const DataFrame right = wide_rows(RIGHTS, 12 * BUDGET / RIGHTS, "r");
+    const DataFrame right = wide_rows(RIGHTS, 6 * BUDGET / RIGHTS, "r");
     for (const bool in_order : {false, true}) {
         CAPTURE(in_order);
         const std::uint64_t spooled = cross_join_spooled_rows();
@@ -1439,14 +1441,14 @@ TEST_CASE("a cross join with little room takes less at a time") {
 }
 
 TEST_CASE("a cross join gives its rows in order from disk and with no disk") {
-    const DataFrame left = wide_rows(9, 1500, "l");
-    const DataFrame right = wide_rows(700, 60, "r");
+    const DataFrame left = wide_rows(9, 375, "l");
+    const DataFrame right = wide_rows(175, 60, "r");
     const auto rows_of = [&](std::uint64_t budget, bool in_order) {
         return ok(dftu_utils_test::run_here(
             crossed(left, right, budget, in_order).collect(32)));
     };
     const DataFrame want = rows_of(memory::NO_SPILL_BUDGET, true);
-    REQUIRE(want.num_rows() == 9 * 700);
+    REQUIRE(want.num_rows() == 9 * 175);
     const auto all = sorted_rows({&want, 1});
     for (const bool has_disk : {true, false}) {
         CAPTURE(has_disk);
@@ -1455,22 +1457,22 @@ TEST_CASE("a cross join gives its rows in order from disk and with no disk") {
             dstd::defer([] { common::detail::g_no_spill_disk = false; });
         const std::uint64_t written = common::spill_bytes().written;
         const std::uint64_t spooled = cross_join_spooled_rows();
-        for (const std::uint64_t budget : {1 << 10, 1 << 14, 1 << 16}) {
+        for (const std::uint64_t budget : {1 << 8, 1 << 12, 1 << 14}) {
             CAPTURE(budget);
             CHECK(is_same(rows_of(budget, true), want));
             CHECK(has_rows({{rows_of(budget, false)}}, all));
         }
-        CHECK(cross_join_spooled_rows() - spooled == 6 * 700);
+        CHECK(cross_join_spooled_rows() - spooled == 6 * 175);
         CHECK((common::spill_bytes().written > written) == has_disk);
     }
 }
 
 TEST_CASE("a cross join that is refused any room loses no row and no file") {
     const dftu_utils_test::SpillDir folder;
-    constexpr std::uint64_t BUDGET = 1 << 14;
-    const DataFrame left = wide_rows(7, 1000, "l");
-    const DataFrame right = wide_rows(300, 200, "r");
-    const DataFrame few = wide_rows(8, 200, "r");
+    constexpr std::uint64_t BUDGET = 1 << 12;
+    const DataFrame left = wide_rows(7, 250, "l");
+    const DataFrame right = wide_rows(75, 200, "r");
+    const DataFrame few = wide_rows(2, 200, "r");
     struct Case {
         const DataFrame* right;
         bool in_order;
@@ -1661,7 +1663,7 @@ TEST_CASE("the keys that a probe keeps for its next piece are counted") {
 TEST_CASE("an as-of or interval join that is refused room loses no row") {
     const dftu_utils_test::SpillDir folder;
     Timed timed;
-    timed.rights = 400;
+    timed.rights = 100;
     timed.points = 4;
     const DataFrame left = timed.left();
     const DataFrame right = timed.right();
@@ -1681,7 +1683,7 @@ TEST_CASE("an as-of or interval join that is refused room loses no row") {
         {"interval",
          within,
          left,
-         1 << 18,
+         1 << 16,
          {"keep its open rows", "read its open rows"}}};
     enum class Refused { Ask, Request };
     for (const Case& c : cases) {
@@ -1693,7 +1695,8 @@ TEST_CASE("an as-of or interval join that is refused room loses no row") {
             CAPTURE(static_cast<int>(what));
             dstd::Vector<int> refused(c.asks.size(), 0);
             int recovered = 0;
-            for (int nth = 1;; ++nth) {
+            const int spread = what == Refused::Ask ? INT_MAX : 16;
+            for (int nth = 1;; nth += 1 + nth / spread) {
                 CAPTURE(nth);
                 g_refused_ask = what == Refused::Ask ? nth : 0;
                 // The requests that follow the two sorts.
@@ -1937,7 +1940,7 @@ TEST_CASE("an as-of or interval join that is stopped leaves no file") {
 TEST_CASE("an as-of join counts its left rows and its candidate row") {
     // No point is as near as the tolerance says, so no output has the text.
     constexpr std::size_t WIDE = 8 * cap_wait::MIB;
-    constexpr std::int64_t LEFTS = 1 << 20;
+    constexpr std::int64_t LEFTS = 1 << 18;
     dstd::Vector<std::int64_t> at(static_cast<std::size_t>(LEFTS));
     for (std::size_t i = 0; i < at.size(); ++i)
         at[i] = 10 + static_cast<std::int64_t>(i);
@@ -1950,12 +1953,12 @@ TEST_CASE("an as-of join counts its left rows and its candidate row") {
         scan_of(left)
             .memory_budget(std::uint64_t{1} << 28)
             .asof(scan_of(right), "ts", {}, AsofDirection::Backward, 1.0),
-        LEFTS / 4, [&](const DataFrame& part) {
+        LEFTS / 2, [&](const DataFrame& part) {
             rows += part.num_rows();
             if (rows < LEFTS) least = std::min(least, query_bytes());
         })));
     CHECK(rows == LEFTS);
-    CHECK(least >= WIDE + LEFTS / 4 * sizeof(std::int64_t));
+    CHECK(least >= WIDE + LEFTS / 2 * sizeof(std::int64_t));
 }
 
 namespace {

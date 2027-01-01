@@ -136,6 +136,8 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
                    "a spilled join in order under*"
                    "a nest splits the keys of a bucket*"
                    "text chunks that a gather joins*")
+  elseif(bin_exec STREQUAL "test_eager_joins")
+    set(slow_cases "a join by one key of*" "an outer*" "a join by order of*")
   elseif(bin_exec STREQUAL "test_group_windows")
     set(slow_cases "views folded by window equal a flat copy*"
                    "a cap that refuses the flat copy still*")
@@ -171,6 +173,7 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
   endif()
   # Too slow under a sanitizer for one time limit.
   set(part_ends)
+  set(slow_part_ends)
   if(bin_exec STREQUAL "test_spill"
      AND (DFTRACER_UTILS_ENABLE_TSAN OR DFTRACER_UTILS_ENABLE_ASAN
           OR DFTRACER_UTILS_ENABLE_UBSAN))
@@ -178,7 +181,8 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
   elseif(bin_exec STREQUAL "test_rows_refused"
          AND (DFTRACER_UTILS_ENABLE_TSAN OR DFTRACER_UTILS_ENABLE_ASAN
               OR DFTRACER_UTILS_ENABLE_UBSAN))
-    set(part_ends 3 4 21 22 23 24)
+    set(part_ends 3 4 23 24 25 26 31 32 33)
+    set(slow_part_ends 2 20 21 22)
   elseif(bin_exec STREQUAL "test_group_refused"
          AND (DFTRACER_UTILS_ENABLE_TSAN OR DFTRACER_UTILS_ENABLE_ASAN
               OR DFTRACER_UTILS_ENABLE_UBSAN))
@@ -246,7 +250,8 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
     add_heap_tests(
       dataframe/${bin_exec} ${target_name}
       PART_ENDS ${part_ends}
-      DEBUG_PART_ENDS 3 4 21 22 23 24
+      DEBUG_PART_ENDS 3 4 23 24 25 26 31 32 33
+      SLOW_PART_ENDS ${slow_part_ends}
       SLOW_ON_DEBUG
       "*of four threads*,*plan with*files*,*of a group transform*")
   endif()

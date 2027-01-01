@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -42,43 +43,46 @@ static std::size_t read_size_at(std::string_view dir, std::string_view leaf) {
     return static_cast<std::size_t>(val);
 }
 
-static std::size_t cgroup_room_at(std::string_view root,
-                                  std::string_view cg_path,
-                                  std::string_view limit_leaf,
-                                  std::string_view usage_leaf) {
-    std::size_t room = 0;
+// The file cache in `dir`, which the kernel drops before it refuses memory.
+static std::size_t file_cache_at(std::string_view dir, bool v2) {
+    std::string path(dir);
+    path.append("/memory.stat");
+    FILE *f = std::fopen(path.c_str(), "r");
+    if (!f) return 0;
+    const char *active = v2 ? "active_file" : "total_active_file";
+    const char *inactive = v2 ? "inactive_file" : "total_inactive_file";
+    std::size_t total = 0;
+    char line[256];
+    char key[64];
+    unsigned long long bytes = 0;
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::sscanf(line, "%63s %llu", key, &bytes) == 2 &&
+            (std::strcmp(key, active) == 0 || std::strcmp(key, inactive) == 0))
+            total += static_cast<std::size_t>(bytes);
+    }
+    std::fclose(f);
+    return total;
+}
+
+static std::optional<std::size_t> cgroup_room_at(std::string_view root,
+                                                 std::string_view cg_path,
+                                                 bool v2) {
+    const std::string_view limit_leaf =
+        v2 ? "/memory.max" : "/memory.limit_in_bytes";
+    const std::string_view usage_leaf =
+        v2 ? "/memory.current" : "/memory.usage_in_bytes";
+    std::optional<std::size_t> room;
+    // A parent group can be tighter than the group of the process.
     for_each_cgroup_dir(root, cg_path, [&](std::string_view dir) {
-        std::size_t limit = read_size_at(dir, limit_leaf);
+        const std::size_t limit = read_size_at(dir, limit_leaf);
         if (limit == 0 || limit >= CGROUP_LIMIT_SENTINEL) return false;
         std::size_t usage = read_size_at(dir, usage_leaf);
-        room = usage >= limit ? 0 : limit - usage;
-        return true;
+        usage -= std::min(usage, file_cache_at(dir, v2));
+        const std::size_t here = usage >= limit ? 0 : limit - usage;
+        room = room ? std::min(*room, here) : here;
+        return false;
     });
     return room;
-}
-
-static std::size_t cgroup_v2_limit_at(std::string_view cg_path) {
-    return cgroup_room_at("/sys/fs/cgroup", cg_path, "/memory.max",
-                          "/memory.current");
-}
-
-static std::size_t cgroup_v1_limit_at(std::string_view cg_path) {
-    return cgroup_room_at("/sys/fs/cgroup/memory", cg_path,
-                          "/memory.limit_in_bytes", "/memory.usage_in_bytes");
-}
-
-static std::size_t try_cgroups_v2() {
-    std::string v2_path =
-        read_self_cgroup_paths("/proc/self/cgroup", "memory").v2;
-    if (v2_path.empty()) v2_path = "/";
-    return cgroup_v2_limit_at(v2_path);
-}
-
-static std::size_t try_cgroups_v1() {
-    std::string v1_path =
-        read_self_cgroup_paths("/proc/self/cgroup", "memory").v1;
-    if (v1_path.empty()) v1_path = "/";
-    return cgroup_v1_limit_at(v1_path);
 }
 
 static std::size_t try_proc_meminfo() {
@@ -128,11 +132,11 @@ static std::size_t read_free_memory_now() noexcept {
 }
 
 static std::size_t read_available_memory() {
-    std::size_t avail = try_cgroups_v2();
-    if (avail > 0) return avail;
-    avail = try_cgroups_v1();
-    if (avail > 0) return avail;
-    return read_free_memory_now();
+    const std::size_t free = read_free_memory_now();
+    const auto room =
+        detail::read_cgroup_room("/proc/self/cgroup", "/sys/fs/cgroup");
+    // A full group still has a limit, and 0 would read as "not known".
+    return room ? std::max<std::size_t>(std::min(*room, free), 1) : free;
 }
 
 namespace {
@@ -149,6 +153,15 @@ std::atomic<std::uint64_t> g_process_budget{0};
 }  // namespace
 
 namespace detail {
+
+std::optional<std::size_t> read_cgroup_room(std::string_view proc_file,
+                                            std::string_view root) {
+    const CgroupPaths paths = read_self_cgroup_paths(proc_file, "memory");
+    if (const auto room = cgroup_room_at(root, paths.v2, true)) return room;
+    std::string v1_root(root);
+    v1_root.append("/memory");
+    return cgroup_room_at(v1_root, paths.v1, false);
+}
 
 void set_process_budget(std::size_t bytes) noexcept {
     g_process_budget.store(bytes, std::memory_order_release);

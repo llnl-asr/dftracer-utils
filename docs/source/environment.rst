@@ -241,7 +241,8 @@ Memory and kernels
        ``--memory-budget``), and of each operation on a ``DataFrame`` in
        memory, so work past it spills. ``--memory-budget`` of a tool replaces
        it for that run. Unset or ``0`` uses a
-       third of the available memory (the cgroup limit when there is one). A
+       third of the available memory. In a cgroup with a limit this is at most
+       what is left under the limit, and the file cache counts as free. A
        value that is not a byte size is an error that names the variable.
    * - ``DFTRACER_UTILS_MEM_HARD_LIMIT``
      - 90% of the process limit

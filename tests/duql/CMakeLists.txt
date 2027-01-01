@@ -4,8 +4,8 @@ if(UV_EXECUTABLE)
   add_test(
     NAME duql_grammar
     COMMAND
-      ${UV_EXECUTABLE} run --no-project --python ">=3.10" --with lark python
-      ${CMAKE_SOURCE_DIR}/scripts/check_duql_grammar.py --samples
+      ${UV_EXECUTABLE} run --no-project --python ${UV_TEST_PYTHON} --with lark
+      python ${CMAKE_SOURCE_DIR}/scripts/check_duql_grammar.py --samples
       ${CMAKE_CURRENT_SOURCE_DIR}/grammar_samples.duql)
 else()
   add_test(NAME duql_grammar COMMAND ${CMAKE_COMMAND} -E echo

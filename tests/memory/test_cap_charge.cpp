@@ -37,6 +37,7 @@
 using namespace dftracer::utils;
 using namespace dftracer::utils::memory;
 using namespace dftracer::utils::memory::detail;
+using memory_test::exit_code;
 
 namespace {
 
@@ -4232,10 +4233,6 @@ void ask_beside_giver(CapProbe at, CapProbe stop) {
     ::_exit(0);
 }
 
-int exit_code(int status) {
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-}
-
 bool aborted(int status) {
     return WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
 }
@@ -4804,6 +4801,202 @@ TEST_CASE("an allocation inside a purge never waits for that purge") {
         ::_exit(3);
     });
     CHECK(aborted(without));
+}
+
+// The ways to a promise of memory, true when it is given.
+using Promise = bool (*)(std::size_t bytes);
+const Promise PROMISES[] = {
+    [](std::size_t bytes) {
+        return static_cast<bool>(PoolAccess::reserve(root(), bytes));
+    },
+    [](std::size_t bytes) {
+        return static_cast<bool>(
+            PoolAccess::reserve_past_budget(root(), bytes));
+    },
+    [](std::size_t bytes) { return make_cap_room(bytes); },
+};
+Promise g_promise = nullptr;
+
+// Runs @p body in a child for each way to a promise.
+void check_promises(void (*body)()) {
+    for (const Promise& promise : PROMISES) {
+        CAPTURE(&promise - PROMISES);
+        g_promise = promise;
+        CHECK(exit_code(memory_test::run_in_child(body, 60)) == 0);
+    }
+}
+
+TEST_CASE("a promise gets the run that another thread is giving back") {
+    check_promises([] {
+        set_cap_probe(actor_probe);
+        GivingAtFullCap full(GIVE_BY_TRIM);
+        bool is_given = false;
+        Actor asker;
+        asker.start(CapProbe::RoomWait, 1,
+                    [&] { is_given = g_promise(GIVEN_RUN / 2); });
+        if (!asker.is(Actor::PAUSED)) ::_exit(3);
+        full.giver.finish();
+        asker.finish();
+        ::_exit(is_given ? 0 : 4);
+    });
+}
+
+TEST_CASE("a promise gets the run that is listed again behind its trim") {
+    check_promises([] {
+        // The free ages the run, which is too young to purge.
+        static const GiveBackWay age = {"age",
+                                        [] {
+                                            void* later = allocate(
+                                                GIVEN_RUN + 4 * MIB, 16);
+                                            hold_block(GIVEN_RUN);
+                                            deallocate(later);
+                                        },
+                                        [] { deallocate(g_given); }};
+        set_cap_probe(end_give_back);
+        GivingAtFullCap full(age, CapProbe::AgeMove);
+        // The trim purges the other run after it looked for this one.
+        g_give_end = CapProbe::GiveBack;
+        g_ending = &full.giver;
+        const bool is_given = g_promise(GIVEN_RUN + 8 * MIB);
+        ::_exit(g_ending == nullptr && is_given ? 0 : 3);
+    });
+}
+
+TEST_CASE("a promise with no other thread at work is refused without a wait") {
+    check_promises([] {
+        trim(Mode::All);
+        hold_block(GIVEN_RUN);
+        set_cap_probe(no_wait_probe);
+        CapSettings settings(backed_total() + MIB);
+        ::_exit(g_promise(2 * MIB) ? 3 : 0);
+    });
+}
+
+TEST_CASE("a promise past the whole cap is refused without a wait") {
+    check_promises([] {
+        set_cap_probe(no_wait_probe);
+        GivingAtFullCap full(GIVE_BY_TRIM);
+        ::_exit(g_promise(full.cap + 1) ? 3 : 0);
+    });
+}
+
+TEST_CASE("a give-back that never ends does not hold a promise for ever") {
+    check_promises([] {
+        set_cap_probe(count_waits);
+        GivingAtFullCap full(GIVE_BY_TRIM);
+        const std::uint64_t start = dstd::steady_now_ns();
+        if (g_promise(GIVEN_RUN / 2)) ::_exit(3);
+        if (g_waits.load() != 1) ::_exit(4);
+        // The giver lets go by itself after 30 s.
+        ::_exit(dstd::steady_now_ns() - start < 10'000'000'000ULL ? 0 : 5);
+    });
+}
+
+// Runs whole give-backs of another thread at @p g_give_at of the asker.
+CapProbe g_give_at{};
+thread_local bool t_asks = false;
+void give_back_at(CapProbe point) noexcept {
+    if (t_asks && point == CapProbe::RoomMissed) g_waits.fetch_add(1);
+    if (t_asks && point == g_give_at)
+        std::thread([] {
+            for (int i = 0; i < 8; ++i) page_trim(Mode::Decayed);
+        }).join();
+    actor_probe(point);
+}
+
+TEST_CASE("a promise waits for one give-back while shorter ones end") {
+    check_promises([] {
+        g_give_at = CapProbe::RoomWait;
+        set_cap_probe(give_back_at);
+        GivingAtFullCap full(GIVE_BY_TRIM);
+        t_asks = true;
+        const std::uint64_t start = dstd::steady_now_ns();
+        if (g_promise(GIVEN_RUN / 2)) ::_exit(3);
+        // The time of a promise is 20 ms.
+        ::_exit(dstd::steady_now_ns() - start >= 15'000'000ULL ? 0 : 4);
+    });
+}
+
+TEST_CASE("a promise beside endless short give-backs is refused at once") {
+    check_promises([] {
+        trim(Mode::All);
+        hold_block(GIVEN_RUN);
+        g_give_at = CapProbe::RoomMissed;
+        set_cap_probe(give_back_at);
+        CapSettings settings(backed_total() + MIB);
+        t_asks = true;
+        if (g_promise(2 * MIB)) ::_exit(3);
+        // The first try and one after each of two waits.
+        ::_exit(g_waits.load() == 3 ? 0 : 10 + g_waits.load());
+    });
+}
+
+std::atomic<bool> g_is_giving{false};
+std::atomic<bool> g_may_give{false};
+// A cache that has nothing and takes long to say so.
+std::size_t give_late(void*, std::size_t) noexcept {
+    g_is_giving.store(true);
+    while (!g_may_give.load()) std::this_thread::yield();
+    return 0;
+}
+void count_refused(CapProbe point) noexcept {
+    if (t_asks && point == CapProbe::RoomRefused) g_waits.fetch_add(1);
+}
+
+TEST_CASE("a promise that waited for the caches takes what was freed then") {
+    check_promises([] {
+        const CacheSlot late = attach_cache(give_late, nullptr);
+        trim(Mode::All);
+        hold_block(GIVEN_RUN);
+        set_cap_probe(count_refused);
+        CapSettings settings(backed_total() + MIB);
+        std::thread first([] { g_promise(2 * MIB); });
+        while (!g_is_giving.load()) std::this_thread::yield();
+        bool is_given = false;
+        std::thread second([&] {
+            t_asks = true;
+            is_given = g_promise(GIVEN_RUN / 2);
+        });
+        while (g_waits.load() == 0) std::this_thread::yield();
+        // Time to reach the table that the first one holds. A slow thread
+        // finds the pages before that.
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        deallocate(g_given);
+        g_may_give.store(true);
+        first.join();
+        second.join();
+        ::_exit(is_given ? 0 : 3);
+    });
+}
+
+TEST_CASE("a fork during a purge leaves a promise nothing to wait for") {
+    check_promises([] {
+        set_cap_probe(no_wait_probe);
+        GivingAtFullCap full(GIVE_BY_TRIM);
+        ::_exit(exit_code(memory_test::run_in_child([] {
+            t_actor = nullptr;
+            ::_exit(g_promise(GIVEN_RUN / 2) ? 3 : 0);
+        })));
+    });
+}
+
+// Asks for a promise inside the first purge of the thread that set t_pause.
+void promise_in_purge(CapProbe point) noexcept {
+    if (point == CapProbe::GiveBack && std::exchange(t_pause, false))
+        ::_exit(g_promise(GIVEN_RUN / 2) ? 3 : 0);
+    no_wait_probe(point);
+}
+
+TEST_CASE("a promise inside a purge never waits for another purge") {
+    check_promises([] {
+        void* idle = allocate(GIVEN_PAGES, 16);
+        set_cap_probe(promise_in_purge);
+        GivingAtFullCap full(GIVE_BY_TRIM);
+        deallocate(idle);
+        t_pause = true;
+        page_trim_thread();
+        ::_exit(4);
+    });
 }
 
 std::atomic<int> g_winners{0};

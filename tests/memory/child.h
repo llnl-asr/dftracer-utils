@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_TESTS_MEMORY_CHILD_H
 #define DFTRACER_UTILS_TESTS_MEMORY_CHILD_H
 
+#include <dftracer/utils/common/platform_compat.h>
 #include <fcntl.h>
 #include <no_core_dump.h>
 #include <signal.h>
@@ -11,10 +12,10 @@
 namespace memory_test {
 
 /// The wait status of a forked child that runs @p body with its output
-/// discarded, or -1 when the fork fails. The child leaves with _exit, so the
-/// exit check does not run there. With @p seconds a child that hangs ends by
-/// SIGALRM, and so does this process a little later when the fork or the wait
-/// hangs.
+/// discarded, or -1 when the fork fails. ThreadSanitizer keeps its error
+/// output, which has the report. The child leaves with _exit, so the exit check
+/// does not run there. With @p seconds a child that hangs ends by SIGALRM, and
+/// so does this process a little later when the fork or the wait hangs.
 inline int run_in_child(void (*body)(), unsigned seconds = 0) {
     const unsigned outer = seconds != 0 ? ::alarm(seconds + 10) : 0;
     pid_t pid = ::fork();
@@ -22,7 +23,9 @@ inline int run_in_child(void (*body)(), unsigned seconds = 0) {
         if (seconds != 0) ::alarm(seconds);
         no_core_dump::disable();
         int null = ::open("/dev/null", O_WRONLY);
+#ifndef DFTRACER_UTILS_TSAN_ENABLED
         ::dup2(null, STDERR_FILENO);
+#endif
         ::dup2(null, STDOUT_FILENO);
         ::signal(SIGABRT, SIG_DFL);
         body();
@@ -32,6 +35,13 @@ inline int run_in_child(void (*body)(), unsigned seconds = 0) {
     ::waitpid(pid, &status, 0);
     if (seconds != 0) ::alarm(outer);
     return status;
+}
+
+/// The exit code in a wait status, 128 and the signal for a child that one
+/// ended, or -1 for neither.
+inline int exit_code(int status) {
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
 }
 
 }  // namespace memory_test

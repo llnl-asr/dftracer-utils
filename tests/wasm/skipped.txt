@@ -22,6 +22,8 @@ coro/test_process_timers: first use after shutdown starts nothing
 coro/test_process_timers: the timer thread stays stopped once shutdown stopped it
 dataframe/test_holder: a fork leaves an open holder usable in both processes
 dataframe/test_op_peak_memory: each op stays within its bound at a small budget
+dataframe/test_query_run: a fork at the first use of the queries leaves a child that works
+dataframe/test_query_run: a forked child has queries of its own beside a wait of its parent
 dataframe/test_spill_full_disk: a forked child leaves the run files of its parent
 dstd/test_fs: weakly_canonical ends when the current directory is gone
 dstd/test_process: process_is_alive tells a running process from a gone one
@@ -36,12 +38,22 @@ memory/test_cap_charge: a cold thread takes the free heap that a trim held
 memory/test_cap_charge: a fallible request never waits for bytes on their way out
 memory/test_cap_charge: a fork at the first use leaves the child free to reserve
 memory/test_cap_charge: a fork during a pool update leaves the child free to reserve
+memory/test_cap_charge: a fork during a purge leaves a promise nothing to wait for
 memory/test_cap_charge: a fork during a purge leaves the child nothing to wait for
 memory/test_cap_charge: a fork in a change to the automatic budget keeps it automatic
 memory/test_cap_charge: a forked child's cap wait ignores the parent's waits and bytes
 memory/test_cap_charge: a forked child's own reservations keep its cap wait
+memory/test_cap_charge: a give-back that never ends does not hold a promise for ever
 memory/test_cap_charge: a give-back that starts or ends inside one attempt is seen
 memory/test_cap_charge: a large request waits once
+memory/test_cap_charge: a promise beside endless short give-backs is refused at once
+memory/test_cap_charge: a promise gets the run that another thread is giving back
+memory/test_cap_charge: a promise gets the run that is listed again behind its trim
+memory/test_cap_charge: a promise inside a purge never waits for another purge
+memory/test_cap_charge: a promise past the whole cap is refused without a wait
+memory/test_cap_charge: a promise that waited for the caches takes what was freed then
+memory/test_cap_charge: a promise waits for one give-back while shorter ones end
+memory/test_cap_charge: a promise with no other thread at work is refused without a wait
 memory/test_cap_charge: a purge that never ends does not hold a request for ever
 memory/test_cap_charge: a purged run that another thread takes at once is counted once
 memory/test_cap_charge: a refused request never hides the cached run from another
@@ -187,6 +199,7 @@ dataframe/test_join_spill: a spill stores a repeated text view once per part
 dataframe/test_join_spill: small parts of a collect lie side by side on disk
 dataframe/test_sort_room: a spilled sort writes repeated long strings in small batches
 dataframe/test_sort_room: eager sort spills rows larger than its room and keeps ties in order
+dataframe/test_spill: the file of a few small parts is no larger than twice them
 dataframe/test_spill_full_disk: a collect goes on in the next folder and keeps what it needs
 dataframe/test_spill_full_disk: a collected frame holds its spill bytes until it is destroyed
 dataframe/test_spill_full_disk: a full disk is the error of a collect past its budget

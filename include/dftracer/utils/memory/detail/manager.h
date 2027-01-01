@@ -377,8 +377,9 @@ using CapTry = bool (*)(void* context) noexcept;
  * @brief Try again a request for @p bytes that the hard cap refused, and take
  * room from the caches when it is refused again.
  *
- * One thread at a time takes from the caches. False when the cap still refuses.
- * Call it with no pool lock and no lock of a cache held.
+ * First it waits, for a short time, for the memory that other threads are
+ * giving back. One thread at a time takes from the caches. False when the cap
+ * still refuses. Call it with no pool lock and no lock of a cache held.
  */
 bool retry_with_caches(std::size_t bytes, CapTry is_refused,
                        void* context) noexcept;

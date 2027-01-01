@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_MEMORY_HEAP_PAGE_H
 
 #include <dftracer/utils/memory/detail/heap.h>
+#include <dftracer/utils/memory/detail/manager.h>
 
 #include <cstddef>
 
@@ -81,6 +82,9 @@ void* page_try_allocate_to(std::size_t size, std::size_t align,
 void page_deallocate(void* p) noexcept;
 void page_deallocate(void* p, std::size_t size) noexcept;
 void page_trim(Mode mode) noexcept;
+/// trim_for_room() of this heap.
+bool page_trim_for_room(bool can_wait, CapTry is_refused,
+                        void* context) noexcept;
 void page_trim_thread() noexcept;
 /// Lends the calling thread's heap to page_trim() until page_take_back_heap().
 /// False when the thread has none or lent it already.

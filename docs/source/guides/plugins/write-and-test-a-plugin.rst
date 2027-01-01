@@ -77,7 +77,7 @@ A ``*.test`` file is plain text, in the style of sqllogictest:
 claims, relative to the ``.test`` file. It applies to every ``query`` block
 after it, so the first block needs one and a block before any ``input`` line
 fails with ``no input``. The query text is duql, run the way
-``dftracer_view --duql`` runs it. The expected block holds one tab-separated
+``dftracer_view --query`` runs it. The expected block holds one tab-separated
 row per line, with the column names first, and a blank line ends it. An empty
 expected block expects no rows. A row keeps its spaces and its empty cells as
 written: only the line ending is dropped.

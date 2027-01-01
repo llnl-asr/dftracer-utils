@@ -777,7 +777,7 @@ TEST_SUITE("DFTracerComparator") {
         CHECK(value_of("dur_mean", fine, {}) == 60);
         // The command line wins over the file.
         CHECK(value_of("dur_mean", fine, {"-t", "100000"}) == 20);
-        // Without nodes every event counts, and --duql narrows any config.
+        // Without nodes every event counts, and --query narrows any config.
         CHECK(value_of("count", "", {}) == 11);
         CHECK(value_of("count", "", {"-q", R"(name == "write")"}) == 1);
         CHECK(value_of("count", reads, {"-q", "dur > 50"}) == 1);

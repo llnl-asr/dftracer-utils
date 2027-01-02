@@ -298,6 +298,7 @@ Expected<std::size_t, Error> File::write_vectored_at(
 }
 
 Expected<std::size_t, Error> File::append(ByteView data) const {
+    data = data.subspan(0, std::min(data.size(), MAX_IO_BYTES));
     ssize_t n = -1;
     do {
         n = detail::probed(detail::FileCall::Write, data.size(),

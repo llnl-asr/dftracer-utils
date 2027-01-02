@@ -1314,8 +1314,8 @@ TEST_CASE("samples of dictionary keys keep to a hard limit") {
 
 // Folds the rows of `in`, `rows` at a time and the first ones alone. Their
 // columns keep their encoding.
-dstd::Result<void> give_slices(Fed& run, const DataFrame& in,
-                               std::int64_t rows) {
+static dstd::Result<void> give_slices(Fed& run, const DataFrame& in,
+                                      std::int64_t rows) {
     for (std::int64_t at = 0; at < in.num_rows(); at += rows) {
         Morsel m;
         m.rows = rows;
@@ -1353,8 +1353,8 @@ TEST_CASE("samples of long texts in a dictionary keep to the budget") {
 
 // `rows` rows of 100 keys in a dictionary of numbers, with the code `bad` in
 // some rows from `from` on.
-DataFrame with_bad_code(std::int64_t rows, std::int64_t from,
-                        std::int32_t bad) {
+static DataFrame with_bad_code(std::int64_t rows, std::int64_t from,
+                               std::int32_t bad) {
     DataFrame out = eight_values(numbers(rows, 100));
     dstd::Vector<std::int64_t> entries(100);
     std::iota(entries.begin(), entries.end(), std::int64_t{1000});

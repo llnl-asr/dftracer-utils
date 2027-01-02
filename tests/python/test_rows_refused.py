@@ -199,10 +199,10 @@ _AT = {
     12: ["head", "tail", "past the end", "sort"],
     16: ["take", "take of a list", "ops reverse", "drop_nulls", "drop_nans", "sample"],
     18: ["reverse", "head", "tail"],
+    20: ["filter", "head", "tail"],
     22: ["filter", "ops reverse", "take"],
     24: ["reverse", "drop_nans", "take of a list"],
     26: ["filter", "sample"],
-    30: ["filter", "head", "tail"],
     32: ["head", "tail", "drop_nulls", "reverse"],
     120: ["unstack"],
 }

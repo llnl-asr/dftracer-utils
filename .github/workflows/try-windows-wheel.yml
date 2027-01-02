@@ -1,0 +1,19 @@
+name: Windows wheel
+on:
+  push:
+    branches: [ci/try-windows-wheel]
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
+        with: { node-version: "24" }
+      - run: cd web && npm ci && npm run build
+      - uses: actions/upload-artifact@v7.0.2
+        with: { name: web-dist, path: web/dist/*.html }
+  wheel:
+    needs: web
+    uses: ./.github/workflows/wheel.yml
+    with: { os: windows-2025, rest: "[]" }
+    secrets: inherit

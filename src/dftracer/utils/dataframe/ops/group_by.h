@@ -552,8 +552,26 @@ class GroupByOp final {
     // `rows`.
     Added alone(const Morsel& m, std::uint64_t made,
                 const AggSketches& rows) const;
-    // What a partial of `m` takes, as the last ones did.
-    Added expected(const Morsel& m) const;
+    // What a partial of `m` takes, as the last ones did, or with `groups`
+    // groups when those are more.
+    Added expected(const Morsel& m, std::uint64_t groups = 0) const;
+    std::uint64_t borrowed_rows() const;
+    // How many of the first `count` morsels, which take `all` as the last ones
+    // did, the grant of `bytes` and the free budget hold when their own rows
+    // show more groups.
+    std::size_t within_budget(std::size_t count, const Added& all,
+                              std::uint64_t bytes) const;
+    // Whether `batch` fits `room` with each row a group of its own.
+    bool fits_any_keys(dstd::Span<const Morsel> batch, const Added& all,
+                       std::uint64_t room) const;
+    // Whether it fits with the groups of the base and the few new ones that
+    // some of its rows allow.
+    bool fits_known_keys(dstd::Span<const Morsel> batch,
+                         std::uint64_t room) const;
+    // How many of its first morsels fit with the groups that samples of their
+    // rows show.
+    std::size_t sampled_count(dstd::Span<const Morsel> batch,
+                              std::uint64_t room) const;
     // The first morsels in hand whose partials fit `bytes`, and what they
     // bring.
     dstd::Pair<std::size_t, Added> side_by_side(std::uint64_t bytes) const;

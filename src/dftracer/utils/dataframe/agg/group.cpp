@@ -5,7 +5,8 @@
 #include <dftracer/utils/common/platform_compat.h>  // hardware_concurrency
 #include <dftracer/utils/dataframe/agg/computed.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
-#include <dftracer/utils/dataframe/batch_ops.h>     // concat, take
+#include <dftracer/utils/dataframe/agg/group_sample.h>
+#include <dftracer/utils/dataframe/batch_ops.h>             // concat, take
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/budget_share.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>  // dftu_series
@@ -35,7 +36,6 @@
 #include <dftracer/utils/dstd/concurrent_queue.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/fmt.h>
-#include <dftracer/utils/dstd/hash/constants.h>
 #include <dftracer/utils/dstd/hash/splitmix64.h>  // row hashing
 #include <dftracer/utils/dstd/int128.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -743,23 +743,6 @@ bool any_chunked(dstd::Span<const Series* const> cols) {
     });
 }
 
-// How many groups n rows hold, from how often a probe of them saw each one
-// (Chao1: the groups seen plus those that singletons suggest).
-std::size_t estimate_groups(double seen, double once, double twice,
-                            std::int64_t n) {
-    return static_cast<std::size_t>(std::min(
-        static_cast<double>(n), seen + once * once / (2.0 * (twice + 1))));
-}
-
-std::size_t estimate_groups(const AggState& probe, std::int64_t n) {
-    double f1 = 0, f2 = 0;
-    for (const std::uint64_t c : probe.counts) {
-        f1 += c == 1;
-        f2 += c == 2;
-    }
-    return estimate_groups(static_cast<double>(probe.ngroups()), f1, f2, n);
-}
-
 // The groups `rows` of the frame are expected to show when it holds `groups`
 // in all (uniformly drawn, with a margin).
 std::size_t lane_groups(std::size_t groups, std::int64_t rows) {
@@ -1275,7 +1258,8 @@ static dstd::Result<AggStatePtr> group_agg_lanes(
                         return;
                     }
                     if (first && b == c * AGG_GRAIN) {
-                        const std::size_t all = estimate_groups(*st, n);
+                        const std::size_t all =
+                            estimate_groups(sample_of(st->counts), n);
                         if (all >= static_cast<std::size_t>(MANY_GROUPS))
                             failed.note(st->reserve_groups(
                                 lane_groups(all, lane_rows)));
@@ -1934,77 +1918,16 @@ bool small_state_op(AggOp op) {
     }
 }
 
-// What a probe of the keys' first `rows` rows saw: the groups, how many of
-// them showed once and twice, and the rows of the largest. A group-by that
-// folds the same keys in batches probes them once.
-struct KeyProbe {
-    std::int64_t rows = 0;
-    std::size_t seen = 0;
-    double once = 0;
-    double twice = 0;
-    std::uint64_t top = 0;
-};
-
-// The hash of a null key cell.
-constexpr std::uint64_t NULL_KEY = dftracer::utils::dstd::hash::GOLDEN_RATIO;
-
 std::size_t text_key_bytes(dstd::Span<const Series* const> keys,
                            const spill::RowSpan& of = {});
 
-// The groups the first `rows` rows of flat keys show, counted from the keys'
-// hashes in a table of the hashes: no state, and no value read.
-dstd::Result<KeyProbe> hash_probe(dstd::Span<const KeyView> views,
-                                  dstd::Span<const std::uint8_t> nullable,
-                                  std::int64_t rows) {
-    KeyProbe out;
-    out.rows = rows;
-    const std::size_t cap = std::bit_ceil(static_cast<std::size_t>(rows) * 2);
-    const unsigned shift = 64U - static_cast<unsigned>(std::countr_zero(cap));
-    DFTRACER_UTILS_TRY(Scratch<std::uint64_t> slot,
-                       Scratch<std::uint64_t>::try_make(cap, 0));
-    DFTRACER_UTILS_TRY(Scratch<std::uint32_t> times,
-                       Scratch<std::uint32_t>::try_make(cap, 0));
-    for (std::int64_t i = 0; i < rows; ++i) {
-        std::uint64_t h = 0;
-        for (std::size_t j = 0; j < views.size(); ++j) {
-            const std::uint64_t v = nullable[j] && views[j].is_null(i)
-                                        ? NULL_KEY
-                                        : views[j].hash(i);
-            h = dftracer::utils::dstd::hash::splitmix64(h ^ v);
-        }
-        h |= 1;
-        std::size_t at = static_cast<std::size_t>(h >> shift);
-        while (slot[at] != 0 && slot[at] != h) at = (at + 1) & (cap - 1);
-        if (slot[at] == 0) {
-            slot[at] = h;
-            ++out.seen;
-        }
-        ++times[at];
-    }
-    for (const std::uint32_t c : times) {
-        out.once += c == 1;
-        out.twice += c == 2;
-        out.top = std::max<std::uint64_t>(out.top, c);
-    }
-    return out;
-}
-
-// A key the hash reads in place: a flat column, or text held as views.
-bool hashes_in_place(const Series& c) {
-    return c.encoding() == Encoding::Flat ||
-           (c.encoding() == Encoding::View && byte_text(c.type()));
-}
-
-// What a probe of the keys' first `rows` rows holds: at most four slots a
-// row (a hash and a count each), and a flat copy of those rows of each key
-// the hash cannot read in place.
+// What a probe of the keys' first `rows` rows holds: the sample, and a flat
+// copy of those rows of each key the hash cannot read in place.
 dstd::Result<std::size_t> probe_bytes(dstd::Span<const Series* const> keys,
                                       std::int64_t rows) {
-    constexpr std::size_t HASH_ROW_BYTES =
-        4 * (sizeof(std::uint64_t) + sizeof(std::uint32_t));
-    std::size_t bytes = static_cast<std::size_t>(rows) * HASH_ROW_BYTES;
+    std::size_t bytes = static_cast<std::size_t>(rows) * SAMPLE_ROW_BYTES;
     for (const Series* k : keys) {
-        if (hashes_in_place(*k)) continue;
+        if (reads_in_place(*k)) continue;
         DFTRACER_UTILS_TRY(const Series s, try_slice(*k->handle(), 0, rows));
         bytes = dstd::bits::add_sat(bytes, window_bytes(*k, s, 0, rows));
     }
@@ -2015,10 +1938,10 @@ dstd::Result<std::size_t> probe_bytes(dstd::Span<const Series* const> keys,
 // their hashes, with no state and no value read. Nullopt for a key of a type
 // no group takes, which the driver that runs next reports. Under a hard cap
 // the probe is admitted before it runs.
-dstd::Result<dstd::Optional<KeyProbe>> probe_keys(
+dstd::Result<dstd::Optional<GroupSample>> probe_keys(
     dstd::Span<const Series* const> keys, std::int64_t rows) {
     for (const Series* c : keys)
-        if (!is_orderable_type(c->type())) return dstd::Optional<KeyProbe>();
+        if (!is_orderable_type(c->type())) return dstd::Optional<GroupSample>();
     memory::Reservation room;
     if (memory::explicit_hard_cap() != 0) {
         DFTRACER_UTILS_TRY(const std::size_t need, probe_bytes(keys, rows));
@@ -2030,20 +1953,18 @@ dstd::Result<dstd::Optional<KeyProbe>> probe_keys(
     owned.reserve(keys.size());
     dstd::Vector<KeyView> views;
     views.reserve(keys.size());
-    dstd::Vector<std::uint8_t> nullable;
     for (const Series* c : keys) {
-        if (!hashes_in_place(*c)) {
+        if (!reads_in_place(*c)) {
             DFTRACER_UTILS_TRY(const Series s,
                                try_slice(*c->handle(), 0, rows));
             DFTRACER_UTILS_TRY(Series flat, window_rows(*c, s, 0, rows));
             owned.push_back(std::move(flat));
             c = &owned.back();
         }
-        views.emplace_back(*c);
-        nullable.push_back(c->null_count() > 0 ? 1 : 0);
+        views.emplace_back(*c).null_safe = c->null_count() > 0;
     }
-    DFTRACER_UTILS_TRY(const KeyProbe seen, hash_probe(views, nullable, rows));
-    return dstd::Optional<KeyProbe>(seen);
+    DFTRACER_UTILS_TRY(const GroupSample sample, sample_groups(views, rows));
+    return dstd::Optional<GroupSample>(sample);
 }
 
 // Whether the specs take the layout of the columns: a state of them folds
@@ -2275,20 +2196,19 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_partitioned(
     if (!agg_pack_shape(*layout, keys, values, shape) || !shape.strings)
         return dstd::nullopt;
     layout_room->release();
-    const dstd::Result<dstd::Optional<KeyProbe>> probed =
+    const dstd::Result<dstd::Optional<GroupSample>> probed =
         probe_keys(keys, AGG_GRAIN / 4);
     if (!probed || !*probed ||
         (*probed)->seen < static_cast<std::size_t>(MANY_GROUPS))
         return dstd::nullopt;
-    const KeyProbe& seen = **probed;
+    const GroupSample& seen = **probed;
     // Each packer holds a page a partition, so the partitions are at most
     // PACKED_PAGES_IN_FLIGHT over the packers.
     const std::size_t packers = std::max<std::size_t>(1, parallel_threads());
     const std::size_t threads = std::max<std::size_t>(2, packers);
     const std::size_t PARTITIONS = group_partitions(
-        estimate_groups(static_cast<double>(seen.seen), seen.once, seen.twice,
-                        n),
-        group_state_bytes(specs, keys), PACKED_PARTITIONS, threads, 1,
+        estimate_groups(seen, n), group_state_bytes(specs, keys),
+        PACKED_PARTITIONS, threads, 1,
         std::max<std::size_t>(1, PACKED_PAGES_IN_FLIGHT / packers));
     // A packed row holds text of up to SHORT_TEXT_BYTES, a view's too. The
     // lengths are read before any row is packed, so a long value late in the
@@ -2430,7 +2350,7 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_key_hash(
     dstd::Span<const Series* const> in_keys,
     dstd::Span<const Series* const> in_values, dstd::Span<const AggSpec> specs,
     dstd::Span<const dstd::String> key_names, std::size_t drop_keys = 0,
-    const Computed* cw = nullptr, const KeyProbe* known = nullptr,
+    const Computed* cw = nullptr, const GroupSample* known = nullptr,
     const RoomPlan* plan = nullptr) {
     using Maybe = dstd::Result<dstd::Optional<DataFrame>>;
     auto none = [] { return Maybe(dstd::Optional<DataFrame>()); };
@@ -2472,18 +2392,17 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_key_hash(
         // The groups the keys of the first rows show, how many of them show
         // once and twice, and the rows of the largest: from the keys alone,
         // so no value is read before the route is set.
-        KeyProbe now;
+        GroupSample now;
         if (known != nullptr && known->rows == rows) {
             now = *known;
         } else {
-            const dstd::Result<dstd::Optional<KeyProbe>> probed =
+            const dstd::Result<dstd::Optional<GroupSample>> probed =
                 probe_keys(keys, rows);
             if (!probed) return probed.error();
             if (!*probed) return none();
             now = **probed;
         }
-        const std::size_t estimate = estimate_groups(
-            static_cast<double>(now.seen), now.once, now.twice, n);
+        const std::size_t estimate = estimate_groups(now, n);
         // A key with the rows of more than half a thread folds unevenly in
         // one partition, so it sets the partitions below.
         heavy = now.top * 2 * threads >= static_cast<std::uint64_t>(rows);
@@ -2635,7 +2554,7 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_key_hash(
             const KeyView& kv = kvs[j];
             for (std::int64_t i = b; i < e; ++i) {
                 const std::uint64_t v = nullable[j] && kv.is_null(i - at)
-                                            ? NULL_KEY
+                                            ? NULL_KEY_HASH
                                             : kv.hash(i - at);
                 std::uint64_t& h = hs[static_cast<std::size_t>(i - b)];
                 h = dftracer::utils::dstd::hash::splitmix64(h ^ v);
@@ -2775,7 +2694,7 @@ dstd::Result<DataFrame> group_agg_whole(
     dstd::Span<const Series* const> keys,
     dstd::Span<const Series* const> values, dstd::Vector<AggSpec> specs,
     dstd::Span<const dstd::String> key_names, std::size_t drop_keys = 0,
-    const AggComputed* computed = nullptr, const KeyProbe* known = nullptr,
+    const AggComputed* computed = nullptr, const GroupSample* known = nullptr,
     const RoomPlan* plan = nullptr) {
     dstd::Result<Computed> compiled = compile_computed(computed);
     if (!compiled) return compiled.error();
@@ -2793,16 +2712,15 @@ dstd::Result<DataFrame> group_agg_whole(
     // rows show few groups; many go to the by-key driver with those counts.
     // The keys alone decide, so no fold starts that is then dropped.
     const std::int64_t n = keys.empty() ? 0 : keys[0]->length();
-    KeyProbe first_keys;
+    GroupSample first_keys;
     bool lanes_now = false;
     if (n > AGG_GRAIN && n <= 4 * AGG_GRAIN && !agg_specs_serial(specs) &&
         by_key_eligible(keys, specs)) {
-        const dstd::Result<dstd::Optional<KeyProbe>> probed =
+        const dstd::Result<dstd::Optional<GroupSample>> probed =
             probe_keys(keys, std::min(n, LANE_ROUTE_PROBE));
         if (!probed) return probed.error();
-        const dstd::Optional<KeyProbe>& got = *probed;
-        lanes_now = !got || estimate_groups(static_cast<double>(got->seen),
-                                            got->once, got->twice, n) <
+        const dstd::Optional<GroupSample>& got = *probed;
+        lanes_now = !got || estimate_groups(*got, n) <
                                 static_cast<std::size_t>(LANE_MANY_GROUPS);
         if (got) {
             first_keys = *got;
@@ -2935,10 +2853,10 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_in_batches(
     // The keys' first rows, read once: each batch's by-key driver takes
     // these counts in place of a probe of its own. The values wait for the
     // batches.
-    const dstd::Result<dstd::Optional<KeyProbe>> probed =
+    const dstd::Result<dstd::Optional<GroupSample>> probed =
         probe_keys(keys, ROUTE_PROBE);
     if (!probed) return probed.error();
-    const dstd::Optional<KeyProbe>& known = *probed;
+    const dstd::Optional<GroupSample>& known = *probed;
     if (!known || known->seen < static_cast<std::size_t>(MANY_GROUPS))
         return none();
     // One batch: the aggregates over `cols`, reading a values list of those
@@ -4356,7 +4274,7 @@ dstd::Optional<double> state_estimate(dstd::Span<const Series* const> keys,
                                       std::int64_t n, std::int64_t lanes) {
     constexpr std::int64_t FIRST_ROWS = 16;
     constexpr std::int64_t FEW_ROWS = 256;
-    constexpr double FEW_PAIRS = 8;
+    constexpr std::size_t FEW_PAIRS = 8;
     const std::uint64_t most = memory::resolve_spill_budget(0) / share::CHUNK;
     const dstd::Result<memory::Reservation> object_room =
         admit_tables(object_bytes(keys, values, specs));
@@ -4484,20 +4402,16 @@ dstd::Optional<double> state_estimate(dstd::Span<const Series* const> keys,
         static_cast<double>(st->ngroups());
     std::size_t seen = st->ngroups();
     if (picks < n) {
-        const auto groups_of = [&](std::uint64_t rows) {
-            return static_cast<double>(
-                std::count(st->counts.begin(), st->counts.end(), rows));
-        };
-        const double once = groups_of(1);
-        const double twice = groups_of(2);
-        seen = estimate_groups(static_cast<double>(seen), once, twice, n);
+        const GroupSample sample = sample_of(st->counts);
+        seen = estimate_groups(sample, n);
         // Few pairs say little: one common key can hide keys that never
         // repeat. A row then brings a new group as often as a row of the sample
         // is alone in its group.
-        if (twice < FEW_PAIRS)
-            seen = std::max(seen, static_cast<std::size_t>(
-                                      once / static_cast<double>(picks) *
-                                      static_cast<double>(n)));
+        if (sample.twice < FEW_PAIRS)
+            seen = std::max(
+                seen, static_cast<std::size_t>(
+                          static_cast<double>(sample.once) /
+                          static_cast<double>(picks) * static_cast<double>(n)));
     }
     const auto groups = static_cast<double>(
         lanes == 1 ? seen : lanes * lane_groups(seen, n / lanes));

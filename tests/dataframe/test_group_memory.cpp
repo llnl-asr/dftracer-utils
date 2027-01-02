@@ -62,12 +62,13 @@ struct Fed {
               dstd::make_shared<ops::GroupMemory>(budget, false, can_spill)) {}
     // Beside the other operators of `shared`.
     Fed(const DataFrame& in, dstd::Vector<GroupAgg> aggs, std::uint64_t budget,
-        dstd::SharedPtr<ops::GroupMemory> shared)
+        dstd::SharedPtr<ops::GroupMemory> shared,
+        dstd::Vector<dstd::String> keys = by_k())
         : memory(std::move(shared)) {
         ops::GroupBySpec spec;
         for (const dstd::SharedString& name : in.names)
             spec.columns.emplace_back(name.view());
-        spec.keys = by_k();
+        spec.keys = std::move(keys);
         spec.aggs = std::move(aggs);
         if (spec.columns.back().starts_with(DYN)) {
             spec.dyn = {{AggOp::Sum, 0.0, "s_"}};
@@ -144,6 +145,26 @@ DataFrame numbers(std::int64_t rows, std::int64_t groups) {
     }
     return test_types::frame({"k", "v"}, Series::flat_i64(k.data(), rows),
                              Series::flat_f64(v.data(), rows));
+}
+
+// The keys of `of` beside eight columns of its values.
+DataFrame eight_values(const DataFrame& of) {
+    DataFrame out;
+    out.names.emplace_back("k");
+    out.columns.push_back(of.columns[0].share());
+    for (int c = 0; c < 8; ++c) {
+        out.names.emplace_back(dstd::fmt<"v{}">(c));
+        out.columns.push_back(of.columns[1].share());
+    }
+    return out;
+}
+
+// A wide state for each group of eight_values().
+dstd::Vector<GroupAgg> skews() {
+    dstd::Vector<GroupAgg> out;
+    for (int c = 0; c < 8; ++c)
+        out.push_back(agg(Agg::Skew, dstd::fmt<"v{}">(c), dstd::fmt<"w{}">(c)));
+    return out;
 }
 
 DataFrame texts(dstd::Span<const dstd::String> k) {
@@ -1144,25 +1165,12 @@ TEST_CASE("the merge of states with new groups has its room") {
     constexpr std::int64_t ROWS = 65536;
     const SpillDir dir;
     const Threads threads(4);
-    const auto wide = [](const DataFrame& of) {
-        DataFrame out;
-        out.names.emplace_back("k");
-        out.columns.push_back(of.columns[0].share());
-        for (int c = 0; c < 8; ++c) {
-            out.names.emplace_back(dstd::fmt<"v{}">(c));
-            out.columns.push_back(of.columns[1].share());
-        }
-        return out;
-    };
-    dstd::Vector<GroupAgg> aggs;
-    for (int c = 0; c < 8; ++c)
-        aggs.push_back(
-            agg(Agg::Skew, dstd::fmt<"v{}">(c), dstd::fmt<"s{}">(c)));
-    const DataFrame few = wide(numbers(ROWS, 100));
+    const dstd::Vector<GroupAgg> aggs = skews();
+    const DataFrame few = eight_values(numbers(ROWS, 100));
     constexpr std::size_t BUDGET = 40 * MIB;
-    for (const std::int64_t groups : {10000, 16000}) {
+    for (const std::int64_t groups : {10000, 16000, 17000, 24000}) {
         CAPTURE(groups);
-        const DataFrame many = wide(numbers(2 * ROWS, groups));
+        const DataFrame many = eight_values(numbers(2 * ROWS, groups));
         Fed run(few, aggs, BUDGET);
         ok(run.give(few));
         ok(run.fold());
@@ -1174,6 +1182,100 @@ TEST_CASE("the merge of states with new groups has its room") {
         });
         CHECK(held + peak <= BUDGET + BUDGET / 5);
     }
+}
+
+TEST_CASE("morsels whose rows are all groups keep the budget after others") {
+    constexpr std::int64_t ROWS = 8192;
+    constexpr std::int64_t MORSELS = 12;
+    constexpr std::size_t BUDGET = 16 * MIB;
+    const SpillDir dir;
+    const DataFrame few = numbers(MORSELS * ROWS, 100);
+    const DataFrame many = numbers(MORSELS * ROWS, MORSELS * ROWS);
+    const DataFrame* const parts[] = {&few, &many};
+    const DataFrame in = eight_values(ok(concat(parts)));
+    // The sums are exact in any order.
+    dstd::Vector<GroupAgg> aggs{agg(Agg::Sum, "v0", "s"),
+                                agg(Agg::Count, "", "n")};
+    const DataFrame want = answer(in, aggs);
+    const dstd::Vector<dstd::String> want_names{"k", "s", "n"};
+    for (GroupAgg& each : skews()) aggs.push_back(std::move(each));
+    for (const std::size_t count : {std::size_t{8}, std::size_t{16}}) {
+        CAPTURE(count);
+        const Threads threads(count);
+        Fed run(in, aggs, BUDGET);
+        const Counts before;
+        const std::size_t peak =
+            dftu_utils_test::peak_of([&] { ok(run.give_all(in, ROWS)); });
+        CHECK(peak <= BUDGET + BUDGET / 4);
+        CHECK(before.since().partials >= MORSELS - 1);
+        CHECK(before.since().spills > 0);
+        check_same(ok(ok(run.groups()).select(want_names)), want);
+    }
+}
+
+TEST_CASE("busy keys do not hide the new ones of a morsel") {
+    // Of the later rows half are in 2048 keys and each other one is a group.
+    constexpr std::int64_t ROWS = 65536;
+    constexpr std::int64_t ALL = 3 * ROWS;
+    // The state of one such morsel takes about 90 MB while it grows.
+    constexpr std::size_t BUDGET = 80 * MIB;
+    dstd::Vector<std::int64_t> keys;
+    for (std::int64_t i = 0; i < ALL; ++i)
+        keys.push_back(i < ROWS     ? i % 100
+                       : i % 2 == 0 ? i * 7919 % 4096
+                                    : 4096 + i);
+    DataFrame in = numbers(ALL, 1);
+    in.columns[0] = Series::flat_i64(keys.data(), ALL);
+    in = eight_values(in);
+    const SpillDir dir;
+    const Threads threads(8);
+    Fed run(in, skews(), BUDGET);
+    const std::size_t peak =
+        dftu_utils_test::peak_of([&] { ok(run.give_all(in, ROWS)); });
+    CHECK(peak <= BUDGET + BUDGET / 4);
+}
+
+TEST_CASE("morsels of few groups fold side by side in a small budget") {
+    constexpr std::int64_t ROWS = 8192;
+    constexpr std::int64_t MORSELS = 24;
+    const SpillDir dir;
+    const Threads threads(8);
+    const DataFrame in = eight_values(numbers(MORSELS * ROWS, 100));
+    Fed run(in, skews(), 16 * MIB);
+    const Counts before;
+    ok(run.give_all(in, ROWS));
+    // The first one folds alone and shows the groups.
+    CHECK(before.since().partials == MORSELS - 1);
+    CHECK(before.since().spills == 0);
+}
+
+TEST_CASE("the keys of a row stay together in a sample of a morsel") {
+    // A key that is read in place beside one that is not, 100 pairs in all.
+    constexpr std::int64_t ROWS = 8192;
+    constexpr std::int64_t MORSELS = 24;
+    const SpillDir dir;
+    const Threads threads(8);
+    DataFrame in = eight_values(numbers(MORSELS * ROWS, 100));
+    dstd::Vector<dstd::String> texts;
+    for (const std::int64_t k : in.columns[0].values<std::int64_t>())
+        texts.push_back(dstd::fmt<"key {}">(k));
+    in.names.emplace_back("t");
+    in.columns.push_back(Series::strings(texts).dictionary_encode());
+    constexpr std::size_t BUDGET = 16 * MIB;
+    Fed run(in, skews(), BUDGET,
+            dstd::make_shared<ops::GroupMemory>(BUDGET, false), {"k", "t"});
+    const auto give = [&](std::int64_t at) {
+        Morsel m = flat_morsel(in.slice(at, ROWS));
+        m.columns.back() = in.columns.back().slice(at, ROWS);
+        if (!run.op->take(std::move(m))) ok(run.fold());
+    };
+    give(0);
+    ok(run.fold());
+    const Counts before;
+    for (std::int64_t z = 1; z < MORSELS; ++z) give(z * ROWS);
+    ok(run.fold());
+    CHECK(before.since().partials == MORSELS - 1);
+    CHECK(ok(run.groups()).num_rows() == 100);
 }
 
 TEST_CASE("a small budget folds the values of a median many rows at a time") {

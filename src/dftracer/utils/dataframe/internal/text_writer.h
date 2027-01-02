@@ -6,6 +6,7 @@
 #include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/op_failure.h>
+#include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/dstd/span.h>
@@ -68,10 +69,7 @@ class TextWriter {
         : wide_(is_wide(type, total)) {
         auto* col = new dftu_series();
         col_ = Series{col};
-        const bool text = narrow_varwidth_type(type) == TypeId::String;
-        col->type = !wide_ ? type
-                    : text ? TypeId::LargeString
-                           : TypeId::LargeBinary;
+        col->type = wide_ ? wide_text_type(type) : type;
         col->encoding = Encoding::Flat;
         col->length = static_cast<std::int64_t>(rows);
         col->offsets = std::move(offsets);

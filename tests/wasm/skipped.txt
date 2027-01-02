@@ -179,6 +179,7 @@ dataframe/test_spill: an aggregate drains more runs than files it may open
 dataframe/test_spill: sorts that open their runs at once share the files
 dataframe/test_spill: two sorts at once share the files a process may open
 dataframe/test_spill_full_disk: a file size limit is an error and not the end of the process
+dataframe/test_value_writer: a file size limit is an error at once
 dstd/test_fs: a failed write_file is an error and the next one is whole
 dstd/test_random: random bits need no open file
 dstd/test_random: unique bits differ for each call and need no open file
@@ -241,6 +242,24 @@ dataframe/test_spill_full_disk: a collect goes on in the next folder and keeps w
 dataframe/test_spill_full_disk: a collected frame holds its spill bytes until it is destroyed
 dataframe/test_spill_full_disk: a full disk is the error of a collect past its budget
 dataframe/test_spill_full_disk: the spill limit is the error of each step that spills
+dataframe/test_value_writer: a batch ends before the row that passes the item limit
+dataframe/test_value_writer: a close, a map or a write that fails gives no column
+dataframe/test_value_writer: a column of many buffers closes each file after a write
+dataframe/test_value_writer: a column written in blocks equals the one made in memory
+dataframe/test_value_writer: a copy never returns to a folder that was full
+dataframe/test_value_writer: a file that something cut gives no column
+dataframe/test_value_writer: a finished column is mapped and outlives its writer
+dataframe/test_value_writer: a folder that fills at any block sends its buffers to the next
+dataframe/test_value_writer: a stop ends the work and leaves no file
+dataframe/test_value_writer: a stop in a move to another folder leaves no file
+dataframe/test_value_writer: a writer holds its least bytes and one block
+dataframe/test_value_writer: items of a list written as texts one by one
+dataframe/test_value_writer: many calls make the bytes of one row of a text column
+dataframe/test_value_writer: one list past the item limit is an error that names the column
+dataframe/test_value_writer: pieces with both widths of text offsets keep their text in place
+dataframe/test_value_writer: text past the limit of 32-bit offsets gets 64-bit ones
+dataframe/test_value_writer: the batches of a column share its file
+dataframe/test_value_writer: the next folder can fill in the middle of a copy
 
 # The memory of the process: the page heap, resident bytes, /proc and the debug heap
 memory/test_cap_charge: a request takes the cached span that a purge held

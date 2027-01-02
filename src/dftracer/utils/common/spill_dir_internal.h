@@ -30,7 +30,7 @@ enum class SpillPoint : std::uint8_t {
     FreeRead,
 };
 /// The calls on a spill file, besides its writes, that a test can fail.
-enum class SpillStep : std::uint8_t { Create, Cut, Close };
+enum class SpillStep : std::uint8_t { Create, Cut, Close, Map };
 #if DFTRACER_UTILS_TEST_PROBES
 inline std::atomic<void (*)(SpillPoint)> g_spill_hook{nullptr};
 /// Acts as a system that does not tell the pid namespace.
@@ -248,6 +248,15 @@ struct SpillFakes {
 };
 inline std::atomic<const SpillFakes*> g_spill_fakes{nullptr};
 #endif
+/// The errno that a test wants for a `step` in `dir` that worked, or 0.
+inline int fake_errno([[maybe_unused]] SpillStep step,
+                      [[maybe_unused]] dstd::PathView dir) {
+#if DFTRACER_UTILS_TEST_PROBES
+    const auto* fakes = g_spill_fakes.load();
+    if (fakes && fakes->step) return fakes->step(step, dir);
+#endif
+    return 0;
+}
 
 /// A writable local directory that can hold spill files, with its free bytes.
 struct SpillBase {

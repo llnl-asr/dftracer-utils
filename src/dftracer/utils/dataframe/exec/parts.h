@@ -113,7 +113,9 @@ dstd::Result<void> add_slices(PartHolder& to, std::int64_t rows,
 /// The join of the parts of one result, a chunk of each column for each part.
 /// The parts reach ConcatPlan as they arrived and it aligns them to the output
 /// schema, so a part that needs a type conversion or a null fill is copied back
-/// in memory for that column only. Join each column one time, then finish.
+/// in memory for that column only. Where text in a file has 32-bit offsets in
+/// one part and 64-bit ones in another, only the offsets are written again (see
+/// spill::PartFile::widen_offsets). Join each column one time, then finish.
 class PartJoin {
    public:
     /// At least two parts. Under a hard cap the join is admitted first, and the

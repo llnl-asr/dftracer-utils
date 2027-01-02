@@ -4,10 +4,14 @@
 
 #include <dftracer/utils/common/spill_file.h>
 #include <dftracer/utils/common/test_probes.h>
-#include <dftracer/utils/dataframe/agg.h>        // AggState, AggStatePtr
+#include <dftracer/utils/dataframe/agg.h>  // AggState, AggStatePtr
+#include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/byte_writer.h>
+#include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
 #include <dftracer/utils/dataframe/lazyframe.h>  // Cursor, Morsel
 #include <dftracer/utils/dataframe/series.h>
+#include <dftracer/utils/dstd/byte_view.h>
+#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -15,6 +19,7 @@
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/ptr_hash.h>
 #include <dftracer/utils/dstd/result.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/pool.h>
@@ -164,6 +169,9 @@ using BufferExtents = dstd::HashMap<const void*, std::size_t, dstd::PtrHash>;
 std::size_t new_buffer_bytes(dstd::Span<const Series> cols,
                              BufferExtents& seen);
 
+/// Whether the bytes of `view` are in such a file.
+bool is_in_part_file(const BufferView& view);
+
 /// Give the private codes of a spill, or its views, the encoding and the shared
 /// values of `original`.
 void restore_shared(dftu_series& codes, const dftu_series& original);
@@ -191,6 +199,13 @@ class PartFile {
     /// thread at a time.
     dstd::Result<dstd::Vector<Series>> append(dstd::Span<const Series> cols);
 
+    /// The 32-bit offsets of each FLAT text column of `texts` as 64-bit ones,
+    /// for columns whose text stays where it is. They are written block by
+    /// block to a file of their own, as a @ref BufferWriter does. Call it from
+    /// any thread.
+    static dstd::Result<dstd::Vector<BufferView>> widen_offsets(
+        dstd::Span<const dftu_series* const> texts);
+
     /// Mapped bytes of a part of the file from `at` on. A mapping keeps the
     /// whole part on the disk, so it holds the charge of that part too.
     struct Segment {
@@ -217,6 +232,62 @@ class PartFile {
     dstd::SharedPtr<const Segment> segment_;
     /// The part of the file that `segment_` maps.
     dstd::SharedPtr<const common::SpillPart> mapped_part_;
+};
+
+/// Writes one buffer of a column that can be larger than memory. Its bytes
+/// wait in a write buffer, and a full one goes to a file that stays one file in
+/// one directory (see common::SpillFile::append_whole), so a short buffer makes
+/// none. Needs files that can be mapped. For one thread.
+class BufferWriter {
+   public:
+    using Move = common::SpillFile::Move;
+
+    /// `block` bytes wait, a multiple of the width of what the caller writes
+    /// at @ref next. With `closes` the file is closed after each write.
+    static dstd::Result<BufferWriter> try_make(std::size_t block,
+                                               bool closes = false);
+
+    /// Each call that writes asks `move.stop` once a block.
+    dstd::Result<void> put(dstd::ByteView bytes, const Move& move);
+    /// @ref move_offsets to the end of the buffer.
+    template <class To, class From, class By>
+    dstd::Result<void> put_offsets(const From* from, std::int64_t n, By by,
+                                   const Move& move) {
+        while (n > 0) {
+            const std::int64_t some =
+                std::min(n, static_cast<std::int64_t>(room() / sizeof(To)));
+            move_offsets(from, some, by, reinterpret_cast<To*>(next()));
+            DFTRACER_UTILS_TRY_VOID(
+                wrote(static_cast<std::size_t>(some) * sizeof(To), move));
+            from += some;
+            n -= some;
+        }
+        return {};
+    }
+    /// Where the next bytes go and how many fit, at least one, for a caller
+    /// that writes them itself and then adds their count with @ref wrote.
+    std::uint8_t* next() noexcept { return writable(wait_) + used_; }
+    std::size_t room() const noexcept { return wait_.size() - used_; }
+    dstd::Result<void> wrote(std::size_t bytes, const Move& move) {
+        used_ += bytes;
+        return room() == 0 ? flush(move) : dstd::Result<void>{};
+    }
+
+    /// The bytes, and the end of the writer: a copy in memory of its size, or
+    /// the file, closed and mapped. The space of the file goes with the last
+    /// window over them, and its name at once.
+    dstd::Result<BufferView> finish(const Move& move);
+
+   private:
+    BufferWriter(BufferView wait, bool closes)
+        : wait_(std::move(wait)), closes_(closes) {}
+    dstd::Result<void> flush(const Move& move);
+    dstd::Result<void> write(dstd::ByteView block, const Move& move);
+
+    BufferView wait_;
+    std::size_t used_ = 0;
+    bool closes_;
+    dstd::UniquePtr<common::SpillFile> file_;
 };
 
 /// Appends morsels (columns + row count) to a spill file of its own.

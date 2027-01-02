@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/exec/parts.h>
 #include <dftracer/utils/dataframe/internal/budget_share.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
 #include <dftracer/utils/dataframe/lazy/common.h>
 #include <dftracer/utils/dstd/algorithm.h>
 #include <dftracer/utils/dstd/bits.h>
@@ -38,6 +40,80 @@ bool make_flat(dstd::Vector<Series>& columns) {
         c = std::move(*flat);
     }
     return true;
+}
+
+bool is_in_file(const dftu_series& s) {
+    return spill::is_in_part_file(s.data) ||
+           std::ranges::any_of(s.nested, [](const dftu_nested& n) {
+               return is_in_file(*n.series);
+           });
+}
+
+// Whether `a` and `b` have one type but for the width of the offsets of texts,
+// and all their texts are FLAT.
+bool is_same_but_width(const dftu_series& a, const dftu_series& b) {
+    if (narrow_varwidth_type(a.type) != narrow_varwidth_type(b.type) ||
+        !a.params.same(a.type, b.params))
+        return false;
+    if (a.type != b.type && !is_text_field_type(a.type)) return false;
+    if (!is_nested(a.type) && !is_text_field_type(a.type)) return true;
+    return a.encoding == Encoding::Flat && b.encoding == Encoding::Flat &&
+           std::ranges::equal(a.nested, b.nested,
+                              [](const dftu_nested& x, const dftu_nested& y) {
+                                  return x.name == y.name &&
+                                         is_same_but_width(*x.series,
+                                                           *y.series);
+                              });
+}
+
+// Gives the texts of `pieces`, which are is_same_but_width() and have no other
+// owner, one width.
+dstd::Result<void> meet_widths(dstd::Span<dftu_series* const> pieces) {
+    if (is_text_field_type(pieces.front()->type)) {
+        dstd::Vector<dftu_series*> narrow;
+        for (dftu_series* piece : pieces)
+            if (!piece->wide_offsets()) narrow.push_back(piece);
+        if (narrow.empty() || narrow.size() == pieces.size()) return {};
+        const dstd::Vector<const dftu_series*> texts(narrow.begin(),
+                                                     narrow.end());
+        DFTRACER_UTILS_TRY(auto offsets, spill::PartFile::widen_offsets(texts));
+        for (std::size_t i = 0; i < narrow.size(); ++i) {
+            narrow[i]->offsets = std::move(offsets[i]);
+            narrow[i]->type = wide_text_type(narrow[i]->type);
+        }
+        return {};
+    }
+    if (!is_nested(pieces.front()->type)) return {};
+    for (std::size_t c = 0; c < pieces.front()->nested.size(); ++c) {
+        dstd::Vector<dftu_series*> children;
+        children.reserve(pieces.size());
+        for (dftu_series* piece : pieces) {
+            auto& child = piece->nested[c].series;
+            child = adopt_series(new dftu_series(*child));
+            children.push_back(child.get());
+        }
+        DFTRACER_UTILS_TRY_VOID(meet_widths(children));
+    }
+    return {};
+}
+
+// The chunks of one column whose types differ, joined.
+dstd::Result<Series> join_types(dstd::Vector<Series> chunks) {
+    const bool keeps_text =
+        std::ranges::any_of(
+            chunks, [](const Series& s) { return is_in_file(*s.handle()); }) &&
+        std::ranges::all_of(chunks, [&](const Series& s) {
+            return is_same_but_width(*chunks.front().handle(), *s.handle());
+        });
+    if (!keeps_text) return join_parts(lazy_internal::column_ptrs(chunks));
+    dstd::Vector<dftu_series*> pieces;
+    pieces.reserve(chunks.size());
+    for (Series& s : chunks) {
+        s = s.share();
+        pieces.push_back(s.handle());
+    }
+    DFTRACER_UTILS_TRY_VOID(meet_widths(pieces));
+    return chunked_column(std::move(chunks));
 }
 
 }  // namespace
@@ -201,7 +277,7 @@ void PartJoin::join(std::size_t c) {
         return s.data_type() == chunks->front().data_type();
     });
     auto column = is_one_type ? chunked_column(std::move(*chunks))
-                              : join_parts(lazy_internal::column_ptrs(*chunks));
+                              : join_types(std::move(*chunks));
     if (column)
         out_.columns[c] = std::move(*column);
     else

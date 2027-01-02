@@ -6,6 +6,7 @@
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/filesystem_info.h>
+#include <dftracer/utils/common/spill_dir_internal.h>
 #include <dftracer/utils/common/spill_file.h>
 #include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
@@ -123,11 +124,11 @@ void write_validity(const dftu_series& s, void* to) {
 
 void release_use(void* context);
 
+}  // namespace
+
 bool is_in_part_file(const BufferView& view) {
     return view.block() && view.block().get()->is_released_by(release_use);
 }
-
-}  // namespace
 
 namespace {
 void add_new_bytes(const dftu_series* c, BufferExtents& seen,
@@ -696,6 +697,35 @@ struct SegmentUse : dftracer::utils::dstd::HeapObject {
 
 void release_use(void* context) { delete static_cast<SegmentUse*>(context); }
 
+// The `bytes` bytes from `at` of the file in `segment`, which keep it mapped.
+BufferView window_of(dstd::SharedPtr<const PartFile::Segment> segment,
+                     std::uint64_t at, std::size_t bytes) {
+    auto* const start =
+        static_cast<std::uint8_t*>(segment->addr) + (at - segment->at);
+    return BufferView(memory::Block::borrow(
+        start, bytes, release_use, new SegmentUse{{}, std::move(segment)}));
+}
+
+// Maps the `bytes` bytes of `file`, a file of `part`, from the page at `from`
+// on.
+dstd::Result<dstd::SharedPtr<const PartFile::Segment>> map_file(
+    const dstd::File& file, const common::SpillPart& part, std::uint64_t from,
+    std::size_t bytes) {
+    void* const map = ::mmap(nullptr, bytes, PROT_READ, MAP_SHARED,
+                             file.native_handle(), static_cast<off_t>(from));
+    const int error = map == MAP_FAILED
+                          ? errno
+                          : common::detail::fake_errno(
+                                common::detail::SpillStep::Map, part.dir);
+    if (error == 0)
+        return dstd::SharedPtr<const PartFile::Segment>(
+            dstd::make_shared<PartFile::Segment>(map, bytes, from,
+                                                 part.charge));
+    if (map != MAP_FAILED) ::munmap(map, bytes);
+    return common::spill_error("map a file in", part.dir,
+                               dstd::internal::errno_error(error, "mmap"));
+}
+
 // The end of the segment at `from` of a file with `end` bytes: at least `end`,
 // and past it no further than the largest file the process may make.
 std::uint64_t segment_end(std::uint64_t from, std::uint64_t end) {
@@ -983,21 +1013,96 @@ dstd::Result<dstd::SharedPtr<const PartFile::Segment>> PartFile::map_segment(
     if (!resized)
         return common::spill_error("extend a file in", part->dir,
                                    resized.error());
-    auto bytes = static_cast<std::size_t>(to - from);
-    const auto map_it = [&] {
-        return ::mmap(nullptr, bytes, PROT_READ, MAP_SHARED,
-                      part->file.native_handle(), static_cast<off_t>(from));
-    };
-    void* map = map_it();
-    if (map == MAP_FAILED && to != end) {
-        bytes = static_cast<std::size_t>(end - from);
-        map = map_it();
+    auto mapped =
+        map_file(part->file, *part, from, static_cast<std::size_t>(to - from));
+    if (!mapped && to != end)
+        mapped = map_file(part->file, *part, from,
+                          static_cast<std::size_t>(end - from));
+    return mapped;
+}
+
+dstd::Result<dstd::Vector<BufferView>> PartFile::widen_offsets(
+    dstd::Span<const dftu_series* const> texts) {
+    DFTRACER_UTILS_TRY(BufferView spare, try_make_buffer(SPOOL_WRITE_BYTES));
+    const common::SpillFile::StopCheck never{};
+    const BufferWriter::Move move{{writable(spare), spare.size()}, never};
+    DFTRACER_UTILS_TRY(BufferWriter out,
+                       BufferWriter::try_make(SPOOL_WRITE_BYTES));
+    constexpr std::int32_t NO_ROWS = 0;
+    for (const dftu_series* text : texts) {
+        const std::int32_t* from =
+            text->length > 0 ? dftu_series_offsets(text) : &NO_ROWS;
+        DFTRACER_UTILS_TRY_VOID(out.put_offsets<std::int64_t>(
+            from, text->length + 1, std::int64_t{0}, move));
     }
-    if (map == MAP_FAILED)
-        return common::spill_error("map a file in", part->dir,
-                                   dstd::internal::errno_error(errno, "mmap"));
-    return dstd::SharedPtr<const Segment>(
-        dstd::make_shared<Segment>(map, bytes, from, part->charge));
+    DFTRACER_UTILS_TRY(const BufferView all, out.finish(move));
+    dstd::Vector<BufferView> each;
+    each.reserve(texts.size());
+    std::size_t at = 0;
+    for (const dftu_series* text : texts) {
+        const std::size_t bytes =
+            offsets_bytes(TypeId::LargeString, text->length);
+        each.push_back(all.slice(at, bytes));
+        at += bytes;
+    }
+    return each;
+}
+
+dstd::Result<BufferWriter> BufferWriter::try_make(std::size_t block,
+                                                  bool closes) {
+    DFTRACER_UTILS_TRY(BufferView wait, try_make_buffer(block));
+    return BufferWriter(std::move(wait), closes);
+}
+
+dstd::Result<void> BufferWriter::put(dstd::ByteView bytes, const Move& move) {
+    while (!bytes.empty()) {
+        const std::size_t n = std::min(bytes.size(), room());
+        if (n == wait_.size()) {
+            DFTRACER_UTILS_TRY_VOID(write(bytes.subspan(0, n), move));
+        } else {
+            std::memcpy(next(), bytes.data(), n);
+            DFTRACER_UTILS_TRY_VOID(wrote(n, move));
+        }
+        bytes = bytes.subspan(n);
+    }
+    return {};
+}
+
+dstd::Result<void> BufferWriter::flush(const Move& move) {
+    const std::size_t n = std::exchange(used_, 0);
+    return write({wait_.data(), n}, move);
+}
+
+dstd::Result<void> BufferWriter::write(dstd::ByteView block, const Move& move) {
+    if (move.stop) DFTRACER_UTILS_TRY_VOID(move.stop());
+    coro::BlockingRegion blocking;
+    if (!file_) {
+        DFTRACER_UTILS_TRY(
+            file_, common::SpillFile::create(common::SpillFile::Name::Kept));
+    }
+    const auto at = file_->append_whole(block, move);
+    if (!at) return at.error();
+    return closes_ ? file_->close() : dstd::Result<void>{};
+}
+
+dstd::Result<BufferView> BufferWriter::finish(const Move& move) {
+    if (!file_) {
+        DFTRACER_UTILS_TRY(BufferView out,
+                           try_copy_buffer(wait_.data(), used_));
+        wait_ = {};
+        return out;
+    }
+    if (used_ != 0) DFTRACER_UTILS_TRY_VOID(flush(move));
+    wait_ = {};
+    coro::BlockingRegion blocking;
+    DFTRACER_UTILS_TRY_VOID(file_->close());
+    DFTRACER_UTILS_TRY(const dstd::File in, file_->open_whole());
+    const auto bytes = static_cast<std::size_t>(file_->size());
+    DFTRACER_UTILS_TRY(auto mapped,
+                       map_file(in, *file_->place(0).part, 0, bytes));
+    // The mapping keeps the bytes and their charge.
+    file_.reset();
+    return window_of(std::move(mapped), 0, bytes);
 }
 
 dstd::Result<dstd::Vector<Series>> PartFile::append(
@@ -1062,9 +1167,7 @@ dstd::Result<dstd::Vector<Series>> PartFile::append(
         segment_ = std::move(*mapped);
         mapped_part_ = room.part;
     }
-    const BufferView written(memory::Block::borrow(
-        static_cast<std::uint8_t*>(segment_->addr) + (room.at - segment_->at),
-        region.bytes, release_use, new SegmentUse{{}, segment_}));
+    const BufferView written = window_of(segment_, room.at, region.bytes);
     for (std::size_t i = 0; i < cols.size(); ++i)
         out.push_back(plans[i].from ? Series{mapped_column(
                                           plans[i], *cols[i].handle(), written)}

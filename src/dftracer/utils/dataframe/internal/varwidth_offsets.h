@@ -23,6 +23,12 @@ constexpr bool same_offset_family(TypeId a, TypeId b) noexcept {
     return a != b && narrow_varwidth_type(a) == narrow_varwidth_type(b);
 }
 
+/// The type with 64-bit offsets of the text type `type`.
+constexpr TypeId wide_text_type(TypeId type) noexcept {
+    return narrow_varwidth_type(type) == TypeId::String ? TypeId::LargeString
+                                                        : TypeId::LargeBinary;
+}
+
 /// Whether a FLAT column of `type` has offsets: a text, a list or a map.
 constexpr bool has_offsets(TypeId type) noexcept {
     switch (type) {
@@ -56,15 +62,19 @@ constexpr std::size_t nulls_bytes(const DataType& type,
     return cells + static_cast<std::size_t>((n + 7) / 8);
 }
 
+/// Writes the `n` offsets at `from` to `to`, each with `by` added.
+template <class To, class From, class By>
+void move_offsets(const From* from, std::int64_t n, By by, To* to) {
+    for (std::int64_t i = 0; i < n; ++i) to[i] = static_cast<To>(from[i] + by);
+}
+
 /// The `n + 1` offsets at `from` counted from the first of them.
 template <class Off>
 dstd::Result<BufferView> offsets_from_zero(const Off* from, std::int64_t n) {
     DFTRACER_UTILS_TRY(
         BufferView out,
         try_make_buffer((static_cast<std::size_t>(n) + 1) * sizeof(Off)));
-    Off* const to = reinterpret_cast<Off*>(writable(out));
-    const Off base = from[0];
-    for (std::int64_t i = 0; i <= n; ++i) to[i] = from[i] - base;
+    move_offsets(from, n + 1, -from[0], reinterpret_cast<Off*>(writable(out)));
     return out;
 }
 

@@ -1283,7 +1283,8 @@ TEST_CASE("a join with no disk takes the memory that it needs") {
             CHECK(got.error().is(dstd::Condition::OutOfMemory));
             const dstd::StringView text = got.error().c_str();
             CAPTURE(text);
-            CHECK(text.starts_with("join: "));
+            // The scan can meet the limit that the join has used up.
+            CHECK((text.starts_with("join: ") || text.starts_with("scan: ")));
         };
         const auto within = [](auto join, std::size_t room) {
             const cap_wait::CapRoom cap(room);

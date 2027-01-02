@@ -219,6 +219,7 @@ dataframe/test_eager_budget: a filtering join past the budget keeps its rows
 dataframe/test_eager_budget: a join past the budget keeps its rows and their order
 dataframe/test_eager_budget: a join with many matches keeps the heap near the budget
 dataframe/test_eager_budget: a list of structs past the budget leaves as columns
+dataframe/test_eager_budget: a lookup of many rows keeps the heap near the budget
 dataframe/test_eager_budget: a lookup past the budget keeps its rows and their order
 dataframe/test_eager_budget: a sample of a column in chunks does not join it
 dataframe/test_eager_budget: an explode of empty lists counts the rows it makes

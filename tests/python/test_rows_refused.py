@@ -289,11 +289,11 @@ _STEPS = {
     "to_ipc of a frame": ("arrow ipc write",),
     "join of categories": ("from_arrow",),
     "join of category chunks": ("joined_dictionary",),
-    "add of moved labels": ("align: join", "align", "add"),
+    "add of moved labels": ("align: join: sort", "align: join", "align", "add"),
     "nlargest of a frame": ("nlargest", "take"),
     "nsmallest of a frame": ("nsmallest", "take"),
-    "align": ("align: join", "align"),
-    "align of frames": ("align: join", "align"),
+    "align": ("align: join: sort", "align: join", "align"),
+    "align of frames": ("align: join: sort", "align: join", "align"),
 }
 _WANT = {
     "take": "2499999",

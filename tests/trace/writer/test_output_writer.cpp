@@ -43,6 +43,10 @@
 #include <cstring>
 #include <limits>
 
+#if DFTRACER_UTILS_TEST_PROBES
+#include <disk_room.h>
+#endif
+
 using namespace dftracer::utils;
 using namespace dftracer::utils::trace::writer;
 using namespace dftu_utils_test;
@@ -889,8 +893,7 @@ TEST_SUITE("trace.writer.output_writer") {
                     break;
                 }
                 const auto code = common::errorcode_of(done.error());
-                CHECK((code == common::ErrorCode::Io ||
-                       code == dftu_utils_test::PAST_LIMIT_CODE));
+                CHECK(code == dftu_utils_test::PAST_LIMIT_CODE);
                 CHECK(done.error().message().find(
                           dftu_utils_test::PAST_LIMIT_TEXT) !=
                       dstd::StringView::npos);
@@ -903,6 +906,26 @@ TEST_SUITE("trace.writer.output_writer") {
             CHECK(rows_in(next->files) == 30);
         }
     }
+
+#if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("a full disk has an error code of its own") {
+        const auto keys = group_keys(5);
+        for (const bool by_key : {false, true}) {
+            CAPTURE(by_key);
+            TestEnvironment env(0);
+            OutputOptions o =
+                records_to(env.dir() / (by_key ? "keyed" : "t.pfw.gz"));
+            o.header_args_json = dstd::String(KEYED_HEADER_ARGS);
+            if (by_key) o.partition_by.push_back("k");
+            const dftu_utils_test::DiskRoom room(0);
+            const auto done = run(o, one(keyed(keys, 3000)));
+            default_runtime().wait_all();
+            REQUIRE_FALSE(done.has_value());
+            CHECK(common::errorcode_of(done.error()) ==
+                  common::ErrorCode::NoSpace);
+        }
+    }
+#endif
 
     TEST_CASE("mode error refuses a target created after open") {
         TestEnvironment env(0);

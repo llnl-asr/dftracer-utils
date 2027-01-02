@@ -526,7 +526,9 @@ dstd::String slot_text(std::int64_t value) {
 
 dstd::Error io_error(dstd::StringView what, dstd::PathView path,
                      const dstd::Error& cause) {
-    return common::make_error<"{} {}: {}">(ErrorCode::Io, what, path.str(),
+    const ErrorCode code =
+        cause.is(dstd::Condition::NoSpace) ? ErrorCode::NoSpace : ErrorCode::Io;
+    return common::make_error<"{} {}: {}">(code, what, path.str(),
                                            cause.message())
         .error();
 }

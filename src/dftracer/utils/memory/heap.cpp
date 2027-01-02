@@ -236,7 +236,7 @@ namespace {
 
 // The one counter the hard cap meets: the bytes the heap backs.
 std::atomic<std::size_t> g_backed{0};
-thread_local CapSnapshot* t_snapshot = nullptr;
+thread_local const CapSnapshot* t_snapshot = nullptr;
 // Why the thread's last backing failed, and the cap that refused it, for the
 // abort message and a typed refusal.
 thread_local Refused t_refused = Refused::No;
@@ -342,14 +342,24 @@ CapSnapshot::CapSnapshot() noexcept : nested_(t_snapshot != nullptr) {
 }
 
 CapSnapshot::CapSnapshot(std::size_t hard) noexcept : CapSnapshot() {
-    if (nested_) return;
+    if (!nested_) fix(hard);
+}
+
+CapSnapshot::~CapSnapshot() {
+    if (!nested_) t_snapshot = nullptr;
+}
+
+void CapSnapshot::fix(std::size_t hard) const noexcept {
     hard_ = hard;
     fallible_ = limit_of(hard, true).fallible;
     taken_ = true;
 }
 
-CapSnapshot::~CapSnapshot() {
-    if (!nested_) t_snapshot = nullptr;
+void CapSnapshot::raise() noexcept {
+    const CapSnapshot* const s = t_snapshot;
+    if (s == nullptr || !s->taken_ || s->hard_ == 0) return;
+    const std::size_t hard = hard_cap();
+    if (hard == 0 || hard > s->hard_) s->fix(hard);
 }
 
 std::size_t read_hard_cap() noexcept { return limit_for(false).hard; }
@@ -362,7 +372,7 @@ Limit limit_of(std::size_t hard, bool fallible) noexcept {
 // Inside a snapshot the first read fixes the fallible cap too, before a heap
 // the allocation makes can change the heap count it depends on.
 Limit limit_for(bool fallible) noexcept {
-    CapSnapshot* s = t_snapshot;
+    const CapSnapshot* s = t_snapshot;
     if (s != nullptr && s->taken_)
         return {s->hard_, fallible ? s->fallible_ : NO_CAP};
     const std::size_t hard = hard_cap();
@@ -370,9 +380,7 @@ Limit limit_for(bool fallible) noexcept {
     cap_probe(CapProbe::CapRead);
 #endif
     if (s == nullptr) return limit_of(hard, fallible);
-    s->hard_ = hard;
-    s->fallible_ = limit_of(hard, true).fallible;
-    s->taken_ = true;
+    s->fix(hard);
     return {hard, fallible ? s->fallible_ : NO_CAP};
 }
 

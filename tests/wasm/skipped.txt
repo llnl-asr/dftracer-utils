@@ -91,6 +91,7 @@ memory/test_lent_heap: a child of a fork uses the lent heaps of its parent
 memory/test_lent_heap: a fork in the middle of a trim leaves the child nothing to await
 memory/test_lent_heap: a refused request takes the room that another trim gives back
 memory/test_lent_heap: a request that waits finds a heap that is lent meanwhile
+memory/test_lent_heap: a request that waits meets a higher limit that is set meanwhile
 memory/test_lent_heap: an allocation or a free on a lent heap ends the process
 memory/test_lent_heap: the thread that trims a lent heap can fork
 memory/test_pool_threads: a forked child can use the slot of a close that the fork cut

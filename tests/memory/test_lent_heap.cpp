@@ -408,6 +408,45 @@ TEST_CASE("a request that waits finds a heap that is lent meanwhile") {
     CHECK(exit_code(status) == 0);
 }
 
+// Ends the process with 0 when a request that waits for room at a limit gets
+// its block once the limit is higher.
+template <bool HAS_HEAP>
+void raise_limit_in_wait() {
+    deallocate(allocate(64, 16));
+    trim(Mode::All);
+    set_cap_probe(probe);
+    set_fallible_reserve_max(0);
+    std::atomic<bool> is_ready{false};
+    std::atomic<bool> is_capped{false};
+    void* got = nullptr;
+    std::thread asker([&] {
+        void* const kept = HAS_HEAP ? allocate(64, 16) : nullptr;
+        is_ready.store(true);
+        static_cast<void>(wait_for(is_capped));
+        got = allocate(IDLE_RUN, 16);
+        static_cast<void>(kept);
+    });
+    if (!wait_for(is_ready)) ::_exit(3);
+    Config c;
+    c.hard_cap = backed_total() + 4 * HEAP_PAGE_SIZE;
+    configure(c);
+    is_capped.store(true);
+    if (!wait_until([] { return g_room_waits.load() != 0; })) ::_exit(4);
+    c.hard_cap += 4 * IDLE_RUN;
+    configure(c);
+    asker.join();
+    ::_exit(got != nullptr ? 0 : 5);
+}
+
+TEST_CASE("a request that waits meets a higher limit that is set meanwhile") {
+    if (!on_page_heap()) return;
+    CHECK(exit_code(memory_test::run_in_child(raise_limit_in_wait<true>, 60)) ==
+          0);
+    // A thread with no heap reads the limit for its first page too.
+    CHECK(exit_code(
+              memory_test::run_in_child(raise_limit_in_wait<false>, 60)) == 0);
+}
+
 TEST_CASE("a trim takes the block that a trim before it came too early for") {
     if (!on_page_heap()) return;
     trim(Mode::All);

@@ -103,14 +103,22 @@ class CapSnapshot {
     /// Fixes the hard cap that an earlier read of the operation gave.
     explicit CapSnapshot(std::size_t hard) noexcept;
     ~CapSnapshot();
+    /// Gives the open scope, if any, the hard cap of now when that is higher
+    /// than its own. For an allocation that waits, so that it does not end the
+    /// process at a cap that is gone.
+    static void raise() noexcept;
     CapSnapshot(const CapSnapshot&) = delete;
     CapSnapshot& operator=(const CapSnapshot&) = delete;
 
    private:
     friend Limit limit_for(bool fallible) noexcept;
-    std::size_t hard_ = 0;
-    std::size_t fallible_ = 0;
-    bool taken_ = false;
+    void fix(std::size_t hard) const noexcept;
+
+    // Written through the pointer to the open scope, which is const where it is
+    // declared.
+    mutable std::size_t hard_ = 0;
+    mutable std::size_t fallible_ = 0;
+    mutable bool taken_ = false;
     bool nested_ = false;
 };
 

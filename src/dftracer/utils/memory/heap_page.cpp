@@ -1621,6 +1621,7 @@ template <class Attempt>
             owned = g_owned_heaps.load(std::memory_order_acquire);
         },
         [&] {
+            CapSnapshot::raise();
             got = attempt();
             return got != nullptr || last_refused() != Refused::Cap;
         },

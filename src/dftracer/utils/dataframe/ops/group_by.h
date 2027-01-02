@@ -151,6 +151,9 @@ class GroupMemory final : private Offer {
                   std::uint64_t next) noexcept;
     /// The part of the promise that is for the write of `op` alone.
     std::uint64_t write_room(const GroupByOp& op) const noexcept;
+    dstd::Result<void> check_stop() const {
+        return loop_.check_stop("group by");
+    }
 
     // As in the loop.
     void hold() noexcept { loop_.hold(); }
@@ -328,7 +331,8 @@ class GroupByOp final {
     };
     // The values for exact quantiles of a state, sorted on disk.
     struct KeptSort {
-        explicit KeptSort(std::uint64_t share) : values({}, share) {}
+        KeptSort(std::uint64_t share, KeptSorter::StopCheck stop)
+            : values({}, share, std::move(stop)) {}
 
         KeptSorter values;
         // How many values each group has in each slot.

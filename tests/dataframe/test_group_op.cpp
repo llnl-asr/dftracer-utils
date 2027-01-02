@@ -3702,19 +3702,30 @@ TEST_CASE("groups that fit and groups with no exact quantile are not sorted") {
     }
 }
 
-TEST_CASE("too many sorted runs are an out-of-memory error") {
-    const DataFrame in = hot_frame(1, 200'000, 10);
-    const SpillDir dir;
-    const Forced forced;
-    ops::group_by_probe().max_depth = 0;
-    ops::group_by_probe().sort_bytes = 4096;
-    const auto got = collected(
-        scan(in, {4096}).group_by(by_k(), median_aggs()).memory_budget(MIB),
-        4096);
-    dftu_utils_test::expect_condition(got, dstd::Condition::OutOfMemory);
-    CHECK(dstd::StringView(got.error().c_str()).find("sorted runs") !=
-          dstd::StringView::npos);
-    CHECK(dir.empty());
+TEST_CASE("an exact median of more runs than one merge takes is right") {
+    struct Shape {
+        std::int64_t rows;
+        std::uint64_t budget, sort_bytes;
+    };
+    for (const Shape& s :
+         {Shape{200'000, MIB, 4096}, Shape{300'000, 64 << 10, 64 << 10}}) {
+        CAPTURE(s.rows);
+        const DataFrame in = hot_frame(1, s.rows, 10);
+        const DataFrame want = by_key(eager(in, median_aggs()));
+        const SpillDir dir;
+        const Forced forced;
+        ops::group_by_probe().max_depth = 0;
+        ops::group_by_probe().sort_bytes = s.sort_bytes;
+        const Counts before;
+        const LazyFrame plan = scan(in, {4096})
+                                   .group_by(by_k(), median_aggs())
+                                   .memory_budget(s.budget);
+        check_same(by_key(ok(collected(plan, 4096))), want);
+        // A merge needs 1 KiB of each run.
+        CHECK(before.since().sorted == 1);
+        CHECK(before.since().sort_runs > s.sort_bytes / 1024);
+        CHECK(dir.empty());
+    }
 }
 
 TEST_CASE("a large group whose disk fails is an error and leaves no file") {

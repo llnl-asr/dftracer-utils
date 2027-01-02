@@ -90,6 +90,11 @@ class StepLoop {
         dstd::Function<dstd::Result<bool>(bool)> go_on);
     /// Spills once when another query waits for what is on offer.
     dstd::Result<void> answer_request();
+    /// The error of a query that must end, for work that asks for nothing.
+    dstd::Result<void> check_stop(dstd::StringView what) const {
+        if (holder_.should_stop()) return holder_.refused(what);
+        return {};
+    }
     /// Whether another query waits for what is on offer.
     bool has_request() noexcept { return holder_.has_request(); }
 

@@ -362,7 +362,8 @@ So one group may keep more values than the budget.
 The sort buffer takes at least 1 MiB, so a budget alone never sends a part to the sort that takes less than that in memory.
 Under a hard limit, a part that has no room in memory goes to the sort at any size.
 It gives an out-of-memory error when the sort has no room either.
-A budget of a few MiB still gives an out-of-memory error for a group of hundreds of MiB, because the sort has no room to merge that many runs.
+With a budget of a few MiB, the sort of a group of hundreds of MiB merges its runs in several passes.
+Its files then take up to twice the space of the sorted values.
 With other aggregates only, such a part stays in memory, and a group is never split.
 ``list_sorted`` and ``set_union`` keep every value of a group.
 Their result for the group is as large as the group, so the budget cannot bound them.

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/external_sort.h>
+#include <dftracer/utils/common/spill_dir.h>
 #include <dftracer/utils/common/spill_file.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -172,20 +174,180 @@ TEST_CASE("a pull from a spill file that was cut short is an error") {
     CHECK(common::errorcode_of(got.error()) == common::ErrorCode::Io);
 }
 
-TEST_CASE("the merge fits while 64 records of each run fit the budget") {
-    // 256 records, so four runs.
-    using Sorter = dftracer::utils::common::ExternalSorter<Rec, Less>;
+namespace {
+
+// A record that compares by its key alone, so `run` tells where it came from.
+struct Tagged {
+    std::int64_t key;
+    std::int64_t run;
+};
+struct ByKey {
+    bool operator()(const Tagged& a, const Tagged& b) const {
+        return a.key < b.key;
+    }
+};
+using TaggedSorter = common::ExternalSorter<Tagged, ByKey>;
+
+constexpr std::int64_t RUNS = 300;
+
+// Run `r` has 1 to 200 records, and most keys are in many runs.
+std::uint64_t add_tagged(TaggedSorter& s, std::int64_t runs) {
+    std::uint64_t count = 0;
+    dstd::Vector<Tagged> run;
+    for (std::int64_t r = 0; r < runs; ++r) {
+        const std::int64_t n = 1 + r * 37 % 200;
+        for (std::int64_t i = 0; i < n; ++i)
+            run.push_back({(r * 31 + i * 7919) % 97, r});
+        count += run.size();
+        REQUIRE(s.add_run(run).has_value());
+    }
+    return count;
+}
+
+// Keys rise, and equal ones come in the order of their runs.
+bool comes_before(const Tagged& a, const Tagged& b) {
+    return a.key != b.key ? a.key < b.key : a.run <= b.run;
+}
+
+std::uint64_t live_spill() { return common::spill_bytes().live; }
+
+}  // namespace
+
+TEST_CASE("runs past one merge go through passes and keep their order") {
+    struct Shape {
+        std::uint64_t budget;
+        // The least and the most times that the records are written again.
+        double least, most;
+    };
+    // Beside the list of 300 runs the first has four ways, so 75, 19 and 5 runs
+    // are left, and two of those become one. The others have two ways.
+    for (const Shape& shape :
+         {Shape{14 << 10, 3.0, 4.0},
+          Shape{TaggedSorter::least_bytes(), 7.0, 8.0}, Shape{1, 7.0, 8.0}}) {
+        CAPTURE(shape.budget);
+        const memory::Pool& heap = memory::detail::Manager::get().root();
+        const std::uint64_t disk = live_spill();
+        const std::size_t before = heap.live();
+        std::size_t peak = 0;
+        std::uint64_t peak_disk = 0;
+        std::size_t held = 0;
+        std::size_t blocks = 0;
+        {
+            const TaggedSorter* self = nullptr;
+            TaggedSorter s({}, shape.budget, [&]() -> dstd::Result<void> {
+                ++blocks;
+                peak = std::max(peak, heap.live() - before);
+                peak_disk = std::max(peak_disk, live_spill() - disk);
+                held = std::max<std::size_t>(held, self->held_bytes());
+                return {};
+            });
+            self = &s;
+            const std::uint64_t count = add_tagged(s, RUNS);
+            const std::uint64_t bytes = count * sizeof(Tagged);
+            CHECK(blocks == 0);
+            const std::uint64_t written = common::spill_bytes().written;
+            Tagged last{-1, 0};
+            std::uint64_t seen = 0;
+            std::uint64_t wrong = 0;
+            REQUIRE(s.drain([&](const Tagged& r) {
+                         wrong += !comes_before(last, r);
+                         last = r;
+                         ++seen;
+                     }).has_value());
+            CHECK(seen == count);
+            CHECK(wrong == 0);
+            CHECK(s.runs() == RUNS);
+            const double again =
+                static_cast<double>(common::spill_bytes().written - written) /
+                static_cast<double>(bytes);
+            CHECK(again >= shape.least);
+            CHECK(again <= shape.most);
+            // A whole pass has the old file beside the new one.
+            CHECK(peak_disk <= 2 * bytes);
+            CHECK(blocks > 2 * static_cast<std::size_t>(RUNS));
+            const std::uint64_t most = std::max(
+                shape.budget, s.list_bytes() + TaggedSorter::least_bytes());
+            CHECK(held <= most);
+            CHECK(held > TaggedSorter::least_bytes() / 2);
+            // The files have a few small objects beside what the sorter holds.
+            CHECK(peak <= held + (4 << 10));
+            CHECK(s.held_bytes() == s.list_bytes());
+        }
+        CHECK(live_spill() == disk);
+    }
+}
+
+TEST_CASE("runs that fit one merge are written one time") {
+    // Four runs of 256 records and the 64 records of each in a merge.
     constexpr std::uint64_t BUDGET = 256 * sizeof(Rec);
-    Sorter s(Less{}, BUDGET);
-    for (std::int64_t i = 0; i < 4 * 256; ++i)
-        REQUIRE(s.add({i, 0}).has_value());
+    common::ExternalSorter<Rec, Less> s(Less{}, BUDGET);
+    const auto in = shuffled(4 * 256);
+    const std::uint64_t before = common::spill_bytes().written;
+    for (const Rec& r : in) REQUIRE(s.add(r).has_value());
     CHECK(s.runs() == 4);
-    CHECK(s.merge_fits());
-    REQUIRE(s.add({0, 0}).has_value());
-    CHECK_FALSE(s.merge_fits());
-    CHECK(Sorter::merge_fits(4 * BUDGET - 1, BUDGET));
-    CHECK_FALSE(Sorter::merge_fits(4 * BUDGET, BUDGET));
-    CHECK_FALSE(Sorter::merge_fits(1, sizeof(Rec) - 1));
+    dstd::Vector<Rec> out;
+    REQUIRE(s.drain([&](const Rec& r) { out.push_back(r); }).has_value());
+    check_sorted_of(out, in);
+    // The list of runs leaves room for three, so two of them become one.
+    CHECK(common::spill_bytes().written - before == 6 * 256 * sizeof(Rec));
+
+    const std::uint64_t again = common::spill_bytes().written;
+    TaggedSorter one({}, 1);
+    const std::uint64_t count = add_tagged(one, 1);
+    const std::uint64_t two = add_tagged(one, 1);
+    std::uint64_t seen = 0;
+    REQUIRE(one.drain([&](const Tagged&) { ++seen; }).has_value());
+    CHECK(seen == count + two);
+    CHECK(common::spill_bytes().written - again == seen * sizeof(Tagged));
+}
+
+TEST_CASE("a stop in a pass or in a flush ends the sort with its error") {
+    const auto stopped = [] {
+        return dstd::Unexpected(dstd::Error::from_format<"stopped {}">(
+            dstd::Condition::Cancelled, "here"));
+    };
+    std::size_t asks = 0;
+    std::size_t all = 0;
+    for (const std::size_t stop_at : {std::size_t{0}, std::size_t{1},
+                                      std::size_t{700}, std::size_t{2000}}) {
+        CAPTURE(stop_at);
+        asks = 0;
+        const std::uint64_t disk = live_spill();
+        {
+            TaggedSorter s({}, 1, [&]() -> dstd::Result<void> {
+                if (++asks == stop_at) return stopped();
+                return {};
+            });
+            add_tagged(s, RUNS);
+            dstd::Vector<Tagged> out(1);
+            if (stop_at == 0) {
+                // The first block comes after all the passes.
+                REQUIRE(s.next(out).has_value());
+                all = asks;
+                continue;
+            }
+            REQUIRE(stop_at < all);
+            for (int i = 0; i < 2; ++i) {
+                const auto got = s.next(out);
+                REQUIRE_FALSE(got.has_value());
+                CHECK(got.error().is(dstd::Condition::Cancelled));
+            }
+            CHECK(asks == stop_at);
+            CHECK(live_spill() > disk);
+        }
+        CHECK(live_spill() == disk);
+    }
+    asks = 0;
+    TaggedSorter s({}, 1, [&]() -> dstd::Result<void> {
+        ++asks;
+        return stopped();
+    });
+    dstd::Result<void> added;
+    std::int64_t n = 0;
+    for (; added; ++n) added = s.add({n, 0});
+    CHECK(added.error().is(dstd::Condition::Cancelled));
+    CHECK(asks == 1);
+    CHECK(n == TaggedSorter::least_bytes() / sizeof(Tagged));
 }
 
 TEST_CASE("an empty sorter drains nothing") {

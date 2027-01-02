@@ -50,8 +50,8 @@ constexpr std::size_t GROUP_SPILL_PARTS = 64;
 // to its file, so the lists of a long input stay small.
 constexpr std::size_t MAX_HELD_BLOBS = 128;
 
-// The least a sort of kept values holds. Its merge reads 1 KiB of each run, so
-// a share of a small budget would hold too few runs.
+// The room kept for a sort of kept values. With less it takes more passes over
+// them.
 constexpr std::uint64_t MIN_SORT_BYTES = std::uint64_t{1} << 20;
 
 // The fewest values of a slice, whatever the room.
@@ -297,7 +297,9 @@ std::uint64_t GroupByOp::write_work(const Added& more) const {
     count(base_);
     if (groups == 0) return 0;
     if (pass_.share != 0) {
-        const std::uint64_t work = sort_work(pass_.share, groups);
+        const std::uint64_t work = dstd::bits::add_sat(
+            sort_work(pass_.share, groups),
+            pass_.sort ? pass_.sort->values.list_bytes() : 0);
         return dstd::bits::sub_sat<std::uint64_t>(work, sort_held_bytes());
     }
     WriteRoom write = write_shape(*any);
@@ -684,14 +686,9 @@ dstd::Result<void> GroupByOp::open_pass() {
     }
     // No split makes a part of one key smaller, but a sort of its values does.
     const bool splits = part.depth < max_depth() && part.has_more;
-    std::uint64_t share = sort_bytes(budget_, part.bytes);
-    if (!splits && shape_->has_qv && part.bytes > share) {
-        // A record is two values long.
-        while (share / 2 >= MIN_SORT_BYTES &&
-               KeptSorter::merge_fits(2 * part.bytes, share / 2))
-            share /= 2;
-        pass_.share = share;
-    }
+    const std::uint64_t share = sort_bytes(budget_, part.bytes);
+    if (!splits && shape_->has_qv && part.bytes > share)
+        pass_.share = std::min(share, MIN_SORT_BYTES);
     can_write_ = splits || pass_.share != 0;
     return load_list();
 }
@@ -857,8 +854,8 @@ dstd::Result<void> GroupByOp::meet_states() {
     return {};
 }
 
-// The buffer of the sort doubles until it has its share, and its readers get
-// one share after that.
+// The buffer of the sort doubles until it has its share, and its merges keep to
+// one share after that. The list of its runs comes on top.
 std::uint64_t GroupByOp::sort_work(std::uint64_t share,
                                    std::uint64_t groups) const {
     using dstd::bits::mul_sat;
@@ -874,22 +871,25 @@ std::uint64_t GroupByOp::sort_work(std::uint64_t share,
 dstd::Result<void> GroupByOp::open_sort() {
     can_write_ = false;
     const auto groups = static_cast<std::uint64_t>(agg_group_count(*base_));
-    std::uint64_t share = sort_bytes(budget_, pass_.part.bytes);
+    constexpr std::uint64_t LEAST = KeptSorter::least_bytes();
+    std::uint64_t share =
+        std::max(sort_bytes(budget_, pass_.part.bytes), LEAST);
     // The step that waits takes the room of the values too.
     const std::uint64_t waiting = dstd::bits::sub_sat<std::uint64_t>(
         memory_->waiting(), kept_bytes(base_->qv));
     dstd::Optional<memory::Reservation> room;
     while (true) {
-        const bool is_least = share <= pass_.share;
+        const bool is_least = share == LEAST;
         const std::uint64_t work = sort_work(share, groups);
         room = room_beside(&memory_->promise(),
                            dstd::bits::add_sat(work, is_least ? 0 : waiting));
         if (room) break;
         if (is_least) return merge_out_of_memory(work);
-        share /= 2;
+        share = std::max(share / 2, LEAST);
     }
     pass_.share = share;
-    pass_.sort = dstd::make_unique<KeptSort>(share);
+    pass_.sort = dstd::make_unique<KeptSort>(
+        share, [memory = memory_.get()] { return memory->check_stop(); });
 #if DFTRACER_UTILS_TEST_PROBES
     group_by_probe().sorted_parts.fetch_add(1);
 #endif
@@ -914,11 +914,6 @@ dstd::Result<void> GroupByOp::sort_values() {
         }
         sort.counts[i] += values.size();
     }
-    if (!sort.values.merge_fits())
-        return dstd::Unexpected(
-            dstd::Error::from_format<"group by: no memory to merge {} "
-                                     "sorted runs in {} bytes">(
-                dstd::Condition::OutOfMemory, sort.values.runs(), pass_.share));
     return {};
 }
 

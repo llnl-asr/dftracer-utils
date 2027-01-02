@@ -820,18 +820,12 @@ function(need_highway)
         endif()
       endforeach()
       set_target_properties(hwy_contrib PROPERTIES SOURCES "${_hwy_kept}")
-      if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-        if(DFTRACER_UTILS_ENABLE_ASAN)
-          # GCC is far too slow on these files with inline checks at -O1, and
-          # the fake stack of each small call makes a sort 4 times slower.
-          target_compile_options(
-            hwy_contrib
-            PRIVATE -O0 --param=asan-instrumentation-with-call-threshold=0
-                    --param=asan-use-after-return=0)
-        elseif(DFTRACER_UTILS_ENABLE_TSAN)
-          # GCC 13 at -O1 reads a saved AVX-512 mask back too wide here.
-          target_compile_options(hwy_contrib PRIVATE -O0)
-        endif()
+      # With checks or at -O0 a sort is up to 20 times slower, so kernels/sort.h
+      # checks the keys instead. Highway turns its own asserts on in a sanitizer
+      # build, here too.
+      if(DFTRACER_UTILS_ENABLE_ASAN OR DFTRACER_UTILS_ENABLE_TSAN)
+        target_compile_options(hwy_contrib PRIVATE -O2 -fno-sanitize=all)
+        target_compile_definitions(hwy_contrib PRIVATE HWY_IS_DEBUG_BUILD=1)
       endif()
       dftracer_utils_ok("Added highway ${highway_VERSION} SIMD library via CPM")
     endif()

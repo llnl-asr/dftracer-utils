@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_DATAFRAME_KERNELS_SORT_H
 #define DFTRACER_UTILS_DATAFRAME_KERNELS_SORT_H
 
+#include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/radix_dedup.h>
@@ -9,10 +10,12 @@
 #include <dftracer/utils/dstd/hash/splitmix64.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/asan.h>
 #include <hwy/contrib/sort/vqsort.h>
 
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <utility>
 
 namespace dftracer::utils::dataframe {
@@ -38,6 +41,17 @@ Series argsort(const Series& v, bool descending, bool nulls_last = true);
 dstd::Result<Series> try_topk_indices(const Series& v, std::int64_t k,
                                       bool largest);
 
+/// Lets ASan and TSan see `data` read and written, since the sort of highway is
+/// built without their checks.
+template <class T>
+void touch_keys([[maybe_unused]] T* data, [[maybe_unused]] std::size_t n) {
+#if defined(DFTRACER_UTILS_MEMORY_ASAN) || defined(DFTRACER_UTILS_TSAN_ENABLED)
+    // The compiler drops a copy onto itself that it can see.
+    T* volatile same = data;
+    std::memmove(static_cast<void*>(data), same, n * sizeof(T));
+#endif
+}
+
 // highway's vqsort with the empty array ruled out: where vqsort is disabled
 // (every SVE target, since HWY_HAVE_SCALABLE) it falls back to a heap sort
 // whose build-heap index underflows when it is handed no keys at all, and
@@ -45,6 +59,7 @@ dstd::Result<Series> try_topk_indices(const Series& v, std::int64_t k,
 template <class T>
 void vqsort(T* data, std::size_t n) {
     if (n < 2) return;
+    touch_keys(data, n);
     hwy::VQSort(data, n, hwy::SortAscending());
 }
 

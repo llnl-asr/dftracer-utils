@@ -5,8 +5,8 @@
 # dstd/vendor, one run per header.
 # Exits 77 (ctest skip) when no clang-tidy can be run, 1 on a naming error, a
 # tool failure or when half of the headers do not parse, with --all when any
-# does not.
-# Usage: check_naming.sh <source dir> <build dir> [--all]
+# does not. --mac takes only the headers with code for macOS.
+# Usage: check_naming.sh <source dir> <build dir> [--all|--mac]
 # CLANG_TIDY overrides the tool; without it uvx fetches the pinned major.
 
 SRC=$1
@@ -55,7 +55,10 @@ trap 'rm -rf "$WORK"' EXIT
 cd "$SRC" || exit 1
 TIDY="$*"
 export TIDY SRC BUILD SYSROOT STDINC WORK
-find include -name '*.h' ! -path '*/dstd/vendor/*' | sort >"$WORK/headers"
+ONLY=.
+[ "$ALL" = --mac ] && ONLY='__APPLE__|__MACH__'
+find include -name '*.h' ! -path '*/dstd/vendor/*' -exec grep -lE "$ONLY" {} + |
+    sort >"$WORK/headers"
 TOTAL=$(wc -l <"$WORK/headers" | tr -d ' ')
 if [ "$TOTAL" -eq 0 ]; then
     echo "naming: no headers found under include/"
@@ -99,7 +102,7 @@ if [ "$RAN" -ne "$TOTAL" ] || [ "$TOOL" -ne 0 ]; then
     exit 1
 fi
 if [ $((PARSE * 2)) -gt "$TOTAL" ] ||
-    { [ "$ALL" = --all ] && [ "$PARSE" -ne 0 ]; }; then
+    { [ -n "$ALL" ] && [ "$PARSE" -ne 0 ]; }; then
     echo "naming: $PARSE of $TOTAL headers do not parse with this clang-tidy;" \
         "too few analysed. First error:"
     echo "$FIRST_PARSE"

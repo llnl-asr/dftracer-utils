@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/algorithm.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
@@ -248,4 +249,16 @@ TEST_CASE("an inline view row over 12 bytes is fatal") {
     auto result =
         fresh_process::run("an inline view row over 12 bytes ends the process");
     CHECK(result.aborted_with("inline value over 12 bytes"));
+}
+
+TEST_CASE("planted keys past the end" * doctest::skip()) {
+    dstd::Vector<double> keys(64, 1.0);
+    dataframe::touch_keys(keys.data(), keys.size() + 1);
+}
+
+TEST_CASE("planted keys beside a write" * doctest::skip()) {
+    dstd::Vector<double> keys(64, 1.0);
+    dstd::Thread writer([&] { keys.back() = 2.0; });
+    dataframe::touch_keys(keys.data(), keys.size());
+    writer.join();
 }

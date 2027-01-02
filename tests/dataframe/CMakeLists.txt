@@ -124,8 +124,8 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
 
   # These run in parts, below.
   set(cap_sweeps test_group_kept test_cap_gaps test_group_dynamic test_group_op)
-  # The slowest cases of test_join_spill run beside the others, since they are
-  # too slow under a sanitizer for one time limit. They need the test probes.
+  # The slowest cases run beside the others, since they are too slow under a
+  # sanitizer for one time limit. Those of test_join_spill need the test probes.
   set(slow_cases)
   if(bin_exec STREQUAL "test_join_spill" AND DFTRACER_UTILS_TEST_PROBES)
     set(slow_cases "a nest block by block under*" "a nest of mostly null text*"
@@ -137,6 +137,9 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
   elseif(bin_exec STREQUAL "test_group_windows")
     set(slow_cases "views folded by window equal a flat copy*"
                    "a cap that refuses the flat copy still*")
+  elseif(bin_exec STREQUAL "test_frame_window")
+    set(slow_cases "window - a sum of doubles has one*"
+                   "window - functions that stream go*")
   endif()
   # The cases that check how much memory is live run serially, since the thread
   # that polls it gets too little CPU under a parallel run. Temp files are
@@ -395,6 +398,21 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
     set_tests_properties(dataframe/${bin_exec} PROPERTIES RUN_SERIAL TRUE)
   endif()
 endforeach()
+
+# The sort of Highway has no checks of its own, so these show that ours report.
+if(DFTRACER_UTILS_ENABLE_ASAN)
+  add_test(NAME dataframe/sort_asan_overrun
+           COMMAND dataframe_test_order "--test-case=planted keys past the end" --no-skip)
+  set_tests_properties(
+    dataframe/sort_asan_overrun
+    PROPERTIES ENVIRONMENT "ASAN_OPTIONS=abort_on_error=0"
+               PASS_REGULAR_EXPRESSION "AddressSanitizer: heap-buffer-overflow")
+elseif(DFTRACER_UTILS_ENABLE_TSAN)
+  add_test(NAME dataframe/sort_tsan_race
+           COMMAND dataframe_test_order "--test-case=planted keys beside a write" --no-skip)
+  set_tests_properties(dataframe/sort_tsan_race
+                       PROPERTIES PASS_REGULAR_EXPRESSION "ThreadSanitizer: data race")
+endif()
 
 # ##############################################################################
 # DFTU_SCALAR_* C macros (guarded #ifndef __cplusplus in c_api.h; needs a C TU)

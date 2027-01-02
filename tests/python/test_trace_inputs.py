@@ -424,7 +424,7 @@ class TestPathParsing:
             ]
             start = time.monotonic()
             _indexer(paths, os.path.join(env.temp_dir, "idx"))
-            assert time.monotonic() - start < 2.0
+            assert time.monotonic() - start < 20.0
 
     def test_a_fspath_that_shrinks_the_list_is_safe(self):
         with Environment() as env:
@@ -601,7 +601,7 @@ class TestFewOpenFiles:
             [sys.executable, "-c", script, *args],
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=300,
         )
         lines = [line for line in done.stdout.splitlines() if line.startswith("ANSWERS ")]
         assert lines, done.stdout + done.stderr

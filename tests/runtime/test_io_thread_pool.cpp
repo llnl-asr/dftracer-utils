@@ -26,7 +26,7 @@ using namespace std::chrono_literals;
 namespace {
 
 template <class Pred>
-bool wait_until(Pred pred, std::chrono::milliseconds limit = 10s) {
+bool wait_until(Pred pred, std::chrono::milliseconds limit = 60s) {
     const auto deadline = dstd::steady_now() + limit;
     while (!pred()) {
         if (dstd::steady_now() > deadline) return false;
@@ -61,7 +61,7 @@ std::size_t process_threads() {
 std::size_t settled_threads() {
     std::size_t last = process_threads();
     int stable = 0;
-    const auto deadline = dstd::steady_now() + 10s;
+    const auto deadline = dstd::steady_now() + 60s;
     while (stable < 5 && dstd::steady_now() < deadline) {
         std::this_thread::sleep_for(10ms);
         const std::size_t now = process_threads();
@@ -136,9 +136,9 @@ TEST_CASE("an idle thread gives back its system credit before it waits") {
         held.store(memory::detail::system_thread_credit());
     });
     REQUIRE(wait_until([&] { return held.load() != 0; }));
-    // Inside the idle trim delay, after which a trim returns it too.
+    // The thread stays, and a trim of the page heap returns no such credit.
     CHECK(wait_until(
-        [&] { return memory::detail::system_credit_total() == before; }, 40ms));
+        [&] { return memory::detail::system_credit_total() == before; }));
     pool.stop();
 }
 

@@ -330,7 +330,7 @@ TEST_CASE("a grant that comes too late stops nobody") {
     Full full;
     Query a(30 * MIB), b(4 * MIB), c(12 * MIB);
     const auto free_a = [&a] { a.held.release(); };
-    WaitTimes times = times_of(300);
+    WaitTimes times = times_of(1500);
     SUBCASE("after the last try of the first part") {
         auto task = full.rt.submit(wait_in(&b, 32 * MIB, times));
         REQUIRE(is_parked());
@@ -840,7 +840,7 @@ TEST_CASE("two sorts that need the last memory") {
         CHECK(is_sorted(*second));
     }
     SUBCASE("the larger one ends with an error, and the other is whole") {
-        WaitTimes long_stop = times_of(3000);
+        WaitTimes long_stop = times_of(SCALE > 1 ? 3000 : 10000);
         long_stop.total = LONG.total;
         const Times times(long_stop);
         small = run(plan);
@@ -1714,7 +1714,7 @@ TEST_CASE("fresh process: a fork meets the first look for a query" *
 
 TEST_CASE("a fork at the first use of the queries leaves a child that works") {
     CHECK(fresh_process::run(
-              "fresh process: a fork meets the first look for a query", 60000)
+              "fresh process: a fork meets the first look for a query", 300000)
               .ok());
 }
 #endif

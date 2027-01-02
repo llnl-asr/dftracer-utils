@@ -44,7 +44,7 @@ template <typename Body>
 int in_child(Body body) {
     const pid_t pid = fork();
     if (pid == 0) {
-        ::alarm(30);
+        ::alarm(300);
         _exit(body());
     }
     int status = -1;
@@ -53,8 +53,9 @@ int in_child(Body body) {
 }
 
 template <class Fn>
-bool eventually(Fn done) {
-    const auto end = dstd::steady_now() + std::chrono::seconds(10);
+bool eventually(Fn done,
+                std::chrono::seconds limit = std::chrono::seconds(60)) {
+    const auto end = dstd::steady_now() + limit;
     while (!done() && dstd::steady_now() < end)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     return done();
@@ -127,7 +128,7 @@ int fork_in_callback(bool repeats, bool at_end) {
             child.store(pid);
             return;
         }
-        ::alarm(30);
+        ::alarm(150);
         allow_inherited_blocks();
         t_leaves.touched = true;
         // The service of the child runs before this callback returns.
@@ -260,7 +261,7 @@ TEST_SUITE("ProcessTimers") {
             const pid_t pid = fork();
             g_forked.store(true);
             if (pid == 0) {
-                ::alarm(20);
+                ::alarm(90);
                 _exit(fires() ? Ok : NeverFired);
             }
             int status = -1;
@@ -286,7 +287,9 @@ TEST_SUITE("ProcessTimers") {
         coro::process_timers().register_timeout(
             std::chrono::milliseconds(0), [&] {
                 held.store(true);
-                static_cast<void>(eventually([&] { return go.load(); }));
+                // Longer than all the waits of the two children.
+                static_cast<void>(eventually([&] { return go.load(); },
+                                             std::chrono::seconds(600)));
             });
         REQUIRE(eventually([&] { return held.load(); }));
         [[maybe_unused]] const auto id =

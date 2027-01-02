@@ -293,7 +293,7 @@ TEST_CASE("Replay pipelined - files replay at the same time") {
         const bool is_a = t.pid == PID_A;
         (is_a ? seen_a : seen_b) = true;
         cv.notify_all();
-        if (!cv.wait_for(lock, std::chrono::seconds(10),
+        if (!cv.wait_for(lock, std::chrono::seconds(60),
                          [&] { return is_a ? seen_b : seen_a; }))
             gave_up = true;
     };

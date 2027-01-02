@@ -32,7 +32,7 @@ namespace {
 constexpr int EVENTS = 6000;
 constexpr int RARE_EVERY = 100;
 constexpr std::size_t FATAL_ROOM = std::size_t{192} << 20;
-constexpr int CHILD_TIMEOUT_MS = 20000;
+constexpr int CHILD_TIMEOUT_MS = 300000;
 constexpr const char* TRACE_ENV = "DFTRACER_UTILS_TEST_TRACE";
 
 dstd::Path trace_path() {

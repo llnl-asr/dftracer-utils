@@ -216,8 +216,7 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
   # under coverage.
   if(bin_exec STREQUAL "test_groupby_scale")
     set(scale_timeout 900)
-    if(DFTRACER_UTILS_COVERAGE OR DFTRACER_UTILS_ENABLE_TSAN
-       OR DFTRACER_UTILS_ENABLE_ASAN)
+    if(slow_build)
       set(scale_timeout 1800)
     endif()
     set_tests_properties(dataframe/${bin_exec} PROPERTIES TIMEOUT ${scale_timeout})
@@ -226,10 +225,9 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
   # It is CPU-bound and reads peak memory, so it runs serially.
   # Under the full suite it can time out.
   if(bin_exec STREQUAL "test_op_peak_memory")
-    set(peak_timeout 300)
-    if(DFTRACER_UTILS_COVERAGE OR DFTRACER_UTILS_ENABLE_TSAN
-       OR DFTRACER_UTILS_ENABLE_ASAN)
-      set(peak_timeout 900)
+    set(peak_timeout 600)
+    if(slow_build)
+      set(peak_timeout 1800)
     endif()
     set_tests_properties(dataframe/${bin_exec} PROPERTIES TIMEOUT ${peak_timeout}
                                                           RUN_SERIAL TRUE)
@@ -341,8 +339,7 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
         # Cases 2 to 5 read peak memory, as test_group_by_memory below.
         set_tests_properties(${part_name} PROPERTIES RUN_SERIAL TRUE)
       endif()
-      if(DFTRACER_UTILS_COVERAGE OR DFTRACER_UTILS_ENABLE_TSAN
-         OR DFTRACER_UTILS_ENABLE_ASAN OR DFTRACER_UTILS_ENABLE_UBSAN)
+      if(slow_build)
         set_tests_properties(${part_name} PROPERTIES TIMEOUT 1800)
       endif()
       math(EXPR part "${part} + 1")

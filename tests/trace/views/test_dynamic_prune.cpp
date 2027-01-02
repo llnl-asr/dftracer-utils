@@ -308,7 +308,7 @@ TEST_SUITE("Dynamic filter pushdown") {
     }
 
     TEST_CASE("a cursor opened after the shutdown ends with an error") {
-        CHECK(fresh_process::run("cursors opened after the shutdown", 60000)
+        CHECK(fresh_process::run("cursors opened after the shutdown", 300000)
                   .ok());
     }
 

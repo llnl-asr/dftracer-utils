@@ -137,7 +137,7 @@ TEST_SUITE("trace/index/concurrent_build") {
         dstd::Thread other([&] {
             child = ::fork();
             if (child == 0) {
-                ::alarm(dftu_utils_test::SLOW_BUILD ? 120 : 30);
+                ::alarm(dftu_utils_test::SLOW_BUILD ? 120 : 60);
                 Runtime rt(2);
                 dftu_utils_test::exit_forked_child(
                     build_files(rt, trace.str()) ? 0 : 1);

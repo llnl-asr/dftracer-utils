@@ -66,7 +66,7 @@ coro::CoroTask<void> read_one(coro::AsyncSemaphore* sem,
 }
 
 bool wait_for(const std::atomic<bool>& flag) {
-    for (int i = 0; i < 500 && !flag.load(); ++i) {
+    for (int i = 0; i < 6000 && !flag.load(); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     return flag.load();

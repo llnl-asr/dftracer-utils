@@ -363,7 +363,7 @@ def arrow(f):
 def fork(f):
     child = os.fork()
     if child == 0:
-        signal.alarm(30)  # a hung child ends before the test gives up
+        signal.alarm(300)  # a hung child ends before the test gives up
         os._exit(0 if inner(frame).collect().height == 6 else 1)
     _, status = os.waitpid(child, 0)
     if status != 0:
@@ -435,7 +435,7 @@ def test_a_step_that_runs_a_plan_ends_on_a_pool_of_one_thread(mode, rows):
         [sys.executable, "-c", _INNER_PLAN_SCRIPT, mode],
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=600,
         env={**os.environ, "DFTRACER_UTILS_THREADS": "1"},
     )
     assert result.returncode == 0, result.stderr

@@ -138,7 +138,7 @@ pending = [plan.collect_async() for _ in range(8)]
 for handle in pending:
     assert handle.get()["name"].to_list() == ["CM"] * 5
 """
-        subprocess.run([sys.executable, "-c", code, str(path)], timeout=30, check=True)
+        subprocess.run([sys.executable, "-c", code, str(path)], timeout=300, check=True)
 
     def test_count_after_membership_in_the_same_trace(self, tv):
         q = "where name in (from data | select k = name) | agg { n = count() }"
@@ -370,7 +370,7 @@ print(json.dumps([r.to_dicts() for r in results]))
             capture_output=True,
             text=True,
             check=True,
-            timeout=30,
+            timeout=300,
         )
         assert json.loads(ran.stdout) == [[row]] * readers
 

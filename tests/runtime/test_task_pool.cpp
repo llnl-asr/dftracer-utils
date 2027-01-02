@@ -199,7 +199,7 @@ auto under(memory::Pool& pool, Make make) {
 // that held it reaches `want` blocks a little later. A leaked block never goes
 // away, so the wait still fails then.
 bool settles_at(const memory::Pool& pool, std::size_t want) {
-    const auto deadline = dstd::steady_now() + std::chrono::seconds(5);
+    const auto deadline = dstd::steady_now() + std::chrono::seconds(60);
     while (pool.blocks() != want) {
         if (dstd::steady_now() > deadline) return false;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));

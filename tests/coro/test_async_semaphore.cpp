@@ -124,7 +124,7 @@ TEST_SUITE("AsyncSemaphore") {
             finished.store(true);
         });
 
-        for (int i = 0; i < 200 && !finished.load(); ++i)
+        for (int i = 0; i < 2400 && !finished.load(); ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(25));
 
         if (!finished.load()) {

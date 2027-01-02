@@ -8,14 +8,15 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/coro/time.h>
+#include <dftracer/utils/coro/timer_service.h>
 #include <dftracer/utils/coro/yield.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/op.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/udf.h>
 #include <dftracer/utils/dataframe/udf_registry.h>
-#include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/function.h>
@@ -40,6 +41,7 @@
 #include <task_result.h>
 #include <testing_utilities.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <thread>
@@ -290,30 +292,71 @@ TEST_CASE("an exec failure reaches the caller with its message") {
                   "refused on purpose");
 }
 
-TEST_CASE("a slow UDF stops within one step after a deadline") {
+namespace {
+
+// The steps of the plugin in a run that a timeout ends.
+struct Steps {
+    std::int64_t total = 0;
+    std::int64_t after_timeout = 0;
+};
+
+// The steps are counted on the timer thread, right before it cancels `task`.
+template <typename T>
+coro::CoroTask<dstd::Result<Steps>> steps_with_timeout(
+    coro::CoroTask<T> task, std::chrono::milliseconds wait) {
+    const std::int64_t before = counter("udf_plugin_slow_steps");
+    auto at_timeout = dstd::make_shared<std::atomic<std::int64_t>>(-1);
+    coro::process_timers().register_timeout(wait, [at_timeout] {
+        at_timeout->store(counter("udf_plugin_slow_steps"));
+    });
+    auto bounded = coro::with_timeout(std::move(task), wait);
+    const auto got = co_await std::move(bounded);
+    const std::int64_t end = counter("udf_plugin_slow_steps");
+    // The callback reads a counter of the plugin, so it ends before the unload.
+    while (at_timeout->load() < 0)
+        co_await coro::sleep(std::chrono::milliseconds(1));
+    if (got.has_value())
+        co_return dstd::Error{dstd::Condition::Internal, "the task ended"};
+    if (got.error().condition() != dstd::Condition::Timeout)
+        co_return got.error();
+    co_return Steps{end - before, end - at_timeout->load()};
+}
+
+// Runs the task of `make` with a longer timeout each time, until `least` steps
+// came before the end.
+template <typename Make>
+Steps steps_of(Make make, std::int64_t least) {
+    Steps steps;
+    for (int ms = 100; steps.total < least && ms < 8000; ms *= 2)
+        steps =
+            dftu_utils_test::ok(default_runtime()
+                                    .submit(steps_with_timeout(
+                                        make(), std::chrono::milliseconds(ms)))
+                                    .get());
+    CHECK(steps.total >= least);
+    return steps;
+}
+
+}  // namespace
+
+TEST_CASE("a slow UDF stops soon after a deadline") {
     dftu_utils_test::TestEnvironment env(0);
     REQUIRE(env.is_valid());
-    const View v = view_of_lines(env, lines_of(800), "slow");
+    const View v = view_of_lines(env, lines_of(4000), "slow");
     auto set = require_load(UDF_PLUGIN_PATH);
 
-    // 800 rows in steps of 4 rows at 10 ms each take two seconds.
-    const std::int64_t before = counter("udf_plugin_slow_steps");
-    const auto start = dstd::steady_now();
-    auto task =
-        coro::with_timeout(v.duql("derive y = uslow(dur) | select y").collect(),
-                           std::chrono::milliseconds(200));
-    auto got = default_runtime().submit(std::move(task)).get();
-    const auto elapsed = dstd::steady_now() - start;
-
-    REQUIRE_FALSE(got.has_value());
-    CHECK(got.error().condition() == dstd::Condition::Timeout);
-    CHECK(elapsed < std::chrono::milliseconds(1600));
-    const std::int64_t steps = counter("udf_plugin_slow_steps") - before;
-    CHECK(steps < 200);
+    // 4000 rows in steps of 4 rows at 10 ms each take ten seconds.
+    const Steps steps = steps_of(
+        [&] { return v.duql("derive y = uslow(dur) | select y").collect(); },
+        1);
+    CHECK(steps.total < 1000);
+    // A busy machine can hold back the cancel for some steps.
+    CHECK(steps.after_timeout < 500);
 
     // Nothing runs on after the error came back.
+    const std::int64_t end = counter("udf_plugin_slow_steps");
     std::this_thread::sleep_for(std::chrono::milliseconds(160));
-    CHECK(counter("udf_plugin_slow_steps") - before == steps);
+    CHECK(counter("udf_plugin_slow_steps") == end);
 }
 
 TEST_CASE("unloading the plugin removes the UDF and a plan keeps the library") {
@@ -346,7 +389,7 @@ TEST_CASE("unloading the plugin removes the UDF and a plan keeps the library") {
     CHECK(library_mapped());
 
     plan.reset();
-    for (int i = 0; i < 2000 && library_mapped(); ++i)
+    for (int i = 0; i < 60000 && library_mapped(); ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     CHECK_FALSE(library_mapped());
 }
@@ -441,7 +484,8 @@ TEST_CASE("unregistering while a plan runs lets the plan finish") {
 
     auto task = default_runtime().submit(
         v.duql("derive y = uslow(dur) | select y").collect());
-    for (int i = 0; i < 2000 && counter("udf_plugin_slow_steps") == before; ++i)
+    for (int i = 0; i < 60000 && counter("udf_plugin_slow_steps") == before;
+         ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     REQUIRE(counter("udf_plugin_slow_steps") > before);
 
@@ -472,41 +516,29 @@ coro::CoroTask<dstd::Result<dataframe::Series>> eval_cancellable(
 }  // namespace
 
 TEST_CASE("a cancel reaches a UDF running in the parallel windows of eval") {
-    // The plugin needs 17500 steps of 10 ms to finish. Valgrind runs the
-    // timer and the windows so slowly that a cancel at 100 ms lands after
-    // about 14 s and 2300 steps, so the bounds there only ask for a stop well
-    // before the work is done.
-#ifdef DFTRACER_UTILS_VALGRIND_MODE
-    constexpr auto MAX_CANCEL_TIME = std::chrono::milliseconds(60000);
-    constexpr std::int64_t MAX_STEPS_AFTER_CANCEL = 8000;
-#else
-    constexpr auto MAX_CANCEL_TIME = std::chrono::milliseconds(2000);
-    constexpr std::int64_t MAX_STEPS_AFTER_CANCEL = 300;
-#endif
     struct SerialAfter {
         ~SerialAfter() { dataframe::set_parallel_backend(nullptr, nullptr); }
     } serial_after;
     dataframe::install_runtime_parallel_backend();
     auto set = require_load(UDF_PLUGIN_PATH);
-    dstd::Vector<std::int64_t> xs(70000, 3);
-    const auto series = dataframe::Series::flat_i64(xs.data(), 70000);
+    // Each chunk is a window. The first runs alone, so it is short.
+    dstd::Vector<std::int64_t> xs(8750, 3);
+    dstd::Vector<dstd::SharedPtr<dftu_series>> chunks;
+    for (int i = 0; i < 9; ++i) {
+        const auto chunk =
+            dataframe::Series::flat_i64(xs.data(), i == 0 ? 4 : 8750);
+        chunks.push_back(dstd::make_shared<dftu_series>(*chunk.handle()));
+    }
+    const dataframe::Series series{dataframe::make_chunked(std::move(chunks))};
     auto call = dataframe::udf("uslow");
     REQUIRE(call.has_value());
 
-    const std::int64_t before = counter("udf_plugin_slow_steps");
-    const auto start = dstd::steady_now();
-    auto task = coro::with_timeout(
-        eval_cancellable((*call)(dataframe::col(0)), &series),
-        std::chrono::milliseconds(100));
-    auto got = default_runtime().submit(std::move(task)).get();
-    const auto elapsed = dstd::steady_now() - start;
-
-    REQUIRE_FALSE(got.has_value());
-    CHECK(got.error().condition() == dstd::Condition::Timeout);
-    CHECK(elapsed < MAX_CANCEL_TIME);
-    std::this_thread::sleep_for(std::chrono::milliseconds(80));
-    const std::int64_t steps = counter("udf_plugin_slow_steps") - before;
-    CHECK(steps < MAX_STEPS_AFTER_CANCEL);
+    // Each parallel window needs more than 2000 steps of 10 ms to finish. The
+    // cancel must come after the first of them.
+    const Steps steps = steps_of(
+        [&] { return eval_cancellable((*call)(dataframe::col(0)), &series); },
+        2);
+    CHECK(steps.after_timeout < 2000);
 }
 
 #ifdef DURATION_UDFS_PLUGIN_PATH

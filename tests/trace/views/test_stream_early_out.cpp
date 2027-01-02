@@ -37,7 +37,7 @@ struct ProducerSentinel {
 };
 
 bool wait_until_expired(const dstd::WeakPtr<int>& w) {
-    for (int i = 0; i < 400 && !w.expired(); ++i)
+    for (int i = 0; i < 6000 && !w.expired(); ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     return w.expired();
 }
@@ -111,7 +111,7 @@ TEST_SUITE("View - streaming early-out") {
         };
         auto read =
             reader.submit(coro::with_stop_token(pull(), cancel.token()));
-        for (int i = 0; i < 4000 && !started.is_set(); ++i) ::usleep(1000);
+        for (int i = 0; i < 60000 && !started.is_set(); ++i) ::usleep(1000);
         // The one worker takes this task only once the pull waits for rows.
         auto idle = []() -> coro::CoroTask<void> { co_return; };
         dftu_utils_test::ok(reader.submit(idle()).get());
@@ -145,7 +145,7 @@ TEST_SUITE("View - streaming early-out") {
     }
 
     TEST_CASE("an ordered producer survives the loop that opened it") {
-        CHECK(fresh_process::run("ordered stream on temporary loops", 15000)
+        CHECK(fresh_process::run("ordered stream on temporary loops", 300000)
                   .ok());
     }
 

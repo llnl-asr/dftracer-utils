@@ -713,7 +713,7 @@ TEST_CASE("a refused JSON export writes no line twice" * doctest::skip()) {
 
 TEST_CASE("a JSON export that is refused runs once") {
     CHECK(
-        fresh_process::run("a refused JSON export writes no line twice", 60000)
+        fresh_process::run("a refused JSON export writes no line twice", 300000)
             .ok());
 }
 

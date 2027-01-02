@@ -63,6 +63,6 @@ def test_rebinding_while_kernels_run_on_other_threads():
     code = _CODE.replace("READERS", str(READERS)).replace("SECONDS", str(SECONDS))
     for _ in range(2):
         out = subprocess.run(
-            [sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=120
+            [sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=300
         )
         assert out.returncode == 0 and "ok" in out.stdout, (out.returncode, out.stderr[-500:])

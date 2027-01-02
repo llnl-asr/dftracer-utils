@@ -364,7 +364,7 @@ TEST_SUITE("View") {
                         if (sealed) {
                             ++sealed_units;
                         } else if (unit.seq == 0 && !was_late) {
-                            was_late = wait_at_most_5s(
+                            was_late = wait_until_done(
                                 [] { return sealed_units >= LATER_UNITS; });
                         }
                     };

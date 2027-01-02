@@ -42,9 +42,9 @@ std::size_t eager_full_width() {
 #endif
 }
 
-// Waits up to five seconds for the pool to reach `want` live workers.
+// Waits up to a minute for the pool to reach `want` live workers.
 bool settles_at(std::size_t want) {
-    const auto deadline = dstd::steady_now() + std::chrono::seconds(5);
+    const auto deadline = dstd::steady_now() + std::chrono::seconds(60);
     while (live_workers() != want) {
         if (dstd::steady_now() > deadline) return false;
         std::this_thread::sleep_for(std::chrono::milliseconds(20));

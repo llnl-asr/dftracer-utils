@@ -33,7 +33,7 @@ pytestmark = [
 ]
 
 ROWS = 300_000
-TIMEOUT = 60
+TIMEOUT = 300
 
 
 @pytest.fixture(autouse=True)

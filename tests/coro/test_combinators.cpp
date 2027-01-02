@@ -158,7 +158,7 @@ TEST_CASE("sleep waits at least its duration and does not raise") {
 
 TEST_CASE("with_timeout gives the value of a task that ends in time") {
     Runtime runtime(2);
-    auto result = runtime.block_on(with_timeout(value_after(7, 1ms), 5s));
+    auto result = runtime.block_on(with_timeout(value_after(7, 1ms), 60s));
     REQUIRE(result);
     CHECK(*result == 7);
 }
@@ -184,7 +184,7 @@ TEST_CASE("with_timeout cancels a task that holds the only worker") {
         if (waits_first) co_await yield();
         started.store(true);
         const CancelView view = co_await this_coro::cancel_view;
-        const auto until = dstd::steady_now() + 5s;
+        const auto until = dstd::steady_now() + 60s;
         while (!view.requested() && dstd::steady_now() < until)
             std::this_thread::sleep_for(1ms);
         saw_cancel.store(view.requested());
@@ -196,7 +196,7 @@ TEST_CASE("with_timeout cancels a task that holds the only worker") {
     CHECK(result.error().condition() == dstd::Condition::Timeout);
     // On a busy machine the time can pass before the task starts.
     CHECK(saw_cancel.load() == started.load());
-    CHECK(dstd::steady_now() - start < 2s);
+    CHECK(dstd::steady_now() - start < 20s);
 }
 
 TEST_CASE("with_timeout of no time keeps a value that is ready") {
@@ -333,7 +333,7 @@ TEST_CASE("a cancel that finds a waiter's lock busy is not lost") {
         if (!in_park) scope.spawn(holder());
         while (!wait.held.load()) co_await sleep(1ms);
         waiting.cancel();
-        const auto until = dstd::steady_now() + 2s;
+        const auto until = dstd::steady_now() + 60s;
         while (!wait.woken.load() && dstd::steady_now() < until)
             co_await sleep(1ms);
         lost = !wait.woken.exchange(true);

@@ -144,7 +144,7 @@ if case == "kept":
 if case == "thread":
     def read(it):
         for _ in it:
-            time.sleep(60)
+            time.sleep(600)
     threading.Thread(target=read, args=(stream,), daemon=True).start()
     del stream
 time.sleep(0.05)
@@ -160,7 +160,7 @@ def test_the_process_exits_with_a_stream_left_open(case):
             [sys.executable, "-c", _EXIT, case],
             capture_output=True,
             text=True,
-            timeout=LIMIT_S,
+            timeout=300,
             check=False,
         )
     except subprocess.TimeoutExpired as exc:

@@ -2561,7 +2561,7 @@ TEST_CASE("a child can reopen an index while its store is opening") {
         dstd::Thread other([] {
             child = ::fork();
             if (child != 0) return;
-            ::alarm(30);
+            ::alarm(60);
             auto opened = Index::open(root);
             dftu_utils_test::exit_forked_child(
                 opened && opened->snapshot() ? 0 : 1);

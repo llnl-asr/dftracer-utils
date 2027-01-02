@@ -367,7 +367,7 @@ TEST_SUITE("MetadataCollectorRoot") {
 
         for (int i = 0; i < FILES; ++i) {
             auto future = std::async(std::launch::async, collect, files[i]);
-            REQUIRE(future.wait_for(std::chrono::seconds(10)) ==
+            REQUIRE(future.wait_for(std::chrono::seconds(60)) ==
                     std::future_status::ready);
             const auto out = dftu_utils_test::ok(future.get());
             CHECK(out.success);
@@ -381,7 +381,7 @@ TEST_SUITE("MetadataCollectorRoot") {
         CHECK(build.wait_for(std::chrono::milliseconds(300)) ==
               std::future_status::timeout);
         root->gate.release(1);
-        REQUIRE(build.wait_for(std::chrono::seconds(10)) ==
+        REQUIRE(build.wait_for(std::chrono::seconds(60)) ==
                 std::future_status::ready);
         const auto built = dftu_utils_test::ok(build.get());
         CHECK(built.success);

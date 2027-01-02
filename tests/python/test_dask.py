@@ -1317,7 +1317,7 @@ class TestIndexRecordFutures:
                             map_fn=_index_records_row_count, progress="index records read"
                         )
                     )
-                    deadline = time.monotonic() + 10
+                    deadline = time.monotonic() + 60
                     while not seen and time.monotonic() < deadline:
                         time.sleep(0.05)
                 assert sum(counts) == sum(_index_records_row_count(p) for p in parts)

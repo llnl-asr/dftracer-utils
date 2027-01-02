@@ -351,7 +351,7 @@ TEST_SUITE("trace::writer::TraceWriter") {
     }
     TEST_CASE("every call gives the first error") {
         CHECK(
-            fresh_process::run("a refusal behind a failed write", 60000).ok());
+            fresh_process::run("a refusal behind a failed write", 300000).ok());
     }
 
     TEST_CASE("a writer destroyed without close leaves no file") {

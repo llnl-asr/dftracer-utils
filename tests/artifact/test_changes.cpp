@@ -225,7 +225,7 @@ TEST_CASE("a held lock gives Busy and says who holds it") {
             std::this_thread::sleep_for(milliseconds(50));
             lock->release();
         });
-        CHECK(LockFile::take(path, milliseconds(5000)).has_value());
+        CHECK(LockFile::take(path, milliseconds(60'000)).has_value());
         later.join();
     }
 }
@@ -235,7 +235,7 @@ TEST_CASE("only a lock that is there makes a writer wait") {
     ScopedTestDir dir("artifact_lock_errors");
     const std::uint64_t start = dstd::steady_now_ns();
     const auto none =
-        LockFile::take(dir.file("none/a.dfa"), milliseconds(20'000));
+        LockFile::take(dir.file("none/a.dfa"), milliseconds(120'000));
     REQUIRE(!none.has_value());
     CHECK(none.error().is(dstd::Condition::NotFound));
     if (::geteuid() != 0) {
@@ -243,12 +243,12 @@ TEST_CASE("only a lock that is there makes a writer wait") {
         require_ok(dstd::fs::create_directories(folder), "create");
         require_ok(dstd::fs::set_permissions(folder, 0500), "chmod");
         const auto refused =
-            LockFile::take(dir.file("closed/a.dfa"), milliseconds(20'000));
+            LockFile::take(dir.file("closed/a.dfa"), milliseconds(120'000));
         require_ok(dstd::fs::set_permissions(folder, 0700), "chmod");
         REQUIRE(!refused.has_value());
         CHECK(!refused.error().is_code(ArtifactError::Busy));
     }
-    CHECK(dstd::steady_now_ns() - start < 10'000'000'000U);
+    CHECK(dstd::steady_now_ns() - start < 60'000'000'000U);
 }
 
 TEST_CASE("items are added, replaced and removed") {

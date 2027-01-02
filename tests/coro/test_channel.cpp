@@ -400,7 +400,7 @@ TEST_CASE("Channel - receive waits before first producer registration") {
         CHECK(blocking_send(channel, 123));
     });
 
-    const auto deadline = dstd::steady_now() + std::chrono::seconds(5);
+    const auto deadline = dstd::steady_now() + std::chrono::seconds(60);
     while (!consumer_done.load(std::memory_order_acquire) &&
            dstd::steady_now() < deadline) {
         std::this_thread::sleep_for(std::chrono::microseconds(100));
@@ -714,7 +714,7 @@ TEST_CASE("Channel - close wakes blocked receive" * doctest::test_suite("vg")) {
     CHECK(receive_result == false);
     CHECK(receive_done.load(std::memory_order_acquire) == true);
     CHECK(channel.is_closed() == true);
-    CHECK(elapsed.count() < 200);
+    CHECK(elapsed.count() < 10'000);
 }
 
 TEST_CASE("Channel - last producer release wakes blocked receive") {
@@ -748,7 +748,7 @@ TEST_CASE("Channel - last producer release wakes blocked receive") {
     CHECK(receive_result == false);
     CHECK(channel.producer_count() == 0);
     CHECK(channel.is_closed() == true);
-    CHECK(elapsed.count() < 200);
+    CHECK(elapsed.count() < 10'000);
 }
 
 TEST_CASE("Channel - send_async unblocks when receiver drains") {

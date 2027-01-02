@@ -61,9 +61,9 @@ inline void append_gzip_member(dftracer::utils::dstd::Vector<std::uint8_t>& out,
 }
 
 // Whether `is_done` came true in time.
-inline bool wait_at_most_5s(auto&& is_done) {
+inline bool wait_until_done(auto&& is_done) {
     const auto end =
-        dftracer::utils::dstd::steady_now() + std::chrono::seconds(5);
+        dftracer::utils::dstd::steady_now() + std::chrono::seconds(60);
     while (!is_done() && dftracer::utils::dstd::steady_now() < end)
         std::this_thread::yield();
     return is_done();

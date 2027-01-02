@@ -26,7 +26,7 @@ namespace {
 // way.
 fresh_process::Result run_plain(dftracer::utils::dstd::StringView test_case) {
     ::setenv(constants::DEBUG_ENV, "0", 1);
-    auto result = fresh_process::run(test_case, 60000);
+    auto result = fresh_process::run(test_case, 300000);
     ::setenv(constants::DEBUG_ENV, debug_enabled() ? "1" : "0", 1);
     return result;
 }

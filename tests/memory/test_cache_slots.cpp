@@ -234,7 +234,8 @@ TEST_CASE("a cold thread takes a whole cache" * doctest::skip()) {
 }
 
 TEST_CASE("the frees of a thread with no heap take none of the room") {
-    CHECK(fresh_process::run("a cold thread takes a whole cache", 30'000).ok());
+    CHECK(
+        fresh_process::run("a cold thread takes a whole cache", 300'000).ok());
 }
 
 TEST_CASE("a cache gives small blocks of a thread that sleeps") {
@@ -438,5 +439,5 @@ TEST_CASE("a static cache gives and ends" * doctest::skip()) {
 }
 
 TEST_CASE("a cache can end with the static objects") {
-    CHECK(fresh_process::run("a static cache gives and ends", 30'000).ok());
+    CHECK(fresh_process::run("a static cache gives and ends", 300'000).ok());
 }

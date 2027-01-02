@@ -377,7 +377,7 @@ void fork_a_child(int child_stderr = STDERR_FILENO) {
     }
     int status = 0;
     pid_t ended = 0;
-    for (int i = 0; i < 1000 && ended == 0; ++i) {
+    for (int i = 0; i < 6000 && ended == 0; ++i) {
         ended = ::waitpid(pid, &status, WNOHANG);
         if (ended == 0)
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -566,7 +566,7 @@ Report run(dstd::StringView test_case, dstd::CStringView mode,
     const dftu_utils_test::ScopedEnv x("DFTRACER_UTILS_MEMORY_EXIT_CHECK",
                                        leaks ? "0" : "1");
     Report out;
-    out.process = fresh_process::run(test_case, 60000);
+    out.process = fresh_process::run(test_case, 300000);
     REQUIRE(out.process.ok());
     out.rows = read_rows(csv);
     return out;
@@ -995,7 +995,7 @@ TEST_CASE("the variables pick what is written") {
         for (std::size_t i = 0; i < pairs.size(); i += 2)
             held.push_back(dstd::make_unique<dftu_utils_test::ScopedEnv>(
                 pairs[i], pairs[i + 1]));
-        const auto result = fresh_process::run(scenario, 60000);
+        const auto result = fresh_process::run(scenario, 300000);
         CHECK(result.ok());
         return dstd::String(result.output);
     };

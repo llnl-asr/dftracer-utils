@@ -584,7 +584,7 @@ TEST_SUITE("FileCharge") {
         auto admitting = dftracer::utils::default_runtime().submit(
             admission.admit(SMALL_FILE));
         CHECK(cap_wait::until([&] { return admitting.done(); },
-                              std::chrono::seconds(5)));
+                              std::chrono::seconds(60)));
         CHECK(dftu_utils_test::ok(admitting.get()).elastic_bytes() > 0);
     }
 
@@ -620,7 +620,7 @@ TEST_SUITE("FileCharge") {
         CHECK(files.order.empty());
         first = {};
         CHECK(cap_wait::until([&] { return large.done() && small.done(); },
-                              std::chrono::seconds(10)));
+                              std::chrono::seconds(60)));
         dftu_utils_test::ok(large.get());
         dftu_utils_test::ok(small.get());
         CHECK(files.order == dstd::Vector<int>{1, 2});
@@ -653,14 +653,14 @@ TEST_SUITE("FileCharge") {
             else
                 scope.load()->request_stop();
             REQUIRE(cap_wait::until([&] { return running.done(); },
-                                    std::chrono::seconds(10)));
+                                    std::chrono::seconds(60)));
             CHECK(files.order.empty());
 
             first = {};
             auto next = dftracer::utils::default_runtime().submit(
                 admission.admit(LARGE_FILE));
             CHECK(cap_wait::until([&] { return next.done(); },
-                                  std::chrono::seconds(10)));
+                                  std::chrono::seconds(60)));
             CHECK(dftu_utils_test::ok(next.get()).charge());
         }
     }

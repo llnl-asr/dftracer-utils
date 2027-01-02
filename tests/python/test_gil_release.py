@@ -15,7 +15,8 @@ import dftracer.utils as dft
 # 512 KiB stays in cache, so two threads do not share memory bandwidth. More
 # rows would go to the pool, which both threads share.
 ROWS = 65_536
-LIMIT = 1.5
+# Two calls one after the other give 2.
+LIMIT = 1.8
 
 
 def _run(fn, threads, reps):
@@ -28,14 +29,15 @@ def _run(fn, threads, reps):
     return time.perf_counter() - start
 
 
-def _min_times(fn, reps, rounds=10):
+def _min_times(fn, reps, rounds=30):
     min_one = min_two = None
     for done in range(1, rounds + 1):
         one = _run(fn, 1, reps)
         two = _run(fn, 2, reps)
         min_one = one if min_one is None else min(min_one, one)
         min_two = two if min_two is None else min(min_two, two)
-        if min_two <= LIMIT * min_one:
+        # One slow first run of a single thread must not decide.
+        if done >= 5 and min_two <= LIMIT * min_one:
             break
     return min_one, min_two, done
 

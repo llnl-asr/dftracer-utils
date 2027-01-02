@@ -92,7 +92,7 @@ EM_JS_DEPS(fresh_process, "$UTF8ToString,$stringToUTF8");
 /// Node can hang at its exit after an abort, so there is always a timeout, and
 /// the text of the abort counts more than the kill.
 inline Result run(std::string_view test_case, int timeout_ms = 0) {
-    constexpr int DEFAULT_TIMEOUT_MS = 60'000;
+    constexpr int DEFAULT_TIMEOUT_MS = 300'000;
     if (timeout_ms <= 0) timeout_ms = DEFAULT_TIMEOUT_MS;
     std::string filter = "--test-case=";
     filter.append(test_case);

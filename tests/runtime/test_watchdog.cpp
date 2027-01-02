@@ -27,7 +27,7 @@ ExecutorConfig one_thread() {
 }
 
 bool wait_for(const std::atomic<bool>& flag) {
-    for (int i = 0; i < 1000 && !flag.load(); ++i) {
+    for (int i = 0; i < 6000 && !flag.load(); ++i) {
         std::this_thread::sleep_for(10ms);
     }
     return flag.load();

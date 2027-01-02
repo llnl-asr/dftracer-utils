@@ -157,7 +157,7 @@ TEST_SUITE("ProcessRuntime") {
     TEST_CASE("an elastic pool of one stays elastic when it grows") {
         configure_default_runtime({.threads = 1, .eager = false});
         // Let the pool retire down to its floor of one.
-        const auto deadline = dstd::steady_now() + std::chrono::seconds(5);
+        const auto deadline = dstd::steady_now() + std::chrono::seconds(60);
         while (default_runtime().progress().workers.size() > 1 &&
                dstd::steady_now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
@@ -222,7 +222,7 @@ TEST_SUITE("ProcessRuntime") {
         return;
 #endif
         CHECK(
-            fresh_process::run("the child of a fork after the shutdown", 60000)
+            fresh_process::run("the child of a fork after the shutdown", 300000)
                 .ok());
     }
 
@@ -250,7 +250,7 @@ TEST_SUITE("ProcessRuntime") {
         auto poll = [&]() -> coro::CoroTask<void> {
             coro::BlockingRegion block;
             started = true;
-            const auto end = dstd::steady_now() + std::chrono::seconds(5);
+            const auto end = dstd::steady_now() + std::chrono::seconds(60);
             while (!saw_stop && dstd::steady_now() < end) {
                 saw_stop = !rt.executor()->is_running();
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -294,7 +294,7 @@ TEST_SUITE("ProcessRuntime") {
     TEST_CASE("work asked for after the shutdown is refused") {
         CHECK(fresh_process::run("a thread that goes on after the shutdown "
                                  "gets a stopped runtime",
-                                 60000)
+                                 300000)
                   .ok());
     }
 

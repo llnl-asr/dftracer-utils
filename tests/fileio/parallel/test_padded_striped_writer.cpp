@@ -457,7 +457,7 @@ TEST_CASE("PaddedStripedWriter - a refusal behind a failed write" *
 
 TEST_CASE("PaddedStripedWriter - the first error stays") {
     CHECK(fresh_process::run(
-              "PaddedStripedWriter - a refusal behind a failed write", 60000)
+              "PaddedStripedWriter - a refusal behind a failed write", 300000)
               .ok());
 }
 

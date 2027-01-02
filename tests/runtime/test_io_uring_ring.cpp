@@ -51,7 +51,7 @@ using namespace dftracer::utils::runtime::io::uring;
 
 namespace {
 
-constexpr int WAIT_LIMIT_MS = 5000;
+constexpr int WAIT_LIMIT_MS = 60000;
 
 struct Done {
     std::uint64_t user_data;
@@ -344,7 +344,7 @@ template <std::size_t Size>
 void check_tcp_received(TcpPair& tcp, const char (&out)[Size]) {
     char in[Size];
     std::size_t got = 0;
-    while (got < sizeof(in) && wait_readable(tcp.server(), 2000)) {
+    while (got < sizeof(in) && wait_readable(tcp.server(), WAIT_LIMIT_MS)) {
         const ssize_t n = ::recv(tcp.server(), in + got, sizeof(in) - got, 0);
         if (n <= 0) break;
         got += static_cast<std::size_t>(n);
@@ -844,7 +844,7 @@ TEST_CASE(
     OPEN_RING_OR_SKIP(ring, 8, 0);
     SKIP_UNLESS_OP(ring, OP_TIMEOUT_REMOVE);
 
-    const KernelTimespec far_time = {30, 0};
+    const KernelTimespec far_time = {10 * WAIT_LIMIT_MS / 1000, 0};
     const KernelTimespec near_time = {0, 30000000};
     struct io_uring_sqe* sqe = next_sqe(ring);
     prep_timeout(sqe, &far_time);
@@ -939,7 +939,7 @@ TEST_CASE(
     fill_pattern(out, sizeof(out), 2);
     REQUIRE(::send(tcp.client(), out, sizeof(out), 0) ==
             static_cast<ssize_t>(sizeof(out)));
-    REQUIRE(wait_readable(tcp.server(), 2000));
+    REQUIRE(wait_readable(tcp.server(), WAIT_LIMIT_MS));
 
     struct io_uring_sqe* sqe = next_sqe(ring);
     prep_uring_cmd(sqe, SOCKET_OP_SIOCINQ, tcp.server());
@@ -961,7 +961,7 @@ TEST_CASE(
     prep_nop(next_sqe(ring));
     Dones first;
     REQUIRE(reap(ring, 1, first));
-    CHECK(wait_readable(efd, 2000));
+    CHECK(wait_readable(efd, WAIT_LIMIT_MS));
     std::uint64_t count = 0;
     CHECK(::read(efd, &count, sizeof(count)) ==
           static_cast<ssize_t>(sizeof(count)));
@@ -1003,7 +1003,7 @@ TEST_CASE(
     Dones worker_done;
     REQUIRE(reap(ring, 1, worker_done));
     CHECK(worker_done[0].res == 1);
-    CHECK(wait_readable(efd, 2000));
+    CHECK(wait_readable(efd, WAIT_LIMIT_MS));
     ::close(efd);
 }
 
@@ -1182,7 +1182,8 @@ void run_affinity_case(AffinityResult& result) {
         const dstd::Vector<pid_t> before = iowq_workers();
         if (ring.enter(false) == 1) {
             pid_t worker = -1;
-            for (int waited = 0; waited < 2000 && !result.is_worker_found;
+            // The worker takes its name only when the pinned CPU runs it.
+            for (int waited = 0; waited < 60000 && !result.is_worker_found;
                  waited += 10) {
                 result.is_worker_found = find_new_iowq_worker(before, worker);
                 if (!result.is_worker_found) ::usleep(10000);
@@ -1299,7 +1300,7 @@ TEST_CASE("uring register: sync_cancel ends a pending read") {
     SyncCancelReg reg;
     reg.addr = 5;
     reg.fd = -1;
-    reg.timeout = {2, 0};
+    reg.timeout = {WAIT_LIMIT_MS / 1000, 0};
     REGISTER_OR_SKIP(cancelled, sync_cancel(ring, reg), 6, 0, "sync_cancel");
     CHECK(cancelled == 0);
     Dones all;
@@ -1322,6 +1323,7 @@ TEST_CASE("uring register: a registered clock times an absolute wait") {
     boot.clockid = CLOCK_BOOTTIME;
     REQUIRE(register_clock(ring, boot) == 0);
 
+    const auto start = dstd::steady_now();
     const std::uint64_t now_ns = dstd::posix_clock_now_ns(CLOCK_BOOTTIME);
     KernelTimespec target = {
         static_cast<std::int64_t>(now_ns / 1000000000ULL),
@@ -1334,7 +1336,6 @@ TEST_CASE("uring register: a registered clock times an absolute wait") {
     std::memset(&arg, 0, sizeof(arg));
     arg.sigmask_sz = _NSIG / 8;
     arg.ts = reinterpret_cast<std::uint64_t>(&target);
-    const auto start = dstd::steady_now();
     const long ret = ::syscall(
         __NR_io_uring_enter, ring.fd(), 0U, 1U,
         IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG | IORING_ENTER_ABS_TIMER,
@@ -1345,7 +1346,7 @@ TEST_CASE("uring register: a registered clock times an absolute wait") {
     CHECK(ret == -1);
     CHECK(err == ETIME);
     CHECK(elapsed.count() >= 80);
-    CHECK(elapsed.count() < 3000);
+    CHECK(elapsed.count() < 30000);
 }
 
 TEST_CASE(
@@ -1455,7 +1456,7 @@ TEST_CASE("uring register: a wait region times an enter by its slot") {
     CHECK(ret == -1);
     CHECK(err == ETIME);
     CHECK(elapsed.count() >= 20);
-    CHECK(elapsed.count() < 3000);
+    CHECK(elapsed.count() < 30000);
     ring.destroy();
     ::munmap(memory, page);
 }

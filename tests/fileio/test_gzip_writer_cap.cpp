@@ -203,7 +203,7 @@ TEST_CASE("a refused producer beside a waiting one" * doctest::skip()) {
 }
 
 TEST_CASE("a refused producer lets a waiting one end") {
-    CHECK(fresh_process::run("a refused producer beside a waiting one", 30000)
+    CHECK(fresh_process::run("a refused producer beside a waiting one", 300000)
               .ok());
 }
 
@@ -240,7 +240,7 @@ TEST_CASE("threads that ask for more than fits" * doctest::skip()) {
 
 TEST_CASE("room past the budget is given to one thread only") {
     CHECK(
-        fresh_process::run("threads that ask for more than fits", 60000).ok());
+        fresh_process::run("threads that ask for more than fits", 300000).ok());
 }
 
 TEST_CASE("a buffer near the limit" * doctest::skip()) {
@@ -259,7 +259,7 @@ TEST_CASE("a buffer near the limit" * doctest::skip()) {
 }
 
 TEST_CASE("a buffer near the limit does not move for each item") {
-    CHECK(fresh_process::run("a buffer near the limit", 60000).ok());
+    CHECK(fresh_process::run("a buffer near the limit", 300000).ok());
 }
 
 TEST_CASE("a stored member under a hard cap" * doctest::skip()) {
@@ -271,7 +271,7 @@ TEST_CASE("a stored member under a hard cap" * doctest::skip()) {
 }
 
 TEST_CASE("a large stored member says that the memory was refused") {
-    CHECK(fresh_process::run("a stored member under a hard cap", 60000).ok());
+    CHECK(fresh_process::run("a stored member under a hard cap", 300000).ok());
 }
 
 TEST_CASE("a large gzip member read under a hard cap" * doctest::skip()) {
@@ -317,8 +317,9 @@ TEST_CASE("a large gzip member read under a hard cap" * doctest::skip()) {
 }
 
 TEST_CASE("a read of a large gzip member under a hard cap ends with an error") {
-    CHECK(fresh_process::run("a large gzip member read under a hard cap", 60000)
-              .ok());
+    CHECK(
+        fresh_process::run("a large gzip member read under a hard cap", 300000)
+            .ok());
 }
 
 TEST_CASE("a large part header under a hard cap" * doctest::skip()) {
@@ -347,6 +348,6 @@ TEST_CASE("a large part header under a hard cap" * doctest::skip()) {
 }
 
 TEST_CASE("a large part header is not copied to write it") {
-    CHECK(
-        fresh_process::run("a large part header under a hard cap", 60000).ok());
+    CHECK(fresh_process::run("a large part header under a hard cap", 300000)
+              .ok());
 }

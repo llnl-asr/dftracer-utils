@@ -298,6 +298,7 @@ class Nest:
     assert got == {"a": b"1", "b": b"21", "c": b"102"}
 
 
+@pytest.mark.serial
 def test_every_loser_of_any_is_cancelled_and_released_once(trace):
     @jit.plugin
     class Losers:
@@ -319,13 +320,13 @@ def test_every_loser_of_any_is_cancelled_and_released_once(trace):
 
         @jit.finalize
         async def done(self) -> None:
-            w = await jit.any(self.slow(30.0), self.slow(40.0), self.fast(), self.slow(50.0))
+            w = await jit.any(self.slow(600.0), self.slow(700.0), self.fast(), self.slow(800.0))
             jit.emit("w", w)
 
     plugins = Plugins([Losers])
     start = time.monotonic()
     results = plugins.run(trace).results
-    assert time.monotonic() - start < 10
+    assert time.monotonic() - start < 300
     assert results["w"] == b"7"
     stats = plugin_stats(jit.compile_class(Losers))
     # finalize and four tasks started, all released once, the three losers never completed

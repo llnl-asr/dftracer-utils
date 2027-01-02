@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import gzip
 import json
-import shutil
 import subprocess
 from collections import Counter
 from collections.abc import Callable
@@ -20,7 +19,7 @@ pytest.importorskip("dftracer.utils.dftracer_utils_ext")
 pytest.importorskip("pyarrow")
 pytest.importorskip("hypothesis")
 
-from dftracer.utils import dftracer_utils_ext  # noqa: E402
+from dftracer.utils._build import tool  # noqa: E402
 from dftracer.utils.dftracer_utils_ext import merge_flamegraph_partials  # noqa: E402
 from dftracer.utils.index import (  # noqa: E402
     Indexer,
@@ -163,13 +162,8 @@ def flame_paths(table: Table) -> dict[Any, list[float]]:
     return out
 
 
-def tool(name: str, *args: Any) -> None:
-    # An editable install keeps the Python files apart from the extension and the tools.
-    site = Path(dftracer_utils_ext.__file__).parents[2]
-    places = [site / owner / "bin" / name for owner in ("dftracer", "dftracer_utils_native")]
-    path = next((p for p in places if p.exists()), None) or shutil.which(name)
-    assert path, f"no {name} in {places}"
-    done = subprocess.run([str(path), *map(str, args)], capture_output=True, timeout=60)
+def run_tool(name: str, *args: Any) -> None:
+    done = subprocess.run([tool(name), *map(str, args)], capture_output=True, timeout=300)
     assert done.returncode == 0, f"{name} {args}: {done.stderr.decode()[-900:]}"
 
 
@@ -194,19 +188,19 @@ def in_part(q: Program, paths: list[str], events: Any, out: Path) -> Any:
 
 
 def split_up(q: Program, paths: list[str], events: Any, out: Path) -> Any:
-    tool("dftracer_split", Path(paths[0]).parent, "-o", out, "--chunk-size", "1KB", "--verify")
+    run_tool("dftracer_split", Path(paths[0]).parent, "-o", out, "--chunk-size", "1KB", "--verify")
     return traces_in(out), events
 
 
 def in_one(q: Program, paths: list[str], events: Any, out: Path) -> Any:
-    tool("dftracer_view", Path(paths[0]).parent, "--merge", "-o", out / "m.pfw.gz", "--verify")
+    run_tool("dftracer_view", Path(paths[0]).parent, "--merge", "-o", out / "m.pfw.gz", "--verify")
     return traces_in(out), events
 
 
 def zipped(q: Program, paths: list[str], events: Any, out: Path) -> Any:
     for path in paths:
         (out / Path(path).stem).write_bytes(gzip.decompress(Path(path).read_bytes()))
-    tool("dftracer_pgzip", out)
+    run_tool("dftracer_pgzip", out)
     return traces_in(out), events
 
 

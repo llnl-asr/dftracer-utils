@@ -2033,7 +2033,7 @@ def test_a_plan_builder_error_nobody_collects_is_not_kept_for_ever():
     runs = 48
     for _ in range(runs):
         plan.collect_async()  # the handle is dropped: the error never reaches Python
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + 120
     while len(made) < runs and time.monotonic() < deadline:
         time.sleep(0.01)
     assert len(made) == runs
@@ -2266,7 +2266,7 @@ def test_a_failed_handle_in_a_frame_is_freed_by_the_collector(read, keep_excepti
     ref = run()
     # The pool worker holds the handle until its done callback returns, which can
     # be after the loop has the result.
-    until = time.monotonic() + 30
+    until = time.monotonic() + 120
     gc.collect()
     while ref() is not None and time.monotonic() < until:
         time.sleep(0.01)
@@ -2545,7 +2545,7 @@ def test_the_process_exits_with_a_plan_that_waits_still_running(case):
             [sys.executable, "-u", "-c", _EXIT_SCRIPT, case],
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=300,
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
@@ -2770,7 +2770,7 @@ def _failing_plan(raise_one):
     return _piv(_PA)._later("fail", build)
 
 
-def _wait_done(handle, seconds=30):
+def _wait_done(handle, seconds=120):
     deadline = time.monotonic() + seconds
     while not handle.done():
         assert time.monotonic() < deadline, "the task did not end"
@@ -2815,13 +2815,13 @@ def _failing_with_payloads(refs, gate=None):
         payload = Payload()
         refs.append(weakref.ref(payload))
         if gate is not None:
-            gate.wait(30)
+            gate.wait(300)
         raise _Marker(payload)
 
     return _piv(_PA)._later("fail", build)
 
 
-def _wait_until(true, what, seconds=30):
+def _wait_until(true, what, seconds=120):
     deadline = time.monotonic() + seconds
     while not true():
         assert time.monotonic() < deadline, what

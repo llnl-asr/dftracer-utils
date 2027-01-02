@@ -654,7 +654,7 @@ TEST_CASE("two tasks wait on one call" * doctest::skip()) {
 }
 
 TEST_CASE("a second wait on one awaitable ends the process") {
-    CHECK(fresh_process::run("two tasks wait on one call", 60000)
+    CHECK(fresh_process::run("two tasks wait on one call", 300000)
               .aborted_with("coro: two waits on one awaitable at once"));
 }
 
@@ -670,6 +670,6 @@ TEST_CASE("one node parks twice in a registry" * doctest::skip()) {
 
 // Two threads that park one node both find it free before they reach the lock.
 TEST_CASE("a registry refuses a node that it holds") {
-    CHECK(fresh_process::run("one node parks twice in a registry", 60000)
+    CHECK(fresh_process::run("one node parks twice in a registry", 300000)
               .aborted_with("coro: two waits on one awaitable at once"));
 }

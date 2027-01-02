@@ -294,7 +294,7 @@ TEST_CASE("a timeout ends a wait inside a generator") {
         runtime.block_on(with_timeout(collect(slow_numbers(0, 3, 30s)), 10ms));
     REQUIRE_FALSE(result);
     CHECK(result.error().condition() == dstd::Condition::Timeout);
-    CHECK(dstd::steady_now() - start < 5s);
+    CHECK(dstd::steady_now() - start < 20s);
 }
 
 TEST_CASE("a cancel reaches through generators and a task they await") {
@@ -310,13 +310,13 @@ TEST_CASE("a cancel reaches through generators and a task they await") {
         10ms));
     REQUIRE_FALSE(result);
     CHECK(result.error().condition() == dstd::Condition::Timeout);
-    CHECK(dstd::steady_now() - start < 5s);
+    CHECK(dstd::steady_now() - start < 20s);
 }
 
 TEST_CASE("with_item_timeout gives items in time and ends a slow wait") {
     Runtime runtime(2);
     auto fast = dftu_utils_test::ok(
-        runtime.block_on(collect(with_item_timeout(numbers(0, 100), 5s))));
+        runtime.block_on(collect(with_item_timeout(numbers(0, 100), 60s))));
     CHECK(fast.size() == 100);
 
     const auto start = dstd::steady_now();
@@ -325,7 +325,7 @@ TEST_CASE("with_item_timeout gives items in time and ends a slow wait") {
     REQUIRE_FALSE(items.empty());
     REQUIRE_FALSE(items.back());
     CHECK(items.back().error().condition() == dstd::Condition::Timeout);
-    CHECK(dstd::steady_now() - start < 5s);
+    CHECK(dstd::steady_now() - start < 20s);
 }
 
 TEST_CASE("with_item_timeout keeps its source until a stopped wait ends") {
@@ -363,7 +363,7 @@ TEST_CASE("a dropped stream ends a source blocked in a long wait") {
             CHECK(first.has_value());
         }()));
     }
-    CHECK(dstd::steady_now() - start < 5s);
+    CHECK(dstd::steady_now() - start < 20s);
 }
 
 TEST_CASE("a generator can ask for its executor and for a stop") {

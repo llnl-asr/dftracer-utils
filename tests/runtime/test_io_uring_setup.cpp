@@ -25,7 +25,7 @@ using runtime::io::uring::RingOptions;
 namespace {
 
 constexpr unsigned RING_ENTRIES = 8;
-constexpr int WAIT_LIMIT_MS = 5000;
+constexpr int WAIT_LIMIT_MS = 60000;
 
 // Opens `ring` with `options`. A refusal skips only on a kernel older than
 // the one that has the flag; on a newer one it fails, and so does a ring that

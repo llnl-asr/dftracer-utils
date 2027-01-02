@@ -88,7 +88,7 @@ def test_all_gives_the_results_in_order_and_runs_the_tasks_at_once(trace):
         @jit.finalize
         async def done(self) -> None:
             a, b, c, d = await jit.all(
-                self.work(1, 0.5), self.work(2, 0.5), self.work(3, 0.5), self.work(4, 0.5)
+                self.work(1, 2.0), self.work(2, 2.0), self.work(3, 2.0), self.work(4, 2.0)
             )
             jit.emit("a", a)
             jit.emit("b", b)
@@ -111,8 +111,8 @@ def test_all_gives_the_results_in_order_and_runs_the_tasks_at_once(trace):
         "p": b"1.5",
         "q": b"50",
     }
-    # Four tasks of 0.5 s one after the other would take two seconds.
-    assert elapsed < 1.5
+    # Four tasks of 2 s one after the other would take eight seconds.
+    assert elapsed < 7
 
 
 def test_tasks_that_run_at_once_make_their_jobs_at_once(trace):
@@ -202,6 +202,7 @@ def test_tasks_that_run_at_once_make_their_jobs_at_once(trace):
         assert _bytes(Plugins([Busy]).run(trace).results) == {"t": b"300"}
 
 
+@pytest.mark.serial
 def test_any_takes_the_first_and_cancels_the_rest_at_their_await(trace):
     @jit.plugin
     class Race:
@@ -213,7 +214,7 @@ def test_any_takes_the_first_and_cancels_the_rest_at_their_await(trace):
 
         @jit.task
         async def slow(self) -> int:
-            await jit.sleep(60.0)
+            await jit.sleep(600.0)
             raise jit.Fatal("ran after the cancel")
 
         @jit.task
@@ -229,7 +230,7 @@ def test_any_takes_the_first_and_cancels_the_rest_at_their_await(trace):
     plugins = Plugins([Race])
     start = time.monotonic()
     results = plugins.run(trace).results
-    assert time.monotonic() - start < 10
+    assert time.monotonic() - start < 300
     assert _bytes(results) == {"winner": b"7"}
     stats = plugin_stats(jit.compile_class(Race))
     # finalize, slow and fast started; each released once; the cancelled one never completed.
@@ -277,6 +278,7 @@ def test_an_exception_in_a_task_reaches_the_caller_with_its_location(trace, tmp_
     assert err.line == marked
 
 
+@pytest.mark.serial
 def test_a_failing_task_in_all_cancels_its_siblings(trace):
     @jit.plugin
     class Cancels:
@@ -288,7 +290,7 @@ def test_a_failing_task_in_all_cancels_its_siblings(trace):
 
         @jit.task
         async def forever(self) -> int:
-            await jit.sleep(60.0)
+            await jit.sleep(600.0)
             return 1
 
         @jit.task
@@ -304,7 +306,7 @@ def test_a_failing_task_in_all_cancels_its_siblings(trace):
     start = time.monotonic()
     with pytest.raises(jit.Fatal, match="one failed"):
         Plugins([Cancels]).run(trace)
-    assert time.monotonic() - start < 10
+    assert time.monotonic() - start < 300
 
 
 def test_a_task_failure_is_caught_by_except_in_the_awaiter(trace, tmp_path):

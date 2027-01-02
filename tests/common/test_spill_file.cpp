@@ -85,7 +85,7 @@ int in_child(Child child) {
     const pid_t pid = ::fork();
     REQUIRE(pid >= 0);
     if (pid == 0) {
-        ::alarm(20);
+        ::alarm(60);
         ::_exit(child());
     }
     int status = 0;

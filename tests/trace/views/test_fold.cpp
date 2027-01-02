@@ -589,7 +589,7 @@ TEST_SUITE("Fold") {
         }).detach();
         std::unique_lock<std::mutex> lock(outcome->mu);
         const bool finished = outcome->cv.wait_for(
-            lock, std::chrono::seconds(20), [&] { return outcome->done; });
+            lock, std::chrono::seconds(60), [&] { return outcome->done; });
         REQUIRE_MESSAGE(finished, "fuse hung with a worker parked on the gate");
         CHECK(outcome->failed);
         CHECK(outcome->message.find("fold step failed") != dstd::String::npos);

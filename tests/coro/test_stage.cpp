@@ -366,7 +366,7 @@ TEST_CASE("limit never exceeds n and frees its permit after an error") {
     auto single = Failing{} | limit(1);
     for (int round = 0; round < 3; ++round) {
         const auto condition = condition_of(
-            runtime, [&] { return with_timeout(single.run(1), 2s); });
+            runtime, [&] { return with_timeout(single.run(1), 60s); });
         CHECK(condition == dstd::Condition::Unknown);
     }
 }
@@ -381,7 +381,7 @@ TEST_CASE("a stream frees its limit slot when it is dropped early") {
             CHECK(first.has_value());
         }
         auto all =
-            co_await with_timeout(collect(limited.run(numbers(0, 3))), 2s);
+            co_await with_timeout(collect(limited.run(numbers(0, 3))), 60s);
         REQUIRE(all);
         CHECK(all->size() == 3);
     }()));
@@ -399,7 +399,7 @@ TEST_CASE("timeout ends a slow batch stage and a slow task") {
     // Far below the sleeps, so only a timeout that waits a sleep out fails,
     // while a slow shared runner still passes.
     CHECK(dstd::steady_now() - start < 20s);
-    auto chained = Doubler{} | timeout(5s) |
+    auto chained = Doubler{} | timeout(60s) |
                    then([](dstd::Result<int> doubled) { return *doubled * 3; });
     CHECK(dftu_utils_test::ok(runtime.block_on(chained.run(1))) == 6);
 }
@@ -463,7 +463,7 @@ TEST_CASE("an Either of stages works where a stage is taken") {
     CHECK(left.left() == 8);
     CHECK(stage_name(mixed) == "to_text");
 
-    auto limited = either(true, Doubler{}, Tripler{}) | limit(1) | timeout(5s);
+    auto limited = either(true, Doubler{}, Tripler{}) | limit(1) | timeout(60s);
     auto bounded = runtime.block_on(limited.run(2));
     REQUIRE(bounded);
     CHECK(*bounded == 4);
@@ -538,13 +538,13 @@ TEST_CASE("timeout bounds each item of a stream") {
     CHECK(dstd::steady_now() - start < 20s);
 
     auto fast = dftu_utils_test::ok(
-        runtime.block_on(collect(numbers(0, 100) | timeout(5s))));
+        runtime.block_on(collect(numbers(0, 100) | timeout(60s))));
     CHECK(fast.size() == 100);
 }
 
 TEST_CASE("timeout keeps a stream stage a stream stage") {
     Runtime runtime(2);
-    auto bounded = PassStream{} | timeout(5s);
+    auto bounded = PassStream{} | timeout(60s);
     static_assert(StreamStage<decltype(bounded)>);
     auto out = dftu_utils_test::ok(
         runtime.block_on(collect(bounded.run(numbers(0, 6)))));

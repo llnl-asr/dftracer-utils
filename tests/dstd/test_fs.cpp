@@ -1055,7 +1055,7 @@ TEST_CASE("weakly_canonical ends when the current directory is gone") {
     }
     int status = 0;
     bool done = false;
-    for (int waited = 0; waited < 50; ++waited) {
+    for (int waited = 0; waited < 600; ++waited) {
         if (::waitpid(child, &status, WNOHANG) == child) {
             done = true;
             break;

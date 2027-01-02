@@ -9,6 +9,7 @@
 #include <dataframe/frame_parts_cursor.h>
 #include <dataframe/frame_values.h>
 #include <dataframe/morsel_stream.h>
+#include <dataframe/peak_sampler.h>
 #include <dataframe/series_reprs.h>
 #include <dftracer/utils/coro/async_generator.h>
 #include <dftracer/utils/coro/task.h>
@@ -223,8 +224,7 @@ coro::CoroTask<dstd::Result<Streamed>> stream_away(LazyFrame lf,
                                                    std::int64_t max_rows,
                                                    std::int64_t stop_after,
                                                    Hooks hooks) {
-    memory::Pool& root = memory::detail::Manager::get().root();
-    const std::size_t before = root.live();
+    const std::size_t before = dftu_utils_test::live();
     Streamed out;
     auto g = lf.stream(max_rows);
     while (stop_after < 0 || out.rows < stop_after) {
@@ -233,7 +233,7 @@ coro::CoroTask<dstd::Result<Streamed>> stream_away(LazyFrame lf,
         if (!df) break;
         if (!*df) co_return df->error();
         const DataFrame& d = **df;
-        const std::size_t live = root.live();
+        const std::size_t live = dftu_utils_test::live();
         out.held = std::max(out.held, live > before ? live - before : 0);
         out.widest = std::max(out.widest, spill::columns_bytes(d.columns));
         out.rows += d.num_rows();
@@ -391,7 +391,6 @@ Squeezed squeeze(const LazyFrame& plan, std::int64_t max_rows,
                  std::int64_t from, std::int64_t to, std::size_t room) {
     constexpr std::size_t WIDE_ROOM = std::size_t{2} << 30;
     constexpr std::size_t PAGE_ROOM = std::size_t{1} << 20;
-    memory::Pool& root = memory::detail::Manager::get().root();
     const SpareGuard spare;
     memory::detail::set_fallible_reserve_max(PAGE_ROOM);
     const std::size_t wide = heap_base() + WIDE_ROOM;
@@ -401,7 +400,8 @@ Squeezed squeeze(const LazyFrame& plan, std::int64_t max_rows,
     auto got = stream_all_away(
         plan, max_rows, -1,
         {[&](const Streamed& so_far) {
-             const auto live = static_cast<std::int64_t>(root.live());
+             const auto live =
+                 static_cast<std::int64_t>(dftu_utils_test::live());
              if (so_far.rows == from) {
                  before = live;
                  settle_heap();
@@ -1067,16 +1067,15 @@ TEST_CASE("a finished asof join lets its last candidate go") {
     const DataFrame right =
         frame({"ts", "text"}, i64s({I{98}, I{97}, I{96}}), strs(text));
     const DataFrame left = frame({"ts"}, i64s({I{99}}));
-    memory::Pool& root = memory::detail::Manager::get().root();
     std::size_t before = 0;
     std::size_t after = 0;
     const auto run = [&] {
-        before = root.live();
-        const Streamed got = dftu_utils_test::ok(
-            stream_all_away(budgeted(left, 1 << 20)
-                                .asof(right.lazy(), "ts", {},
-                                      AsofDirection::Backward, dstd::nullopt),
-                            256, -1, {.ended = [&] { after = root.live(); }}));
+        before = dftu_utils_test::live();
+        const Streamed got = dftu_utils_test::ok(stream_all_away(
+            budgeted(left, 1 << 20)
+                .asof(right.lazy(), "ts", {}, AsofDirection::Backward,
+                      dstd::nullopt),
+            256, -1, {.ended = [&] { after = dftu_utils_test::live(); }}));
         CHECK(got.rows == 1);
         CHECK(got.widest >= WIDE);
     };

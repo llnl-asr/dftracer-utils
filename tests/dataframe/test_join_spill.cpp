@@ -32,6 +32,7 @@
 #include <dftracer/utils/dataframe/ops/group_by.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/query/vectorize.h>
+#include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash/partition.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -42,6 +43,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/budget.h>
+#include <dftracer/utils/memory/settings.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <few_files.h>
@@ -2208,6 +2210,44 @@ TEST_SUITE("join spill") {
             right = fixed_rows(keys, large, large * 16 * MIB);
             check(16'000);
             check(large == 1 ? right.num_rows() : 32'768);
+        }
+    }
+
+    TEST_CASE("the rows that a nest has read count once for other queries") {
+        // Of the key of 16 MiB in a right side with one such key, and of each
+        // of three, which are written by key first.
+        constexpr std::int64_t KEYS = 203;
+        const dstd::Vector<std::int64_t> keys = keys_no_split_cuts(KEYS, 64);
+        const DataFrame left =
+            test_types::frame({"k"}, Series::flat_i64(keys.data(), KEYS));
+        // Bytes on the heap beside a promise for them are there two times. The
+        // thread can stop between the reads, and must not mix the bytes of one
+        // key with the promise for the next.
+        constexpr std::uint64_t READS_NS = 1'000'000;
+        const auto taken = [] {
+            for (;;) {
+                const std::uint64_t start = dstd::steady_now_ns();
+                const std::size_t before =
+                    memory::detail::admitted_reservations();
+                const std::size_t live = dftu_utils_test::live();
+                const std::size_t after =
+                    memory::detail::admitted_reservations();
+                if (dstd::steady_now_ns() - start < READS_NS)
+                    return live + std::min(before, after);
+            }
+        };
+        for (const std::size_t large : {1, 3}) {
+            CAPTURE(large);
+            const DataFrame right = fixed_rows(keys, large, large * 16 * MIB);
+            auto join = spilled_nest(left, right, MIB, 16'000);
+            default_runtime().wait_all();
+            const std::size_t before = taken();
+            dftu_utils_test::PeakSampler sampler(taken);
+            const auto seen = dftu_utils_test::ok(drained(*join));
+            const std::size_t peak = sampler.stop() - before;
+            CHECK(seen.listed == right.num_rows());
+            CAPTURE(peak);
+            CHECK(peak < 26 * MIB);
         }
     }
 

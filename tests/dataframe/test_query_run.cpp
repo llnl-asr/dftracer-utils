@@ -329,44 +329,53 @@ TEST_CASE("the choice stays while a wait that it can help is on") {
     }
 }
 
-TEST_CASE("a grant that comes too late stops nobody") {
+namespace {
+
+// The part of a wait in which a grant takes its charge.
+enum class Late { First, LastTry, Chosen };
+
+// A grant that comes after the part of the wait in which it took its charge.
+// False when another thread was at the queue and gave the grant at once.
+bool check_late_grant(Late part) {
     Full full;
     Query a(30 * MIB), b(4 * MIB), c(12 * MIB);
-    const auto free_a = [&a] { a.held.release(); };
     WaitTimes times = times_of(1500);
-    SUBCASE("after the last try of the first part") {
-        auto task = full.rt.submit(wait_in(&b, 32 * MIB, times));
-        REQUIRE(is_parked());
-        StoppedAt granting(CapProbe::WaitCharged, free_a);
-        finish(task);
-        CHECK(b.how == WaitEnd::Refused);
-    }
-    SUBCASE("within the last try of the first part") {
+    if (part == Late::LastTry) {
         times.retry = LONG.part;
         times.total = LONG.total;
-        auto task = full.rt.submit(wait_in(&b, 32 * MIB, times));
-        REQUIRE(is_parked());
-        Tries tries;
-        StoppedAt granting(CapProbe::WaitCharged, free_a);
+    }
+    auto task = full.rt.submit(wait_in(&b, 32 * MIB, times));
+    // The end of the last try left the queue empty.
+    if (part == Late::Chosen) REQUIRE(are_asking(1));
+    REQUIRE(is_parked());
+    Tries tries;
+    StoppedAt granting(CapProbe::WaitCharged, [&a] { a.held.release(); }, true);
+    const bool is_late = granting.has_stopped();
+    if (is_late && part == Late::LastTry) {
         CHECK(tries.reach(1));
         granting.finish();
-        finish(task);
-        CHECK(b.how == WaitEnd::Granted);
     }
-    SUBCASE("in the wait for the chosen one") {
-        auto task = full.rt.submit(wait_in(&b, 32 * MIB, times));
-        REQUIRE(are_asking(1));
-        // The end of the last try left the queue empty.
-        REQUIRE(is_parked());
-        StoppedAt granting(CapProbe::WaitCharged, free_a);
-        finish(task);
-        CHECK(b.how == WaitEnd::Refused);
-    }
+    finish(task);
+    granting.finish();
+    if (is_late)
+        CHECK(b.how ==
+              (part == Late::LastTry ? WaitEnd::Granted : WaitEnd::Refused));
     CHECK_FALSE(a.part->should_stop());
     CHECK_FALSE(b.part->should_stop());
     CHECK_FALSE(c.part->should_stop());
     CHECK(memory::detail::admitted_reservations() ==
           a.held.bytes() + 16 * MIB + b.got.bytes());
+    return is_late;
+}
+
+}  // namespace
+
+TEST_CASE("a grant that comes too late stops nobody") {
+    Late part = Late::First;
+    SUBCASE("after the last try of the first part") {}
+    SUBCASE("within the last try of the first part") { part = Late::LastTry; }
+    SUBCASE("in the wait for the chosen one") { part = Late::Chosen; }
+    CHECK(until([&] { return check_late_grant(part); }, MOST_WAIT));
 }
 
 TEST_CASE("what a query holds is counted to the byte") {

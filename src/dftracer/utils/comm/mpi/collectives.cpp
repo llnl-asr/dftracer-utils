@@ -150,8 +150,17 @@ struct Delivering {
 thread_local const Delivering* t_delivering = nullptr;
 
 #ifdef DFTRACER_UTILS_TEST_PROBES
-void linger(dstd::CStringView env) {
-    const std::uint64_t ms = common::Env::get<std::uint64_t>(env).value_or(0);
+// Read as the library loads. A thread of the context that reads the environment
+// can meet a setenv() of the caller, such as the one of CommArgs.
+std::uint64_t linger_of(dstd::CStringView env) {
+    return common::Env::get<std::uint64_t>(env).value_or(0);
+}
+const std::uint64_t CREATE_LINGER_MS =
+    linger_of(common::constants::comm_settings::MPI_TEST_CREATE_LINGER_MS_ENV);
+const std::uint64_t DELIVER_LINGER_MS =
+    linger_of(common::constants::comm_settings::MPI_TEST_DELIVER_LINGER_MS_ENV);
+
+void linger(std::uint64_t ms) {
     if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
 }
 #endif
@@ -457,8 +466,7 @@ class Impl : public backend::Collectives,
                     self->created(group, comm, rc);
                 });
 #ifdef DFTRACER_UTILS_TEST_PROBES
-                linger(common::constants::comm_settings::
-                           MPI_TEST_CREATE_LINGER_MS_ENV);
+                linger(CREATE_LINGER_MS);
 #endif
             },
             "comm_mpi_create");
@@ -1103,8 +1111,7 @@ class Impl : public backend::Collectives,
             run->slot->done(end);
             t_delivering = outer;
 #ifdef DFTRACER_UTILS_TEST_PROBES
-            linger(common::constants::comm_settings::
-                       MPI_TEST_DELIVER_LINGER_MS_ENV);
+            linger(DELIVER_LINGER_MS);
 #endif
             if (splits)
                 self->context_->submit([self, run] {

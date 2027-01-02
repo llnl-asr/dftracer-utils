@@ -14,27 +14,33 @@
 namespace memory_test {
 
 /// Runs a function on another thread and stops it at its first @p point, until
-/// finish().
+/// finish(). With @p can_miss the function may end without one: look at
+/// has_stopped().
 class StoppedAt {
    public:
     template <class Body>
-    StoppedAt(dftracer::utils::memory::detail::CapProbe point, Body body) {
+    StoppedAt(dftracer::utils::memory::detail::CapProbe point, Body body,
+              bool can_miss = false) {
         stop_point = point;
         is_stopped.store(false);
         may_go.store(false);
         dftracer::utils::memory::detail::set_cap_probe(on_probe);
-        thread_ = std::thread([body = std::move(body)]() mutable {
-            t_will_stop = true;
-            body();
-            CHECK_FALSE(t_will_stop);
-            is_stopped.store(true, std::memory_order_release);
-        });
+        thread_ =
+            std::thread([this, can_miss, body = std::move(body)]() mutable {
+                t_will_stop = true;
+                body();
+                has_missed_ = t_will_stop;
+                CHECK((can_miss || !has_missed_));
+                is_stopped.store(true, std::memory_order_release);
+            });
         while (!is_stopped.load(std::memory_order_acquire))
             std::this_thread::yield();
     }
     ~StoppedAt() { finish(); }
     StoppedAt(const StoppedAt&) = delete;
     StoppedAt& operator=(const StoppedAt&) = delete;
+
+    bool has_stopped() const { return !has_missed_; }
 
     void finish() {
         if (!thread_.joinable()) return;
@@ -57,6 +63,7 @@ class StoppedAt {
     static inline std::atomic<bool> is_stopped{false};
     static inline std::atomic<bool> may_go{false};
     static inline thread_local bool t_will_stop = false;
+    bool has_missed_ = false;  // read after is_stopped
     std::thread thread_;
 };
 

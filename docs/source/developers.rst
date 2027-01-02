@@ -365,6 +365,7 @@ The tests get the 4 processors and 16 GB of a GitHub machine, and a build may ta
 
 From a Mac, set ``DFTRACER_UTILS_CI_HOST=<ssh host>:<that folder there>`` in place of the folder.
 Each job takes up to 50 GB of disk while it runs, and a job waits until the host has room for it.
+When several runs wait for room on one host, the run with the fewest machines goes first, unless its next job needs more disk than is free.
 The compiler cache keeps up to 30 GB.
 A run takes the commit and leaves out the changes of the work tree.
 ``full`` leaves out the two coverage jobs, which run by name.

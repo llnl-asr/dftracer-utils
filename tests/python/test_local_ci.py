@@ -114,12 +114,45 @@ def test_a_full_disk_stops_the_first_machine_and_holds_the_next(tmp_path, monkey
     monkeypatch.setattr(lxd, "host_memory_gb", lambda: 100)
     monkeypatch.setattr(lxd.os, "cpu_count", lambda: 32)
     monkeypatch.setattr(lxd, "SPARE_DISK_GB", 1)
-    assert lxd.room_for(tmp_path, 33)
+    assert lxd.room_gb(tmp_path, 33) == 34
     with pytest.raises(RuntimeError, match="needs 36 GB of free disk .* the host has 35 GB"):
-        lxd.room_for(tmp_path, 35)
+        lxd.room_gb(tmp_path, 35)
     monkeypatch.setattr(lxd, "machines", lambda: [{"config": {"user.dftu.disk": "5"}}])
-    assert lxd.room_for(tmp_path, 28)
-    assert not lxd.room_for(tmp_path, 30)
+    assert lxd.room_gb(tmp_path, 30) == 29
+    monkeypatch.setattr(lxd.os, "cpu_count", lambda: 1)
+    assert lxd.room_gb(tmp_path, 1) == 0
+
+
+def test_the_run_with_the_fewest_machines_goes_first(tmp_path, monkeypatch):
+    running = ["dftu-ci-by-hand", "dftu-ci-x", "dftu-ci-debug-20-copy"]
+    monkeypatch.setattr(sys.modules["shared"], "LOCKS", [tmp_path])
+    monkeypatch.setattr(lxd, "LOCKS", [tmp_path])
+    monkeypatch.setattr(lxd, "machines", lambda: [{"name": n} for n in running])
+
+    def waits(pid, disk_gb):
+        monkeypatch.setattr(lxd.os, "getpid", lambda: pid)
+        return lxd.waiting(disk_gb)
+
+    (tmp_path / f"{lxd.WAIT}30-1-14").touch()  # its run was killed
+    notes = tmp_path / f"{lxd.WAIT}notes.txt"
+    notes.touch()
+    with waits(10, 40) as first, waits(20, 14) as second:
+        assert lxd.is_next(first, 50)
+        assert not lxd.is_next(second, 50)
+        assert sorted(tmp_path.glob(f"{lxd.WAIT}*")) == [first, second, notes]
+        # The first job does not fit, so it holds nobody back.
+        assert lxd.is_next(second, 35)
+        lxd.os.truncate(first, 1)
+        assert lxd.is_next(second, 50)
+        lxd.os.truncate(first, 0)
+        # Jobs of one run go in any order.
+        with waits(10, 14) as third:
+            assert lxd.is_next(third, 50)
+        running += ["dftu-ci-1000-10-7"]
+        assert lxd.is_next(second, 50)
+        running += ["dftu-ci-1001-20-8"]
+        assert lxd.is_next(first, 50)
+    assert [*tmp_path.glob(f"{lxd.WAIT}*")] == [notes]
 
 
 def test_disk_that_the_storage_once_held_is_free_again(tmp_path, monkeypatch):
@@ -254,9 +287,41 @@ def test_a_machine_that_stays_is_deleted_by_the_next_run_that_waits(monkeypatch,
     assert "m1 is still there" in capsys.readouterr().out
     assert asked[1] == ("config", "set", "m1", "user.dftu.owner=ended")
     assert lxd.process("ended") != "ended"
+    monkeypatch.setattr(lxd, "LEFT", set())
     broken.append("config")
     lxd.delete("m1")
-    assert lxd.STOP.is_set()
+    mine = {"user.dftu.owner": "7:1:x"}
+    monkeypatch.setattr(lxd, "process", lambda _pid: "7:1:x")
+    found = [{"name": name, "config": mine} for name in ("m1", "m2")]
+    monkeypatch.setattr(lxd, "machines", lambda _prefix: found)
+    assert lxd.ended("m") == ["m1"]
+    assert not lxd.STOP.is_set()
+
+
+def test_a_job_gives_up_when_only_machines_that_stay_hold_the_room(tmp_path, monkeypatch):
+    config = {"user.dftu.owner": "ended"}
+    stay = [{"name": f"{lxd.PREFIX}{uid}-1-1", "config": config} for uid in (lxd.os.getuid(), "x")]
+    others = [{"name": f"{lxd.PREFIX}x-2-2", "config": {}}] * 5
+    monkeypatch.setattr(sys.modules["shared"], "LOCKS", [tmp_path])
+    monkeypatch.setattr(lxd, "LOCKS", [tmp_path])
+    monkeypatch.setattr(lxd, "lxc", lambda *_args, **_options: "")
+    monkeypatch.setattr(lxd, "has_free_home", lambda _home: True)
+    monkeypatch.setattr(lxd, "room_gb", lambda _home, _disk_gb: 0)
+    tries = []
+
+    def machines(prefix=lxd.PREFIX):
+        return [m for m in (*stay, *others) if m["name"].startswith(prefix)]
+
+    def wait(seconds):
+        tries.append(seconds)
+        if others:
+            others.pop()
+
+    monkeypatch.setattr(lxd, "machines", machines)
+    monkeypatch.setattr(lxd, "STOP", SimpleNamespace(is_set=lambda: False, wait=wait))
+    with pytest.raises(RuntimeError, match="no room, and LXD cannot delete [^ ]+ [^ ]+-x-1-1"):
+        lxd.claim_machine(tmp_path, ["copy", "base"], 14, 40)
+    assert len(tries) == 5 + lxd.MOST_DELETES - 1
 
 
 def test_only_mac_machines_of_ended_runs_are_deleted(monkeypatch):

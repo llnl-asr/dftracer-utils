@@ -1,6 +1,6 @@
 name: Full CI
 
-# The label ci:full starts every job of ci.yml on a pull request. Apart from ci.yml,
+# The label ci:full starts the full tier of ci.yml on a pull request. Apart from ci.yml,
 # because any other label would start and cancel a run there.
 on:
   pull_request:

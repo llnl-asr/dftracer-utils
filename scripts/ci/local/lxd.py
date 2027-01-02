@@ -4,18 +4,22 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
+from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
 
 from shared import (
     HERE,
+    LOCKS,
     SPARE_DISK_GB,
     STOP,
     Folders,
@@ -30,6 +34,12 @@ SYSTEMS = {"ubuntu-22.04": "ubuntu:22.04", "ubuntu-24.04": "ubuntu:24.04"}
 PREFIX = "dftu-ci-"
 MINE = f"{PREFIX}{os.getuid()}-"
 BASE = f"dftu-base-{os.getuid()}-"
+# The user, the process of the run and a number of the machine.
+NAME = re.compile(re.escape(PREFIX) + r"\d+-(\d+)-\d+")
+# One file per waiting job: its process, its start in ns and its disk in GB. It is not
+# empty while the job cannot start because the disk of its own folder is full.
+WAIT = "dftu-ci-wait-"
+WAITING = re.compile(re.escape(WAIT) + r"(\d+)-(\d+)-(\d+)")
 # LVM copies a machine at once, and its ext4 is what GitHub has.
 POOL = "dftu"
 POOL_GB = 200
@@ -133,20 +143,87 @@ def slot_count() -> int:
     return max(slots, 1)
 
 
-def room_for(home: Path, disk_gb: int) -> bool:
-    """Whether the host can take one more machine, next to all that run now."""
+def has_free_home(home: Path) -> bool:
+    """The caches and logs may be on another disk than the machines."""
+    return shutil.disk_usage(home).free / 2**30 > SPARE_DISK_GB
+
+
+def room_gb(home: Path, disk_gb: int) -> float:
+    """The disk that one more machine may take next to all that run now, 0 when none may start."""
     running = machines()
     disk = sum(int(machine["config"].get("user.dftu.disk", 0)) for machine in running)
     free_disk = free_disk_gb(home)
-    # The caches and logs may be on another disk than the machines.
-    free_home = shutil.disk_usage(home).free / 2**30
-    has_disk = free_disk - disk > disk_gb + SPARE_DISK_GB and free_home > SPARE_DISK_GB
-    if not running and not has_disk:
+    room = free_disk - disk - SPARE_DISK_GB if has_free_home(home) else 0
+    if not running and room <= disk_gb:
         raise RuntimeError(
             f"needs {disk_gb + SPARE_DISK_GB} GB of free disk for the machine and {SPARE_DISK_GB} GB "
-            f"in {home}, and the host has {free_disk:.0f} GB and {free_home:.0f} GB"
+            f"in {home}, and the host has {free_disk:.0f} GB and "
+            f"{shutil.disk_usage(home).free / 2**30:.0f} GB"
         )
-    return has_disk and len(running) < slot_count()
+    return room if len(running) < slot_count() else 0
+
+
+@contextlib.contextmanager
+def waiting(disk_gb: int) -> Iterator[Path]:
+    """A file that tells every run on the host that one more job waits for a machine."""
+    with locked("machines"):
+        mark = LOCKS[0] / f"{WAIT}{os.getpid()}-{time.time_ns()}-{disk_gb}"
+        lock = os.open(mark, os.O_RDONLY | os.O_CREAT | os.O_EXCL)
+        os.fchmod(lock, 0o644)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        yield mark
+    finally:
+        mark.unlink(missing_ok=True)
+        os.close(lock)
+
+
+def is_held(mark: Path) -> bool:
+    try:
+        lock = os.open(mark, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(lock)
+    return False
+
+
+def is_empty(mark: Path) -> bool:
+    try:
+        return mark.stat().st_size == 0
+    except FileNotFoundError:
+        return False  # its job has just stopped
+
+
+def is_next(mark: Path, room: float) -> bool:
+    """Whether no job of another run that fits in `room` GB goes first. The run with the fewest
+    machines goes first, or else the one that waits longest. Call it with the lock `machines`."""
+    names = [NAME.fullmatch(machine["name"]) for machine in machines()]
+    running = Counter(name[1] for name in names if name)
+    mine, since, _ = WAITING.fullmatch(mark.name).groups()
+    line = [(running[mine], int(since), mine)]
+    for other in LOCKS[0].glob(f"{WAIT}*"):
+        name = WAITING.fullmatch(other.name)
+        if name is None or other == mark:
+            continue
+        pid, start, disk_gb = name.groups()
+        if not is_held(other):
+            # Its run was killed. In /tmp only its user can delete it.
+            with contextlib.suppress(OSError):
+                other.unlink()
+        elif int(disk_gb) < room and is_empty(other):
+            line.append((running[pid], int(start), pid))
+    return min(line)[2] == mine
+
+
+# The machines of this run that it could not delete. Each job that waits tries again.
+LEFT: set[str] = set()
+# After so many tries, 20 s apart, a job gives up when nothing else can make room.
+MOST_DELETES = 15
 
 
 def delete(name: str) -> None:
@@ -156,12 +233,11 @@ def delete(name: str) -> None:
         # Another thread of this run may delete it too.
         if "not found" not in str(error).lower():
             say(f"{name} is still there: {error}")
-            # Each run of this user that waits for room then tries again.
+            # Another run of this user that waits for room then tries again.
             try:
                 lxc("config", "set", name, "user.dftu.owner=ended")
             except RuntimeError:
-                # It keeps its slot until this run ends, so no job may wait for that slot.
-                STOP.set()
+                LEFT.add(name)
 
 
 def ended(prefix: str) -> list[str]:
@@ -173,7 +249,7 @@ def ended(prefix: str) -> list[str]:
     return [
         name
         for name, owner in owners.items()
-        if owner and process(owner.partition(":")[0]) != owner
+        if owner and (name in LEFT or process(owner.partition(":")[0]) != owner)
     ]
 
 
@@ -267,30 +343,40 @@ def start_tests(machine: str) -> None:
 
 def claim_machine(home: Path, command: list[str], disk_gb: int, size_gb: int) -> str:
     """Waits for room on the host and makes a machine, which then counts as running."""
-    waited = False
-    while not STOP.is_set():
-        with locked("machines"):
-            if STOP.is_set():
-                break
-            delete_ended()
-            if room_for(home, disk_gb):
-                name = f"{MINE}{os.getpid()}-{time.monotonic_ns() % 10**9}"
-                lxc(*command, name, "-s", POOL, "-c", f"user.dftu.owner={process(os.getpid())}",
-                    "-c", f"user.dftu.disk={disk_gb}", "-c", "limits.kernel.nofile=65536",
-                    "-c", "limits.kernel.core=0", "-c", "limits.kernel.nproc=63000",
-                    "-c", f"limits.cpu={own_processors()}", "-c", memory_limit(BUILD_MEMORY_GB),
-                    "-c", "limits.memory.swap=false", "-d", f"root,size={size_gb}GiB")  # fmt: skip
-                return name
-        if not waited:
-            say(f"waiting for disk, memory or a slot for {command[-1]}")
-            # The host may hide the processes of other users, so their machines stay.
-            others = [name for name in ended(PREFIX) if not name.startswith(MINE)]
-            if others:
-                say(
-                    f"the runs of {' '.join(others)} seem to have ended: their user can run `run.sh clean`"
-                )
-            waited = True
-        STOP.wait(20)
+    with waiting(disk_gb) as mark:
+        waited = False
+        stuck = 0
+        while not STOP.is_set():
+            with locked("machines"):
+                if STOP.is_set():
+                    break
+                delete_ended()
+                os.truncate(mark, 0 if has_free_home(home) else 1)
+                room = room_gb(home, disk_gb)
+                if room > disk_gb and is_next(mark, room):
+                    name = f"{MINE}{os.getpid()}-{time.monotonic_ns() % 10**9}"
+                    lxc(*command, name, "-s", POOL, "-c", f"user.dftu.owner={process(os.getpid())}",
+                        "-c", f"user.dftu.disk={disk_gb}", "-c", "limits.kernel.nofile=65536",
+                        "-c", "limits.kernel.core=0", "-c", "limits.kernel.nproc=63000",
+                        "-c", f"limits.cpu={own_processors()}", "-c", memory_limit(BUILD_MEMORY_GB),
+                        "-c", "limits.memory.swap=false", "-d", f"root,size={size_gb}GiB")  # fmt: skip
+                    return name
+                owners = {m["name"]: m["config"].get("user.dftu.owner") for m in machines()}
+                left = {name for name, owner in owners.items() if owner == "ended"}
+                left.update(ended(MINE))
+                stuck = stuck + 1 if left and left >= owners.keys() else 0
+            if stuck == MOST_DELETES:
+                raise RuntimeError(f"no room, and LXD cannot delete {' '.join(sorted(left))}")
+            if not waited:
+                say(f"waiting for disk, memory or a slot for {command[-1]}")
+                # The host may hide the processes of other users, so their machines stay.
+                others = [name for name in ended(PREFIX) if not name.startswith(MINE)]
+                if others:
+                    say(
+                        f"the runs of {' '.join(others)} seem to have ended: their user can run `run.sh clean`"
+                    )
+                waited = True
+            STOP.wait(20)
     raise RuntimeError("stopped")
 
 
@@ -377,3 +463,10 @@ def check_host(home: Path) -> None:
         if POOL not in [pool["name"] for pool in pools]:
             say(f"making the LXD storage {POOL}, at most {POOL_GB} GB")
             lxc("storage", "create", POOL, "lvm", f"size={POOL_GB}GiB")
+    # LVM keeps a file per change in a folder of 4 MB in the snap. A full one fails every delete.
+    keep = rf"ls -t | grep -E '^{POOL}_[0-9]+-[0-9]+\.vg$' | tail -n +21 | xargs -r rm -f --"
+    inside = ["sudo", "-n", "nsenter", "--mount=/run/snapd/ns/lxd.mnt", "sh", "-c"]
+    with contextlib.suppress(OSError):
+        subprocess.run(
+            [*inside, f"cd /etc/lvm/archive && {keep}"], check=False, capture_output=True
+        )

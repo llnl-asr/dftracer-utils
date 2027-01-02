@@ -167,7 +167,8 @@ class File {
                                      std::uint64_t length) const;
 
     /// Writes @p data at the end with one write call, so that writers to the
-    /// same file do not interleave inside it. Needs Access::Append.
+    /// same file do not interleave inside it. Takes at most MAX_IO_BYTES and
+    /// returns the bytes written. Needs Access::Append.
     Expected<std::size_t, Error> append(ByteView data) const;
 
     Expected<std::uint64_t, Error> size() const;

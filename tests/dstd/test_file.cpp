@@ -210,6 +210,18 @@ TEST_CASE("close is idempotent and a moved-from file is closed") {
     CHECK(moved.close());
 }
 
+TEST_CASE("append takes a part of more than the system writes at once") {
+    constexpr std::size_t SIZE = std::size_t{1} << 31;
+    const dftu_utils_test::MappedPages pages(SIZE);
+    const auto file = dstd::File::open(
+        unix_process::NULL_DEVICE,
+        options(dstd::Access::Append, dstd::Creation::OpenExisting));
+    REQUIRE(file.has_value());
+    const auto wrote = file->append(dstd::ByteView(pages.data(), SIZE));
+    REQUIRE(wrote.has_value());
+    CHECK(*wrote == dstd::File::MAX_IO_BYTES);
+}
+
 TEST_CASE("append writes at the end whatever the other handles do") {
     dftu_utils_test::ScopedTestDir dir("dstd_file_append");
     const auto path = in(dir, "log.bin");

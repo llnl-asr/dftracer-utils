@@ -582,6 +582,8 @@ def main():
     errors, ran = [], set()
     places = os.environ.get("DFTRACER_UTILS_TEST_PLACES")
     places = open(places, "a") if places else None
+    # The first call on many rows starts the thread pool, whose memory is not of the rows.
+    Series(mixed(MANY)) // 3
     for kind in kinds:
         tiny, few, some, many = (Input(kind, n) for n in (TINY, FEW, SOME, MANY))
         most = Input(kind, MOST) if kind in PUBLIC_KINDS else None

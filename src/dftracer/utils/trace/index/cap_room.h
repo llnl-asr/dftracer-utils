@@ -85,6 +85,7 @@ inline dstd::Result<void> admit_step(memory::Reservation& room,
 template <class Bytes>
 dstd::Result<void> admit_step(FileCharge* meter, memory::Reservation& room,
                               Bytes bytes, dstd::StringView step) {
+    if (!dstd::has_hard_limit()) return {};
     auto done = admit_step(room, bytes(), step);
     if (done || meter == nullptr || !meter->settle_ticket()) return done;
     return admit_step(room, bytes(), step);

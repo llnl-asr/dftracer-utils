@@ -84,7 +84,8 @@ class GzipByteStream : public GzipStream {
             result.has_value(), bytes_read);
 
         if (!result.has_value())
-            co_return inflate_error(result.error(), current_position_);
+            co_return stop(
+                inflate_error(result.error(), current_position_).error());
         if (bytes_read == 0) {
             if (current_position_ < max_file_bytes_)
                 co_return ended_early(current_position_);

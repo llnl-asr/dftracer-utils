@@ -2187,6 +2187,22 @@ Reservation PoolAccess::reserve_past_budget(Pool& p,
     return std::move(last.room);
 }
 
+Reservation PoolAccess::try_reserve_kept(Pool& p, std::size_t bytes) noexcept {
+    Manager& m = Manager::get();
+    const Limit limit = limit_for(true);
+    const std::size_t cap =
+        limit.hard == 0 ? NO_CAP
+                        : limit.fallible + (limit.hard - limit.fallible) / 2;
+    const Admit admit = PoolInternals::attempt(
+        m, p, bytes, cap, ManagerAccess::settings(m), PAST_BUDGET, false);
+    if (admit.status != Status::Ok) {
+        ManagerAccess::wake(m);
+        return Reservation{nullptr, 0, admit.status};
+    }
+    ManagerAccess::mark_dirty(m);
+    return Reservation{PoolInternals::claim(m, &p, bytes), bytes, Status::Ok};
+}
+
 std::size_t PoolAccess::free_room(AdmitMode mode) noexcept {
     Manager& m = Manager::get();
     const auto left = [](std::size_t limit, std::size_t used) {

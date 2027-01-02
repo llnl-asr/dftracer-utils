@@ -611,6 +611,7 @@ static coro::CoroTask<void> parse_and_write_worker(
                     member_sink.pool = state_pool.get();
                     member_sink.charge = ticket.charge().get();
                     // A tier build leaves the records the file has.
+                    member_sink.is_unread = tier_only;
                     if (!tier_only) member_sink.build = &*build;
                     if (is_appending) {
                         member_sink.uc_base = stored->max_bytes;

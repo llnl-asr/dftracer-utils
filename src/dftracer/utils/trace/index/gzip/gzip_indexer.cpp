@@ -296,49 +296,35 @@ decode_member_at(int fd, dstd::PathView path, std::uint64_t c_off,
     if (!grown) co_return grown.error();
     out.resize(first_size);
     in.seek(c_off);
+    using fileio::compress::GzipDecode;
     fileio::compress::DecompressResult res{};
     while (true) {
-        if (in.avail() > 0) {
-            const std::size_t out_cap = std::min(out.size(), max_out);
-            const fileio::compress::GzipDecode status = dec.decompress_status(
-                in.cur(), in.avail(), out.data(), out_cap, res);
-            if (status == fileio::compress::GzipDecode::Ok) break;
-            if (status == fileio::compress::GzipDecode::InsufficientSpace) {
-                if (out_cap >= max_out || in.avail() >= stream_input)
-                    co_return Consumed{};
-                const std::size_t next_size = std::min(out.size() * 2, max_out);
-                grown = co_await in.outbox->grow(out, next_size);
-                if (!grown) co_return grown.error();
-                out.resize(next_size);
-                continue;
-            }
-            // BadData may just mean the member is not fully buffered yet.
-        }
         const std::uint64_t at = in.end_off();
-        if (at >= file_size) {
-            // The decode of a cut member makes all its text, so a hard limit
-            // streams it.
-            if (dstd::has_hard_limit() &&
-                max_out != std::numeric_limits<std::size_t>::max())
+        const std::size_t out_cap = std::min(out.size(), max_out);
+        GzipDecode status = GzipDecode::BadData;
+        if (in.avail() > 0)
+            status = dec.decompress_status(in.cur(), in.avail(), out.data(),
+                                           out_cap, res);
+        if (status == GzipDecode::Ok) break;
+        // BadData may just mean the member is not fully buffered yet.
+        if (status != GzipDecode::InsufficientSpace && at >= file_size) {
+            status = fileio::compress::decode_truncated_member(
+                in.cur(), in.avail(), out.data(), out_cap, res.out_bytes);
+            if (status == GzipDecode::BadData) co_return Consumed{};
+            if (status == GzipDecode::Ok) {
+                res.in_bytes = in.avail();
+                truncated = true;
+                break;
+            }
+        }
+        if (status == GzipDecode::InsufficientSpace) {
+            if (out_cap >= max_out || in.avail() >= stream_input)
                 co_return Consumed{};
-            // The text before the cut is no longer than `out`, or the decode
-            // above had asked for more space.
-            const std::size_t cut_size = out.size() + 1;
-            memory::Reservation room;
-            auto asked = co_await in.outbox->ask(room, cut_size);
-            if (!asked) co_return asked.error();
-            dstd::Vector<std::uint8_t> cut(cut_size);
-            room.release();
-            auto keep = fileio::compress::decode_truncated_member(
-                in.cur(), in.avail(), cut);
-            if (!keep) co_return Consumed{};
-            out.resize(*keep);
-            std::memcpy(out.data(), cut.data(), *keep);
-            out_size = *keep;
-            truncated = true;
-            const std::uint64_t used = in.avail();
-            in.pos = in.data.size();
-            co_return Consumed(used);
+            const std::size_t next_size = std::min(out.size() * 2, max_out);
+            grown = co_await in.outbox->grow(out, next_size);
+            if (!grown) co_return grown.error();
+            out.resize(next_size);
+            continue;
         }
         if (at >= read_limit) co_return Consumed{};
         // libdeflate restarts the member on each retry, so at least double
@@ -1394,8 +1380,8 @@ class MemberLog {
         return bytes;
     }
 
-    // The records found no room: the finished ones go first, then what the
-    // rest of the file can release.
+    // The records found no room: the finished ones go first when they can, then
+    // what the rest of the file can release.
     coro::CoroTask<dstd::Result<trace::index::FileCharge::Allowance>> make_room(
         bool restart, std::size_t window) {
         auto wrote = co_await write_finished();
@@ -1405,10 +1391,13 @@ class MemberLog {
                                                    nullptr);
     }
 
+    // Moves the finished records to where the sink puts them. With a reader of
+    // `members` and no build they stay.
     coro::CoroTask<dstd::Result<void>> write_finished() {
         auto& members = out_->members;
         auto& windows = out_->restart_windows;
-        if (finished_ == 0) co_return dstd::Result<void>{};
+        if (finished_ == 0 || (sink_.build == nullptr && !sink_.is_unread))
+            co_return dstd::Result<void>{};
 #if DFTRACER_UTILS_TEST_PROBES
         g_member_flushes.fetch_add(1, std::memory_order_relaxed);
 #endif

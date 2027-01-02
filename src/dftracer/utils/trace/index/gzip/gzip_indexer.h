@@ -84,13 +84,16 @@ struct GzipBuildArtifacts {
 
 /// Where the records and restart windows of a file, which grow with it, stay
 /// while it is read. They ask `charge` for room before they grow. With no room
-/// the finished ones go into `build`, staged, or are dropped when it is null,
-/// and `members` keeps the ones a later message can still change.
+/// the finished ones go into `build`, staged, or are dropped when they are
+/// `is_unread`, and `members` keeps the ones a later message can still change.
+/// With neither, `members` keeps all.
 struct MemberSink {
     /// The caller's pool when null.
     memory::Pool *pool = nullptr;
     trace::index::FileCharge *charge = nullptr;
     trace::index::FileBuild *build = nullptr;
+    /// The caller reads no record, so each can go when it is finished.
+    bool is_unread = false;
     /// The plaintext and lines before the first member, for the records that
     /// go into `build`.
     std::uint64_t uc_base = 0;

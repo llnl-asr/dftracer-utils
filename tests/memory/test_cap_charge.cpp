@@ -704,6 +704,38 @@ TEST_CASE("granted work uses the kept room and is refused at the hard cap") {
     CHECK(try_allocate(MIB, 16) == nullptr);
 }
 
+TEST_CASE("threads share half of the kept room, which counts each promise") {
+    // A larger cap keeps more room than the heaps of the threads take.
+    void* const filler = allocate(64 * MIB, 16);
+    FallibleFull full(16 * MIB);
+    const std::size_t middle =
+        fallible_cap() + (hard_cap() - fallible_cap()) / 2;
+    constexpr std::size_t THREADS = 4;
+    constexpr std::size_t PARTS = 16;
+    const std::size_t part =
+        (middle - backed_total() - admitted_reservations()) / PARTS;
+    std::atomic<std::size_t> given{0};
+    std::atomic<std::size_t> tried{0};
+    std::thread threads[THREADS];
+    for (std::thread& thread : threads)
+        thread = std::thread([&] {
+            Reservation held[PARTS];
+            for (Reservation& room : held) {
+                room = PoolAccess::try_reserve_kept(root(), part);
+                if (room) ++given;
+            }
+            ++tried;
+            while (tried.load() < THREADS) std::this_thread::yield();
+        });
+    for (std::thread& thread : threads) thread.join();
+    CHECK(given.load() <= PARTS);
+    // A thread heap can take a little of the room.
+    CHECK(given.load() >= PARTS / 2);
+    CHECK(PoolAccess::try_reserve_kept(root(), part));
+    CHECK_FALSE(PoolAccess::try_reserve_kept(root(), middle));
+    deallocate(filler);
+}
+
 TEST_CASE("the cap admits its exact room and refuses one byte more") {
     trim(Mode::All);
     const std::size_t reserved0 = root().reserved();

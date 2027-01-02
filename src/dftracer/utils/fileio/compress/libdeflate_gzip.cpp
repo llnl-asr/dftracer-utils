@@ -221,17 +221,16 @@ GzipMemberCompressor::compress_member(const void* data, std::size_t len) {
     return out;
 }
 
-dstd::Optional<std::size_t> decode_truncated_member(
-    const void* comp, std::size_t comp_size, dstd::Vector<std::uint8_t>& out) {
+GzipDecode decode_truncated_member(const void* comp, std::size_t comp_size,
+                                   void* out, std::size_t out_cap,
+                                   std::size_t& keep) {
     GzipStreamInflater gz;
     if (!gz.init(common::constants::indexer::ZLIB_GZIP_WINDOW_BITS))
-        return dstd::nullopt;
+        return GzipDecode::BadData;
     const auto* in = static_cast<const unsigned char*>(comp);
+    auto* const text = static_cast<unsigned char*>(out);
     std::size_t in_left = comp_size;
     std::size_t produced = 0;
-    if (out.size() < (1u << 20)) out.resize(1u << 20);
-    bool complete = false;
-    bool ok = true;
     while (true) {
         if (gz.avail_in() == 0 && in_left > 0) {
             const std::size_t take = std::min<std::size_t>(in_left, UINT_MAX);
@@ -239,30 +238,29 @@ dstd::Optional<std::size_t> decode_truncated_member(
             in += take;
             in_left -= take;
         }
-        if (produced == out.size()) out.resize(out.size() * 2);
+        // One byte past a full `out` tells a text that fits from a longer one.
+        unsigned char past = 0;
+        const bool is_full = produced == out_cap;
         const std::size_t room =
-            std::min<std::size_t>(out.size() - produced, UINT_MAX);
-        gz.set_output(out.data() + produced, room);
+            is_full ? 1 : std::min<std::size_t>(out_cap - produced, UINT_MAX);
+        gz.set_output(is_full ? &past : text + produced, room);
         const InflateStatus rc = gz.inflate();
-        produced += room - gz.avail_out();
+        const std::size_t made = room - gz.avail_out();
+        if (is_full && made != 0) return GzipDecode::InsufficientSpace;
+        produced += made;
         if (rc == InflateStatus::StreamEnd) {
-            complete = true;
-            break;
+            keep = produced;
+            return GzipDecode::Ok;
         }
         if (rc == InflateStatus::Ok) continue;
-        if (rc == InflateStatus::BufError) {
-            if (gz.avail_out() == 0) continue;
-            if (gz.avail_in() == 0 && in_left == 0)
-                break;  // ran out: cut member
-        }
-        ok = false;     // DataError or any other failure
+        if (rc != InflateStatus::BufError) return GzipDecode::BadData;
+        if (gz.avail_out() == 0) continue;
+        if (gz.avail_in() != 0 || in_left != 0) return GzipDecode::BadData;
         break;
     }
-    if (!ok) return dstd::nullopt;
-    if (complete) return produced;
-    std::size_t keep = produced;
-    while (keep > 0 && out[keep - 1] != '\n') --keep;
-    return keep;
+    while (produced > 0 && text[produced - 1] != '\n') --produced;
+    keep = produced;
+    return GzipDecode::Ok;
 }
 
 }  // namespace dftracer::utils::fileio::compress

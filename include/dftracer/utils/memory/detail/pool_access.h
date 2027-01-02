@@ -41,6 +41,10 @@ struct PoolAccess {
     /// empty when the cap still does: Pending when a release can end that,
     /// OverCap for a request past the whole cap.
     static Reservation reserve_past_budget(Pool& p, std::size_t bytes) noexcept;
+    /// One try past the budget that may take half of the room which the hard
+    /// cap keeps for requests that cannot be refused. For a step that frees
+    /// memory once it goes on. Empty when that half has no room.
+    static Reservation try_reserve_kept(Pool& p, std::size_t bytes) noexcept;
     /// Asks the holders that offer more than @p more_than for what @p refusal
     /// is short of. @p whole is the size that was refused. A request is void
     /// once there is room for it: @ref ReclaimSlot::valid_request. Returns the

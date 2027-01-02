@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/hasher.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/result.h>
@@ -36,6 +37,8 @@ class GzipStream : public StreamBase {
     bool small_window_ = false;
     /// The stream starts at a restart piece whose first byte is inside a line.
     bool mid_line_start_ = false;
+    /// Bytes were lost when a read failed, so each later one fails with this.
+    dstd::Optional<dstd::Error> failure_;
 
     // Less frequently accessed members
     dstd::Path current_gz_path_;
@@ -147,9 +150,15 @@ class GzipStream : public StreamBase {
         use_member_ = false;
         mid_line_start_ = false;
         decompression_initialized_ = false;
+        failure_.reset();
     }
 
    protected:
+    dstd::Error stop(dstd::Error cause) {
+        failure_ = cause;
+        return cause;
+    }
+
     dstd::Result<dstd::File> open_file(dstd::PathView path) {
         auto file = dstd::File::open(path, {});
         if (!file) {
@@ -181,6 +190,7 @@ class GzipStream : public StreamBase {
     }
 
     coro::CoroTask<dstd::Result<void>> ensure_initialized() {
+        if (failure_) co_return *failure_;
         if (decompression_initialized_ || !is_active_)
             co_return dstd::Result<void>{};
 

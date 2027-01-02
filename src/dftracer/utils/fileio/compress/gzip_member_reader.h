@@ -119,11 +119,28 @@ inline coro::AsyncGenerator<dstd::Result<dstd::StringView>> decode_gzip_members(
             head += zeros;
             comp_off += zeros;
             if (tail > head) {
-                const GzipDecode status = dec.decompress_status(
+                GzipDecode status = dec.decompress_status(
                     comp.get() + head, tail - head, out.get(), out_cap, res);
                 if (status == GzipDecode::Ok) {
                     decoded = true;
                     break;
+                }
+                if (status != GzipDecode::InsufficientSpace &&
+                    next_read >= file_size && recover_truncated) {
+                    // The last member was cut short: yield its complete lines.
+                    std::size_t keep = 0;
+                    status =
+                        decode_truncated_member(comp.get() + head, tail - head,
+                                                out.get(), out_cap, keep);
+                    if (status == GzipDecode::Ok) {
+                        if (keep > 0) {
+                            co_yield dstd::Result<dstd::StringView>(
+                                dstd::StringView(
+                                    reinterpret_cast<const char*>(out.get()),
+                                    keep));
+                        }
+                        co_return;
+                    }
                 }
                 if (status == GzipDecode::InsufficientSpace) {
                     if (out_cap >= stream_above) {
@@ -153,25 +170,9 @@ inline coro::AsyncGenerator<dstd::Result<dstd::StringView>> decode_gzip_members(
                                 "there is no gzip member"));
                     co_return;
                 }
-                // The last member was cut short: yield its complete lines.
-                dstd::Vector<std::uint8_t> rest;
-                auto keep = recover_truncated
-                                ? decode_truncated_member(comp.get() + head,
-                                                          tail - head, rest)
-                                : dstd::nullopt;
-                if (!keep) {
-                    {
-                        co_yield dstd::Result<dstd::StringView>(
-                            common::make_error(
-                                common::ErrorCode::Compression,
-                                "gzip member failed to decompress"));
-                        co_return;
-                    }
-                }
-                if (*keep > 0) {
-                    co_yield dstd::Result<dstd::StringView>(dstd::StringView(
-                        reinterpret_cast<const char*>(rest.data()), *keep));
-                }
+                co_yield dstd::Result<dstd::StringView>(
+                    common::make_error(common::ErrorCode::Compression,
+                                       "gzip member failed to decompress"));
                 co_return;
             }
             // Each retry decodes the member from its start, so at least

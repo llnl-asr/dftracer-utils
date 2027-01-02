@@ -21,10 +21,12 @@
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/temp_dir.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
@@ -39,6 +41,7 @@
 #include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/reader/internal/inflater.h>
+#include <dftracer/utils/trace/reader/internal/member_decode_cache.h>
 #include <dftracer/utils/trace/table/table_codec.h>
 #include <dftracer/utils/trace/views/live_view.h>
 #include <dftracer/utils/trace/views/view.h>
@@ -334,10 +337,83 @@ dstd::Result<std::int64_t> count_rows(const trace::views::View& view) {
     return rows->num_rows();
 }
 
+// Blocks of a fixed size are smaller: the channel of a range, the state of
+// zlib.
+constexpr std::size_t LARGE = MIB / 2;
+std::atomic<std::uint64_t> g_large_requests{0};
+
+bool note_large(std::size_t bytes, bool) noexcept {
+    if (bytes > LARGE) ++g_large_requests;
+    return true;
+}
+
+// Checks that a read asks for each large block it takes, with no ask refused.
+template <class Read>
+void check_asked(Read read) {
+    g_cap_asks = 0;
+    g_large_requests = 0;
+    memory::detail::set_request_probe(note_large);
+    read();
+    memory::detail::set_request_probe(nullptr);
+    CHECK(g_large_requests.load() <= g_cap_asks.load());
+}
+
+dstd::Path write_bytes(dstd::PathView dir,
+                       dstd::Span<const std::uint8_t> bytes) {
+    dstd::Path path = dir / "bytes.pfw.gz";
+    ok(dstd::fs::write_file(
+        path, {reinterpret_cast<const char*>(bytes.data()), bytes.size()}));
+    return path;
+}
+
+dstd::String lines_of(std::size_t bytes) {
+    constexpr dstd::StringView LINE = "{\"name\":\"read\",\"ph\":\"X\"}\n";
+    dstd::String text;
+    while (text.size() + 2 * LINE.size() <= bytes) text += LINE;
+    text.resize(bytes - 1, ' ');
+    text += '\n';
+    return text;
+}
+
+// `text` as one member that the end of the file cuts inside its trailer.
+dstd::Vector<std::uint8_t> with_no_trailer(dstd::StringView text) {
+    auto bytes = gzip_member_helpers::gzip_member(text);
+    bytes.resize(bytes.size() - 8);
+    return bytes;
+}
+
+using trace::reader::internal::ReaderInflater;
+
+// What `begin` starts and then each read up to the end gives.
+template <class Begin>
+dstd::Result<dstd::String> read_text(ReaderInflater& inflater, int fd,
+                                     Begin begin) {
+    const auto read = [&]() -> coro::CoroTask<dstd::Result<dstd::String>> {
+        off_t offset = 0;
+        auto beginning = begin(offset);
+        auto begun = co_await std::move(beginning);
+        if (!begun) co_return begun.error();
+        dstd::String text;
+        dstd::Vector<unsigned char> buffer(UNASKED_BYTES);
+        for (std::size_t got = 1; got != 0;) {
+            auto reading =
+                inflater.read(fd, offset, buffer.data(), buffer.size(), got);
+            auto done = co_await std::move(reading);
+            if (!done) co_return done.error();
+            // The text that the test keeps is none of the read.
+            const std::uint64_t counted = g_large_requests.load();
+            text.append(reinterpret_cast<const char*>(buffer.data()), got);
+            g_large_requests = counted;
+        }
+        co_return text;
+    };
+    return default_runtime().block_on(coro::named("index_cap_inflate", read()));
+}
+
 // Starts `name` in a process of its own with 4 workers.
-bool runs_alone(dstd::StringView name) {
+bool runs_alone(dstd::StringView name, int most_ms = 600000) {
     dftu_utils_test::ScopedEnv threads("DFTRACER_UTILS_THREADS", "4");
-    return fresh_process::run(name, 600000).ok();
+    return fresh_process::run(name, most_ms).ok();
 }
 
 }  // namespace
@@ -782,4 +858,158 @@ TEST_CASE("a file that no room of a hard cap fits" * doctest::skip()) {
 
 TEST_CASE("a file that a hard cap refuses does not name the budget") {
     CHECK(runs_alone("a file that no room of a hard cap fits"));
+}
+
+TEST_CASE("the records that no build takes" * doctest::skip()) {
+    fresh_process::announce();
+    const auto member =
+        gzip_member_helpers::gzip_member("{\"name\":\"a\",\"ph\":\"X\"}\n");
+    dstd::Vector<std::uint8_t> bytes;
+    for (int m = 0; m < 2500; ++m)
+        bytes.insert(bytes.end(), member.begin(), member.end());
+    auto temp = dftu_utils_test::make_temp_dir("index-cap");
+    const dstd::Path path = write_bytes(temp.path(), bytes);
+    const auto whole = ok(read_members(path, 32 * MIB));
+    REQUIRE(whole.members.size() == 2500);
+    ConfigGuard guard(CapGuard::with(4096 * MIB, 4096 * MIB));
+    std::uint64_t ask = 0;
+    for (bool is_asked = true; is_asked; ++ask) {
+        CAPTURE(ask);
+        Refusal refusal(ask, ask + 1);
+        const auto read = ok(read_members(path, 32 * MIB));
+        is_asked = g_cap_asks.load() > ask;
+        CHECK(read.written.records == 0);
+        gzip_member_helpers::check_same_artifacts(read, whole);
+    }
+    MESSAGE("asks " << ask);
+    CHECK(ask > 3);
+}
+
+TEST_CASE("a refused ask loses no record that the caller reads") {
+    CHECK(runs_alone("the records that no build takes"));
+}
+
+TEST_CASE("the room of a cut member" * doctest::skip()) {
+    fresh_process::announce();
+    auto temp = dftu_utils_test::make_temp_dir("index-cap");
+    ConfigGuard guard(CapGuard::with(4096 * MIB, 4096 * MIB));
+    SUBCASE("that fills the first buffer of a cached read") {
+        const dstd::String text = lines_of(MIB);
+        const dstd::Path path = write_bytes(temp.path(), with_no_trailer(text));
+        const auto file = ok(dstd::File::open(path, dstd::OpenOptions{}));
+        const int fd = file.native_handle();
+        for (const bool is_cached : {true, false}) {
+            CAPTURE(is_cached);
+            trace::reader::internal::MemberDecodeCache cache(64 * MIB);
+            ReaderInflater inflater;
+            if (is_cached) inflater.set_cache(&cache, 1);
+            dstd::Result<dstd::String> got;
+            check_asked([&] {
+                got = read_text(inflater, fd, [&](off_t& offset) {
+                    return inflater.initialize(fd, offset);
+                });
+            });
+            CHECK((ok(got) == text));
+        }
+    }
+    SUBCASE("that a seek gives a small buffer") {
+        const dstd::String text = lines_of(1000);
+        const auto bytes = with_no_trailer(text);
+        const dstd::Path path = write_bytes(temp.path(), bytes);
+        const auto file = ok(dstd::File::open(path, dstd::OpenOptions{}));
+        const int fd = file.native_handle();
+        gzip::GzipMemberRecord member{};
+        member.c_size = bytes.size();
+        member.uc_size = text.size();
+        ReaderInflater inflater;
+        dstd::Result<dstd::String> got;
+        check_asked([&] {
+            const auto seek =
+                [&](off_t& offset) -> coro::CoroTask<dstd::Result<void>> {
+                auto seeking = inflater.seek_to_member(fd, offset, member, {});
+                co_return co_await std::move(seeking);
+            };
+            got = read_text(inflater, fd, seek);
+        });
+        CHECK((ok(got) == text));
+    }
+    SUBCASE("with more text than the first buffer") {
+        // Stored blocks, so the cut is inside plain text.
+        const dstd::String text = gzip_member_helpers::hex_lines(3 * MIB, 1);
+        const fileio::compress::GzipMemberCompressor stored(0);
+        dstd::Vector<std::uint8_t> bytes(stored.bound(text.size()));
+        bytes.resize(MIB + 40000);
+        {
+            dstd::Vector<std::uint8_t> all(stored.bound(text.size()));
+            REQUIRE(stored.compress(text.data(), text.size(), all.data(),
+                                    all.size()));
+            std::copy_n(all.begin(), bytes.size(), bytes.begin());
+        }
+        const dstd::Path path = write_bytes(temp.path(), bytes);
+        const auto file = ok(dstd::File::open(path, dstd::OpenOptions{}));
+        const int fd = file.native_handle();
+        for (const bool is_cached : {true, false}) {
+            CAPTURE(is_cached);
+            trace::reader::internal::MemberDecodeCache cache(64 * MIB);
+            ReaderInflater inflater;
+            if (is_cached) inflater.set_cache(&cache, 1);
+            dstd::Result<dstd::String> got;
+            check_asked([&] {
+                got = read_text(inflater, fd, [&](off_t& offset) {
+                    return inflater.initialize(fd, offset);
+                });
+            });
+            const dstd::String lines = ok(got);
+            CHECK(lines.size() > MIB);
+            CHECK(lines.ends_with('\n'));
+            CHECK(text.starts_with(lines));
+            dstd::Result<gzip::GzipBuildArtifacts> built;
+            check_asked([&] { built = read_members(path, 32 * MIB); });
+            CHECK(ok(built).truncated);
+            CHECK(ok(built).total_uc_size == lines.size());
+        }
+    }
+}
+
+TEST_CASE("a cut member takes no large block that it did not ask for") {
+    CHECK(runs_alone("the room of a cut member"));
+}
+
+TEST_CASE("a read after a refused start" * doctest::skip()) {
+    fresh_process::announce();
+    auto temp = dftu_utils_test::make_temp_dir("index-cap");
+    const dstd::String text = lines_of(3 * MIB);
+    const auto bytes = gzip_member_helpers::gzip_member(text);
+    const dstd::Path path = write_bytes(temp.path(), bytes);
+    const auto file = ok(dstd::File::open(path, dstd::OpenOptions{}));
+    const int fd = file.native_handle();
+    gzip::GzipMemberRecord member{};
+    member.c_size = bytes.size();
+    member.uc_size = text.size();
+    ConfigGuard guard(CapGuard::with(4096 * MIB, 4096 * MIB));
+    for (const bool is_seek : {false, true}) {
+        CAPTURE(is_seek);
+        ReaderInflater inflater;
+        const auto begin = [&](off_t& offset) {
+            return is_seek ? inflater.seek_to_member(fd, offset, member, {})
+                           : inflater.initialize(fd, offset);
+        };
+        {
+            Refusal refusal(0, NEVER);
+            const auto refused = read_text(inflater, fd, begin);
+            REQUIRE_FALSE(refused);
+            check_no_memory(refused.error());
+        }
+        const auto go_on = [](off_t&) -> coro::CoroTask<dstd::Result<void>> {
+            co_return dstd::Result<void>{};
+        };
+        const auto next = read_text(inflater, fd, go_on);
+        REQUIRE_FALSE(next);
+        check_no_memory(next.error());
+        CHECK((ok(read_text(inflater, fd, begin)) == text));
+    }
+}
+
+TEST_CASE("a read after a refused start gives the error again") {
+    CHECK(runs_alone("a read after a refused start", 60000));
 }

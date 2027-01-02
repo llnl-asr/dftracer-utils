@@ -93,7 +93,7 @@ TEST_CASE("a mount refuses a wrong place and the main thread") {
     CHECK_FALSE(is_mounted);
     mount();
     CHECK(has(error_of("/data"), "File exists"));
-    CHECK(has(error_of("/other"), "Resource busy"));
+    CHECK(has(error_of("/other"), "another program holds the storage"));
 }
 
 TEST_CASE("names and open files follow a rename and a removal") {
@@ -374,5 +374,5 @@ TEST_CASE("hold the storage") {
 TEST_CASE("a storage that another tab holds is refused") {
     const auto mounted = dstd::mount_browser_storage(ROOT);
     REQUIRE_FALSE(mounted.has_value());
-    CHECK(has(mounted.error().message(), "Resource busy"));
+    CHECK(has(mounted.error().message(), "another program holds the storage"));
 }

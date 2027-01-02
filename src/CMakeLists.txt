@@ -3564,3 +3564,50 @@ if(DFTRACER_UTILS_BUILD_PYTHON)
   endif()
 
 endif()
+
+# ##############################################################################
+# The engine of the browser package in js/
+# ##############################################################################
+
+if(EMSCRIPTEN)
+  set(js_engine_sources
+      ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/wasm/c_api.cpp
+      ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/wasm/page_files.cpp)
+  add_executable(dftracer_utils_js EXCLUDE_FROM_ALL ${js_engine_sources})
+  # page_files.cpp extends the classes of WasmFS, as browser_storage.cpp does.
+  set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/wasm/page_files.cpp
+    PROPERTIES
+      COMPILE_OPTIONS
+      "-isystem${EMSCRIPTEN_ROOT_PATH}/system/lib/wasmfs;-U__trivial_abi__")
+  target_link_libraries(
+    dftracer_utils_js PRIVATE ${DFTRACER_UTILS_ARROW_TARGET} dftracer_utils
+                              dftracer_utils_global_new)
+  target_include_directories(
+    dftracer_utils_js PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../include
+                              ${CMAKE_CURRENT_SOURCE_DIR})
+  target_set_warnings(dftracer_utils_js)
+  target_enable_coroutine(dftracer_utils_js)
+  target_compile_options(dftracer_utils_js
+                         PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+  # The first line turns off what the preset wasm-tests sets for Node.
+  target_link_options(
+    dftracer_utils_js
+    PRIVATE
+    -sNODERAWFS=0
+    -sPROXY_TO_PTHREAD=0
+    -sEXIT_RUNTIME=0
+    -sWASMFS=1
+    -sMODULARIZE=1
+    -sEXPORT_ES6=1
+    -sENVIRONMENT=web,worker
+    -sALLOW_MEMORY_GROWTH=1
+    -sINITIAL_MEMORY=64MB
+    -sMAXIMUM_MEMORY=8GB
+    -sSTACK_SIZE=1MB
+    -sDEFAULT_PTHREAD_STACK_SIZE=1MB
+    -sEXPORTED_RUNTIME_METHODS=ccall,ENV,stringToNewUTF8)
+  set_target_properties(
+    dftracer_utils_js PROPERTIES OUTPUT_NAME engine RUNTIME_OUTPUT_DIRECTORY
+                                                    ${CMAKE_BINARY_DIR}/js)
+endif()

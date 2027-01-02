@@ -3,6 +3,7 @@
 #include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/coro/hooks.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -432,9 +433,11 @@ dstd::Expected<void, dstd::Error> Committer::sync_file() {
         return dstd::Unexpected<dstd::Error>(
             io_error("store group commit sync failed"));
     }
-    if (!file.sync(dstd::SyncMode::Data)) {
+    if (const auto synced = file.sync(dstd::SyncMode::Data); !synced) {
+        const dstd::Error& cause = synced.error();
         return dstd::Unexpected<dstd::Error>(
-            io_error("store group commit sync failed"));
+            dstd::reword_error<"store group commit sync failed: {}">(
+                cause, dstd::Condition::Io, cause.message()));
     }
     io_fault::on_sync(file.native_handle());
     return {};

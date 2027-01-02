@@ -525,6 +525,13 @@ TEST_CASE("a lack of files or memory is told apart from a bad file") {
         dstd::reword_error<"read {}">(dstd::internal::errno_error(EIO, "read"),
                                       dstd::Condition::Parse, "a.dfs");
     CHECK(damaged.is(dstd::Condition::Parse));
+    // A full disk says nothing about the file that was read.
+    const auto full = dstd::reword_error<"index {}">(
+        dstd::internal::errno_error(ENOSPC, "pwrite"), dstd::Condition::Parse,
+        "a.dfs");
+    CHECK(full.is(dstd::Condition::NoSpace));
+    CHECK(dstd::reword_error<"index {}">(quota, dstd::Condition::Parse, "a")
+              .is_code(dstd::OsError::QuotaReached));
 }
 
 TEST_CASE("a full lock table is a later-retry error, not no lock support") {
@@ -670,15 +677,18 @@ TEST_CASE("each planned fault ends one write of another thread") {
     REQUIRE(temp);
     std::atomic<bool> has_ended{false};
     std::atomic<int> empty_count{0};
+    std::atomic<int> begun_count{0};
     dstd::Vector<dstd::Thread> writers;
     for (int i = 0; i < 4; ++i) {
         writers.emplace_back([&] {
+            ++begun_count;
             while (!has_ended) {
                 const auto wrote = temp->file().write_at(0, {"a", 1});
                 if (wrote && *wrote == 0) ++empty_count;
             }
         });
     }
+    while (begun_count < 4) std::this_thread::yield();
     int taken_count = 0;
     // A yield is slow when the threads outnumber the processors.
     const auto end = dstd::steady_now() + std::chrono::seconds(2);

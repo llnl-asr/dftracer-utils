@@ -40,6 +40,7 @@ include/dftracer/utils/dstd/variant.h | monostate, variant | defines dstd::Varia
 include/dftracer/utils/dstd/vector.h | vector | defines dstd::Vector
 src/dftracer/utils/dstd/thread.cpp | thread | implements dstd::Thread
 src/dftracer/utils/dstd/browser_storage.cpp | make_shared, make_unique, shared_ptr, string, unique_ptr, vector | overrides the classes of WasmFS, which take the std types
+src/dftracer/utils/wasm/page_files.cpp | make_shared, make_unique, shared_ptr, string | overrides the classes of WasmFS, which take the std types
 src/dftracer/utils/dstd/rename_wasm.cpp | shared_ptr, string_view | locks the folders of WasmFS, which has the std types
 
 # Tests that compare dstd with its std twin or with an independent oracle.

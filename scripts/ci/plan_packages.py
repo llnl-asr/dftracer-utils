@@ -30,7 +30,7 @@ WORKFLOW = "python-publish.yaml"
 LANES = {"Linux lane", "Mac lane"}
 DEVELOP = "refs/heads/develop"
 SHIPPED = (
-    "CMakeLists.txt pyproject.toml cmake src include python web VERSION README.md LICENSE NOTICE "
+    "CMakeLists.txt pyproject.toml cmake src include python web js VERSION README.md LICENSE NOTICE "
     "THIRD-PARTY-NOTICES.md scripts/ci .github/actions/wheel-build .github/workflows/wheel.yml "
     ".github/workflows/python-publish.yaml :(exclude)scripts/ci/local"
 ).split()

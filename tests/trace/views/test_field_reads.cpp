@@ -358,6 +358,8 @@ TEST_SUITE("trace fields held at the root and in the args") {
               {"derive n = len(args.l) | select n", "null;1;2"},
               {"select l[0]", "null;1;7"},
               {"select args.l[0]", "null;9;7"},
+              {"select l[-1]", "null;3;8"},
+              {"select args.l[-1]", "null;9;8"},
               {"derive x = l[1] | select x", "null;2;8"},
               {"where any(l) == 1 | select ts", "10"},
               {"where any(l) == 9 | select ts", ""},

@@ -81,6 +81,11 @@ def _wrap(text: str) -> Col:
     return Col("(" + text + ")")
 
 
+def _factor(text: str) -> str:
+    """A text that starts with ``-`` needs brackets where duql takes none."""
+    return f"({text})" if text.startswith("-") else text
+
+
 class Col:
     """A duql expression. Operators and methods return new expressions:
     ``==``, ``!=``, ``<``, ``<=``, ``>``, ``>=``, ``+``, ``-``, ``*``, ``/``,
@@ -183,7 +188,7 @@ class Col:
 
     def coalesce(self, other: Value) -> Col:
         """``self ?? other``."""
-        return self._bin("??", other)
+        return _wrap(f"{_factor(self._text)} ?? {_factor(value_text(other))}")
 
     def is_in(self, values: Sequence[Value] | Query | Col) -> Col:
         """``in`` a list, a sub-query, or ``param("p")`` bound to a list."""
@@ -265,7 +270,7 @@ class Col:
     def ref(self, rowset: str, path: str, key: str | None = None) -> Col:
         """``self -> rowset.path``, or ``self -> rowset(key).path``."""
         target = f"{rowset}({key})" if key else rowset
-        return _wrap(f"{self._text} -> {target}.{path}")
+        return _wrap(f"{_factor(self._text)} -> {target}.{path}")
 
     def over(self, width: int | float | Col | None = None, *, rows: int | None = None) -> Col:
         """A frame on a window call: ``.over(rows=n)`` is ``over n rows``,

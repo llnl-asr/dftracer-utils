@@ -49,6 +49,7 @@ set(_dirs
     include/dftracer/utils/arrow
     src/dftracer/utils/artifact
     src/dftracer/utils/arrow
+    src/dftracer/utils/wasm
     src/dftracer/utils/domains
     src/dftracer/utils/cli
     src/dftracer/utils/python

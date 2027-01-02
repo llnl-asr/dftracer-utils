@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 
 #include <cstddef>
+#include <cstdint>
 
 namespace dftracer::utils::common {
 
@@ -105,7 +106,7 @@ dstd::StringView flat_key_view(dstd::StringView name, dstd::String& scratch) {
     return scratch;
 }
 
-void append_column_index(dstd::String& out, std::size_t index) {
+void append_column_index(dstd::String& out, std::int64_t index) {
     std::size_t n = 0;
     while (n < out.size() && out[out.size() - 1 - n] == '\\') ++n;
     out.append(n, '\\');

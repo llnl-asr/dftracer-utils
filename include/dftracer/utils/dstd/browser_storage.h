@@ -11,7 +11,8 @@ namespace dftracer::utils::dstd {
 /// Mounts the private storage that the browser keeps for a website at `at`, a
 /// new name directly under the root, such as `/data`. Only for Emscripten, with
 /// `-sWASMFS`. It fails on the main thread, which must not block, and with
-/// EBUSY while another program holds the storage, such as a second tab.
+/// @ref Condition::Timeout while another program holds the storage, such as a
+/// second tab.
 ///
 /// Files stay after the page closes, but a time set with @ref fs::set_mtime_ns
 /// does not. A folder rename that a closed page cut is finished here. There are

@@ -4,6 +4,7 @@
 import gzip
 import json
 import re
+from pathlib import Path
 
 import pytest
 
@@ -59,10 +60,11 @@ CASES = [
             & (-c("x") < duration(10, "us"))
             & ((c("a") // 2) % 3 == lit(1.5) * 2 / 4)
             & (c("a").coalesce(c("b")) + 1 > duration(2.5, "ns"))
+            & ((-c("a")).coalesce(-2) == 2)
             & (1 + c("y") > 2)
         ),
         "where 5 - 3 == 2 and -x < 10us and a // 2 % 3 == 1.5 * 2 / 4 and (a ?? b) + 1 > 2.5ns "
-        "and 1 + y > 2",
+        "and ((-a) ?? (-2)) == 2 and 1 + y > 2",
     ),
     (
         Pipe().where(
@@ -623,3 +625,14 @@ def test_sink_is_the_last_stage_and_takes_string_options():
     assert "path" in str(failed.value)
     with pytest.raises(TypeError):
         source("t.pfw.gz").sink(1)
+
+
+# node js/test/builder.test.ts checks that the JavaScript builder writes `built`.
+JS_CASES = json.loads(
+    (Path(__file__).parents[2] / "js/test/builder_golden.json").read_text("utf-8")
+)
+
+
+@pytest.mark.parametrize("case", JS_CASES, ids=lambda case: case["text"][:60])
+def test_the_javascript_builder_writes_the_query_of_the_text(case):
+    assert duql_canonical(case["built"]) == duql_canonical(case["text"])

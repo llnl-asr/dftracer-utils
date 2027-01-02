@@ -83,6 +83,10 @@ def test_a_full_run_has_the_jobs_of_ci():
         ("scripts/ci/jobs/common.sh", ["always", "risky", "timing", "wasm"]),
         (".github/workflows/sanitizers.yml", ["always", "risky", "timing"]),
         (".github/workflows/wasm.yml", ["always", "wasm"]),
+        ("js/src/worker.ts", ["always", "wasm"]),
+        ("src/dftracer/utils/wasm/c_api.cpp", ["always", "wasm"]),
+        ("src/dftracer/utils/dstd/browser_storage.cpp", ["always", "wasm"]),
+        ("js/test/builder_golden.json", ["always", "python", "wasm"]),
     ],
 )
 def test_short_runs_what_the_change_needs(changed, groups):
@@ -100,9 +104,11 @@ def test_the_summary_names_the_counts_and_the_red_tests(tmp_path):
         "FAILED tests/python/test_x.py::test_y - assert 1 == 2\n"
         "ERROR tests/python/test_z.py - ImportError\n"
         "==== 1 failed, 20 passed, 3 skipped, 1 error in 4.20s ====\n"
+        "\u2139 tests 5\n\u2139 suites 0\n\u2139 pass 3\n\u2139 fail 2\n\u2139 cancelled 0\n",
+        encoding="utf-8",
     )
     assert run.summarize(log) == (
-        "97% tests passed, 1 tests failed out of 33; 1 failed, 20 passed, 3 skipped, 1 error; "
+        "97% tests passed, 1 tests failed out of 33; 1 failed, 20 passed, 3 skipped, 1 error; 2 failed, 3 passed; "
         "red: coro/test_monitor; red: memory/test_heap; red: tests/python/test_x.py::test_y; "
         "red: tests/python/test_z.py"
     )

@@ -1,8 +1,9 @@
 name: CI
 
 # A pull request runs what finds most bugs per minute, plus two jobs for a `risky` path.
-# A push to develop tests the merged result on one platform. `full` runs everything but
-# the upload, for the `ci:full` label. The night is in python-publish.yaml.
+# A push to develop tests the merged result on one platform. `full`, for the `ci:full`
+# label, runs all but the upload, the coverage and most wheels. The night is in
+# python-publish.yaml.
 on:
   push:
     branches: [develop]
@@ -13,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       full:
-        description: Run every job, whatever the change touches. The label ci:full does the same.
+        description: Run the jobs of the label ci:full, whatever the change touches.
         type: boolean
         default: false
   workflow_call:
@@ -211,6 +212,8 @@ jobs:
       actions: write
     uses: ./.github/workflows/linux-tests.yml
     secrets: inherit
+    with:
+      coverage: false
 
   # The C++ tests are left out when only Python files changed.
   test-ubuntu-22-04:
@@ -335,7 +338,7 @@ jobs:
       quick: ${{ github.event_name == 'pull_request' && needs.changes.outputs.full != 'true' }}
       all-tests: ${{ needs.changes.outputs.all-wheel-tests != 'true' && '[]' || '' }}
       warm: ${{ needs.changes.outputs.full == 'true' && '312' || '' }}
-      rest: ${{ needs.changes.outputs.full == 'true' && '["310","311","313","314","315"]' || '["310"]' }}
+      rest: ${{ needs.changes.outputs.full == 'true' && '["310","315"]' || '["310"]' }}
     secrets: inherit
 
   wheel-linux-arm:
@@ -349,7 +352,7 @@ jobs:
       quick: ${{ github.event_name == 'pull_request' && needs.changes.outputs.full != 'true' }}
       all-tests: ${{ needs.changes.outputs.all-wheel-tests != 'true' && '[]' || '' }}
       warm: ${{ needs.changes.outputs.full == 'true' && '312' || '' }}
-      rest: ${{ needs.changes.outputs.full == 'true' && '["310","311","313","314","315"]' || '["315"]' }}
+      rest: '["315"]'
     secrets: inherit
 
   package-linux:
@@ -373,7 +376,7 @@ jobs:
       os: macos-15
       quick: ${{ github.event_name == 'pull_request' && needs.changes.outputs.full != 'true' }}
       all-tests: ${{ needs.changes.outputs.all-wheel-tests != 'true' && '[]' || '' }}
-      rest: ${{ needs.changes.outputs.full == 'true' && '["310","311","313","314","315"]' || '[]' }}
+      rest: ${{ needs.changes.outputs.full == 'true' && '["315"]' || '[]' }}
     secrets: inherit
 
   # The one check that a pull request needs. A job that this change does not need is

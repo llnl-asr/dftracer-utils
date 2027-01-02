@@ -45,6 +45,8 @@ KEEP_DAYS = 14
 FLAKY_TESTS = 5
 LOST_VERSION = "another run has the same version"
 DERIVED = {"Summary", "Report on the develop issue"}
+# The jobs of a night or a release that stop nothing when they fail.
+WARN_ONLY = ("wasm / ", "package-wasm / ")
 
 NO_MACHINE = re.compile(r"was not acquired by Runner")
 DEAD_RUNNER = re.compile(
@@ -409,6 +411,8 @@ class Sweep:
     def judge(self, run: dict) -> Decision:
         """The decision for the bad jobs of ``run``, whatever else is going on."""
         bad = [job for job in self.jobs(run) if is_bad(job)]
+        if workflow(run) == PACKAGES:
+            bad = [job for job in bad if not job["name"].startswith(WARN_ONLY)] or bad
         failures = []
         for job in bad:
             number = job["id"]

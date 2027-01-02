@@ -1,7 +1,7 @@
 name: Linux tests
 
 # Every test on Linux but Valgrind: each night (python-publish.yaml) and with `ci:full`.
-# A short night leaves out the coverage.
+# A short night and `ci:full` leave out the coverage.
 # The caller uploads the web UI as the artifact web-dist first.
 on:
   workflow_call:

@@ -108,7 +108,14 @@ TEST_CASE("ring setup: CLAMP accepts a size past the kernel's limit") {
     Ring refused;
     CHECK_FALSE(refused.init(1U << 30));
     Ring clamped;
-    REQUIRE(clamped.init(1U << 30, RingOptions{.flags = IORING_SETUP_CLAMP}));
+    const bool is_open =
+        clamped.init(1U << 30, RingOptions{.flags = IORING_SETUP_CLAMP});
+    // The largest ring takes 2 MiB of physical memory in one piece.
+    if (!is_open && errno == ENOMEM) {
+        MESSAGE("skipped: no memory for the largest ring");
+        return;
+    }
+    REQUIRE(is_open);
     CHECK(clamped.cq_entries() > 0);
     check_runs_nops(clamped);
 }

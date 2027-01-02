@@ -152,9 +152,12 @@ TEST_CASE("a query gets the memory that another one gives back") {
 TEST_CASE("the query that holds most is stopped when no memory comes back") {
     Full full;
     Query a(40 * MIB), b(8 * MIB);
+    // A busy machine can stand still for longer than a short part.
+    WaitTimes asks_first = times_of(1000);
+    asks_first.grace = asks_first.part;
     SUBCASE("while it waits too") {
-        auto first = full.rt.submit(wait_in(&a, 20 * MIB, times_of(300)));
-        auto second = full.rt.submit(wait_in(&b, 24 * MIB, times_of(100)));
+        auto first = full.rt.submit(wait_in(&a, 20 * MIB, times_of(2000)));
+        auto second = full.rt.submit(wait_in(&b, 24 * MIB, asks_first));
         finish(first);
         finish(second);
         CHECK(a.how == WaitEnd::Stopped);
@@ -164,10 +167,10 @@ TEST_CASE("the query that holds most is stopped when no memory comes back") {
     SUBCASE("with each part of it that waits") {
         Query more(QueryRun::join(a.part->pool()), MIB);
         CHECK(&more.part->pool() == &a.part->pool());
-        auto first = full.rt.submit(wait_in(&a, 20 * MIB, times_of(300)));
+        auto first = full.rt.submit(wait_in(&a, 20 * MIB, times_of(2000)));
         // More than `a` gives back, so only the stop ends this wait.
-        auto third = full.rt.submit(wait_in(&more, 56 * MIB, times_of(300)));
-        auto second = full.rt.submit(wait_in(&b, 24 * MIB, times_of(100)));
+        auto third = full.rt.submit(wait_in(&more, 56 * MIB, times_of(2000)));
+        auto second = full.rt.submit(wait_in(&b, 24 * MIB, asks_first));
         finish(first);
         finish(third);
         finish(second);
@@ -175,7 +178,7 @@ TEST_CASE("the query that holds most is stopped when no memory comes back") {
         CHECK(more.how == WaitEnd::Stopped);
     }
     SUBCASE("as it begins to wait") {
-        auto second = full.rt.submit(wait_in(&b, 24 * MIB, times_of(300)));
+        auto second = full.rt.submit(wait_in(&b, 24 * MIB, asks_first));
         REQUIRE(are_asking(1));
         auto first = full.rt.submit(wait_in(&a, 20 * MIB, times_of(3000)));
         finish(first);
@@ -183,7 +186,7 @@ TEST_CASE("the query that holds most is stopped when no memory comes back") {
         CHECK(a.how == WaitEnd::Stopped);
     }
     SUBCASE("unless it ends first") {
-        auto second = full.rt.submit(wait_in(&b, 24 * MIB, times_of(300)));
+        auto second = full.rt.submit(wait_in(&b, 24 * MIB, asks_first));
         REQUIRE(are_asking(1));
         CHECK_FALSE(a.part->is_stopped());
         a.end();

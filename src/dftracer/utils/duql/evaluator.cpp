@@ -1659,8 +1659,12 @@ BuiltinField table_field(const FieldRules& rules, const TField& f) {
                : BuiltinField::None;
 }
 
-// Text made for the built-in fields of one record, kept until the next one.
-thread_local dstd::StringArena t_builtin_text{256};
+// Text made for the built-in fields of one record, kept until the next one. In
+// a function, because Windows makes one outside in each new thread.
+dstd::StringArena& builtin_text() {
+    static thread_local dstd::StringArena t_text{256};
+    return t_text;
+}
 
 // A JSON record. With `args_fallback`, a bare name absent from the record
 // resolves under "args.", where dftracer keeps domain fields; a name present
@@ -1676,7 +1680,7 @@ struct JsonRecord {
         const auto found = find_builtin(table, root);
         if (!found) return dstd::nullopt;
         return leaf_of(table,
-                       read_builtin(table, found->value, t_builtin_text,
+                       read_builtin(table, found->value, builtin_text(),
                                     rules.line, found->place),
                        rules);
     }
@@ -2132,7 +2136,7 @@ Truth eval(const detail::QueryNode& node, const Record& rec) {
 
 Truth evaluate_truth(const detail::QueryNode& node, const JsonValue& event,
                      FieldRules rules) {
-    if (rules.builtins) t_builtin_text.clear();
+    if (rules.builtins) builtin_text().clear();
     return eval(node, JsonRecord{event, rules});
 }
 

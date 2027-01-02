@@ -2,7 +2,9 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
 #include <dataframe/heap_room.h>
+#include <dataframe/nested_cells.h>
 #include <dataframe/peak_sampler.h>
+#include <dataframe/selection_over.h>
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/spill_dir.h>
 #include <dftracer/utils/common/spill_file.h>
@@ -320,6 +322,82 @@ TEST_SUITE("spill") {
         CHECK(dftu_series_offsets(mapped[0].handle())[0] == 0);
         for (std::int64_t i = 0; i < 10; ++i)
             CHECK(mapped[0].string_at(i) == values[5000 + i]);
+    }
+
+    TEST_CASE("a file part starts each level at the first value it holds") {
+        // A list of the last of two texts, over offsets that start at 1 and 3.
+        const Series text = test_types::make_string({"abc", "DEF"});
+        const Series tail = text.slice(1, 1);
+        REQUIRE(dftu_series_offsets(tail.handle())[0] == 3);
+        const dstd::Vector<std::int32_t> whole{0, 1};
+        const dstd::Vector<std::int32_t> last{1, 2};
+        const dstd::Vector<std::int32_t> each{0, 1, 2};
+        dstd::Vector<Series> fields;
+        fields.push_back(tail.share());
+        dstd::Vector<Series> cols;
+        cols.push_back(Series::list(whole, tail.share()));
+        cols.push_back(Series::list(last, text.share()));
+        cols.push_back(test_types::make_large_list(
+            dstd::Vector<std::int64_t>{1, 2}, text.share()));
+        cols.push_back(Series::structs({"t"}, std::move(fields)));
+        cols.push_back(Series::list(last, Series::list(each, text.share())));
+        auto file = dftu_utils_test::ok(spill::PartFile::create());
+        const auto mapped = dftu_utils_test::ok(file->append(cols));
+        REQUIRE(mapped.size() == cols.size());
+        for (std::size_t c = 0; c < cols.size(); ++c) {
+            CAPTURE(c);
+            CHECK(test_types::is_in_file(*mapped[c].handle()));
+            CHECK(test_types::nested_texts(mapped[c]) ==
+                  test_types::nested_texts(cols[c]));
+            const dftu_series* level = mapped[c].handle();
+            while (is_nested(level->type)) {
+                if (level->type == TypeId::LargeList)
+                    CHECK(dftu_series_offsets64(level)[0] == 0);
+                else if (level->type == TypeId::List)
+                    CHECK(dftu_series_offsets(level)[0] == 0);
+                level = level->nested.front().series.get();
+                CHECK(level->length == 1);
+            }
+            CHECK(dftu_series_offsets(level)[0] == 0);
+            CHECK(level->data.size() == 3);
+        }
+    }
+
+    TEST_CASE("a file part keeps what is in a file and what is not flat") {
+        const Series text = test_types::make_string({"a", "b", "a", "b"});
+        const dstd::Vector<std::int32_t> pairs{0, 2, 4};
+        const Series codes = text.dictionary_encode();
+        dstd::Vector<Series> cols;
+        cols.push_back(Series::list(pairs, text.share()));
+        cols.push_back(Series::list(pairs, codes.share()));
+        cols.push_back(text.share());
+        auto file = dftu_utils_test::ok(spill::PartFile::create());
+        const auto mapped = dftu_utils_test::ok(file->append(cols));
+        // The values behind the codes stay in memory, and are the same ones.
+        CHECK(mapped[1].handle()->child()->encoding == Encoding::Dictionary);
+        CHECK(mapped[1].handle()->child()->child().get() ==
+              cols[1].handle()->child()->child().get());
+        spill::BufferExtents seen;
+        CHECK(spill::new_buffer_bytes({&mapped[0], 1}, seen) == 0);
+        CHECK(spill::new_buffer_bytes({&mapped[2], 1}, seen) == 0);
+        const std::uint64_t written = common::spill_bytes().written;
+        const auto again = dftu_utils_test::ok(file->append(mapped));
+        CHECK(common::spill_bytes().written == written);
+        for (std::size_t c = 0; c < cols.size(); ++c)
+            CHECK(test_types::nested_texts(again[c]) ==
+                  test_types::nested_texts(cols[c]));
+
+        dstd::Vector<dstd::SharedPtr<dftu_series>> chunks;
+        for (const std::int64_t at : {0, 2})
+            chunks.push_back(adopt_series(text.slice(at, 2).release()));
+        cols.clear();
+        cols.push_back(
+            Series::list(pairs, Series{make_chunked(std::move(chunks))}));
+        cols.push_back(Series::list(pairs, selection_over(text, {3, 2, 1, 0})));
+        const auto kept = dftu_utils_test::ok(file->append(cols));
+        CHECK(common::spill_bytes().written == written);
+        for (std::size_t c = 0; c < cols.size(); ++c)
+            CHECK(kept[c].handle()->child() == cols[c].handle()->child());
     }
 
     TEST_CASE("the file of a few small parts is no larger than twice them") {

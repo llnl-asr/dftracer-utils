@@ -8,7 +8,9 @@
 #include <dataframe/frame_values.h>
 #include <dataframe/heap_room.h>
 #include <dataframe/ints_series.h>
+#include <dataframe/nested_cells.h>
 #include <dataframe/selection_over.h>
+#include <dftracer/utils/common/spill_dir.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
@@ -101,6 +103,69 @@ DataFrame make_frame() {
     return df;
 }
 
+// Two items a row, every seventh row null, over each type of column below it.
+DataFrame make_nested_frame() {
+    constexpr std::int64_t ITEMS = 2 * N;
+    dstd::Vector<std::int32_t> off;
+    dstd::Vector<std::int64_t> wide;
+    dstd::Vector<std::int32_t> one;
+    for (std::int64_t i = 0; i <= N; ++i) {
+        off.push_back(static_cast<std::int32_t>(2 * i));
+        wide.push_back(2 * i);
+    }
+    for (std::int64_t i = 0; i <= ITEMS; ++i)
+        one.push_back(static_cast<std::int32_t>(i));
+    dstd::Vector<std::int64_t> ints(static_cast<std::size_t>(ITEMS));
+    dstd::Vector<dstd::String> text, few;
+    dstd::Vector<std::uint8_t> valid(static_cast<std::size_t>(ITEMS / 8 + 1));
+    for (std::int64_t i = 0; i < ITEMS; ++i) {
+        ints[static_cast<std::size_t>(i)] = i;
+        text.push_back(dstd::fmt<"item {} of a longer text">(i));
+        few.push_back(dstd::fmt<"kind {}">(i % 5));
+        if (i % 7 != 3)
+            valid[static_cast<std::size_t>(i >> 3)] |=
+                static_cast<std::uint8_t>(1u << (i & 7));
+    }
+    const auto nulls = [&](Series s) {
+        return test_types::with_valid(std::move(s), valid);
+    };
+    const Series numbers = Series::flat_i64(ints.data(), ITEMS, valid.data());
+    const Series bits =
+        Series::flat(TypeId::Bool, valid.data(), ITEMS, valid.data());
+    const Series texts = nulls(Series::strings(text));
+    Series fixed = Series::list(off, numbers.share());
+    fixed.handle()->type = TypeId::FixedSizeList;
+    fixed.handle()->set_fixed_size(2);
+    fixed.handle()->offsets = {};
+    dstd::Vector<Series> fields;
+    fields.push_back(numbers.slice(0, N));
+    fields.push_back(bits.slice(0, N));
+    fields.push_back(Series::list(off, texts.share()));
+    return test_types::frame(
+        {"ints", "bits", "texts", "deep", "kinds", "wide", "map", "fixed",
+         "row"},
+        nulls(Series::list(off, numbers.share())),
+        nulls(Series::list(off, bits.share())),
+        nulls(Series::list(off, texts.share())),
+        nulls(Series::list(off, Series::list(one, texts.share()))),
+        nulls(Series::list(off, Series::strings(few).dictionary_encode())),
+        nulls(test_types::make_large_list(wide, texts.share())),
+        nulls(test_types::map_of(off, numbers.share())),
+        nulls(std::move(fixed)),
+        nulls(Series::structs({"i", "b", "l"}, std::move(fields))));
+}
+
+void same_nested(const DataFrame& got, const DataFrame& want) {
+    REQUIRE(got.names == want.names);
+    for (std::size_t c = 0; c < want.columns.size(); ++c) {
+        CAPTURE(want.names[c]);
+        CHECK(got.columns[c].data_type() == want.columns[c].data_type());
+        CHECK(got.columns[c].null_count() == want.columns[c].null_count());
+        CHECK(test_types::nested_texts(got.columns[c]) ==
+              test_types::nested_texts(want.columns[c]));
+    }
+}
+
 LazyFrame lazy_of(const DataFrame& df, std::uint64_t budget) {
     DataFrame copy;
     copy.names = df.names;
@@ -185,6 +250,55 @@ TEST_SUITE("collect spill") {
             REQUIRE(kept_s.string_at(i) == want.columns[3].string_at(i));
         }
         CHECK(var.entries() == 0);
+    }
+
+    TEST_CASE("nested columns past the budget are in the file") {
+        SpillDirVar var("dftu_cs_nested");
+        const DataFrame df = make_nested_frame();
+        const DataFrame got = run(lazy_of(df, 1).collect(MORSEL));
+        same_nested(got, df);
+        for (std::size_t c = 0; c < got.columns.size(); ++c) {
+            CAPTURE(got.names[c]);
+            CHECK(test_types::is_in_file(*got.columns[c].handle()));
+        }
+        CHECK(var.entries() == 0);
+    }
+
+    TEST_CASE("a second collect writes no nested values again") {
+        const DataFrame df = make_nested_frame();
+        const auto written = [] { return common::spill_bytes().written; };
+        const std::uint64_t start = written();
+        const DataFrame first = run(lazy_of(df, 1).collect(MORSEL));
+        const std::uint64_t once = written() - start;
+        REQUIRE(once > 0);
+        const DataFrame second = run(lazy_of(first, 1).collect(MORSEL));
+        // The morsels are the parts of the first result, as they are.
+        CHECK(written() - start == once);
+        same_nested(second, df);
+        // Other morsels cut those parts, which takes new offsets and bitmaps.
+        const DataFrame third = run(lazy_of(first, 1).collect(MORSEL / 2));
+        CHECK(written() - start - once < once / 2);
+        same_nested(third, df);
+        for (const Series& c : third.columns)
+            CHECK(test_types::is_in_file(*c.handle()));
+    }
+
+    TEST_CASE("the items of a list keep their file after the list is gone") {
+        const DataFrame df = make_nested_frame();
+        const auto live = [] { return common::spill_bytes().live; };
+        const std::uint64_t before = live();
+        {
+            Series items;
+            {
+                const DataFrame got = run(lazy_of(df, 1).collect(MORSEL));
+                items = got.columns[2].child(0);
+            }
+            REQUIRE(items.length() == 2 * N);
+            CHECK(live() > before);
+            CHECK(test_types::nested_texts(items) ==
+                  test_types::nested_texts(df.columns[2].child(0)));
+        }
+        CHECK(live() == before);
     }
 
     TEST_CASE("memory::NO_SPILL_BUDGET never creates a spill file") {

@@ -4,6 +4,7 @@
 
 #include <dataframe/builders_types.h>
 #include <dataframe/series_reprs.h>
+#include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/span.h>
@@ -43,6 +44,18 @@ inline Series map_of(dstd::Vector<std::int32_t> offsets, Series values) {
         offsets, Series::structs({"key", "value"}, std::move(fields)));
     out.handle()->type = TypeId::Map;
     return out;
+}
+
+/// Whether every level of `c` is in a file: no buffer is on the heap but chunk
+/// starts and the values behind dictionary codes.
+inline bool is_in_file(const dftu_series& c) {
+    if (!c.is_chunked() && c.data.size() > 0 && is_owned(c.data)) return false;
+    for (const BufferView* b : {&c.offsets, &c.validity})
+        if (b->size() > 0 && is_owned(*b)) return false;
+    if (c.encoding == Encoding::Dictionary) return true;
+    for (const dftu_nested& n : c.nested)
+        if (!is_in_file(*n.series)) return false;
+    return true;
 }
 
 /// Row `i` of `c` and all cells below it as text.

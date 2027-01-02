@@ -29,8 +29,8 @@ inline constexpr bool CAN_MAP_FILES = true;
 #endif
 
 /// The first part that would exceed `budget` and all later parts share one
-/// unlinked spill file, where files can be mapped. Nested columns stay in
-/// memory, and so does each part when no spill can leave it.
+/// unlinked spill file, where files can be mapped. See spill::PartFile::append
+/// for what stays in memory. Each part stays there when no spill can leave it.
 class PartHolder {
    public:
     /// `can_spill` is as for @ref Holder.

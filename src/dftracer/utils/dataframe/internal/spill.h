@@ -159,7 +159,8 @@ std::size_t groups_gain_bytes(const AggState& state, std::int64_t rows,
                               dstd::Span<const Series* const> values,
                               std::size_t dyn_names);
 using BufferExtents = dstd::HashMap<const void*, std::size_t, dstd::PtrHash>;
-/// Bytes each part adds, including growth of shared buffers.
+/// Bytes each part adds, including growth of shared buffers. A buffer in the
+/// file of a @ref PartFile adds none.
 std::size_t new_buffer_bytes(dstd::Span<const Series> cols,
                              BufferExtents& seen);
 
@@ -182,8 +183,10 @@ class PartFile {
     /// Flat values, dictionary codes and the views of much repeated text are
     /// windows over a mapped segment of the file, which small parts share. The
     /// last window to be released unmaps it. A view column of one repeated text
-    /// has that text in the file once. Constants, the values behind codes and
-    /// other views and nested columns stay shared in memory. A
+    /// has that text in the file once. A nested column is in the file when each
+    /// of its levels is flat or a dictionary. Constants, the values behind
+    /// codes and other views and other nested columns stay shared in memory.
+    /// Bytes that are in such a file already are not written again. A
     /// common::spill_error() on a write or mapping failure. Call it from one
     /// thread at a time.
     dstd::Result<dstd::Vector<Series>> append(dstd::Span<const Series> cols);

@@ -17,7 +17,9 @@
 #include <dftracer/utils/dataframe/internal/child_range.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/holder.h>
+#include <dftracer/utils/dataframe/internal/nested_view.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
+#include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
 #include <dftracer/utils/dataframe/internal/view_builder.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/types.h>
@@ -111,12 +113,18 @@ std::size_t validity_size(std::int64_t rows) {
 
 // Writes the validity bitmap of the FLAT column `s`, which has nulls, to `to`.
 // The bits past the last row are 0.
-void write_validity(const Series& s, void* to) {
-    const std::int64_t n = s.length();
+void write_validity(const dftu_series& s, void* to) {
+    const std::int64_t n = s.length;
     auto* const bits = static_cast<std::uint8_t*>(to);
-    std::memcpy(bits, s.handle()->validity.data(), validity_size(n));
+    std::memcpy(bits, s.validity.data(), validity_size(n));
     if (n % 8 != 0)
         bits[n / 8] &= static_cast<std::uint8_t>((1u << (n % 8)) - 1);
+}
+
+void release_use(void* context);
+
+bool is_in_part_file(const BufferView& view) {
+    return view.block() && view.block().get()->is_released_by(release_use);
 }
 
 }  // namespace
@@ -125,7 +133,7 @@ namespace {
 void add_new_bytes(const dftu_series* c, BufferExtents& seen,
                    std::size_t& total) {
     auto add = [&](const BufferView& b) {
-        if (!b.block()) return;
+        if (!b.block() || is_in_part_file(b)) return;
         auto& extent = seen[b.data()];
         if (b.size() <= extent) return;
         total = dstd::bits::add_sat(total, b.size() - extent);
@@ -459,7 +467,7 @@ dstd::Result<void> put_series(ByteWriter& out, const Series& s_in) {
     put_pod<std::int64_t>(out, nulls);
     if (nulls > 0)
         if (char* const to = out.extend(validity_size(n)))
-            write_validity(s, to);
+            write_validity(*s.handle(), to);
     if (t == TypeId::FixedSizeList) {
         const std::int32_t width = s.handle()->fixed_size();
         put_pod<std::int32_t>(out, width);
@@ -701,18 +709,187 @@ std::uint64_t segment_end(std::uint64_t from, std::uint64_t end) {
 }
 
 struct Piece {
-    const void* src = nullptr;
     std::size_t bytes = 0;
     std::size_t at = 0;
+    // The bytes when they are in a file already.
+    BufferView in_file;
+};
+
+// The bytes that one append() writes, each piece at REGION_ALIGN.
+struct Region {
+    dstd::Vector<dstd::ByteView> blocks;
+    std::size_t bytes = 0;
+
+    void place(Piece& p, const BufferView& from, std::size_t at,
+               std::size_t n) {
+        static constexpr char PADDING[REGION_ALIGN] = {};
+        p.bytes = n;
+        if (n == 0) return;
+        if (is_in_part_file(from)) {
+            p.in_file = from.slice(at, n);
+            return;
+        }
+        p.at = bytes;
+        blocks.emplace_back(reinterpret_cast<const char*>(from.data()) + at, n);
+        bytes = dstd::bits::align_up(bytes + n, REGION_ALIGN);
+        if (const std::size_t gap = bytes - p.at - n; gap != 0)
+            blocks.emplace_back(PADDING, gap);
+    }
 };
 
 struct ColumnPlan {
-    Series flat;
-    // Whether the values behind the rows of `flat` stay in memory.
+    // The column to write, null for one that stays as it is.
+    const dftu_series* from = nullptr;
+    // The owner of `from` when it is not a part of the input.
+    Series made;
+    // Whether the values behind the rows of `from` stay in memory.
     bool is_shared = false;
     Piece text, validity, offsets, data;
     BufferView bits, rebased_offsets;
+    // One for each child of a nested column.
+    dstd::Vector<ColumnPlan> children;
 };
+
+bool is_whole_in_part_file(const dftu_series& s) {
+    const auto is_there = [](const BufferView& b) {
+        return b.size() == 0 || is_in_part_file(b);
+    };
+    return (s.is_chunked() || is_there(s.data)) && is_there(s.offsets) &&
+           is_there(s.validity) &&
+           (!s.blobs || std::ranges::all_of(*s.blobs, is_there)) &&
+           std::ranges::all_of(s.nested, [](const dftu_nested& n) {
+               return is_whole_in_part_file(*n.series);
+           });
+}
+
+// Whether every level of the nested column `s` is FLAT or a dictionary, so that
+// it goes to a file with no copy of its values.
+bool has_flat_levels(const dftu_series& s) {
+    if (s.encoding == Encoding::Dictionary)
+        return s.length == 0 || s.data.block();
+    if (s.encoding != Encoding::Flat) return false;
+    return !is_nested(s.type) ||
+           (child_rows_of(s, 0, s.length).has_value() &&
+            std::ranges::all_of(s.nested, [](const dftu_nested& n) {
+                return has_flat_levels(*n.series);
+            }));
+}
+
+dstd::Result<void> plan_validity(ColumnPlan& cp, Region& region) {
+    const dftu_series& s = *cp.from;
+    if (dftu_series_null_count(&s) == 0) return {};
+    const std::size_t bytes = validity_size(s.length);
+    if (is_in_part_file(s.validity)) {
+        region.place(cp.validity, s.validity, 0, bytes);
+        return {};
+    }
+    DFTRACER_UTILS_TRY(cp.bits, try_make_buffer(bytes));
+    write_validity(s, writable(cp.bits));
+    region.place(cp.validity, cp.bits, 0, bytes);
+    return {};
+}
+
+// Places the buffers of the FLAT column `cp.from`, which has rows and is not
+// nested.
+dstd::Result<void> plan_values(ColumnPlan& cp, Region& region) {
+    const dftu_series& s = *cp.from;
+    const std::int64_t n = s.length;
+    DFTRACER_UTILS_TRY_VOID(plan_validity(cp, region));
+    std::size_t first = 0;
+    std::size_t bytes = 0;
+    const auto place_offsets = [&](const auto* offs) -> dstd::Result<void> {
+        first = static_cast<std::size_t>(offs[0]);
+        bytes = static_cast<std::size_t>(offs[n] - offs[0]);
+        const BufferView* from = &s.offsets;
+        if (first != 0) {
+            DFTRACER_UTILS_TRY(cp.rebased_offsets, offsets_from_zero(offs, n));
+            from = &cp.rebased_offsets;
+        }
+        region.place(cp.offsets, *from, 0, offsets_bytes(s.type, n));
+        return {};
+    };
+    if (is_wide_offset_type(s.type)) {
+        DFTRACER_UTILS_TRY_VOID(place_offsets(dftu_series_offsets64(&s)));
+    } else if (is_text_field_type(s.type)) {
+        DFTRACER_UTILS_TRY_VOID(place_offsets(dftu_series_offsets(&s)));
+    } else if (s.type == TypeId::FixedSizeBinary) {
+        bytes = static_cast<std::size_t>(n) *
+                static_cast<std::size_t>(s.fixed_size());
+    } else {
+        bytes = buffer_bytes(s.type, n);
+    }
+    region.place(cp.data, s.data, first, bytes);
+    return {};
+}
+
+// Places the buffers of `s` and of each level below it. See has_flat_levels().
+dstd::Result<void> plan_levels(const dftu_series& s, ColumnPlan& cp,
+                               Region& region) {
+    if (s.length == 0) return {};
+    if (s.encoding == Encoding::Dictionary) {
+        cp.made = Series{dftu_series_dictionary_codes(&s)};
+        cp.from = cp.made.handle();
+        cp.is_shared = true;
+        return plan_values(cp, region);
+    }
+    cp.from = &s;
+    if (!is_nested(s.type)) return plan_values(cp, region);
+    const ValueRange rows = *child_rows_of(s, 0, s.length);
+    const bool is_whole =
+        rows.lo == 0 &&
+        std::ranges::all_of(s.nested, [&](const dftu_nested& n) {
+            return n.series->length == rows.hi;
+        });
+    if (!is_whole) {
+        // The slice starts its offsets and its children at 0.
+        DFTRACER_UTILS_TRY(cp.made, try_slice(s, 0, s.length));
+        cp.from = cp.made.handle();
+    }
+    DFTRACER_UTILS_TRY_VOID(plan_validity(cp, region));
+    if (cp.from->offsets.block())
+        region.place(cp.offsets, cp.from->offsets, 0,
+                     offsets_bytes(s.type, s.length));
+    cp.children = dstd::Vector<ColumnPlan>(cp.from->nested.size());
+    for (std::size_t i = 0; i < cp.children.size(); ++i)
+        DFTRACER_UTILS_TRY_VOID(
+            plan_levels(*cp.from->nested[i].series, cp.children[i], region));
+    return {};
+}
+
+// The column of `cp` over the written `region`, for the column `original` that
+// it was made of.
+dftu_series* mapped_column(const ColumnPlan& cp, const dftu_series& original,
+                           const BufferView& region) {
+    const auto window = [&](const Piece& p) -> BufferView {
+        if (p.bytes == 0) return new_buffer(0);
+        if (p.in_file.block()) return p.in_file;
+        return region.slice(p.at, p.bytes);
+    };
+    const dftu_series& h = *cp.from;
+    auto* col = new dftu_series();
+    col->type = h.type;
+    col->length = h.length;
+    col->encoding = h.encoding;
+    if (h.blobs)
+        col->blobs = dstd::make_shared<const dstd::Vector<BufferView>>(
+            h.blobs->size(), window(cp.text));
+    col->null_count = h.null_count;
+    col->params = h.params;
+    if (!is_nested(h.type)) col->data = window(cp.data);
+    if (cp.offsets.bytes != 0) col->offsets = window(cp.offsets);
+    if (cp.validity.bytes != 0) col->validity = window(cp.validity);
+    col->nested.reserve(cp.children.size());
+    for (std::size_t i = 0; i < cp.children.size(); ++i) {
+        const dftu_nested& child = h.nested[i];
+        col->nested.push_back({cp.children[i].from
+                                   ? adopt_series(mapped_column(
+                                         cp.children[i], *child.series, region))
+                                   : child.series,
+                               child.name});
+    }
+    if (cp.is_shared) restore_shared(*col, original);
+    return col;
+}
 
 // The views of a VIEW column, or the row numbers of a selection over one, when
 // a flat copy of `c` would take far more than it holds in memory, else an
@@ -828,101 +1005,49 @@ dstd::Result<dstd::SharedPtr<const PartFile::Segment>> PartFile::map_segment(
 dstd::Result<dstd::Vector<Series>> PartFile::append(
     dstd::Span<const Series> cols) {
     dstd::Vector<ColumnPlan> plans(cols.size());
-    std::size_t at = 0;
-    const auto place = [&at](Piece& p, const void* src, std::size_t bytes) {
-        p.src = src;
-        p.bytes = bytes;
-        p.at = at;
-        at = dstd::bits::align_up(at + bytes, REGION_ALIGN);
-    };
+    Region region;
+    // Four pieces for each column, with a gap after each.
+    region.blocks.reserve(8 * plans.size());
     for (std::size_t i = 0; i < cols.size(); ++i) {
         const Series& c = cols[i];
+        const dftu_series& h = *c.handle();
         ColumnPlan& cp = plans[i];
-        if (is_nested(c.type()) || c.length() == 0 ||
-            c.encoding() == Encoding::Constant)
+        if (c.length() == 0 || c.encoding() == Encoding::Constant ||
+            is_whole_in_part_file(h))
             continue;
+        if (is_nested(c.type()) || c.encoding() == Encoding::Dictionary) {
+            if (has_flat_levels(h))
+                DFTRACER_UTILS_TRY_VOID(plan_levels(h, cp, region));
+            continue;
+        }
         if (is_one_text(c)) {
-            DFTRACER_UTILS_TRY(cp.flat, views_of_one_text(c));
-            const dftu_series& views = *cp.flat.handle();
+            DFTRACER_UTILS_TRY(cp.made, views_of_one_text(c));
+            cp.from = cp.made.handle();
+            const dftu_series& views = *cp.from;
             if (!views.blobs->empty())
-                place(cp.text, views.blobs->front().data(),
-                      views.blobs->front().size());
-            place(cp.data, views.data.data(), views.data.size());
+                region.place(cp.text, views.blobs->front(), 0,
+                             views.blobs->front().size());
+            region.place(cp.data, views.data, 0, views.data.size());
             continue;
         }
-        if (c.encoding() == Encoding::Dictionary)
-            cp.flat = Series{dftu_series_dictionary_codes(c.handle())};
-        else
-            cp.flat = repeated_views(c);
-        cp.is_shared = cp.flat.valid();
+        cp.made = repeated_views(c);
+        cp.is_shared = cp.made.valid();
         if (!cp.is_shared) {
-            DFTRACER_UTILS_TRY(cp.flat, try_materialize(*c.handle()));
+            DFTRACER_UTILS_TRY(cp.made, try_materialize(h));
         }
-        const Series& s = cp.flat;
-        const TypeId t = s.type();
-        const std::int64_t n = s.length();
-        if (s.null_count() > 0) {
-            DFTRACER_UTILS_TRY(cp.bits, try_make_buffer(validity_size(n)));
-            write_validity(s, writable(cp.bits));
-            place(cp.validity, cp.bits.data(), cp.bits.size());
-        }
-        std::size_t nbytes;
-        const std::uint8_t* data =
-            static_cast<const std::uint8_t*>(dftu_series_data(s.handle()));
-        const auto place_offsets = [&](const auto* offs) -> dstd::Result<void> {
-            using Off = std::remove_const_t<
-                std::remove_pointer_t<std::remove_reference_t<decltype(offs)>>>;
-            place(cp.offsets, offs,
-                  static_cast<std::size_t>(n + 1) * sizeof(Off));
-            const Off base = offs[0];
-            nbytes = static_cast<std::size_t>(offs[n] - base);
-            if (base == 0) return {};
-            DFTRACER_UTILS_TRY(cp.rebased_offsets,
-                               try_make_buffer(cp.offsets.bytes));
-            Off* dst = reinterpret_cast<Off*>(writable(cp.rebased_offsets));
-            for (std::int64_t k = 0; k <= n; ++k) dst[k] = offs[k] - base;
-            cp.offsets.src = dst;
-            data += base;
-            return {};
-        };
-        if (is_wide_offset_type(t)) {
-            DFTRACER_UTILS_TRY_VOID(place_offsets(s.offsets64()));
-        } else if (!byte_width(t) && t != TypeId::FixedSizeBinary &&
-                   t != TypeId::Decimal128 && t != TypeId::Decimal256) {
-            DFTRACER_UTILS_TRY_VOID(
-                place_offsets(dftu_series_offsets(s.handle())));
-        } else if (t == TypeId::FixedSizeBinary) {
-            nbytes =
-                static_cast<std::size_t>(n) *
-                static_cast<std::size_t>(dftu_series_fixed_size(s.handle()));
-        } else {
-            nbytes = buffer_bytes(t, n);
-        }
-        place(cp.data, data, nbytes);
+        cp.from = cp.made.handle();
+        DFTRACER_UTILS_TRY_VOID(plan_values(cp, region));
     }
 
-    const std::size_t region_bytes = at;
     dstd::Vector<Series> out;
     out.reserve(cols.size());
-    if (region_bytes == 0) {
+    if (region.bytes == 0) {
         for (const Series& c : cols) out.push_back(c.share());
         return out;
     }
-    static constexpr char PADDING[REGION_ALIGN] = {};
-    dstd::Vector<dstd::ByteView> blocks;
-    // Four pieces for each column, with a gap after each.
-    blocks.reserve(8 * plans.size());
-    for (const ColumnPlan& cp : plans)
-        for (const Piece* p : {&cp.text, &cp.validity, &cp.offsets, &cp.data}) {
-            if (p->bytes == 0) continue;
-            blocks.emplace_back(static_cast<const char*>(p->src), p->bytes);
-            const std::size_t gap =
-                dstd::bits::align_up(p->bytes, REGION_ALIGN) - p->bytes;
-            if (gap != 0) blocks.emplace_back(PADDING, gap);
-        }
     const auto wrote = [&] {
         coro::BlockingRegion blocking;
-        return file_->append_blocks(blocks, REGION_ALIGN);
+        return file_->append_blocks(region.blocks, REGION_ALIGN);
     }();
     if (!wrote) {
         // The file may be shorter than this mapping now.
@@ -930,7 +1055,7 @@ dstd::Result<dstd::Vector<Series>> PartFile::append(
         return wrote.error();
     }
     const common::SpillFile::Place room = file_->place(*wrote);
-    const std::uint64_t end = room.at + region_bytes;
+    const std::uint64_t end = room.at + region.bytes;
     if (!segment_ || room.part != mapped_part_ ||
         end > segment_->at + segment_->bytes) {
         auto mapped = map_segment(room.part, room.at, end);
@@ -939,35 +1064,13 @@ dstd::Result<dstd::Vector<Series>> PartFile::append(
         segment_ = std::move(*mapped);
         mapped_part_ = room.part;
     }
-    const BufferView region(memory::Block::borrow(
+    const BufferView written(memory::Block::borrow(
         static_cast<std::uint8_t*>(segment_->addr) + (room.at - segment_->at),
-        region_bytes, release_use, new SegmentUse{{}, segment_}));
-    const auto window = [&](const Piece& p) -> BufferView {
-        if (p.bytes == 0) return new_buffer(0);
-        return region.slice(p.at, p.bytes);
-    };
-    for (std::size_t i = 0; i < cols.size(); ++i) {
-        const ColumnPlan& cp = plans[i];
-        if (!cp.flat.valid()) {
-            out.push_back(cols[i].share());
-            continue;
-        }
-        const dftu_series& h = *cp.flat.handle();
-        auto* col = new dftu_series();
-        col->type = h.type;
-        col->length = h.length;
-        col->encoding = h.encoding;
-        if (h.blobs)
-            col->blobs = dstd::make_shared<const dstd::Vector<BufferView>>(
-                h.blobs->size(), window(cp.text));
-        col->null_count = h.null_count;
-        col->params = h.params;
-        col->data = window(cp.data);
-        if (cp.offsets.bytes != 0) col->offsets = window(cp.offsets);
-        if (cp.validity.bytes != 0) col->validity = window(cp.validity);
-        if (cp.is_shared) restore_shared(*col, *cols[i].handle());
-        out.emplace_back(col);
-    }
+        region.bytes, release_use, new SegmentUse{{}, segment_}));
+    for (std::size_t i = 0; i < cols.size(); ++i)
+        out.push_back(plans[i].from ? Series{mapped_column(
+                                          plans[i], *cols[i].handle(), written)}
+                                    : cols[i].share());
     return out;
 }
 

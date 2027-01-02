@@ -84,8 +84,10 @@ Collect past the budget
 until they pass the memory budget. Every later part is written to one spill
 file and read back through read-only mappings, so the resident set stays near
 the budget plus one part. The returned frame has the same values, nulls and
-types as a collect with no budget. A nested column (list, struct, map) stays in
-memory. ``NO_SPILL_BUDGET`` never spills.
+types as a collect with no budget. A nested column (list, struct, map) goes to
+the file too, with all the columns below it. What stays in memory is the distinct
+values of a dictionary, a constant, and a nested column with a column in chunks or
+one of picked rows below it. ``NO_SPILL_BUDGET`` never spills.
 
 The spill file is unlinked as soon as it is created, so nothing stays in the
 spill directory while the frame lives or after it is freed. The mappings keep

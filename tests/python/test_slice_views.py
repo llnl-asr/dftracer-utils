@@ -144,3 +144,16 @@ def test_a_lazy_limit_of_nested_columns_keeps_the_rows():
     got = DataFrame.from_arrow(table).lazy().slice(3, 9).collect()
     for kind, (values, _) in NESTED_ROWS.items():
         assert got[kind].to_list() == values[3:12]
+
+
+def test_nested_columns_past_the_budget_keep_their_rows_and_slice():
+    table = pa.table({kind: pa.array((v[:20] * 50), t) for kind, (v, t) in NESTED_ROWS.items()})
+    frame = DataFrame.from_arrow(table)
+    got = frame.lazy().memory_budget(1).collect(batch_size=70)
+    again = got.lazy().memory_budget(1).collect(batch_size=33)
+    assert pa.table(got).to_pydict() == table.to_pydict()
+    assert pa.table(again).to_pydict() == table.to_pydict()
+    for kind, (values, _) in NESTED_ROWS.items():
+        column = again[kind]
+        want = (values[:20] * 50)[61:82]
+        assert column.iloc[61:82].to_list() == want

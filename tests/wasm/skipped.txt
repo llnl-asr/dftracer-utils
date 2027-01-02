@@ -206,8 +206,11 @@ trace/writer/test_output_writer: a full disk is an error, keeps the old output a
 trace/writer/test_trace_writer: every call gives the first error
 
 # A result that goes to a mapped file: wasm keeps it in memory
+dataframe/test_collect_spill: a second collect writes no nested values again
 dataframe/test_collect_spill: a single oversized part and an eager sort need a spill file
 dataframe/test_collect_spill: an unusable directory fails naming it and the variable
+dataframe/test_collect_spill: nested columns past the budget are in the file
+dataframe/test_collect_spill: the items of a list keep their file after the list is gone
 dataframe/test_eager_budget: a direct call before any runtime reads the memory settings
 dataframe/test_eager_budget: a filtering join past the budget keeps its rows
 dataframe/test_eager_budget: a join past the budget keeps its rows and their order

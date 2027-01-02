@@ -559,6 +559,7 @@ This project uses ``clang-format`` (v19.1.7) for C++ code formatting:
 
    make format        # auto-fix
    make check-format  # check only (CI uses this)
+   make check-copies  # fails when your commits add copied C or C++ code
 
 Conventions beyond formatting (checked in review):
 
@@ -652,6 +653,7 @@ pre-push hook runs them on what the pushed commits change against
 
 - **C/C++**: ``clang-format``
 - **Python**: ``ruff format``, ``ruff check`` and ``ty check``
+- **Copied code** (pre-push only): ``scripts/check_copies.py``
 - **Web UI**: ``prettier``, ``eslint`` and the ``tsc`` type check
 
 The hooks change none of your files. When a file has the wrong format, the hook

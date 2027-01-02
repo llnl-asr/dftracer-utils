@@ -168,7 +168,9 @@ check_commit_style() {
     git rev-parse -q --verify "${2:-0}^{commit}" ||
     git hash-object -t tree /dev/null)"
   check_style "$base" "$1" \
-    "[pre-push] checking style of $(git log -1 --format='%h %s' "$1")"
+    "[pre-push] checking style of $(git log -1 --format='%h %s' "$1")" || return 1
+  ! git merge-base "$base" "$1" >/dev/null 2>&1 ||
+    "$REPO_ROOT/scripts/check_copies.py" "$base" "$1"
 }
 
 # Run the style checks of CI on what changed from $1 to $2, a commit or a tree.

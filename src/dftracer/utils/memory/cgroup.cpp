@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/memory/cgroup.h>
+#include <dftracer/utils/memory/text_file.h>
 
 #include <algorithm>
-#include <cstdio>
 #include <cstdlib>
 
 namespace dftracer::utils::memory {
@@ -45,29 +45,16 @@ CgroupPaths parse_cgroup_paths(std::string_view listing,
 
 CgroupPaths read_self_cgroup_paths(std::string_view proc_file,
                                    std::string_view v1_controller) {
-    const std::string path(proc_file);
-    FILE *f = std::fopen(path.c_str(), "r");
-    if (!f) return {};
+    detail::TextFile file(proc_file);
     std::string listing;
     char buf[1024];
-    std::size_t n;
-    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) listing.append(buf, n);
-    std::fclose(f);
+    while (const std::size_t n = file.read(buf)) listing.append(buf, n);
     return parse_cgroup_paths(listing, v1_controller);
 }
 
-// The memory library links nothing of ours, so no dstd::fmt here.
 std::string read_cgroup_file(std::string_view dir, std::string_view leaf) {
-    std::string path;
-    path.reserve(dir.size() + leaf.size());
-    path.append(dir);
-    path.append(leaf);
-    FILE *f = std::fopen(path.c_str(), "r");
-    if (!f) return {};
-    char buf[256];
-    const std::size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
-    std::fclose(f);
-    std::string text(buf, n);
+    char buf[255];
+    std::string text(buf, detail::TextFile(dir, leaf).read(buf));
     while (!text.empty() && (text.back() == '\n' || text.back() == '\r' ||
                              text.back() == ' ' || text.back() == '\t'))
         text.pop_back();
@@ -88,22 +75,19 @@ std::optional<std::size_t> read_size_at(std::string_view dir,
 
 // The file cache in `dir`, which the kernel drops before it refuses memory.
 std::size_t file_cache_at(std::string_view dir, bool v2) {
-    std::string path(dir);
-    path.append("/memory.stat");
-    FILE *f = std::fopen(path.c_str(), "r");
-    if (!f) return 0;
+    detail::TextFile file(dir, "/memory.stat");
     const std::string_view active = v2 ? "active_file " : "total_active_file ";
     const std::string_view inactive =
         v2 ? "inactive_file " : "total_inactive_file ";
     std::size_t total = 0;
     char line[256];
-    while (std::fgets(line, sizeof(line), f)) {
+    std::string_view text;
+    while (file.next_line(line, text)) {
         for (const std::string_view key : {active, inactive})
-            if (std::string_view(line).starts_with(key))
+            if (text.starts_with(key))
                 total += static_cast<std::size_t>(
                     std::strtoull(line + key.size(), nullptr, 10));
     }
-    std::fclose(f);
     return total;
 }
 

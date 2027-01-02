@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/memory/cgroup.h>
 #include <dftracer/utils/memory/pressure.h>
+#include <dftracer/utils/memory/text_file.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -10,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <optional>
+#include <span>
 #include <string_view>
 
 #ifdef __APPLE__
@@ -32,20 +34,16 @@ std::optional<std::size_t> read_limit_room() {
 }
 
 std::optional<std::size_t> read_free_memory_now() noexcept {
-    FILE* f = std::fopen("/proc/meminfo", "r");
-    if (!f) return std::nullopt;
+    constexpr std::string_view KEY = "MemAvailable:";
+    TextFile file("/proc/meminfo");
     char line[256];
-    while (std::fgets(line, sizeof(line), f)) {
-        if (std::strncmp(line, "MemAvailable:", 13) == 0) {
-            char* p = line + 13;
-            while (*p == ' ') ++p;
-            char* end = nullptr;
-            unsigned long long val = std::strtoull(p, &end, 10);
-            std::fclose(f);
-            return static_cast<std::size_t>(val) * 1024;
-        }
+    std::string_view text;
+    while (file.next_line(line, text)) {
+        if (text.starts_with(KEY))
+            return static_cast<std::size_t>(
+                       std::strtoull(line + KEY.size(), nullptr, 10)) *
+                   1024;
     }
-    std::fclose(f);
     return std::nullopt;
 }
 
@@ -67,24 +65,13 @@ struct Cgroup {
     char dir[PATH_BYTES];
 };
 
-FILE* open_in(std::string_view dir, std::string_view file) noexcept {
-    char path[PATH_BYTES + 64];
-    std::snprintf(path, sizeof(path), "%.*s/%.*s", static_cast<int>(dir.size()),
-                  dir.data(), static_cast<int>(file.size()), file.data());
-    return std::fopen(path, "r");
-}
-
 bool out_of_files() noexcept { return errno == EMFILE || errno == ENFILE; }
 
 bool readable(Cgroup& cg, std::string_view dir,
               std::string_view file) noexcept {
-    FILE* f = open_in(dir, file);
-    if (f == nullptr) {
-        cg.out_of_files |= out_of_files();
-        return false;
-    }
-    std::fclose(f);
-    return true;
+    if (TextFile(dir, file).is_open()) return true;
+    cg.out_of_files |= out_of_files();
+    return false;
 }
 
 // "/" in a container that mounts only its own cgroup.
@@ -92,13 +79,14 @@ void read_cgroup_paths(Cgroup& cg, char* v2, char* v1,
                        std::size_t capacity) noexcept {
     v2[0] = '\0';
     v1[0] = '\0';
-    FILE* f = std::fopen("/proc/self/cgroup", "r");
-    if (f == nullptr) {
+    TextFile file("/proc/self/cgroup");
+    if (!file.is_open()) {
         cg.out_of_files = out_of_files();
         return;
     }
     char line[PATH_BYTES];
-    while (std::fgets(line, sizeof(line), f) != nullptr) {
+    std::string_view text;
+    while (file.next_line(line, text)) {
         std::size_t n = std::strlen(line);
         while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r')) {
             line[--n] = '\0';
@@ -121,7 +109,6 @@ void read_cgroup_paths(Cgroup& cg, char* v2, char* v1,
             }
         }
     }
-    std::fclose(f);
 }
 
 void join(Cgroup& cg, std::string_view base, std::string_view path,
@@ -144,16 +131,16 @@ Cgroup find_cgroup() noexcept {
     char v1[PATH_BYTES / 2];
     read_cgroup_paths(cg, v2, v1, sizeof(v2));
     if (v2[0] != '\0') {
-        join(cg, CGROUP_ROOT, v2, "memory.stat");
-        if (readable(cg, cg.dir, "memory.stat")) {
+        join(cg, CGROUP_ROOT, v2, "/memory.stat");
+        if (readable(cg, cg.dir, "/memory.stat")) {
             cg.version = Version::V2;
             return cg;
         }
     }
     char v1_base[PATH_BYTES / 2];
     std::snprintf(v1_base, sizeof(v1_base), "%s/memory", CGROUP_ROOT);
-    join(cg, v1_base, v1[0] != '\0' ? v1 : "/", "memory.stat");
-    if (readable(cg, cg.dir, "memory.stat")) cg.version = Version::V1;
+    join(cg, v1_base, v1[0] != '\0' ? v1 : "/", "/memory.stat");
+    if (readable(cg, cg.dir, "/memory.stat")) cg.version = Version::V1;
     return cg;
 }
 
@@ -170,46 +157,39 @@ std::uint64_t value_of(std::string_view line, std::string_view key) noexcept {
 }
 
 std::size_t memory_from_stat(const Cgroup& cg) noexcept {
-    char path[PATH_BYTES + 64];
-    std::snprintf(path, sizeof(path), "%s/memory.stat", cg.dir);
-    FILE* f = std::fopen(path, "r");
-    if (f == nullptr) return 0;
+    TextFile file(cg.dir, "/memory.stat");
     const char* anon = cg.version == Version::V2 ? "anon" : "rss";
     std::uint64_t total = 0;
     char line[256];
-    while (std::fgets(line, sizeof(line), f) != nullptr) {
-        if (key_is(line, anon)) {
-            total += value_of(line, anon);
-        } else if (key_is(line, "shmem")) {
-            total += value_of(line, "shmem");
+    std::string_view text;
+    while (file.next_line(line, text)) {
+        if (key_is(text, anon)) {
+            total += value_of(text, anon);
+        } else if (key_is(text, "shmem")) {
+            total += value_of(text, "shmem");
         }
     }
-    std::fclose(f);
     return static_cast<std::size_t>(total);
 }
 
 std::size_t memory_from_status() noexcept {
-    FILE* f = std::fopen("/proc/self/status", "r");
-    if (f == nullptr) return 0;
+    TextFile file("/proc/self/status");
     std::uint64_t kib = 0;
     char line[256];
-    while (std::fgets(line, sizeof(line), f) != nullptr) {
-        if (std::strncmp(line, "RssAnon:", 8) == 0 ||
-            std::strncmp(line, "RssShmem:", 9) == 0) {
+    std::string_view text;
+    while (file.next_line(line, text)) {
+        if (text.starts_with("RssAnon:") || text.starts_with("RssShmem:")) {
             kib += std::strtoull(std::strchr(line, ':') + 1, nullptr, 10);
         }
     }
-    std::fclose(f);
     return static_cast<std::size_t>(kib * 1024);
 }
 
 std::uint64_t read_number(std::string_view dir,
                           std::string_view file) noexcept {
-    FILE* f = open_in(dir, file);
-    if (f == nullptr) return 0;
     char text[64] = {};
-    std::size_t n = std::fread(text, 1, sizeof(text) - 1, f);
-    std::fclose(f);
+    const std::size_t n =
+        TextFile(dir, file).read(std::span(text).first(sizeof(text) - 1));
     if (n == 0 || std::strncmp(text, "max", 3) == 0) return 0;
     return std::strtoull(text, nullptr, 10);
 }
@@ -229,7 +209,7 @@ std::size_t read_process_limit() noexcept {
     Cgroup cg = find_cgroup();
     if (cg.version == Version::None) return 0;
     const char* file =
-        cg.version == Version::V2 ? "memory.max" : "memory.limit_in_bytes";
+        cg.version == Version::V2 ? "/memory.max" : "/memory.limit_in_bytes";
     std::size_t base_size = std::strlen(cg.base);
     while (true) {
         std::uint64_t limit = read_number(cg.dir, file);

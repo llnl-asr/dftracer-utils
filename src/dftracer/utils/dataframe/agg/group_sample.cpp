@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg/group_sample.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/kernels/filter.h>
@@ -81,6 +82,9 @@ dstd::Result<GroupSample> sample_groups(dstd::Span<const Series* const> keys,
     for (const Series* c : keys) {
         if (!in_place) {
             DFTRACER_UTILS_TRY(Series cells, try_take_flat(*c->handle(), at));
+            if (!cells.valid())
+                return common::make_error(common::ErrorCode::InvalidArgument,
+                                          "a row of a key has no value");
             c = &gathered.emplace_back(std::move(cells));
         }
         views.emplace_back(*c).null_safe = true;
@@ -103,6 +107,7 @@ std::size_t estimate_groups(const GroupSample& sample, std::int64_t rows) {
 
 std::size_t estimate_hidden_groups(const GroupSample& sample, std::int64_t rows,
                                    bool is_most) {
+    if (sample.rows == 0) return 0;
     const auto seen = static_cast<double>(sample.seen);
     const auto once = static_cast<double>(sample.once);
     const auto twice = static_cast<double>(sample.twice);

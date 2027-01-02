@@ -86,6 +86,8 @@ class Holder final : public memory::detail::Reclaimer {
     /// Adds `bytes` of work when the budgets of the operation and of the query
     /// have them free, and the process twice as much. It asks no other holder.
     bool add_spare(std::uint64_t bytes) noexcept;
+    /// Gives back `bytes` of add_spare() before the step ends.
+    void drop_spare(std::uint64_t bytes) noexcept;
 
     /// After Answer::Wait, waits until the hard limit has room for `bytes`, or
     /// for its end. Granted: the next ask() for it says Yes when no hold() came

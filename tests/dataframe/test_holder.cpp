@@ -536,6 +536,23 @@ TEST_CASE("spare room is within each budget and asks no other holder") {
     CHECK(slot.take_request() == 0);
 }
 
+TEST_CASE("spare room goes back before the step ends") {
+    Query query(1024 * MIB, 0);
+    Holder h("op", 16 * MIB, on_disk);
+    h.settle();
+    h.hold({10 * MIB, 0, 0});
+    REQUIRE(h.ask(MIB, MIB).answer == Answer::Yes);
+    for (int i = 0; i < 4; ++i) {
+        REQUIRE(h.add_spare(4 * MIB));
+        CHECK(h.bytes() == 15 * MIB);
+        h.drop_spare(4 * MIB);
+        CHECK(h.bytes() == 11 * MIB);
+    }
+    // The work of the step stays promised.
+    CHECK(h.ask(4 * MIB, 4 * MIB).answer == Answer::Yes);
+    CHECK(h.bytes() == 15 * MIB);
+}
+
 TEST_CASE("a neighbour that never answers does not let a holder grow on") {
     Query query(64 * MIB, 64 * MIB);
     Holder asleep("asleep", 64 * MIB, on_disk);

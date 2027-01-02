@@ -102,6 +102,7 @@ class StepLoop {
     bool add_spare(std::uint64_t bytes) noexcept {
         return holder_.add_spare(bytes);
     }
+    void drop_spare(std::uint64_t bytes) noexcept { holder_.drop_spare(bytes); }
 
     /// Call it after each step: tells the holder what the offer holds now.
     void hold() noexcept;

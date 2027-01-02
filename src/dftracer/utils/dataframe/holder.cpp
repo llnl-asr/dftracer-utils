@@ -292,6 +292,13 @@ bool Holder::add_spare(std::uint64_t bytes) noexcept {
     return true;
 }
 
+void Holder::drop_spare(std::uint64_t bytes) noexcept {
+    bytes = std::min({bytes, room_.work, std::uint64_t{promise_.bytes()}});
+    room_.work -= bytes;
+    memory::Reservation rest;
+    PoolAccess::take_from(rest, promise_, bytes);
+}
+
 coro::CoroTask<WaitEnd> Holder::wait(std::uint64_t bytes, std::uint64_t least,
                                      WaitTimes times) {
     if (!query_) co_return WaitEnd::Refused;

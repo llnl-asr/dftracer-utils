@@ -434,7 +434,7 @@ dstd::Result<Series> flat_or_ref(const Series& in, bool key) {
     // A frame filter's view of VIEW text first becomes that VIEW's rows.
     DFTRACER_UTILS_TRY(Series c, try_view_rows(in));
     if (c.encoding() == Encoding::Flat || (key && by_ref(c))) return c;
-    return try_materialize(*c.handle());
+    return flat_copy(c);
 }
 
 namespace {

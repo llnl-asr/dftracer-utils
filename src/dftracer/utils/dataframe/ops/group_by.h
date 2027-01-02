@@ -6,6 +6,7 @@
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg/computed.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
+#include <dftracer/utils/dataframe/agg/group_sample.h>
 #include <dftracer/utils/dataframe/internal/holder.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/internal/step_loop.h>
@@ -571,7 +572,14 @@ class GroupByOp final {
     // How many of its first morsels fit with the groups that samples of their
     // rows show.
     std::size_t sampled_count(dstd::Span<const Morsel> batch,
-                              std::uint64_t room) const;
+                              std::uint64_t room, std::uint64_t bytes) const;
+    // Samples the morsels `which` of `batch` into `seen` with `picks` rows
+    // each. False when a sample has no room beside the grant of `bytes`, or
+    // when a key cannot be read.
+    bool sample_round(dstd::Span<const Morsel> batch,
+                      dstd::Span<const std::size_t> which, std::size_t picks,
+                      std::uint64_t bytes,
+                      dstd::Span<dstd::Optional<GroupSample>> seen) const;
     // The first morsels in hand whose partials fit `bytes`, and what they
     // bring.
     dstd::Pair<std::size_t, Added> side_by_side(std::uint64_t bytes) const;
@@ -838,6 +846,9 @@ struct GroupByProbe {
     /// Set by a test: the next asks for the room of a merge that send states to
     /// disk.
     std::atomic<int> refused_merges{0};
+    /// Set by a test: the next asks for the room of a sample of keys that get
+    /// none.
+    std::atomic<int> refused_samples{0};
     /// Set by a test: the room that an output gets past its least, 0 for no
     /// limit.
     Count output_room{0};

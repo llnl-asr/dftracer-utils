@@ -105,6 +105,7 @@ struct Forced {
         ops::group_by_probe().piece_limit = 0;
         ops::group_by_probe().refused_outputs = 0;
         ops::group_by_probe().refused_merges = 0;
+        ops::group_by_probe().refused_samples = 0;
         ops::group_by_probe().output_room = 0;
     }
     Forced(const Forced&) = delete;

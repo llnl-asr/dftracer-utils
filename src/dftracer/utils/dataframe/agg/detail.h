@@ -787,6 +787,10 @@ bool in_place_keep(const Series& c);
 /// layout, any other type FLAT, whole or in chunks.
 bool read_in_place(const dftu_series& c);
 
+/// The rows of `c` as a FLAT column. An InvalidArgument error when it has none,
+/// such as with a dictionary code out of range.
+dstd::Result<Series> flat_copy(const Series& c);
+
 /// The rows of `in` as a FLAT column, shared when it is one. A `key` held by
 /// reference stays as it is.
 dstd::Result<Series> flat_or_ref(const Series& in, bool key);

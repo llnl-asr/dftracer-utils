@@ -949,7 +949,7 @@ dstd::Result<std::size_t> GraceJoin::part_count(const DataFrame& some,
     const auto have = static_cast<std::uint64_t>(some.num_rows());
     const std::uint64_t bound = this->bound();
     const std::uint64_t bytes = spill::columns_bytes(some.columns);
-    if (have == 0) return least;
+    if (have == 0 || rows == 0) return least;
     const std::uint64_t all =
         dstd::bits::mul_sat(dstd::bits::div_ceil(bytes, have), rows);
     const std::size_t few = std::max(

@@ -2366,6 +2366,27 @@ TEST_SUITE("join spill") {
             CHECK(rows_of(join(lf, rf, how, 256)) == reference(l, r, how));
     }
 
+    TEST_CASE("a spilled join in order takes a right side of one row") {
+        const DataFrame left = test_types::frame(
+            {"k", "l"}, numbered_rows(64, 0), numbered_rows(64, 1));
+        const DataFrame right = test_types::frame({"k"}, numbered_rows(1, 5));
+        const auto ends = [&](JoinHow how, std::uint64_t budget) {
+            return rows_of(collected(
+                left.share()
+                    .lazy()
+                    .memory_budget(budget)
+                    .join(right.share().lazy(), {"k"}, how)
+                    .with_column(
+                        "p", dftracer::utils::dataframe::lit(std::int64_t{1}))
+                    .group_by("p", {GroupAgg{Agg::First, "l", "first"},
+                                    GroupAgg{Agg::Last, "l", "last"}})));
+        };
+        for (const JoinHow how : {JoinHow::Left, JoinHow::Right}) {
+            CAPTURE(static_cast<int>(how));
+            CHECK(ends(how, 1) == ends(how, memory::NO_SPILL_BUDGET));
+        }
+    }
+
     TEST_CASE("a right side of no rows keeps its columns under a budget") {
         Rng rng{3};
         const Table l = random_table(rng, 50, 5, 0, 1);

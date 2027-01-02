@@ -1078,10 +1078,11 @@ class _SeriesILoc:
         self._s = s
 
     def __getitem__(self, key: object) -> object:
-        from ._loc import rows_by_position
+        from ._loc import position_key, rows_by_position
         from ._series import Series
 
         s = self._s
+        key = position_key(key)
         if isinstance(key, bool):
             raise TypeError("iloc: a bool is not a position")
         if isinstance(key, int):

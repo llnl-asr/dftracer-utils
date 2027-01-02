@@ -101,7 +101,7 @@ from ._value_counts import series_value_counts
 _STR_END = (1 << 63) - 1
 
 if TYPE_CHECKING:
-    from typing import Any
+    from typing import Any, Iterable, Iterator
 
     import numpy as np
     import numpy.typing as npt
@@ -127,6 +127,17 @@ if TYPE_CHECKING:
     Cell: TypeAlias = Union[
         Scalar, np.generic, npt.NDArray[np.generic], Sequence["Cell"], Mapping[str, "Cell"], None
     ]
+
+    class _ArrayLike(Protocol):
+        """A NumPy array or a pandas or polars column, known by its members: a type
+        checker reads the class of a missing library as ``Any``, which lets every
+        value pass."""
+
+        @property
+        def dtype(self) -> object: ...
+        def __len__(self) -> int: ...
+        def __iter__(self) -> Iterator[Any]: ...
+
     # One value for each row.
     ArrayData: TypeAlias = Union[
         "Series",
@@ -845,18 +856,25 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
     @overload
     def __getitem__(self, key: builtins.slice) -> Self: ...
     @overload
-    def __getitem__(self, key: Series[bool]) -> Self: ...
+    def __getitem__(self, key: Series[bool] | _ArrayLike | _ArrowArray) -> Self: ...
     @overload
     def __getitem__(self, key: builtins.list[object] | tuple[object, ...]) -> Self: ...
     def __getitem__(
-        self, key: int | builtins.slice | Series[bool] | builtins.list[object] | tuple[object, ...]
+        self,
+        key: int
+        | builtins.slice
+        | Series[bool]
+        | _ArrayLike
+        | _ArrowArray
+        | builtins.list[object]
+        | tuple[object, ...],
     ) -> Self | T_co | None:
         """``s[label]`` is ``loc``: on a Series with row labels the label's value
         (or the rows of a repeated label), on one without them the element at
         that position. ``s[a:b]`` with integers (or none) is positional, any
         other bounds are labels; ``s[[l1, l2]]`` takes labels as ``loc`` does and
-        ``s[mask]`` keeps the rows where the Bool Series ``mask`` is true (a null
-        is false). As pandas 3, an integer is never a position on a Series with
+        ``s[mask]`` keeps the rows where the Bool Series or array ``mask`` is true (a
+        null is false). As pandas 3, an integer is never a position on a Series with
         labels (pandas 2 fell back to the position when the labels are not
         integers)."""
         if type(key) is int:
@@ -1595,12 +1613,16 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
         ``is_not_nan``)."""
         return self.is_nan().logical_not()
 
-    def is_in(self, values: Series | Sequence[object]) -> Series[bool]:
+    def is_in(self, values: Series | Sequence[object] | _ArrayLike | _ArrowArray) -> Series[bool]:
         """Bool mask: the value is one of ``values`` (a Series or a list; an
         empty list matches nothing). In a list that mixes text with other
         values, only those of this column's family can match, as in pandas."""
+        column = _key_column(values)
+        # An empty column may have any type.
+        if column is not None and len(column):
+            values = column
         if not isinstance(values, Series):
-            items = _same_family(list(values), self.dtype)
+            items = _same_family(list(cast("Iterable[object]", values)), self.dtype)
             if not items:
                 # Present and null at once: false on every row.
                 return self.is_null().logical(0, self.is_not_null())
@@ -3077,6 +3099,20 @@ def _column_of(value: object, copy: bool) -> Series | None:
     if hasattr(value, "__arrow_c_array__") or hasattr(value, "__arrow_c_stream__"):
         return Series.from_arrow(cast("pa.Array", value))
     return None
+
+
+def _key_column(key: object, copy: bool = False) -> Series | None:
+    """An array of row labels, positions, bools or members as a column (see
+    :func:`_column_of`); None for a list, for a table or an array of more
+    dimensions and for one of mixed values, which are all read value by value."""
+    if isinstance(key, (str, list, tuple, range)) or (_is_numpy(key) and key.ndim != 1):
+        return None
+    try:
+        column = _column_of(key, copy)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    # A table comes in as one struct column.
+    return None if column is None or column.dtype == DType.STRUCT else column
 
 
 def _python_scalars(values: list[object]) -> list[object]:

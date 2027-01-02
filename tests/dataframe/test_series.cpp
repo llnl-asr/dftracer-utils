@@ -4055,6 +4055,25 @@ TEST_SUITE("vec") {
         CHECK_FALSE(bit(t, 1));
     }
 
+    TEST_CASE("is_in on times is exact above 2^53") {
+        const std::int64_t at = std::int64_t{1'700'000'000'000'000'000};
+        const std::int64_t v[4] = {at, at + 1, -at, -at - 1};
+        const std::int64_t needles[2] = {at + 1, -at};
+        for (TypeId type : {TypeId::Timestamp, TypeId::Duration, TypeId::Time64,
+                            TypeId::Date64, TypeId::Int64}) {
+            CAPTURE(static_cast<int>(type));
+            const Series column = Series::flat(type, v, 4);
+            const Series m = column.is_in(Series::flat(type, needles, 2));
+            CHECK_FALSE(bit(m, 0));
+            CHECK(bit(m, 1));
+            CHECK(bit(m, 2));
+            CHECK_FALSE(bit(m, 3));
+            const Series ints = column.is_in(Series::flat_i64(needles, 2));
+            CHECK_FALSE(bit(ints, 0));
+            CHECK(bit(ints, 1));
+        }
+    }
+
     TEST_CASE("is_in across integers and floats matches only exact values") {
         // 2^53 + 1 rounds to the double 2^53, which must not match it.
         const std::uint64_t two53 = std::uint64_t{1} << 53;

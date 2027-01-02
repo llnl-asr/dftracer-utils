@@ -445,6 +445,13 @@ PyObject* Series_take(PyObject* self, PyObject* seq) {
 
 PyObject* Series_filter(PyObject* self, PyObject* other) {
     return with_two_held(self, other, [](HeldSeries& a, HeldSeries& mask) {
+        if (mask.length() != a.length()) {
+            PyErr_Format(PyExc_ValueError,
+                         "Boolean index has wrong length: %lld instead of %lld",
+                         static_cast<long long>(mask.length()),
+                         static_cast<long long>(a.length()));
+            return static_cast<PyObject*>(nullptr);
+        }
         return make_series(
             kernel({a, mask}, [&] { return dataframe::try_filter(a, mask); }));
     });

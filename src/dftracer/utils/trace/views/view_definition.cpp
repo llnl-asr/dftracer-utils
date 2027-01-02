@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/duql/parser.h>
 #include <dftracer/utils/json/json_escape.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/views/view_definition.h>
@@ -28,6 +29,13 @@ ViewDefinition& ViewDefinition::with_query(dstd::StringView query_str) {
         auto result = Query::from_string(query_str);
         if (result) query = std::move(*result);
     }
+    return *this;
+}
+
+ViewDefinition& ViewDefinition::with_query(dstd::StringView query_str,
+                                           const duql::Params& params) {
+    auto root = duql::parse(query_str, params);
+    if (root) query = duql::detail::QueryAccess::from_node(std::move(*root));
     return *this;
 }
 

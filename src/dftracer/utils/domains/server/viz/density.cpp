@@ -89,18 +89,18 @@ coro::CoroTask<dstd::Result<void>> apply_file_agg_windows(
         auto ends = co_await collect_records(
             v, std::max<std::size_t>(1, index.max_concurrent()));
         if (!ends) co_return ends.error();
-        dstd::Map<std::int64_t, double> found;
-        dstd::Map<std::int64_t, bool> clash;
+        dstd::Map<EventWhole, double> found;
+        dstd::Map<EventWhole, bool> clash;
         simdjson::dom::parser parser;
         for (const auto& ev : *ends) {
             auto root = parser.parse(simdjson::padded_string(ev));
             if (root.error()) continue;
             auto ti = root.value_unsafe()["args"]["cfg"]["trace_interval_ms"];
-            auto pp = root.value_unsafe()["pid"];
-            if (ti.error() || pp.error()) continue;
+            const auto read_pid = event_id(root.value_unsafe(), "pid");
+            if (ti.error() || !read_pid) continue;
             const double us = json_number(ti.value_unsafe()) * 1000.0;
             if (!(us > 0) || !std::isfinite(us)) continue;
-            const auto pid = saturate_i64(json_number(pp.value_unsafe()));
+            const auto pid = *read_pid;
             const auto [it, fresh] = found.try_emplace(pid, us);
             if (!fresh && !(it->second == us))
                 clash.insert_or_assign(pid, true);
@@ -135,8 +135,7 @@ coro::CoroTask<dstd::Result<void>> apply_file_agg_windows(
         const double native =
             us_to_native_value(index, json_number(us.value_unsafe()));
         if (native > 0 && std::isfinite(native))
-            windows.by_pid.insert_or_assign(
-                saturate_i64(json_number(pid.value_unsafe())), native);
+            windows.by_pid.insert_or_assign(arg_id(pid.value_unsafe()), native);
     }
     co_return dstd::Result<void>{};
 }
@@ -146,8 +145,8 @@ coro::CoroTask<dstd::Result<void>> apply_file_agg_windows(
 // aggregate's storage.
 struct DensityBlock {
     dstd::StringView name;
-    std::int64_t pid;
-    std::int64_t tid;
+    EventWhole pid;
+    EventWhole tid;
     double ts;
     double dur;
     std::uint32_t count;
@@ -283,10 +282,9 @@ coro::CoroTask<dstd::Result<void>> append_app_spans(
     if (!ensured) co_return ensured.error();
     const VizSummary* s = *ensured;
     if (!s) co_return dstd::Result<void>{};
-    const auto [has_pid, has_tid, want_pid, want_tid] = pid_tid_filter(params);
+    const PidTidFilter wanted(params);
     for (const auto& sp : s->app_spans) {
-        if (has_pid && sp.pid != want_pid) continue;
-        if (has_tid && sp.tid != want_tid) continue;
+        if (!wanted.takes(sp.pid, sp.tid)) continue;
         if (static_cast<double>(sp.end) > begin &&
             static_cast<double>(sp.begin) < end)
             out.push_back(sp.json);
@@ -310,7 +308,7 @@ static dstd::String serve_density_from_summary(
     const std::uint64_t native_global_min =
         dftracer::utils::trace::scale_between(TraceIndex::TimeMetric::Us,
                                               metric, display_global_min);
-    const auto [has_pid, has_tid, want_pid, want_tid] = pid_tid_filter(params);
+    const PidTidFilter wanted(params);
 
     std::int64_t b0 = s.bucket_of(begin_abs, level.bucket_us, level.nbuckets);
     std::int64_t b1 = s.bucket_of(end_abs, level.bucket_us, level.nbuckets);
@@ -318,7 +316,7 @@ static dstd::String serve_density_from_summary(
     if (b1 < 0) b1 = static_cast<std::int64_t>(level.nbuckets) - 1;
 
     DensityMap dens;
-    auto add_cell = [&](std::int64_t pid, std::int64_t tid, std::int64_t col,
+    auto add_cell = [&](EventWhole pid, EventWhole tid, std::int64_t col,
                         std::uint32_t count, double total,
                         const VizSummary::Cell& cell) {
         if (count == 0 && total <= 0) return;
@@ -335,8 +333,7 @@ static dstd::String serve_density_from_summary(
                            begin_abs < static_cast<double>(s.t_end);
     for (const auto& lane : level.lanes) {
         if (!in_levels) break;
-        if (has_pid && lane.pid != want_pid) continue;
-        if (has_tid && lane.tid != want_tid) continue;
+        if (!wanted.takes(lane.pid, lane.tid)) continue;
         auto lo = std::lower_bound(lane.buckets.begin(), lane.buckets.end(),
                                    static_cast<std::uint32_t>(b0));
         for (auto it = lo;
@@ -376,7 +373,7 @@ static dstd::String serve_density_from_summary(
     dstd::Vector<const VizSummary::AppSpan*> wide;
     auto fold_span = [&](const VizSummary::AppSpan& sp) {
         auto dur = static_cast<double>(sp.end - sp.begin);
-        std::int64_t col = static_cast<std::int64_t>(
+        const std::int64_t col = saturate_i64(
             (static_cast<double>(sp.begin) - begin_abs) / threshold);
         auto& a = dens[DensityKey{sp.pid, sp.tid, col, {}}];
         a.count += 1;
@@ -387,8 +384,7 @@ static dstd::String serve_density_from_summary(
         }
     };
     for (const auto& sp : s.long_events) {
-        if (has_pid && sp.pid != want_pid) continue;
-        if (has_tid && sp.tid != want_tid) continue;
+        if (!wanted.takes(sp.pid, sp.tid)) continue;
         if (!long_event_in(sp, begin_abs, end_abs, 0)) continue;
         if (long_event_in(sp, begin_abs, end_abs, threshold))
             wide.push_back(&sp);
@@ -398,14 +394,13 @@ static dstd::String serve_density_from_summary(
     keep_widest(wide, fold_span);
 
     dstd::Vector<dstd::String> spans;
-    dstd::HashSet<std::int64_t> span_lanes;
+    dstd::HashSet<PidTid, PidTidHash> span_lanes;
     for (const auto& sp : s.app_spans) {
-        if (has_pid && sp.pid != want_pid) continue;
-        if (has_tid && sp.tid != want_tid) continue;
+        if (!wanted.takes(sp.pid, sp.tid)) continue;
         if (static_cast<double>(sp.end) <= begin_abs ||
             static_cast<double>(sp.begin) >= end_abs)
             continue;
-        span_lanes.insert((sp.pid << 20) ^ sp.tid);
+        span_lanes.insert({sp.pid, sp.tid});
         spans.push_back(
             ts_normalized && display_global_min > 0
                 ? normalize_event_ts(sp.json, native_global_min, metric)
@@ -416,7 +411,7 @@ static dstd::String serve_density_from_summary(
     const std::size_t napp_spans = spans.size();
     spans.reserve(spans.size() + wide.size());
     for (const auto* sp : wide) {
-        span_lanes.insert((sp->pid << 20) ^ sp->tid);
+        span_lanes.insert({sp->pid, sp->tid});
         spans.push_back(
             ts_normalized && display_global_min > 0
                 ? normalize_event_ts(sp->json, native_global_min, metric)
@@ -426,7 +421,7 @@ static dstd::String serve_density_from_summary(
     // containment nesting the live path computes.
     if (!span_lanes.empty())
         for (auto& [k, a] : dens)
-            if (span_lanes.count((k.pid << 20) ^ k.tid)) a.depth = 1;
+            if (span_lanes.contains(PidTid{k.pid, k.tid})) a.depth = 1;
 
     // Re-bucket the summary's ph=2 series onto this window's density columns
     // and fold them into the same density map, so the unfiltered/summary path
@@ -436,13 +431,15 @@ static dstd::String serve_density_from_summary(
         const std::size_t ncols =
             static_cast<std::size_t>((end_abs - begin_abs) / threshold) + 1;
         for (const auto& cd : s.counter_series) {
+            if (!wanted.takes(cd.pid, cd.tid)) continue;
             dstd::String series = dstd::fmt<"{}.{}">(cd.name, cd.key);
             for (std::size_t i = 0; i < cd.buckets.size(); ++i) {
                 double ts_mid = static_cast<double>(s.t_begin) +
                                 (static_cast<double>(cd.buckets[i]) + 0.5) *
                                     s.fine_bucket_us;
-                long col = static_cast<long>((ts_mid - begin_abs) / threshold);
-                if (col < 0 || col >= static_cast<long>(ncols)) continue;
+                const auto col = saturate_i64((ts_mid - begin_abs) / threshold);
+                if (col < 0 || col >= static_cast<std::int64_t>(ncols))
+                    continue;
                 add_counter_bucket(dens, cd.pid, cd.tid, col, series, cd.sum[i],
                                    cd.cnt[i]);
             }
@@ -760,37 +757,39 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
         if (!dropped.empty()) acc.folded_big = true;
         fold_dropped_events(dropped, threshold, begin, acc.dens, group_col);
     };
-    auto fold_event = [&group_col, &big_sample, &offer_big, threshold, begin](
-                          Acc& acc, json::Value& root, dstd::StringView raw) {
+    auto fold_event = [&fields, &group_col, &big_sample, &offer_big, threshold,
+                       begin](Acc& acc, json::Value& root, dstd::StringView raw,
+                              const EventScalars& s) {
         double dur = 0;
         const DensityFold folded =
-            fold_density(root, threshold, begin, acc.dens, &dur, group_col);
+            fold_density(root, s, threshold, begin, acc.dens, &dur, group_col);
         if (folded == DensityFold::Broken) return;
         if (folded == DensityFold::Individual) {
             if (!big_sample.admits(dur)) {
                 acc.folded_big = true;
-                fold_individual(root, dur, threshold, begin, acc.dens,
+                fold_individual(root, s, dur, threshold, begin, acc.dens,
                                 group_col);
             } else {
-                acc.pending.push_back(
-                    BigRec{dstd::String(raw), dur,
-                           dstd::hash::xxh3_64(raw.data(), raw.size())});
+                dstd::String kept = fields.kept_text(raw);
+                const auto hash = dstd::hash::xxh3_64(kept.data(), kept.size());
+                acc.pending.push_back(BigRec{std::move(kept), dur, hash});
                 if (acc.pending.size() >= AGG_FLUSH_SIZE) offer_big(acc);
             }
         }
         if (dur > acc.max_dur) acc.max_dur = dur;
     };
+    const auto plain_fold = [&fields, &fold_event, use = hash_use(group_col)](
+                                Acc& acc, json::Value& jv,
+                                dstd::StringView raw) {
+        fields.with_event(
+            jv, raw, use,
+            [&](json::Value& root, dstd::StringView ev, const EventScalars& s) {
+                fold_event(acc, root, ev, s);
+            });
+    };
     // Every record of a path schema is a data event.
     auto pass1_path = [&](views::ViewSession& p1run) {
-        auto ev_h = p1run.fold<Acc>(
-            [&fields, &fold_event](Acc& acc, json::Value&,
-                                   dstd::StringView raw) {
-                fields.with_event(raw,
-                                  [&](json::Value& root, dstd::StringView ev) {
-                                      fold_event(acc, root, ev);
-                                  });
-            },
-            merge_acc);
+        auto ev_h = p1run.fold<Acc>(plain_fold, merge_acc);
         return dstd::Function<void(const views::ExportStats&)>(
             [&, ev_h](const views::ExportStats& st) mutable {
                 ev_out = std::move(ev_h.get());
@@ -798,12 +797,18 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
             });
     };
     auto pass1 = [&](views::ViewSession& p1run) {
-        auto ev_h = p1run.fold<Acc>(*events_query, fold_event, merge_acc);
+        auto ev_h = p1run.fold<Acc>(*events_query, plain_fold, merge_acc);
         auto cs_h = p1run.fold<Acc>(
             *counters_query,
-            [begin, threshold, ncols](Acc& acc, json::Value& jv,
-                                      dstd::StringView) {
-                fold_counter_density(jv, begin, threshold, ncols, acc.dens);
+            [&fields, begin, threshold, ncols](Acc& acc, json::Value& jv,
+                                               dstd::StringView raw) {
+                fields.with_event(jv, raw, HashUse::None,
+                                  [&](json::Value& root, dstd::StringView,
+                                      const EventScalars& s) {
+                                      fold_counter_density(root, s, begin,
+                                                           threshold, ncols,
+                                                           acc.dens);
+                                  });
             },
             merge_acc);
         // ph=3 SELECTIVE-aggregation records: the individual events were
@@ -813,9 +818,15 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
         auto ag_h = p1run.fold<Acc>(
             *aggregates_query,
             // A ?file= view reads the whole file, so the window is kept here.
-            [&agg_sample, begin, end](Acc& acc, json::Value& jv,
-                                      dstd::StringView raw) {
-                collect_aggregated(jv, raw, agg_sample, acc.agg, begin, end);
+            [&fields, &agg_sample, begin, end](Acc& acc, json::Value& jv,
+                                               dstd::StringView raw) {
+                fields.with_event(jv, raw, HashUse::Read,
+                                  [&](json::Value& root, dstd::StringView ev,
+                                      const EventScalars& s) {
+                                      collect_aggregated(root, ev, s,
+                                                         agg_sample, acc.agg,
+                                                         begin, end);
+                                  });
             },
             merge_acc);
         return dstd::Function<void(const views::ExportStats&)>(
@@ -919,43 +930,45 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
                     // Only a window with an event in the view draws there;
                     // one starting at `begin` is the main pass's.
                     // agg_lo is clamped at 0, the window start is not.
-                    [widest_window, begin, end, &windows, &agg_sample](
+                    [&fields, widest_window, begin, end, &windows, &agg_sample](
                         Acc& acc, json::Value& jv, dstd::StringView raw) {
                         const double open = begin - widest_window;
-                        collect_aggregated(jv, raw, agg_sample, acc.agg,
-                                           std::nextafter(open, begin),
-                                           std::nextafter(begin, open),
-                                           &windows, begin, end);
-                    },
-                    merge_acc);
-            auto enclose = [begin, enc_lo, skip_from](Acc& acc,
-                                                      json::Value& event,
-                                                      dstd::StringView raw) {
-                double ts = 0, dur = 0;
-                if (!parse_ts_dur(event, ts, dur) || ts < enc_lo) return;
-                if (dur > acc.max_dur) acc.max_dur = dur;
-                if (ts < begin && ts + dur > begin && dur < skip_from) {
-                    acc.big.emplace_back(raw);
-                    acc.big_dur.push_back(dur);
-                }
-            };
-            if (want_enc && fields.by_path)
-                enc_h = s.fold<Acc>(
-                    [&fields, enclose](Acc& acc, json::Value&,
-                                       dstd::StringView raw) {
                         fields.with_event(
-                            raw, [&](json::Value& event, dstd::StringView ev) {
-                                enclose(acc, event, ev);
+                            jv, raw, HashUse::Read,
+                            [&](json::Value& root, dstd::StringView ev,
+                                const EventScalars& scalars) {
+                                collect_aggregated(root, ev, scalars,
+                                                   agg_sample, acc.agg,
+                                                   std::nextafter(open, begin),
+                                                   std::nextafter(begin, open),
+                                                   &windows, begin, end);
                             });
                     },
                     merge_acc);
+            auto enclose = [&fields, begin, enc_lo, skip_from](
+                               Acc& acc, dstd::StringView raw,
+                               const EventScalars& ev) {
+                const double ts = ev.ts, dur = ev.dur;
+                if (!ev.has_ts || !ev.has_dur || ts < enc_lo) return;
+                if (dur > acc.max_dur) acc.max_dur = dur;
+                if (ts < begin && ts + dur > begin && dur < skip_from) {
+                    acc.big.push_back(fields.kept_text(raw));
+                    acc.big_dur.push_back(dur);
+                }
+            };
+            const auto plain_enclose = [&fields, enclose](
+                                           Acc& acc, json::Value& jv,
+                                           dstd::StringView raw) {
+                fields.with_event(jv, raw, HashUse::None,
+                                  [&](json::Value&, dstd::StringView ev,
+                                      const EventScalars& scalars) {
+                                      enclose(acc, ev, scalars);
+                                  });
+            };
+            if (want_enc && fields.by_path)
+                enc_h = s.fold<Acc>(plain_enclose, merge_acc);
             else if (want_enc)
-                enc_h = s.fold<Acc>(
-                    *events_query,
-                    [enclose](Acc& acc, json::Value& jv, dstd::StringView raw) {
-                        enclose(acc, jv, raw);
-                    },
-                    merge_acc);
+                enc_h = s.fold<Acc>(*events_query, plain_enclose, merge_acc);
             return dstd::Function<void(const views::ExportStats&)>(
                 [&, agg_h, enc_h](const views::ExportStats& st) mutable {
                     if (agg_h) agg_back = std::move(agg_h->get());
@@ -982,11 +995,9 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
     // Enclosers wide enough to be listed in the summary, found without the
     // scan back toward the start of the trace that finding them live takes.
     if (enc_summary != nullptr) {
-        const auto [has_pid, has_tid, want_pid, want_tid] =
-            pid_tid_filter(params);
+        const PidTidFilter wanted(params);
         for (const auto& sp : enc_summary->long_events) {
-            if (has_pid && sp.pid != want_pid) continue;
-            if (has_tid && sp.tid != want_tid) continue;
+            if (!wanted.takes(sp.pid, sp.tid)) continue;
             // Shorter enclosers are caught by the live scan above; serving them
             // here too would double them (and the quota may have dropped some).
             if (!long_event_in(sp, begin, begin, enc_threshold_native))

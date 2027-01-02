@@ -22,7 +22,8 @@ namespace dftracer::utils::trace::index::extensions::kinds {
 
 /// Per chunk, [first event start, last event end] from the `te` (event end)
 /// zonemap; chunks without usable bounds are absent, and so is every chunk
-/// when the zonemap is not current.
+/// when the zonemap is not current. The last end is 2^64 - 1 where a start and
+/// a duration of the chunk can pass it.
 dstd::Result<
     dstd::HashMap<std::uint64_t, dstd::Pair<std::uint64_t, std::uint64_t>>>
 chunk_time_bounds(const trace::index::Snapshot& snapshot,

@@ -15,6 +15,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/variant.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/builtin_field.h>
 #include <dftracer/utils/duql/errc.h>
 #include <dftracer/utils/duql/lookup.h>
 #include <dftracer/utils/duql/numbers.h>
@@ -59,6 +60,7 @@ struct V {
     const duql::TConst* constant = nullptr;
     K elem = K::Other;  ///< The element kind of a LIST, ANY with no element.
     bool is_unsigned = false;  ///< An INT whose type has no negative value.
+    bool is_phase = false;     ///< See VectorColumn::phase.
 };
 
 bool numeric(K k) { return k == K::Int || k == K::Uint || k == K::Float; }
@@ -299,8 +301,19 @@ class Vectorizer {
             v.elem = element(*type);
         }
         v.is_unsigned = is_small_unsigned(type->id);
+        v.is_phase = col.phase && consumed == f.steps.size();
         if (v.k == K::Other) return null();
         return v;
+    }
+
+    // `v` as the phase number that its text spells when it meets the phase
+    // `other`.
+    static V as_phase(const V& v, const V& other) {
+        if (!other.is_phase || !v.constant) return v;
+        const auto* text = std::get_if<dstd::String>(&v.constant->value);
+        if (!text) return v;
+        return {dataframe::expr_lit(std::int64_t{duql::phase_code(*text)}),
+                K::Int};
     }
 
     static K element(const dataframe::DataType& t) {
@@ -461,6 +474,8 @@ class Vectorizer {
             default:
                 break;
         }
+        if (b.op == duql::TermOp::Eq || b.op == duql::TermOp::Ne)
+            return compare(*cmp_op(b.op), as_phase(l, r), as_phase(r, l));
         if (auto op = cmp_op(b.op)) return compare(*op, l, r);
         const auto is_operand = [](const V& v) {
             return v.k == K::Nul || number_like(v.k);
@@ -505,7 +520,7 @@ class Vectorizer {
         const V v = (*this)(*in.subject);
         dstd::Vector<V> items;
         for (const auto& item : in.list) {
-            V x = (*this)(*item);
+            const V x = as_phase((*this)(*item), v);
             if (x.k != K::Nul && comparable(v.k, x.k)) items.push_back(x);
         }
         if (items.empty()) return null();

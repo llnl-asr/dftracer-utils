@@ -96,8 +96,11 @@ bool parse_event(dstd::StringView line, DFTracerEvent& ev) {
     padded.resize(record.size() + simdjson::SIMDJSON_PADDING);
     auto doc = parser.parse(padded.data(), record.size(), false);
     if (doc.error()) doc = json::parse_refused(parser, record);
-    return !doc.error() &&
-           DFTracerEvent::parse(json::JsonValue(doc.value_unsafe()), ev);
+    if (doc.error() ||
+        !DFTracerEvent::parse(json::JsonValue(doc.value_unsafe()), ev))
+        return false;
+    settle_fields(ev, doc.get_object().value_unsafe(), record);
+    return true;
 }
 
 }  // namespace

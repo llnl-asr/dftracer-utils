@@ -236,6 +236,11 @@ describe("laneKey", () => {
     expect(new Set(sent).size).toBe(2);
   });
 
+  it("gives an event with no pid or tid the lane of its blocks", () => {
+    expect(laneKey({ pid: null, tid: undefined })).toBe(laneKey({ pid: -1, tid: -1 }));
+    expect(laneKey({ pid: null, tid: 2 })).not.toBe(laneKey({ pid: 0, tid: 2 }));
+  });
+
   it("gives no group and an empty one the lanes that blocks use", () => {
     expect(laneKey(thread)).toBe("1/2");
     expect(laneKey(thread, "")).toBe(laneKey(thread, NONE_GROUP));

@@ -25,9 +25,11 @@
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/string_arena.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/builtin_field.h>
 #include <dftracer/utils/fileio/lines/sources/async_streaming_gz_line_generator.h>
 #include <dftracer/utils/json/dom_form.h>
 #include <dftracer/utils/json/line.h>
@@ -52,6 +54,7 @@ namespace dftracer::utils::domains::workload::genesis {
 namespace {
 
 using Sketch = dataframe::DDSketch;
+using duql::BuiltinField;
 using fileio::lines::sources::async_streaming_gz_lines;
 
 enum class Kind { Delta, Gauge };
@@ -369,6 +372,8 @@ struct Fields {
             if (first(64)) name = str(v);
         } else if (k == "args") {
             if (first(128)) has_args = v.get(args) == simdjson::SUCCESS;
+        } else if (k == "hhash") {
+            if (first(256)) hhash = str(v);
         }
     }
     void arg(dstd::StringView k, simdjson::dom::element v) {
@@ -799,16 +804,35 @@ class GroupReader {
         Fields f;
         for (auto [k, v] : o) f.top(k, v);
         if (!f.ph) return {};
-        const trace::RecordPhase ph = trace::read_phase(*f.ph);
-        const dstd::StringView cat = f.cat;
-        const dstd::StringView name = f.name;
         const bool has_args = f.has_args;
         simdjson::dom::object args = f.args;
         if (has_args)
             for (auto [k, v] : args) f.arg(k, v);
-        const dstd::StringView hhash = f.hhash;
-        const std::int64_t pid = f.pid ? get_i64(*f.pid) : 0;
-        const std::int64_t ts = f.ts ? get_i64(*f.ts) : 0;
+        // A value of another type or place is the one a query reads, and a null
+        // is 0 or an empty text.
+        strings_.clear();
+        const auto read = [&](BuiltinField field) {
+            return duql::read_builtin(field, o, strings_, line);
+        };
+        trace::RecordPhase ph = trace::read_phase(*f.ph);
+        if (ph == trace::RecordPhase::Unknown)
+            ph = trace::phase_from_int(read(BuiltinField::Ph).number);
+        const auto text_of = [&](BuiltinField field, dstd::StringView held) {
+            return held.data() ? held : read(field).text;
+        };
+        const auto number =
+            [&](BuiltinField field,
+                const dstd::Optional<simdjson::dom::element>& held) {
+                std::uint64_t whole = 0;
+                if (!held || held->get(whole) != simdjson::SUCCESS)
+                    whole = read(field).number;
+                return static_cast<std::int64_t>(whole);
+            };
+        const dstd::StringView cat = text_of(BuiltinField::Cat, f.cat);
+        const dstd::StringView name = text_of(BuiltinField::Name, f.name);
+        const dstd::StringView hhash = text_of(BuiltinField::Hhash, f.hhash);
+        const std::int64_t pid = number(BuiltinField::Pid, f.pid);
+        const std::int64_t ts = number(BuiltinField::Ts, f.ts);
 
         switch (ph) {
             case trace::RecordPhase::Complete: {
@@ -818,11 +842,11 @@ class GroupReader {
                     if (name == "end") procs[p].end = ts;
                     return {};
                 }
-                const std::int64_t tid = f.tid ? get_i64(*f.tid) : 0;
+                const std::int64_t tid = number(BuiltinField::Tid, f.tid);
                 const std::int64_t host_tid =
                     f.arg_tid ? get_i64(*f.arg_tid) : -1;
                 const bool gpu = host_tid >= 0 || f.correlation_id;
-                const std::int64_t dur = f.dur ? get_i64(*f.dur) : 0;
+                const std::int64_t dur = number(BuiltinField::Dur, f.dur);
                 procs[p].active = true;
                 if (gpu) gpu_threads.emplace(p, tid);
                 if (cur_.capacity() == 0) cur_.reserve(CHUNK_CALLS);
@@ -909,6 +933,7 @@ class GroupReader {
     Charge charge_;
     dstd::Vector<Call> cur_;
     simdjson::dom::parser parser_;
+    dstd::StringArena strings_;
     dstd::StringViewMap<std::uint32_t> string_ids_;
     dstd::StringViewMap<dstd::HashMap<std::int64_t, std::uint32_t>> proc_ids_;
 };

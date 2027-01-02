@@ -819,7 +819,7 @@ def test_a_null_or_a_long_integer_beside_floats(tmp_path, blocks, want, dtype, f
 @pytest.mark.parametrize("step", ["sort", "aggregate", "computed"])
 def test_a_float_of_an_event_that_is_no_row_leaves_the_integers(tmp_path, step, scanned):
     path = tmp_path / "t.pfw.gz"
-    events = [("X", PAST), ("B", 0.5), ("E", 0.5)]
+    events = [("X", PAST), (None, 0.5), (None, 0.5)]
     with path.open("wb") as out:
         for row, (ph, value) in enumerate(events):
             event = {"name": "n", "ph": ph, "ts": row, "dur": 1, "args": {"r": row, "v": value}}

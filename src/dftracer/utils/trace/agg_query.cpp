@@ -7,6 +7,7 @@
 #include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dataframe/field_stat.h>
+#include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/hash/hex64.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/intern_cache.h>
@@ -18,6 +19,7 @@
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/builtin_field.h>
 #include <dftracer/utils/duql/evaluator.h>
 #include <dftracer/utils/duql/query.h>
 #include <dftracer/utils/fileio/file_helpers.h>
@@ -27,11 +29,13 @@
 #include <dftracer/utils/trace/agg_query.h>
 #include <dftracer/utils/trace/index/gzip/member.h>
 #include <dftracer/utils/trace/index/index.h>
+#include <dftracer/utils/trace/index/plan/file_index_data.h>
 #include <dftracer/utils/trace/index/plan/prune.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/agg_partial_update.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/agg_store.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_config.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_fold.h>
+#include <dftracer/utils/trace/index/schemas/dft/merged_statistics.h>
 #include <dftracer/utils/trace/index/store/file.h>
 #include <dftracer/utils/trace/index/store/layout.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
@@ -41,12 +45,15 @@
 #include <dftracer/utils/trace/reader/file_process_types.h>
 #include <dftracer/utils/trace/reader/indexed_file_reader_utility.h>
 #include <dftracer/utils/trace/reader/internal/stream_config.h>
+#include <dftracer/utils/trace/time_metric.h>
 #include <dftracer/utils/trace/views/fold_event.h>
+#include <dftracer/utils/trace/views/view_scanner_utility.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
+#include <functional>
 #include <mutex>
 #include <utility>
 
@@ -68,6 +75,7 @@ dstd::Vector<AggQuerySource> make_agg_sources(
 
 namespace {
 
+using duql::BuiltinField;
 using views::detail::FoldEvent;
 
 constexpr std::size_t STREAM_BUFFER_BYTES =
@@ -134,7 +142,7 @@ class Runner {
         : read(),
           rules(query, read, result.strings()),
           out(result),
-          has_time(query.ts_begin > 0 || query.ts_end < UINT64_MAX),
+          has_time(rules.has_time),
           reread_only(query.filter.has_value() ||
                       (query.by_file && !rules.file_rows)) {}
 
@@ -150,6 +158,7 @@ class Runner {
         return rules.q.cancelled && (*rules.q.cancelled)();
     }
     void take_stats(const AggQueryStats& t);
+    void take_unfit(const views::UnfitValues& unfit, const dstd::Path& file);
     void submit(std::size_t seq, std::size_t sub, AggQueryResult::Rows& rows);
 
     dstd::StringIntern read;
@@ -217,6 +226,8 @@ class Runner {
     std::mutex mu_;
     std::array<Stripe, MERGE_STRIPES> stripes_;
     dstd::Optional<dstd::Error> error_;
+    views::UnfitValues unfit_;
+    dstd::Path unfit_file_;
     std::atomic<bool> failed_{false};
 };
 
@@ -227,6 +238,9 @@ class Task {
 
     AggQueryResult::Rows rows;
     AggQueryStats stats;
+    /// Of the chunk that read_chunk() read. The line is one of the chunk, 0
+    /// when nobody knows it.
+    views::UnfitValues unfit;
 
     /// Fills `jobs` with the chunks to re-read, in chunk order, and `spans`
     /// with the chunk table of the file.
@@ -248,9 +262,16 @@ class Task {
         AggGroup group;
     };
 
+    /// The id of an AggGroup, none for an empty text, which stands for an
+    /// event without one when `no_empty`.
     template <class Filter>
-    std::uint32_t map_root(std::uint32_t id, const Filter& filter) {
+    std::uint32_t map_root(std::uint32_t id, const Filter& filter,
+                           bool no_empty) {
         const dstd::StringView text = text_of(id);
+        if (text.empty())
+            return filter.empty() || (!no_empty && filter.contains(text))
+                       ? dstd::StringIntern::NO_ID
+                       : AGG_REJECT;
         if (!filter.empty() && filter.find(text) == filter.end())
             return AGG_REJECT;
         return r_.rules.strings.get_or_insert(text);
@@ -301,6 +322,14 @@ class Task {
         rereads_.push_back({chunk, group});
     }
 
+    /// Whether the partials of the file hold the fields that the query reads
+    /// as a scan reads them.
+    dstd::Result<bool> holds_fields(const trace::index::FileRef& file);
+    /// Whether an empty text in a partial stands for an event without one.
+    bool is_no_text(duql::BuiltinField field) const {
+        return (no_empty_ >> static_cast<unsigned>(field) & 1U) != 0;
+    }
+
     /// A malformed record keeps an error in `failure_`.
     void take_partial(std::uint32_t chunk, const AggGroup& group,
                       dstd::Span<const std::uint8_t> bytes);
@@ -334,6 +363,10 @@ class Task {
     dstd::HashMap<std::uint32_t, AggKey> file_keys_;
     dstd::HashMap<std::uint32_t, dstd::String> texts_;
     dstd::Vector<Reread> rereads_;
+    /// A bit per BuiltinField, see is_no_text().
+    std::uint16_t no_empty_ = 0;
+    /// Some event may have its duration in its args.
+    bool has_arg_dur_ = false;
 };
 
 void trim_row(trace::index::schemas::dft::agg::AggPartial& p,
@@ -452,6 +485,16 @@ void Runner::submit(std::size_t seq, std::size_t sub,
     }
 }
 
+void Runner::take_unfit(const views::UnfitValues& unfit,
+                        const dstd::Path& file) {
+    if (unfit.count == 0) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto last = unfit_.unit;
+    const bool is_first = unfit_.count == 0;
+    unfit_.merge(unfit);
+    if (is_first || unfit_.unit != last) unfit_file_ = file;
+}
+
 void Runner::take_stats(const AggQueryStats& t) {
     std::lock_guard<std::mutex> lock(mu_);
     auto& s = out.stats;
@@ -509,6 +552,7 @@ coro::CoroTask<dstd::Result<void>> Runner::run() {
     }
     co_await collect();
     out.stats.groups = out.rows.size() + out.sums.size();
+    if (rules.q.warns) unfit_.warn(unfit_file_, unfit_.line);
     co_return dstd::Result<void>{};
 }
 
@@ -627,6 +671,10 @@ coro::CoroTask<void> Runner::chunk_task(
     }
     dropped->fetch_add(task.stats.dropped_lines);
     take_stats(task.stats);
+    task.unfit.unit = seq;
+    if (task.unfit.line && !job->whole_file)
+        task.unfit.line += span.first_line_num - 1;
+    take_unfit(task.unfit, *path);
     submit(seq, sub, task.rows);
 }
 
@@ -649,10 +697,16 @@ coro::CoroTask<dstd::Result<void>> Task::scan_file(
     if (!listed) co_return listed.error();
     spans = std::move(*listed);
 
-    const bool usable =
-        src_.snapshot->extension(
-            *file, trace::index::store::IndexExtension::Agg,
-            src_.params_hash) == trace::index::Freshness::Current;
+    bool usable = src_.snapshot->extension(
+                      *file, trace::index::store::IndexExtension::Agg,
+                      src_.params_hash) == trace::index::Freshness::Current;
+    // A query that may not re-read is of a path schema, whose fields its
+    // caller checked.
+    if (usable && r_.rules.q.reread) {
+        const auto held = holds_fields(*file);
+        if (!held.has_value()) co_return held.error();
+        usable = *held;
+    }
 
     std::size_t seen = 0;
     if (usable && r_.rules.file_rows) {
@@ -674,6 +728,12 @@ coro::CoroTask<dstd::Result<void>> Task::scan_file(
         auto texts =
             trace::index::agg_file_texts(*src_.snapshot, *file, texts_);
         if (!texts) co_return texts.error();
+        const auto root = [&](auto& cache, std::uint32_t id, const auto& filter,
+                              BuiltinField field) {
+            return cache.get(id, [&](std::uint32_t read_id) {
+                return map_root(read_id, filter, is_no_text(field));
+            });
+        };
         auto walked = trace::index::for_each_agg_partial(
             *src_.snapshot, *file,
             [&](std::uint32_t chunk, std::uint32_t cat_root,
@@ -683,17 +743,12 @@ coro::CoroTask<dstd::Result<void>> Task::scan_file(
                 ++seen;
                 ++stats.partials_read;
                 const std::uint32_t cat =
-                    root_cat_.get(cat_root, [&](std::uint32_t id) {
-                        return map_root(id, r_.rules.categories);
-                    });
-                const std::uint32_t name =
-                    root_name_.get(name_root, [&](std::uint32_t id) {
-                        return map_root(id, r_.rules.names);
-                    });
-                const std::uint32_t host =
-                    root_host_.get(host_root, [&](std::uint32_t id) {
-                        return map_root(id, r_.rules.hosts);
-                    });
+                    root(root_cat_, cat_root, r_.rules.categories,
+                         BuiltinField::Cat);
+                const std::uint32_t name = root(
+                    root_name_, name_root, r_.rules.names, BuiltinField::Name);
+                const std::uint32_t host = root(
+                    root_host_, host_root, r_.rules.hosts, BuiltinField::Hhash);
                 if (failure_) return false;
                 if (cat == AGG_REJECT || name == AGG_REJECT ||
                     host == AGG_REJECT) {
@@ -808,6 +863,60 @@ coro::CoroTask<dstd::Result<void>> Task::whole_file_chunks(
     co_return dstd::Result<void>{};
 }
 
+dstd::Result<bool> Task::holds_fields(const trace::index::FileRef& file) {
+    const AggQuery& q = r_.rules.q;
+    trace::index::plan::FileIndexData data;
+    const auto bound =
+        trace::index::plan::bind_file(data, *src_.snapshot, file);
+    if (!bound.has_value()) return bound.error();
+    if (!*bound || data.by_path) return *bound;
+
+    bool held = data.holds_builtin(BuiltinField::Ph);
+    const auto check = [&](BuiltinField field, bool needed) {
+        if (!needed || !held) return;
+        const auto zero = data.stored_zero(field);
+        held = zero != trace::index::plan::StoredZero::Unknown;
+        if (zero == trace::index::plan::StoredZero::Missing)
+            no_empty_ = static_cast<std::uint16_t>(
+                no_empty_ | 1U << static_cast<unsigned>(field));
+    };
+    const AggKeep& keep = q.keep;
+    check(BuiltinField::Fhash, q.by_file || keep.files || keep.pid_files);
+    const auto is_read = [&](BuiltinField field) {
+        return (q.reads_builtins & duql::field_bit(field)) != 0;
+    };
+    check(BuiltinField::Cat,
+          !r_.rules.file_rows &&
+              (is_read(BuiltinField::Cat) || !q.categories.empty()));
+    check(BuiltinField::Name,
+          !r_.rules.file_rows &&
+              (is_read(BuiltinField::Name) || !q.names.empty()));
+    check(BuiltinField::Hhash, q.by_host || !q.hosts.empty());
+    check(BuiltinField::Pid, q.by_pid || !q.pids.empty() || keep.pids ||
+                                 keep.pid_tids || keep.pid_files ||
+                                 keep.pid_spans);
+    check(BuiltinField::Tid, q.by_tid || keep.tids || keep.pid_tids);
+    check(BuiltinField::Ts, r_.rules.reads_times || keep.pid_spans);
+    if (held && q.exact_categories && !q.categories.empty()) {
+        dstd::StringViewMap<std::uint64_t> texts;
+        const auto events = data.event_count();
+        const auto whole =
+            events ? trace::index::schemas::dft::add_path_counts(
+                         *src_.snapshot, file, "cat", *events, texts)
+                   : dstd::Result<bool>(false);
+        if (!whole.has_value()) return whole.error();
+        held = *whole && r_.rules.tells_categories(texts);
+    }
+    // A pre-aggregated counter has its duration in its args, and the partials
+    // take it from there. take_partial() finds the other events.
+    if (is_read(BuiltinField::Dur)) {
+        has_arg_dur_ = data.path_stat("args.dur") || data.has_below("args.dur");
+        held = held && data.zones_hold("dur");
+    }
+    if (data.error) return *data.error;
+    return held;
+}
+
 AggGroup Task::file_group(std::uint32_t file_id, AggKind kind) {
     auto it = file_keys_.find(file_id);
     if (it == file_keys_.end()) {
@@ -857,11 +966,18 @@ void Task::take_partial(std::uint32_t chunk, const AggGroup& group,
         ++stats.partials_pruned;
         return;
     }
-    if (p.ts > p.ts_last_start) {
+    // An older build let an end past 2^64 wrap.
+    const auto longest = static_cast<std::uint64_t>(p.duration.emax);
+    if (p.ts > p.ts_last_start ||
+        (r_.rules.reads_times && p.te != UINT64_MAX && p.duration.n != 0 &&
+         dstd::bits::add_sat(p.ts_last_start, longest) == UINT64_MAX) ||
+        (has_arg_dur_ && group.kind == AggKind::Event &&
+         p.duration_values != p.count)) {
         queue_reread(chunk, group);
         return;
     }
-    if (p.ts_last_start < r_.rules.q.ts_begin || p.ts >= r_.rules.q.ts_end) {
+    if (r_.has_time && (p.ts_last_start < r_.rules.q.ts_begin ||
+                        !r_.rules.is_before_end(p.ts))) {
         ++stats.partials_pruned;
         return;
     }
@@ -871,7 +987,8 @@ void Task::take_partial(std::uint32_t chunk, const AggGroup& group,
         return;
     }
     const bool inside =
-        p.ts >= r_.rules.q.ts_begin && p.ts_last_start < r_.rules.q.ts_end;
+        !r_.has_time || (p.ts >= r_.rules.q.ts_begin &&
+                         r_.rules.is_before_end(p.ts_last_start));
     if (r_.reread_only || !inside || fit != PidFit::All ||
         (r_.rules.q.quantiles && quantiles_missing(p))) {
         queue_reread(chunk, group);
@@ -879,14 +996,25 @@ void Task::take_partial(std::uint32_t chunk, const AggGroup& group,
     }
 
     AggKey key;
-    key.cat = group.cat;
-    key.name = group.name;
-    if (r_.rules.q.by_host) key.host = group.host;
+    const auto text = [&](std::uint32_t id, BuiltinField field) {
+        return id == dstd::StringIntern::NO_ID && !is_no_text(field)
+                   ? r_.rules.empty_text
+                   : id;
+    };
+    // A per-file partial tells no category, name and host.
+    if (!r_.rules.file_rows) {
+        key.cat = text(group.cat, BuiltinField::Cat);
+        key.name = text(group.name, BuiltinField::Name);
+        if (r_.rules.q.by_host)
+            key.host = text(group.host, BuiltinField::Hhash);
+    }
     if (r_.rules.q.by_extra) key.extra = group.extra;
     if (r_.rules.q.by_kind) key.kind = group.kind;
     if (r_.rules.file_rows) {
         key.file = group.file;
-        key.file_text = group.file_text;
+        key.file_text = group.file == 0
+                            ? text(group.file_text, BuiltinField::Fhash)
+                            : group.file_text;
     }
     bool split = false;
     if (r_.rules.q.by_pid) {
@@ -1049,6 +1177,7 @@ coro::CoroTask<dstd::Result<void>> Task::read_chunk(
     views::detail::DecodeHints hints;
     FoldEvent event;
     std::size_t line_number = 0;
+    std::uint64_t lines = 0;
     auto used = buf->size();
     while (!stream->done()) {
         if (r_.cancelled()) co_return dstd::Result<void>{};
@@ -1067,21 +1196,41 @@ coro::CoroTask<dstd::Result<void>> Task::read_chunk(
         // unfinished suffix moves when the next part arrives.
         const auto whole = used - *read + nl + 1;
         trace::strip_array_delimiters(buf->data(), whole);
+        const char* counted = buf->data();
         trace::parse_buffer(
             parser, buf, whole, job.chunk, line_number,
             [&](const trace::EventRecord& rec) {
+                std::uint16_t odd = 0;
+                const auto note = [&] {
+                    if (odd == 0) return;
+                    lines += static_cast<std::uint64_t>(
+                        std::count(counted, rec.source.data(), '\n'));
+                    counted = rec.source.data();
+                    unfit.add(odd, 0, 1 + lines);
+                };
                 if (r_.rules.q.filter &&
                     !duql::evaluate(
                         duql::detail::QueryAccess::root(*r_.rules.q.filter),
-                        rec.json))
+                        rec.json,
+                        {.builtins = true, .line = rec.line, .unfit = &odd})) {
+                    note();
                     return;
+                }
                 views::detail::build_fold_event_into(
                     event, rec.ev, rec.args_dom, rec.has_args, r_.rules.read,
                     true, nullptr, &cache, &hints);
+                views::detail::settle_builtins(
+                    event, rec.ev, rec.json.element(), rec.line, r_.rules.read);
+                odd = static_cast<std::uint16_t>(
+                    odd | (views::detail::unfit_fields(event) &
+                           r_.rules.q.reads_builtins));
+                note();
                 folder_.add_event(event, filter);
                 stats.max_batch_events = 1;
             },
             &stats.dropped_lines);
+        lines += static_cast<std::uint64_t>(std::count(
+            counted, static_cast<const char*>(buf->data()) + whole, '\n'));
         used -= whole;
         dstd::String::traits_type::move(buf->data(), buf->data() + whole, used);
     }

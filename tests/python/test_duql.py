@@ -1678,7 +1678,7 @@ MADE = [
             "group ph, io_cat { n = count() } | group ph { n = sum(n) } | sort ph",
             {"ph": [1, 2], "n": [3, 2]},
         ),
-        ("where ph == 'X' | group ph { n = sum(dur) }", {"ph": [1], "n": [2]}),
+        ("where ph == 'X' | group ph { n = sum(dur) }", {"ph": [1], "n": [3]}),
         ("group { m = max(ph), s = sum(ph) }", {"m": [2], "s": [7]}),
     ],
 )

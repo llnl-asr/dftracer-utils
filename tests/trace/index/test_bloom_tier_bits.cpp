@@ -100,7 +100,7 @@ constexpr NamespaceDigest RECORDED[] = {
     {"dftu.idx.core.profile", 12883975498841085017ULL},
     {"dftu.idx.core.rowset", 6585397510590508660ULL},
     {"dftu.idx.counts", 2734916555875407879ULL},
-    {"dftu.idx.dft.metadata", 15766857473205461316ULL},
+    {"dftu.idx.dft.metadata", 12600112688376587828ULL},
     {"dftu.idx.dft.stats", 6994705351250215605ULL},
     {"dftu.idx.postings", 5796048014993083346ULL},
     {"dftu.idx.zonemap", 10708920814243727558ULL},
@@ -258,7 +258,7 @@ constexpr NamespaceDigest RECORDED_ZONEMAP[] = {
     {"dftu.idx.core.members", 6091757589239269248ULL},
     {"dftu.idx.core.profile", 12883975498841085017ULL},
     {"dftu.idx.core.rowset", 6585397510590508660ULL},
-    {"dftu.idx.dft.metadata", 15766857473205461316ULL},
+    {"dftu.idx.dft.metadata", 12600112688376587828ULL},
     {"dftu.idx.dft.stats", 6994705351250215605ULL},
     {"dftu.idx.zonemap", 10708920814243727558ULL},
 };
@@ -268,7 +268,7 @@ constexpr NamespaceDigest RECORDED_ZONEMAP_COUNTS[] = {
     {"dftu.idx.core.profile", 12883975498841085017ULL},
     {"dftu.idx.core.rowset", 6585397510590508660ULL},
     {"dftu.idx.counts", 2734916555875407879ULL},
-    {"dftu.idx.dft.metadata", 15766857473205461316ULL},
+    {"dftu.idx.dft.metadata", 12600112688376587828ULL},
     {"dftu.idx.dft.stats", 6994705351250215605ULL},
     {"dftu.idx.zonemap", 10708920814243727558ULL},
 };

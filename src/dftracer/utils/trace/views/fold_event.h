@@ -15,6 +15,7 @@
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/variant.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/builtin_field.h>
 #include <dftracer/utils/json/json_value.h>
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/trace/event.h>
@@ -249,6 +250,21 @@ class ArenaVec {
     ChunkArena<T>* arena_ = nullptr;
 };
 
+/// What a dftracer event says of its fixed fields besides their values. A
+/// null dur is `has_dur` false, and a null text is the id NO_ID.
+enum class FieldMark : std::uint16_t {
+    NullPid = 1,
+    NullTid = 2,
+    NullTs = 4,
+    /// The record has a phase that nobody knows, so it is a row all the same.
+    UnknownPhase = 8,
+    /// The record has no phase, so only a read of every record keeps it.
+    NoPhase = 16,
+    /// The first of the bits, one for each duql::BuiltinField from Pid on, of
+    /// a value the field could not hold.
+    Unfit = 256
+};
+
 /// An event owned independently of the simdjson parse that produced it: strings
 /// are interned to ids, never views into the reused parser buffer, so a whole
 /// batch stays valid at once. `args` is filled only for folds that need it,
@@ -274,8 +290,10 @@ struct FoldEvent {
     /// A metric (double for reals, int64 for exact integers so values above
     /// 2^53 survive, uint64 only above int64's range) or an interned string
     /// id (group dimensions), keyed by the interned arg-name id.
-    /// Declared-field values that did not convert and read as null.
-    std::uint16_t unconverted = 0;
+    /// Of a record decoded by path, the count of declared-field values that did
+    /// not convert and read as null, else bits of @ref FieldMark. Read it with
+    /// unconverted_count() and has_mark().
+    std::uint16_t notes = 0;
     using ArgValue =
         dstd::Variant<double, std::int64_t, std::uint32_t, std::uint64_t>;
     using Arg = dstd::Pair<std::uint32_t, ArgValue>;
@@ -324,6 +342,95 @@ struct FoldEvent {
     using SchemaLeaf = dstd::Pair<std::uint32_t, std::uint8_t>;
     ArenaVec<SchemaLeaf> schema_leaves;
 };
+
+inline bool has_mark(const FoldEvent& ev, FieldMark mark) {
+    return (ev.notes & static_cast<std::uint16_t>(mark)) != 0 && !ev.by_path;
+}
+inline std::uint16_t unconverted_count(const FoldEvent& ev) {
+    return ev.by_path ? ev.notes : std::uint16_t{0};
+}
+/// Of a dftracer event only.
+inline void set_mark(FoldEvent& ev, FieldMark mark, bool on = true) {
+    const auto bit = static_cast<std::uint16_t>(mark);
+    ev.notes =
+        static_cast<std::uint16_t>(on ? ev.notes | bit : ev.notes & ~bit);
+}
+
+/// The bit of FoldEvent::notes that says the value of `field` did not fit it.
+constexpr std::uint16_t unfit_bit(duql::BuiltinField field) {
+    return static_cast<std::uint16_t>(static_cast<unsigned>(FieldMark::Unfit)
+                                      << (static_cast<unsigned>(field) - 1));
+}
+
+/// The duql::field_bit() of each built-in field of `ev` whose value did not fit
+/// it.
+inline std::uint16_t unfit_fields(const FoldEvent& ev) {
+    if (ev.by_path) return 0;
+    return static_cast<std::uint16_t>(
+        (ev.notes & ~(static_cast<unsigned>(FieldMark::Unfit) - 1)) >> 7);
+}
+
+/// What the record of `ev` is. An event that nothing was read into is None.
+inline trace::RecordKind record_kind(const FoldEvent& ev) {
+    using trace::RecordKind;
+    if (ev.phase == RecordPhase::Metadata) return RecordKind::Metadata;
+    if (ev.phase != RecordPhase::Unknown ||
+        has_mark(ev, FieldMark::UnknownPhase))
+        return RecordKind::Row;
+    return has_mark(ev, FieldMark::NoPhase) ? RecordKind::NoPhase
+                                            : RecordKind::None;
+}
+
+/// As trace::leaves_out(), of the record of `ev`.
+inline bool leaves_out(const FoldEvent& ev, bool keeps_every) {
+    return trace::leaves_out(record_kind(ev), keeps_every);
+}
+
+/// The value of pid, tid, ts, dur or a known ph of a dftracer event, nothing
+/// for a null and for any other field.
+inline dstd::Optional<std::uint64_t> builtin_number(const FoldEvent& ev,
+                                                    duql::BuiltinField field) {
+    using duql::BuiltinField;
+    const auto unless = [&](FieldMark null, std::uint64_t v) {
+        return has_mark(ev, null) ? dstd::Optional<std::uint64_t>() : v;
+    };
+    switch (field) {
+        case BuiltinField::Pid:
+            return unless(FieldMark::NullPid, ev.pid);
+        case BuiltinField::Tid:
+            return unless(FieldMark::NullTid, ev.tid);
+        case BuiltinField::Ts:
+            return unless(FieldMark::NullTs, ev.ts);
+        case BuiltinField::Dur:
+            return ev.has_dur ? dstd::Optional<std::uint64_t>(ev.dur)
+                              : dstd::nullopt;
+        case BuiltinField::Ph:
+            return ev.phase == RecordPhase::Unknown
+                       ? dstd::Optional<std::uint64_t>()
+                       : static_cast<std::uint64_t>(ev.phase);
+        default:
+            return dstd::nullopt;
+    }
+}
+
+/// The id of name, cat, fhash or hhash of a dftracer event, NO_ID for a null
+/// and for any other field.
+inline std::uint32_t builtin_text(const FoldEvent& ev,
+                                  duql::BuiltinField field) {
+    using duql::BuiltinField;
+    switch (field) {
+        case BuiltinField::Name:
+            return ev.name_id;
+        case BuiltinField::Cat:
+            return ev.cat_id;
+        case BuiltinField::Fhash:
+            return ev.fhash_id;
+        case BuiltinField::Hhash:
+            return ev.hhash_id;
+        default:
+            return dftracer::utils::dstd::StringIntern::NO_ID;
+    }
+}
 
 /// The values `ev` holds on `side`.
 inline ArenaVec<FoldEvent::Arg>& values_of(FoldEvent& ev,
@@ -818,7 +925,7 @@ inline void reset_fold_event(FoldEvent& ev) {
     ev.has_time_role = false;
     ev.by_path = false;
     ev.loose = 0;
-    ev.unconverted = 0;
+    ev.notes = 0;
     ev.args.clear();
     ev.top_fields.clear();
     ev.arg_captures.clear();
@@ -1060,12 +1167,14 @@ inline void capture_extra_field(FoldEvent& ev, simdjson::dom::element root,
     const Side side = capture_side(name, ok);
     const bool schema_field = !is_nested_path(name) && is_schema_field(name);
     if (side == Side::ArgCapture) {
+        if (schema_field) return;
         simdjson::dom::element args;
-        if (schema_field || root["args"].get(args) != simdjson::SUCCESS ||
-            (needs_args && args.is_object() && !is_left_out_of_args(name)))
-            return;
-        if (!ok && !common::has_args_prefix(name))
-            v = resolve_json_path(args, name, ok);
+        if (root["args"].get(args) == simdjson::SUCCESS) {
+            if (needs_args && args.is_object() && !is_left_out_of_args(name))
+                return;
+            if (!ok && !common::has_args_prefix(name))
+                v = resolve_json_path(args, name, ok);
+        }
     }
     if (!ok) return;
     static thread_local dstd::String scratch;
@@ -1307,6 +1416,13 @@ void build_fold_event_into(FoldEvent& ev, const DFTracerEvent& scalars,
                            dftracer::utils::dstd::InternCache* cache = nullptr,
                            DecodeHints* hints = nullptr);
 
+/// Sets the fixed fields of `ev`, built from `scalars`, that the record `root`
+/// spells in another type or keeps among its args, as duql::read_builtin reads
+/// them. `line`, when given, is the text `root` was parsed from.
+void settle_builtins(FoldEvent& ev, const DFTracerEvent& scalars,
+                     simdjson::dom::element root, dstd::StringView line,
+                     dftracer::utils::dstd::StringIntern& intern);
+
 /// Decode a DFTracer record into the next slot of `batch`. The result equals
 /// build_fold_event_into and capture_schema_leaves run on
 /// DFTracerEvent::parse_scalars. Returns false, appending no slot, for a record
@@ -1322,13 +1438,11 @@ bool append_dftracer_record(FoldEventBuffer& batch, simdjson::dom::element root,
                             dstd::StringView line = {});
 
 /// True for the records the index counts in total_events under the dftracer
-/// decoder: an object with a top-level "ph" that is not a metadata phase.
-/// Allocates and interns nothing.
+/// decoder, those of trace::RecordKind::Row. Allocates and interns nothing.
 bool counts_as_event(simdjson::dom::element root);
 
-/// As above for a record read on demand, for a line the DOM parser refused. The
-/// first "ph" counts, as in the other overload. A record that reads badly is
-/// marked broken and does not count.
+/// As above for a record read on demand, for a line the DOM parser refused. A
+/// record that reads badly is marked broken and does not count.
 bool counts_as_event(json::Value& record);
 
 /// Parse a DOM object into `ev` (reset first) as an owned event. Every string

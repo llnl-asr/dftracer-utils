@@ -166,6 +166,7 @@ set(DFTRACER_UTILS_COMMON_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/common/scratch.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/common/memory_budget.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/common/memory_config.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/common/decimal.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/common/spill_dir.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/common/spill_file.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/common/env.cpp
@@ -417,6 +418,8 @@ list(APPEND DFTRACER_UTILS_DOMAINS_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/domains/server/viz/histogram.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/domains/server/viz/misc.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/domains/server/viz/proctree.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/domains/server/viz/record_event.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/domains/server/viz/request_filter.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/domains/server/viz/stats.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/domains/server/viz/summary_build.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/domains/server/http_parser.cpp
@@ -472,6 +475,7 @@ set(DFTRACER_UTILS_TRACE_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/trace/internal/io_call_table.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/trace/internal/utils.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/trace/event.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/trace/schema.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/trace/trace_config.cpp
 
     # Views (filtered lenses over trace files)
@@ -1518,6 +1522,7 @@ use_precompiled_header(dftracer_utils_fileio_objects)
 set(DFTRACER_UTILS_DUQL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/duql/ast.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/duql/builder.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/duql/builtin_field.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/duql/parser.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/duql/syntax/lexer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/duql/lower.cpp

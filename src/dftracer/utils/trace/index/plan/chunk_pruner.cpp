@@ -153,31 +153,6 @@ dstd::Optional<Query> expand_any(FileIndexData& ctx, const Query& query) {
     return duql::detail::QueryAccess::from_node(std::move(root));
 }
 
-// Points `ctx` at `file` and at how its fields are indexed and named.
-void bind_file(FileIndexData& ctx, const Snapshot& snapshot,
-               const FileRef& file, const RecordSchema& schema) {
-    ctx.snapshot = &snapshot;
-    ctx.file = &file;
-    ctx.by_path = schema.decoder == Decoder::Path;
-    ctx.args_fallback = schema.args_fallback;
-    ctx.converted_by = ctx.by_path ? &schema : nullptr;
-}
-
-// As above, with the schema that the evidence of the file is made with. False
-// when this process does not know it, so the evidence answers nothing.
-dstd::Result<bool> bind_file(FileIndexData& ctx, const Snapshot& snapshot,
-                             const FileRef& file) {
-    ctx.snapshot = &snapshot;
-    ctx.file = &file;
-    if (!trace::index::extension_state(snapshot, file, IndexExtension::Profile))
-        return true;
-    const auto made = trace::index::made_schema(snapshot, file);
-    if (!made.has_value()) return made.error();
-    if (!*made) return false;
-    bind_file(ctx, snapshot, file, **made);
-    return true;
-}
-
 dstd::Result<ChunkPrunerOutput> prune_file_chunks(
     const Snapshot& snapshot, dstd::PathView file_path, const Query& query_in,
     const RecordSchema* schema = nullptr, bool reads_raw = false,

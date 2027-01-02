@@ -33,8 +33,10 @@ namespace dftracer::utils::dataframe::query {
 /// the column of that computed index or list literal, likewise. `term` marks
 /// a column that holds the values of that term, computed per batch. `no_value`
 /// marks a column that holds only nulls and whose type nothing tells, which
-/// reads as the literal null. An item of Unknown type marks a list column with
-/// no items.
+/// reads as the literal null. `phase` marks a column of phase numbers: a text
+/// compared with it by `==`, `!=` or `in` is the number of that phase letter,
+/// and no phase when it is no known one. An item of Unknown type marks a list
+/// column with no items.
 struct VectorColumn {
     dstd::String name;
     dataframe::DataType type;
@@ -47,6 +49,7 @@ struct VectorColumn {
     const duql::TList* list = nullptr;
     const duql::Term* term = nullptr;
     bool no_value = false;
+    bool phase = false;
 };
 
 /// Whether `c` holds the values of `t` itself, as one of the marks above says.

@@ -63,7 +63,22 @@ dstd::Result<
     dstd::HashMap<std::uint64_t, dstd::Pair<std::uint64_t, std::uint64_t>>>
 chunk_time_bounds(const trace::index::Snapshot& snapshot,
                   const trace::index::FileRef& file) {
-    return chunk_bounds(snapshot, file, "te");
+    auto bounds = chunk_bounds(snapshot, file, "te");
+    if (!bounds || bounds->empty()) return bounds;
+    const auto starts = chunk_value_ranges(snapshot, file, "ts");
+    if (!starts) return starts.error();
+    const auto durations = chunk_value_ranges(snapshot, file, "dur");
+    if (!durations) return durations.error();
+    // An older build let an end past 2^64 wrap to a small one.
+    constexpr double WRAPS = 0x1.fffffffffffp63;
+    for (auto& [chunk, range] : *bounds) {
+        const auto start = starts->find(chunk);
+        const auto duration = durations->find(chunk);
+        if (start != starts->end() && duration != durations->end() &&
+            start->second.second + duration->second.second >= WRAPS)
+            range.second = UINT64_MAX;
+    }
+    return bounds;
 }
 
 dstd::Result<

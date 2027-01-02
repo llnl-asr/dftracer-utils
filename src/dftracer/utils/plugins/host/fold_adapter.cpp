@@ -1052,15 +1052,22 @@ void serialize_row(dstd::String& out, const dftu_dataframe* df,
         }
         dftu_series_free(c);
     };
-    auto u64_col = [&](dstd::CStringView name) -> std::uint64_t {
+    // Nothing for a null cell, 0 without the column.
+    auto u64_col =
+        [&](dstd::CStringView name) -> dstd::Optional<std::uint64_t> {
         dftu_series* c = dftu_dataframe_column(df, name.c_str());
         if (!c) return 0;
-        std::uint64_t v = 0;
-        if (dftu_series_type(c) == DFTU_TYPE_UINT64 &&
-            !dftu_series_is_null(c, row))
+        dstd::Optional<std::uint64_t> v = 0;
+        if (dftu_series_is_null(c, row))
+            v.reset();
+        else if (dftu_series_type(c) == DFTU_TYPE_UINT64)
             v = static_cast<const std::uint64_t*>(dftu_series_data(c))[row];
         dftu_series_free(c);
         return v;
+    };
+    const auto put_u64 = [&](dstd::StringView key,
+                             dstd::Optional<std::uint64_t> v) {
+        if (v) dstd::fmt_append<",\"{}\":{}">(out, key, *v);
     };
     auto i64_col = [&](dstd::CStringView name, bool* present) -> std::int64_t {
         dftu_series* c = dftu_dataframe_column(df, name.c_str());
@@ -1080,10 +1087,6 @@ void serialize_row(dstd::String& out, const dftu_dataframe* df,
     str_col("cat", &cat_v);
     bool has_ph = false;
     const std::int64_t ph = i64_col("ph", &has_ph);
-    const std::uint64_t pid = u64_col("pid");
-    const std::uint64_t tid = u64_col("tid");
-    const std::uint64_t ts = u64_col("ts");
-    const std::uint64_t dur = u64_col("dur");
 
     out += "{\"id\":";
     out += dstd::to_string(id);
@@ -1094,16 +1097,10 @@ void serialize_row(dstd::String& out, const dftu_dataframe* df,
     out += "\",\"ph\":";
     out += dstd::to_string(has_ph ? ph
                                   : static_cast<std::int64_t>(DFTU_PH_UNKNOWN));
-    out += ",\"pid\":";
-    out += dstd::to_string(pid);
-    out += ",\"tid\":";
-    out += dstd::to_string(tid);
-    out += ",\"ts\":";
-    out += dstd::to_string(ts);
-    if (has_ph && ph == DFTU_PH_COMPLETE) {
-        out += ",\"dur\":";
-        out += dstd::to_string(dur);
-    }
+    put_u64("pid", u64_col("pid"));
+    put_u64("tid", u64_col("tid"));
+    put_u64("ts", u64_col("ts"));
+    if (has_ph && ph == DFTU_PH_COMPLETE) put_u64("dur", u64_col("dur"));
     bool args_open = false;
     for (const auto& [key, c] : dyn.cols) {
         if (dftu_series_is_null(c, row)) continue;
@@ -1579,8 +1576,7 @@ bool PluginFold::passes_query(const FoldEvent& ev) {
 namespace {
 
 bool is_data(const trace::views::detail::FoldEvent& event) {
-    return event.phase != trace::RecordPhase::Metadata &&
-           event.phase != trace::RecordPhase::Unknown;
+    return !trace::views::detail::leaves_out(event, false);
 }
 
 }  // namespace

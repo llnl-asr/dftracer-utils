@@ -933,6 +933,17 @@ dstd::Result<std::size_t> merge_shard_set(dstd::PathView root,
                         if (!copied) co_return copied.error();
                         build->finish(trace::index::store::IndexExtension::Agg,
                                       config->params_hash);
+                        // A query of the tier needs proof of what its zeros
+                        // and empty texts stand for.
+                        for (const auto ext :
+                             {trace::index::store::IndexExtension::Profile,
+                              trace::index::store::IndexExtension::Catalog,
+                              trace::index::store::IndexExtension::Stats,
+                              trace::index::store::IndexExtension::Zonemap}) {
+                            auto kept = trace::index::copy_extension(
+                                *snapshot, file, ext, *build);
+                            if (!kept) co_return kept.error();
+                        }
                     }
                     build->finish(trace::index::store::IndexExtension::Members,
                                   0);

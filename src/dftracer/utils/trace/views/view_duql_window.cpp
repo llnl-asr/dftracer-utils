@@ -69,7 +69,9 @@ double Applier::us_per_time_unit() const {
 }
 
 Status Applier::stage(const duql::PipelineTimeRange& t) {
-    if (scan_ && !t.overlap && std::isfinite(t.low) && std::isfinite(t.high) &&
+    // The condition keeps the digits of a bound that a double rounds.
+    const auto is_exact = [](double v) { return std::abs(v) < 0x1p53; };
+    if (scan_ && !t.overlap && is_exact(t.low) && is_exact(t.high) &&
         !detail::scan_plan_of(v_)->time_range) {
         v_ = v_.time_range(t.low * us_per_time_unit(),
                            t.high * us_per_time_unit());

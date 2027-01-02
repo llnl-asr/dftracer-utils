@@ -461,9 +461,19 @@ TEST_SUITE("phase seeds: plugins") {
 
 namespace {
 
-// Records of every phase letter, one with no "ph" and one of metadata, among
-// enough ordinary events for the file to be read as dftracer events.
-dstd::String mixed_phase_lines() {
+// Records that the index statistics cannot count alone: two of phases that
+// nobody knows, with a time that no other record has, and one with no time.
+constexpr dstd::StringView ODD_RECORDS =
+    "{\"ph\":\"B\",\"name\":\"b\",\"cat\":\"c\",\"pid\":1,"
+    "\"tid\":1,\"ts\":100,\"dur\":5,\"args\":{}}\n"
+    "{\"ph\":\"i\",\"name\":\"i\",\"cat\":\"c\",\"pid\":1,"
+    "\"tid\":1,\"ts\":40,\"args\":{}}\n"
+    "{\"ph\":1,\"name\":\"notime\",\"cat\":\"c\",\"pid\":1,"
+    "\"tid\":1,\"ts\":null,\"dur\":9000,\"args\":{}}\n";
+
+// `odd`, records with no phase and one of metadata among enough ordinary events
+// for the file to be read as dftracer events.
+dstd::String mixed_phase_lines(dstd::StringView odd) {
     dstd::String lines;
     for (int i = 0; i < 30; ++i) {
         dstd::fmt_append<
@@ -471,11 +481,10 @@ dstd::String mixed_phase_lines() {
             "\"tid\":1,\"ts\":{},\"dur\":2{}\n">(lines, 1000 + i,
                                                  R"(,"args":{}})");
     }
+    lines += odd;
     return lines +
-           "{\"ph\":\"B\",\"name\":\"b\",\"cat\":\"c\",\"pid\":1,"
-           "\"tid\":1,\"ts\":100,\"dur\":5,\"args\":{}}\n"
-           "{\"ph\":\"i\",\"name\":\"i\",\"cat\":\"c\",\"pid\":1,"
-           "\"tid\":1,\"ts\":40,\"args\":{}}\n"
+           "{\"ph\":null,\"name\":\"noph\",\"cat\":\"c\",\"pid\":1,"
+           "\"tid\":1,\"ts\":10,\"dur\":5,\"args\":{}}\n"
            "{\"name\":\"noph\",\"cat\":\"c\",\"pid\":1,\"tid\":1,"
            "\"ts\":10,\"dur\":5,\"args\":{}}\n"
            "{\"ph\":4,\"name\":\"process_name\",\"cat\":\"dftracer\","
@@ -486,10 +495,10 @@ dstd::String mixed_phase_lines() {
 
 // The rule of counts_as_event: a record with a "ph" other than metadata, of any
 // letter; a record with no "ph" is not an event.
-Reference mixed_phase_reference() {
+Reference mixed_phase_reference(bool has_odd) {
     Reference ref;
-    ref.count = 33;
-    ref.ts_min = 40;
+    ref.count = has_odd ? 34 : 31;
+    ref.ts_min = has_odd ? 40 : 300;
     ref.ts_max = 1031;
     return ref;
 }
@@ -500,23 +509,31 @@ TEST_SUITE("phase seeds: records") {
     TEST_CASE("every route counts the records that count_as_event counts") {
         dftu_utils_test::TestEnvironment env(0);
         REQUIRE(env.is_valid());
-        const Reference ref = mixed_phase_reference();
         dftu_plugin plugin = make_seed_plugin();
         auto set = seed_set(&plugin);
         REQUIRE(set.has_value());
         g_contribute = false;
 
-        const dstd::Path indexed_gz =
-            write_raw_trace(env, "raw_a", "indexed", mixed_phase_lines());
-        const dstd::Vector<ViewFile> indexed = build_indexes({indexed_gz});
-        check_run(*set, View::from_files(indexed), SeedSource::Index, ref);
+        for (const bool has_odd : {false, true}) {
+            CAPTURE(has_odd);
+            const Reference ref = mixed_phase_reference(has_odd);
+            const dstd::String lines =
+                mixed_phase_lines(has_odd ? ODD_RECORDS : "");
+            const dstd::Path indexed_gz = write_raw_trace(
+                env, has_odd ? "raw_u" : "raw_a", "indexed", lines);
+            const dstd::Vector<ViewFile> indexed = build_indexes({indexed_gz});
+            // An older index counts a null phase as an unknown one, so the
+            // index answers only when it holds neither.
+            check_run(*set, View::from_files(indexed),
+                      has_odd ? SeedSource::Pass : SeedSource::Index, ref);
 
-        const dstd::Path plain_gz =
-            write_raw_trace(env, "raw_b", "plain", mixed_phase_lines());
-        check_run(*set, View::from_file(dstd::Path(plain_gz)), SeedSource::Pass,
-                  ref);
-        check_run(*set, View::from_file(dstd::Path(plain_gz)),
-                  SeedSource::Cache, ref);
+            const dstd::Path plain_gz = write_raw_trace(
+                env, has_odd ? "raw_v" : "raw_b", "plain", lines);
+            check_run(*set, View::from_file(dstd::Path(plain_gz)),
+                      SeedSource::Pass, ref);
+            check_run(*set, View::from_file(dstd::Path(plain_gz)),
+                      SeedSource::Cache, ref);
+        }
     }
 
     TEST_CASE("a file read by path gets no dftracer seeds from any route") {

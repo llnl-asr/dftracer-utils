@@ -111,6 +111,7 @@ In a View filter, ``args.tags[0]`` and ``args.tags.0`` are the same element,
 and a name without ``args`` resolves at the top level first, then under
 ``args``. In ``{"b":5,"args":{"b":1}}``, ``b`` is 5 and ``args.b`` is 1.
 A top-level ``null``, ``{}`` or ``[]`` also wins, so ``b`` is then null.
+``args.b`` also reads a top-level member named ``args.b`` when ``args`` has no ``b``.
 An arg key whose name contains dots (such as ``cqe.raw_ns``) is one flat member,
 not a nested object. It resolves by that flat name, bare or prefixed with ``args``.
 A path holds one value per record: when a nested value and a dotted key spell
@@ -141,6 +142,56 @@ they read both: a leading ``select`` of field names and a ``group`` after scan
 stages only.
 So do ``select`` and ``group_by`` on a View that name both.
 A stage such as ``derive`` before the ``select`` or ``group`` lets it read both.
+
+.. _duql-builtin-fields:
+
+Built-in fields of an event
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Nine names of a dftracer event have a fixed type.
+A filter, a column, a group, a sort, a join and an aggregate all read the same value, with or without an index:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 24 20 32 24
+
+   * - Field
+     - Type
+     - Converted
+     - Null with a warning
+   * - ``pid``, ``tid``, ``ts``, ``dur``
+     - ``uint64``
+     - Text that is a whole number: ``"7"`` is 7. ``7.0`` and ``7.0e1`` are whole numbers.
+     - Any other value, such as ``"abc"``, ``-1``, ``7.5`` or ``true``
+   * - ``name``, ``cat``, ``fhash``, ``hhash``
+     - text
+     - A number or a bool: ``5`` is ``"5"``
+     - A list or an object with items
+   * - ``ph``
+     - ``int64``
+     - ``"X"``, ``"C"``, ``"A"``, ``"M"`` and ``"1"`` to ``"4"`` are 1 to 4.
+     - None. An unknown ``ph`` is a null with no warning.
+
+- The top level comes first, then ``args``, then a top-level member such as ``"args.pid"``.
+  ``ph`` comes from the top level alone.
+- A missing field, ``null``, ``{}`` and ``[]`` are null with no warning.
+- An empty text is a value of the text fields.
+- A number never equals a text, so ``pid == "7"`` and ``name == 5`` keep nothing.
+  ``pid == 7`` keeps an event with ``"pid":"7"``, and ``name == "5"`` one with ``"name":5``.
+- A path under ``args``, such as ``args.pid`` or ``args.fhash``, reads the value as the record holds it, in a filter and in a column.
+  ``fhash`` reads ``5`` as ``"5"``, and ``args.fhash`` reads it as the number ``5``.
+
+A ``ph`` filter takes the letters as other names of the numbers with ``==``, ``!=``, ``in`` and ``not in``, also after a ``select``.
+An event with an unknown ``ph``, such as ``"i"``, is a row of ``data``.
+``where ph == "i"`` keeps it before a ``select``; after one, its ``ph`` is null.
+``<``, ``<=``, ``>``, ``>=`` and ``between`` compare only the numbers, so ``ph > "X"`` keeps nothing.
+In a formula, such as ``coalesce(ph, 9)``, an unknown ``ph`` is null.
+A record whose ``ph`` is missing, ``null``, ``{}`` or ``[]`` is no event, and only ``from all`` reads it.
+
+A query run logs one warning when values that it reads do not fit their fields.
+The warning gives their count and the file, line and field of the first one.
+
+A file that a :doc:`record schema <../guides/core/indexing>` of your own reads keeps the types of that schema.
 
 Wildcard paths
 ~~~~~~~~~~~~~~
@@ -1688,7 +1739,7 @@ the query, before the main scan, unless the index stores its rows (see
 
    - a ``let``
    - a row set of the source
-   - ``all``, which is every record of the View's files, metadata records included, with none of the View's filters
+   - ``all``, which is every record of the View's files, metadata records and records with no ``ph`` included, with none of the View's filters
    - ``data``, which is the source's ``data`` row set and the default of the main pipeline
    - a quoted file path
    - a parameter bound to a path string
@@ -1926,6 +1977,7 @@ before the query executes.
 
 A trace sink needs the event envelope (``name``, ``cat``, ``pid``, ``tid``,
 ``ts``, ``ph``, with ``dur`` and ``args.<key>`` columns).
+A null in ``name``, ``cat``, ``pid``, ``tid``, ``ts`` or ``ph`` fails the sink with the row and the field.
 A table sink writes any rows.
 The path is a folder of ``part-NNNNN.pfw.gz`` files unless it ends in
 ``.pfw.gz`` or ``.pfw``.

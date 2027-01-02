@@ -463,6 +463,7 @@ FoldEvent make_event(dftracer::utils::dstd::StringIntern& intern,
                      dstd::StringView name, std::int64_t v,
                      dstd::Optional<dstd::StringView> s) {
     FoldEvent e;
+    e.phase = dftracer::utils::trace::RecordPhase::Complete;
     e.name_id = intern.get_or_insert(name);
     e.pid = 7;
     e.tid = 8;
@@ -693,6 +694,35 @@ TEST_CASE("a loose pid, tid, ts or dur stores nothing for the chunk") {
         CAPTURE(warned);
         CHECK(warned.find("is not an unsigned integer") != dstd::String::npos);
         CHECK(warned.find("more than one type") == dstd::String::npos);
+    }
+}
+
+TEST_CASE("a record without a pid, tid, ts or dur gives a null") {
+    using trace::views::detail::FieldMark;
+    dftu_utils_test::TestEnvironment env;
+    REQUIRE(env.is_valid());
+    dftracer::utils::dstd::StringIntern intern;
+    ColumnLog log;
+    log.wanted = {"pid", "tid", "ts", "dur"};
+    FoldEvent bare = make_event(intern, "read", 1, dstd::nullopt);
+    bare.pid = bare.tid = bare.ts = 0;
+    for (const FieldMark mark :
+         {FieldMark::NullPid, FieldMark::NullTid, FieldMark::NullTs})
+        trace::views::detail::set_mark(bare, mark);
+    FoldEvent plain = make_event(intern, "read", 3, dstd::nullopt);
+    plain.has_dur = true;
+    plain.dur = 4;
+    dstd::Vector<dstd::Vector<dstd::Vector<FoldEvent>>> chunks(1);
+    chunks[0].resize(1);
+    chunks[0][0].push_back(std::move(bare));
+    chunks[0][0].push_back(std::move(plain));
+    const auto data = build_columns_in(env, log, chunks, intern);
+    CHECK(data.granules.size() == 1);
+    REQUIRE(log.seen.size() == 4);
+    for (const Seen& column : log.seen) {
+        CAPTURE(column.path);
+        CHECK(column.rows == 2);
+        CHECK(column.nulls == 1);
     }
 }
 

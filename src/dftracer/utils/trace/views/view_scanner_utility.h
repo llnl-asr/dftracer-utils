@@ -14,6 +14,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/builtin_field.h>
 #include <dftracer/utils/duql/query.h>
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/trace/index/gzip/checkpoint_indexer.h>
@@ -27,10 +28,9 @@
 
 namespace dftracer::utils::trace::views {
 
-/// Whether @p query keeps @p event, as the scan decides it. With
-/// @p args_fallback, a bare name that the record lacks is read under args.
+/// Whether @p query keeps @p event, as the scan decides it.
 bool query_matches(json::Value& event, const duql::Query& query,
-                   bool args_fallback);
+                   const duql::FieldRules& rules);
 
 /// The paths, each with its type, of the first data events of the units that
 /// one worker reads, for an answer with no rows.
@@ -90,6 +90,8 @@ struct ViewScannerInput {
     std::size_t start_byte = 0;
     std::size_t end_byte = 0;
     std::uint64_t checkpoint_idx = 0;
+    /// ScanUnit::seq, for UnfitValues.
+    std::size_t unit_seq = 0;
     /// Reads through this indexer when set. Tasks over one file share it, so
     /// its member table loads once.
     dstd::SharedPtr<dftracer::utils::trace::index::gzip::CheckpointIndexer>
@@ -144,12 +146,31 @@ struct ViewScannerInput {
 struct ExportStats;
 struct ViewScannerBatch;
 
+/// The values of built-in fields that a scan read as null since they do not fit
+/// the field, for one warning at its end.
+struct UnfitValues {
+    std::uint64_t count = 0;
+    /// Where the first one is: ScanUnit::seq, the line in the unit from 1, and
+    /// the field.
+    std::size_t unit = 0;
+    std::uint64_t line = 0;
+    duql::BuiltinField field = duql::BuiltinField::None;
+
+    /// Counts `fields`, a set of duql::field_bit(), of one line.
+    void add(std::uint16_t fields, std::size_t in_unit, std::uint64_t at_line);
+    void merge(const UnfitValues& o);
+    /// Logs one warning if there are any. `at_line` is the line of the first
+    /// one in `file`, 0 when nobody knows it.
+    void warn(dstd::PathView file, std::uint64_t at_line) const;
+};
+
 /// One worker's share of a scan's counts.
 struct ScanCounts {
     std::uint64_t events_matched = 0;
     std::uint64_t events_scanned = 0;
     std::uint64_t lines_invalid = 0;
     std::uint64_t values_unconverted = 0;
+    UnfitValues unfit;
 
     void add(const ViewScannerBatch& b);
     void add_to(ExportStats& st) const;
@@ -171,6 +192,7 @@ struct ViewScannerBatch {
     std::uint64_t events_scanned = 0;
     std::uint64_t lines_invalid = 0;
     std::uint64_t values_unconverted = 0;
+    UnfitValues unfit;
 };
 
 inline void ScanCounts::add(const ViewScannerBatch& b) {
@@ -178,6 +200,7 @@ inline void ScanCounts::add(const ViewScannerBatch& b) {
     events_scanned += b.events_scanned;
     lines_invalid += b.lines_invalid;
     values_unconverted += b.values_unconverted;
+    if (b.unfit.count) unfit.merge(b.unfit);
 }
 
 struct ViewScannerUtility {

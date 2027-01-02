@@ -74,7 +74,18 @@ def read_field(record, path, bare_reads_args=True):
     found = value_at(record, keys)
     if found is MISSING and bare_reads_args:
         found = value_at(record, ["args", *keys])
-    return found
+    return as_event_field(path, found) if bare_reads_args else found
+
+
+def as_event_field(path, value):
+    """What an event field of a fixed type reads for `value`."""
+    if value is MISSING or value is None:
+        return value
+    if path in ("dur", "ts"):
+        return value if isinstance(value, int) else None
+    if path in ("fhash", "name"):
+        return str(value) if isinstance(value, (int, str)) else None
+    return value
 
 
 def compare(op, value, literal):

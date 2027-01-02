@@ -140,8 +140,10 @@ void add_rest_fields(dstd::String& sig,
     // gate subsumption. It lands in plan_signature (row-key identity) only.
     add(dstd::to_string(plan.time_scale));
     if (plan.time_range) {
-        add(dstd::double_text(plan.time_range->first));
-        add(dstd::double_text(plan.time_range->second));
+        for (const auto& edge :
+             {plan.time_range->first, plan.time_range->second})
+            add(trace::views::detail::edge_text(edge,
+                                                dstd::double_text(edge.us())));
     }
     for (const auto& a : plan.agg) {
         add(dstd::to_string(static_cast<int>(a.op)));

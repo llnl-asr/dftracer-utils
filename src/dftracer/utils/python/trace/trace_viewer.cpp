@@ -664,9 +664,32 @@ PyObject* tv_phase(PyObject* self, PyObject* arg) {
     return build(self, [&](const View& v) { return v.phase(ph); });
 }
 
+// An int keeps every digit from 0 to 2^64 - 1; any other number is a double.
+int to_time_bound(PyObject* value, void* out) {
+    auto& bound = *static_cast<trace::TimeBound*>(out);
+    if (PyIndex_Check(value)) {
+        PyObject* whole = PyNumber_Index(value);
+        if (whole == nullptr) return 0;
+        const unsigned long long us = PyLong_AsUnsignedLongLong(whole);
+        Py_DECREF(whole);
+        if (PyErr_Occurred() == nullptr) {
+            bound = static_cast<std::uint64_t>(us);
+            return 1;
+        }
+        PyErr_Clear();
+    }
+    const double us = PyFloat_AsDouble(value);
+    if (us == -1.0 && PyErr_Occurred() != nullptr) return 0;
+    bound = us;
+    return 1;
+}
+
 PyObject* tv_time_range(PyObject* self, PyObject* args) {
-    double begin = 0, end = 0;
-    if (!PyArg_ParseTuple(args, "dd", &begin, &end)) return nullptr;
+    trace::TimeBound begin = 0;
+    trace::TimeBound end = 0;
+    if (!PyArg_ParseTuple(args, "O&O&", to_time_bound, &begin, to_time_bound,
+                          &end))
+        return nullptr;
     return build(self, [&](const View& t) { return t.time_range(begin, end); });
 }
 

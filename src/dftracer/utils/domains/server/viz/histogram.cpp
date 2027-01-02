@@ -55,11 +55,11 @@ coro::CoroTask<HttpResponse> handle_viz_histogram(const HttpRequest& req,
         viz_window_view(req, params, fields, target_files, begin, end);
     auto mapped = co_await dv.map_batches<DurAcc>(
         [&fields](DurAcc& a, dstd::Span<const dstd::StringView> events) {
-            fields.for_each_event(events, [&a](dstd::StringView e) {
-                EventScalars s;
-                if (parse_event_scalars(e, s) && s.has_dur)
-                    a.durs.push_back(s.dur);
-            });
+            fields.for_each_event(events, HashUse::None,
+                                  [&a](const ReadEvent& e) {
+                                      if (e.scalars.has_dur)
+                                          a.durs.push_back(e.scalars.dur);
+                                  });
         },
         [](DurAcc&& x, DurAcc&& y) {
             x.durs.reserve(x.durs.size() + y.durs.size());

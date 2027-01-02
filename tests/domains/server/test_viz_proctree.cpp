@@ -313,6 +313,77 @@ TEST_CASE("the counters take the bytes of the same calls") {
     }
 }
 
+TEST_CASE("a node has the records whose pid reads as its number") {
+    const auto read = [](dstd::StringView fields, dstd::StringView args) {
+        return dstd::fmt<
+            "{\"name\":\"read\",\"cat\":\"POSIX\",\"tid\":1,{},"
+            "\"args\":{ {} }}\n">(fields, args);
+    };
+    const auto t = tree_of(
+        {metadata("HH", 1, "node01", "5"),
+         read(R"("ph":1,"pid":7,"ts":1000,"dur":5)", R"("ret":100)"),
+         read(R"("ph":"X","pid":"7","ts":"1001","dur":"5")", R"("ret":100)"),
+         read(R"("ph":1.0,"ts":1002.0,"dur":5.0)", R"("pid":7,"ret":100)"),
+         read(R"("ph":1,"args.pid":7,"ts":1003,"dur":-5)",
+              R"("hhash":5,"ret":100)"),
+         // None of these is a row or has a pid.
+         read(R"("ph":null,"pid":7,"ts":1004,"dur":5)", R"("ret":100)"),
+         read(R"("pid":7,"ts":1005,"dur":5)", R"("ph":1,"ret":100)"),
+         read(R"("ph":1,"pid":-7,"ts":1006,"dur":5)", R"("ret":100)"),
+         read(R"("ph":1,"pid":null,"ts":1007,"dur":5)", R"("pid":7,"ret":1)"),
+         read(R"("ph":1,"ts":1008,"dur":5)", R"("ret":100)"),
+         read(R"("ph":1,"pid":0,"ts":1009,"dur":5)", R"("ret":10)")});
+    REQUIRE(t.size() == 2);
+    CHECK(t.at(7).io_ops == 4);
+    CHECK(t.at(7).bytes == 400);
+    CHECK(t.at(7).io_busy == 15);
+    CHECK(t.at(7).first_ts == 1000);
+    CHECK(t.at(7).host == "node01");
+    CHECK(t.at(0).io_ops == 1);
+    CHECK(t.at(0).bytes == 10);
+}
+
+TEST_CASE(
+    "the rows of a statistic have the names and pids that a query reads") {
+    dstd::String text;
+    // Plain records, so that the file is a dftracer trace.
+    for (int i = 0; i < 20; ++i)
+        text += dstd::fmt<
+            "{\"ph\":1,\"name\":\"write\",\"cat\":\"c\",\"pid\":1,"
+            "\"tid\":1,\"ts\":{},\"dur\":5}\n">(1100 + i);
+    text +=
+        R"({"ph":1,"name":"read","cat":"c","pid":7,"tid":1,"ts":1000,"dur":5}
+{"ph":"X","name":5,"cat":"c","pid":"7","tid":1,"ts":1001,"dur":5}
+{"ph":1,"cat":"c","tid":1,"ts":1002,"dur":5,"args":{"name":"read","pid":7}}
+{"ph":1,"name":"read","cat":"c","pid":0,"tid":1,"ts":1003,"dur":5}
+{"ph":1,"name":"read","cat":"c","tid":1,"ts":1004,"dur":5}
+{"ph":1,"name":"read","cat":"c","pid":-7,"tid":1,"ts":1005,"dur":5}
+{"ph":null,"name":"read","cat":"c","pid":7,"tid":1,"ts":1006,"dur":5}
+{"ph":4.0,"name":"read","cat":"c","pid":7,"tid":1,"ts":1007,"dur":5}
+)";
+    const auto s = serve("viz_odd_stats", text);
+    using Counts = dstd::Map<dstd::String, std::uint64_t>;
+    const auto counts = [&](dstd::StringView params) {
+        const auto body = get(*s, dstd::fmt<"/api/viz/stats?{}">(params));
+        simdjson::dom::parser parser;
+        const auto root = parser.parse(simdjson::padded_string(body)).value();
+        Counts out;
+        for (const simdjson::dom::element row : root["names"].get_array())
+            out[dstd::String(row["name"].get_string().value())] =
+                row["count"].get_uint64().value();
+        return out;
+    };
+    // The first answer is from the summary and the filtered one from a scan.
+    for (const char* filter : {"", "&duql=dur%20%3E%200"}) {
+        CAPTURE(filter);
+        const dstd::StringView scan(filter);
+        CHECK(counts(dstd::fmt<"begin=0&end=2000&summary=2{}">(scan)) ==
+              Counts{{"5", 1}, {"read", 5}, {"write", 20}});
+        CHECK(counts(dstd::fmt<"begin=0&end=2000&group=pid&summary=2{}">(
+                  scan)) == Counts{{"", 2}, {"0", 1}, {"1", 20}, {"7", 3}});
+    }
+}
+
 TEST_CASE("a node has the host, the rank and the I/O of its process") {
     const auto t = tree_of(
         {metadata("HH", 10, "node01", "h1"), metadata("PR", 10, "rank", "7"),
@@ -329,4 +400,27 @@ TEST_CASE("a node has the host, the rank and the I/O of its process") {
     CHECK(t.at(20).host == "");
     CHECK(t.at(20).rank == "");
     CHECK(t.at(20).io_ops == 0);
+}
+
+TEST_CASE("the largest pid is a process and not one with no pid") {
+    const auto s = serve(
+        "viz_proctree_top",
+        "[\n"
+        R"({"name":"work","cat":"app","pid":7,"tid":7,"ts":1000,"dur":5,"ph":1})"
+        "\n"
+        R"({"name":"fork","cat":"POSIX","pid":7,"tid":7,"ts":1500,"dur":5,"ph":1,"args":{"ret":18446744073709551615}})"
+        "\n"
+        R"({"name":"work","cat":"app","pid":18446744073709551615,"tid":7,"ts":2000,"dur":5,"ph":1})"
+        "\n"
+        R"({"name":"work","cat":"app","pid":9,"tid":9,"ts":3000,"dur":5,"ph":1,"args":{"ppid":18446744073709551615}})"
+        "\n]\n");
+    const auto folder = get(*s, "/api/viz/proctree?ts_normalize=0");
+    CHECK(folder ==
+          get(*s, dstd::fmt<"/api/viz/proctree?ts_normalize=0&file={}">(
+                      s->dir.path() / "trace.pfw.gz")));
+    CHECK(folder.find(R"("pid":7,"parent":-1,)") != dstd::String::npos);
+    CHECK(folder.find(R"("pid":18446744073709551615,"parent":7,)") !=
+          dstd::String::npos);
+    CHECK(folder.find(R"("pid":9,"parent":18446744073709551615,)") !=
+          dstd::String::npos);
 }

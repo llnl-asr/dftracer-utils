@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/duql/query.h>
 #include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/index/record_schema.h>
 #include <dftracer/utils/trace/views/view.h>
@@ -184,6 +185,40 @@ TEST_SUITE("SchemaView") {
         for (const double v : dur.values<double>())
             max_dur = std::max(max_dur, v);
         CHECK(max_dur == 3.0);
+    }
+
+    TEST_CASE("the planned types of a call tree are those of its rows") {
+        register_log_schema();
+        TestEnvironment env(10);
+        const auto agree = [](const dataframe::LazyFrame& tree,
+                              std::size_t rows_wanted) {
+            const dataframe::Schema planned = tree.output_schema();
+            const dataframe::DataFrame got = run(tree.collect());
+            CHECK(got.num_rows() == rows_wanted);
+            REQUIRE(planned.fields.size() == got.names.size());
+            for (std::size_t i = 0; i < got.names.size(); ++i) {
+                CAPTURE(got.names[i]);
+                CHECK(planned.fields[i].name == got.names[i]);
+                CHECK(planned.fields[i].type.id == got.columns[i].type());
+            }
+        };
+        agree(view_of(write_log(env))
+                  .call_tree({"pid", "tid"}, "ts", "dur", "op"),
+              RECORDS - RECORDS / 100);
+
+        const dstd::Path plain = env.dir() / "late.pfw";
+        {
+            dftu_utils_test::FileOut out(plain);
+            out << "[\n"
+                   R"({"name":"a","cat":"c","pid":1,"tid":1,"ph":1,)"
+                   R"("ts":9223372036854775808,"dur":5,"args":{"at":-3}})"
+                   "\n";
+        }
+        const View late = view_of(gzip_pfw(plain));
+        agree(late.call_tree(), 1);
+        agree(late.call_tree({"pid", "tid"}, "args.at", "dur", "name"), 1);
+        agree(late.filter(ok(duql::Query::from_string("pid == 2"))).call_tree(),
+              0);
     }
 
     TEST_CASE("a declared field takes very large integers and their text") {

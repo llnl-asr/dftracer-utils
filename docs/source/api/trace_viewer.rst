@@ -206,7 +206,7 @@ A ``select`` of names after ``group_by`` / ``agg`` projects the aggregated outpu
    * - ``filter(pred)`` / ``duql(pred)`` / ``query(pred)``
      - Keep events matching the :doc:`duql <duql>` (e.g. ``'dur >= 1000 and cat == "POSIX"'``) or a columnar expression (``col("dur") > 1000``). A plain field predicate with only filters before it is pushed to the index; otherwise it filters the plan's rows.
    * - ``phase(name)``
-     - Restrict to a record family: ``"events"`` (``ph=1``), ``"counters"`` (``ph=2``), ``"aggregated"`` (rollup records), ``"metadata"`` (``ph=4``), or ``"any"``, which reads every record, metadata included, as rows the filters and aggregations see. Without a phase a viewer reads the record schema's ``data`` row set, which for dftracer traces leaves the metadata records out.
+     - Restrict to a record family: ``"events"`` (``ph=1``), ``"counters"`` (``ph=2``), ``"aggregated"`` (rollup records), ``"metadata"`` (``ph=4``), or ``"any"``, which reads every record, metadata and records with no ``ph`` included, as rows the filters and aggregations see. Without a phase a viewer reads the record schema's ``data`` row set, which for dftracer traces leaves those records out.
    * - ``time_range(begin, end)``
      - Keep the events that start in ``[begin, end)``. The occupancy aggregates (``busy``, ``concurrency``, ``utilization``, ``active``) instead take every event that overlaps the window, clipped to it. Metadata records are not windowed.
    * - ``time_bucket(interval_us, normalize_to=None)``
@@ -240,8 +240,9 @@ The two differ in these fields, for ``==``, ``<``, ``is_in`` and every other ope
      - ``view.filter(...)``
      - ``view.lazy().filter(...)``
    * - ``ph``
-     - The value in the record, such as the letter ``"X"``.
-     - The number of the phase, such as ``1``.
+     - The value in the record, such as ``"X"`` or an unknown ``"i"``.
+     - The number of the phase, such as ``1``, and null for an unknown one.
+       A letter is another name of the number.
    * - ``ts`` and ``dur``
      - The number in the record, with no ``time_scale``.
      - The number after ``time_scale``.
@@ -541,6 +542,7 @@ lane (rows sharing ``partition``, ``("pid", "tid")`` by default; ``ts`` /
 - ``call_tree(partition, ts, dur, name)`` returns a
   :class:`~dftracer.utils.LazyFrame` of the events plus ``level`` and
   ``parent_id`` (the containing event per lane).
+  The events of a dftracer trace with no ``pid`` or ``tid`` share a lane of their own.
 - ``flamegraph(partition, ts, dur, name)`` returns a
   :class:`~dftracer.utils.LazyFrame` that folds events by root-to-node
   ``name`` path, one row per node: ``node_id``, ``parent``, ``name``,

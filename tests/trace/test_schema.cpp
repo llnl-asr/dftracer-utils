@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/json/json_value.h>
+#include <dftracer/utils/json/value.h>
 #include <dftracer/utils/trace/event.h>
 #include <dftracer/utils/trace/schema.h>
 #include <doctest/doctest.h>
@@ -207,6 +208,50 @@ TEST_SUITE("schema") {
         CHECK(phase_to_int(RecordPhase::Aggregated) == 3);
         CHECK(phase_to_letter(RecordPhase::Complete) == 'X');
         CHECK(phase_to_letter(RecordPhase::Unknown) == '\0');
+    }
+
+    TEST_CASE("each reader gives one kind for one ph") {
+        const dstd::Pair<const char*, RecordKind> kinds[] = {
+            {R"({"ph":4})", RecordKind::Metadata},
+            {R"({"ph":4.0})", RecordKind::Metadata},
+            {R"({"ph":"M"})", RecordKind::Metadata},
+            {R"({"ph":"4"})", RecordKind::Metadata},
+            {R"({"p\u0068":"M"})", RecordKind::Metadata},
+            {R"({"ph":1})", RecordKind::Row},
+            {R"({"ph":1.0})", RecordKind::Row},
+            {R"({"ph":"X"})", RecordKind::Row},
+            {R"({"ph":"B"})", RecordKind::Row},
+            {R"({"ph":9})", RecordKind::Row},
+            {R"({"ph":true})", RecordKind::Row},
+            {R"({"ph":[1]})", RecordKind::Row},
+            {R"({"ph":{"a":1}})", RecordKind::Row},
+            {R"({"ph":null})", RecordKind::NoPhase},
+            {R"({"ph":[]})", RecordKind::NoPhase},
+            {R"({"ph":{}})", RecordKind::NoPhase},
+            {R"({"ts":1})", RecordKind::NoPhase},
+            {R"({"args":{"ph":1}})", RecordKind::NoPhase},
+            {R"({"args.ph":1})", RecordKind::NoPhase},
+        };
+        for (const auto& [line, kind] : kinds) {
+            CAPTURE(line);
+            const dstd::StringView text(line);
+            json::Document document;
+            auto record = document.parse(text);
+            REQUIRE(record.has_value());
+            CHECK(record_kind(*record, text.find('\\') ==
+                                           dstd::StringView::npos) == kind);
+            simdjson::dom::parser parser;
+            const simdjson::padded_string padded(text.data(), text.size());
+            simdjson::dom::object root;
+            REQUIRE(parser.parse(padded).get(root) == simdjson::SUCCESS);
+            CHECK(record_kind(root, text) == kind);
+            CHECK(record_kind(root, dstd::StringView()) == kind);
+        }
+        CHECK(leaves_out(RecordKind::NoPhase, false));
+        CHECK_FALSE(leaves_out(RecordKind::NoPhase, true));
+        CHECK(leaves_out(RecordKind::Metadata, false));
+        CHECK_FALSE(leaves_out(RecordKind::Row, false));
+        CHECK(leaves_out(RecordKind::None, true));
     }
 
     TEST_CASE("event type codec: integers, cat inference, unknown fallback") {

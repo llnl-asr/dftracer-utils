@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+import { NO_ID } from "../data/fields";
 import type { DensityBlock, ProcTreeNode, TraceEvent } from "../data/types";
 import { planAggregate } from "./aggregate";
 import { colorFor, colorSlot, contrastText, DENSITY_GREY, sliceKey } from "./color";
@@ -133,7 +134,7 @@ export function eventGroupValue(ev: TraceEvent, col: string): string {
 // The lane of an event or block: its thread, split by its group (undefined
 // when no column groups the lanes).
 export function laneKey(lane: { pid: unknown; tid: unknown }, group?: string): string {
-  const base = `${lane.pid}/${lane.tid}`;
+  const base = `${lane.pid ?? NO_ID}/${lane.tid ?? NO_ID}`;
   return group === undefined ? base : `${base}\u0000${group || NONE_GROUP}`;
 }
 

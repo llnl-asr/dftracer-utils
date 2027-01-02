@@ -92,7 +92,9 @@ coro::CoroTask<HttpResponse> handle_viz_counters(const HttpRequest& req,
 
     // Zoomed-out, unfiltered counter tracks come from the activity summary.
     const TraceFields fields(index.record_schema());
-    if (viz_summary_eligible(params, fields)) {
+    // Its totals are those of all processes.
+    if (viz_summary_eligible(params, fields) && params.get("pid").empty() &&
+        params.get("tid").empty()) {
         const auto ensured = co_await ensure_viz_summary(index);
         if (!ensured) co_return HttpResponse::from_error(ensured.error());
         const VizSummary* s = *ensured;
@@ -122,7 +124,7 @@ coro::CoroTask<HttpResponse> handle_viz_counters(const HttpRequest& req,
                            CounterAcc& acc,
                            dstd::Span<const dstd::StringView> events) {
         if (acc.ops.empty()) acc.init(nb);
-        fields.for_each_event(events, [&](dstd::StringView ev) {
+        fields.for_each_event(events, HashUse::None, [&](const ReadEvent& ev) {
             fold_counter(ev, begin, bucket_us, nb, acc);
         });
     };

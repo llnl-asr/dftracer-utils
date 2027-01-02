@@ -20,13 +20,13 @@ namespace dftracer::utils::trace {
 
 /// The result id of a text a filter refuses, and the marker of an id not looked
 /// up yet.
-inline constexpr std::uint32_t AGG_REJECT = 0xFFFFFFFFu;
+inline constexpr std::uint32_t AGG_REJECT = 0xFFFFFFFDu;
 inline constexpr std::uint32_t AGG_UNSET = 0xFFFFFFFEu;
 
-/// The (cat, name, host, extra, kind) of a partial, as result ids. The extra id
-/// is NO_ID for none. A per-file partial (see AggEventRules::file_rows) has
-/// NO_ID for the four ids and the file of its events in `file` and
-/// `file_text`.
+/// The (cat, name, host, extra, kind) of a partial, as result ids. An id is
+/// NO_ID for none and for an empty text. A per-file partial (see
+/// AggEventRules::file_rows) has NO_ID for the four ids and the file of its
+/// events in `file` and `file_text`.
 struct AggGroup {
     std::uint32_t cat;
     std::uint32_t name;
@@ -46,7 +46,7 @@ struct AggGroupHash {
 
 /// Sets `key.file` and `key.file_text` for the file hash text `fhash`, as the
 /// index fold keys it: a hash of 16 hex digits is its value and any other text
-/// is kept in `strings`. An empty text is no file.
+/// is kept in `strings`.
 void set_file_key(AggKey& key, dstd::StringView fhash,
                   dstd::StringIntern& strings);
 
@@ -64,6 +64,15 @@ class AggEventRules {
                                                                     window_cfg);
     }
 
+    bool is_before_end(std::uint64_t ts) const {
+        return q.ts_end == UINT64_MAX || ts < q.ts_end;
+    }
+
+    /// Whether the categories of a file, given as it spells them, tell the
+    /// ones of the query from others that differ only in case.
+    bool tells_categories(
+        const dstd::StringViewMap<std::uint64_t>& texts) const;
+
     const AggQuery& q;
     /// The query is answered from the per-file partials: it groups by file
     /// alone, so the events fold by (file, kind) in place of their category,
@@ -76,9 +85,16 @@ class AggEventRules {
     trace::index::schemas::dft::agg::AggregationConfig window_cfg;
     trace::index::schemas::dft::agg::AggregationConfig read_cfg;
     dstd::HashSet<dstd::String> categories;
+    /// The categories of `q` as it spells them.
+    dstd::HashSet<dstd::String> spelled_categories;
     dstd::HashSet<dstd::String> names;
     dstd::HashSet<dstd::String> hosts;
     dstd::Vector<std::uint64_t> pids;
+    /// The id of "" in `strings`.
+    std::uint32_t empty_text;
+    /// Whether the query compares or shows the start of an event.
+    bool reads_times = false;
+    bool has_time = false;
 };
 
 /// id -> result id, looked up once per id. Ids past MAX_CACHED_ID are looked up
@@ -114,8 +130,8 @@ class AggEventFolder {
                    const dstd::HashSet<AggGroup, AggGroupHash>* wanted);
 
    private:
-    /// The result id of a category text, lower-cased, REJECT when a filter does
-    /// not hold it.
+    /// The result id of a category text, lower-cased, NO_ID for none and REJECT
+    /// when a filter does not hold it.
     std::uint32_t read_cat(std::uint32_t id);
     std::uint32_t read_name(std::uint32_t id);
     std::uint32_t read_host(std::uint32_t id);

@@ -235,6 +235,8 @@ bool absent(const Zone& z) { return z.present && *z.present == 0; }
 bool histogram_has_events(const Zone& z, duql::CompareOp op,
                           std::uint64_t ts_val) {
     if (!z.histogram || z.histogram->empty()) return true;
+    // The end of a range is exclusive, so none holds the largest time.
+    if (ts_val >= UINT64_MAX - 1) return true;
     const auto& hist = *z.histogram;
     switch (op) {
         case duql::CompareOp::Gt:

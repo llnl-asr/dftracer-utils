@@ -92,8 +92,8 @@ class EngineAggFold : public UnitlessFold {
             select_events(batch, [&](const FoldEvent& ev) {
                 if (plan_->timed && ev.by_path && !ev.has_time_role)
                     return false;
-                if (ev.phase == RecordPhase::Metadata && !keep_metadata_ &&
-                    phase_target_ != RecordPhase::Metadata)
+                if (leaves_out(ev, keep_metadata_ ||
+                                       phase_target_ == RecordPhase::Metadata))
                     return false;
                 if (phase_target_ != RecordPhase::Unknown &&
                     ev.phase != phase_target_)

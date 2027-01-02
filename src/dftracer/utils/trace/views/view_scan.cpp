@@ -19,6 +19,7 @@
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/builtin_field.h>
 #include <dftracer/utils/duql/errc.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/json/record_parser.h>
@@ -314,6 +315,82 @@ dstd::Vector<dstd::String> needed_paths(const ViewPlan& plan) {
 
 }  // namespace
 
+std::uint16_t read_builtins(const ViewPlan& plan) {
+    using duql::BuiltinField;
+    std::uint16_t out = 0;
+    const auto add = [&out](BuiltinField field) {
+        if (field != BuiltinField::None && field != BuiltinField::Ph)
+            out |= duql::field_bit(field);
+    };
+    const dstd::Vector<dstd::String> paths = needed_paths(plan);
+    if (plan.select.empty() && plan.group_by.empty() && plan.agg.empty())
+        return duql::VALUE_FIELDS;
+    const auto add_span = [&add] {
+        add(BuiltinField::Ts);
+        add(BuiltinField::Dur);
+    };
+    for (const auto& path : paths) {
+        add(duql::builtin_field(path));
+        if (path == "te") add_span();
+        if (path == "io_cat") add(BuiltinField::Name);
+    }
+    if (std::any_of(plan.select.begin(), plan.select.end(), is_clip_token))
+        add_span();
+    if (plan.time_bucket_us != 0) add(BuiltinField::Ts);
+    for (const auto& gk : plan.group_by) {
+        switch (gk.kind) {
+            case GroupKey::Kind::Name:
+            case GroupKey::Kind::IoCat:
+                add(BuiltinField::Name);
+                break;
+            case GroupKey::Kind::Cat:
+                add(BuiltinField::Cat);
+                break;
+            case GroupKey::Kind::Pid:
+            case GroupKey::Kind::Rank:
+                add(BuiltinField::Pid);
+                break;
+            case GroupKey::Kind::Tid:
+                add(BuiltinField::Tid);
+                break;
+            case GroupKey::Kind::Fhash:
+            case GroupKey::Kind::FilePath:
+            case GroupKey::Kind::FileName:
+                add(BuiltinField::Fhash);
+                break;
+            case GroupKey::Kind::Hhash:
+            case GroupKey::Kind::HostName:
+                add(BuiltinField::Hhash);
+                break;
+            case GroupKey::Kind::AccPat:
+            case GroupKey::Kind::Arg:
+            case GroupKey::Kind::Field:
+            case GroupKey::Kind::Expr:
+                break;
+        }
+    }
+    return out;
+}
+
+void warn_unfit(const ViewPlan& plan, const UnfitValues& unfit,
+                dstd::Span<const ScanUnit> units) {
+    if (unfit.count == 0 || plan.is_inner_scan) return;
+    const auto unit =
+        std::find_if(units.begin(), units.end(),
+                     [&](const ScanUnit& u) { return u.seq == unfit.unit; });
+    if (unit == units.end()) return;
+    std::uint64_t line = unfit.line;
+    if (unit->start_byte > 0) {
+        trace::index::gzip::GzipMemberRecord member;
+        if (!unit->indexer || !unit->indexer->load().has_value() ||
+            !unit->indexer->find_member(unit->start_byte, member))
+            line = 0;
+        else
+            line += member.first_line_num - (member.opens_mid_line ? 0 : 1);
+    }
+    unfit.warn(unit->file_path, line);
+}
+
 namespace {
 
 // For a schema's time field: a timed plan reads only records with a numeric,
@@ -345,10 +422,18 @@ dstd::Result<void> add_time_conditions(const ViewPlan& plan,
             field, op, dstd::to_string(static_cast<long long>(v))));
     };
     if (plan.timed) bound(">=", 0);
+    auto edge = [&](dstd::StringView op, const TimeBound& at, double rounded) {
+        const auto whole = at.whole();
+        if (at.is_rounded() && vdef.time_factor == 1 && *whole <= INT64_MAX)
+            conds.push_back(dstd::fmt<"{} {} {}">(field, op, *whole));
+        else
+            bound(op, rounded);
+    };
     if (plan.time_range) {
-        bound("<", std::ceil(plan.time_range->second / vdef.time_factor));
+        const auto& [begin, end] = *plan.time_range;
+        edge("<", end, std::ceil(end.us() / vdef.time_factor));
         if (!vdef.window_overlap)
-            bound(">=", std::floor(plan.time_range->first / vdef.time_factor));
+            edge(">=", begin, std::floor(begin.us() / vdef.time_factor));
     }
     if (conds.empty()) return {};
     dstd::String q;
@@ -421,6 +506,7 @@ dstd::Result<ViewDefinition> make_vdef(const ViewPlan& plan,
     if (!vdef.time_path.empty())
         if (auto timed = add_time_conditions(plan, vdef); !timed)
             return timed.error();
+    if (!vdef.by_path) vdef.reads_builtins = read_builtins(plan);
     return vdef;
 }
 
@@ -434,6 +520,7 @@ ViewScannerInput make_scanner_input(const ScanUnit& u,
         .with_byte_range(u.start_byte, u.end_byte)
         .with_checkpoint_idx(u.checkpoint_idx)
         .with_view(vdef);
+    sin.unit_seq = u.seq;
     sin.indexer = u.indexer;
     if (u.query)
         sin.query = *u.query;
@@ -627,8 +714,8 @@ coro::CoroTask<dstd::Result<dstd::Vector<ScanUnit>>> gather_units(
                     to_note = trace::index::source_stat(f.file_path);
                 // Path-decoded files prune time through their time field.
                 if (plan.time_range && !vdef.by_path)
-                    pin.with_time_range(plan.time_range->first,
-                                        plan.time_range->second);
+                    pin.with_time_range(plan.time_range->first.us(),
+                                        plan.time_range->second.us());
 
                 ViewPlannerUtility planner;
                 auto planned = co_await planner(pin);
@@ -1019,7 +1106,12 @@ coro::CoroTask<dstd::Result<ExportStats>> for_each_scanned_batch(
     st.chunks_skipped = skipped;
     st.chunks_scanned = units.size();
     st.chunks_covered = member_units;
-    for (const auto& c : counts_v) c.add_to(st);
+    UnfitValues unfit;
+    for (const auto& c : counts_v) {
+        c.add_to(st);
+        unfit.merge(c.unfit);
+    }
+    warn_unfit(plan, unfit, units);
     st.truncated = produced.load(std::memory_order_relaxed) >= cap;
     for (auto* f : folds) {
         const auto committed = co_await f->finalize(covered);

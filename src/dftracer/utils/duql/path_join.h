@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/builtin_field.h>
 #include <dftracer/utils/duql/detail/ast.h>
 #include <dftracer/utils/json/path_walk.h>
 
@@ -28,6 +29,8 @@ struct PathJoin {
     dstd::String source;
     Keys path;
     Keys args;
+    /// The built-in field `source` names at the top of a record.
+    BuiltinField builtin = BuiltinField::None;
 };
 
 /// Joins `path` and its "args." form into `out`.

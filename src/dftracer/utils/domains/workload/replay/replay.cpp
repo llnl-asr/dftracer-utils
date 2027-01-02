@@ -21,9 +21,13 @@
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/string_arena.h>
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/builtin_field.h>
+#include <dftracer/utils/json/dom_form.h>
 #include <dftracer/utils/json/parser.h>
+#include <dftracer/utils/json/record_parser.h>
 #include <dftracer/utils/trace/event.h>
 #include <dftracer/utils/trace/index/gzip/checkpoint_indexer.h>
 #include <dftracer/utils/trace/internal/utils.h>
@@ -380,12 +384,54 @@ void ReplayEngine::execute(const Trace& trace, Lane& lane) {
     }
 }
 
+namespace {
+
+// Whether the record of `ev` may hold a field that the fast read did not take:
+// one of another type, or one among the args.
+bool needs_record(const trace::DFTracerEvent& ev) {
+    using enum trace::detail::TopMember;
+    if (ev.loose != 0 || !ev.name.data() || !ev.cat.data()) return true;
+    const dstd::Pair<trace::detail::TopMember, const char*> numbers[] = {
+        {TopPid, "pid"}, {TopTid, "tid"}, {TopTs, "ts"}, {TopDur, "dur"}};
+    for (const auto& [member, name] : numbers)
+        if (!(ev.members & member) && ev.args[name].exists()) return true;
+    for (const char* name : {"fhash", "hhash"})
+        if (ev.args[name].exists() && !ev.args[name].is_string()) return true;
+    return false;
+}
+
+}  // namespace
+
 bool ReplayEngine::parse_trace_json(json::JsonParser& parser, Trace& trace) {
     trace::DFTracerEvent ev;
     // parse_ondemand returns false only when no "ph" was found; other fields
     // are still populated. Match the legacy DOM-based behavior, which keyed
     // validity on a non-empty name and treated missing ph as Regular.
     trace::DFTracerEvent::parse_ondemand(parser, ev);
+
+    // ArgsValueProxy::get<string_view> returns a view directly into the
+    // variant's owned string without copying; we then intern so the view
+    // outlives ev/ArgsMap (which die at the end of this function).
+    auto fhash_sv = ev.args["fhash"].get<dstd::StringView>(dstd::StringView{});
+    auto hhash_sv = ev.args["hhash"].get<dstd::StringView>(dstd::StringView{});
+    dstd::StringArena strings;
+    if (needs_record(ev)) {
+        thread_local json::RecordParser records;
+        const dstd::StringView line = parser.text();
+        auto read = records.parse(line);
+        if (read.error()) read = json::parse_refused(records, line);
+        simdjson::dom::object root;
+        if (read.get_object().get(root) == simdjson::SUCCESS) {
+            trace::settle_fields(ev, root, line);
+            using duql::BuiltinField;
+            fhash_sv =
+                duql::read_builtin(BuiltinField::Fhash, root, strings, line)
+                    .text;
+            hhash_sv =
+                duql::read_builtin(BuiltinField::Hhash, root, strings, line)
+                    .text;
+        }
+    }
 
     if (ev.name.empty()) {
         return false;
@@ -399,11 +445,6 @@ bool ReplayEngine::parse_trace_json(json::JsonParser& parser, Trace& trace) {
     trace.duration = static_cast<double>(ev.dur);
     trace.time_end = trace.time_start + ev.dur;
 
-    // ArgsValueProxy::get<string_view> returns a view directly into the
-    // variant's owned string without copying; we then intern so the view
-    // outlives ev/ArgsMap (which die at the end of this function).
-    auto fhash_sv = ev.args["fhash"].get<dstd::StringView>(dstd::StringView{});
-    auto hhash_sv = ev.args["hhash"].get<dstd::StringView>(dstd::StringView{});
     trace.fhash = fhash_sv.empty() ? dstd::StringView{} : intern_sv(fhash_sv);
     trace.hhash = hhash_sv.empty() ? dstd::StringView{} : intern_sv(hhash_sv);
     trace.size =

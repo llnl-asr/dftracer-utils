@@ -6,8 +6,11 @@
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/evaluator.h>
 #include <dftracer/utils/duql/query.h>
+#include <dftracer/utils/duql/types.h>
 #include <dftracer/utils/trace/index/record_schema.h>
+#include <dftracer/utils/trace/time_metric.h>
 
 #include <utility>
 
@@ -41,7 +44,7 @@ struct ViewDefinition {
     /// Keep data records by time: those with begin <= ts < end, or, with
     /// `window_overlap`, those whose [ts, ts + dur) overlaps [begin, end).
     /// Metadata records are not windowed. nullopt keeps every record.
-    dstd::Optional<dstd::Pair<double, double>> window;
+    dstd::Optional<dstd::Pair<TimeBound, TimeBound>> window;
     bool window_overlap = false;
     /// Decode records by exact JSON path (decode_record) rather than as
     /// dftracer events.
@@ -65,6 +68,17 @@ struct ViewDefinition {
     /// A bare name a record lacks reads the field of that name under `args`
     /// (the record schema's `args_fallback`).
     bool args_fallback = true;
+    /// How a filter reads the fields of a record: those of a dftracer record
+    /// have the types of duql::read_builtin. `line` and
+    /// `unfit` are as in FieldRules.
+    duql::FieldRules field_rules(std::uint16_t* unfit,
+                                 dstd::StringView line = {}) const {
+        return {args_fallback, !by_path, line, unfit};
+    }
+    /// The duql::field_bit() of each built-in field, other than those that
+    /// `query` and `window` read, whose values the scan is for. The scan counts
+    /// the ones that do not fit their field.
+    std::uint16_t reads_builtins = 0;
     /// Drop lines that lack the query's byte needles before parsing them
     /// (trace::index::plan::Prefilter). Results are the same either way.
     bool prefilter = true;
@@ -73,6 +87,9 @@ struct ViewDefinition {
     ViewDefinition& with_description(dstd::StringView d);
     /// Set query from a DSL string. Silently ignored if parse fails.
     ViewDefinition& with_query(dstd::StringView query_str);
+    /// As above, with `$name` in the text read from `params`.
+    ViewDefinition& with_query(dstd::StringView query_str,
+                               const duql::Params& params);
     ViewDefinition& with_query(Query q);
 
     dstd::String to_json() const;

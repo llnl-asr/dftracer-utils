@@ -137,7 +137,7 @@ class Detector {
         for (std::size_t k = 0; k < conds.size(); ++k) {
             truth_[k] = duql::evaluate_truth(
                 duql::detail::QueryAccess::root(conds[k].query), record,
-                conds[k].args_fallback);
+                {.args_fallback = conds[k].args_fallback});
             if (truth_[k] == duql::Truth::No) {
                 metadata = true;
                 ++left_out_[k];

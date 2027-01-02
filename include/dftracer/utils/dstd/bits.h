@@ -71,6 +71,13 @@ inline bool add_overflow(T a, T b, T* out) {
     return __builtin_add_overflow(a, b, out);
 }
 
+/// Stores `a - b` in `*out` and returns true when the difference does not fit
+/// in `T`; the stored value is then the wrapped difference.
+template <typename T>
+inline bool sub_overflow(T a, T b, T* out) {
+    return __builtin_sub_overflow(a, b, out);
+}
+
 /// Stores `a * b` in `*out` and returns true when the product does not fit in
 /// `T`; the stored value is then the wrapped product.
 template <typename T>

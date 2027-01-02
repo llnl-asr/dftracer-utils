@@ -5,6 +5,9 @@
 #include <doctest/doctest.h>
 #include <trace/views/fold_shapes.h>
 
+#include <algorithm>
+#include <cstddef>
+
 using namespace dftracer::utils;
 using namespace fold_shapes;
 using dftracer::utils::trace::views::detail::DecodeHints;
@@ -35,7 +38,12 @@ TEST_SUITE("FoldShapes") {
                              /*needs_args=*/false) == read);
             if (!read) continue;
             with_args.args.clear();
-            with_args.specials.clear();
+            auto& specials = with_args.specials;
+            auto* const kept = std::remove_if(
+                specials.begin(), specials.end(), [](const auto& special) {
+                    return special.side == FoldEvent::Side::Args;
+                });
+            specials.resize(static_cast<std::size_t>(kept - specials.begin()));
             CHECK(describe(without_args, intern) ==
                   describe(with_args, intern));
         }

@@ -244,7 +244,9 @@ class Indexer:
         require_bloom: Build the bloom tier: True for the defaults, or a
             BloomConfig naming the args fields to index (default True).
         build_bloom: Build the bloom/stats/dimension tier (default True). Off
-            for aggregation-only consumers that never read it.
+            for aggregation-only consumers that never read it. An aggregation
+            over such an index reads the traces again, since this tier tells
+            which events have each field.
         aggregation_config: Settings of the aggregation tier, which every build
             builds (default: the standard config).
         parallelism: Number of parallel workers (0 = all cores).

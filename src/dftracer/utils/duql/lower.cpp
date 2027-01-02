@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/calendar.h>
 #include <dftracer/utils/common/column_name.h>
+#include <dftracer/utils/common/decimal.h>
+#include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/function.h>
+#include <dftracer/utils/dstd/int128.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -31,6 +34,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -1410,8 +1414,8 @@ class Lowering {
                     if (!role) return dstd::Unexpected(role.error());
                     constexpr double INF =
                         std::numeric_limits<double>::infinity();
-                    double low = -INF;
-                    double high = INF;
+                    TimeValue low{-INF, dstd::nullopt};
+                    TimeValue high{INF, dstd::nullopt};
                     if (n.low) {
                         const auto v = time_value(*n.low);
                         if (!v) return dstd::Unexpected(v.error());
@@ -1423,26 +1427,21 @@ class Lowering {
                         high = *v;
                     }
                     duql::PipelineTimeRange out{
-                        low, high, n.overlap, nullptr, {}};
-                    if (!(out.low <= out.high))
+                        low.value, high.value, n.overlap, nullptr, {}};
+                    if (!(out.low <= out.high) ||
+                        (low.whole && high.whole && *low.whole > *high.whole))
                         return fail(s.span, "'time_range' needs low <= high");
-                    const auto ts = [&] { return role_field(roles_->time); };
                     duql::TermPtr lower;
                     if (n.low)
-                        lower = n.overlap
-                                    ? make_term(duql::TBinary{
-                                          duql::TermOp::Gt,
-                                          make_term(duql::TBinary{
-                                              duql::TermOp::Add, ts(),
-                                              role_field(roles_->duration)}),
-                                          number_term(out.low)})
-                                    : make_term(
-                                          duql::TBinary{duql::TermOp::Ge, ts(),
-                                                        number_term(out.low)});
+                        lower = n.overlap ? ends_after(low)
+                                          : binary(duql::TermOp::Ge,
+                                                   role_field(roles_->time),
+                                                   time_term(low));
                     duql::TermPtr upper;
                     if (n.high)
-                        upper = make_term(duql::TBinary{duql::TermOp::Lt, ts(),
-                                                        number_term(out.high)});
+                        upper =
+                            binary(duql::TermOp::Lt, role_field(roles_->time),
+                                   time_term(high));
                     out.condition = dstd::to_shared_ptr(
                         lower && upper
                             ? make_term(duql::TBinary{duql::TermOp::And,
@@ -1458,7 +1457,7 @@ class Lowering {
                     const auto width_value = time_value(*n.width);
                     if (!width_value)
                         return dstd::Unexpected(width_value.error());
-                    const double width = *width_value;
+                    const double width = width_value->value;
                     if (!(width > 0))
                         return fail(n.width->span,
                                     "a bucket width must be positive");
@@ -1466,7 +1465,7 @@ class Lowering {
                     if (n.every) {
                         const auto step = time_value(*n.every);
                         if (!step) return dstd::Unexpected(step.error());
-                        every = *step;
+                        every = step->value;
                         if (!(*every > 0))
                             return fail(n.every->span,
                                         "a bucket step ('every') must be "
@@ -1476,7 +1475,7 @@ class Lowering {
                     if (n.at) {
                         const auto at = time_value(*n.at);
                         if (!at) return dstd::Unexpected(at.error());
-                        origin = *at;
+                        origin = at->value;
                     }
                     duql::TermPtr time = role_field(roles_->time);
                     if (origin != 0)
@@ -1508,10 +1507,10 @@ class Lowering {
                     if (n.low) {
                         const auto low = time_value(*n.low);
                         if (!low) return dstd::Unexpected(low.error());
-                        out.low = *low;
+                        out.low = low->value;
                         const auto high = time_value(*n.high);
                         if (!high) return dstd::Unexpected(high.error());
-                        out.high = *high;
+                        out.high = high->value;
                         if (!(*out.low <= *out.high))
                             return fail(s.span,
                                         "'fill from lo to hi' needs lo <= hi");
@@ -1801,13 +1800,13 @@ class Lowering {
         }
         const auto gap = time_value(*n.gap);
         if (!gap) return dstd::Unexpected(gap.error());
-        out.gap = *gap;
+        out.gap = gap->value;
         if (!(out.gap >= 0))
             return fail(n.gap->span, "a session gap is not negative");
         if (n.max) {
             const auto longest = time_value(*n.max);
             if (!longest) return dstd::Unexpected(longest.error());
-            out.span = *longest;
+            out.span = longest->value;
             if (!(out.span > 0))
                 return fail(n.max->span, "a session 'max' must be positive");
         }
@@ -1850,11 +1849,59 @@ class Lowering {
         return {};
     }
 
-    // A time in the unit of the time role: a number, a parameter, or a
-    // duration.
+    // A time in the unit of the time role. `whole` is the time itself when it
+    // is a whole number, which `value` can round.
+    struct TimeValue {
+        double value = 0;
+        dstd::Optional<dstd::int128_t> whole;
+    };
+
+    // `overflows` is the same step on whole numbers, kept while 128 bits hold
+    // its result.
+    template <class Op>
+    static TimeValue joined(const TimeValue& l, const TimeValue& r, Op op,
+                            bool (*overflows)(dstd::int128_t, dstd::int128_t,
+                                              dstd::int128_t*)) {
+        dstd::int128_t whole = 0;
+        if (l.whole && r.whole && !overflows(*l.whole, *r.whole, &whole))
+            return time_of_whole(whole);
+        return time_of(op(l.value, r.value));
+    }
+
+    static TimeValue time_of(double v) {
+        if (std::trunc(v) != v || !(std::abs(v) < 0x1p127))
+            return {v, dstd::nullopt};
+        return {v, static_cast<dstd::int128_t>(v)};
+    }
+
+    static TimeValue time_of_whole(dstd::int128_t v) {
+        return {static_cast<double>(v), v};
+    }
+
+    // `d` in units of `unit` nanoseconds.
+    Result<TimeValue> time_of(const Duration& d, Span span,
+                              std::int64_t unit) const {
+        const auto per = unit_ns(d.unit);
+        if (!per)
+            return fail(span, dstd::fmt<"Unknown duration unit '{}'">(d.unit));
+        const auto amount = common::parse_decimal(d.amount);
+        if (!amount || !std::isfinite(amount->nearest()))
+            return fail(span, "Invalid duration");
+        common::Decimal scaled = *amount;
+        std::int64_t divisor = unit;
+        for (; divisor % 10 == 0; divisor /= 10) --scaled.exponent;
+        if (dstd::bits::mul_overflow(scaled.digits, dstd::int128_t{*per},
+                                     &scaled.digits))
+            return time_of(amount->nearest() * static_cast<double>(*per) /
+                           static_cast<double>(unit));
+        if (const auto whole = scaled.whole(); whole && *whole % divisor == 0)
+            return time_of_whole(*whole / divisor);
+        return time_of(scaled.nearest() / static_cast<double>(divisor));
+    }
+
     // A time from numbers, parameters and durations, folded over `+`, `-`,
     // `*`, `/` and negation.
-    Result<double> time_value(const Expr& e) const {
+    Result<TimeValue> time_value(const Expr& e) const {
         if (const auto* b = std::get_if<Binary>(&e.node)) {
             const auto l = time_value(*b->left);
             if (!l) return dstd::Unexpected(l.error());
@@ -1862,14 +1909,27 @@ class Lowering {
             if (!r) return dstd::Unexpected(r.error());
             switch (b->op) {
                 case BinaryOp::Add:
-                    return *l + *r;
+                    return joined(*l, *r, std::plus<>{},
+                                  dstd::bits::add_overflow<dstd::int128_t>);
                 case BinaryOp::Sub:
-                    return *l - *r;
+                    return joined(*l, *r, std::minus<>{},
+                                  dstd::bits::sub_overflow<dstd::int128_t>);
                 case BinaryOp::Mul:
-                    return *l * *r;
+                    return joined(*l, *r, std::multiplies<>{},
+                                  dstd::bits::mul_overflow<dstd::int128_t>);
                 case BinaryOp::Div:
-                    if (*r == 0) return fail(e.span, "a time divides by zero");
-                    return *l / *r;
+                    if (r->value == 0)
+                        return fail(e.span, "a time divides by zero");
+                    if (l->whole && r->whole) {
+                        // The smallest whole number has no opposite.
+                        if (*r->whole == -1)
+                            return joined(
+                                time_of_whole(0), *l, std::minus<>{},
+                                dstd::bits::sub_overflow<dstd::int128_t>);
+                        if (*l->whole % *r->whole == 0)
+                            return time_of_whole(*l->whole / *r->whole);
+                    }
+                    return time_of(l->value / r->value);
                 default:
                     break;
             }
@@ -1879,23 +1939,21 @@ class Lowering {
             !std::holds_alternative<Literal>(u->operand->node)) {
             const auto v = time_value(*u->operand);
             if (!v) return dstd::Unexpected(v.error());
-            return -*v;
+            return joined(time_of_whole(0), *v, std::minus<>{},
+                          dstd::bits::sub_overflow<dstd::int128_t>);
         }
-        if (const auto* d = std::get_if<Duration>(&e.node)) {
-            const auto per = unit_ns(d->unit);
-            if (!per)
-                return fail(e.span,
-                            dstd::fmt<"Unknown duration unit '{}'">(d->unit));
-            double amount = 0;
-            if (dstd::from_chars_double(d->amount, amount).ec != std::errc{})
-                return fail(e.span, "Invalid duration");
-            return amount * static_cast<double>(*per) /
-                   static_cast<double>(roles_->time_ns_per_unit);
-        }
+        if (const auto* d = std::get_if<Duration>(&e.node))
+            return time_of(*d, e.span, roles_->time_ns_per_unit);
         const auto v = literal(e);
         if (!v) return dstd::Unexpected(v.error());
-        if (*v)
-            if (auto x = number((*v)->value)) return *x;
+        if (*v) {
+            const duql::LiteralValue& value = (*v)->value;
+            if (const auto* i = std::get_if<std::int64_t>(&value))
+                return time_of_whole(*i);
+            if (const auto* u = std::get_if<std::uint64_t>(&value))
+                return time_of_whole(*u);
+            if (const auto* d = std::get_if<double>(&value)) return time_of(*d);
+        }
         return fail(e.span,
                     "Expected a time: a number, a parameter, a duration, or "
                     "'+', '-', '*' or '/' over them");
@@ -1938,6 +1996,53 @@ class Lowering {
                 w.span,
                 dstd::fmt<"'{}' must be a finite non-negative distance">(what));
         return *v;
+    }
+
+    static duql::TermPtr binary(duql::TermOp op, duql::TermPtr l,
+                                duql::TermPtr r) {
+        return make_term(duql::TBinary{op, std::move(l), std::move(r)});
+    }
+
+    duql::TermPtr time_term(const TimeValue& v) const {
+        if (v.whole && *v.whole >= 0 && *v.whole <= UINT64_MAX)
+            return make_term(
+                duql::TConst{static_cast<std::uint64_t>(*v.whole)});
+        if (v.whole && *v.whole < 0 && *v.whole >= INT64_MIN)
+            return make_term(duql::TConst{static_cast<std::int64_t>(*v.whole)});
+        return number_term(v.value);
+    }
+
+    // `time + duration > low`. A sum past int64 is null, so this compares the
+    // duration with the distance from the start to `low`. The short form reads
+    // each field once, in file order, and is null for a start far past `low`.
+    duql::TermPtr ends_after(const TimeValue& low) const {
+        using duql::TermOp;
+        const auto ts = [&] { return role_field(roles_->time); };
+        const auto dur = [&] { return role_field(roles_->duration); };
+        const auto starts_after = [&] {
+            return binary(TermOp::Gt, ts(), time_term(low));
+        };
+        const auto past = [&](TermOp op, std::int64_t least) {
+            return binary(op, dur(), time_term(time_of_whole(least)));
+        };
+        if (!low.whole || *low.whole <= INT64_MAX)
+            return binary(
+                TermOp::Coalesce,
+                binary(TermOp::Lt, binary(TermOp::Sub, time_term(low), ts()),
+                       dur()),
+                binary(TermOp::And, starts_after(),
+                       past(TermOp::Ge, INT64_MIN)));
+        // The distance can pass int64 too, so both sides are `over` less.
+        const TimeValue over = time_of_whole(*low.whole - INT64_MAX);
+        auto longer =
+            binary(TermOp::And, binary(TermOp::Gt, dur(), time_term(low)),
+                   binary(TermOp::Ge, ts(), time_term(time_of_whole(0))));
+        auto after = binary(TermOp::And, starts_after(), past(TermOp::Ge, 0));
+        return binary(
+            TermOp::Or, binary(TermOp::Or, std::move(after), std::move(longer)),
+            binary(TermOp::Gt, binary(TermOp::Sub, dur(), time_term(over)),
+                   binary(TermOp::Sub, time_term(time_of_whole(INT64_MAX)),
+                          ts())));
     }
 
     duql::TermPtr number_term(double v) const {
@@ -2867,14 +2972,6 @@ class Lowering {
 
     // The duration `dur` in the unit of `other`: an integer when exact.
     Result<duql::TConst> duration(const Expr& dur, const Expr& other) const {
-        const auto& d = std::get<Duration>(dur.node);
-        const auto per = unit_ns(d.unit);
-        if (!per)
-            return fail(dur.span,
-                        dstd::fmt<"Unknown duration unit '{}'">(d.unit));
-        double amount = 0;
-        const auto r = dstd::from_chars_double(d.amount, amount);
-        if (r.ec != std::errc{}) return fail(dur.span, "Invalid duration");
         const auto unit = unit_of(other);
         if (!unit) return dstd::Unexpected(unit.error());
         if (!*unit)
@@ -2885,11 +2982,11 @@ class Lowering {
                     "a unit; write as_time(x, \"ns\") to give it one">(
                     dstd::String(
                         src_.substr(other.span.offset, other.span.length))));
-        const double v =
-            amount * static_cast<double>(*per) / static_cast<double>(**unit);
-        if (std::trunc(v) == v && v < 1.8e19)
-            return duql::TConst{static_cast<std::uint64_t>(v)};
-        return duql::TConst{v};
+        const auto v = time_of(std::get<Duration>(dur.node), dur.span, **unit);
+        if (!v) return dstd::Unexpected(v.error());
+        if (v->whole && *v->whole <= UINT64_MAX)
+            return duql::TConst{static_cast<std::uint64_t>(*v->whole)};
+        return duql::TConst{v->value};
     }
 
     Result<duql::TermPtr> operand(const Expr& e, const Expr& other) const {

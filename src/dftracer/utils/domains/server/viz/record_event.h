@@ -9,6 +9,7 @@
 
 #include <dftracer/utils/common/column_name.h>
 #include <dftracer/utils/domains/server/json_builder.h>
+#include <dftracer/utils/domains/server/viz/event_whole.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -18,6 +19,7 @@
 #include <dftracer/utils/json/record_parser.h>
 #include <dftracer/utils/json/value.h>
 #include <dftracer/utils/trace/index/record_schema.h>
+#include <dftracer/utils/trace/schema.h>
 #include <simdjson.h>
 
 #include <cmath>
@@ -64,10 +66,9 @@ inline dstd::String scalar_text(simdjson::dom::element el) {
 }
 
 // The timeline id of an entity or lane value (trace::index::entity_id).
-inline std::int64_t lane_id(simdjson::dom::element el) {
+inline EventWhole lane_id(simdjson::dom::element el) {
     if (el.is_int64()) return el.get_int64().value_unsafe();
-    if (el.is_uint64())
-        return static_cast<std::int64_t>(el.get_uint64().value_unsafe());
+    if (el.is_uint64()) return el.get_uint64().value_unsafe();
     if (el.is_double()) {
         const double d = el.get_double().value_unsafe();
         if (auto whole = dftracer::utils::trace::index::whole_int64(d))
@@ -79,6 +80,105 @@ inline std::int64_t lane_id(simdjson::dom::element el) {
     }
     return dftracer::utils::trace::index::entity_id(scalar_text(el));
 }
+
+// The whole number `v`, nothing for any other value. A record that spells a
+// number another way comes here in its plain form (make_plain).
+inline dstd::Optional<EventWhole> event_whole(simdjson::dom::element v) {
+    if (v.is_int64()) return EventWhole(v.get_int64().value_unsafe());
+    if (v.is_uint64()) return EventWhole(v.get_uint64().value_unsafe());
+    return dstd::nullopt;
+}
+
+inline dstd::Optional<EventWhole> event_whole(json::Value& v) {
+    const dstd::StringView token = v.raw();
+    const auto read = [&](auto whole) -> dstd::Optional<EventWhole> {
+        const char* const end = token.data() + token.size();
+        const auto [at, error] = dstd::from_chars(token, whole);
+        if (error != std::errc() || at != end) return dstd::nullopt;
+        return EventWhole(whole);
+    };
+    return token.starts_with('-') ? read(std::int64_t{0})
+                                  : read(std::uint64_t{0});
+}
+
+// The top-level fields that nearly every viz fold reads. `name` and `cat`
+// borrow the parse buffer, so copy them before the next parse.
+struct EventScalars {
+    double ts = 0;
+    double dur = 0;
+    bool has_ts = false;
+    bool has_dur = false;
+    bool has_pid = false;
+    // Whether a built-in field is not in its plain form (make_plain).
+    bool is_odd = false;
+    // The built-in fields that the record has, as duql::field_bit.
+    std::uint16_t seen = 0;
+    trace::RecordPhase phase = trace::RecordPhase::Unknown;
+    EventWhole pid = NO_ID;
+    EventWhole tid = NO_ID;
+    dstd::StringView name;
+    dstd::StringView cat;
+};
+
+// Reads the fields of `root` in one walk. A key that repeats keeps its first
+// value, as a key lookup does. False when `root` is no object or, read on
+// demand, broken.
+bool parse_event_scalars(simdjson::dom::element root, EventScalars& out);
+bool parse_event_scalars(json::Value& root, EventScalars& out);
+
+enum class PlainForm : std::uint8_t {
+    None,       // the record has no phase, so it is no event
+    AsIs,       // it already is plain, and `out` is as it was
+    Rewritten,  // `out` holds it
+};
+
+// Writes the dftracer record `root` to `out` with the value that the engine
+// reads for each built-in field in the member of its name: a number as digits,
+// a text as a string and a value that does not fit as null.
+PlainForm make_plain(json::Value& root, dstd::String& out);
+
+// Whether a fold reads "fhash" or "hhash" or keeps the text of its events. The
+// search for a hash that is no text costs one that does not.
+enum class HashUse : bool { None, Read };
+
+// The use of a fold that groups by the column or columns `group`.
+inline HashUse hash_use(dstd::StringView group) {
+    return group.find("hash") == dstd::StringView::npos ? HashUse::None
+                                                        : HashUse::Read;
+}
+
+// Whether the dftracer record `raw`, whose walk gave `event`, is known to be
+// plain, but for its hashes when `use` is None. False when only make_plain can
+// tell.
+bool is_plain(const EventScalars& event, dstd::StringView raw, HashUse use);
+
+// The event `text` of a fold with HashUse::None, to keep: `hold` gets it when
+// a hash of it is no text.
+dstd::StringView with_text_hashes(dstd::StringView text, dstd::String& hold);
+
+// A record read as a trace event. The views last until the next read of the
+// reader that gave it.
+struct ReadEvent {
+    simdjson::dom::element root;
+    dstd::StringView text;
+    EventScalars scalars;
+};
+
+class EventReader {
+   public:
+    // Reads the dftracer record `raw` in its plain form. False when it is no
+    // event or no JSON object.
+    bool read(dstd::StringView raw, HashUse use, ReadEvent& out);
+
+    // Reads `text`, which is a trace event already.
+    bool parse(dstd::StringView text, ReadEvent& out);
+
+   private:
+    json::RecordParser parser_;
+    json::Document document_;
+    dstd::String buffer_;
+    dstd::String plain_;
+};
 
 // Where each trace field of the served records lives. dftracer traces keep
 // their own names; a path schema maps them to its roles and a label field.
@@ -152,10 +252,10 @@ struct TraceFields {
             "name", dstd::StringView(text.empty() ? fallback_label : text));
         b.append_comma();
         const auto pid = at(entity);
-        b.append_key_value("pid", pid ? lane_id(*pid) : std::int64_t{0});
+        b.append_key_value("pid", pid ? lane_id(*pid) : EventWhole(0));
         b.append_comma();
         const auto tid = at(lane);
-        b.append_key_value("tid", tid ? lane_id(*tid) : std::int64_t{0});
+        b.append_key_value("tid", tid ? lane_id(*tid) : EventWhole(0));
         if (const auto ts = number(at(time))) {
             b.append_comma();
             b.append_key_value("ts", std::llround(*ts * time_us));
@@ -174,29 +274,48 @@ struct TraceFields {
         return true;
     }
 
-    // Calls `fn(root, event)` with the path record `raw` read as a trace
-    // event, parsed on demand; both last until `fn` returns.
+    // Calls `fn(root, event, scalars)` with the record `raw` read as a trace
+    // event; all last until `fn` returns. `record` is `raw` read on demand.
     template <typename Fn>
-    void with_event(dstd::StringView raw, Fn&& fn) const {
+    void with_event(json::Value& record, dstd::StringView raw, HashUse use,
+                    Fn&& fn) const {
         thread_local dftracer::utils::json::Document document;
         thread_local dstd::String ev;
-        if (!to_event(raw, ev)) return;
+        if (by_path) {
+            if (!to_event(raw, ev)) return;
+        } else {
+            EventScalars scalars;
+            if (!parse_event_scalars(record, scalars)) return;
+            const PlainForm form = is_plain(scalars, raw, use)
+                                       ? PlainForm::AsIs
+                                       : make_plain(record, ev);
+            if (form == PlainForm::AsIs) fn(record, raw, scalars);
+            if (form != PlainForm::Rewritten) return;
+        }
         auto parsed = document.parse(ev);
-        if (parsed) fn(*parsed, dstd::StringView(ev));
+        EventScalars scalars;
+        if (parsed && parse_event_scalars(*parsed, scalars))
+            fn(*parsed, dstd::StringView(ev), scalars);
     }
 
-    // Calls `fn` with each of `events` as a trace event; the view it gets
-    // lasts until `fn` returns.
+    // A copy of the event `text` of a fold with HashUse::None, to keep.
+    dstd::String kept_text(dstd::StringView text) const {
+        dstd::String hold;
+        return dstd::String(by_path ? text : with_text_hashes(text, hold));
+    }
+
+    // Calls `fn` with each of `events` as a ReadEvent, which lasts until `fn`
+    // returns.
     template <typename Fn>
-    void for_each_event(dstd::Span<const dstd::StringView> events,
+    void for_each_event(dstd::Span<const dstd::StringView> events, HashUse use,
                         Fn&& fn) const {
-        if (!by_path) {
-            for (auto e : events) fn(e);
-            return;
-        }
+        thread_local EventReader reader;
         thread_local dstd::String ev;
-        for (auto e : events)
-            if (to_event(e, ev)) fn(dstd::StringView(ev));
+        ReadEvent event;
+        for (const auto raw : events)
+            if (by_path ? to_event(raw, ev) && reader.parse(ev, event)
+                        : reader.read(raw, use, event))
+                fn(event);
     }
 };
 

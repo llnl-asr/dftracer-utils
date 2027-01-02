@@ -769,9 +769,8 @@ def test_index_records_of_failed_reads_have_no_size_bounds(tmp_path):
 
 
 def test_collect_index_records_cat_filter_matches_collect(tmp_path):
-    """A cat filter must not be silently dropped by collect_index_records. The tier
-    stores cat lowercased, so an equality/membership literal is folded to match
-    (case-insensitively), and collect_index_records agrees with collect()."""
+    """The tier stores cat lowercased, but a filter compares the spelling of the
+    trace, so the groups count the events that the same filter lists."""
     import gzip
 
     from dftracer.utils.index import AggregationConfig
@@ -794,17 +793,17 @@ def test_collect_index_records_cat_filter_matches_collect(tmp_path):
         ix.ensure()
 
     def count(q):
-        tv = TraceViewer([p], index_dir=idx).filter(q).group_by("name").agg("count")
+        events = TraceViewer([p], index_dir=idx).filter(q)
+        tv = events.group_by("name").agg("count")
         c = tv.collect()
         reg = tv.collect_index_records().regular
         cn = 0 if c is None else int(sum(c["count"].to_list()))
         rn = 0 if reg is None else int(sum(reg["count"].to_list()))
-        return cn, rn
+        return events.collect().num_rows, cn, rn
 
-    # Both cases and the set form match, and collect_index_records never silently empties.
-    for q in ('cat == "posix"', 'cat == "POSIX"', 'cat in ["POSIX", "STDIO"]'):
-        cn, rn = count(q)
-        assert cn == rn > 0, (q, cn, rn)
+    assert count('cat == "POSIX"') == (20, 20, 20)
+    assert count('cat in ["POSIX", "STDIO"]') == (30, 30, 30)
+    assert count('cat == "posix"') == (0, 0, 0)
 
 
 def _make_trace_with_fh(path, pid):

@@ -10,7 +10,10 @@
 #include <dftracer/utils/domains/server/viz/scan.h>
 #include <dftracer/utils/domains/server/viz_api.h>
 #include <dftracer/utils/domains/server/viz_summary.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/map.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <doctest/doctest.h>
@@ -487,6 +490,231 @@ TEST_SUITE("viz_run") {
         CHECK(saturate_i64(-42.9) == -42);
     }
 
+    TEST_CASE("a pid or tid past 2^53 is its own lane") {
+        const auto dir = dftu_utils_test::make_unique_test_path("viz_big_ids");
+        const std::uint64_t ids[] = {9007199254740992u, 9007199254740993u,
+                                     9223372036854775807u, 9223372036854775808u,
+                                     18446744073709551613u};
+        dstd::String t = "[\n";
+        for (const std::uint64_t id : ids)
+            dstd::fmt_append<
+                R"({"name":"read","cat":"POSIX","ts":1000,"dur":4,"ph":1,)"
+                R"("pid":{},"tid":{}})"
+                "\n">(t, id, id);
+        t += "]\n";
+        auto index = build_index(t, dir);
+        Router router;
+        register_viz_api(router, *index);
+        for (const dstd::StringView view :
+             {"/api/viz/density?width=1000", "/api/viz/events?summary=1"}) {
+            const auto ask = [&](dstd::StringView more) {
+                return events_of(get_body(
+                    router, dstd::fmt<"{}&begin=0&end=2000&ts_normalize=0{}">(
+                                view, more)));
+            };
+            CAPTURE(view);
+            CHECK(ask("") == 5);
+            for (const std::uint64_t id : ids) {
+                CHECK(ask(dstd::fmt<"&pid={}">(id)) == 1);
+                CHECK(ask(dstd::fmt<"&pid={}&tid={}">(id, id)) == 1);
+            }
+        }
+        const auto tree =
+            get_body(router, "/api/viz/proctree?begin=0&end=2000");
+        CHECK(tree.find("9007199254740992") != dstd::String::npos);
+        CHECK(tree.find("9007199254740993") != dstd::String::npos);
+    }
+
+    TEST_CASE("the largest id is not the id of an event that has none") {
+        constexpr std::uint64_t TOP = std::numeric_limits<std::uint64_t>::max();
+        const auto dir = dftu_utils_test::make_unique_test_path("viz_top_id");
+        dstd::String t = "[\n";
+        const auto add = [&t](std::uint64_t ts, dstd::StringView ids) {
+            dstd::fmt_append<
+                R"({"name":"read","cat":"POSIX","ts":{},"dur":4,"ph":1{}})"
+                "\n">(t, ts, ids);
+        };
+        add(1000, "");
+        add(1000, R"(,"pid":null,"tid":1)");
+        add(1000, R"(,"pid":18446744073709551615,"tid":18446744073709551615)");
+        add(1000, R"(,"pid":18446744073709551615,"tid":1)");
+        add(1000, R"(,"pid":18446744073709551614,"tid":1)");
+        add(1000, R"(,"pid":1,"tid":1)");
+        t += "]\n";
+        auto index = build_index(t, dir);
+        Router router;
+        register_viz_api(router, *index);
+        // The summary answers the first one and a scan the others.
+        for (const dstd::StringView view :
+             {"/api/viz/density?width=1000",
+              "/api/viz/density?width=1000&duql=dur%20%3E%200",
+              "/api/viz/events?summary=1"}) {
+            const auto ask = [&](dstd::StringView more) {
+                return events_of(get_body(
+                    router, dstd::fmt<"{}&begin=0&end=2000&ts_normalize=0{}">(
+                                view, more)));
+            };
+            CAPTURE(view);
+            CHECK(ask("") == 6);
+            CHECK(ask("&pid=-1") == 2);
+            CHECK(ask("&tid=-1") == 1);
+            CHECK(ask(dstd::fmt<"&pid={}">(TOP)) == 2);
+            CHECK(ask(dstd::fmt<"&pid={}">(TOP - 1)) == 1);
+            CHECK(ask(dstd::fmt<"&pid={}&tid={}">(TOP, TOP)) == 1);
+            CHECK(ask(dstd::fmt<"&pid={}&tid=1">(TOP)) == 1);
+            for (const dstd::StringView none :
+                 {"-1abc", "1abc", "-2", "18446744073709551616"})
+                CHECK(ask(dstd::fmt<"&pid={}">(none)) == 0);
+            for (const auto& [clause, want] :
+                 {dstd::Pair<dstd::StringView, double>{
+                      R"(lanes=[{"field":"pid","value":{}}])", 2},
+                  {R"(filters=[{"field":"pid","op":"=","value":{}}])", 2},
+                  {R"(filters=[{"field":"ts","op":">=","value":{}}])", 0},
+                  {R"(filters=[{"field":"ts","op":"<","value":{}}])", 6}}) {
+                dstd::String more(clause);
+                more.replace(more.find("{}"), 2, dstd::to_string(TOP));
+                CHECK(ask(dstd::fmt<"&{}">(more)) == want);
+            }
+        }
+        // Six events at one time in five lanes.
+        simdjson::dom::parser parser;
+        const auto body = get_body(
+            router,
+            "/api/viz/density?width=1000&begin=0&end=9000000&ts_normalize=0");
+        auto root = parser.parse(simdjson::padded_string(body));
+        REQUIRE(!root.error());
+        dstd::Map<dstd::String, std::uint64_t> lanes;
+        for (auto block : root.value()["density"].get_array())
+            lanes[dstd::fmt<"{} {}">(
+                dstd::StringView(simdjson::minify(block["pid"].value())),
+                dstd::StringView(simdjson::minify(block["tid"].value())))] +=
+                block["count"].get_uint64().value();
+        CHECK(lanes == dstd::Map<dstd::String, std::uint64_t>{
+                           {"-1 -1", 1},
+                           {"-1 1", 1},
+                           {"1 1", 1},
+                           {"18446744073709551614 1", 1},
+                           {"18446744073709551615 1", 1},
+                           {"18446744073709551615 18446744073709551615", 1}});
+    }
+
+    TEST_CASE("a time filter keeps each digit of a time past int64") {
+        const auto dir = dftu_utils_test::make_unique_test_path("viz_top_ts");
+        dstd::String trace = "[\n";
+        for (const std::uint64_t ts : {UINT64_MAX, UINT64_MAX - 1})
+            dstd::fmt_append<R"({"name":"read","cat":"POSIX","ts":{},"ph":1,)"
+                             R"("dur":1000000000000000000,"pid":1,"tid":1})"
+                             "\n">(trace, ts);
+        auto index = build_index(trace + "]\n", dir);
+        Router router;
+        register_viz_api(router, *index);
+        for (const auto& [filter, want] :
+             {dstd::Pair<dstd::StringView, double>{
+                  R"("op":">=","value":18446744073709551615)", 1},
+              {R"("op":">=","value":"18446744073709551615")", 1},
+              {R"("op":">","value":18446744073709551614)", 1},
+              {R"("op":"=","value":18446744073709551614)", 1},
+              {R"("op":">=","value":18446744073709551614)", 2},
+              {R"("op":">","value":18446744073709551615)", 0}}) {
+            CAPTURE(filter);
+            for (const dstd::StringView view :
+                 {"density?width=1000", "events?summary=1"})
+                CHECK(events_of(get_body(
+                          router,
+                          dstd::fmt<"/api/viz/{}&begin=0&end=2e19&"
+                                    "ts_normalize=0&filters=[{\"field\":"
+                                    "\"ts\",{}}]">(view, filter))) == want);
+            simdjson::dom::parser parser;
+            const auto stats = parser.parse(simdjson::padded_string(
+                get_body(router, dstd::fmt<"/api/viz/stats?begin=0&end=2e19&"
+                                           "ts_normalize=0&filters=[{\"field\":"
+                                           "\"ts\",{}}]">(filter))));
+            CHECK(stats["count"].get_double().value() == want);
+        }
+    }
+
+    TEST_CASE("a value that makes no filter shows no event") {
+        const auto dir =
+            dftu_utils_test::make_unique_test_path("viz_no_filter");
+        auto index = build_index(closed_trace(), dir);
+        Router router;
+        register_viz_api(router, *index);
+        const auto ask = [&](dstd::StringView more) {
+            return events_of(get_body(
+                router, dstd::fmt<"/api/viz/events?begin=999000&end=1007000"
+                                  "&summary=1&ts_normalize=0&{}">(more)));
+        };
+        CHECK(ask(R"(filters=[{"field":"dur","op":">=","value":"40"}])") ==
+              100);
+        CHECK(ask(R"(filters=[{"field":"dur","op":">=","value":"40k"}])") == 0);
+    }
+
+    TEST_CASE("a duration of 2^64-1 keeps its size") {
+        const auto dir = dftu_utils_test::make_unique_test_path("viz_top_dur");
+        auto index = build_index(
+            "[\n"
+            R"({"name":"read","cat":"POSIX","ts":5,"dur":18446744073709551615,"ph":1,"pid":1,"tid":1})"
+            "\n"
+            R"({"name":"read","cat":"POSIX","ts":9,"dur":3,"ph":1,"pid":1,"tid":1})"
+            "\n]\n",
+            dir);
+        Router router;
+        register_viz_api(router, *index);
+        CHECK(events_in(router, 0, 100) == 2);
+        const VizSummary* s = index->viz_summary();
+        REQUIRE(s != nullptr);
+        CHECK(s->max_dur == std::numeric_limits<std::uint64_t>::max());
+    }
+
+    TEST_CASE("only the time of the event itself moves") {
+        using TM = TraceIndex::TimeMetric;
+        const auto moved = [](dstd::StringView event, TM metric) {
+            return normalize_event_ts(dstd::String(event), 1000, metric);
+        };
+        CHECK(moved(R"({"args":{"ts":5000,"dur":8},"ts": 3000 ,"dur":7})",
+                    TM::Us) ==
+              R"({"args":{"ts":5000,"dur":8},"ts": 2000 ,"dur":7})");
+        CHECK(moved(R"( {"dur":9000,"args":{"ts":5},"ts":51000,"ts":7})",
+                    TM::Ns) == R"( {"dur":9,"args":{"ts":5},"ts":50,"ts":7})");
+        CHECK(moved(R"({"\u0074s":3000,"args":{"ts":1}})", TM::Us) ==
+              R"({"\u0074s":2000,"args":{"ts":1}})");
+        CHECK(moved(R"({"args":{"ts":5000}})", TM::Us) ==
+              R"({"args":{"ts":5000}})");
+        CHECK(moved(R"({"ts":9007199254741993})", TM::Us) ==
+              R"({"ts":9007199254740993})");
+    }
+
+    TEST_CASE("a lane and a filter of the id -1 find the events with none") {
+        const auto dir = dftu_utils_test::make_unique_test_path("viz_no_id");
+        const dstd::String t =
+            "[\n"
+            R"({"name":"read","cat":"POSIX","ts":10,"dur":4,"ph":1,"tid":1})"
+            "\n"
+            R"({"name":"read","cat":"POSIX","ts":20,"dur":4,"ph":1,"pid":7})"
+            "\n"
+            R"({"name":"read","cat":"POSIX","ts":30,"dur":4,"ph":1,"pid":null,"tid":null})"
+            "\n"
+            R"({"name":"read","cat":"POSIX","ts":40,"dur":4,"ph":1,"pid":7,"tid":1})"
+            "\n]\n";
+        auto index = build_index(t, dir);
+        Router router;
+        register_viz_api(router, *index);
+        const auto ask = [&](dstd::StringView more) {
+            return events_of(get_body(
+                router, dstd::fmt<"/api/viz/events?begin=0&end=99&summary=1"
+                                  "&ts_normalize=0&{}">(more)));
+        };
+        CHECK(ask("pid=-1") == 2);
+        CHECK(ask(R"(lanes=[{"field":"pid","value":-1}])") == 2);
+        CHECK(ask(R"(lanes={"field":"tid","value":"-1"})") == 2);
+        CHECK(ask(R"(lanes=[{"field":"pid","value":-1},)"
+                  R"({"field":"tid","value":-1}])") == 1);
+        CHECK(ask(R"(filters=[{"field":"pid","op":"=","value":-1}])") == 2);
+        CHECK(ask(R"(filters=[{"field":"tid","op":"=","value":"-1"}])") == 2);
+        CHECK(ask(R"(lanes=[{"field":"pid","value":7}])") == 2);
+        CHECK(ask(R"(filters=[{"field":"pid","op":"=","value":7}])") == 2);
+    }
+
     TEST_CASE("the levels cover the run and keep records outside it whole") {
         auto dir = dftu_utils_test::make_unique_test_path("viz_run_levels");
         auto index = build_index(closed_trace(), dir);
@@ -557,15 +785,14 @@ TEST_SUITE("viz_run") {
     TEST_CASE("a deep zoom finds the long events the summary had no room for") {
         constexpr int LONG_EVENTS = 40'000;
         const auto dir = dftu_utils_test::make_unique_test_path("viz_long");
-        // Fractions, as the list keeps whole times only. The first events are
-        // the widest, so each list keeps them.
+        // The first events are the widest, so each list keeps them.
         constexpr int WIDEST = 100;
         dstd::String t = "[\n";
         for (int i = 0; i < LONG_EVENTS; ++i)
             t += "{\"name\":\"read\",\"cat\":\"POSIX\",\"ts\":" +
-                 dstd::to_string(1000000 + i) + ".5,\"dur\":" +
+                 dstd::to_string(1000000 + i) + ",\"dur\":" +
                  dstd::to_string(i < WIDEST ? 200000 : 100000 + i % 1000) +
-                 ".6,\"ph\":1,\"pid\":7,\"tid\":1}\n";
+                 ",\"ph\":1,\"pid\":7,\"tid\":1}\n";
         t += "]\n";
         const dstd::String run = "[\n" + start_event(1000000, 7) +
                                  end_record(1000000 + 3 * LONG_EVENTS, 7) +
@@ -623,15 +850,14 @@ TEST_SUITE("viz_run") {
         CHECK(cut.wide == full.wide);
     }
 
-    // The list keeps 1000.75 to 1102.25 as 1000 to 1102.
-    TEST_CASE("a listed event with a fraction keeps its own times") {
+    TEST_CASE("a listed event reads a time that is a text") {
         const auto dir =
             dftu_utils_test::make_unique_test_path("viz_list_frac");
         REQUIRE(dstd::fs::create_directories(dir).has_value());
         gzip_member_helpers::write_single_member(
             dir / "events.pfw.gz",
-            "[\n{\"name\":\"read\",\"cat\":\"POSIX\",\"ts\":1000.75,"
-            "\"dur\":101.5,\"ph\":1,\"pid\":7,\"tid\":1}\n]\n");
+            "[\n{\"name\":\"read\",\"cat\":\"POSIX\",\"ts\":\"1000\","
+            "\"dur\":102.0,\"ph\":1,\"pid\":7,\"tid\":1}\n]\n");
         auto index = build_index(
             "[\n" + start_event(1000, 7) + end_record(4200, 7) + "]\n", dir);
         Router router;
@@ -639,42 +865,77 @@ TEST_SUITE("viz_run") {
         const auto at = [&](dstd::StringView route) {
             return get_body(router, route);
         };
-        // It is open until 1102.25.
-        CHECK(events_of(at("/api/viz/density?begin=1102&end=1112&summary=2"
+        // It is open until 1102.
+        CHECK(events_of(at("/api/viz/density?begin=1101&end=1112&summary=2"
                            "&width=1000&lookback=200&ts_normalize=0")) == 1);
-        CHECK(calls_of(at("/api/viz/stats?begin=1102&end=1112"
+        CHECK(calls_of(at("/api/viz/stats?begin=1101&end=1112"
                           "&ts_normalize=0")) == 1);
         // A window this wide is drawn from the summary.
-        CHECK(events_of(at("/api/viz/density?begin=1102&end=1202&summary=2"
+        CHECK(events_of(at("/api/viz/density?begin=1101&end=1202&summary=2"
                            "&width=1000&ts_normalize=0")) == 1);
         // An empty or a reversed window holds none of it.
         CHECK(calls_of(at("/api/viz/stats?begin=1101&end=1101"
                           "&ts_normalize=0")) == 0);
         CHECK(calls_of(at("/api/viz/stats?begin=1101&end=1050"
                           "&ts_normalize=0")) == 0);
-        // It starts inside this window, so the list must not add it again.
-        CHECK(events_of(at("/api/viz/density?begin=1000.5&end=1010.5&summary=2"
-                           "&width=1000&lookback=200&ts_normalize=0")) == 1);
+        // It and the start record start inside this window, so the list must
+        // not add it again.
+        CHECK(events_of(at("/api/viz/density?begin=1000&end=1010.5&summary=2"
+                           "&width=1000&lookback=200&ts_normalize=0")) == 2);
         REQUIRE(index->viz_summary()->long_events.size() == 1);
         CHECK(index->viz_summary()->long_threshold_us < 101);
-        // The shortest event drawn is 101 long, then 102.
+        // The shortest event drawn is 101 long, then 102, then 103.
         CHECK(events_of(at("/api/viz/events?begin=0&end=32320&summary=1"
                            "&width=320&ts_normalize=0")) == 1);
         CHECK(events_of(at("/api/viz/events?begin=0&end=32560&summary=1"
                            "&width=320&ts_normalize=0")) == 1);
         CHECK(events_of(at("/api/viz/events?begin=0&end=32640&summary=1"
+                           "&width=320&ts_normalize=0")) == 1);
+        CHECK(events_of(at("/api/viz/events?begin=0&end=32960&summary=1"
                            "&width=320&ts_normalize=0")) == 0);
+        // The client gets numbers.
+        const auto shown = at("/api/viz/events?begin=0&end=2000&summary=1");
+        CHECK(shown.find(R"("ts":0,)") != dstd::String::npos);
+        CHECK(shown.find(R"("dur":102,)") != dstd::String::npos);
+    }
+
+    // A time with a fraction is no time, for the summary and for a scan.
+    TEST_CASE("an event whose time has a fraction is in no view") {
+        const auto dir = dftu_utils_test::make_unique_test_path("viz_fraction");
+        REQUIRE(dstd::fs::create_directories(dir).has_value());
+        gzip_member_helpers::write_single_member(
+            dir / "events.pfw.gz",
+            "[\n{\"name\":\"read\",\"cat\":\"POSIX\",\"ts\":1000.75,"
+            "\"dur\":101,\"ph\":1,\"pid\":7,\"tid\":1}\n"
+            "{\"name\":\"read\",\"cat\":\"POSIX\",\"ts\":1000,"
+            "\"dur\":101.5,\"ph\":1,\"pid\":7,\"tid\":1}\n]\n");
+        auto index = build_index(
+            "[\n" + start_event(1000, 7) + end_record(4200, 7) + "]\n", dir);
+        Router router;
+        register_viz_api(router, *index);
+        CHECK(events_of(
+                  get_body(router,
+                           "/api/viz/density?begin=1050&end=1060&summary=2"
+                           "&width=1000&lookback=200&ts_normalize=0")) == 0);
+        CHECK(
+            events_of(get_body(router,
+                               "/api/viz/density?begin=1050&end=1150&summary=2"
+                               "&width=1000&ts_normalize=0")) == 0);
+        CHECK(calls_of(get_body(router,
+                                "/api/viz/stats?begin=1050&end=1150"
+                                "&ts_normalize=0")) == 0);
+        CHECK(index->viz_summary()->long_events.empty());
     }
 
     TEST_CASE("a short event just before a fractional window is found") {
         const auto dir =
             dftu_utils_test::make_unique_test_path("viz_short_frac");
-        auto index = build_index(
-            "[\n" + start_event(1000, 7) +
-                "{\"name\":\"read\",\"cat\":\"POSIX\",\"ts\":1000.25,"
-                "\"dur\":50,\"ph\":1,\"pid\":7,\"tid\":1}\n" +
-                end_record(4200, 7) + "]\n",
-            dir);
+        auto index =
+            build_index("[\n" + start_event(1000, 7) +
+                            "{\"name\":\"read\",\"cat\":\"POSIX\",\"ts\":1000,"
+                            "\"dur\":50,\"ph\":1,\"pid\":7,\"tid\":1}\n" +
+                            end_record(4200, 7) + "]\n",
+                        dir);
         Router router;
         register_viz_api(router, *index);
         CHECK(events_of(
@@ -735,31 +996,34 @@ TEST_SUITE("viz_run") {
         CHECK(!in(other, 5000, 5001, 0));
         CHECK(!in(longer, 1050, 1060, 200));
         CHECK(!in(earlier, 400, 600, 0));
-        const dstd::StringView own = R"({"ts":1000.75,"dur":101})";
+        const dstd::StringView own = R"({"ts":1000,"dur":102})";
         CHECK(in(own, 1101.5, 1200, 0));
-        CHECK(!in(own, 1101.75, 1200, 0));
-        CHECK(!in(own, 900, 1000.5, 0));
-        CHECK(in(own, 1050, 1060, 101));
-        CHECK(!in(own, 1050, 1060, 101.5));
+        CHECK(!in(own, 1102, 1200, 0));
+        CHECK(!in(own, 900, 1000, 0));
+        CHECK(in(own, 1050, 1060, 102));
+        CHECK(!in(own, 1050, 1060, 102.5));
     }
 
-    TEST_CASE("a record of negative length outside the run counts once") {
-        const auto dir = dftu_utils_test::make_unique_test_path("viz_negative");
-        REQUIRE(dstd::fs::create_directories(dir).has_value());
-        gzip_member_helpers::write_single_member(
-            dir / "events.pfw.gz",
-            "[\n"
-            R"({"name":"read","cat":"POSIX","ts":500,"dur":-10,"ph":1,)"
-            R"("pid":7,"tid":1})"
-            "\n]\n");
-        auto index = build_index(
-            "[\n" + start_event(1000, 7) + end_record(4200, 7) + "]\n", dir);
-        Router router;
-        register_viz_api(router, *index);
-        CHECK(events_in(router, 400, 600) == 1);
-        const auto& listed = index->viz_summary()->long_events;
-        REQUIRE(listed.size() == 1);
-        CHECK(listed[0].end == listed[0].begin);
+    TEST_CASE("a record of negative length is one with no length") {
+        for (const char* dur : {R"(,"dur":-10)", ""}) {
+            CAPTURE(dur);
+            const auto dir =
+                dftu_utils_test::make_unique_test_path("viz_negative");
+            REQUIRE(dstd::fs::create_directories(dir).has_value());
+            gzip_member_helpers::write_single_member(
+                dir / "events.pfw.gz",
+                dstd::fmt<"[\n{}\n]\n">(
+                    dstd::fmt<
+                        R"({"name":"read","cat":"POSIX","ts":500{},"ph":1,)"
+                        R"("pid":7,"tid":1})">(dur)));
+            auto index = build_index(
+                "[\n" + start_event(1000, 7) + end_record(4200, 7) + "]\n",
+                dir);
+            Router router;
+            register_viz_api(router, *index);
+            CHECK(events_in(router, 400, 600) == 0);
+            CHECK(index->viz_summary()->long_events.empty());
+        }
     }
 
     // A double steps by 256 here, so the list keeps the end 88 too early.
@@ -884,13 +1148,13 @@ TEST_SUITE("viz_run") {
         CHECK(kept);
     }
 
-    // A time just past the run's end rounds down into the last cell.
-    TEST_CASE("a fractional time at the run end is counted once") {
+    // The run's end is in the last cell.
+    TEST_CASE("an event at the run end is counted once") {
         dstd::String t = "[\n";
         t += start_event(1000000, 7);
         t += event(1000100, 7);
         t += end_record(1002000, 7);
-        t += "{\"name\":\"read\",\"cat\":\"POSIX\",\"ts\":1002000.5,"
+        t += "{\"name\":\"read\",\"cat\":\"POSIX\",\"ts\":1002000,"
              "\"dur\":0,\"ph\":1,\"pid\":7,\"tid\":1}\n";
         t += event(9000000, 7);
         t += "]\n";

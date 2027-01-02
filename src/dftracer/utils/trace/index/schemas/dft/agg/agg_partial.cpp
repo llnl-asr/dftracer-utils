@@ -427,31 +427,33 @@ void AggPartial::clear() {
     bin_interval = 0;
 }
 
-void AggPartial::observe(std::uint64_t pid, std::uint64_t tid,
+void AggPartial::observe(dstd::Optional<std::uint64_t> pid,
+                         dstd::Optional<std::uint64_t> tid,
                          std::uint64_t file_id) {
-    pids.insert(pid);
-    tids.insert(tid);
-    pid_tids.insert(pid_tid_id(pid, tid));
+    if (pid) pids.insert(*pid);
+    if (tid) tids.insert(*tid);
+    if (pid && tid) pid_tids.insert(pid_tid_id(*pid, *tid));
     if (file_id != 0) {
         files.insert(file_id);
-        pid_files.insert(pid_file_id(pid, file_id));
+        if (pid) pid_files.insert(pid_file_id(*pid, file_id));
     }
 }
 
-void AggPartial::add_span(std::uint64_t pid, std::uint64_t ts_in,
-                          std::uint64_t end) {
+void AggPartial::add_span(dstd::Optional<std::uint64_t> pid,
+                          std::uint64_t ts_in, std::uint64_t end) {
     if (ts_in < ts) ts = ts_in;
     if (end > te) te = end;
     if (ts_in > ts_last_start) ts_last_start = ts_in;
+    if (!pid) return;
     const auto it = std::lower_bound(
-        pid_spans.begin(), pid_spans.end(), pid,
+        pid_spans.begin(), pid_spans.end(), *pid,
         [](const PidSpan& s, std::uint64_t p) { return s.pid < p; });
-    if (it != pid_spans.end() && it->pid == pid) {
+    if (it != pid_spans.end() && it->pid == *pid) {
         if (ts_in < it->first) it->first = ts_in;
         if (end > it->last) it->last = end;
         return;
     }
-    pid_spans.insert(it, PidSpan{pid, ts_in, end});
+    pid_spans.insert(it, PidSpan{*pid, ts_in, end});
 }
 
 void AggPartial::merge(const AggPartial& other) {

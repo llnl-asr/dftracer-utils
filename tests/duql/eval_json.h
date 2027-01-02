@@ -13,7 +13,7 @@ inline bool eval_json(const dftracer::utils::duql::Query& q,
                       bool args_fallback = true) {
     return dftracer::utils::duql::evaluate(
         dftracer::utils::duql::detail::QueryAccess::root(q), event,
-        args_fallback);
+        {.args_fallback = args_fallback});
 }
 
 #endif  // DFTRACER_UTILS_TESTS_DUQL_EVAL_JSON_H

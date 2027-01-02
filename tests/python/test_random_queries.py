@@ -35,7 +35,6 @@ from .random_queries_common import (  # noqa: E402
     ARROW,
     BAG,
     CHANGES,
-    DECLARED,
     ELEMENTS,
     FORMS,
     FRAMES,
@@ -62,7 +61,6 @@ from .random_queries_common import (  # noqa: E402
     TraceWay,
     Way,
     are_close,
-    cell_of,
     check,
     check_bits,
     check_series,
@@ -82,10 +80,8 @@ from .random_queries_common import (  # noqa: E402
     states_of,
     steps_of,
     trace_queries,
-    value_at,
     ways,
     widen,
-    write_traces,
 )
 
 NAN, INF = float("nan"), float("inf")
@@ -134,87 +130,6 @@ FAULTS = {
         ["0", "1", "2", "3"],
         "['1', '3', '",
         "budget",
-    ),
-}
-
-
-def event(at: int = 0, **fields: Any) -> dict[str, Any]:
-    args = {"r": at, **fields.pop("args", {})}
-    return {"name": "n", "ph": "X", "ts": at, "dur": 1, **fields, "args": args}
-
-
-def ask(folder: Path, query: str, *events: dict[str, Any]) -> dict[str, list[str]]:
-    return cells(TraceViewer(write_traces([[[*events]]], folder)[0]).duql(query).collect())
-
-
-FIELD_FAULTS = {
-    "empty-text": Fault(
-        "a column gives null for an empty top-level text; the docs say that it is a value",
-        lambda u: any(e.get(n) == "" for n, e in u.reads("name", "cat")),
-        lambda d: ask(d, "select name", event(name="")),
-        {"name": [""]},
-        "{'name': ['None']}",
-    ),
-    "zero-int": Fault(
-        "a pid, tid or ts that is missing, null, negative or no integer is 0 in a column",
-        lambda u: any(
-            (v := cell_of(e, n)) is None or v < 0 or e.get(n) != v
-            for n, e in u.reads("pid", "tid", "ts")
-        ),
-        lambda d: ask(d, "sort args.r | select pid", event(pid=-1), event(1), event(2, pid="7")),
-        {"pid": ["-1", "None", "None"]},
-        "['0', '0', '0']",
-    ),
-    "negative-dur": Fault(
-        "a negative dur is null in a column",
-        lambda u: any((cell_of(e, n) or 0) < 0 for n, e in u.reads("dur")),
-        lambda d: ask(d, "select dur", event(dur=-1)),
-        {"dur": ["-1"]},
-        "['None']",
-    ),
-    "no-fallback": Fault(
-        "a column of a built-in field does not read the arg where the record has no such field",
-        lambda u: any(n not in e and n in e["args"] for n, e in u.reads(*DECLARED, "cat")),
-        lambda d: ask(d, 'where cat == "c" | select cat', event(args={"cat": "c"})),
-        {"cat": ["c"]},
-        "['None']",
-    ),
-    "cat-number": Fault(
-        "a cat, fhash or hhash that is a number is null in a column",
-        lambda u: any(isinstance(value_at(e, n), int) for n, e in u.reads("cat", "fhash", "hhash")),
-        lambda d: ask(d, "where cat == 5 | select cat", event(cat=5)),
-        {"cat": ["5"]},
-        "['None']",
-    ),
-    "top-hash": Fault(
-        "a column fhash or hhash reads only the arg, not the top-level field that a filter reads",
-        lambda u: any(
-            n in e and (e[n] is not None or n in e["args"]) for n, e in u.reads("fhash", "hhash")
-        ),
-        lambda d: ask(d, 'where fhash == "t" | select fhash', event(fhash="t")),
-        {"fhash": ["t"]},
-        "['None']",
-    ),
-    "other-ph": Fault(
-        "a query drops a record whose ph is no X, C or M, also with from all",
-        lambda u: any(e["ph"] in ("i", 7) for e in u.kept),
-        lambda d: ask(d, "sort args.r | select args.r", event(), event(1, ph="i")),
-        {"args.r": ["0", "1"]},
-        "{'args.r': ['0']}",
-    ),
-    "dotted-key": Fault(
-        "a filter finds the top-level key 'args.a', a column does not",
-        lambda u: any("a" not in e["args"] and n in e for n, e in u.reads("args.a")),
-        lambda d: ask(d, "where args.a == 5 | select args.a", event(**{"args.a": 5})),
-        {"args.a": ["5"]},
-        "['None']",
-    ),
-    "wrong-type": Fault(
-        "a filter finds a value of a type that its field is not declared with, which reads as null",
-        lambda u: u.retyped or u.late_retyped and u.way.route != "duql",  # a plan moves it up
-        lambda d: ask(d, "where name == 5 | select args.r, name", event(name=5)),
-        {"args.r": [], "name": []},
-        "{'args.r': ['0'], 'name': ['None']}",
     ),
 }
 
@@ -361,12 +276,6 @@ def test_random_queries(spill_dir: Path) -> None:
     )
 
 
-def meets(query: TraceQuery, way: TraceWay) -> bool:
-    """Whether ``query`` shows a known fault on ``way``."""
-    use = query.use.on(way, query.frame)
-    return any(f.hits(use) for f in FIELD_FAULTS.values())
-
-
 def ask_trace(data: Any, theme: str, seen: Counter[str], spill_dir: Path) -> None:
     made_by = {"": trace_queries, "lists": list_queries}.get(theme)
     query = data.draw(made_by() if made_by else field_queries(theme))
@@ -386,15 +295,12 @@ def ask_trace(data: Any, theme: str, seen: Counter[str], spill_dir: Path) -> Non
         more = [data.draw(st.sampled_from(late))] if late else []
         for state in ("fresh", data.draw(st.sampled_from(["warm", "indexed"])), *more):
             way = TraceWay(route, state, threads, batch)
-            if meets(query, way):
-                continue
             with tempfile.TemporaryDirectory(dir=spill_dir) as folder:
                 try:
                     got = run_trace(query, way, Path(folder))
                     keyed = query.keyed and route == "duql"
                     problem = judge_trace(query, got, keyed)
-                    viewed = query.source == "data" and not meets(query, TraceWay("frame"))
-                    if state == "indexed" and route == "duql" and viewed:
+                    if state == "indexed" and route == "duql" and query.source == "data":
                         files = sorted(map(str, Path(folder).glob("part*")))
                         trace = TraceViewer(files, index_dir=f"{folder}/index")
                         frame, counts = trace.filter(query.where)._collect_counted()
@@ -403,7 +309,7 @@ def ask_trace(data: Any, theme: str, seen: Counter[str], spill_dir: Path) -> Non
                 except Exception as e:
                     problem = f"{type(e).__name__}: {e}"
             assert problem is None, f"{problem}\n\n{trace_script(query, way)}"
-            seen.update([route, state, *query.use.marks])
+            seen.update([route, state, *query.marks])
 
 
 def test_random_trace_queries(spill_dir: Path) -> None:
@@ -748,11 +654,11 @@ class StillWrong(Exception):
     """The engine has the known fault, as the table describes it."""
 
 
-@pytest.mark.parametrize("name", [*FAULTS, *FIELD_FAULTS])
+@pytest.mark.parametrize("name", [*FAULTS])
 @pytest.mark.xfail(strict=True, raises=StillWrong)
 def test_known_fault(name: str, spill_dir: Path) -> None:
     """When one passes, delete it from its table, so that the random queries meet it again."""
-    fault = (FAULTS | FIELD_FAULTS)[name]
+    fault = FAULTS[name]
     try:
         got = fault.repro(spill_dir)
     except (DFTUtilsError, KeyError, ValueError) as e:

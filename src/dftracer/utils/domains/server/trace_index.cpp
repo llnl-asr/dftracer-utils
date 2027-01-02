@@ -58,6 +58,13 @@ namespace dftracer::utils::domains::server {
 
 namespace {
 
+// The whole time nearest to `us`, held in the range of a time.
+std::uint64_t whole_micros(double us) {
+    if (!(us > 0)) return 0;
+    return us >= 0x1p64 ? UINT64_MAX
+                        : static_cast<std::uint64_t>(std::round(us));
+}
+
 // The file's time bounds for the timeline, in microseconds. A path schema's
 // span from its time role's zonemap to the latest time plus the longest
 // duration. Events without a clock sit at ts 0, so a dftracer file starts at
@@ -88,10 +95,8 @@ dstd::Result<dftracer::utils::trace::index::gzip::TimeBounds> timeline_bounds(
                     dur->second * trace::index::micros_per(roles.duration_unit);
         }
         bounds.valid = true;
-        bounds.min_timestamp_us = static_cast<std::uint64_t>(
-            std::llround(std::max(0.0, time->first * time_us)));
-        bounds.max_timestamp_us =
-            static_cast<std::uint64_t>(std::llround(std::max(0.0, end)));
+        bounds.min_timestamp_us = whole_micros(time->first * time_us);
+        bounds.max_timestamp_us = whole_micros(end);
         return bounds;
     }
     auto found =
@@ -99,13 +104,21 @@ dstd::Result<dftracer::utils::trace::index::gzip::TimeBounds> timeline_bounds(
             snapshot, file);
     if (!found) return found.error();
     auto bounds = *found;
-    if (!bounds.valid || bounds.min_timestamp_us != 0) return bounds;
     const auto scalar = trace::index::scalar_stats(snapshot, file);
     if (!scalar) return scalar.error();
-    const auto& stats = *scalar;
-    if (stats &&
-        stats->stats.min_nonzero_timestamp_us <= bounds.max_timestamp_us)
-        bounds.min_timestamp_us = stats->stats.min_nonzero_timestamp_us;
+    if (!*scalar) return bounds;
+    // A chunk with an odd ts or dur has no bounds of its own.
+    const auto& stats = (*scalar)->stats;
+    if (stats.min_timestamp_us <= stats.max_timestamp_us) {
+        bounds.valid = true;
+        bounds.min_timestamp_us =
+            std::min(bounds.min_timestamp_us, stats.min_timestamp_us);
+        bounds.max_timestamp_us =
+            std::max(bounds.max_timestamp_us, stats.max_timestamp_us);
+    }
+    if (bounds.valid && bounds.min_timestamp_us == 0 &&
+        stats.min_nonzero_timestamp_us <= bounds.max_timestamp_us)
+        bounds.min_timestamp_us = stats.min_nonzero_timestamp_us;
     return bounds;
 }
 
@@ -282,6 +295,14 @@ namespace {
 // another fingerprint is not loaded, and the stored viz results go with it.
 constexpr std::uint32_t VIZ_SUMMARY_FORMAT_VERSION = 1;
 
+// The id that the summary keeps as `bits`. A dftracer record has no negative
+// id, so there only the bits of NO_ID are one. The entity of a path schema is
+// an int64.
+EventWhole id_of(std::uint64_t bits, bool is_signed) {
+    if (is_signed || bits == NO_ID.bits) return static_cast<std::int64_t>(bits);
+    return bits;
+}
+
 // Counts the bytes of a value, so a writer can take them in one block.
 struct ByteCounter {
     std::size_t size = 0;
@@ -291,9 +312,14 @@ struct ByteCounter {
 template <class Out>
 struct BasicBufWriter {
     Out b;
+    bool signed_ids = false;
+    bool holds_ids = true;
     void u32(std::uint32_t v) { raw(v); }
     void u64(std::uint64_t v) { raw(v); }
-    void i64(std::int64_t v) { u64(static_cast<std::uint64_t>(v)); }
+    void id(EventWhole v) {
+        holds_ids = holds_ids && id_of(v.bits, signed_ids) == v;
+        u64(v.bits);
+    }
     void dbl(double v) { raw(v); }
     void str(dstd::StringView s) {
         u64(s.size());
@@ -312,6 +338,7 @@ using BufWriter = BasicBufWriter<dstd::String>;
 struct BufReader {
     const char* p;
     const char* end;
+    bool signed_ids = false;
     bool ok = true;
     std::uint32_t u32() {
         std::uint32_t v = 0;
@@ -333,7 +360,7 @@ struct BufReader {
         p += 8;
         return v;
     }
-    std::int64_t i64() { return static_cast<std::int64_t>(u64()); }
+    EventWhole id() { return id_of(u64(), signed_ids); }
     double dbl() {
         double v = 0;
         if (!ok || p + 8 > end) {
@@ -397,8 +424,8 @@ void write_spans(BasicBufWriter<Out>& w,
     for (const auto& s : spans) {
         w.u64(s.begin);
         w.u64(s.end);
-        w.i64(s.pid);
-        w.i64(s.tid);
+        w.id(s.pid);
+        w.id(s.tid);
         w.u32(s.name_id);
         w.str(s.json);
     }
@@ -411,8 +438,8 @@ bool read_spans(BufReader& r, dstd::Vector<VizSummary::AppSpan>& spans) {
     for (auto& s : spans) {
         s.begin = r.u64();
         s.end = r.u64();
-        s.pid = r.i64();
-        s.tid = r.i64();
+        s.pid = r.id();
+        s.tid = r.id();
         s.name_id = r.u32();
         s.json = r.str();
     }
@@ -454,8 +481,8 @@ void serialize_summary(BasicBufWriter<Out>& w, const VizSummary& s) {
         wvec_lvl(lv.ops);
         w.u64(lv.lanes.size());
         for (const auto& l : lv.lanes) {
-            w.i64(l.pid);
-            w.i64(l.tid);
+            w.id(l.pid);
+            w.id(l.tid);
             w.u64(l.cells.size());
             for (std::uint32_t bk : l.buckets) w.u32(bk);
             for (const auto& c : l.cells) {
@@ -499,8 +526,8 @@ void serialize_summary(BasicBufWriter<Out>& w, const VizSummary& s) {
 
     w.u64(s.procs.size());
     for (const auto& p : s.procs) {
-        w.i64(p.pid);
-        w.i64(p.ppid);
+        w.id(p.pid);
+        w.id(p.ppid);
         w.u64(p.first_ts);
         w.u64(p.bytes);
         w.u64(p.io_ops);
@@ -513,8 +540,8 @@ void serialize_summary(BasicBufWriter<Out>& w, const VizSummary& s) {
     w.u64(s.forks.size());
     for (const auto& f : s.forks) {
         w.u64(f.ts);
-        w.i64(f.pid);
-        w.i64(f.child);
+        w.id(f.pid);
+        w.id(f.child);
     }
 
     w.dbl(s.fine_bucket_us);
@@ -523,8 +550,8 @@ void serialize_summary(BasicBufWriter<Out>& w, const VizSummary& s) {
         w.str(c.name);
         w.str(c.key);
         w.str(c.cat);
-        w.i64(c.pid);
-        w.i64(c.tid);
+        w.id(c.pid);
+        w.id(c.tid);
         w.u64(c.buckets.size());
         for (auto bk : c.buckets) w.u32(bk);
         for (double x : c.sum) w.dbl(x);
@@ -535,7 +562,7 @@ void serialize_summary(BasicBufWriter<Out>& w, const VizSummary& s) {
     w.dbl(s.agg_interval_us);
     w.u64(s.agg_interval_by_pid.size());
     for (const auto& [pid, us] : s.agg_interval_by_pid) {
-        w.i64(pid);
+        w.id(pid);
         w.dbl(us);
     }
 }
@@ -584,8 +611,8 @@ bool deserialize_summary(BufReader& r, VizSummary& s) {
         if (!r.fits(nlanes, 8 * 2 + 8)) return false;
         lv.lanes.resize(nlanes);
         for (auto& l : lv.lanes) {
-            l.pid = r.i64();
-            l.tid = r.i64();
+            l.pid = r.id();
+            l.tid = r.id();
             std::uint64_t ncells = r.u64();
             if (!r.fits(ncells, 4 + 4 + 8 + 4 + 4)) return false;
             l.buckets.resize(ncells);
@@ -642,8 +669,8 @@ bool deserialize_summary(BufReader& r, VizSummary& s) {
     if (!r.fits(nprocs, 8 * 5 + 8 * 3)) return false;
     s.procs.resize(nprocs);
     for (auto& p : s.procs) {
-        p.pid = r.i64();
-        p.ppid = r.i64();
+        p.pid = r.id();
+        p.ppid = r.id();
         p.first_ts = r.u64();
         p.bytes = r.u64();
         p.io_ops = r.u64();
@@ -658,8 +685,8 @@ bool deserialize_summary(BufReader& r, VizSummary& s) {
     s.forks.resize(nforks);
     for (auto& f : s.forks) {
         f.ts = r.u64();
-        f.pid = r.i64();
-        f.child = r.i64();
+        f.pid = r.id();
+        f.child = r.id();
     }
 
     s.fine_bucket_us = r.dbl();
@@ -670,8 +697,8 @@ bool deserialize_summary(BufReader& r, VizSummary& s) {
         c.name = r.str();
         c.key = r.str();
         c.cat = r.str();
-        c.pid = r.i64();
-        c.tid = r.i64();
+        c.pid = r.id();
+        c.tid = r.id();
         std::uint64_t nb = r.u64();
         if (!r.fits(nb, 4)) return false;
         c.buckets.resize(nb);
@@ -687,7 +714,7 @@ bool deserialize_summary(BufReader& r, VizSummary& s) {
     std::uint64_t nwin = r.u64();
     if (!r.fits(nwin, 8 + 8)) return false;
     for (std::uint64_t i = 0; i < nwin; ++i) {
-        const std::int64_t pid = r.i64();
+        const EventWhole pid = r.id();
         s.agg_interval_by_pid.insert_or_assign(pid, r.dbl());
     }
 
@@ -1401,6 +1428,10 @@ dstd::Vector<dstd::Optional<dstd::String>> TraceIndex::load_viz_results(
     return out;
 }
 
+static bool has_signed_ids(const TraceIndex& index) {
+    return index.record_schema().decoder == trace::index::Decoder::Path;
+}
+
 bool TraceIndex::load_persisted_viz_summary() {
     const dstd::Path store_path = viz_store_path(*this);
     const auto exists = dstd::fs::exists(dstd::PathView(store_path));
@@ -1419,6 +1450,7 @@ bool TraceIndex::load_persisted_viz_summary() {
     const dstd::ByteView bytes = (**found).bytes();
     const char* data = reinterpret_cast<const char*>(bytes.data());
     BufReader r{data, data + bytes.size()};
+    r.signed_ids = has_signed_ids(*this);
     dstd::String fp = r.str();
     if (!r.ok || fp != folder_fingerprint()) return false;
 
@@ -1440,7 +1472,10 @@ coro::CoroTask<dstd::Result<void>> TraceIndex::persist_viz_summary() {
         serialize_summary(w, *viz_summary_);
     };
     BasicBufWriter<ByteCounter> counted;
+    counted.signed_ids = has_signed_ids(*this);
     write(counted);
+    // The format cannot tell each id of this summary, so each start builds it.
+    if (!counted.holds_ids) co_return dstd::Result<void>{};
     BufWriter w;
     w.b.reserve(counted.b.size);
     write(w);

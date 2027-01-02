@@ -39,7 +39,7 @@ function is decorated.
 
   - A ``float`` argument takes any numeric column and an ``int`` argument any integer column, widened per row.
   - A ``Uint64`` column binds to an ``int`` argument too.
-    The trace columns ``pid``, ``tid``, ``ts`` and ``dur`` are ``Uint64`` columns.
+    The trace columns ``pid``, ``tid``, ``ts`` and ``dur`` are ``Uint64`` columns, with a null where an event has no such value.
   - Each batch is range checked once before the loop.
     A value above ``2**63 - 1`` fails the call with the argument number, the row and the value.
   - A ``bool`` argument takes a ``Bool`` column.

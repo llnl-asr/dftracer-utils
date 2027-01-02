@@ -3,15 +3,13 @@
 #define DFTRACER_UTILS_DOMAINS_SERVER_VIZ_SCAN_H
 
 // Shared viz scan/query plumbing: event ts normalization, the duration
-// threshold, viz-query (ViewDefinition) building from request params, and
-// target-file selection. Internal to the server.
+// threshold and target-file selection. Internal to the server.
 
-#include <dftracer/utils/common/str_format.h>
 #include <dftracer/utils/domains/server/http_request.h>
 #include <dftracer/utils/domains/server/http_response.h>
 #include <dftracer/utils/domains/server/trace_index.h>
 #include <dftracer/utils/domains/server/viz/record_event.h>
-#include <dftracer/utils/dstd/ascii.h>
+#include <dftracer/utils/domains/server/viz/request_filter.h>
 #include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash/constants.h>
@@ -19,81 +17,92 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/builtin_field.h>
 #include <dftracer/utils/duql/query.h>
-#include <dftracer/utils/json/record_parser.h>
+#include <dftracer/utils/json/value.h>
 #include <dftracer/utils/trace/views/view_definition.h>
-#include <simdjson.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
+#include <utility>
 #include <variant>
 
 namespace dftracer::utils::domains::server {
 
 using trace::views::ViewDefinition;
 
-// `value`. No-op when the key is absent. Returns whether it rewrote.
-inline bool rewrite_uint_field(dstd::String& json, dstd::StringView key,
-                               std::uint64_t value) {
-    auto pos = json.find(key);
-    if (pos == dstd::String::npos) return false;
-    pos += key.size();
-    while (pos < json.size() && dstd::is_ascii_space(json[pos])) ++pos;
-    auto end_pos = pos;
-    while (end_pos < json.size() &&
-           (dstd::is_ascii_digit(json[end_pos]) || json[end_pos] == '-')) {
-        ++end_pos;
-    }
-    if (end_pos == pos) return false;
-    json.replace(pos, end_pos - pos, dstd::to_string(value));
-    return true;
+// A whole number in a JSON text and its place there.
+struct NumberAt {
+    std::size_t at;
+    std::size_t size;
+    EventWhole value;
+};
+
+// The "ts" and "dur" of the root of an event, each only as a whole number. The
+// first member of a name is its value.
+struct RootTimes {
+    dstd::Optional<NumberAt> ts;
+    dstd::Optional<NumberAt> dur;
+};
+
+inline RootTimes root_times(dstd::StringView event_json) {
+    thread_local json::Document document;
+    RootTimes out;
+    auto root = document.parse(event_json);
+    if (!root || root->type() != json::Value::Type::Object) return out;
+    const char* const begin = root->raw().data();
+    const std::size_t lead = event_json.find('{');
+    bool has_ts = false;
+    bool has_dur = false;
+    root->for_each_member([&](dstd::StringView key, json::Value v) {
+        const bool is_ts = key == "ts";
+        if (!is_ts && key != "dur") return;
+        if (std::exchange(is_ts ? has_ts : has_dur, true)) return;
+        const auto whole = event_whole(v);
+        if (!whole) return;
+        const dstd::StringView token = v.raw();
+        (is_ts ? out.ts : out.dur) =
+            NumberAt{lead + static_cast<std::size_t>(token.data() - begin),
+                     token.size(), *whole};
+    });
+    if (root->is_malformed()) return {};
+    return out;
 }
 
 /// Normalize a Chrome Trace Event JSON string: subtract `offset` (native units)
 /// from "ts" and scale ts/dur from the trace's native unit `metric` into
-/// microseconds. Falls back to the original string on parse failure. For a US
-/// trace this only subtracts the offset (scaling is identity).
+/// microseconds. The text stays as it is when its "ts" is no whole number. For
+/// a US trace this only subtracts the offset (scaling is identity).
 inline dstd::String normalize_event_ts(dstd::String event_json,
                                        std::uint64_t offset,
                                        TraceIndex::TimeMetric metric) {
-    thread_local dftracer::utils::json::RecordParser tl_parser;
-    auto result = parse_string(tl_parser, event_json);
-    if (result.error()) return event_json;
-
-    auto root = result.value_unsafe();
-    if (!root.is_object()) return event_json;
-
-    auto ts_result = root["ts"];
-    if (ts_result.error()) return event_json;
-
-    std::uint64_t old_ts = 0;
-    if (ts_result.is_uint64()) {
-        old_ts = ts_result.get_uint64().value_unsafe();
-    } else if (ts_result.is_int64()) {
-        auto val = ts_result.get_int64().value_unsafe();
-        old_ts = val >= 0 ? static_cast<std::uint64_t>(val) : 0;
-    } else {
-        return event_json;
-    }
-
     using dftracer::utils::trace::scale_between;
     using TM = TraceIndex::TimeMetric;
-    std::uint64_t new_ts =
-        scale_between(metric, TM::Us, old_ts >= offset ? old_ts - offset : 0);
-
-    dstd::Optional<std::uint64_t> new_dur;
-    if (metric != TM::Us) {
-        auto dur_result = root["dur"];
-        if (!dur_result.error() && dur_result.is_uint64()) {
-            new_dur = scale_between(metric, TM::Us,
-                                    dur_result.get_uint64().value_unsafe());
-        }
+    const auto [ts, dur] = root_times(event_json);
+    if (!ts) return event_json;
+    const auto set_ts = [&] {
+        const std::uint64_t old = ts->value.is_negative ? 0 : ts->value.bits;
+        event_json.replace(
+            ts->at, ts->size,
+            dstd::to_string(scale_between(metric, TM::Us,
+                                          old >= offset ? old - offset : 0)));
+    };
+    const auto set_dur = [&] {
+        if (metric == TM::Us || !dur || dur->value.is_negative) return;
+        event_json.replace(
+            dur->at, dur->size,
+            dstd::to_string(scale_between(metric, TM::Us, dur->value.bits)));
+    };
+    // The later one first, so that the place of the other holds.
+    if (dur && dur->at > ts->at) {
+        set_dur();
+        set_ts();
+    } else {
+        set_ts();
+        set_dur();
     }
-    if (!rewrite_uint_field(event_json, "\"ts\":", new_ts)) return event_json;
-    if (new_dur) rewrite_uint_field(event_json, "\"dur\":", *new_dur);
     return event_json;
 }
 
@@ -145,7 +154,7 @@ inline std::uint64_t saturate_u64(double v) {
     return static_cast<std::uint64_t>(v);
 }
 
-/// @p v as an int64, for a pid or a tid: NaN gives 0 and values past the
+/// @p v as an int64: NaN gives 0 and values past the
 /// range give the nearest end.
 inline std::int64_t saturate_i64(double v) {
     if (v != v) return 0;
@@ -230,288 +239,58 @@ inline HttpResponse cached_ok(const HttpRequest& req, TraceIndex& index,
 
 /// A process and thread, as a hash key.
 struct PidTid {
-    std::int64_t pid;
-    std::int64_t tid;
-    bool operator==(const PidTid& o) const {
-        return pid == o.pid && tid == o.tid;
-    }
+    EventWhole pid;
+    EventWhole tid;
+    auto operator<=>(const PidTid&) const = default;
 };
 
 struct PidTidHash {
     std::uint64_t operator()(const PidTid& k) const noexcept {
         std::uint64_t h =
             dftracer::utils::dstd::hash::FNV1A_OFFSET_BASIS_LEGACY;
-        h = (h ^ static_cast<std::uint64_t>(k.pid)) *
-            dftracer::utils::dstd::hash::FNV1A_PRIME;
-        h = (h ^ static_cast<std::uint64_t>(k.tid)) *
-            dftracer::utils::dstd::hash::FNV1A_PRIME;
+        h = (h ^ k.pid.bits) * dftracer::utils::dstd::hash::FNV1A_PRIME;
+        h = (h ^ k.tid.bits) * dftracer::utils::dstd::hash::FNV1A_PRIME;
         return h;
     }
 };
 
-/// The `pid` and `tid` parameters: each is wanted only when it is present.
-struct PidTidFilter {
-    bool has_pid;
-    bool has_tid;
-    std::int64_t want_pid;
-    std::int64_t want_tid;
-};
-
-inline PidTidFilter pid_tid_filter(const QueryParams& params) {
-    const auto pid = params.get("pid");
-    const auto tid = params.get("tid");
-    const bool has_pid = !pid.empty();
-    const bool has_tid = !tid.empty();
-    return {has_pid, has_tid,
-            has_pid ? std::strtoll(pid.data(), nullptr, 10) : 0,
-            has_tid ? std::strtoll(tid.data(), nullptr, 10) : 0};
+/// The whole number that all of @p text spells, as a filter reads it.
+inline dstd::Optional<EventWhole> whole_from(dstd::StringView text) {
+    const auto number = duql::number_from_text(text);
+    if (!number) return dstd::nullopt;
+    if (const auto* i = std::get_if<std::int64_t>(&*number)) return *i;
+    if (const auto* u = std::get_if<std::uint64_t>(&*number)) return *u;
+    return dstd::nullopt;
 }
+
+/// The `pid` and `tid` parameters. An empty one takes every id, and one that is
+/// no whole number takes none.
+class PidTidFilter {
+   public:
+    explicit PidTidFilter(const QueryParams& params)
+        : pid_(params.get("pid")), tid_(params.get("tid")) {}
+
+    bool takes(EventWhole pid, EventWhole tid) const {
+        return pid_.takes(pid) && tid_.takes(tid);
+    }
+
+   private:
+    struct Wanted {
+        bool is_any;
+        dstd::Optional<EventWhole> id;
+
+        explicit Wanted(dstd::StringView text)
+            : is_any(text.empty()), id(whole_from(text)) {}
+        bool takes(EventWhole v) const { return is_any || id == v; }
+    };
+
+    Wanted pid_;
+    Wanted tid_;
+};
 
 /// The `limit` parameter, with 0 for none; a negative value is none too.
 inline int viz_limit(const QueryParams& params) {
     return std::max(0, params.get_int("limit", 0));
-}
-
-inline dstd::String extract_json_value(simdjson::dom::element val) {
-    if (val.is_string()) {
-        return dstd::String(val.get_string().value_unsafe());
-    }
-    if (val.is_int64()) {
-        return dstd::to_string(val.get_int64().value_unsafe());
-    }
-    if (val.is_uint64()) {
-        return dstd::to_string(val.get_uint64().value_unsafe());
-    }
-    return {};
-}
-
-inline void append_lane_clause(dstd::String& dsl, dstd::StringView field,
-                               dstd::StringView val) {
-    if (!dsl.empty()) dsl += " and ";
-    const std::size_t digits = !val.empty() && val[0] == '-' ? 1 : 0;
-    bool numeric =
-        val.size() > digits &&
-        std::all_of(val.begin() + static_cast<std::ptrdiff_t>(digits),
-                    val.end(), dstd::is_ascii_digit);
-    if (numeric) {
-        dsl += dstd::fmt<"{} == {}">(field, val);
-    } else {
-        dsl += dstd::fmt<"{} == \"{}\"">(field, val);
-    }
-}
-
-inline void apply_lanes(dstd::String& dsl, dstd::StringView lanes_str) {
-    if (lanes_str.empty()) return;
-
-    thread_local dftracer::utils::json::RecordParser tl_parser;
-    auto result = tl_parser.parse(lanes_str.data(), lanes_str.size());
-    if (result.error()) return;
-
-    auto root = result.value_unsafe();
-
-    if (root.is_array()) {
-        auto arr = root.get_array().value_unsafe();
-        for (auto item : arr) {
-            if (!item.is_object()) continue;
-            auto obj = item.get_object().value_unsafe();
-
-            auto field_result = obj["field"];
-            if (field_result.error()) field_result = obj["fields"];
-            auto value_result = obj["value"];
-            if (field_result.error() || value_result.error()) continue;
-
-            if (!field_result.value_unsafe().is_string()) continue;
-            const char* field =
-                field_result.value_unsafe().get_c_str().value_unsafe();
-            auto val = extract_json_value(value_result.value_unsafe());
-            if (!val.empty()) append_lane_clause(dsl, field, val);
-        }
-    } else if (root.is_object()) {
-        auto obj = root.get_object().value_unsafe();
-
-        auto field_result = obj["field"];
-        if (field_result.error()) field_result = obj["fields"];
-        auto value_result = obj["value"];
-
-        if (!field_result.error() && !value_result.error()) {
-            if (field_result.value_unsafe().is_string()) {
-                const char* field =
-                    field_result.value_unsafe().get_c_str().value_unsafe();
-                auto val = extract_json_value(value_result.value_unsafe());
-                if (!val.empty()) append_lane_clause(dsl, field, val);
-            }
-        }
-    }
-}
-
-// `us` microseconds as the text of a query bound on a field whose unit is
-// `unit_us` microseconds, a power of ten. The decimal point moves in the text:
-// 1.001 / 1e-3 is not the double 1001.
-inline dstd::String bound_text(double us, double unit_us) {
-    const dstd::String text = dstd::double_text(us);
-    const dstd::StringView digits(text);
-    const std::size_t e = digits.find('e');
-    int exponent = 0;
-    if (e != dstd::StringView::npos)
-        dstd::from_chars(digits.substr(e + (digits[e + 1] == '+' ? 2 : 1)),
-                         exponent);
-    exponent -= static_cast<int>(std::lround(std::log10(unit_us)));
-    double bound = us / unit_us;
-    dstd::from_chars_double(dstd::fmt<"{}e{}">(digits.substr(0, e), exponent),
-                            bound);
-    return dstd::exact_fixed_text(bound);
-}
-
-inline void apply_filters(dstd::String& dsl, dstd::StringView filters_str,
-                          const TraceFields& fields) {
-    if (filters_str.empty()) return;
-
-    thread_local dftracer::utils::json::RecordParser tl_parser;
-    auto result = tl_parser.parse(filters_str.data(), filters_str.size());
-    if (result.error()) return;
-
-    auto root = result.value_unsafe();
-    if (!root.is_array()) return;
-
-    auto arr = root.get_array().value_unsafe();
-    for (auto item : arr) {
-        if (!item.is_object()) continue;
-        auto obj = item.get_object().value_unsafe();
-
-        auto field_result = obj["field"];
-        auto op_result = obj["op"];
-        auto value_result = obj["value"];
-        if (field_result.error() || op_result.error() || value_result.error())
-            continue;
-
-        if (!field_result.value_unsafe().is_string() ||
-            !op_result.value_unsafe().is_string())
-            continue;
-
-        const char* field =
-            field_result.value_unsafe().get_c_str().value_unsafe();
-        const char* op = op_result.value_unsafe().get_c_str().value_unsafe();
-
-        dstd::String val = extract_json_value(value_result.value_unsafe());
-        if (val.empty()) continue;
-
-        dstd::String op_str(op);
-        dstd::String field_str(field);
-        // Time bounds arrive in microseconds; a path schema's time and
-        // duration fields hold their own unit.
-        double us = 1;
-        if (field_str == "begin" || field_str == "end") {
-            field_str = fields.time;
-            us = fields.time_us;
-        } else if (field_str == "duration") {
-            field_str = fields.duration;
-            us = fields.duration_us;
-        }
-        if (field_str.empty()) continue;
-        if (us != 1 && !val.empty() &&
-            (dstd::is_ascii_digit(val[0]) || val[0] == '-'))
-            val = bound_text(std::strtod(val.c_str(), nullptr), us);
-
-        dstd::String query_op;
-        if (op_str == "=")
-            query_op = "==";
-        else if (op_str == ">=")
-            query_op = ">=";
-        else if (op_str == "<=")
-            query_op = "<=";
-        else if (op_str == ">")
-            query_op = ">";
-        else if (op_str == "<")
-            query_op = "<";
-        else
-            continue;
-
-        if (!dsl.empty()) dsl += " and ";
-        bool numeric =
-            !val.empty() && (dstd::is_ascii_digit(val[0]) || val[0] == '-');
-        if (numeric || query_op != "==") {
-            dsl += dstd::fmt<"{} {} {}">(field_str, query_op, val);
-        } else {
-            dsl += dstd::fmt<"{} {} \"{}\"">(field_str, query_op, val);
-        }
-    }
-}
-
-// --- GET /api/viz/events ---
-// Build the query view (time range + lane/filter/pid/tid/cat predicates) for a
-// viz request from the parsed parameters.
-// A path schema's records carry their time in their own unit, so a caller
-// windows them with View::time_range instead of the ts clause here.
-inline ViewDefinition build_viz_view(const QueryParams& params, double begin,
-                                     double end, double min_dur,
-                                     const TraceFields& fields) {
-    ViewDefinition view;
-    view.name = "viz_query";
-    view.description = "Visualization query";
-
-    // Reserve once and append in place: numbers go through to_chars into a
-    // stack buffer (no per-number heap allocation, unlike std::to_string), and
-    // literals/string_views are appended directly (no temporary
-    // concatenations).
-    dstd::String dsl;
-    dsl.reserve(128);
-    char numbuf[32];  // room for any uint64_t or double
-    auto append_number = [&](double v) {
-        char* const last = numbuf + sizeof(numbuf);
-        // duql reads a whole number as an int64 and refuses a larger one. An
-        // exponent makes it a double.
-        const bool whole = v >= 0 && v < 0x1p63 && v == std::floor(v);
-        dsl.append(numbuf,
-                   whole ? dstd::to_chars_u64(numbuf, last,
-                                              static_cast<std::uint64_t>(v))
-                         : dstd::to_chars_scientific(numbuf, last, v));
-    };
-    auto conjoin = [&dsl]() {
-        if (!dsl.empty()) dsl += " and ";
-    };
-
-    if (!fields.by_path) {
-        dsl += "ts >= ";
-        append_number(begin);
-        dsl += " and ts <= ";
-        append_number(end);
-        if (min_dur > 0) {
-            dsl += " and dur >= ";
-            append_number(std::floor(min_dur));
-        }
-    } else if (min_dur > 0 && !fields.duration.empty()) {
-        dsl += fields.duration;
-        dsl += " >= ";
-        dsl += bound_text(min_dur, fields.duration_us);
-    }
-
-    apply_lanes(dsl, params.get("lanes"));
-    apply_filters(dsl, params.get("filters"), fields);
-
-    if (auto pid = params.get("pid"); !pid.empty() && !fields.entity.empty())
-        append_lane_clause(dsl, fields.entity.c_str(), dstd::String(pid));
-    if (auto tid = params.get("tid"); !tid.empty() && !fields.lane.empty())
-        append_lane_clause(dsl, fields.lane.c_str(), dstd::String(tid));
-
-    auto cat = params.get("cat");
-    if (!cat.empty()) {
-        conjoin();
-        dsl += "cat == \"";
-        dsl += cat;
-        dsl += '"';
-    }
-
-    // Raw duql from the front-end filter box, already validated by the caller.
-    auto query = params.get("duql");
-    if (!query.empty()) {
-        conjoin();
-        dsl += '(';
-        dsl += query;
-        dsl += ')';
-    }
-
-    if (!dsl.empty()) view.with_query(dstd::String(dsl));
-    return view;
 }
 
 // Select the files to scan: the explicit ?file= or all indexed files, then drop

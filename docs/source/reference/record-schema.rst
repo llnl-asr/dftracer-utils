@@ -162,7 +162,7 @@ Each built-in schema reads one kind of record:
      - Reads DFTracer traces.
        Its source declares:
 
-       - ``data`` (every record but the ``ph: 4`` metadata records)
+       - ``data`` (every record but the ``ph: 4`` metadata records and those with no ``ph``)
        - the row sets ``files``, ``hosts``, ``strings`` and ``ranks``
        - ``args_fallback``
    * - ``genesis``

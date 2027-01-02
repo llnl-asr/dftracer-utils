@@ -2,6 +2,7 @@
 #include <dftracer/utils/common/cpu_features.h>
 #include <dftracer/utils/common/jcc_variant.h>
 #include <dftracer/utils/dstd/ascii.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash/splitmix64.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -11,6 +12,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/builtin_field.h>
 #include <dftracer/utils/duql/detail/ast.h>
 #include <dftracer/utils/duql/literal_set.h>
 #include <dftracer/utils/duql/pattern_engine.h>
@@ -36,6 +38,8 @@ namespace {
 struct Needle {
     dstd::String text;
     dstd::Optional<double> number;
+    // Whether a text may spell `number`.
+    bool reads_text = false;
 };
 using Clauses = dstd::Vector<dstd::Vector<Needle>>;
 
@@ -70,17 +74,30 @@ bool safe(dstd::StringView v) {
     return true;
 }
 
-dstd::Optional<Needle> needle(const duql::LiteralNode& lit) {
+// Whether a JSON number or bool may be spelled as `text`.
+bool spells_scalar(dstd::StringView text) {
+    return !text.empty() && (dstd::is_ascii_digit(text[0]) || text[0] == '-' ||
+                             text == "true" || text == "false");
+}
+
+// `field` is the built-in field that `lit` is compared with, if any.
+dstd::Optional<Needle> needle(const duql::LiteralNode& lit,
+                              duql::BuiltinField field) {
     Needle out;
+    if (field == duql::BuiltinField::Ph) return dstd::nullopt;
     if (const auto* s = std::get_if<dstd::String>(&lit.value)) {
         if (!safe(*s)) return dstd::nullopt;
-        out.text = "\"" + *s + "\"";
+        out.text = field != duql::BuiltinField::None && spells_scalar(*s)
+                       ? *s
+                       : dstd::fmt<"\"{}\"">(*s);
     } else if (const auto* i = std::get_if<std::int64_t>(&lit.value)) {
         out.text = dstd::to_string(*i);
         out.number = static_cast<double>(*i);
+        out.reads_text = duql::is_number_field(field);
     } else if (const auto* u = std::get_if<std::uint64_t>(&lit.value)) {
         out.text = dstd::to_string(*u);
         out.number = static_cast<double>(*u);
+        out.reads_text = duql::is_number_field(field);
     } else {
         return dstd::nullopt;
     }
@@ -133,23 +150,31 @@ dstd::Optional<dstd::Vector<std::int64_t>> keyed_set(
     return out;
 }
 
+duql::BuiltinField builtin_of(const duql::detail::FieldNode& field,
+                              bool builtins) {
+    return builtins ? duql::builtin_field(field.path)
+                    : duql::BuiltinField::None;
+}
+
 // The clauses a line matching `node` must satisfy; empty when nothing can be
 // required of its bytes. Under an `or`, no range checks a keyed set.
-Clauses clauses_of(const duql::detail::QueryNode& node, bool under_or) {
+Clauses clauses_of(const duql::detail::QueryNode& node, bool under_or,
+                   bool builtins) {
     return std::visit(
-        [under_or](auto&& n) -> Clauses {
+        [under_or, builtins](auto&& n) -> Clauses {
             using T = std::decay_t<decltype(n)>;
             if constexpr (std::is_same_v<T, duql::detail::CompareNode>) {
                 if (n.op != duql::CompareOp::Eq) return {};
-                auto s = needle(n.value);
+                auto s = needle(n.value, builtin_of(n.field, builtins));
                 if (!s) return {};
                 return {{std::move(*s)}};
             } else if constexpr (std::is_same_v<T, duql::detail::InNode>) {
                 if (n.values.elements.size() > SEMI_JOIN_CAP) return {};
                 if (!under_or && keyed_set(n)) return {};
+                const duql::BuiltinField field = builtin_of(n.field, builtins);
                 dstd::Vector<Needle> any;
                 for (const auto& e : n.values.elements) {
-                    auto s = needle(e);
+                    auto s = needle(e, field);
                     if (!s) return {};
                     any.push_back(std::move(*s));
                 }
@@ -168,15 +193,15 @@ Clauses clauses_of(const duql::detail::QueryNode& node, bool under_or) {
                         out.push_back({{dstd::String(lit), dstd::nullopt}});
                 return out;
             } else if constexpr (std::is_same_v<T, duql::detail::AndNode>) {
-                Clauses out = clauses_of(*n.left, under_or);
-                Clauses right = clauses_of(*n.right, under_or);
+                Clauses out = clauses_of(*n.left, under_or, builtins);
+                Clauses right = clauses_of(*n.right, under_or, builtins);
                 out.insert(out.end(), std::make_move_iterator(right.begin()),
                            std::make_move_iterator(right.end()));
                 return out;
             } else if constexpr (std::is_same_v<T, duql::detail::OrNode>) {
                 // (a1 and a2) or (b1 and b2) holds each ai-or-bj clause.
-                const Clauses l = clauses_of(*n.left, true);
-                const Clauses r = clauses_of(*n.right, true);
+                const Clauses l = clauses_of(*n.left, true, builtins);
+                const Clauses r = clauses_of(*n.right, true, builtins);
                 if (l.empty() || r.empty() || l.size() * r.size() > MAX_CLAUSES)
                     return {};
                 Clauses out;
@@ -312,13 +337,23 @@ std::size_t pivot_of(dstd::StringView n) {
 
 }  // namespace
 
-Prefilter::Prefilter(const duql::Query& q) : kernel_(&prefilter_kernel()) {
-    Clauses clauses = clauses_of(duql::detail::QueryAccess::root(q), false);
+Prefilter::Prefilter(const duql::Query& q, bool builtins)
+    : kernel_(&prefilter_kernel()) {
+    Clauses clauses =
+        clauses_of(duql::detail::QueryAccess::root(q), false, builtins);
     ranges_of(duql::detail::QueryAccess::root(q), parts_.ranges);
+    if (builtins) {
+        std::erase_if(parts_.ranges, [](const Range& r) {
+            return duql::builtin_field(r.path) == duql::BuiltinField::Ph;
+        });
+        for (Range& r : parts_.ranges)
+            r.reads_text = duql::is_number_field(duql::builtin_field(r.path));
+    }
     parts_.clauses.reserve(clauses.size());
     parts_.pivots.reserve(clauses.size());
     parts_.tests.reserve(clauses.size());
     parts_.numbers.reserve(clauses.size());
+    parts_.reads_text.reserve(clauses.size());
 
     parts_.pairs.reserve(clauses.size());
     std::size_t widest = 0;
@@ -327,6 +362,9 @@ Prefilter::Prefilter(const duql::Query& q) : kernel_(&prefilter_kernel()) {
         auto& p = parts_.pivots.emplace_back();
         auto& values = parts_.numbers.emplace_back();
 
+        parts_.reads_text.push_back(
+            std::any_of(clause.begin(), clause.end(),
+                        [](const Needle& n) { return n.reads_text; }));
         dstd::Vector<std::uint8_t> number;
         number.reserve(clause.size());
         for (auto& n : clause) {

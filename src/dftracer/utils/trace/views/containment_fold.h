@@ -28,14 +28,21 @@ struct FieldRef {
 
 // The buffered per-event tuple: lane key + interval + label, plus the optional
 // flamegraph root-group value (interned; 0xFFFFFFFF when no group key is set).
+// A start or dur that TimeOut calls signed is an int64 plus 2^63, so that each
+// compares as an unsigned number.
 struct ContainmentRow {
-    std::uint64_t lane;
-    std::int64_t pid;
-    std::int64_t tid;
-    std::int64_t start;
-    std::int64_t dur;
+    std::uint64_t pid;
+    std::uint64_t tid;
+    std::uint64_t start;
+    std::uint64_t dur;
     std::uint32_t name_id;
     std::uint32_t group_id = 0xFFFFFFFF;
+    /// The interned text of the lane fields other than pid and tid.
+    std::uint32_t lane_id = 0xFFFFFFFF;
+    bool has_pid = true;
+    bool has_tid = true;
+    bool is_pid_lane = true;
+    bool is_tid_lane = true;
 };
 
 // The output ts and dur are the stored values times `ts` and `dur`; floats
@@ -44,7 +51,15 @@ struct TimeOut {
     double ts = 1.0;
     double dur = 1.0;
     bool floating = false;
+    /// The pid and tid of a path schema may be negative.
+    bool has_signed_ids = false;
+    /// A field that is no ts or dur may be negative.
+    bool has_signed_ts = false;
+    bool has_signed_dur = false;
 };
+
+/// The columns of a call tree.
+dataframe::Schema call_tree_schema(const TimeOut& out);
 
 // Field bindings resolved once against the shared intern; drives which fields
 // the scan must capture (flat args and nested paths). `group_fields` roots the
@@ -52,7 +67,10 @@ struct TimeOut {
 // group_by): every event carries its group value and each lane folds under a
 // synthetic node named by it.
 struct ContainmentSpec {
+    /// The fields of the partition other than pid and tid.
     dstd::Vector<FieldRef> lane_fields;
+    bool is_pid_lane = false;
+    bool is_tid_lane = false;
     dstd::Vector<FieldRef> group_fields;
     FieldRef start_ref;
     FieldRef dur_ref;
@@ -81,7 +99,7 @@ bool containment_row(const FoldEvent& ev, const ContainmentSpec& spec,
 // (enclosing-first on a tie), ready for the containment walk. Shared by both
 // builders so a combined build sorts once.
 dstd::Vector<dstd::Vector<std::int64_t>> sorted_lanes(
-    dstd::Span<const ContainmentRow> rows);
+    dstd::Span<const ContainmentRow> rows, const TimeOut& out);
 
 dataframe::DataFrame build_call_tree(
     dstd::Span<const ContainmentRow> rows,
@@ -137,10 +155,11 @@ class ContainmentFold : public UnitlessFold {
     }
 
     dataframe::DataFrame call_tree() const {
-        return build_call_tree(rows_, sorted_lanes(rows_), *intern_, spec_.out);
+        return build_call_tree(rows_, sorted_lanes(rows_, spec_.out), *intern_,
+                               spec_.out);
     }
     dataframe::DataFrame flamegraph() const {
-        return build_flamegraph(rows_, sorted_lanes(rows_), *intern_,
+        return build_flamegraph(rows_, sorted_lanes(rows_, spec_.out), *intern_,
                                 spec_.out);
     }
     dstd::Pair<dataframe::DataFrame, dataframe::DataFrame> containment() const {

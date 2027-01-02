@@ -98,6 +98,18 @@ class PodAccessor {
     std::uint64_t pid() const { return ev_.pid; }
     std::uint64_t tid() const { return ev_.tid; }
     std::uint64_t ts() const { return ev_.ts; }
+    bool has_pid() const {
+        using trace::views::detail::FieldMark;
+        return !trace::views::detail::has_mark(ev_, FieldMark::NullPid);
+    }
+    bool has_tid() const {
+        using trace::views::detail::FieldMark;
+        return !trace::views::detail::has_mark(ev_, FieldMark::NullTid);
+    }
+    bool has_ts() const {
+        using trace::views::detail::FieldMark;
+        return !trace::views::detail::has_mark(ev_, FieldMark::NullTs);
+    }
     std::uint64_t dur() const { return ev_.dur; }
     bool has_dur() const { return ev_.has_dur; }
 

@@ -3,6 +3,7 @@
 #include <dftracer/utils/common/input_stat.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/coro/executor.h>
+#include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
@@ -33,15 +34,10 @@ struct Found {
     SeedSource source = SeedSource::None;
 };
 
-// Counts what the index statistics count, which is what counts_as_event
-// (trace/views/fold_event.h) counts: every record with a "ph" other than
-// metadata, whatever its phase letter, by its start and end. The scan delivers
-// no record without a "ph".
+// Counts what the index statistics count: every record that is a row, by its
+// start and end when it has a time.
 class InputStatsFold : public Fold {
    public:
-    explicit InputStatsFold(const dftracer::utils::dstd::StringIntern* intern)
-        : intern_(intern) {}
-
     InputStats stats;
     bool any_start = false;
 
@@ -49,13 +45,8 @@ class InputStatsFold : public Fold {
         return true;
     }
     bool wants_metadata() const override { return false; }
-    // A line with no "ph" arrives as a blank event, which a "B" or "i" record
-    // also looks like by phase, so the key itself is captured.
-    dstd::Vector<dstd::String> extra_captures() const override {
-        return {"ph"};
-    }
     dstd::UniquePtr<Fold> slice() const override {
-        return dstd::make_unique<InputStatsFold>(intern_);
+        return dstd::make_unique<InputStatsFold>();
     }
     dstd::Result<void> step(const FoldBatch& batch) override {
         for (const auto& ev : batch.events) {
@@ -65,16 +56,16 @@ class InputStatsFold : public Fold {
                     "of these files reads records by path">(
                     common::ErrorCode::InvalidArgument);
             }
-            if (ev.phase == trace::RecordPhase::Metadata || !has_ph(ev)) {
-                continue;
-            }
+            if (trace::views::detail::leaves_out(ev, false)) continue;
             ++stats.event_count;
+            if (has_mark(ev, trace::views::detail::FieldMark::NullTs)) continue;
             if (ev.ts > 0) {
                 stats.ts_min =
                     any_start ? std::min(stats.ts_min, ev.ts) : ev.ts;
                 any_start = true;
             }
-            stats.ts_max = std::max(stats.ts_max, ev.ts + ev.dur);
+            stats.ts_max =
+                std::max(stats.ts_max, dstd::bits::add_sat(ev.ts, ev.dur));
         }
         return {};
     }
@@ -95,16 +86,6 @@ class InputStatsFold : public Fold {
         const trace::views::detail::CoverageSet&) override {
         co_return true;
     }
-
-   private:
-    bool has_ph(const trace::views::detail::FoldEvent& ev) const {
-        for (const auto& field : ev.top_fields) {
-            if (intern_->resolve(field.first) == "ph") return true;
-        }
-        return false;
-    }
-
-    const dftracer::utils::dstd::StringIntern* intern_;
 };
 
 // The files of `plan` scanned whole, with no filter, phase, window or shaping
@@ -129,7 +110,7 @@ coro::CoroTask<dstd::Result<InputStats>> scan_input_stats(
     whole->index_snapshots = plan->index_snapshots;
     const trace::views::View view = trace::views::detail::view_of(whole);
     dftracer::utils::dstd::StringIntern intern;
-    InputStatsFold fold(&intern);
+    InputStatsFold fold;
     Fold* folds[] = {&fold};
     auto op = view.run_folds(dstd::Span<Fold* const>(folds), intern);
     auto ran = co_await op;

@@ -65,8 +65,8 @@ bool Query::matches(const json::Value& event, ArgsFallback fallback) const {
     json::detail::EventView view;
     if (!json::detail::ValueAccess::event(event, view)) return false;
     const OnDemandEvent line(*view.doc, view.text, *view.strings);
-    const bool kept =
-        duql::evaluate(*root_, line, fallback == ArgsFallback::On);
+    const bool kept = duql::evaluate(
+        *root_, line, {.args_fallback = fallback == ArgsFallback::On});
     if (line.broken) json::detail::ValueAccess::mark_broken(event);
     return kept;
 }

@@ -870,7 +870,7 @@ class View : public dataframe::LazyOps<View> {
     /// overlaps the window, clipped to it, and utilization divides by
     /// the length of the window. Repeated calls intersect their ranges.
     /// Metadata records are not windowed.
-    View time_range(double begin, double end) const;
+    View time_range(TimeBound begin, TimeBound end) const;
     /// Key each event by the bucket of its start. Occupancy aggregates clip
     /// an event to every bucket it overlaps instead, and utilization divides
     /// by the bucket width.

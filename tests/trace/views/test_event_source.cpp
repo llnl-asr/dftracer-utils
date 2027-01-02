@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/trace/views/event_source.h>
@@ -16,9 +20,7 @@
 
 using namespace dftracer::utils;
 
-// DomSource must reproduce a raw top-then-args simdjson extraction
-// byte-for-byte (the same contract the old view_aggregate helpers gave), so the
-// hot-path rewire is identical by construction.
+// PodSource must give what a raw top-then-args simdjson extraction gives.
 using namespace dftracer::utils::trace::views::detail;
 using namespace fold_event_helpers;
 
@@ -41,7 +43,8 @@ dstd::String to_str_ref(simdjson::dom::element e) {
     std::uint64_t u;
     if (e.get_uint64().get(u) == simdjson::SUCCESS) return dstd::to_string(u);
     double d;
-    if (e.get_double().get(d) == simdjson::SUCCESS) return dstd::to_string(d);
+    if (e.get_double().get(d) == simdjson::SUCCESS)
+        return dstd::String(dstd::double_text(d));
     bool b;
     if (e.get_bool().get(b) == simdjson::SUCCESS) return b ? "true" : "false";
     return {};
@@ -88,24 +91,26 @@ dstd::Optional<double> agg_field(simdjson::dom::element root,
 
 }  // namespace
 
-template <class A, class B>
-void check_same_field(const A& a, const B& b, dstd::StringView field) {
-    CAPTURE(field);
-    CHECK(a.value(field) == b.value(field));
-    auto an = a.number(field);
-    auto bn = b.number(field);
-    CHECK(an.has_value() == bn.has_value());
-    if (an) CHECK(*an == doctest::Approx(*bn));
-}
+// The event of the record `root` as the fold reads it.
+struct Pod {
+    explicit Pod(simdjson::dom::element root)
+        : event(extract_fold_event(root, intern, /*needs_args=*/true)),
+          source(event, intern) {}
+
+    dstd::StringIntern intern;
+    FoldEvent event;
+    PodSource source;
+};
 
 TEST_SUITE("EventSource") {
-    TEST_CASE("DomSource.value matches top_or_args_str across field shapes") {
+    TEST_CASE("value matches top_or_args_str across field shapes") {
         simdjson::dom::parser p;
         dstd::String buf;
         auto root = parse(
             p, buf,
             R"({"ph":1,"name":"read","cat":"POSIX","pid":42,"tid":7,"ts":100,"dur":9,"args":{"fhash":"fh1","ret":4096,"level":"warn"}})");
-        DomSource src(root);
+        const Pod pod(root);
+        const PodSource& src = pod.source;
 
         // top-level string, top-level int, args string, args int, missing.
         for (const char* field : {"name", "cat", "pid", "tid", "ts", "dur",
@@ -116,13 +121,14 @@ TEST_SUITE("EventSource") {
         }
     }
 
-    TEST_CASE("DomSource.number matches a raw top-then-args agg_field") {
+    TEST_CASE("number matches a raw top-then-args agg_field") {
         simdjson::dom::parser p;
         dstd::String buf;
         auto root = parse(
             p, buf,
             R"({"ph":1,"name":"read","pid":1,"ts":10,"dur":3,"args":{"ret":8192,"offset":512}})");
-        DomSource src(root);
+        const Pod pod(root);
+        const PodSource& src = pod.source;
 
         // Non-derived fields: agg_field is a plain top-then-args number.
         for (const char* field : {"pid", "ts", "dur", "ret", "offset"}) {
@@ -140,7 +146,8 @@ TEST_SUITE("EventSource") {
         dstd::String buf;
         auto root = parse(
             p, buf, R"({"ph":1,"name":"n","pid":123,"args":{"k":"v","m":9}})");
-        DomSource src(root);
+        const Pod pod(root);
+        const PodSource& src = pod.source;
         for (const char* field : {"name", "pid", "k", "m", "absent"}) {
             dstd::String out = "pre|";
             src.append_value(out, field);
@@ -148,50 +155,35 @@ TEST_SUITE("EventSource") {
         }
     }
 
-    // The payoff: an event read through PodSource (owned, interned) must yield
-    // the same bytes as through DomSource (live element), so AggFold over the
-    // POD equals scan_fold over the element.
-    TEST_CASE("PodSource reproduces DomSource on the same event") {
+    TEST_CASE("append_arg reads the args alone") {
         simdjson::dom::parser p;
         dstd::String buf;
         auto root = parse(
             p, buf,
             R"({"ph":1,"name":"read","cat":"POSIX","pid":42,"tid":7,"ts":100,"dur":9,"args":{"fhash":"fh1","hhash":"hh2","ret":4096,"rate":1.5,"path":"/x"}})");
-
-        dstd::StringIntern intern;
-        FoldEvent ev = extract_fold_event(root, intern, /*needs_args=*/true);
-        DomSource dom(root);
-        PodSource pod(ev, intern);
-
+        const Pod pod(root);
+        const PodSource& src = pod.source;
         for (const char* field :
              {"name", "cat", "pid", "tid", "ts", "dur", "fhash", "hhash", "ret",
               "rate", "path", "absent"}) {
-            check_same_field(pod, dom, field);
+            CAPTURE(field);
+            CHECK(src.value(field) == top_or_args_str(root, field));
         }
-
-        // Group dims read args-only (fhash/hhash/arg), which must also match.
-        for (const char* key : {"fhash", "hhash", "ret", "path", "absent"}) {
+        for (const char* key :
+             {"fhash", "hhash", "ret", "path", "name", "absent"}) {
             CAPTURE(key);
-            dstd::String pd, dd;
-            pod.append_arg(pd, key);
-            dom.append_arg(dd, key);
-            CHECK(pd == dd);
+            dstd::String got;
+            src.append_arg(got, key);
+            auto arg = root["args"][key];
+            CHECK(got == (arg.error() ? dstd::String()
+                                      : to_str_ref(arg.value_unsafe())));
         }
-
-        dstd::Map<dstd::String, double> dom_args, pod_args;
-        dom.for_each_numeric_arg([&](dstd::StringView k, double v) {
-            dom_args[dstd::String(k)] = v;
-        });
-        pod.for_each_numeric_arg([&](dstd::StringView k, double v) {
-            pod_args[dstd::String(k)] = v;
-        });
-        CHECK(dom_args == pod_args);
-        CHECK(pod.phase() == dom.phase());
+        CHECK(src.phase() == trace::RecordPhase::Complete);
     }
 
     // An arg key that itself contains dots ("cqe.raw_ns") is one flat member,
     // not a nested object. It must resolve by its stored name, written bare or
-    // with the explicit "args." prefix, identically through both sources.
+    // with the explicit "args." prefix.
     TEST_CASE("flat dotted arg key resolves bare and args.-prefixed") {
         simdjson::dom::parser p;
         dstd::String buf;
@@ -199,19 +191,21 @@ TEST_SUITE("EventSource") {
             p, buf,
             R"({"ph":1,"name":"rdma_send","pid":9,"args":{"cqe.raw_ns":2850744041253792,"ibv.qp":4712,"mlx5.op":"SEND"}})");
 
-        dstd::StringIntern intern;
-        FoldEvent ev = extract_fold_event(root, intern, /*needs_args=*/true);
-        DomSource dom(root);
-        PodSource pod(ev, intern);
-
-        for (const char* field : {"cqe.raw_ns", "args.cqe.raw_ns", "ibv.qp",
-                                  "args.ibv.qp", "mlx5.op", "args.mlx5.op"}) {
-            check_same_field(dom, pod, field);
+        const Pod pod(root);
+        const PodSource& src = pod.source;
+        const dstd::Pair<const char*, const char*> texts[] = {
+            {"cqe.raw_ns", "2850744041253792"},
+            {"ibv.qp", "4712"},
+            {"mlx5.op", "SEND"}};
+        for (const auto& [name, text] : texts) {
+            CAPTURE(name);
+            CHECK(src.value(name) == text);
+            CHECK(src.value(dstd::fmt<"args.{}">(dstd::CStringView(name))) ==
+                  text);
         }
-
-        CHECK(dom.number("cqe.raw_ns").has_value());
-        CHECK(dom.value("args.cqe.raw_ns") == "2850744041253792");
-        CHECK(dom.value("mlx5.op") == "SEND");
+        CHECK(src.number("cqe.raw_ns") == 2850744041253792.0);
+        CHECK(src.number("args.ibv.qp") == 4712.0);
+        CHECK_FALSE(src.number("mlx5.op").has_value());
     }
 
     TEST_CASE("for_each_numeric_arg visits every numeric arg once") {
@@ -220,7 +214,8 @@ TEST_SUITE("EventSource") {
         auto root = parse(
             p, buf,
             R"({"ph":1,"name":"n","args":{"ret":4096,"offset":512,"path":"/x","dur_d":1.5}})");
-        DomSource src(root);
+        const Pod pod(root);
+        const PodSource& src = pod.source;
 
         dstd::Map<dstd::String, double> seen;
         src.for_each_numeric_arg(
@@ -230,20 +225,5 @@ TEST_SUITE("EventSource") {
         CHECK(seen["ret"] == doctest::Approx(4096));
         CHECK(seen["offset"] == doctest::Approx(512));
         CHECK(seen["dur_d"] == doctest::Approx(1.5));
-    }
-
-    TEST_CASE("DomSource reads a bracket name as a path or an escaped key") {
-        simdjson::dom::parser p;
-        dstd::String buf;
-        auto root = parse(
-            p, buf,
-            R"({"ph":1,"name":"r","a[0]":5,"a":[7],"k\u0000":2,"k\\u0000":1})");
-        DomSource dom(root);
-        // a[0] is the list item, `a[0]` the key.
-        CHECK(dom.value("a[0]") == "7");
-        CHECK(dom.value("a\\[0\\]") == "5");
-        // The escape names the NUL key; a doubled backslash the text.
-        CHECK(dom.value("k\\u0000") == "2");
-        CHECK(dom.value("k\\\\u0000") == "1");
     }
 }

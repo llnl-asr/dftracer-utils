@@ -250,8 +250,14 @@ Status Applier::stage(const duql::PipelineGroup& group) {
     }
 
     dstd::Vector<dstd::String> keys;
+    dstd::Vector<std::size_t> phases;
     if (bucket) keys.push_back(dstd::String(bucket->name));
-    for (const auto& k : g.keys) keys.push_back(dstd::String(k.name));
+    for (const auto& k : g.keys) {
+        const auto* field = whole_field(k.term);
+        const auto i = field ? field_index(field->base) : dstd::nullopt;
+        if (i && cols_[*i].phase) phases.push_back(keys.size());
+        keys.push_back(dstd::String(k.name));
+    }
     dstd::Vector<dstd::String> out = keys;
     for (const auto& a : group.aggs) out.push_back(dstd::String(a.name));
     const dstd::Vector<dstd::String> visible = out;
@@ -284,6 +290,7 @@ Status Applier::stage(const duql::PipelineGroup& group) {
     cols_.clear();
     for (const auto& f : view_schema().fields)
         cols_.push_back({dstd::String(f.name), f.type, false});
+    for (const std::size_t i : phases) cols_[i].phase = true;
     if (auto kept = status(); !kept) return kept;
     for (std::size_t i = 0; i < out.size(); ++i) {
         const dstd::Optional<dataframe::TypeId> want =

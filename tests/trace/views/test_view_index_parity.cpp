@@ -80,7 +80,13 @@ dstd::String with_dur(std::uint64_t dur) {
     return dstd::String(R"(,"dur":)") + dstd::to_string(dur);
 }
 
-void write_trace(dftu_utils_test::FileOut& o, int i) {
+// The traces are read again for an event of an unknown phase, for a tid of 0,
+// which the index also holds for a missing one, and for a group of events with
+// no duration in a file that has a duration in some args.
+enum class Records { FromIndex, All };
+
+void write_trace(dftu_utils_test::FileOut& o, int i,
+                 Records records = Records::All) {
     const dstd::String pid = dstd::to_string(100 + i);
     const dstd::String host = dstd::String(R"("hhash":")") + HOSTS[i] + R"(")";
     const dstd::String own =
@@ -107,12 +113,16 @@ void write_trace(dftu_utils_test::FileOut& o, int i) {
     rec("M", "thread_name", "dftracer", "0", BASE_TS, dstd::String(),
         R"("name":"1","value":"main")");
 
+    const dstd::StringView counter_tid = records == Records::All ? "0" : "3";
+    const bool samples = records == Records::All || i == FILES - 1;
+    const bool instant_reads = records == Records::All || !samples;
     for (int s = 0; s < SECONDS; ++s) {
         const std::uint64_t base =
             BASE_TS + static_cast<std::uint64_t>(s) * MICROS_PER_S;
         for (int j = 0; j < READS; ++j) {
-            const dstd::String dur =
-                j % 4 == 3 ? dstd::String() : with_dur(read_dur(i, j));
+            const dstd::String dur = instant_reads && j % 4 == 3
+                                         ? dstd::String()
+                                         : with_dur(read_dur(i, j));
             rec("X", "read", "POSIX", "1",
                 base + static_cast<std::uint64_t>(j) * 100, dur,
                 host + "," + own + R"(,"ret":)" +
@@ -126,12 +136,12 @@ void write_trace(dftu_utils_test::FileOut& o, int i) {
                 with_dur(write_dur(j)),
                 host + "," + data + R"(,"ret":)" +
                     dstd::to_string(128 * (1 + j % 3)));
-        for (int e = 0; e < INSTANTS; ++e)
+        for (int e = 0; records == Records::All && e < INSTANTS; ++e)
             rec("i", "task_begin", "app", "1",
                 base + 5000 + static_cast<std::uint64_t>(e) * 700,
                 dstd::String(), host);
         for (int e = 0; e < CPU_COUNTERS; ++e)
-            rec("C", "cpu", "sys", "0",
+            rec("C", "cpu", "sys", counter_tid,
                 base + 20000 + static_cast<std::uint64_t>(e) * 100,
                 dstd::String(),
                 host + R"(,"user_pct":)" + dstd::to_string(30 + e * 5) +
@@ -152,8 +162,8 @@ void write_trace(dftu_utils_test::FileOut& o, int i) {
                 host + "," + own +
                     R"(,"count":3,"dur_sum":30,"dur_min":8,"dur_max":12)");
         // A sampling profiler's counter: a profile record, not a system one.
-        for (int e = 0; e < SAMPLES; ++e)
-            rec("C", "sample", "app", "0",
+        for (int e = 0; samples && e < SAMPLES; ++e)
+            rec("C", "sample", "app", counter_tid,
                 base + 80000 + static_cast<std::uint64_t>(e) * 100,
                 dstd::String(), host + R"(,"dur":7,"count":1)");
     }
@@ -162,12 +172,13 @@ void write_trace(dftu_utils_test::FileOut& o, int i) {
 struct Fixture : indexed_files_helpers::IndexedFiles {
     TestEnvironment env{200};
 
-    Fixture() {
+    explicit Fixture(Records records) {
         REQUIRE(env.is_valid());
         for (int i = 0; i < FILES; ++i)
             gz.push_back(indexed_files_helpers::write_gz_file(
-                env, i, MEMBER_BYTES,
-                [&](dftu_utils_test::FileOut& o) { write_trace(o, i); }));
+                env, i, MEMBER_BYTES, [&](dftu_utils_test::FileOut& o) {
+                    write_trace(o, i, records);
+                }));
         trace::index::IndexerOptions o;
         o.index_dir = env.dir() / "idx";
         o.checkpoint_size = MEMBER_BYTES;
@@ -806,7 +817,12 @@ TEST_SUITE("ViewIndexParity") {
     }
 
     TEST_CASE("the index answers every unfiltered shape like a scan") {
-        Fixture fx;
+        Records records = Records::FromIndex;
+        SUBCASE("without the traces") {}
+        SUBCASE("beside records that only the traces answer") {
+            records = Records::All;
+        }
+        Fixture fx(records);
         const dstd::Vector<Shape> shape_list = shapes();
         const dstd::Vector<AggCase> cases = agg_cases();
 
@@ -831,7 +847,7 @@ TEST_SUITE("ViewIndexParity") {
             }
         }
 
-        fx.delete_traces();
+        if (records == Records::FromIndex) fx.delete_traces();
 
         dstd::Vector<Line> lines;
         std::size_t equal = 0;
@@ -841,12 +857,15 @@ TEST_SUITE("ViewIndexParity") {
         std::size_t listed = 0;
         for (const auto& sh : shape_list)
             for (const auto& ac : cases)
-                if (expected_declined(sh.label, ac.label)) ++listed;
+                if (records == Records::FromIndex &&
+                    expected_declined(sh.label, ac.label))
+                    ++listed;
         for (const auto& sh : shape_list) {
             for (const auto& ac : cases) {
                 INFO(sh.label, " / ", ac.label);
                 Line line{sh.label, ac.label, "", "", {}};
                 const bool listed_decline =
+                    records == Records::FromIndex &&
                     expected_declined(sh.label, ac.label);
                 const auto known = scan_error.find(sh.label + "/" + ac.label);
                 if (known != scan_error.end()) {
@@ -935,7 +954,7 @@ TEST_SUITE("ViewIndexParity") {
         }
         std::printf("\nequal %zu, differs %zu, declined %zu, no-scan %zu\n",
                     equal, differs, declined, no_scan);
-        CHECK(equal == 110);
+        CHECK(equal == (records == Records::FromIndex ? 110 : 143));
         CHECK(differs == 0);
         CHECK(declined == listed);
         CHECK(no_scan == 0);

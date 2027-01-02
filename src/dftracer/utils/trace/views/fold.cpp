@@ -20,6 +20,7 @@
 #include <dftracer/utils/dstd/string_arena.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/builtin_field.h>
 #include <dftracer/utils/duql/numbers.h>
 #include <dftracer/utils/json/canonical.h>
 #include <dftracer/utils/json/json_escape.h>
@@ -211,9 +212,13 @@ bool key_is(dstd::StringView key, const char (&literal)[N]) {
     return key.size() == N - 1 && std::memcmp(key.data(), literal, N - 1) == 0;
 }
 
-std::uint32_t intern_string(Ids& ids, simdjson::dom::element val) {
-    if (!val.is_string()) return dftracer::utils::dstd::StringIntern::NO_ID;
-    return ids.get_or_insert(val.get_string().value_unsafe());
+// The id of a text hash among the args; another value but null marks `loose`.
+std::uint32_t intern_hash(Ids& ids, simdjson::dom::element val,
+                          std::uint8_t& loose) {
+    if (val.is_string())
+        return ids.get_or_insert(val.get_string().value_unsafe());
+    if (!val.is_null()) trace::mark_loose(loose, LooseAxis::Hash);
+    return dftracer::utils::dstd::StringIntern::NO_ID;
 }
 
 std::uint32_t intern_leaf_path(dftracer::utils::dstd::StringIntern& intern,
@@ -996,6 +1001,192 @@ DFTRACER_UTILS_ALWAYS_INLINE inline void append_arg_leaf(
                                   leaf_type_tag(v));
 }
 
+using duql::BuiltinField;
+using duql::BuiltinValue;
+using duql::field_bit;
+
+using duql::BuiltinPlace;
+
+// The text of a line from the value of one built-in field on, by place.
+struct BuiltinTexts {
+    dstd::StringView at[3];
+
+    // Of a value on `line`. The first member of a name is its value.
+    void note(BuiltinPlace place, simdjson::ondemand::value& v,
+              dstd::StringView line) {
+        dstd::StringView& slot = at[static_cast<std::size_t>(place)];
+        if (slot.data()) return;
+        const char* const from = v.raw_json_token().data();
+        slot = line.substr(static_cast<std::size_t>(from - line.data()));
+    }
+    dstd::StringView first() const {
+        const dstd::StringView own = at[0];
+        if (own.data()) return own;
+        const dstd::StringView in_args =
+            at[static_cast<std::size_t>(BuiltinPlace::Args)];
+        return in_args.data()
+                   ? in_args
+                   : at[static_cast<std::size_t>(BuiltinPlace::ArgKey)];
+    }
+};
+
+constexpr BuiltinField BUILTIN_FIELDS[] = {
+    BuiltinField::Pid,   BuiltinField::Tid,   BuiltinField::Ts,
+    BuiltinField::Dur,   BuiltinField::Name,  BuiltinField::Cat,
+    BuiltinField::Fhash, BuiltinField::Hhash, BuiltinField::Ph};
+
+// The built-in fields that a walk of a record left without their value: the
+// record has no such member (also in `missing`), or one of another type.
+struct OpenFields {
+    std::uint16_t open = 0;
+    std::uint16_t missing = 0;
+};
+
+DFTRACER_UTILS_NOINLINE OpenFields list_open_fields(std::uint32_t seen,
+                                                    std::uint8_t loose,
+                                                    RecordPhase phase,
+                                                    dstd::StringView cat,
+                                                    dstd::StringView name) {
+    using enum trace::detail::TopMember;
+    OpenFields out;
+    const auto check = [&](BuiltinField field, std::uint32_t member,
+                           bool is_odd) {
+        const bool is_missing = (seen & member) == 0;
+        if (is_missing) out.missing |= field_bit(field);
+        if (is_missing || is_odd)
+            out.open = static_cast<std::uint16_t>(out.open | field_bit(field));
+    };
+    check(BuiltinField::Pid, TopPid, is_loose(loose, LooseAxis::Pid));
+    check(BuiltinField::Tid, TopTid, is_loose(loose, LooseAxis::Tid));
+    check(BuiltinField::Ts, TopTs, is_loose(loose, LooseAxis::Ts));
+    check(BuiltinField::Dur, TopDur, is_loose(loose, LooseAxis::Dur));
+    check(BuiltinField::Ph, TopPh, phase == RecordPhase::Unknown);
+    check(BuiltinField::Cat, TopCat, cat.data() == nullptr);
+    check(BuiltinField::Name, TopName, name.data() == nullptr);
+    // A member such as "args.fhash" may hold a hash that the args lack.
+    if (is_loose(loose, LooseAxis::Hash) || is_loose(loose, LooseAxis::ArgKey))
+        out.open = static_cast<std::uint16_t>(out.open |
+                                              field_bit(BuiltinField::Fhash) |
+                                              field_bit(BuiltinField::Hhash));
+    return out;
+}
+
+constexpr std::uint32_t BUILTIN_MEMBERS =
+    trace::detail::TopPh | trace::detail::TopTs | trace::detail::TopPid |
+    trace::detail::TopTid | trace::detail::TopCat | trace::detail::TopDur |
+    trace::detail::TopName;
+
+bool lacks_field(std::uint32_t seen) {
+    return (seen & BUILTIN_MEMBERS) != BUILTIN_MEMBERS;
+}
+
+// `seen` holds the top-level members the walk met, `arg_names` a name_bit() of
+// each arg.
+DFTRACER_UTILS_ALWAYS_INLINE inline OpenFields open_fields(
+    std::uint32_t seen, std::uint64_t arg_names, std::uint8_t loose,
+    RecordPhase phase, dstd::StringView cat, dstd::StringView name) {
+    using enum trace::detail::TopMember;
+    // Counters name no dur, and a walk starts from a null one.
+    if (loose == 0 && (arg_names & name_bit("dur")) == 0) seen |= TopDur;
+    if (!lacks_field(seen) && loose == 0 && phase != RecordPhase::Unknown &&
+        cat.data() && name.data()) [[likely]]
+        return {};
+    return list_open_fields(seen, loose, phase, cat, name);
+}
+
+// Sets the fixed field `field` of `ev` to what its record holds for it.
+void set_builtin(FoldEvent& ev, BuiltinField field, const BuiltinValue& v,
+                 Ids& ids) {
+    using Kind = BuiltinValue::Kind;
+    const bool is_number = v.kind == Kind::Whole;
+    const auto axis = [&](std::uint64_t& slot, LooseAxis which) {
+        slot = is_number ? v.number : 0;
+        if (is_number)
+            ev.loose &=
+                static_cast<std::uint8_t>(~static_cast<std::uint8_t>(which));
+        else if (v.kind == Kind::Unfit)
+            trace::mark_loose(ev.loose, which);
+    };
+    const auto text = [&](std::uint32_t& slot) {
+        slot = v.kind == Kind::Text
+                   ? ids.get_or_insert(v.text)
+                   : dftracer::utils::dstd::StringIntern::NO_ID;
+    };
+    if (v.kind == Kind::Unfit && field != BuiltinField::Ph)
+        ev.notes |= unfit_bit(field);
+    switch (field) {
+        case BuiltinField::Pid:
+            axis(ev.pid, LooseAxis::Pid);
+            set_mark(ev, FieldMark::NullPid, !is_number);
+            break;
+        case BuiltinField::Tid:
+            axis(ev.tid, LooseAxis::Tid);
+            set_mark(ev, FieldMark::NullTid, !is_number);
+            break;
+        case BuiltinField::Ts:
+            axis(ev.ts, LooseAxis::Ts);
+            set_mark(ev, FieldMark::NullTs, !is_number);
+            break;
+        case BuiltinField::Dur:
+            axis(ev.dur, LooseAxis::Dur);
+            ev.has_dur = is_number;
+            break;
+        case BuiltinField::Name:
+            text(ev.name_id);
+            break;
+        case BuiltinField::Cat:
+            text(ev.cat_id);
+            break;
+        case BuiltinField::Fhash:
+            text(ev.fhash_id);
+            break;
+        case BuiltinField::Hhash:
+            text(ev.hhash_id);
+            break;
+        case BuiltinField::Ph:
+            ev.phase =
+                is_number ? phase_from_int(v.number) : RecordPhase::Unknown;
+            set_mark(ev, FieldMark::UnknownPhase,
+                     v.kind == Kind::Text || v.kind == Kind::Unfit);
+            set_mark(ev, FieldMark::NoPhase, v.kind == Kind::Null);
+            break;
+        case BuiltinField::None:
+            break;
+    }
+}
+
+// As set_builtin for a field that its record names, whose null then differs
+// from a missing one.
+void set_present(FoldEvent& ev, BuiltinField field, const BuiltinValue& v,
+                 Ids& ids) {
+    set_builtin(ev, field, v, ids);
+    if (v.kind == BuiltinValue::Kind::Null ||
+        v.kind == BuiltinValue::Kind::Unfit)
+        ev.specials.push_back({ids.get_or_insert(duql::builtin_name(field)),
+                               FoldEvent::Special::NullValue,
+                               FoldEvent::Side::Root});
+}
+
+// A name_bit() of each member of `args`.
+std::uint64_t names_of(simdjson::dom::object args) {
+    std::uint64_t names = 0;
+    for (const auto arg : args) names |= name_bit(arg.key);
+    return names;
+}
+
+// Sets each field of `fields.missing` that no arg names to null, so that it
+// stays open no longer.
+DFTRACER_UTILS_NOINLINE void drop_absent(FoldEvent& ev, OpenFields& fields,
+                                         std::uint64_t arg_names, Ids& ids) {
+    for (const BuiltinField field : BUILTIN_FIELDS) {
+        if (!(fields.missing & field_bit(field)) ||
+            (arg_names & name_bit(duql::builtin_name(field))))
+            continue;
+        fields.open &= static_cast<std::uint16_t>(~field_bit(field));
+        set_builtin(ev, field, {}, ids);
+    }
+}
+
 // The fixed fields of `ev` from `s`, which holds phase, pid, tid, ts, dur,
 // has_dur, cat and name. The args are a separate step.
 template <class Scalars>
@@ -1006,9 +1197,9 @@ void set_fold_scalars(FoldEvent& ev, const Scalars& s, Ids& ids) {
     ev.ts = s.ts;
     ev.dur = s.dur;
     ev.has_dur = s.has_dur;
-    ev.loose = s.loose;
-    if (!s.cat.empty()) ev.cat_id = ids.get_or_insert(s.cat);
-    if (!s.name.empty()) ev.name_id = ids.get_or_insert(s.name);
+    ev.loose |= s.loose;
+    if (s.cat.data()) ev.cat_id = ids.get_or_insert(s.cat);
+    if (s.name.data()) ev.name_id = ids.get_or_insert(s.name);
 }
 
 // The cat and name already interned for an event, so the strings of its args
@@ -1029,10 +1220,10 @@ void set_fold_scalars(FoldEvent& ev, const Scalars& s, Ids& ids,
     ev.ts = s.ts;
     ev.dur = s.dur;
     ev.has_dur = s.has_dur;
-    ev.loose = s.loose;
-    if (!s.cat.empty() && !(head.done && head.cat == s.cat))
+    ev.loose |= s.loose;
+    if (s.cat.data() && !(head.done && head.cat == s.cat))
         ev.cat_id = ids.get_or_insert(s.cat);
-    if (!s.name.empty() && !(head.done && head.name == s.name))
+    if (s.name.data() && !(head.done && head.name == s.name))
         ev.name_id = ids.get_or_insert(s.name);
 }
 
@@ -1268,6 +1459,58 @@ void FoldPortBus::clear() {
 namespace {
 void build_args(FoldEvent& ev, simdjson::dom::object args, Ids& ids,
                 bool needs_args, DecodeHints* leaves, DecodeHints& hints);
+
+// Reads the fields of `open` from the record `root` of `line`.
+DFTRACER_UTILS_NOINLINE void settle_dom(
+    FoldEvent& ev, std::uint16_t open, simdjson::dom::element root,
+    dstd::StringView line, dftracer::utils::dstd::StringIntern& intern) {
+    simdjson::dom::object members;
+    if (root.get_object().get(members)) return;
+    static thread_local dstd::StringArena strings(256);
+    strings.clear();
+    Ids ids{intern, nullptr};
+    const auto read = [&](BuiltinField field, const duql::FoundBuiltin& at) {
+        return duql::read_builtin(field, at.value, strings, line, at.place);
+    };
+    for (const BuiltinField field : BUILTIN_FIELDS) {
+        if (!(open & field_bit(field))) continue;
+        const auto found = duql::find_builtin(field, members);
+        if (found)
+            set_present(ev, field, read(field, *found), ids);
+        else
+            set_builtin(ev, field, {}, ids);
+    }
+}
+
+// As settle_dom, of the fields that a walk left open. `line` may be empty.
+DFTRACER_UTILS_NOINLINE void settle_open(
+    FoldEvent& ev, OpenFields fields, std::uint64_t arg_names,
+    simdjson::dom::element root, dstd::StringView line,
+    dftracer::utils::dstd::StringIntern& intern) {
+    if (fields.missing && !is_loose(ev.loose, LooseAxis::ArgKey)) {
+        Ids ids{intern, nullptr};
+        drop_absent(ev, fields, arg_names, ids);
+    }
+    if (fields.open) settle_dom(ev, fields.open, root, line, intern);
+}
+
+// Adds the args that the record names at its top, such as "args.a", for a name
+// that its args do not hold.
+DFTRACER_UTILS_NOINLINE void add_top_args(
+    FoldEvent& ev, simdjson::dom::element root,
+    dftracer::utils::dstd::StringIntern& intern) {
+    simdjson::dom::object members;
+    if (root.get_object().get(members)) return;
+    dstd::String name;
+    for (auto field : members) {
+        const dstd::StringView key = field.key;
+        if (!common::has_args_prefix(key)) continue;
+        name.clear();
+        common::append_column_key(name, key);
+        capture_extra_field(ev, root, intern, name, /*needs_args=*/false);
+    }
+}
+
 }  // namespace
 
 void build_fold_event_into(FoldEvent& ev, const DFTracerEvent& scalars,
@@ -1314,7 +1557,8 @@ void build_fold_event_into(FoldEvent& ev, const DFTracerEvent& scalars,
                 bool& seen = lanes[key[0] == 'h'];
                 if (seen) continue;
                 seen = true;
-                const std::uint32_t id = intern_string(ids, field.value);
+                const std::uint32_t id =
+                    intern_hash(ids, field.value, ev.loose);
                 (key == "fhash" ? ev.fhash_id : ev.hhash_id) = id;
                 if (leaves)
                     ev.schema_leaves.emplace_back(
@@ -1354,6 +1598,20 @@ void build_fold_event_into(FoldEvent& ev, const DFTracerEvent& scalars,
     walk_guarded(walk);
 }
 
+void settle_builtins(FoldEvent& ev, const DFTracerEvent& scalars,
+                     simdjson::dom::element root, dstd::StringView line,
+                     dftracer::utils::dstd::StringIntern& intern) {
+    simdjson::dom::object args;
+    const std::uint64_t arg_names =
+        lacks_field(scalars.members) &&
+                !root.at_key("args").get_object().get(args)
+            ? names_of(args)
+            : 0;
+    const OpenFields fields = open_fields(scalars.members, arg_names, ev.loose,
+                                          ev.phase, scalars.cat, scalars.name);
+    if (fields.open) settle_open(ev, fields, arg_names, root, line, intern);
+}
+
 void extract_fold_event_into(FoldEvent& ev, simdjson::dom::element root,
                              dftracer::utils::dstd::StringIntern& intern,
                              bool needs_args,
@@ -1363,19 +1621,23 @@ void extract_fold_event_into(FoldEvent& ev, simdjson::dom::element root,
     DFTracerEvent scalars;
     simdjson::dom::element args;
     bool has_args = false;
-    if (!DFTracerEvent::parse_scalars(root, scalars, args, has_args, line)) {
+    if (!root.is_object()) {
         reset_fold_event(ev);
         return;
     }
+    DFTracerEvent::parse_scalars(root, scalars, args, has_args, line);
     DecodeHints* leaves =
         capture_schema && args_leaves_in_walk(needs_args, has_args, args)
             ? hints
             : nullptr;
     build_fold_event_into(ev, scalars, args, has_args, intern, needs_args,
                           leaves, nullptr, hints);
+    settle_builtins(ev, scalars, root, line, intern);
     if (extra_fields)
         for (const auto& name : *extra_fields)
             capture_extra_field(ev, root, intern, name, needs_args);
+    if (needs_args && is_loose(ev.loose, LooseAxis::ArgKey))
+        add_top_args(ev, root, intern);
     if (capture_schema)
         capture_schema_leaves(ev, root, intern, leaves != nullptr, leaves);
 }
@@ -1789,7 +2051,7 @@ DFTRACER_UTILS_ALWAYS_INLINE inline void walk_dom_args(
                 continue;
             }
             seen = true;
-            const std::uint32_t id = intern_string(ids, v);
+            const std::uint32_t id = intern_hash(ids, v, ev.loose);
             (key[0] == 'f' ? ev.fhash_id : ev.hhash_id) = id;
             if (leaves)
                 ev.schema_leaves.emplace_back(
@@ -1921,6 +2183,7 @@ class OnDemandReader {
           ids_{intern, cache},
           plain_{intern, nullptr},
           needs_args_(needs_args),
+          begin_(rest.data()),
           end_(rest.data() + rest.size()),
           arena_(arena),
           schema_(capture_schema),
@@ -1928,8 +2191,77 @@ class OnDemandReader {
           hints_(hints),
           scratch_(hints ? hints : &scratch_hints()) {}
 
-    // Whether the walk found a phase, which makes the line an event.
-    bool has_event() const { return has_event_; }
+    // Whether the record has a built-in field that run() did not read.
+    bool has_open_fields() const { return open_.open != 0; }
+
+    // Whether the record names an arg at its top, such as "args.a".
+    bool has_top_args() const { return is_loose(ev_.loose, LooseAxis::ArgKey); }
+
+    // Adds the args that the record names at its top, for a name that its args
+    // do not hold. False on a read error.
+    DFTRACER_UTILS_NOINLINE bool add_top_args(json::Value& event) {
+        OnDemandValue root;
+        simdjson::ondemand::object object;
+        if (!open(event, root) || root.get_object().get(object)) return false;
+        dstd::Vector<dstd::String> names;
+        for (auto member : object) {
+            dstd::StringView key;
+            OnDemandValue v;
+            if (!read_member(member, key, v)) return false;
+            if (common::has_args_prefix(key))
+                common::append_column_key(names.emplace_back(), key);
+        }
+        return capture_all(event, names);
+    }
+
+    // Reads those fields from the text of `event`, from its start again. False
+    // on a read error.
+    DFTRACER_UTILS_NOINLINE bool settle(json::Value& event) {
+        OnDemandValue root;
+        simdjson::ondemand::object object;
+        if (!open(event, root) || root.get_object().get(object)) return false;
+        BuiltinTexts texts[std::size(BUILTIN_FIELDS) + 1];
+        const dstd::StringView text(begin_,
+                                    static_cast<std::size_t>(end_ - begin_));
+        const auto note = [&](BuiltinField field, OnDemandValue& v,
+                              BuiltinPlace place) {
+            if (field == BuiltinField::None) return;
+            texts[static_cast<std::size_t>(field)].note(place, v, text);
+        };
+        bool args_seen = false;
+        for (auto member : object) {
+            dstd::StringView key;
+            OnDemandValue v;
+            if (!read_member(member, key, v)) return false;
+            for (const auto place :
+                 {BuiltinPlace::Record, BuiltinPlace::ArgKey})
+                note(duql::field_at(place, key), v, place);
+            if (key != "args" || args_seen) continue;
+            args_seen = true;
+            OnDemandType type;
+            if (v.type().get(type)) return false;
+            if (type != OnDemandType::object) continue;
+            simdjson::ondemand::object args;
+            if (v.get_object().get(args)) return false;
+            for (auto arg : args) {
+                OnDemandValue value;
+                if (!read_member(arg, key, value)) return false;
+                note(duql::field_at(BuiltinPlace::Args, key), value,
+                     BuiltinPlace::Args);
+            }
+        }
+        for (const BuiltinField field : BUILTIN_FIELDS) {
+            if (!(open_.open & field_bit(field))) continue;
+            const auto& places = texts[static_cast<std::size_t>(field)];
+            const dstd::StringView own = places.first();
+            const BuiltinValue v = duql::read_builtin(field, own, arena_);
+            if (own.data())
+                set_present(ev_, field, v, ids_);
+            else
+                set_builtin(ev_, field, v, ids_);
+        }
+        return true;
+    }
 
     // False on a read error. The first member of a top-level name is its
     // value, as in the DOM form.
@@ -2038,12 +2370,11 @@ class OnDemandReader {
             if (!defer_top(*key, v, in_args, pos)) return false;
         }
         if (schema_) close_members(0, top_bits);
-        if (!has_ph) {
-            reset_fold_event(ev_);
-            return true;
-        }
+        open_ = open_fields(fixed, arg_names_, s.loose | ev_.loose, s.phase,
+                            s.cat, s.name);
         set_fold_scalars(ev_, s, ids_, head_);
-        has_event_ = true;
+        if (open_.missing && !has_top_args())
+            drop_absent(ev_, open_, arg_names_, ids_);
         has_other_top_ = members > std::popcount(fixed);
         if (schema_) emit_deferred();
         return true;
@@ -2073,7 +2404,7 @@ class OnDemandReader {
     // hold every arg but the hashes, so only a root member can.
     bool can_add(dstd::StringView name) const {
         if (!has_decoded_args_ || is_left_out_of_args(name)) return true;
-        if (common::has_args_prefix(name)) return false;
+        if (common::has_args_prefix(name)) return has_top_args();
         const dstd::StringView first = name.substr(0, name.find_first_of(".["));
         if (has_other_top_ || first.empty() ||
             name.find('\\') != dstd::StringView::npos)
@@ -2635,6 +2966,7 @@ class OnDemandReader {
             W == Walk::Guarded ? &sibling_names() : nullptr;
         const SiblingScope scope(siblings);
         NameBits bits;
+        std::uint64_t arg_names = 0;
         bool lanes[2] = {false, false};
         for (auto member : object) {
             any = true;
@@ -2642,6 +2974,8 @@ class OnDemandReader {
             simdjson::ondemand::field field;
             const auto key = open_member(member, field, names, bits);
             if (!key) return false;
+            // Only the size of a field that a record may lack.
+            if (key->size() - 2 < 3) arg_names |= name_bit(*key);
             if (scope.repeats(*key)) continue;
             OnDemandValue v = field.value();
             OnDemandType type;
@@ -2661,6 +2995,8 @@ class OnDemandReader {
                     dstd::StringView text;
                     if (!read_text(v, text)) return false;
                     id = ids_.get_or_insert(text);
+                } else if (type != OnDemandType::null) {
+                    trace::mark_loose(ev_.loose, LooseAxis::Hash);
                 }
                 (is_key(*key, "fhash") ? ev_.fhash_id : ev_.hhash_id) = id;
                 if (slots && !walk_) key_seen(slots->arg_key_at, pos, *key);
@@ -2695,6 +3031,7 @@ class OnDemandReader {
                 return false;
             }
         }
+        arg_names_ = arg_names;
         if (slots) {
             if (!clash_->found)
                 clash_->found =
@@ -2943,8 +3280,8 @@ class OnDemandReader {
         head_.done = true;
         head_.cat = s.cat;
         head_.name = s.name;
-        if (!s.cat.empty()) ev_.cat_id = ids_.get_or_insert(s.cat);
-        if (!s.name.empty()) ev_.name_id = ids_.get_or_insert(s.name);
+        if (s.cat.data()) ev_.cat_id = ids_.get_or_insert(s.cat);
+        if (s.name.data()) ev_.name_id = ids_.get_or_insert(s.name);
     }
 
     // The members or elements of `container` under path_, one leaf each. An
@@ -3156,10 +3493,14 @@ class OnDemandReader {
     bool needs_args_;
     // Whether the event holds its args, if any, decoded.
     bool has_decoded_args_ = needs_args_;
-    bool has_event_ = false;
+    // What run() left to settle().
+    OpenFields open_;
+    // A name_bit() of each arg of 2 to 4 bytes.
+    std::uint64_t arg_names_ = 0;
     // What the event root holds beside the fixed fields.
     bool has_id_ = false;
     bool has_other_top_ = false;
+    const char* begin_;
     const char* end_;
     dstd::StringArena& arena_;
     dstd::String path_;
@@ -3244,14 +3585,18 @@ DftracerRead read_dftracer(FoldEvent& ev, json::Value& event,
     OnDemandReader reader(ev, intern, cache, needs_args, walk.rest,
                           *walk.strings, capture_schema, hints);
     bool ok = reader.run(walk.object);
-    if (ok && reader.has_event() && captures && !captures->empty())
+    if (ok && reader.has_open_fields()) ok = reader.settle(event);
+    if (ok && captures && !captures->empty())
         ok = reader.capture_all(event, *captures);
+    if (ok && needs_args && reader.has_top_args())
+        ok = reader.add_top_args(event);
     if (!ok || !json::detail::ValueAccess::end_object(event)) {
         json::detail::ValueAccess::mark_broken(event);
         reset_fold_event(ev);
         return DftracerRead::Broken;
     }
-    return reader.has_event() ? DftracerRead::Event : DftracerRead::NotEvent;
+    return has_mark(ev, FieldMark::NoPhase) ? DftracerRead::NotEvent
+                                            : DftracerRead::Event;
 }
 
 }  // namespace
@@ -3461,7 +3806,7 @@ struct LeafDecode {
         };
         for (const auto& e : *effects) {
             if (!is_lost(e)) continue;
-            if (e.what == RoleEffect::Unconverted) --ev.unconverted;
+            if (e.what == RoleEffect::Unconverted) --ev.notes;
             if (e.what == RoleEffect::Ts) ev.has_time_role = false;
             if (e.what == RoleEffect::Dur) ev.has_dur = false;
             set_role(e.what, e.what == RoleEffect::Name
@@ -3658,7 +4003,7 @@ void bind_leaf(const dftracer::utils::trace::index::FieldSpec& f,
     auto unconverted = [&] {
         if (v.kind == K::Null) return;
         d.hold_empty(id);
-        ++d.ev.unconverted;
+        ++d.ev.notes;
         d.note_effect(RoleEffect::Unconverted);
     };
     // False when `n` is not a whole number.
@@ -4835,52 +5180,35 @@ bool read_text(simdjson::dom::element v, dstd::StringView& out) {
 }  // namespace
 
 bool counts_as_event(simdjson::dom::element root) {
-    simdjson::dom::object top;
-    if (root.get_object().get(top) != simdjson::SUCCESS) return false;
-    RecordPhase phase = RecordPhase::Unknown;
-    bool has_ph = false;
-    // The first "ph" counts, as everywhere a record is read.
-    for (auto field : top) {
-        if (!has_ph && key_is(field.key, "ph")) {
-            phase = trace::read_phase(field.value);
-            has_ph = true;
-        }
-    }
-    return has_ph && phase != RecordPhase::Metadata;
+    simdjson::dom::object record;
+    return !root.get_object().get(record) &&
+           trace::record_kind(record, {}) == trace::RecordKind::Row;
 }
 
 bool counts_as_event(json::Value& record) {
     json::detail::ObjectWalk walk;
     if (!json::detail::ValueAccess::begin_object(record, walk)) return false;
-    RecordPhase phase = RecordPhase::Unknown;
-    bool has_ph = false;
-    bool ok = true;
-    for (auto member : walk.object) {
-        simdjson::ondemand::field field;
-        if (std::move(member).get(field)) {
-            ok = false;
-            break;
-        }
-        const auto key = json::detail::read_key(field, *walk.strings);
-        if (!key) {
-            ok = false;
-            break;
-        }
-        // The first "ph" counts; the walk goes on, so a bad line is still seen.
-        if (!has_ph && key->size() == 2 && key_is(*key, "ph")) {
+    BuiltinTexts phase;
+    // The walk goes on after a "ph", so a bad line is still seen.
+    const auto read = [&]() -> bool {
+        for (auto member : walk.object) {
+            simdjson::ondemand::field field;
+            if (std::move(member).get(field)) return false;
+            const auto key = json::detail::read_key(field, *walk.strings);
+            if (!key) return false;
             OnDemandValue v = field.value();
-            if (!read_phase_value(v, *walk.strings, phase)) {
-                ok = false;
-                break;
-            }
-            has_ph = true;
+            if (key_is(*key, "ph"))
+                phase.note(BuiltinPlace::Record, v, walk.rest);
         }
-    }
-    if (!ok || !json::detail::ValueAccess::end_object(record)) {
+        return true;
+    };
+    if (!read() || !json::detail::ValueAccess::end_object(record)) {
         json::detail::ValueAccess::mark_broken(record);
         return false;
     }
-    return has_ph && phase != RecordPhase::Metadata;
+    return trace::record_kind(duql::read_builtin(
+               BuiltinField::Ph, phase.first(), *walk.strings)) ==
+           trace::RecordKind::Row;
 }
 
 bool append_dftracer_record(FoldEventBuffer& batch, simdjson::dom::element root,
@@ -4897,7 +5225,6 @@ bool append_dftracer_record(FoldEventBuffer& batch, simdjson::dom::element root,
     std::uint64_t pid = 0, tid = 0, ts = 0, dur = 0;
     std::uint8_t loose = 0;
     dstd::StringView cat, name;
-    bool has_ph = false;
     bool has_dur = false;
     bool has_args = false;
     simdjson::dom::object args;
@@ -4915,7 +5242,6 @@ bool append_dftracer_record(FoldEventBuffer& batch, simdjson::dom::element root,
                 if (key_is(key, "ph")) {
                     if (!first_member(fixed, TopPh)) continue;
                     phase = trace::read_phase(val);
-                    has_ph = true;
                     leaf = false;
                 } else if (key_is(key, "ts")) {
                     if (!first_member(fixed, TopTs)) continue;
@@ -4965,7 +5291,9 @@ bool append_dftracer_record(FoldEventBuffer& batch, simdjson::dom::element root,
         }
         if (leaf) hints.walked.push_back({key, val});
     }
-    if (!has_ph) return false;
+    if (phase == RecordPhase::Unknown &&
+        trace::record_kind(top, line) == trace::RecordKind::NoPhase)
+        return false;
 
     FoldEvent& ev = batch.append();
     Ids ids{intern, cache};
@@ -4977,8 +5305,8 @@ bool append_dftracer_record(FoldEventBuffer& batch, simdjson::dom::element root,
     ev.dur = dur;
     ev.has_dur = has_dur;
     ev.loose = loose;
-    if (!cat.empty()) ev.cat_id = ids.get_or_insert(cat);
-    if (!name.empty()) ev.name_id = ids.get_or_insert(name);
+    if (cat.data()) ev.cat_id = ids.get_or_insert(cat);
+    if (name.data()) ev.name_id = ids.get_or_insert(name);
 
     // A non-empty args object is walked once, for the event and its leaves.
     const bool args_walked = has_args && args.size() > 0;
@@ -5050,21 +5378,30 @@ bool append_dftracer_record(FoldEventBuffer& batch, simdjson::dom::element root,
     // Two flattened keys meet only through members of one object whose names
     // are equal or one a dot-prefix of the other. With no line given, the
     // record always takes the guard.
-    if (!line.empty()) {
-        walk(Guarded<false>{});
-        if (!clash) return true;
+    if (!line.empty()) walk(Guarded<false>{});
+    if (line.empty() || clash) {
+        ev.args.clear();
+        ev.specials.clear();
+        ev.schema_leaves.clear();
+        walk_guarded(walk);
     }
-    ev.args.clear();
-    ev.specials.clear();
-    ev.schema_leaves.clear();
-    walk_guarded(walk);
+    const std::uint64_t arg_names =
+        has_args && lacks_field(fixed) ? names_of(args) : 0;
+    const OpenFields fields =
+        open_fields(fixed, arg_names, ev.loose, phase, cat, name);
+    if (fields.open) settle_open(ev, fields, arg_names, root, line, intern);
+    if (needs_args && is_loose(loose, LooseAxis::ArgKey))
+        add_top_args(ev, root, intern);
     return true;
 }
 
 dstd::Vector<dstd::String> extra_capture_fields(const ViewPlan& plan) {
     dstd::Vector<dstd::String> reads;
-    for (const auto& gk : plan.group_by)
+    for (const auto& gk : plan.group_by) {
         if (gk.kind == GroupKey::Kind::Field) reads.push_back(gk.arg);
+        if (gk.kind == GroupKey::Kind::Arg && is_left_out_of_args(gk.arg))
+            reads.push_back(dstd::fmt<"args.{}">(gk.arg));
+    }
     for (const auto& c : plan.computed)
         reads.insert(reads.end(), c.inputs.begin(), c.inputs.end());
     // An aggregate reads these from other fields.
@@ -5510,7 +5847,12 @@ coro::CoroTask<dstd::Result<ExportStats>> fuse(
         if (!finished.has_value()) co_return finished.error();
     }
 
-    for (const auto& c : counts_v) c.add_to(st);
+    UnfitValues unfit;
+    for (const auto& c : counts_v) {
+        c.add_to(st);
+        unfit.merge(c.unfit);
+    }
+    if (!all_want_schema) warn_unfit(plan, unfit, units);
     st.truncated = produced.load(std::memory_order_relaxed) >= cap;
     co_return counted(plan, st);
 }

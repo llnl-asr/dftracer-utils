@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/duql/builtin_field.h>
 #include <dftracer/utils/trace/index/extensions/kinds/payloads.h>
 #include <dftracer/utils/trace/index/extensions/scalable_bloom_filter.h>
 #include <dftracer/utils/trace/index/index.h>
@@ -38,6 +39,10 @@ bool unrecorded(dstd::StringView path);
 
 /// Whether `path` lies below `base`.
 bool under(dstd::StringView path, dstd::StringView base);
+
+/// What a 0 or an empty text that the index has for a built-in field of some
+/// events is: a value of all of them, of none, or it does not say.
+enum class StoredZero : std::uint8_t { Value, Missing, Unknown };
 
 /// One file's index data for pruning, shared by the Conditions built for one
 /// query. Each kind's data for a path is read the first time a leaf needs it,
@@ -144,6 +149,21 @@ struct FileIndexData {
     /// value of another one.
     dataframe::TypeId path_type(dstd::StringView path);
 
+    /// Whether the index holds the value of the built-in `field` as a reader
+    /// reads it, in each data event of a file of dftracer records: no value
+    /// that a reader converts, and none in the other of the two places. A
+    /// missing number is a stored 0 and a missing text a stored "". For `ph`,
+    /// whether no event has an unknown phase.
+    bool holds_builtin(duql::BuiltinField field);
+    /// What a stored 0 or "" of the built-in `field` is, Unknown also when
+    /// holds_builtin() is false. Not for `ph`.
+    StoredZero stored_zero(duql::BuiltinField field);
+    /// Whether each data event is in a zone of the number field `name`, so none
+    /// has a value there that is no whole number.
+    bool zones_hold(dstd::StringView name);
+    /// The data events of the file, nullopt when the index does not say.
+    dstd::Optional<std::uint64_t> event_count();
+
     /// The file-level bloom of `path`; nullptr when there is none.
     const trace::index::extensions::ScalableBloomFilter* file_bloom(
         dstd::StringView path);
@@ -221,6 +241,17 @@ struct FileIndexData {
     dstd::StringViewMap<bool> posting_membership_;
     dstd::StringViewMap<bool> has_postings_;
 };
+
+/// Points @p data at @p file and at how its fields are indexed and named. All
+/// that it borrows outlives it.
+void bind_file(FileIndexData& data, const trace::index::Snapshot& snapshot,
+               const trace::index::FileRef& file,
+               const trace::index::RecordSchema& schema);
+/// As above, with the schema that the evidence of the file is made with. False
+/// when this process does not know it, so the evidence answers nothing.
+dstd::Result<bool> bind_file(FileIndexData& data,
+                             const trace::index::Snapshot& snapshot,
+                             const trace::index::FileRef& file);
 
 }  // namespace dftracer::utils::trace::index::plan
 

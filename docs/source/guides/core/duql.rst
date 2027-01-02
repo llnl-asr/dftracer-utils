@@ -191,8 +191,8 @@ these row sets, so reading them decodes no trace. From Python,
 DataFrame.
 
 A query with no ``from`` reads the source's ``data``: for a dftracer trace,
-every record but the ``ph: 4`` metadata records. ``from all`` reads every
-record.
+every record but the ``ph: 4`` metadata records and those with no ``ph``.
+``from all`` reads every record.
 
 Name a condition with a macro
 -----------------------------

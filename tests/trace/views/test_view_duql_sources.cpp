@@ -360,10 +360,11 @@ source: |
         CHECK(column_texts(
                   flat_frame(d.duql(R"(where fhash == "h2" | select ts)")),
                   "ts") == dstd::Vector<dstd::String>{"20"});
-        const View g = view_of(write_records(env, "g",
-                                             {R"({"k":1,"args":{"y":2}})",
-                                              R"({"k":2,"args":{"y":3}})"}))
-                           .record_schema("generic");
+        const View g =
+            view_of(write_records(env, "g",
+                                  {R"({"ph":1,"k":1,"args":{"y":2}})",
+                                   R"({"ph":1,"k":2,"args":{"y":3}})"}))
+                .record_schema("generic");
         CHECK(flat_frame(g.duql("where y == 2 | select k")).num_rows() == 0);
         CHECK(column_texts(flat_frame(g.duql("where args.y == 2 | select k")),
                            "k") == dstd::Vector<dstd::String>{"1"});

@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/duql/builtin_field.h>
 #include <dftracer/utils/json/dom_form.h>
 #include <dftracer/utils/json/json.h>
 #include <dftracer/utils/trace/event.h>
@@ -237,34 +238,41 @@ std::size_t parse_buffer(simdjson::dom::parser& parser,
                          std::size_t& line_number, Cb&& cb,
                          std::size_t* dropped = nullptr) {
     if (!chunk_buffer || len == 0) return 0;
-    auto deliver = [&](simdjson::dom::element root, dstd::StringView src) {
+    auto deliver = [&](simdjson::dom::element root, dstd::StringView src,
+                       dstd::StringView source) {
         if (!root.is_object()) return;
         json::JsonValue json(root);
         DFTracerEvent ev;
         simdjson::dom::element args_dom{};
         bool has_args = false;
-        if (!DFTracerEvent::parse_scalars(root, ev, args_dom, has_args, src))
+        DFTracerEvent::parse_scalars(root, ev, args_dom, has_args, src);
+        if (ev.phase == RecordPhase::Unknown &&
+            record_kind(root.get_object().value_unsafe(), src) ==
+                RecordKind::NoPhase)
             return;
         std::size_t ln = line_number++;
-        EventRecord record{ev, json,     src,     chunk_buffer, checkpoint_idx,
-                           ln, args_dom, has_args};
+        EventRecord record{ev, json,     src,      chunk_buffer, checkpoint_idx,
+                           ln, args_dom, has_args, source};
         cb(record);
     };
-    return parse_lines(parser, dstd::StringView(chunk_buffer->data(), len),
-                       deliver, [&](dstd::StringView line, std::size_t) {
-                           dstd::String form;
-                           if (!json::dom_form(line, form)) {
-                               if (dropped) ++*dropped;
-                               return;
-                           }
-                           auto parsed = parser.parse(form.data(), form.size());
-                           if (parsed.error()) {
-                               if (dropped) ++*dropped;
-                               return;
-                           }
-                           deliver(parsed.value_unsafe(),
-                                   dstd::StringView(form));
-                       });
+    return parse_lines(
+        parser, dstd::StringView(chunk_buffer->data(), len),
+        [&](simdjson::dom::element root, dstd::StringView src) {
+            deliver(root, src, src);
+        },
+        [&](dstd::StringView line, std::size_t) {
+            dstd::String form;
+            if (!json::dom_form(line, form)) {
+                if (dropped) ++*dropped;
+                return;
+            }
+            auto parsed = parser.parse(form.data(), form.size());
+            if (parsed.error()) {
+                if (dropped) ++*dropped;
+                return;
+            }
+            deliver(parsed.value_unsafe(), dstd::StringView(form), line);
+        });
 }
 
 }  // namespace dftracer::utils::trace

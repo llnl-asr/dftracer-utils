@@ -6,8 +6,10 @@
 #include <dftracer/utils/dataframe/distinct_sketch.h>
 #include <dftracer/utils/dataframe/field_stat.h>
 #include <dftracer/utils/dstd/hash/constants.h>
+#include <dftracer/utils/dstd/hash/splitmix64.h>
 #include <dftracer/utils/dstd/little_endian.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -87,7 +89,9 @@ class DistinctIds {
 };
 
 inline std::uint64_t pid_tid_id(std::uint64_t pid, std::uint64_t tid) noexcept {
-    return (pid << 32) | (tid & 0xFFFFFFFFu);
+    if (((pid | tid) >> 32) != 0)
+        return dstd::hash::splitmix64(dstd::hash::splitmix64(pid) ^ tid);
+    return (pid << 32) | tid;
 }
 
 inline std::uint64_t pid_file_id(std::uint64_t pid,
@@ -165,9 +169,11 @@ struct AggPartial {
     void clear();
 
     /// file_id 0 means no file.
-    void observe(std::uint64_t pid, std::uint64_t tid, std::uint64_t file_id);
+    void observe(dstd::Optional<std::uint64_t> pid,
+                 dstd::Optional<std::uint64_t> tid, std::uint64_t file_id);
 
-    void add_span(std::uint64_t pid, std::uint64_t ts_in, std::uint64_t end);
+    void add_span(dstd::Optional<std::uint64_t> pid, std::uint64_t ts_in,
+                  std::uint64_t end);
 
     /// Merges `other` in place; `other` must not be `*this`. Both must use
     /// one quantile accuracy. Drops the bins of both.

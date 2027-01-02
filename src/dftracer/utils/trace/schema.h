@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_TRACE_SCHEMA_H
 
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/duql/builtin_field.h>
 #include <dftracer/utils/json/json_value.h>
 #include <dftracer/utils/json/parser.h>
 #include <dftracer/utils/json/value.h>
@@ -49,25 +50,22 @@ constexpr RecordPhase phase_from_int(std::uint64_t v) {
 }
 
 constexpr RecordPhase phase_from_letter(dstd::StringView s) {
-    if (s.size() != 1) return RecordPhase::Unknown;
-    switch (s[0]) {
-        case 'X':
-            return RecordPhase::Complete;
-        case 'C':
-            return RecordPhase::Counter;
-        case 'A':
-            return RecordPhase::Aggregated;
-        case 'M':
-            return RecordPhase::Metadata;
-        default:
-            return RecordPhase::Unknown;
-    }
+    return phase_from_int(duql::phase_code(s));
 }
 
-/// Whether a scan for rows leaves out a record of phase `p`.
-constexpr bool leaves_out(RecordPhase p, bool keeps_metadata) {
-    return p == RecordPhase::Unknown ||
-           (p == RecordPhase::Metadata && !keeps_metadata);
+/// What a line is to a reader of dftracer records.
+enum class RecordKind : std::uint8_t {
+    None,      ///< no JSON object
+    NoPhase,   ///< its "ph" is missing, null, {} or []: no event
+    Metadata,  ///< read apart from the events
+    Row,       ///< an event, also one of a phase that nobody knows
+};
+
+/// Whether a scan leaves out a record of `kind`. One that reads every record
+/// (`all`) keeps metadata and the records with no phase as well.
+constexpr bool leaves_out(RecordKind kind, bool keeps_every) {
+    return kind == RecordKind::None ||
+           (kind != RecordKind::Row && !keeps_every);
 }
 
 constexpr int phase_to_int(RecordPhase p) { return static_cast<int>(p); }
@@ -161,20 +159,18 @@ inline RecordPhase read_phase(json::Value& v) {
             return RecordPhase::Unknown;
     }
 }
-/// The phase of the record `event`, or Unknown when it has no readable "ph".
-/// A key written with an escape ("ph") is the same key, and the first member
-/// of that name wins.
-inline RecordPhase event_phase(json::Value& event) {
-    if (auto ph = event.find_first("ph")) return read_phase(*ph);
-    return RecordPhase::Unknown;
-}
 
-/// @ref event_phase for a line that the caller knows holds no backslash, so
-/// no name is written with an escape and @ref json::Value::find is enough.
-inline RecordPhase event_phase_of_plain_line(json::Value& event) {
-    if (auto ph = event.find("ph")) return read_phase(*ph);
-    return RecordPhase::Unknown;
-}
+/// The kind of a record whose "ph" reads as `ph`.
+RecordKind record_kind(const duql::BuiltinValue& ph);
+
+/// The kind of the record `event`, by the "ph" of the record itself, of which
+/// the first counts. `plain` says that the line holds no backslash, so no name
+/// is written with an escape. The next read of `event` starts it over.
+RecordKind record_kind(json::Value& event, bool plain = false);
+
+/// As above for a record of the DOM parser, read from `line`, which may be
+/// empty when nobody has it.
+RecordKind record_kind(simdjson::dom::object record, dstd::StringView line);
 
 inline RecordPhase read_phase(json::JsonParser& parser,
                               dstd::StringView key = "ph") {

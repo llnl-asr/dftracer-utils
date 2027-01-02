@@ -28,60 +28,28 @@
 
 namespace dftracer::utils::domains::server {
 
-// The scalar fields nearly every viz per-event fold reads. `name`/`cat` borrow
-// the parse buffer - copy them before the next parse on the same thread.
-struct EventScalars {
-    double ts = 0;
-    double dur = 0;
-    bool has_ts = false;
-    bool has_dur = false;
-    bool has_pid = false;
-    std::int64_t pid = 0;
-    std::int64_t tid = 0;
-    dstd::StringView name;
-    dstd::StringView cat;
-};
+// The number of the member `key` of `root`.
+inline dstd::Optional<double> event_number(simdjson::dom::element root,
+                                           dstd::StringView key) {
+    const auto v = root[key];
+    if (v.error()) return dstd::nullopt;
+    const auto whole = event_whole(v.value_unsafe());
+    return whole ? dstd::Optional<double>(whole->as_double()) : dstd::nullopt;
+}
 
-// Extract the common scalars in a single object walk (cheaper than repeated
-// root["x"] lookups, each of which rescans the object). Missing numeric fields
-// keep 0 with has_* false; pid/tid default to 0. Replaces the hand-rolled
-// per-event field extraction the viz folds used to each duplicate.
-inline bool parse_event_scalars(simdjson::dom::element root,
-                                EventScalars& out) {
-    if (!root.is_object()) return false;
-    simdjson::dom::object items = root.get_object().value_unsafe();
-    // A key that repeats keeps its first value, as a key lookup does.
-    bool seen_tid = false, seen_name = false, seen_cat = false;
-    for (auto field : items) {
-        dstd::StringView k = field.key;
-        simdjson::dom::element v = field.value;
-        if (k == "ts") {
-            if (out.has_ts) continue;
-            out.ts = json::json_number(v);
-            out.has_ts = true;
-        } else if (k == "dur") {
-            if (out.has_dur) continue;
-            out.dur = json::json_number(v);
-            out.has_dur = true;
-        } else if (k == "pid") {
-            if (out.has_pid) continue;
-            out.pid = saturate_i64(json::json_number(v));
-            out.has_pid = true;
-        } else if (k == "tid") {
-            if (seen_tid) continue;
-            seen_tid = true;
-            out.tid = saturate_i64(json::json_number(v));
-        } else if (k == "name") {
-            if (seen_name) continue;
-            seen_name = true;
-            if (v.is_string()) out.name = v.get_string().value_unsafe();
-        } else if (k == "cat") {
-            if (seen_cat) continue;
-            seen_cat = true;
-            if (v.is_string()) out.cat = v.get_string().value_unsafe();
-        }
-    }
-    return true;
+inline dstd::Optional<EventWhole> event_id(simdjson::dom::element root,
+                                           dstd::StringView key) {
+    const auto v = root[key];
+    if (v.error()) return dstd::nullopt;
+    return event_whole(v.value_unsafe());
+}
+
+// The id that an arg holds, which may be any number.
+inline EventWhole arg_id(simdjson::dom::element v) {
+    if (const auto whole = event_whole(v)) return *whole;
+    const double number = json::json_number(v);
+    return number < 0 ? EventWhole(saturate_i64(number))
+                      : EventWhole(saturate_u64(number));
 }
 
 // The number `v` holds as a double: an integer or a real, a signed infinity
@@ -99,42 +67,6 @@ inline double value_number(json::Value& v) {
         default:
             return 0;
     }
-}
-
-// As the DOM overload, reading `root` on demand in one forward walk. A key
-// that repeats keeps its first value, as a key lookup does. A read error marks
-// `root` broken, which the caller checks before it keeps a result.
-inline bool parse_event_scalars(json::Value& root, EventScalars& out) {
-    if (root.type() != json::Value::Type::Object) return false;
-    bool seen_tid = false, seen_name = false, seen_cat = false;
-    root.for_each_member([&](dstd::StringView k, json::Value v) {
-        if (k == "ts") {
-            if (out.has_ts) return;
-            out.ts = value_number(v);
-            out.has_ts = true;
-        } else if (k == "dur") {
-            if (out.has_dur) return;
-            out.dur = value_number(v);
-            out.has_dur = true;
-        } else if (k == "pid") {
-            if (out.has_pid) return;
-            out.pid = saturate_i64(value_number(v));
-            out.has_pid = true;
-        } else if (k == "tid") {
-            if (seen_tid) return;
-            seen_tid = true;
-            out.tid = saturate_i64(value_number(v));
-        } else if (k == "name") {
-            if (seen_name) return;
-            seen_name = true;
-            if (const auto s = v.as_string()) out.name = *s;
-        } else if (k == "cat") {
-            if (seen_cat) return;
-            seen_cat = true;
-            if (const auto s = v.as_string()) out.cat = *s;
-        }
-    });
-    return !root.is_malformed();
 }
 
 // What a record adds to the I/O counts. A record of no I/O category is not
@@ -166,24 +98,21 @@ inline trace::IoCallArgs io_args_of(simdjson::dom::object args) {
     return out;
 }
 
-inline IoRecord io_of(simdjson::dom::element root) {
-    const auto text = [&root](dstd::StringView key) {
-        dstd::StringView out;
-        if (root[key].get_string().get(out)) out = {};
-        return out;
-    };
-    const dstd::StringView cat = text("cat");
+inline IoRecord io_of(const ReadEvent& event) {
+    const dstd::StringView cat = event.scalars.cat;
     IoRecord io{.counted = cat == "POSIX" || cat == "STDIO" || cat == "IO"};
     if (!io.counted) return io;
     simdjson::dom::object args;
-    if (root["args"].get(args) != simdjson::SUCCESS) return io;
-    io.bytes = trace::io_bytes(text("name"), io_args_of(args))
+    if (event.root["args"].get(args) != simdjson::SUCCESS) return io;
+    io.bytes = trace::io_bytes(event.scalars.name, io_args_of(args))
                    .value_or(trace::IoBytes{});
     return io;
 }
 
-// The group value of "fhash", which `hold` keeps when it is not text of `root`.
-dstd::StringView file_hash_of(simdjson::dom::element root, dstd::String& hold);
+// The hash `key`, "fhash" or "hhash", of the event `root`; empty for none.
+// `hold` keeps one that is not text of `root`.
+dstd::StringView hash_of(simdjson::dom::element root, dstd::StringView key,
+                         dstd::String& hold);
 
 // Parse `event` then extract its scalars. Uses a thread-local document, so the
 // borrowed name/cat are valid only until the next parse on this thread.
@@ -321,18 +250,20 @@ inline bool is_fork_syscall(dstd::StringView name) {
 }
 
 // The number in args.ret, or nothing when it has none.
-inline dstd::Optional<double> call_result(simdjson::dom::object args) {
+using CallResult = dstd::Optional<simdjson::dom::element>;
+
+inline CallResult call_result(simdjson::dom::object args) {
     const auto ret = args["ret"];
     if (ret.error() || !ret.is_number()) return dstd::nullopt;
-    return json::json_number(ret.value_unsafe());
+    return ret.value_unsafe();
 }
 
 // The process in args.ppid that started `pid`, or nothing when it names none.
-inline dstd::Optional<std::int64_t> parent_of(simdjson::dom::object args,
-                                              std::int64_t pid) {
+inline dstd::Optional<EventWhole> parent_of(simdjson::dom::object args,
+                                            EventWhole pid) {
     const auto ppid = args["ppid"];
     if (ppid.error()) return dstd::nullopt;
-    const auto parent = saturate_i64(json::json_number(ppid.value_unsafe()));
+    const auto parent = arg_id(ppid.value_unsafe());
     if (parent <= 0 || parent == pid) return dstd::nullopt;
     return parent;
 }
@@ -365,14 +296,15 @@ inline dstd::String host_of(dstd::Span<const dstd::String> hashes,
 // The process that the call `name` made: its pid, -1 when the trace does not
 // tell it, or nothing when the call made none. `ret` is args.ret, if present.
 // fork returns 0 to the child it made and posix_spawn an error number.
-inline dstd::Optional<std::int64_t> spawned_child(dstd::StringView name,
-                                                  dstd::Optional<double> ret) {
+inline dstd::Optional<EventWhole> spawned_child(dstd::StringView name,
+                                                CallResult ret) {
     if (!is_fork_syscall(name)) return dstd::nullopt;
-    if (!ret) return -1;
+    if (!ret) return NO_ID;
     if (name.starts_with("posix_spawn"))
-        return *ret == 0 ? dstd::Optional<std::int64_t>(-1) : dstd::nullopt;
-    if (*ret <= 0) return dstd::nullopt;
-    return saturate_i64(*ret);
+        return json::json_number(*ret) == 0 ? dstd::Optional<EventWhole>(NO_ID)
+                                            : dstd::nullopt;
+    if (!(json::json_number(*ret) > 0)) return dstd::nullopt;
+    return arg_id(*ret);
 }
 
 }  // namespace dftracer::utils::domains::server

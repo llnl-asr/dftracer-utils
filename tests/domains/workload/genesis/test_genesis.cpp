@@ -756,6 +756,36 @@ TEST_CASE("a record with the comma of the array before it is processed") {
     CHECK(num(x, "/dur/sum") == 12);
 }
 
+TEST_CASE("a field in another type or place reads as a query reads it") {
+    const auto lines = [](dstd::StringView odd) {
+        dftu_utils_test::ScopedTestDir d("genesis_odd");
+        matrix_run(d, 1,
+                   dstd::fmt<"{}{}{}">(rank(1, 0, 1000),
+                                       call(1, 1, "main", 0, 1000), odd));
+        const auto r = process_only(d);
+        CHECK(r.skips.empty());
+        return r.runs.at(0).lines();
+    };
+    const dstd::String plain = lines(call(1, 1, "5", 10, 5, "7"));
+    CHECK(plain.find("main;5") != dstd::String::npos);
+    CHECK(lines(R"({"name":5,"cat":7,"pid":"1","tid":1.0,"ts":"10","dur":"5",)"
+                R"("ph":"X","args":{"hhash":"h1"}})"
+                "\n") == plain);
+    CHECK(lines(R"({"ph":1,"args.hhash":"h1","args":{"name":"5","cat":"7",)"
+                R"("pid":1,"ts":10,"dur":5},"tid":1})"
+                "\n") == plain);
+    CHECK(lines(R"({"name":"5","cat":"7","pid":1,"tid":1,"ts":10,"dur":5,)"
+                R"("ph":1,"hhash":"h1","args":{"hhash":"h2"}})"
+                "\n") == plain);
+    for (const dstd::StringView ph : {"1.0", "\"1\"", "10e-1"}) {
+        CAPTURE(ph);
+        CHECK(lines(dstd::fmt<R"({"name":"5","cat":"7","pid":1,"tid":1,)"
+                              R"("ts":10,"dur":5,"ph":{},)"
+                              R"("args":{"hhash":"h1"}})"
+                              "\n">(ph)) == plain);
+    }
+}
+
 TEST_CASE("a line the DOM parser refuses is processed") {
     dftu_utils_test::ScopedTestDir d("genesis_refused");
     dstd::String t = rank(1, 0, 1000) + call(1, 1, "main", 0, 1000);

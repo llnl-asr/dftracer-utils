@@ -150,8 +150,21 @@ void JsonFeeder::feed(ChunkState& chunk, AutoChunk& auto_chunk,
     thread_local BV::EventCache cache;
     cache.clear();
 
+    // Only a read of every record asks for them, so none is described.
+    if (batch.no_phase_count > 0) {
+        chunk.metadata.records += batch.no_phase_count;
+        chunk.metadata.names.reset();
+        chunk.metadata.paths.reset();
+    }
+    if (batch.has_other_lines)
+        BV::observe_metadata_path(chunk, trace::index::store::OTHER_LINES_PATH);
+
     for (const auto& e : batch.events) {
-        if (e.phase == trace::RecordPhase::Metadata) {
+        const trace::RecordKind kind = record_kind(e);
+        if (kind == trace::RecordKind::None ||
+            kind == trace::RecordKind::NoPhase)
+            continue;
+        if (kind == trace::RecordKind::Metadata) {
             BV::observe_metadata(chunk, resolve_or_empty(*intern_, e.name_id));
             for (const char* p : {"name", "ph", "pid", "tid", "ts"})
                 BV::observe_metadata_path(chunk, p);

@@ -17,7 +17,7 @@ import struct
 import sys
 import tempfile
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from fractions import Fraction
@@ -2226,34 +2226,6 @@ JSON_VALUES: dict[str, list[Any]] = {
 Verdicts = list["bool | None"]
 
 
-@dataclass
-class FieldUse:
-    """What a query over the fields of a record reads, for the table of known faults. The
-    events ``kept`` by the first filter reach the columns ``late``, and the filter reads the
-    fields ``first`` of the events ``seen``."""
-
-    seen: list[dict[str, Any]]
-    kept: list[dict[str, Any]]
-    first: tuple[str, ...]
-    late: tuple[str, ...]
-    marks: frozenset[str]  # what is drawn, as the names the counters use
-    retyped: bool = False  # the first filter keeps other events when it reads the JSON values
-    late_retyped: bool = False  # the filter after the select does
-    way: TraceWay | None = None
-
-    def on(self, way: TraceWay, plan: str | None) -> FieldUse:
-        """The same on ``way``. On a frame these filters read the columns too."""
-        if way.route == "duql" or not re.search("is_null|is_in|group_by", plan or ""):
-            return replace(self, way=way)
-        return replace(self, kept=self.seen, late=(*self.first, *self.late), way=way)
-
-    def reads(self, *names: str) -> Iterator[tuple[str, dict[str, Any]]]:
-        """Each of the columns ``names`` that is read after the scan, with each event."""
-        for name in names:
-            if name in self.late:
-                yield from ((name, e) for e in self.kept)
-
-
 @dataclass(repr=False)
 class TraceQuery:
     """Events in files of blocks, a query as duql and as frame text, and the answer."""
@@ -2268,7 +2240,7 @@ class TraceQuery:
     types: dict[str, set[str]] = field(default_factory=dict)  # of columns with a rule of their own
     source: str = "data"  # or "all", which holds the metadata records too
     keyed: bool = False  # duql gives the rows in the order of ``rows``
-    use: FieldUse | None = None
+    marks: frozenset[str] = frozenset()  # what is drawn, as the names the counters use
 
     def __repr__(self) -> str:
         return f"TraceQuery({self.duql})"
@@ -2416,15 +2388,15 @@ def trace_queries(draw: Callable[..., Any]) -> TraceQuery:
     files = files_of(sizes, events, draw(st.integers(1, 3)))
     text = f".lazy().filter({frame}){frame_end}" if frame and frame_end else None
     duql = f"where {where} | {end}"
-    first = tuple(n for n in cells if n in where)
-    use = FieldUse(events, [events[i] for i in kept], first, names, frozenset())
-    return TraceQuery(files, duql, where, text, rows, names, kept, keyed=keyed, use=use)
+    return TraceQuery(files, duql, where, text, rows, names, kept, keyed=keyed)
 
 
-# record-schema.rst: a value of another type than the field is declared with reads as null.
-DECLARED = {"name": "string", "ts": "int", "dur": "int", "pid": "int", "tid": "int"}
+# duql.rst, "Built-in fields of an event": each holds the values of one type.
+DECLARED = {n: "string" for n in ("name", "cat", "fhash", "hhash")}
+DECLARED |= {n: "int" for n in ("ts", "dur", "pid", "tid")}
 IO_CATEGORY = {"read": 1, "write": 2, "open64": 3, "n": 6}  # as dfanalyzer numbers them
-PHASES = {"X": 1, "C": 2, "M": 4}  # trace_viewer.rst: a column holds the number of a phase
+# duql.rst: a column holds the number of a phase, and a letter or a text is its other name.
+PHASES = {"X": 1, "C": 2, "A": 3, "M": 4, "1": 1, "2": 2, "3": 3, "4": 4}
 ORDINARY: dict[str, list[Any]] = {
     "name": [*IO_CATEGORY],
     "cat": ["POSIX", "c", "name-long-enough"],
@@ -2438,8 +2410,11 @@ ORDINARY: dict[str, list[Any]] = {
 ODD: dict[str, dict[str, Any]] = {
     kind: {"missing": MISSING, "null": None, **odd}
     for kind, odd in {
-        "string": {"empty": "", "quoted": 'q"\\\n\u00e9', "wrong type": 5},
-        "int": {"negative": -1, "fraction": 2.5, "whole double": 3.0, "wrong type": "7"},
+        "string": {"empty": "", "quoted": 'q"\\\n\u00e9', "number": 5, "bool": True},
+        "int": {
+            **{"negative": -1, "fraction": 2.5, "whole double": 3.0, "too large": 2**64},
+            **{"number as text": "7", "no number": "7a"},
+        },
     }.items()
 }
 ELEMENTS: dict[str, list[Any]] = {
@@ -2457,17 +2432,26 @@ def value_at(event: dict[str, Any], name: str) -> Any:
     an arg wins over a top-level key that spells its path."""
     if name.startswith("args."):
         return event["args"].get(name[5:], event.get(name, MISSING))
-    return event.get(name, event["args"].get(name, MISSING))
+    last = event.get(f"args.{name}", MISSING) if name in DECLARED else MISSING
+    return event.get(name, event["args"].get(name, last))
 
 
 def reads_as(name: str, v: Any) -> Any:
-    """``v`` as the declared type of ``name``: ``int`` keeps integers and whole numbers."""
+    """``v`` as the built-in field ``name`` holds it, null when it does not fit the type."""
     kind = DECLARED.get(name)
     if kind is None or json_class(v) == "none":
         return v
     if kind == "string":
-        return v if isinstance(v, str) else None
-    return int(v) if json_class(v) == "number" and v == int(v) else None
+        return None if json_class(v) == "nested" else v if isinstance(v, str) else json.dumps(v)
+    if isinstance(v, str) and re.fullmatch("-?[0-9]+", v):
+        v = int(v)
+    fits = json_class(v) == "number" and v == int(v) and 0 <= v < 2**64
+    return int(v) if fits else None
+
+
+def phase_of(ph: Any) -> int | None:
+    """The number of a phase, null for an unknown one."""
+    return PHASES.get(ph, ph if ph in PHASES.values() else None)
 
 
 def cell_of(event: dict[str, Any], name: str) -> Any:
@@ -2475,18 +2459,16 @@ def cell_of(event: dict[str, Any], name: str) -> Any:
     if name in ("io_cat", "acc_pat"):
         return "0" if name == "acc_pat" else IO_CATEGORY[event["name"]]
     if name == "ph":
-        return PHASES.get(event["ph"], event["ph"])
+        return phase_of(event["ph"])
     v = reads_as(name, value_at(event, name))
     return None if json_class(v) in ("none", "nested") else v
 
 
 def field_types(name: str, every: list[Any], kept: list[Any]) -> set[str]:
     """The types of a column: of all its cells or of the kept ones."""
-    if DECLARED.get(name) == "string" or name == "acc_pat":
-        return {"string"}
+    if name in DECLARED or name == "acc_pat":
+        return {"uint64" if DECLARED.get(name) == "int" else "string"}
     types = {type_of(every), type_of(kept), *(type_of([*kept, v]) for v in every)}
-    if name in DECLARED and all(v is None or v >= 0 for v in kept):
-        types |= {"int64", "uint64"}
     if all(v is None for v in kept):
         types |= {"string", "int64", "uint64", "double"}  # no docs type a column of nulls
     return types
@@ -2522,7 +2504,7 @@ def themed_events(
     if theme == "metadata":
         targets = ("name", "ph", "args.a")
         if draw(st.sampled_from([False, False, True])):
-            phases = [*phases, "i" if letters else 7]
+            phases = [*phases, "i" if letters else 7, "2"]
             marks.add("other ph")
     events = []
     for i in range(sum(sizes)):
@@ -2537,10 +2519,16 @@ def themed_events(
             if home[name] == MISSING:
                 del home[name]
             if beside and home is event and rng.random() < 0.7:
-                args[name] = rng.choice(ORDINARY[name])
+                spelled = rng.random() < 0.3
+                (event if spelled else args)[f"{'args.' * spelled}{name}"] = rng.choice(
+                    ORDINARY[name]
+                )
         # No docs give the columns of a trace that holds only metadata.
         if theme == "metadata" and i and rng.random() < 0.4:
-            event |= {"ph": "M" if letters else 4, "name": rng.choice(["FH", "n"])}
+            event |= {
+                "ph": rng.choice(["M", "4"]) if letters else 4,
+                "name": rng.choice(["FH", "n"]),
+            }
             args |= {"name": "/a/file", "value": "1a2b"}
         if theme == "dotted" and rng.random() < 0.6:
             event["args.a"] = rng.choice([5, 7, 9])
@@ -2559,16 +2547,15 @@ def field_queries(draw: Callable[..., Any], theme: str) -> TraceQuery:
     rng = random.Random(draw(st.integers(0, 255)))
     sizes, events, targets, marks = themed_events(draw, theme, rng)
     source = draw(st.sampled_from(["data", "all"])) if theme == "metadata" else "data"
-    rows = [i for i, e in enumerate(events) if source == "all" or e["ph"] not in ("M", 4)]
+    rows = [i for i, e in enumerate(events) if source == "all" or phase_of(e["ph"]) != 4]
     seen = [events[i] for i in rows]
-    first, where, frame = (), "args.r >= 0", "col('args.r') >= 0"
+    where, frame = "args.r >= 0", "col('args.r') >= 0"
     mask: Verdicts = [True] * len(rows)
-    retyped = late_retyped = False
     shown = targets[:1] if draw(st.booleans()) else targets
     view = bool({"io_cat", "acc_pat"} & {*shown}) and draw(st.booleans())
     if source == "all" and draw(st.booleans()):
-        first, where, frame = ("ph",), 'ph in ["M", 4]', ""
-        mask = [e["ph"] in ("M", 4) for e in seen]
+        where, frame = 'ph in ["M", 4]', ""
+        mask = [phase_of(e["ph"]) == 4 for e in seen]
     elif draw(st.booleans()):
         name = draw(st.sampled_from([*targets]))
         made = name in ("io_cat", "acc_pat")
@@ -2582,12 +2569,10 @@ def field_queries(draw: Callable[..., Any], theme: str) -> TraceQuery:
         raw = [read(e, name) if made else value_at(e, name) for e in seen]
         cells: list[Any] = []
         where, frame, mask = test([read(e, name) for e in seen])
-        retyped = [m is True for m in mask] != [m is True for m in test(raw)[2]]
         if name == "ph" and not view:  # a plan reads the column
             cells = [cell_of(e, name) for e in seen]
             _, frame, numbers = test(cells)
             frame *= numbers == mask
-        first = (name,)
     kept, targets = [i for i, m in zip(rows, mask) if m], shown
     end = draw(st.sampled_from(["rows", "late", "late", "sort", "group", "group"]))
     columns = {n: [cell_of(e, n) for e in events] for n in targets}
@@ -2595,7 +2580,6 @@ def field_queries(draw: Callable[..., Any], theme: str) -> TraceQuery:
     mixed = len({json_class(columns[targets[0]][i]) for i in kept} - {"none"}) > 1
     if end in ("late", "group") and not kept or end == "sort" and mixed:
         end = "rows"
-    late: tuple[str, ...] = targets
     names: tuple[str, ...] = ("args.r", *targets)
     types = {
         n: field_types(n, [columns[n][i] for i in rows], [columns[n][i] for i in kept])
@@ -2603,7 +2587,7 @@ def field_queries(draw: Callable[..., Any], theme: str) -> TraceQuery:
     }
     if end == "group":
         key = targets[0]
-        late, names = (key,), (key, "n", "s")
+        names = (key, "n", "s")
         groups: dict[Any, list[int]] = {}
         for i in kept:
             groups.setdefault(columns[key][i], []).append(i)
@@ -2628,18 +2612,12 @@ def field_queries(draw: Callable[..., Any], theme: str) -> TraceQuery:
         if end == "late":
             name = draw(st.sampled_from([*targets]))
             cells = [columns[name][i] for i in kept]
-            again = random.Random()
-            again.setstate(rng.getstate())
             text, more, second = leaf_over(name, cells, cells, rng)
-            raw = [value_at(events[i], name) for i in kept] if name in DECLARED else cells
-            others = leaf_over(name, raw, cells, again)[2]
-            late_retyped = [m is True for m in second] != [m is True for m in others]
             stage += f" | where {text}"
             plan = f"{plan}.filter({more})" if more else ""
             order = [i for i, m in zip(kept, second) if m]
         answer = [(i, *(columns[n][i] for n in targets)) for i in order]
     drawn = frozenset({*marks, theme, end})
-    use = FieldUse(seen, [events[i] for i in kept], first, late, drawn, retyped, late_retyped)
     prefix = "from all | " if source == "all" else ""
     return TraceQuery(
         # Each file needs its own 90 percent of names and times.
@@ -2653,7 +2631,7 @@ def field_queries(draw: Callable[..., Any], theme: str) -> TraceQuery:
         types | {"n": {"int64"}, "s": {"int64"}},
         source,
         not mixed,
-        use,
+        drawn,
     )
 
 
@@ -2666,16 +2644,26 @@ def leaf_over(
     if form == "null" and not nested:  # duql.rst calls a list no null and says it reads null
         gone: Verdicts = [json_class(v) == "none" for v in values]
         return f"({name} is null or {name} is missing)", f"col({name!r}).is_null()", gone
-    text = DECLARED.get(name, name) in ("string", "cat", "fhash", "hhash", "acc_pat")
-    value = rng.choice([v for v in pool if v is not None] or ["a" if text else 5])
+    text = DECLARED.get(name, name) in ("string", "acc_pat")
+    # duql has no literal past 64 bits.
+    pool = [v for v in pool if v is not None and not (isinstance(v, int) and v >= 2**64)]
+    value = rng.choice(pool or ["a" if text else 5])
     shown = json.dumps(value)
     alike = [json_class(v) == json_class(value) for v in values]
     one_class = all(a or json_class(v) == "none" for a, v in zip(alike, values))
     if form == "in":
         found = [v == value if a else None for a, v in zip(alike, values)]
+        if name == "ph":
+            found = [PHASES.get(v, v) == PHASES.get(value, value) for v in values]
         return f"{name} in [{shown}]", f"col({name!r}).is_in([{value!r}])" * one_class, found
     op = rng.choice(sorted(COMPARE))
-    found = [COMPARE[op](v, value) if a else None for a, v in zip(alike, values)]
+    if name == "ph" and op in ("==", "!="):
+        found = [COMPARE[op](PHASES.get(v, v), PHASES.get(value, value)) for v in values]
+    elif name == "ph":  # only the numbers have an order
+        codes = [phase_of(v) for v in values]
+        found = [None if isinstance(value, str) else COMPARE[op](v, value) for v in codes]
+    else:
+        found = [COMPARE[op](v, value) if a else None for a, v in zip(alike, values)]
     return f"{name} {op} {shown}", f"col({name!r}) {op} {value!r}" * one_class, found
 
 
@@ -2774,10 +2762,11 @@ def list_queries(draw: Callable[..., Any]) -> TraceQuery:
         first, kept = "args.r >= 0", [*range(len(events))]
         shown = " | select args.r, args.l" * (stage == "after a select")
         duql = f"where {first} | sort args.r{shown} | where {where} | select args.r"
-    use = FieldUse(events, [events[i] for i in kept], (), (), frozenset(marks))
     files = files_of(sizes, events, draw(st.integers(1, 3)))
     return TraceQuery(
-        files, duql, first, None, [(i,) for i in rows], ("args.r",), kept, keyed=True, use=use
+        *(files, duql, first, None, [(i,) for i in rows], ("args.r",), kept),
+        keyed=True,
+        marks=frozenset(marks),
     )
 
 

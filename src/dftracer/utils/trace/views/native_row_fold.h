@@ -330,7 +330,7 @@ class NativeRowFold : public UnitlessFold {
 
     dstd::Result<void> step(const FoldBatch& batch) override {
         for (const FoldEvent& ev : batch.events) {
-            if (leaves_out(ev.phase, keep_metadata_)) continue;
+            if (leaves_out(ev, keep_metadata_)) continue;
             if (units_.empty() || units_.back().seq != batch.unit.seq)
                 units_.push_back({batch.unit.seq, {}});
             units_.back().events.push_back(ev);

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
@@ -103,6 +105,25 @@ TEST_SUITE("trace-config") {
         REQUIRE(cfgs.size() == 1);
         CHECK(cfgs[0].pid == 7);
         CHECK_FALSE(cfgs[0].args.exists());
+    }
+
+    TEST_CASE("the pid of an end event reads as a query reads it") {
+        for (const char* fields :
+             {R"("pid":"7","args":{"a":1})", R"("pid":7.0,"args":{"a":1})",
+              R"("args":{"a":1,"pid":7})",
+              R"("args.pid":"7","args":{"a":1})"}) {
+            CAPTURE(fields);
+            TestEnvironment env(200);
+            REQUIRE(env.is_valid());
+            dstd::String body;
+            add_completes(body, 0, 20);
+            dstd::fmt_append<
+                "{\"id\":99,\"name\":\"end\",\"cat\":\"dftracer\",\"ph\":1,"
+                "{}}\n">(body, dstd::CStringView(fields));
+            const auto cfgs = ok(read_trace_config(make_gz(env, body)));
+            REQUIRE(cfgs.size() == 1);
+            CHECK(cfgs[0].pid == 7);
+        }
     }
 
     TEST_CASE("no end event -> empty (caller falls back)") {

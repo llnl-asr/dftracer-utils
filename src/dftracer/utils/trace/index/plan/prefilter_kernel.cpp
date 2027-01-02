@@ -64,7 +64,7 @@ bool number_holds(dstd::StringView rest, const Prefilter::Range& r) {
         if (*p == '.' || *p == 'e' || *p == 'E') integer = false;
         ++p;
     }
-    if (p == tok) return false;
+    if (p == tok) return r.reads_text && p < end && *p == '"';
     std::int64_t iv = 0;
     double dv = 0;
     if (integer) {
@@ -189,15 +189,17 @@ std::size_t exponent_size(dstd::StringView s) {
 // Whether the number around the fraction or exponent mark at `mark` equals
 // one of `numbers`, or cannot be read exactly, as 99.99999999999999999, which
 // a double rounds to 100. Only a number at a value start counts, so the digits
-// inside a string are not one.
+// inside a string are not one. With `reads_text`, a whole string may be one.
 bool mark_holds(dstd::StringView line, std::size_t mark,
-                dstd::Span<const double> numbers) {
+                dstd::Span<const double> numbers, bool reads_text) {
     const char* const begin = line.data();
     const char* const end = begin + line.size();
     const char* first = begin + mark - 1;
     while (first > begin && (is_digit(first[-1]) || first[-1] == '.')) --first;
     if (first > begin && first[-1] == '-') --first;
-    if (first > begin && !is_value_start(first[-1])) return false;
+    if (first > begin && !is_value_start(first[-1]) &&
+        !(reads_text && first[-1] == '"'))
+        return false;
     const char* last = begin + mark + 1;
     if (line[mark] == '.') {
         if (last == end || !is_digit(*last)) return false;
@@ -236,7 +238,8 @@ bool any_stop(dstd::StringView line, const Hit& hit, const What&... what) {
 // equals one of `numbers`.
 bool marked_value_in(dstd::StringView line, dstd::Span<const double> numbers) {
     return any_stop<dstd::simd::find_pair_or_number_mark>(
-        line, [&](std::size_t at) { return mark_holds(line, at, numbers); },
+        line,
+        [&](std::size_t at) { return mark_holds(line, at, numbers, false); },
         NO_PAIRS);
 }
 
@@ -287,7 +290,7 @@ bool numbers_in(const Prefilter::Parts& parts, std::size_t c,
         line,
         [&](std::size_t at) {
             if (line[at] == '.' || (line[at] | 0x20) == 'e')
-                return mark_holds(line, at, parts.numbers[c]);
+                return mark_holds(line, at, parts.numbers[c], false);
             return needle_ends_at(parts, c, line, at);
         },
         parts.pairs[c]);
@@ -305,9 +308,9 @@ bool strings_in(const Prefilter::Parts& parts, std::size_t c,
         parts.pairs[c], '\\');
 }
 
-// Whether `line` holds a needle of the Test::Pairs clause `c` of numbers and
-// strings, a number with a fraction or an exponent equal to one of its
-// values, or an escape.
+// Whether `line` holds a needle of the Test::Pairs clause `c` of numbers that
+// strings may spell or stand beside, a number with a fraction or an exponent
+// equal to one of its values, or an escape.
 bool mixed_in(const Prefilter::Parts& parts, std::size_t c,
               dstd::StringView line) {
     return any_stop<dstd::simd::find_pair_number_mark_or_byte>(
@@ -315,7 +318,8 @@ bool mixed_in(const Prefilter::Parts& parts, std::size_t c,
         [&](std::size_t at) {
             return line[at] == '\\' ||
                    (is_number_mark(line, at) &&
-                    mark_holds(line, at, parts.numbers[c])) ||
+                    mark_holds(line, at, parts.numbers[c],
+                               parts.reads_text[c])) ||
                    needle_ends_at(parts, c, line, at);
         },
         parts.pairs[c], '\\');
@@ -323,18 +327,19 @@ bool mixed_in(const Prefilter::Parts& parts, std::size_t c,
 
 // Whether the Test::Needles clause `c`, whose needles are not in `line`, may
 // still hold: one of its integers written with a fraction or an exponent, or
-// an escape for a clause with a string needle. A clause of integer needles
-// needs no escape test, since a number holds no escape.
+// an escape for a clause that a string may meet. A number holds no escape.
 bool clause_misses_hold(const Prefilter::Parts& parts, std::size_t c,
                         dstd::StringView line) {
     const auto& numbers = parts.numbers[c];
     if (numbers.empty()) return has_escape(line);
-    if (numbers.size() == parts.clauses[c].size())
+    const bool reads_text = parts.reads_text[c];
+    if (numbers.size() == parts.clauses[c].size() && !reads_text)
         return marked_value_in(line, numbers);
     return any_stop<dstd::simd::find_pair_number_mark_or_byte>(
         line,
         [&](std::size_t at) {
-            return line[at] == '\\' || mark_holds(line, at, numbers);
+            return line[at] == '\\' ||
+                   mark_holds(line, at, numbers, reads_text);
         },
         NO_PAIRS, '\\');
 }
@@ -346,7 +351,8 @@ bool clause_may_hold(const Prefilter::Parts& parts, std::size_t c,
     switch (parts.tests[c]) {
         case Prefilter::Test::Pairs:
             if (parts.numbers[c].empty()) return strings_in(parts, c, line);
-            if (parts.numbers[c].size() == parts.clauses[c].size())
+            if (parts.numbers[c].size() == parts.clauses[c].size() &&
+                !parts.reads_text[c])
                 return numbers_in(parts, c, line);
             return mixed_in(parts, c, line);
         case Prefilter::Test::Needles:

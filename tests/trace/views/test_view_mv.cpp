@@ -30,6 +30,7 @@
 #include <atomic>
 #include <chrono>
 #include <latch>
+#include <limits>
 #include <thread>
 
 using namespace dftracer::utils;
@@ -1488,6 +1489,55 @@ source: |
         for (const auto& d : t.view_dirs())
             if (d.str().find("__ts-") != dstd::StringView::npos) ++windowed;
         CHECK(windowed == 2);
+    }
+
+    TEST_CASE("MV - filters with other parameter values share no view") {
+        constexpr double INF = std::numeric_limits<double>::infinity();
+        const SizedTrace t(IndexMode::Full);
+        const auto over = [&](double least) {
+            duql::Params params;
+            params.insert_or_assign("v", duql::ParamValue{least});
+            return t.view().duql("size > $v", params);
+        };
+        std::size_t saved = 0;
+        for (const double least : {INF, -INF, 1e308, 100.25}) {
+            CAPTURE(least);
+            CHECK(dftu_utils_test::ok(over(least).mv_source()).empty());
+            dftu_utils_test::ok(over(least).materialize().get());
+            CHECK(t.view_dirs().size() == ++saved);
+        }
+        check_export(over(INF), dstd::Vector<dstd::String>{}, true);
+        // A view of every record is no smaller than the trace, which is read.
+        check_export(over(-INF), t.over(0, false), false);
+    }
+
+    TEST_CASE("MV - a window with an edge that is not finite has no view") {
+        constexpr double INF = std::numeric_limits<double>::infinity();
+        constexpr double NO_NUMBER = std::numeric_limits<double>::quiet_NaN();
+        const SizedTrace t(IndexMode::Full);
+        const View all = t.view().duql("size > 100");
+        dftu_utils_test::ok(all.time_range(1000, 1200).materialize().get());
+        const auto saved = t.view_dirs().size();
+        const dstd::Pair<double, double> windows[] = {{1000, INF},
+                                                      {-INF, 1200},
+                                                      {-INF, INF},
+                                                      {NO_NUMBER, NO_NUMBER},
+                                                      {NO_NUMBER, 1200}};
+        for (const auto& [begin, end] : windows) {
+            CAPTURE(begin);
+            CAPTURE(end);
+            const View open = all.time_range(begin, end);
+            CHECK(dftu_utils_test::ok(open.mv_source()).empty());
+            dftu_utils_test::ok(open.materialize().get());
+            CHECK(t.view_dirs().size() == saved);
+            CHECK(dftu_utils_test::ok(open.materialize_dir()).empty());
+            const dstd::Path own = t.env.dir() / "own";
+            dftu_utils_test::ok(dstd::fs::create_directories(own));
+            CHECK_FALSE(
+                indexed_files_helpers::register_parts(open, own).has_value());
+            CHECK_FALSE(
+                dftu_utils_test::ok(dstd::fs::exists(own / "manifest")));
+        }
     }
 
     TEST_CASE("MV - a manifest that cannot be written is an error") {

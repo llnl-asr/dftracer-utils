@@ -13,6 +13,7 @@
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/query.h>
 #include <dftracer/utils/store/store.h>
@@ -53,6 +54,13 @@ struct ContainmentArgs {
 }  // namespace dftracer::utils::trace::views
 
 namespace dftracer::utils::trace::views::detail {
+
+/// `edge` in a cache key: `rounded`, the text of its double, unless that rounds
+/// the edge.
+inline dstd::String edge_text(const TimeBound& edge, dstd::String rounded) {
+    return edge.is_rounded() ? dstd::to_string(*edge.whole())
+                             : std::move(rounded);
+}
 
 /// A shared pointer that any thread may copy, read, set and reset at once. A
 /// plan holds one for its resolver: the fold slices of a scan build it while
@@ -146,7 +154,7 @@ struct ViewPlan {
     dstd::SharedPtr<const dataframe::Source> table;
 
     dstd::Optional<duql::Query> query;
-    dstd::Optional<dstd::Pair<double, double>> time_range = {};
+    dstd::Optional<dstd::Pair<TimeBound, TimeBound>> time_range = {};
     // Default spans every phase of the source's data; callers that want only
     // ph=1 events (or only ph=2) say so with .phase().
     Phase phase = Phase::Any;
@@ -173,6 +181,8 @@ struct ViewPlan {
     /// A trace operation (time range, bucket, occupancy, call tree,
     /// flamegraph) reads this plan, so records need a time.
     bool timed = false;
+    /// The scan serves another one of the same run, which gives the warnings.
+    bool is_inner_scan = false;
     dstd::Vector<ComputedColumn> computed;
     dstd::Vector<GroupKey> group_by;
     dstd::Vector<AggSpec> agg;

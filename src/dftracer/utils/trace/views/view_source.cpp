@@ -30,6 +30,7 @@
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/variant.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -40,6 +41,7 @@
 #include <dftracer/utils/trace/index/index.h>
 #include <dftracer/utils/trace/index/plan/prune.h>
 #include <dftracer/utils/trace/internal/push_leaf.h>
+#include <dftracer/utils/trace/views/containment_fold.h>
 #include <dftracer/utils/trace/views/fold.h>
 #include <dftracer/utils/trace/views/native_row_fold.h>
 #include <dftracer/utils/trace/views/stream_row_fold.h>
@@ -977,8 +979,9 @@ dstd::Optional<dstd::String> ViewSource::batch_key() const {
         key += '\0';
     }
     if (p.time_range)
-        dstd::fmt_append<"{},{}">(key, p.time_range->first,
-                                  p.time_range->second);
+        for (const auto& edge : {p.time_range->first, p.time_range->second})
+            dstd::fmt_append<"{},">(
+                key, detail::edge_text(edge, dstd::double_text(edge.us())));
     key += '\0';
     key += dstd::to_string(p.time_scale) + '\0' +
            dstd::to_string(static_cast<int>(p.all_records)) + '\0';
@@ -1798,14 +1801,17 @@ ViewSource::planned_schema(detail::scan::ColumnsFrom from) const {
     switch (output_) {
         case TraceOutput::Events:
             break;
-        case TraceOutput::CallTree:
-            return fixed_schema({{"pid", T::Int64},
-                                 {"tid", T::Int64},
-                                 {"ts", T::Int64},
-                                 {"dur", T::Int64},
-                                 {"name", T::String},
-                                 {"level", T::Int64},
-                                 {"parent_id", T::Int64}});
+        case TraceOutput::CallTree: {
+            dstd::StringIntern intern;
+            const auto spec = detail::make_containment_spec(
+                intern, tree_.partition, tree_.ts, tree_.dur, tree_.name,
+                tree_.group,
+                detail::plan_by_path(*plan_)
+                    ? &detail::plan_record_schema(*plan_)
+                    : nullptr,
+                plan_->time_scale);
+            return detail::call_tree_schema(spec.out);
+        }
         case TraceOutput::Flamegraph:
             return fixed_schema({{"node_id", T::Int64},
                                  {"parent", T::Int64},

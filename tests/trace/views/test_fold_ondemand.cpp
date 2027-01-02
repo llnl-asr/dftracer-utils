@@ -867,10 +867,10 @@ TEST_SUITE("FoldOnDemand") {
              "sp{\"l\":7}"},
             {"ts_overflow", R"j({"ph":1,"ts":1e400,"name":"n"})j",
              "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=\"n\" fh=- hh=- args{} "
-             "top{} sp{}"},
+             "top{} sp{\"ts\":0t}"},
             {"dur_overflow", R"j({"ph":1,"dur":-1e400,"ts":5})j",
              "ph=1 pid=0 tid=0 ts=5 dur=- cat=- name=- fh=- hh=- args{} top{} "
-             "sp{}"},
+             "sp{\"dur\":0t}"},
             {"ph_overflow", R"j({"ph":1e400,"ts":5})j",
              "ph=0 pid=0 tid=0 ts=5 dur=- cat=- name=- fh=- hh=- args{} top{} "
              "sp{}"},
@@ -906,11 +906,11 @@ TEST_SUITE("FoldOnDemand") {
              "args{} top{} sp{}"},
             {"ts_above_uint64", R"j({"ph":1,"ts":18446744073709551616})j",
              "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- args{} top{} "
-             "sp{}"},
+             "sp{\"ts\":0t}"},
             {"ts_20_nines",
              R"j({"ph":1,"ts":99999999999999999999,"name":"n"})j",
              "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=\"n\" fh=- hh=- args{} "
-             "top{} sp{}"},
+             "top{} sp{\"ts\":0t}"},
             {"args_bigint_20_over",
              R"j({"ph":1,"args":{"a":18446744073709551616,"x":1}})j",
              "ph=1 pid=0 tid=0 ts=0 dur=- cat=- name=- fh=- hh=- "

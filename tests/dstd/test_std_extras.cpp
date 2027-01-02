@@ -2,9 +2,11 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/dstd/algorithm.h>
 #include <dftracer/utils/dstd/concurrent_queue.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/future.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
@@ -345,6 +347,43 @@ TEST_CASE("exact_fixed_text has six decimals only when they read back") {
     CHECK(wrong == 0);
     CHECK(fixed > ROUNDS);
     CHECK(fixed < 5 * ROUNDS);
+}
+
+TEST_CASE("a double is read the same with each standard library") {
+    const dstd::String zeros(80, '0');
+    const dstd::String big = dstd::fmt<"1{}">(zeros);
+    const dstd::String small = dstd::fmt<"0.{}1">(zeros);
+    const dstd::Pair<dstd::StringView, double> whole[] = {
+        {"5e-324", 5e-324}, {"1.7976931348623157e308", 1.7976931348623157e308},
+        {"-0.5", -0.5},     {big, 1e80},
+        {small, 1e-81},     {"inf", INFINITY},
+        {"-inf", -INFINITY}};
+    for (const auto& [text, want] : whole) {
+        CAPTURE(text);
+        double d = 7;
+        const auto r = dstd::from_chars_double(text, d);
+        CHECK(r.ec == std::errc{});
+        CHECK(r.ptr == text.data() + text.size());
+        CHECK(d == want);
+    }
+    for (const dstd::StringView text : {"1e999", "-1e999", "1e-999"}) {
+        CAPTURE(text);
+        double d = 7;
+        CHECK(dstd::from_chars_double(text, d).ec ==
+              std::errc::result_out_of_range);
+        CHECK(d == 7);
+    }
+    for (const dstd::StringView text : {"", "-", "+1", " 1", "e5", "."}) {
+        CAPTURE(text);
+        double d = 7;
+        CHECK(dstd::from_chars_double(text, d).ec ==
+              std::errc::invalid_argument);
+        CHECK(d == 7);
+    }
+    const dstd::StringView hex = "0x10";
+    double d = 7;
+    CHECK(dstd::from_chars_double(hex, d).ptr == hex.data() + 1);
+    CHECK(d == 0);
 }
 
 TEST_CASE("from_chars stops at the first byte that is not part of a number") {

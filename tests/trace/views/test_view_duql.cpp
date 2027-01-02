@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/algorithm.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -1196,6 +1197,52 @@ TEST_SUITE("View duql aggregation") {
         CHECK(pipe("time_range 1005 .. 1006").num_rows() == 0);
     }
 
+    TEST_CASE("time_range compares an end past the int64 range") {
+        TestEnvironment env(10);
+        const auto at = [](std::uint64_t k, std::uint64_t ts,
+                           std::uint64_t dur) {
+            return dstd::fmt<
+                R"({"ph":1,"name":"op","cat":"POSIX","pid":1,"tid":1,"ts":{},)"
+                R"("dur":{},"args":{"k":{}}})">(ts, dur, k);
+        };
+        constexpr std::uint64_t HALF = std::uint64_t{1} << 63;
+        constexpr std::uint64_t TOP = std::numeric_limits<std::uint64_t>::max();
+        constexpr std::uint64_t ODD = (std::uint64_t{1} << 53) + 1;
+        const View v = view_of_lines(
+            env, {at(0, 7, HALF - 1), at(1, 7, 33), at(2, 7, 34),
+                  at(3, 0, HALF), at(4, HALF + 5, 1), at(5, TOP - 1, 2),
+                  at(6, TOP, 0), at(7, ODD - 1, 0), at(8, ODD, 0)});
+        const auto ask = [&](dstd::StringView stage, std::uint64_t low,
+                             std::uint64_t high) {
+            duql::Params p;
+            p.emplace("low", duql::LiteralValue{low});
+            p.emplace("high", duql::LiteralValue{high});
+            const auto pushed =
+                nums(frame(v.duql(dstd::fmt<"{} | select args.k">(stage), p)),
+                     "args.k");
+            // A sort ends the scan, so this one reads the columns, which take
+            // no literal past int64.
+            const auto columns = dstd::fmt<
+                "select ts, dur, args.k | sort args.k | {} | select args.k">(
+                stage);
+            if (low < HALF && high < HALF)
+                CHECK(nums(frame(v.duql(columns, p)), "args.k") == pushed);
+            else
+                expect_refused(v.duql(columns, p), "above int64");
+            return pushed;
+        };
+        using Found = dstd::Vector<double>;
+        const dstd::StringView overlap = "time_range $low .. $high overlap";
+        CHECK(ask(overlap, 40, 50) == Found{0, 2, 3});
+        CHECK(ask(overlap, HALF, HALF + 6) == Found{0, 4});
+        CHECK(ask(overlap, TOP - 1, TOP) == Found{5});
+        CHECK(ask(dstd::fmt<"time_range {}us .. {}us">(ODD, ODD + 1), 0, 0) ==
+              Found{8});
+        // The chunk of the last times must stay.
+        CHECK(ask("where ts >= $low", TOP, 0) == Found{6});
+        CHECK(ask("where ts <= $low and ts > $high", TOP, TOP - 1) == Found{6});
+    }
+
     TEST_CASE("time clauses fold constants and take one bound") {
         duql::Params p;
         p.emplace("t0", duql::LiteralValue{std::uint64_t{1000}});
@@ -1667,6 +1714,19 @@ TEST_SUITE("View duql aggregation") {
             run(v.with_lazy(v.call_tree()).duql("from data").collect());
         CHECK(nums(named, "level") == nums(want, "level"));
         CHECK(fails_with("derive z = 1 | call_tree", {"call_tree"}));
+    }
+
+    TEST_CASE("call_tree nests spans that end past the largest time") {
+        TestEnvironment env(10);
+        dstd::Vector<dstd::String> lines;
+        for (const auto& [ts, dur] :
+             {dstd::Pair<dstd::StringView, int>{"18446744073709551614", 2},
+              {"18446744073709551615", 1}})
+            lines.push_back(
+                dstd::fmt<R"({"ph":1,"name":"op","cat":"POSIX","pid":1,)"
+                          R"("tid":1,"ts":{},"dur":{}})">(ts, dur));
+        CHECK(nums(run(view_of_lines(env, lines).call_tree().collect()),
+                   "level") == dstd::Vector<double>{0, 1});
     }
 
     TEST_CASE("lag keeps a list value") {

@@ -440,7 +440,7 @@ static coro::CoroTask<int> run_index(const IndexArgParse* cli) {
     for (const auto& r : batch_result.results) {
         if (!r.success && !r.was_skipped) {
             DFTRACER_UTILS_LOG_ERROR("Error: failed to index {}: {}",
-                                     r.file_path.str(), r.error_message);
+                                     r.file_path.str(), r.error.message());
         }
     }
     co_return batch_result.failed > 0 ? 1 : 0;

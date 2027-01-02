@@ -514,10 +514,11 @@ coro::CoroTask<dstd::Result<void>> rebuild_indexes(StaleIndexes stale) {
                 });
             if (!was_indexed)
                 co_return trace::index::store::index_failure(failure.file_path,
-                                                             failure.message);
-            co_return common::make_error<
+                                                             failure.error);
+            co_return dstd::reword_error<
                 "index of {} is stale and its rebuild failed: {}">(
-                common::ErrorCode::Io, failure.file_path, failure.message);
+                failure.error, common::ErrorCode::Io, failure.file_path,
+                failure.error.message());
         }
         Snapshots after;
         std::lock_guard<std::mutex> lock(confirmed_files().mu);

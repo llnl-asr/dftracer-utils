@@ -387,7 +387,7 @@ coro::CoroTask<bool> commit_bootstrap(
     auto result = co_await group.commit();
     for (const auto& failure : result.failures)
         DFTRACER_UTILS_LOG_ERROR("bootstrap index write failed for {}: {}",
-                                 failure.path, failure.message);
+                                 failure.path, failure.error.message());
     co_return result.failures.empty();
 }
 

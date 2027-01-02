@@ -264,7 +264,7 @@ static coro::CoroTask<int> run_info(const InfoArgParse* cli) {
         if (!resolved) co_return cli::report_error(resolved.error());
         for (const auto& failure : resolved->failures)
             DFTRACER_UTILS_LOG_ERROR("Error: {}: {}", failure.file_path,
-                                     failure.message);
+                                     failure.error.message());
         files = files_without_failure(*resolved);
         bad = resolved->all_files.size() - files.size();
     }

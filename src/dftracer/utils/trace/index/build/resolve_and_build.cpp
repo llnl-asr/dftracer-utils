@@ -44,7 +44,7 @@ dstd::Result<void> take_failures(
     for (const auto& r : results) {
         if (r.success || r.was_skipped) continue;
         if (r.index_error && !input.report_failed_roots) return *r.index_error;
-        failures.push_back({r.file_path, r.error_message});
+        failures.push_back({r.file_path, r.error});
     }
     return {};
 }
@@ -327,8 +327,7 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_once(
                 const auto failed = failed_files(result.failures);
                 for (const auto& file : files_needing_work)
                     if (!failed.contains(file.str()))
-                        unwritten.push_back(
-                            {file, dstd::String(installed.error().message())});
+                        unwritten.push_back({file, installed.error()});
                 for (auto& f : unwritten)
                     result.failures.push_back(std::move(f));
             } else if (!*installed) {

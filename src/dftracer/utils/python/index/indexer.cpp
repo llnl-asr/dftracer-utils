@@ -178,8 +178,7 @@ build_with_bloom(dftracer::utils::dstd::SharedPtr<
     if (batch_result.failed > 0 && !batch_result.results.empty()) {
         const auto &result = batch_result.results[0];
         if (!result.success)
-            co_return dstd::Unexpected<dstd::Error>(
-                dstd::Error{dstd::Condition::Internal, result.error_message});
+            co_return dstd::Unexpected<dstd::Error>(result.error);
     }
     co_return dstd::Result<void>{};
 }
@@ -220,20 +219,18 @@ static PyObject *CheckpointIndexer_build(CheckpointIndexerObject *self,
         if (batch_result.failed > 0 && !batch_result.results.empty()) {
             const auto &result = batch_result.results[0];
             if (!result.success) {
-                PyErr_SetString(PyExc_RuntimeError,
-                                result.error_message.c_str());
+                python::core::set_py_error(result.error);
                 return NULL;
             }
         }
     } else {
         // Simple checkpoint-only build
-        dftracer::utils::dstd::String error;
         auto held = *self->handle;
-        Py_BEGIN_ALLOW_THREADS auto built = held->try_build();
-        if (!built) error = built.error().c_str();
-        held.reset();
-        Py_END_ALLOW_THREADS if (!error.empty()) {
-            PyErr_SetString(PyExc_RuntimeError, error.c_str());
+        if (!run_blocking([&] {
+                auto built = held->try_build();
+                held.reset();
+                dftracer::utils::python::core::py_unwrap(std::move(built));
+            })) {
             return NULL;
         }
     }

@@ -440,8 +440,7 @@ static PyObject *build_index_batch_fn(PyObject * /*self*/, PyObject *args,
                     return false;
                 }
                 if (!r.success) {
-                    PyErr_SetString(dftracer::utils::python::core::g_dft_error,
-                                    r.error_message.c_str());
+                    dftracer::utils::python::core::set_py_error(r.error);
                     return false;
                 }
             }

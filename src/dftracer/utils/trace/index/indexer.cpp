@@ -254,7 +254,7 @@ IndexStatus to_status(const build::ResolverResult& r) {
 dstd::Result<void> take_failures(const build::ResolverResult& r,
                                  dstd::Vector<detail::FileFailure>* failures) {
     for (const auto& f : r.failures) {
-        auto error = store::index_failure(f.file_path, f.message);
+        auto error = store::index_failure(f.file_path, f.error);
         if (!failures) return error;
         failures->push_back({f.file_path, std::move(error)});
     }

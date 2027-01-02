@@ -85,7 +85,8 @@ trace::index::build::IndexBuildBatchResult run_build(
         rt.submit(std::move(task), "test-spill-publish").wait());
     rt.shutdown();
     for (const auto& result : out.results)
-        if (!result.success) MESSAGE("build failed: " << result.error_message);
+        if (!result.success)
+            MESSAGE("build failed: " << result.error.message());
     return out;
 }
 

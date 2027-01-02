@@ -12,6 +12,7 @@
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/fileio/file_helpers.h>
@@ -445,25 +446,27 @@ coro::CoroTask<dstd::Result<void>> WriteFeed::commit() {
             if (job.bloom_fold)
                 co_await job.bloom_fold->write_on_pool(*started);
             if (!build::fill_index_job(*started, job))
-                co_return common::make_error<"index of {}: {}">(
-                    ErrorCode::Io, f->final_path.str(),
-                    dstd::StringView(job.error_message));
+                co_return dstd::reword_error<"index of {}: {}">(
+                    job.error, ErrorCode::Io, f->final_path.str(),
+                    job.error.message());
             if (f->is_table)
                 started->finish(store::IndexExtension::Agg, agg_params);
             auto adding =
                 group.add(std::move(*started), tag++, f->logical_path);
             const auto staged = co_await std::move(adding);
             if (!staged.has_value())
-                co_return common::make_error<"index of {}: {}">(
-                    ErrorCode::Io, f->final_path.str(),
+                co_return dstd::reword_error<"index of {}: {}">(
+                    staged.error(), ErrorCode::Io, f->final_path.str(),
                     staged.error().message());
         }
         auto committing = group.commit();
         auto result = co_await std::move(committing);
-        if (!result.failures.empty())
-            co_return common::make_error<"index of {}: {}">(
-                ErrorCode::Io, dstd::StringView(result.failures.front().path),
-                dstd::StringView(result.failures.front().message));
+        if (!result.failures.empty()) {
+            const build::GroupFailure& failure = result.failures.front();
+            co_return dstd::reword_error<"index of {}: {}">(
+                failure.error, ErrorCode::Io, failure.path,
+                failure.error.message());
+        }
     }
     co_return dstd::Result<void>{};
 }

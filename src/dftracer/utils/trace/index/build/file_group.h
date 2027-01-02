@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_TRACE_INDEX_BUILD_FILE_GROUP_H
 
 #include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -16,10 +17,9 @@ namespace dftracer::utils::trace::index::build {
 struct GroupFailure {
     std::size_t tag;
     dstd::String path;
-    dstd::String message;
-    /// Another build changed the file since the snapshot this one added to. A
-    /// build from a new snapshot can succeed.
-    bool is_conflict = false;
+    /// A conflict when another build changed the file since the snapshot this
+    /// one added to.
+    dstd::Error error;
 };
 
 /// What a group published since its last commit().

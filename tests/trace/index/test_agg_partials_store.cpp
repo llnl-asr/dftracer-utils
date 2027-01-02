@@ -567,7 +567,7 @@ trace::index::build::IndexBuildResult build_batch_of(dstd::PathView file,
                                                      Tiers tiers = {}) {
     const auto result = run_batch_of(file, index_dir, tiers);
     REQUIRE(result.results.size() == 1);
-    CHECK_MESSAGE(result.failed == 0, result.results[0].error_message);
+    CHECK_MESSAGE(result.failed == 0, result.results[0].error.message());
     return result.results[0];
 }
 
@@ -1215,7 +1215,7 @@ TEST_SUITE("AggPartialsStore") {
             const auto result = GrowingFile::run({});
             CHECK(result.skipped == 0);
             REQUIRE(result.failed == 1);
-            CHECK_FALSE(result.results[0].error_message.empty());
+            CHECK_FALSE(result.results[0].error.message().empty());
             CHECK(result.agg_outputs.empty());
         }
         SUBCASE("the live index has no pruning tier") {

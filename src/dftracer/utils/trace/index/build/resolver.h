@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
@@ -108,7 +109,7 @@ struct ResolverResult {
     /// Files a build attempted and could not index, with the reason.
     struct Failure {
         dstd::Path file_path;
-        dstd::String message;
+        dstd::Error error;
     };
     dstd::Vector<Failure> failures;
 

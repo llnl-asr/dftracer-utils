@@ -106,24 +106,16 @@ class TextedBuffer {
 };
 
 /// Sorts fixed-size records that do not fit in memory: a full buffer becomes a
-/// sorted run in a @ref SpillFile, and drain() or next() merges the runs. Runs
-/// too many for one merge are merged with their neighbours first, in files of
-/// at most twice the record bytes. Input that fits the budget uses no disk.
-///
-/// `Less` must be a strict total order for a deterministic result; equal
-/// records come out run by run. A `Join` with `operator()(Rec& into, const Rec&
-/// next)` makes one record of those that are equal in order, in any order and
-/// grouping, before they go to disk where it can. Not thread-safe. Errors are
-/// @ref SpillFile's and those of the stop check, and each read after one gives
-/// it again.
-///
-/// A record with a member `text_bytes` has that many bytes of text behind it,
-/// in memory and on disk. Its `Less` and the callbacks get a @ref Texted, whose
-/// text is valid in that call alone. Its `Join` is `bool operator()(const Item&
-/// kept, const Item& next)`, which says whether `next` goes. Runs are read in
-/// windows that hold the longest record, in place of 64 records.
+/// sorted run in a @ref SpillFile, and drain() or next() merges the runs. Input
+/// that fits the budget uses no disk. `Less` must be a strict total order for a
+/// deterministic result; equal records come out run by run. `Join` makes one
+/// record of two that are equal in order, in any order and grouping. Not
+/// thread-safe. After an error each read gives it again.
 template <class Rec, class Less, class Join = NoJoin>
 class ExternalSorter {
+    // A record with `text_bytes` has that many bytes of text behind it. `Less`,
+    // `Join` and the callbacks then get a Texted, valid in that call alone, and
+    // `Join` says whether `next` goes, in place of changing `into`.
     static constexpr bool HAS_TEXT = requires(const Rec& of) { of.text_bytes; };
     static_assert(std::is_trivially_copyable_v<Rec>);
     static_assert(std::has_unique_object_representations_v<Rec>,

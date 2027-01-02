@@ -6,7 +6,7 @@
 #include <dftracer/utils/dataframe/agg/computed.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/agg/group_sample.h>
-#include <dftracer/utils/dataframe/batch_ops.h>             // concat, take
+#include <dftracer/utils/dataframe/batch_ops.h>  // concat, take
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/exec/parts.h>
 #include <dftracer/utils/dataframe/internal/budget_share.h>

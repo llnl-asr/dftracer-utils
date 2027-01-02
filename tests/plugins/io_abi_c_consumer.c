@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /* A real C consumer of the dftu_io ABI. Each call returns a dftu_task; since
  * C has no coroutines, the C++ harness co_awaits them in sequence (the fd from
- * open flows into write/pread/close). This proves even the async I/O vtable is
+ * open flows into pwrite/pread/close). This proves even the async I/O vtable is
  * C-callable. */
 #include <arpa/inet.h>
 #include <dftracer/utils/plugins/abi.h>
@@ -74,10 +74,10 @@ dftu_status dftu_test_io_open_existing(dftu_ctx* ctx, const dftu_plugin_host* h,
     return io_of(h)->open(ctx, h->h, path, NULL, fd, t);
 }
 
-dftu_status dftu_test_io_write(dftu_ctx* ctx, const dftu_plugin_host* h,
-                               int64_t fd, const void* buf, uint64_t len,
-                               int64_t* n, dftu_task** t) {
-    return io_of(h)->write(ctx, h->h, fd, buf, len, n, t);
+dftu_status dftu_test_io_pwrite(dftu_ctx* ctx, const dftu_plugin_host* h,
+                                int64_t fd, const void* buf, uint64_t len,
+                                uint64_t off, int64_t* n, dftu_task** t) {
+    return io_of(h)->pwrite(ctx, h->h, fd, buf, len, off, n, t);
 }
 
 dftu_status dftu_test_io_pread(dftu_ctx* ctx, const dftu_plugin_host* h,
@@ -307,21 +307,39 @@ static int64_t open_as(scn* s, const char* what, const char* path,
     return file;
 }
 
+static void check_written_and_close(scn* s, int64_t file, const char* text,
+                                    int64_t n) {
+    dftu_task* t = NULL;
+    s->hn->expect("the write wrote it all", n == (int64_t)strlen(text));
+    expect_status(
+        s, "close",
+        finish(s, io_of(s->host)->close(s->ctx, s->host->h, file, &t), &t),
+        DFTU_OK, NULL);
+    s->hn->expect("close closed it", !is_open(file));
+}
+
 static void write_and_close(scn* s, int64_t file, const char* text) {
-    const dftu_io* io = io_of(s->host);
     dftu_task* t = NULL;
     int64_t n = 0;
-    expect_status(
-        s, "write",
-        finish(s,
-               io->write(s->ctx, s->host->h, file, text, strlen(text), &n, &t),
-               &t),
-        DFTU_OK, NULL);
-    s->hn->expect("write wrote it all", n == (int64_t)strlen(text));
-    expect_status(s, "close",
-                  finish(s, io->close(s->ctx, s->host->h, file, &t), &t),
+    expect_status(s, "pwrite",
+                  finish(s,
+                         io_of(s->host)->pwrite(s->ctx, s->host->h, file, text,
+                                                strlen(text), 0, &n, &t),
+                         &t),
                   DFTU_OK, NULL);
-    s->hn->expect("close closed it", !is_open(file));
+    check_written_and_close(s, file, text, n);
+}
+
+static void append_and_close(scn* s, int64_t file, const char* text) {
+    dftu_task* t = NULL;
+    int64_t n = 0;
+    expect_status(s, "write",
+                  finish(s,
+                         io_of(s->host)->write(s->ctx, s->host->h, file, text,
+                                               strlen(text), &n, &t),
+                         &t),
+                  DFTU_OK, NULL);
+    check_written_and_close(s, file, text, n);
 }
 
 static int64_t size_of(const char* path) {
@@ -386,7 +404,7 @@ void dftu_test_io_open_modes(dftu_ctx* ctx, const dftu_plugin_host* h,
     write_and_close(s, file, "FO");
     file = open_as(s, "append", a, DFTU_ACCESS_APPEND,
                    DFTU_CREATION_OPEN_EXISTING, DFTU_OK);
-    write_and_close(s, file, "++");
+    append_and_close(s, file, "++");
     hn->expect("append wrote at the end", size_of(a) == 6);
 
     open_as(s, "only if new, existing", a, DFTU_ACCESS_WRITE,

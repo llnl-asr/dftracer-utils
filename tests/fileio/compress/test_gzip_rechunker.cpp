@@ -4,6 +4,7 @@
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
@@ -51,7 +52,7 @@ dstd::Pair<dstd::String, dstd::Vector<char>> decode_members(
     dstd::PathView path) {
     auto fd_file = dstd::File::open(path, {});
     REQUIRE(fd_file);
-    const int fd = fd_file->native_handle();
+    const dstd::NativeHandle fd = fd_file->native_handle();
     struct stat st;
     REQUIRE(::fstat(fd, &st) == 0);
     const auto size = static_cast<std::uint64_t>(st.st_size);
@@ -94,7 +95,7 @@ std::size_t whole_lines_size(dstd::StringView cut, std::size_t payload_size) {
 bool needs_rechunk(dstd::PathView path, std::size_t cap) {
     auto fd_file = dstd::File::open(path, {});
     REQUIRE(fd_file);
-    const int fd = fd_file->native_handle();
+    const dstd::NativeHandle fd = fd_file->native_handle();
     struct stat st;
     REQUIRE(::fstat(fd, &st) == 0);
     return dftu_utils_test::ok(
@@ -127,7 +128,7 @@ TEST_SUITE("gzip_rechunker") {
 
         auto file = dstd::File::open(gz, {});
         REQUIRE(file);
-        const int fd = file->native_handle();
+        const dstd::NativeHandle fd = file->native_handle();
         dstd::String out;
         dftu_utils_test::ok([&]() -> coro::CoroTask<void> {
             auto gen =
@@ -170,7 +171,7 @@ TEST_SUITE("gzip_rechunker") {
 
         auto fd_file = dstd::File::open(gz, {});
         REQUIRE(fd_file);
-        const int fd = fd_file->native_handle();
+        const dstd::NativeHandle fd = fd_file->native_handle();
         struct stat st;
         REQUIRE(::fstat(fd, &st) == 0);
         const auto size = static_cast<std::uint64_t>(st.st_size);

@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
@@ -162,13 +163,13 @@ PathResult read_with_inflater(dstd::CStringView path,
                               trace::index::gzip::GzipRecordKind kind) {
     auto fd_file = dstd::File::open(path, {});
     REQUIRE(fd_file);
-    const int fd = fd_file->native_handle();
+    const dstd::NativeHandle fd = fd_file->native_handle();
     dstd::String out;
     bool ok = false;
     dftu_utils_test::run_coro([&](coro::Scope&) -> coro::CoroTask<void> {
         trace::reader::internal::ReaderInflater inflater;
         CrcWindow window;
-        off_t offset = 0;
+        std::uint64_t offset = 0;
         trace::index::gzip::GzipMemberRecord rec;
         rec.kind = kind;
         auto sought =

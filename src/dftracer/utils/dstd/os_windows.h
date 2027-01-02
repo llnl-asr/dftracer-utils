@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MIT
+#ifndef DFTRACER_UTILS_DSTD_OS_WINDOWS_H
+#define DFTRACER_UTILS_DSTD_OS_WINDOWS_H
+
+#include <dftracer/utils/dstd/error.h>
+#include <dftracer/utils/dstd/expected.h>
+#include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/native_handle.h>
+#include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/vector.h>
+#include <windows.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace dftracer::utils::dstd::internal {
+
+/// Every open file lets others read, write, rename and delete it, as on Unix.
+inline constexpr DWORD SHARE_ALL =
+    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+inline HANDLE to_system(NativeHandle handle) noexcept {
+    return reinterpret_cast<HANDLE>(handle);
+}
+
+inline NativeHandle from_system(HANDLE handle) noexcept {
+    return reinterpret_cast<NativeHandle>(handle);
+}
+
+/// The errno value closest to the GetLastError code @p error.
+int errno_from_windows(DWORD error) noexcept;
+
+/// An error with the condition of @p error, its text and its number. Also sets
+/// what GetLastError gives, as some calls that fail do not.
+Error windows_error(DWORD error, StringView first, StringView second = {});
+
+/// What is known of the open @p handle. A symlink or junction shows as itself
+/// when the handle holds it. @p name goes in an error.
+Expected<fs::FileStat, Error> stat_handle(HANDLE handle, StringView name);
+
+/// Sets the time of the last write to @p ns nanoseconds since the Unix epoch.
+/// Returns 0 or a GetLastError code.
+DWORD set_mtime(HANDLE handle, std::uint64_t ns) noexcept;
+
+/// Turns UTF-8 into UTF-16 that ends with a '\0'. Returns 0, or a GetLastError
+/// code for text that is no UTF-8 or holds a '\0' of its own.
+DWORD widen(StringView text, Vector<wchar_t>& out);
+
+/// The UTF-8 text of @p size units of UTF-16.
+String narrow(const wchar_t* text, std::size_t size);
+
+/// The file of @p module, or of the program when it is null. Empty when it is
+/// not known.
+String module_file(HMODULE module);
+
+/// A UTF-8 path as the wide calls need it. Short paths stay on the stack. A
+/// path near the old limit of 260 characters gets the prefix that lifts it.
+class WidePath {
+   public:
+    explicit WidePath(StringView path);
+
+    /// 0, or why the path cannot name a file: it is no UTF-8 or holds a '\0'.
+    DWORD error() const noexcept { return error_; }
+    const wchar_t* c_str() const noexcept {
+        return heap_.empty() ? stack_ : heap_.data();
+    }
+    /// Without the final '\0'.
+    std::size_t size() const noexcept { return size_; }
+
+   private:
+    void add_long_prefix();
+
+    Vector<wchar_t> heap_;
+    std::size_t size_ = 0;
+    DWORD error_ = 0;
+    wchar_t stack_[256];
+};
+
+/// How @ref open_relative opens an entry, in the words of NtCreateFile.
+struct RelativeOpen {
+    ACCESS_MASK access;
+    ULONG disposition;
+    ULONG options = 0;
+    ULONG attributes = FILE_ATTRIBUTE_NORMAL;
+};
+
+/// Opens @p name in the open directory @p root into @p out, for overlapped
+/// calls. "." is the directory itself. Stores in @p is_new whether the call
+/// made the file. Returns 0 or a GetLastError code.
+DWORD open_relative(HANDLE root, StringView name, const RelativeOpen& how,
+                    HANDLE& out, bool* is_new = nullptr);
+
+/// Removes the entry that @p entry holds open, which needs DELETE access. The
+/// name is gone at once where the file system can do that, also while others
+/// have the file open. Returns 0 or a GetLastError code.
+DWORD remove_open(HANDLE entry) noexcept;
+
+/// Removes the entry at @p path when it is an empty directory, or with
+/// @p wants_directory false when it is none. A link counts as none and is not
+/// followed. Returns 0 or a GetLastError code: ERROR_DIRECTORY or
+/// ERROR_DIRECTORY_NOT_SUPPORTED for an entry of the other kind.
+DWORD remove_entry(StringView path, bool wants_directory);
+
+/// Renames the entry that @p entry holds open, which needs DELETE access, to
+/// @p name in the directory @p root, or to the path @p name when @p root is
+/// null. Returns 0 or a GetLastError code: ERROR_ALREADY_EXISTS without
+/// @p replace when the name is taken.
+DWORD rename_open(HANDLE entry, HANDLE root, StringView name, bool replace);
+
+}  // namespace dftracer::utils::dstd::internal
+
+#endif  // DFTRACER_UTILS_DSTD_OS_WINDOWS_H

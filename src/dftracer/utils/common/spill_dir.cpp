@@ -16,23 +16,23 @@
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/path_list.h>
+#include <dftracer/utils/dstd/process.h>
+#include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/shutdown_singleton.h>
 #include <dftracer/utils/dstd/singleton.h>
 #include <dftracer/utils/dstd/temp_dir.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/memory/detail/manager.h>
-#include <limits.h>
-#include <signal.h>
-#include <sys/resource.h>
+
 #if defined(__APPLE__)
-#include <sys/sysctl.h>
-#endif
+#include <limits.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <limits>
 #include <mutex>
 #include <new>
 
@@ -46,11 +46,7 @@ dstd::Result<void> make_usable(dstd::PathView dir) {
         auto made = dstd::fs::create_directories(dir);
         if (!made.has_value()) return dstd::Unexpected(std::move(made).error());
         reach(SpillPoint::DirMade);
-        if (::access(path.c_str(), W_OK | X_OK) == 0) return {};
-        const int cause = errno;
-        return dstd::Unexpected(
-            dstd::Error(dstd::internal::condition_from_errno(cause),
-                        dstd::internal::errno_text(cause)));
+        return dstd::internal::check_can_add_files(path);
     };
     auto made = make();
     // Another process can remove an empty folder before the check.
@@ -101,11 +97,8 @@ bool is_on_ram(dstd::PathView dir) {
 SpillDirs named_spill_dirs(dstd::StringView env) {
     SpillDirs out;
     out.is_named = true;
-    while (!env.empty()) {
-        const std::size_t end = std::min(env.find(':'), env.size());
-        add_once(out.dirs, env.substr(0, end));
-        env.remove_prefix(std::min(end + 1, env.size()));
-    }
+    for (const dstd::StringView dir : dstd::split_path_list(env))
+        add_once(out.dirs, dir);
     return out;
 }
 
@@ -126,32 +119,11 @@ dstd::Optional<dstd::String> pid_space() {
 #endif
 }
 
-dstd::String host_name() {
-    char host[256] = {};
-    ::gethostname(host, sizeof(host) - 1);
-    return dstd::String(host);
-}
-
-dstd::String boot_id() {
-#if defined(__linux__)
-    const auto text = dstd::fs::read_file("/proc/sys/kernel/random/boot_id");
-    return text ? dstd::String(trim_ws(*text)) : dstd::String();
-#elif defined(__APPLE__)
-    char id[64] = {};
-    std::size_t size = sizeof(id) - 1;
-    if (::sysctlbyname("kern.bootsessionuuid", id, &size, nullptr, 0) != 0)
-        return {};
-    return dstd::String(id);
-#else
-    return {};
-#endif
-}
-
 namespace {
 
 // The name of this host in the name of a directory, where '_' ends a field.
 dstd::String host_tag() {
-    dstd::String tag = host_name();
+    dstd::String tag = dstd::internal::host_name();
     for (char& c : tag)
         if (c == '/' || c == '_') c = '-';
     return tag;
@@ -160,18 +132,20 @@ dstd::String host_tag() {
 }  // namespace
 
 dstd::String owned_prefix(dstd::StringView prefix) {
-    return dstd::fmt<"{}_{}{}_{}_">(
-        prefix, host_tag(), pid_space().value_or(dstd::String()), ::getpid());
+    return dstd::fmt<"{}_{}{}_{}_">(prefix, host_tag(),
+                                    pid_space().value_or(dstd::String()),
+                                    dstd::internal::process_id());
 }
 
 void sweep_stale(dstd::PathView root, dstd::StringView prefix) {
     const auto pids = pid_space();
-    if (!pids) return;
+    const dstd::String host = host_tag();
+    if (!pids || host.empty()) return;
     const auto dir = dstd::Dir::open(root);
     if (!dir) return;
     auto listing = dir->entries();
     if (!listing) return;
-    const dstd::String tag = dstd::fmt<"{}{}_">(host_tag(), *pids);
+    const dstd::String tag = dstd::fmt<"{}{}_">(host, *pids);
     for (const dstd::DirEntry& entry : *listing) {
         const dstd::StringView name = entry.name;
         if (name.size() <= prefix.size() + 1 || !name.starts_with(prefix) ||
@@ -180,13 +154,13 @@ void sweep_stale(dstd::PathView root, dstd::StringView prefix) {
         if (name.compare(prefix.size() + 1, tag.size(), tag) != 0) continue;
         const char* first = name.data() + prefix.size() + 1 + tag.size();
         const char* last = name.data() + name.size();
-        long pid = 0;
+        std::uint64_t pid = 0;
         const auto [stop, perr] = dstd::from_chars(
             {first, static_cast<std::size_t>(last - first)}, pid);
-        if (perr != std::errc{} || stop == last || *stop != '_' || pid <= 0 ||
-            pid > std::numeric_limits<pid_t>::max())
+        if (perr != std::errc{} || stop == last || *stop != '_' ||
+            !dstd::internal::is_process_id(pid))
             continue;
-        if (::kill(static_cast<pid_t>(pid), 0) == 0 || errno != ESRCH) continue;
+        if (dstd::process_is_alive(pid)) continue;
         dstd::fs::remove_all((root / name).view()).discard();
     }
 }
@@ -388,10 +362,12 @@ SpillFolder::SpillFolder(dstd::PathView at,
       disk(std::move(on)),
       in_memory(is_memory_filesystem(filesystem_kind(at))) {}
 
-// rmdir takes no link and no folder in which another process has files.
+// This takes no link and no folder in which another process has files.
 SpillFolder::~SpillFolder() {
-    if (is_ours.load(std::memory_order_relaxed) && maker == ::getpid())
-        ::rmdir(dir.c_str());
+    if (is_ours.load(std::memory_order_relaxed) &&
+        maker == dstd::internal::process_id())
+        (void)dstd::internal::remove_empty_directory(
+            dstd::CStringView(dir.c_str()));
 }
 
 void SpillFolder::mark_full(const dstd::Error& cause) noexcept {
@@ -592,13 +568,6 @@ dstd::Error limit_cause(const SpillFolder& folder, SpillStop stop,
         size(free_bytes(folder.dir)), size(folder.disk->start()));
 }
 
-std::uint64_t file_size_limit() {
-    rlimit limit{};
-    return ::getrlimit(RLIMIT_FSIZE, &limit) == 0
-               ? static_cast<std::uint64_t>(limit.rlim_cur)
-               : std::numeric_limits<std::uint64_t>::max();
-}
-
 }  // namespace
 
 namespace detail {
@@ -765,7 +734,7 @@ SpillBytes spill_bytes() noexcept {
 SpillCharge::SpillCharge(dstd::PathView dir)
     : folder_(folder_of(dir)),
       limit_(spill_limit().value_or(SpillLimit{})),
-      file_limit_(file_size_limit()) {}
+      file_limit_(dstd::internal::file_size_limit()) {}
 
 void SpillCharge::show(std::ptrdiff_t delta) noexcept {
     using Kind = memory::detail::ExternalSlot::Kind;

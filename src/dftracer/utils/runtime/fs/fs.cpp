@@ -447,7 +447,7 @@ coro::CoroTask<dstd::Expected<bool, dstd::Error>> create_directory_owned(
     dstd::StringView prefix) {
     const dstd::internal::PathCString name(prefix);
     runtime::io::IoAwaitable make = runtime::io::mkdir(name.view(), 0777);
-    const ssize_t made = co_await make;
+    const std::int64_t made = co_await make;
     if (made == 0) co_return true;
     if (made != -EEXIST) {
         co_return dstd::Unexpected(
@@ -509,7 +509,7 @@ coro::CoroTask<dstd::Expected<bool, dstd::Error>> remove_owned(
     runtime::io::IoAwaitable removal = found->kind == FileKind::Directory
                                            ? runtime::io::rmdir(name.view())
                                            : runtime::io::unlink(name.view());
-    const ssize_t removed = co_await removal;
+    const std::int64_t removed = co_await removal;
     if (removed == 0) co_return true;
     if (removed == -ENOENT || removed == -ENOTDIR) co_return false;
     co_return dstd::Unexpected(

@@ -14,6 +14,14 @@ namespace dftracer::utils::runtime::io {
 /// @ref IoOp::result and stores a new handle in @p op.
 std::int64_t run_blocking(IoOp& op) noexcept;
 
+/// As @ref run_blocking, on a thread of @p pool, whose cancel ends a wait for a
+/// peer.
+std::int64_t run_until_cancel(IoOp& op, IoThreadPool& pool) noexcept;
+
+/// Ends each call of @ref run_until_cancel that waits for a peer and does not
+/// look at @p pool by itself. Call it after @ref IoThreadPool::cancel.
+void end_blocking_calls(const IoThreadPool& pool) noexcept;
+
 /// Runs each operation as a blocking call on a thread pool. The thread pool
 /// backends add their reactor bits to it (start, stop, name, event loop).
 class ThreadPoolFileOps : public IoBackend {
@@ -46,13 +54,13 @@ class ThreadPoolFileOps : public IoBackend {
     /// writer takes, a peek or a recvmsg that waits for every byte, and what
     /// loses the data of a pipe or a connection to another process or through
     /// another descriptor.
-    void cancel_pending() override { pool_.cancel(); }
+    void cancel_pending() override;
 
    protected:
-    IoThreadPool pool_;
-
-   private:
+    /// Runs @p op on the calling thread of the pool and completes it.
     void execute(IoOp& op) noexcept;
+
+    IoThreadPool pool_;
 };
 
 }  // namespace dftracer::utils::runtime::io

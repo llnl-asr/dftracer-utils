@@ -6,9 +6,10 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/shared_library.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
-#include <dlfcn.h>
 
 #include <cstdint>
 #include <cstdlib>
@@ -28,17 +29,6 @@ bool is_set(dstd::StringView name) {
 /// The number of tasks a variable names, or 0 when it is unset or no number.
 int tasks_of(dstd::StringView name) {
     return common::Env::get<int>(name).value_or(0);
-}
-
-dstd::String directory_of_comm() {
-    Dl_info info{};
-    if (dladdr(reinterpret_cast<const void*>(&launched_by_mpi), &info) == 0 ||
-        info.dli_fname == nullptr)
-        return {};
-    const dstd::StringView path(info.dli_fname);
-    const std::size_t at = path.rfind('/');
-    if (at == dstd::StringView::npos) return {};
-    return dstd::String(path.substr(0, at));
 }
 
 }  // namespace
@@ -66,56 +56,52 @@ BackendKind resolve_kind(BackendKind kind) {
 
 dstd::Result<Providers> load_backend(const StartOptions& options,
                                      dstd::CStringView symbol) {
-    dstd::Vector<dstd::String> candidates;
-#if defined(__APPLE__)
-    const char* const name = "libdftracer_utils_comm_mpi.dylib";
-#else
-    const char* const name = "libdftracer_utils_comm_mpi.so";
-#endif
+    dstd::Vector<dstd::Path> candidates;
+    const dstd::String name =
+        dstd::shared_library_name("dftracer_utils_comm_mpi");
     if (auto dir = common::Env::get<dstd::StringView>(
             common::constants::comm_settings::COMM_PATH_ENV);
         dir && !dir->empty()) {
         // An explicit directory is the only place searched.
-        candidates.push_back(dstd::fmt<"{}/{}">(*dir, dstd::StringView(name)));
+        candidates.push_back(dstd::Path(*dir) / name);
     } else {
-        if (dstd::String here = directory_of_comm(); !here.empty())
-            candidates.push_back(
-                dstd::fmt<"{}/{}">(here, dstd::StringView(name)));
-        candidates.push_back(dstd::String(name));
+        const dstd::Path comm =
+            dstd::module_path(reinterpret_cast<const void*>(&launched_by_mpi));
+        if (const dstd::PathView here = comm.view().parent(); !here.empty())
+            candidates.push_back(dstd::Path(here) / name);
+        candidates.push_back(dstd::Path(name));
     }
 
     dstd::String tried;
-    void* handle = nullptr;
-    for (const dstd::String& path : candidates) {
+    dstd::SharedLibrary library;
+    for (const dstd::Path& path : candidates) {
         // Global, so libmpi and the plugins it loads resolve their symbols
         // against each other, as mpi4py does.
-        handle = dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL);
-        if (handle != nullptr) break;
-        const char* why = dlerror();
+        auto opened =
+            dstd::SharedLibrary::open(path.c_str(), dstd::SymbolScope::Global);
+        if (opened) {
+            library = std::move(*opened);
+            break;
+        }
         if (!tried.empty()) tried += "; ";
-        tried += dstd::fmt<"{}: {}">(
-            path, dstd::StringView(why != nullptr ? why : "unknown error"));
+        tried += dstd::fmt<"{}: {}">(path.str(), opened.error().message());
     }
-    if (handle == nullptr) {
+    if (!library.is_open()) {
         return dstd::Unexpected(
             dstd::Error::from_format<
                 "the MPI backend library was not found or did "
                 "not load; tried {}">(dstd::Condition::NotFound, tried));
     }
     using EntryFn = const BackendEntry* (*)();
-    void* found = dlsym(handle, symbol.c_str());
+    const auto found = library.function<EntryFn>(symbol);
     if (found == nullptr) {
-        const char* why = dlerror();
-        dlclose(handle);
         return dstd::Unexpected(
-            dstd::Error::from_format<"the backend library has no entry {}: {}">(
-                dstd::Condition::Unsupported, symbol.view(),
-                dstd::StringView(why != nullptr ? why : "unknown error")));
+            dstd::Error::from_format<"the backend library has no entry {}">(
+                dstd::Condition::Unsupported, symbol.view()));
     }
-    const BackendEntry* entry = reinterpret_cast<EntryFn>(found)();
+    const BackendEntry* entry = found();
     if (entry == nullptr || entry->api_version == nullptr ||
         entry->build_stamp == nullptr || entry->start == nullptr) {
-        dlclose(handle);
         return dstd::Unexpected(
             dstd::Error::from_format<"the backend library gave no entry">(
                 dstd::Condition::Unsupported));
@@ -129,11 +115,11 @@ dstd::Result<Providers> load_backend(const StartOptions& options,
             "{} stamp {}">(dstd::Condition::Unsupported, api, stamp,
                            dstd::StringView(DFTRACER_UTILS_API_VERSION_STRING),
                            dstd::StringView(build_stamp()));
-        dlclose(handle);
         return dstd::Unexpected(std::move(why));
     }
     // The library stays mapped: the providers it made run its code until they
     // are gone, which is the end of the process for a tool.
+    library.release();
     return entry->start(options);
 }
 

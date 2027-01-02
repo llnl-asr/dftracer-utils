@@ -2,8 +2,8 @@
 #ifndef DFTRACER_UTILS_DATAFRAME_LAZY_HASH_ARENA_H
 #define DFTRACER_UTILS_DATAFRAME_LAZY_HASH_ARENA_H
 
-#include <dftracer/utils/common/export.h>
 #include <dftracer/utils/dataframe/internal/key_table.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/memory/arena.h>
 #include <dftracer/utils/memory/detail/manager.h>

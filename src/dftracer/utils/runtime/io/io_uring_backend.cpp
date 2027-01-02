@@ -906,7 +906,6 @@ struct IoUringBackend::WorkerRing {
     alignas(DFTRACER_UTILS_OPTIMAL_ALIGNMENT) std::atomic<bool> reaping{false};
     std::atomic<bool> live{false};
     std::atomic<bool> parked{false};
-    std::atomic<bool> claimed{false};
     std::atomic<std::size_t> in_flight{0};
     std::atomic<unsigned> in_ring{0};
     // Read under `reaping` or by the ring's thread.
@@ -917,16 +916,13 @@ struct IoUringBackend::WorkerRing {
     // Only the ring's thread touches these.
     uring::Ring ring;
     uring::KernelTimespec park_timeout{};
-    IoOp* backlog_head = nullptr;
-    IoOp* backlog_tail = nullptr;
+    OpQueue backlog;
     bool ring_failed = false;
     // Set while this thread holds `reaping` and runs completions.
     bool owner_holds = false;
 
     std::uint64_t wake_value = 0;
     dstd::ScopedFd wake_fd;
-    WorkerRing* next = nullptr;
-    dstd::UniquePtr<WorkerRing> owned_next;
 
     // Sequentially consistent, as the park handshake reads `parked` around it.
     void lock() noexcept {
@@ -943,15 +939,9 @@ struct IoUringBackend::WorkerRing {
 
 namespace {
 
-struct AttachedRing {
-    const void* backend = nullptr;
-    void* ring = nullptr;
-};
-
-thread_local AttachedRing t_attached;
 // Set while this thread drains another thread's ring. A completion there must
-// not wait for this thread's ring, which another thread may be draining, nor
-// submit to it, as in_flight() may have read it already.
+// not wait for the ring of this thread, whose lock a thief may hold, and puts
+// no work on it (see calling_worker_ring).
 thread_local bool t_drains_other_ring = false;
 
 }  // namespace
@@ -1100,23 +1090,19 @@ void IoUringBackend::stop() {
     position_ops_.stop();
     ring_.destroy();
     wake_fd_.reset();
-    // Every worker has detached. Iterative, as the chain can be long.
-    worker_rings_.store(nullptr, std::memory_order_release);
-    dstd::UniquePtr<WorkerRing> rings = std::move(worker_rings_owned_);
-    while (rings) rings = std::move(rings->owned_next);
+    // Every worker has detached.
+    worker_rings_.clear();
 }
 
 std::size_t IoUringBackend::in_flight() const {
     std::size_t total = 0;
-    // The rings first: a completion that another thread drains submits to the
-    // owner before the ring's count falls, so an op moves only that way.
-    for (const WorkerRing* worker =
-             worker_rings_.load(std::memory_order_acquire);
-         worker != nullptr; worker = worker->next) {
-        total += worker->in_flight.load(std::memory_order_acquire);
-    }
-    return total + in_flight_.load(std::memory_order_acquire) +
-           ThreadPoolFileOps::in_flight() + position_ops_.tracked();
+    // In this order: a completion on a worker's ring can start work anywhere,
+    // before its own count falls. One on the owner's ring or a pool starts none
+    // on a worker's ring, and those share one count.
+    worker_rings_.for_each([&total](const WorkerRing& worker) {
+        total += worker.in_flight.load(std::memory_order_acquire);
+    });
+    return total + ThreadPoolFileOps::in_flight();
 }
 
 bool IoUringBackend::grow_threads(std::size_t threads, bool eager) {
@@ -1124,34 +1110,18 @@ bool IoUringBackend::grow_threads(std::size_t threads, bool eager) {
     return ThreadPoolFileOps::grow_threads(threads, eager);
 }
 
-void IoUringBackend::attach_thread() {
-    std::lock_guard<std::mutex> lock(worker_rings_mutex_);
-    for (WorkerRing* worker = worker_rings_.load(std::memory_order_relaxed);
-         worker != nullptr; worker = worker->next) {
-        bool expected = false;
-        if (worker->claimed.compare_exchange_strong(expected, true)) {
-            t_attached = {this, worker};
-            return;
-        }
-    }
-    auto node = dstd::make_unique<WorkerRing>();
-    WorkerRing* const worker = node.get();
-    worker->claimed.store(true, std::memory_order_relaxed);
-    worker->next = worker_rings_.load(std::memory_order_relaxed);
-    worker->owned_next = std::move(worker_rings_owned_);
-    worker_rings_owned_ = std::move(node);
-    worker_rings_.store(worker, std::memory_order_release);
-    t_attached = {this, worker};
-}
+void IoUringBackend::attach_thread() { worker_rings_.attach(); }
 
 IoUringBackend::WorkerRing* IoUringBackend::calling_worker_ring(
     IoOpKind kind) noexcept {
     // Each polled ring costs a kernel thread that spins, so there is only one.
-    if (t_attached.backend != this || is_sq_polled_ ||
+    WorkerRing* const worker = worker_rings_.own();
+    // Work that a completion of another worker's ring starts goes to the
+    // owner's ring, as in_flight() may have read this worker's ring already.
+    if (worker == nullptr || t_drains_other_ring || is_sq_polled_ ||
         !runs_on_worker_ring(kind)) {
         return nullptr;
     }
-    auto* worker = static_cast<WorkerRing*>(t_attached.ring);
     if (worker->live.load(std::memory_order_relaxed)) return worker;
     // A worker that never does I/O costs no ring. One the kernel refuses, such
     // as past the file limit, leaves this worker on the owner's ring.
@@ -1173,7 +1143,7 @@ IoUringBackend::WorkerRing* IoUringBackend::calling_worker_ring(
 }
 
 void IoUringBackend::fill_worker(WorkerRing& worker) noexcept {
-    while (worker.backlog_head != nullptr &&
+    while (!worker.backlog.empty() &&
            worker.in_ring.load(std::memory_order_relaxed) <
                worker.ring.cq_entries() - WORKER_CQ_RESERVE) {
         struct io_uring_sqe* sqe = worker.ring.get_sqe();
@@ -1182,9 +1152,7 @@ void IoUringBackend::fill_worker(WorkerRing& worker) noexcept {
             sqe = worker.ring.get_sqe();
             if (sqe == nullptr) return;
         }
-        IoOp& op = *worker.backlog_head;
-        worker.backlog_head = op.next;
-        if (worker.backlog_head == nullptr) worker.backlog_tail = nullptr;
+        IoOp& op = worker.backlog.pop();
         prepare(sqe, op, nullptr);
         // A thief completes it, ordered only through the kernel.
         DFTRACER_UTILS_TSAN_RELEASE(&op);
@@ -1234,7 +1202,7 @@ void IoUringBackend::flush_worker(WorkerRing& worker) noexcept {
     // a cached read, completes here and not on a thief or the sysmon. A thief
     // already inside finishes first. A completion that flushes again leaves
     // what it added to the drain further up.
-    if (worker.backlog_head == nullptr && worker.ring.pending() == 0) {
+    if (worker.backlog.empty() && worker.ring.pending() == 0) {
         worker.ring.flush_completions();
         reap_worker(worker);
         return;
@@ -1276,9 +1244,8 @@ void IoUringBackend::quiet_worker(WorkerRing& worker) noexcept {
 }
 
 void IoUringBackend::detach_thread() {
-    if (t_attached.backend != this) return;
-    auto* worker = static_cast<WorkerRing*>(t_attached.ring);
-    t_attached = {};
+    WorkerRing* const worker = worker_rings_.leave();
+    if (worker == nullptr) return;
     if (worker->live.load(std::memory_order_relaxed)) {
         quiet_worker(*worker);
         // The kernel cancels what an exiting thread submitted.
@@ -1298,13 +1265,15 @@ void IoUringBackend::detach_thread() {
         worker->parked.store(false, std::memory_order_seq_cst);
     }
     worker->ring_failed = false;
-    worker->claimed.store(false, std::memory_order_release);
+    worker_rings_.give_back(*worker);
 }
 
 void* IoUringBackend::prepare_park() {
-    if (t_attached.backend != this) return nullptr;
-    auto* worker = static_cast<WorkerRing*>(t_attached.ring);
-    if (worker->in_flight.load(std::memory_order_acquire) == 0) return nullptr;
+    WorkerRing* const worker = worker_rings_.own();
+    if (worker == nullptr ||
+        worker->in_flight.load(std::memory_order_acquire) == 0) {
+        return nullptr;
+    }
     quiet_worker(*worker);
     if (!worker->wake_fd.valid()) {
         // Blocking, as for the owner's ring.
@@ -1389,43 +1358,30 @@ void IoUringBackend::submit(IoOp& op) {
     if (moves_file_position(op)) {
         // A process at its thread limit still has the shared pool.
         IoThreadPool& pool = position_ops_.start() ? position_ops_ : pool_;
-        pool.begin_tracked();
-        pool.submit([&pool, &op] {
+        pool_.begin_tracked();
+        pool.submit([this, &op] {
             op.result = run_blocking(op);
             op.complete(op);
-            pool.end_tracked();
+            pool_.end_tracked();
         });
         return;
     }
-    WorkerRing* const worker =
-        t_drains_other_ring ? nullptr : calling_worker_ring(op.kind);
-    if (worker != nullptr) {
+    if (WorkerRing* worker = calling_worker_ring(op.kind)) {
         worker->in_flight.fetch_add(1, std::memory_order_acq_rel);
-        op.next = nullptr;
-        if (worker->backlog_tail == nullptr) {
-            worker->backlog_head = &op;
-        } else {
-            worker->backlog_tail->next = &op;
-        }
-        worker->backlog_tail = &op;
+        worker->backlog.push(op);
         return;
     }
-    in_flight_.fetch_add(1, std::memory_order_acq_rel);
-    IoOp* head = incoming_.load(std::memory_order_relaxed);
-    do {
-        op.next = head;
-    } while (!incoming_.compare_exchange_weak(
-        head, &op, std::memory_order_seq_cst, std::memory_order_relaxed));
+    pool_.begin_tracked();
+    incoming_.push(op);
 }
 
 int IoUringBackend::flush() {
     const int woken = ThreadPoolFileOps::flush();
-    if (t_attached.backend == this) {
-        auto* worker = static_cast<WorkerRing*>(t_attached.ring);
-        if (worker->live.load(std::memory_order_relaxed)) flush_worker(*worker);
+    if (WorkerRing* const worker = worker_rings_.own();
+        worker != nullptr && worker->live.load(std::memory_order_relaxed)) {
+        flush_worker(*worker);
     }
-    if (incoming_.load(std::memory_order_seq_cst) != nullptr &&
-        parked_.load(std::memory_order_seq_cst) &&
+    if (!incoming_.empty() && parked_.load(std::memory_order_seq_cst) &&
         parked_.exchange(false, std::memory_order_seq_cst)) {
         wake();
     }
@@ -1435,31 +1391,29 @@ int IoUringBackend::flush() {
 std::size_t IoUringBackend::poll(int timeout_ms) {
     (void)timeout_ms;
     std::size_t reaped = 0;
-    const void* const own =
-        t_attached.backend == this ? t_attached.ring : nullptr;
-    for (WorkerRing* worker = worker_rings_.load(std::memory_order_acquire);
-         worker != nullptr; worker = worker->next) {
-        if (worker == own) {
-            if (worker->live.load(std::memory_order_relaxed)) {
-                reaped += reap_worker(*worker);
+    const WorkerRing* const own = worker_rings_.own();
+    worker_rings_.for_each([&](WorkerRing& worker) {
+        if (&worker == own) {
+            if (worker.live.load(std::memory_order_relaxed)) {
+                reaped += reap_worker(worker);
             }
-            continue;
+            return;
         }
-        if (worker->in_flight.load(std::memory_order_relaxed) == 0 ||
-            worker->parked.load(std::memory_order_relaxed) ||
-            !worker->try_lock()) {
-            continue;
+        if (worker.in_flight.load(std::memory_order_relaxed) == 0 ||
+            worker.parked.load(std::memory_order_relaxed) ||
+            !worker.try_lock()) {
+            return;
         }
         // Held across the drain: a retiring worker destroys its ring under it.
-        if (worker->live.load(std::memory_order_acquire) &&
-            !worker->parked.load(std::memory_order_seq_cst)) {
+        if (worker.live.load(std::memory_order_acquire) &&
+            !worker.parked.load(std::memory_order_seq_cst)) {
             const bool outer = t_drains_other_ring;
             t_drains_other_ring = true;
-            reaped += drain_worker(*worker);
+            reaped += drain_worker(worker);
             t_drains_other_ring = outer;
         }
-        worker->unlock();
-    }
+        worker.unlock();
+    });
     return reaped;
 }
 
@@ -1477,30 +1431,10 @@ void IoUringBackend::wake() noexcept {
         ::write(wake_fd_.get(), &one, sizeof(one));
 }
 
-void IoUringBackend::take_incoming() noexcept {
-    IoOp* taken = incoming_.exchange(nullptr, std::memory_order_seq_cst);
-    IoOp* first = nullptr;
-    IoOp* const old_tail = backlog_tail_;
-    // The stack holds the newest first.
-    while (taken != nullptr) {
-        IoOp* const next = taken->next;
-        taken->next = first;
-        if (first == nullptr) backlog_tail_ = taken;
-        first = taken;
-        taken = next;
-    }
-    if (first == nullptr) return;
-    if (old_tail == nullptr) {
-        backlog_head_ = first;
-    } else {
-        old_tail->next = first;
-    }
-}
-
 void IoUringBackend::fail(IoOp& op, std::int64_t result) noexcept {
     op.result = result;
     op.complete(op);
-    in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+    pool_.end_tracked();
 }
 
 void IoUringBackend::fill_ring() noexcept {
@@ -1517,19 +1451,17 @@ void IoUringBackend::fill_ring() noexcept {
     const bool cancelling = cancelling_.load(std::memory_order_seq_cst);
     // Bounded by the CQ. An op that waits on a peer does not count: it can sit
     // for ever and must not hold back a file op. The kernel keeps any overflow.
-    while (backlog_head_ != nullptr && in_ring_ < ring_.cq_entries()) {
-        IoOp& op = *backlog_head_;
+    while (!backlog_.empty() && in_ring_ < ring_.cq_entries()) {
+        IoOp& op = *backlog_.front();
         const bool peer = can_wait_for_peer(op.kind);
         if (cancelling && peer) {
-            backlog_head_ = op.next;
-            if (backlog_head_ == nullptr) backlog_tail_ = nullptr;
+            backlog_.pop();
             fail(op, -ECANCELED);
             continue;
         }
         struct io_uring_sqe* sqe = ring_.get_sqe();
         if (sqe == nullptr) return;
-        backlog_head_ = op.next;
-        if (backlog_head_ == nullptr) backlog_tail_ = nullptr;
+        backlog_.pop();
         prepare(sqe, op, send_headers_ + ring_.slot_of(sqe));
         if (!peer) {
             ++in_ring_;
@@ -1567,7 +1499,7 @@ std::size_t IoUringBackend::reap() noexcept {
             --in_ring_;
         }
         finish(op, result);
-        in_flight_.fetch_sub(1, std::memory_order_acq_rel);
+        pool_.end_tracked();
     }
     return reaped;
 }
@@ -1638,7 +1570,7 @@ void IoUringBackend::ring_loop() noexcept {
     for (;;) {
         ring_.flush_completions();
         const bool reaped = reap() != 0;
-        take_incoming();
+        incoming_.take(backlog_);
         if (cancel_requested_.load(std::memory_order_seq_cst)) {
             cancel_requested_.store(false, std::memory_order_seq_cst);
             cancel_waiting();
@@ -1652,12 +1584,11 @@ void IoUringBackend::ring_loop() noexcept {
         // A full SQ left ops in the backlog: this enter makes room, so go round
         // again for them unless the CQ bound is what holds them.
         const bool backlog_can_move =
-            backlog_head_ != nullptr && in_ring_ < ring_.cq_entries();
-        const bool wait =
-            !reaped && !backlog_can_move &&
-            incoming_.load(std::memory_order_seq_cst) == nullptr &&
-            !cancel_requested_.load(std::memory_order_seq_cst) &&
-            !stopping_.load(std::memory_order_seq_cst) && !ring_.has_cqe();
+            !backlog_.empty() && in_ring_ < ring_.cq_entries();
+        const bool wait = !reaped && !backlog_can_move && incoming_.empty() &&
+                          !cancel_requested_.load(std::memory_order_seq_cst) &&
+                          !stopping_.load(std::memory_order_seq_cst) &&
+                          !ring_.has_cqe();
         if (!wait) parked_.store(false, std::memory_order_relaxed);
         const int entered = ring_.enter(wait);
         parked_.store(false, std::memory_order_relaxed);
@@ -1675,13 +1606,8 @@ void IoUringBackend::ring_loop() noexcept {
     }
     // The executor saw zero in flight before stop(). Nothing here has reached
     // the kernel, so fail what a late submit left.
-    take_incoming();
-    while (backlog_head_ != nullptr) {
-        IoOp& op = *backlog_head_;
-        backlog_head_ = op.next;
-        fail(op, -ECANCELED);
-    }
-    backlog_tail_ = nullptr;
+    incoming_.take(backlog_);
+    while (!backlog_.empty()) fail(backlog_.pop(), -ECANCELED);
     waiting_head_ = nullptr;
     in_ring_ = 0;
     wake_armed_ = false;

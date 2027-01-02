@@ -4,6 +4,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -114,8 +115,11 @@ class ShardedWriter final : public ParallelWriter {
 
    private:
     coro::CoroTask<int> append(std::size_t shard, dstd::ByteView data) {
-        const int rc =
-            co_await write_fully(shard_files_[shard].native_handle(), data);
+        const dstd::NativeHandle file = shard_files_[shard].native_handle();
+        dstd::Optional<std::uint64_t> offset;
+        if (!dstd::internal::keeps_position(file))
+            offset = shard_offsets_[shard];
+        const int rc = co_await write_fully(file, data, offset);
         if (rc != 0) {
             DFTRACER_UTILS_LOG_ERROR("write failed on {}",
                                      shard_paths_[shard].str());

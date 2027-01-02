@@ -29,6 +29,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/ptr_hash.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/try_reserve.h>
@@ -37,9 +38,6 @@
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/pool.h>
-#include <sys/mman.h>
-#include <sys/resource.h>
-#include <unistd.h>
 #include <zstd.h>
 
 #include <algorithm>
@@ -667,13 +665,9 @@ void release_use(void* context) { delete static_cast<SegmentUse*>(context); }
 // The end of the segment at `from` of a file with `end` bytes: at least `end`,
 // and past it no further than the largest file the process may make.
 std::uint64_t segment_end(std::uint64_t from, std::uint64_t end) {
-    std::uint64_t whole =
+    const std::uint64_t whole =
         from + std::clamp(end, FIRST_SEGMENT_BYTES, SEGMENT_BYTES);
-    rlimit limit{};
-    if (::getrlimit(RLIMIT_FSIZE, &limit) != 0) return end;
-    if (limit.rlim_cur != RLIM_INFINITY)
-        whole = std::min(whole, static_cast<std::uint64_t>(limit.rlim_cur));
-    return std::max(end, whole);
+    return std::max(end, std::min(whole, dstd::internal::file_size_limit()));
 }
 
 struct Piece {
@@ -763,18 +757,14 @@ dstd::Result<dstd::UniquePtr<PartFile>> PartFile::create() {
 
 PartFile::~PartFile() = default;
 
-PartFile::Segment::~Segment() { ::munmap(addr, bytes); }
-
 dstd::Result<dstd::SharedPtr<const PartFile::Segment>> PartFile::map_segment(
     const dstd::SharedPtr<const common::SpillPart>& part, std::uint64_t base,
     std::uint64_t end) {
-    const long page_size = ::sysconf(_SC_PAGESIZE);
-    const std::uint64_t page =
-        page_size > 0 ? static_cast<std::uint64_t>(page_size) : 4096;
+    const std::uint64_t page = dstd::FileMapping::alignment();
     const std::uint64_t from = base / page * page;
     coro::BlockingRegion blocking;
     // What a mapping shows of pages the file gets later is unspecified, so the
-    // file has its size first. The end is a hole until parts are written.
+    // file has its size first.
     std::uint64_t to = segment_end(from, end);
     auto resized = part->file.resize(to);
     if (!resized && to != end) {
@@ -784,21 +774,16 @@ dstd::Result<dstd::SharedPtr<const PartFile::Segment>> PartFile::map_segment(
     if (!resized)
         return common::spill_error("extend a file in", part->dir,
                                    resized.error());
-    auto bytes = static_cast<std::size_t>(to - from);
-    const auto map_it = [&] {
-        return ::mmap(nullptr, bytes, PROT_READ, MAP_SHARED,
-                      part->file.native_handle(), static_cast<off_t>(from));
+    const auto map_to = [&](std::uint64_t last) {
+        return dstd::FileMapping::open_part(
+            part->file, from, static_cast<std::size_t>(last - from));
     };
-    void* map = map_it();
-    if (map == MAP_FAILED && to != end) {
-        bytes = static_cast<std::size_t>(end - from);
-        map = map_it();
-    }
-    if (map == MAP_FAILED)
-        return common::spill_error("map a file in", part->dir,
-                                   dstd::internal::errno_error(errno, "mmap"));
-    return dstd::SharedPtr<const Segment>(
-        dstd::make_shared<Segment>(map, bytes, from, part->charge));
+    auto map = map_to(to);
+    if (!map && to != end) map = map_to(end);
+    if (!map)
+        return common::spill_error("map a file in", part->dir, map.error());
+    return dstd::SharedPtr<const Segment>(dstd::make_shared<Segment>(
+        Segment{part->charge, std::move(*map), from}));
 }
 
 dstd::Result<dstd::Vector<Series>> PartFile::append(
@@ -908,7 +893,7 @@ dstd::Result<dstd::Vector<Series>> PartFile::append(
     const common::SpillFile::Place room = file_->place(*wrote);
     const std::uint64_t end = room.at + region_bytes;
     if (!segment_ || room.part != mapped_part_ ||
-        end > segment_->at + segment_->bytes) {
+        end > segment_->at + segment_->map.bytes().size()) {
         auto mapped = map_segment(room.part, room.at, end);
         // The bytes are on the disk, so the file keeps their charge.
         if (!mapped) return mapped.error();
@@ -916,7 +901,8 @@ dstd::Result<dstd::Vector<Series>> PartFile::append(
         mapped_part_ = room.part;
     }
     const BufferView region(memory::Block::borrow(
-        static_cast<std::uint8_t*>(segment_->addr) + (room.at - segment_->at),
+        const_cast<std::uint8_t*>(segment_->map.bytes().data()) +
+            (room.at - segment_->at),
         region_bytes, release_use, new SegmentUse{{}, segment_}));
     const auto window = [&](const Piece& p) -> BufferView {
         if (p.bytes == 0) return new_buffer(0);

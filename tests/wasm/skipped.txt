@@ -42,8 +42,15 @@ dataframe/test_query_run: a fork at the first use of the queries leaves a child 
 dataframe/test_query_run: a forked child has queries of its own beside a wait of its parent
 dataframe/test_spill_full_disk: a forked child leaves the run files of its parent
 dataframe/test_spill_full_disk: the next spill removes the files of a killed process
+dstd/test_fatal: *
 dstd/test_fs: weakly_canonical ends when the current directory is gone
 dstd/test_process: process_is_alive tells a running process from a gone one
+dstd/test_file_mapping: a mapping shows the file after the file is closed
+dstd/test_file_mapping: a part of a file shows what is written to it later
+dstd/test_process_info: program_path names the file of this test
+dstd/test_process_info: the last start of the machine has one name
+dstd/test_process_info: the machine and the user have names
+dstd/test_process_info: the peak of the memory grows with what the process touches
 dstd/test_run_program: *
 dstd/test_shutdown: a child of a fork can add a hook while threads of its parent did
 memory/test_allocator: reallocate with the wrong old size aborts in a checked build
@@ -313,6 +320,8 @@ dstd/test_file: stat of an open file matches the path stat
 dstd/test_file: temporary storage and buffered positional IO
 dstd/test_file: vectored writes cross the batch limit and keep file size on allocation
 domains/workload/replay/test_replay: DFTracer Replay - a failed read or write is a failed event
+fileio/parallel/test_sharded_writer: merge_shards - reads a shard that is a pipe
+fileio/parallel/test_sharded_writer: shards and a merge can go to a pipe
 fileio/test_gzip_line_writer: a merge that fails keeps a pipe or a link and removes a file
 fileio/test_gzip_line_writer: a write follows its directory to another name
 fileio/test_gzip_line_writer: a write that fails keeps a pipe or a link and removes a file

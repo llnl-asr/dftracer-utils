@@ -22,8 +22,8 @@
 #include <dftracer/utils/plugins/abi.h>
 #include <dftracer/utils/plugins/host/plugins.h>
 #include <dftracer/utils/runtime/runtime.h>
-#include <dlfcn.h>
 #include <doctest/doctest.h>
+#include <plugins/plugin_load.h>
 #include <task_result.h>
 
 #include <cstdint>
@@ -40,6 +40,8 @@ using namespace dftracer::utils::dataframe;
 #endif
 
 namespace {
+
+using plugin_test::kept_symbol;
 
 // Six rows, so both chunks of the toy format hold some.
 const char TOY_ROWS[] =
@@ -112,47 +114,32 @@ dstd::Vector<dstd::String> str_column(const DataFrame& df,
     return out;
 }
 
-// The test keeps its own reference to each toy plugin for the whole run, so the
-// library stays mapped after ~Plugins drops the host's reference and the
-// counters below still see what the plugin wrote while it ran.
-template <class Getter>
-Getter plugin_symbol(dstd::PathView path, dstd::CStringView symbol) {
-    static dstd::Vector<void*> handles;
-    void* handle =
-        dlopen(dstd::String(path.str()).c_str(), RTLD_NOW | RTLD_LOCAL);
-    REQUIRE(handle != nullptr);
-    handles.push_back(handle);
-    auto getter = reinterpret_cast<Getter>(dlsym(handle, symbol.c_str()));
-    REQUIRE(getter != nullptr);
-    return getter;
-}
-
 const std::int64_t* toy_stats() {
     static std::int64_t values[5] = {0, 0, 0, 0, 0};
-    plugin_symbol<void (*)(std::int64_t*)>(TOY_FORMAT_PLUGIN_PATH,
-                                           "toy_format_stats")(values);
+    kept_symbol<void (*)(std::int64_t*)>(TOY_FORMAT_PLUGIN_PATH,
+                                         "toy_format_stats")(values);
     return values;
 }
 
 const std::int64_t* toy_sink_stats() {
     static std::int64_t values[6] = {0, 0, 0, 0, 0, 0};
-    plugin_symbol<void (*)(std::int64_t*)>(TOY_SINK_PLUGIN_PATH,
-                                           "toy_sink_stats")(values);
+    kept_symbol<void (*)(std::int64_t*)>(TOY_SINK_PLUGIN_PATH,
+                                         "toy_sink_stats")(values);
     return values;
 }
 
 std::int64_t toy_sink_row_count() {
-    return plugin_symbol<std::int64_t (*)()>(TOY_SINK_PLUGIN_PATH,
-                                             "toy_sink_row_count")();
+    return kept_symbol<std::int64_t (*)()>(TOY_SINK_PLUGIN_PATH,
+                                           "toy_sink_row_count")();
 }
 
 const std::int64_t* toy_sink_rows() {
-    return plugin_symbol<const std::int64_t* (*)()>(TOY_SINK_PLUGIN_PATH,
-                                                    "toy_sink_rows")();
+    return kept_symbol<const std::int64_t* (*)()>(TOY_SINK_PLUGIN_PATH,
+                                                  "toy_sink_rows")();
 }
 
 dstd::StringView toy_sink_option(dstd::CStringView symbol) {
-    return plugin_symbol<const char* (*)()>(TOY_SINK_PLUGIN_PATH, symbol)();
+    return kept_symbol<const char* (*)()>(TOY_SINK_PLUGIN_PATH, symbol)();
 }
 
 void remove_file(dstd::CStringView name) { std::remove(name.c_str()); }
@@ -296,13 +283,11 @@ TEST_CASE("the C ABI scans a file through its registered format") {
 TEST_CASE("register_format refuses a reserved and a duplicate name") {
     dstd::Optional<plugins::host::Plugins> plugins =
         load(TOY_FORMAT_PLUGIN_PATH);
-    void* handle = dlopen(TOY_FORMAT_PLUGIN_PATH, RTLD_NOW | RTLD_LOCAL);
-    REQUIRE(handle != nullptr);
-    auto gate_ok =
-        reinterpret_cast<int (*)()>(dlsym(handle, "toy_format_gate_ok"));
+    const auto library =
+        dftu_utils_test::ok(dstd::SharedLibrary::open(TOY_FORMAT_PLUGIN_PATH));
+    const auto gate_ok = library.function<int (*)()>("toy_format_gate_ok");
     REQUIRE(gate_ok != nullptr);
     CHECK(gate_ok() == 1);
-    dlclose(handle);
 }
 
 TEST_CASE("a limit crossing two chunks returns exactly that many rows") {

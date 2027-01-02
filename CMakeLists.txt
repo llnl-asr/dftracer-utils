@@ -101,6 +101,11 @@ option(
   DFTRACER_UTILS_LOGGER_LEVEL_TRACE
   "Compile in TRACE-level logging and coroutine auto-tracing (still runtime-gated by DFTRACER_UTILS_LOG_LEVEL); OFF strips it for a minimal build"
   ON)
+if(WIN32)
+  # Windows 10, and headers without the macros min and max.
+  add_compile_definitions(_WIN32_WINNT=0x0A00 NOMINMAX WIN32_LEAN_AND_MEAN
+                          _CRT_SECURE_NO_WARNINGS)
+endif()
 option(DFTRACER_UTILS_BUILD_SHARED "Build shared library" ON)
 option(DFTRACER_UTILS_BUILD_STATIC "Build static library" ON)
 option(DFTRACER_UTILS_SINGLE_LIBRARY

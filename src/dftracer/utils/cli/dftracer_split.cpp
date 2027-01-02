@@ -24,8 +24,6 @@
 #include <dftracer/utils/runtime/io/io.h>
 #include <dftracer/utils/trace/chunk_extractor_utility.h>
 #include <dftracer/utils/trace/chunk_verifier_utility.h>
-#include <fcntl.h>
-#include <sys/stat.h>
 
 #include <algorithm>
 #include <chrono>

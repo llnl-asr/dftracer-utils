@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
@@ -490,8 +491,8 @@ TEST_SUITE("read errors") {
                 auto body = [&]() -> coro::CoroTask<void> {
                     trace::reader::internal::ReaderInflater inflater;
                     inflater.set_member_bound(bound);
-                    off_t offset = 0;
-                    const int fd = opened.native_handle();
+                    std::uint64_t offset = 0;
+                    const dstd::NativeHandle fd = opened.native_handle();
                     dftu_utils_test::ok(
                         co_await inflater.initialize(fd, offset));
                     dstd::Vector<unsigned char> buffer(1u << 16);

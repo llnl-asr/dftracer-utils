@@ -1030,9 +1030,17 @@ dstd::Result<MarkedColumn<T>> rolling_output(const Series& v,
     return out;
 }
 
+// The dispatch also builds the float types, which never run here.
+template <class T>
+    requires std::is_floating_point_v<T>
+dstd::Result<Series> rolling_whole(const Series&, std::int64_t, RollingOp) {
+    return Series{};
+}
+
 // A rolling reduction of an integer column. A sum is an Int64 or a Uint64, and
 // one that leaves it is null, as in FRAME_SUM.
 template <class T>
+    requires std::is_integral_v<T>
 dstd::Result<Series> rolling_whole(const Series& v, std::int64_t window,
                                    RollingOp op) {
     const std::int64_t n = v.length();

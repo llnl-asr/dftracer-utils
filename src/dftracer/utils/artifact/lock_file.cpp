@@ -14,6 +14,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/process.h>
+#include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/json/dom_value.h>
@@ -60,8 +61,8 @@ Holder this_process(std::uint64_t id) {
     const auto known = [](dstd::String text) {
         return text.empty() ? dstd::String(UNKNOWN) : std::move(text);
     };
-    return {known(common::detail::host_name()),
-            known(common::detail::boot_id()),
+    return {known(dstd::internal::host_name()),
+            known(dstd::internal::boot_id()),
             common::detail::pid_space().value_or(dstd::String(UNKNOWN)),
             static_cast<std::uint64_t>(::getpid()), id};
 }

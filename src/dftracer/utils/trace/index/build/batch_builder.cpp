@@ -12,6 +12,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/native_handle.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/path.h>
@@ -69,7 +70,8 @@ enum class WholeMembers : std::uint8_t {
 // `is_same` tells whether the sampled bytes of the file are those of `known`.
 coro::CoroTask<dstd::Result<WholeMembers>> compare_whole_members(
     const trace::index::Snapshot& snapshot, const trace::index::FileRef& known,
-    const dstd::Path& path, int fd, std::uint64_t file_size, bool is_same) {
+    const dstd::Path& path, dstd::NativeHandle fd, std::uint64_t file_size,
+    bool is_same) {
     const auto meta = trace::index::file_metadata(snapshot, known);
     if (!meta) co_return meta.error();
     // The sample also changes when a writer fills a hole in it.
@@ -293,9 +295,10 @@ static coro::CoroTask<void> parse_and_write_worker(
                 else
                     open_error = opened.error();
             }
-            const int fd = input_fd ? input_fd->native_handle() : -1;
-            ssize_t stat_result = -1;
-            if (fd >= 0)
+            const dstd::NativeHandle fd =
+                input_fd ? input_fd->native_handle() : dstd::INVALID_HANDLE;
+            std::int64_t stat_result = -1;
+            if (input_fd)
                 stat_result = co_await runtime::io::fstat(fd, &input_stat);
             if (stat_result == 0) {
                 const auto found = common::input_stat_of(input_stat);
@@ -334,7 +337,7 @@ static coro::CoroTask<void> parse_and_write_worker(
                     result.error = *admit_error;
                     break;
                 }
-                if (fd < 0) {
+                if (!input_fd) {
                     result.error = dstd::reword_error<"cannot open {}: {}">(
                         open_error, common::ErrorCode::Io, pf.file_path,
                         open_error.message());

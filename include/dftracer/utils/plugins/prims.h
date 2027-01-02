@@ -11,6 +11,17 @@
 
 #include <stdint.h>
 
+/* The one compiler here that has no __builtin_ functions. */
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#include <math.h>
+#define DFTRACER_UTILS_PRIMS_MSVC 1
+#define DFTRACER_UTILS_PRIMS_MATH(name) name
+#else
+#define DFTRACER_UTILS_PRIMS_MSVC 0
+#define DFTRACER_UTILS_PRIMS_MATH(name) __builtin_##name
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -19,17 +30,28 @@ extern "C" {
 
 /** Count leading zero bits of @p x; 64 when @p x is 0. */
 static inline int dftu_clz_u64(uint64_t x) {
+#if DFTRACER_UTILS_PRIMS_MSVC
+    unsigned long highest;
+    return _BitScanReverse64(&highest, x) ? 63 - (int)highest : 64;
+#else
     return x == 0 ? 64 : __builtin_clzll(x);
+#endif
 }
 
 /** Count trailing zero bits of @p x; 64 when @p x is 0. */
 static inline int dftu_ctz_u64(uint64_t x) {
+#if DFTRACER_UTILS_PRIMS_MSVC
+    unsigned long lowest;
+    return _BitScanForward64(&lowest, x) ? (int)lowest : 64;
+#else
     return x == 0 ? 64 : __builtin_ctzll(x);
+#endif
 }
 
 /** Number of set bits in @p x. */
 static inline int dftu_popcount_u64(uint64_t x) {
-#if (defined(__x86_64__) || defined(__i386__)) && !defined(__POPCNT__)
+#if DFTRACER_UTILS_PRIMS_MSVC || \
+    ((defined(__x86_64__) || defined(__i386__)) && !defined(__POPCNT__))
     /* x86 without POPCNT turns the builtin into a libgcc call. SWAR count from
        Bit Twiddling Hacks, https://graphics.stanford.edu/~seander/bithacks.html
        (public domain). */
@@ -44,25 +66,25 @@ static inline int dftu_popcount_u64(uint64_t x) {
 
 /** Floor of log2(@p x): index of the highest set bit; 0 when @p x is 0. */
 static inline int dftu_ilog2_u64(uint64_t x) {
-    return x == 0 ? 0 : 63 - __builtin_clzll(x);
+    return 63 - dftu_clz_u64(x | 1);
 }
 
 /** Number of bits needed to represent @p x (``ilog2 + 1``); 0 when @p x is 0.
  */
 static inline int dftu_bit_width_u64(uint64_t x) {
-    return x == 0 ? 0 : 64 - __builtin_clzll(x);
+    return 64 - dftu_clz_u64(x);
 }
 
 /** Smallest power of two >= @p x (1 when @p x is 0). Saturates to 0 above
  * 2^63. */
 static inline uint64_t dftu_ceil_pow2_u64(uint64_t x) {
     if (x <= 1) return 1;
-    return (uint64_t)2 << (63 - __builtin_clzll(x - 1));
+    return (uint64_t)2 << (63 - dftu_clz_u64(x - 1));
 }
 
 /** Largest power of two <= @p x; 0 when @p x is 0. */
 static inline uint64_t dftu_floor_pow2_u64(uint64_t x) {
-    return x == 0 ? 0 : (uint64_t)1 << (63 - __builtin_clzll(x));
+    return x == 0 ? 0 : (uint64_t)1 << (63 - dftu_clz_u64(x));
 }
 
 /** Rotate @p x left by @p r bits (@p r taken mod 64). */
@@ -119,7 +141,7 @@ static inline uint64_t dftu_align_down_u64(uint64_t x, uint64_t a) {
 /** Integer square root: the largest @c r with ``r*r <= x``. */
 static inline uint64_t dftu_isqrt_u64(uint64_t x) {
     if (x == 0) return 0;
-    uint64_t r = (uint64_t)__builtin_sqrt((double)x);
+    uint64_t r = (uint64_t)DFTRACER_UTILS_PRIMS_MATH(sqrt)((double)x);
     while (r > 0 && r > x / r) --r;     /* correct any float rounding up */
     while ((r + 1) <= x / (r + 1)) ++r; /* and up */
     return r;
@@ -139,9 +161,13 @@ static inline uint64_t dftu_gcd_u64(uint64_t a, uint64_t b) {
 
 /** High 64 bits of the 128-bit product @p a * @p b. */
 static inline uint64_t dftu_mul_hi_u64(uint64_t a, uint64_t b) {
+#if DFTRACER_UTILS_PRIMS_MSVC
+    return __umulh(a, b);
+#else
     return (uint64_t)((__extension__((unsigned __int128)a *
                                      (unsigned __int128)b)) >>
                       64);
+#endif
 }
 
 /** SplitMix64 finalizer: a fast, well-avalanched hash of @p x.
@@ -176,25 +202,36 @@ static inline double dftu_clamp_f64(double x, double lo, double hi) {
     return x < lo ? lo : (x > hi ? hi : x);
 }
 
-static inline double dftu_sqrt_f64(double x) { return __builtin_sqrt(x); }
-static inline double dftu_log2_f64(double x) { return __builtin_log2(x); }
-static inline double dftu_log_f64(double x) { return __builtin_log(x); }
-static inline double dftu_exp_f64(double x) { return __builtin_exp(x); }
+static inline double dftu_sqrt_f64(double x) {
+    return DFTRACER_UTILS_PRIMS_MATH(sqrt)(x);
+}
+static inline double dftu_log2_f64(double x) {
+    return DFTRACER_UTILS_PRIMS_MATH(log2)(x);
+}
+static inline double dftu_log_f64(double x) {
+    return DFTRACER_UTILS_PRIMS_MATH(log)(x);
+}
+static inline double dftu_exp_f64(double x) {
+    return DFTRACER_UTILS_PRIMS_MATH(exp)(x);
+}
 
 /** Fused multiply-add ``a*b + c`` with a single rounding. */
 static inline double dftu_fma_f64(double a, double b, double c) {
-    return __builtin_fma(a, b, c);
+    return DFTRACER_UTILS_PRIMS_MATH(fma)(a, b, c);
 }
 
 /** Linear interpolation from @p a to @p b by @p t (unclamped). */
 static inline double dftu_lerp_f64(double a, double b, double t) {
-    return __builtin_fma(t, b - a, a);
+    return DFTRACER_UTILS_PRIMS_MATH(fma)(t, b - a, a);
 }
 
 /** Magnitude of @p x with the sign of @p y. */
 static inline double dftu_copysign_f64(double x, double y) {
-    return __builtin_copysign(x, y);
+    return DFTRACER_UTILS_PRIMS_MATH(copysign)(x, y);
 }
+
+#undef DFTRACER_UTILS_PRIMS_MSVC
+#undef DFTRACER_UTILS_PRIMS_MATH
 
 #ifdef __cplusplus
 }  // extern "C"

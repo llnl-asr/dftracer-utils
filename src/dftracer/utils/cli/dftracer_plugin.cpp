@@ -18,14 +18,8 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/detail/constants.h>
 #include <dftracer/utils/plugins/host/plugins.h>
-#include <signal.h>
-#include <unistd.h>
 
 #include <cstdio>
-
-#if defined(__APPLE__)
-#include <mach-o/dyld.h>
-#endif
 
 using namespace dftracer::utils;
 
@@ -295,40 +289,9 @@ int report_plugin(dstd::PathView lib, dstd::PathView tests_dir, bool record) {
 // --------------------------------------------------------------- parent ----
 
 dstd::String self_path(dstd::StringView argv0) {
-    char path[4096];
-#if defined(__APPLE__)
-    std::uint32_t size = sizeof(path);
-    if (_NSGetExecutablePath(path, &size) == 0) return dstd::String(path);
-#endif
-    const ssize_t got = ::readlink("/proc/self/exe", path, sizeof(path) - 1);
-    if (got > 0) return dstd::String(dstd::StringView(path, got));
-    return dstd::String(argv0.empty() ? dstd::StringView("dftracer_plugin")
-                                      : argv0);
-}
-
-const char* signal_name(int number) {
-    switch (number) {
-        case SIGABRT:
-            return "SIGABRT";
-        case SIGSEGV:
-            return "SIGSEGV";
-        case SIGBUS:
-            return "SIGBUS";
-        case SIGFPE:
-            return "SIGFPE";
-        case SIGILL:
-            return "SIGILL";
-        case SIGKILL:
-            return "SIGKILL";
-        case SIGTERM:
-            return "SIGTERM";
-        case SIGPIPE:
-            return "SIGPIPE";
-        case SIGTRAP:
-            return "SIGTRAP";
-        default:
-            return "unknown signal";
-    }
+    dstd::String path = dstd::internal::program_path();
+    if (path.empty()) path.assign(argv0);
+    return path;
 }
 
 int run_check(dstd::StringView argv0, dstd::PathView lib, dstd::PathView tests,
@@ -370,8 +333,8 @@ int run_check(dstd::StringView argv0, dstd::PathView lib, dstd::PathView tests,
     }
 
     if (child->end == dstd::internal::ProgramEnd::Killed) {
-        std::printf("crash: the child died from signal %d (%s)\n", child->code,
-                    signal_name(child->code));
+        std::printf("crash: the child died from %s\n",
+                    dstd::internal::kill_reason(child->code).c_str());
         return 1;
     }
     const bool leaks =

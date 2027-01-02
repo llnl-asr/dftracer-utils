@@ -1031,7 +1031,7 @@ TEST_CASE("the variables pick what is written") {
     CHECK(has(unwritable, "coroutine tree"));
 #if defined(__linux__)
     CHECK(has(run_with({"DFTRACER_UTILS_MONITOR_FILE", "/dev/full"}),
-              "rows are missing: No space"));
+              "rows are missing: write: No space"));
 #endif
 #if !defined(__EMSCRIPTEN__)  // which cannot fork
     CHECK(has(run_with({"DFTRACER_UTILS_MONITOR_FILE",

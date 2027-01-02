@@ -44,6 +44,9 @@ TEST_CASE("kind predicates are mutually consistent") {
     CHECK(common::is_memory_filesystem(common::FilesystemKind::Tmpfs));
     CHECK_FALSE(common::is_memory_filesystem(common::FilesystemKind::Local));
     CHECK(common::is_network_filesystem(common::FilesystemKind::Lustre));
+    CHECK(common::is_network_filesystem(common::FilesystemKind::NetworkShare));
+    CHECK_FALSE(
+        common::is_local_filesystem(common::FilesystemKind::NetworkShare));
     CHECK_FALSE(common::is_network_filesystem(common::FilesystemKind::Local));
     CHECK_FALSE(common::is_network_filesystem(common::FilesystemKind::Tmpfs));
 }

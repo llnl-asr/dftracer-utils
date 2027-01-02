@@ -15,7 +15,6 @@
 #include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/views/view.h>
-#include <dlfcn.h>
 #include <doctest/doctest.h>
 #include <plugins/duql_trace.h>
 #include <plugins/plugin_load.h>
@@ -41,17 +40,10 @@ ViewFile file_of(dftu_utils_test::TestEnvironment& env, int rows) {
 }
 
 // The counters the toy sink plugin exports, read from the loaded library.
-const std::int64_t* toy_stats(void* handle, std::int64_t* values) {
-    using Getter = void (*)(std::int64_t*);
-    auto getter = reinterpret_cast<Getter>(dlsym(handle, "toy_sink_stats"));
-    if (getter == nullptr) return nullptr;
-    getter(values);
+const std::int64_t* toy_stats(std::int64_t* values) {
+    reinterpret_cast<void (*)(std::int64_t*)>(plugin_test::require_symbol(
+        TOY_SINK_PLUGIN_PATH, "toy_sink_stats"))(values);
     return values;
-}
-
-// The library the run loads, already resident.
-void* toy_handle() {
-    return ::dlopen(TOY_SINK_PLUGIN_PATH, RTLD_LAZY | RTLD_NOLOAD);
 }
 
 // The first Int64 value of column `name`.
@@ -106,10 +98,8 @@ TEST_CASE(
     REQUIRE(totals.num_rows() == 1);
     CHECK(cell(totals, "rows") == 12);
     CHECK(cell(totals, "batches") >= 1);
-    void* handle = toy_handle();
-    REQUIRE(handle != nullptr);
     std::int64_t values[8] = {0};
-    CHECK(toy_stats(handle, values) != nullptr);
+    toy_stats(values);
     CHECK(values[2] >= 1);  // the writer took at least one frame
 }
 
@@ -122,12 +112,8 @@ TEST_CASE("a duql pipeline that ends in sink counts each run on its own") {
     const View q = scan.view.duql(
         R"(where dur > 0 | sink "toy_sink.out" path "again.csv")");
 
-    void* handle = toy_handle();
-    REQUIRE(handle != nullptr);
     std::int64_t before[8] = {0};
-    const std::int64_t* stats = toy_stats(handle, before);
-    REQUIRE(stats != nullptr);
-    const std::int64_t writers_before = stats[0];
+    const std::int64_t writers_before = toy_stats(before)[0];
     for (int run = 0; run < 2; ++run) {
         auto got = default_runtime().submit(q.collect()).get();
         REQUIRE(got.has_value());
@@ -136,9 +122,7 @@ TEST_CASE("a duql pipeline that ends in sink counts each run on its own") {
         CHECK(cell(*got, "batches") >= 1);
     }
     std::int64_t after[8] = {0};
-    const std::int64_t* later = toy_stats(handle, after);
-    REQUIRE(later != nullptr);
-    CHECK(later[0] - writers_before == 2);  // one bind per run
+    CHECK(toy_stats(after)[0] - writers_before == 2);  // one bind per run
 }
 
 TEST_CASE("duql refuses a stage after sink") {

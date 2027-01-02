@@ -143,7 +143,9 @@ class File {
     Expected<std::size_t, Error> read_vectored_at(
         std::uint64_t offset, Span<const Span<std::uint8_t>> buffers) const;
 
-    /// Writes up to @ref MAX_VECTORED_BUFFERS in one positional write.
+    /// Writes up to @ref MAX_VECTORED_BUFFERS in one positional write. Windows
+    /// has no such call for a buffered file, so there this and
+    /// @ref read_vectored_at move the buffers one after the other.
     Expected<std::size_t, Error> write_vectored_at(
         std::uint64_t offset, Span<const ByteView> data) const;
     /// Retries until all buffers have been written or a write fails.

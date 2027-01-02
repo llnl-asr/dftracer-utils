@@ -12,11 +12,11 @@
 // functions skip nulls); the caller decides what a null row outputs. A sum that
 // does not fit its type is a null of that row (has_value_of).
 
-#include <dftracer/utils/common/export.h>
 #include <dftracer/utils/dataframe/field_stat.h>
 #include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/kernels/order.h>
 #include <dftracer/utils/dstd/bits.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/int128.h>
 #include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/vector.h>

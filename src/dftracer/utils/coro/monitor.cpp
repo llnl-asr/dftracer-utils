@@ -7,24 +7,21 @@
 #include <dftracer/utils/coro/hooks.h>
 #include <dftracer/utils/coro/monitor.h>
 #include <dftracer/utils/dstd/clock.h>
-#include <dftracer/utils/dstd/fatal.h>
+#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/fork.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/ptr_hash.h>
-#include <dftracer/utils/dstd/scoped_fd.h>
 #include <dftracer/utils/dstd/shutdown.h>
 #include <dftracer/utils/dstd/singleton.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
-#include <fcntl.h>
-#include <pthread.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -126,9 +123,10 @@ struct Registry {
     // Null when no rows are written and after the report.
     dstd::UniquePtr<NameMap> names;
     // No FILE, whose buffer and lock a forked child would meet at its exit.
-    dstd::ScopedFd csv;
+    dstd::File csv;
     dstd::String csv_text;  // rows to write
-    int csv_errno = 0;      // the write that failed, after which none follows
+    // The write that failed, after which none follows.
+    dstd::Optional<dstd::Error> csv_error;
     std::uint64_t min_us = 0;  // hide coroutines shorter than this
     // Coroutines in a `done` list whose row a worker has yet to write. Raised
     // under the shard lock, so the report sees each one that it collects.
@@ -147,7 +145,8 @@ std::atomic<bool> g_started{false};
 // Held while the monitor starts, while it closes the CSV and by a fork, so no
 // child meets one of them half done. Taken before rows_mutex.
 std::mutex g_fork_gate;
-int g_csv_fd = -1;  // guarded by g_fork_gate
+// The file of the registry, guarded by g_fork_gate.
+dstd::NativeHandle g_csv = dstd::INVALID_HANDLE;
 
 DFTRACER_UTILS_NO_THREAD_SAFETY_ANALYSIS void lock_for_fork() noexcept {
     g_fork_gate.lock();
@@ -162,10 +161,8 @@ DFTRACER_UTILS_NO_THREAD_SAFETY_ANALYSIS void stop_in_child() noexcept {
     if (g_watches.exchange(false, std::memory_order_relaxed) &&
         coroutine_hooks() == &g_hooks)
         set_coroutine_hooks(nullptr);
-    if (g_csv_fd >= 0) {
-        ::close(g_csv_fd);
-        g_csv_fd = -1;
-    }
+    (void)dstd::File::from_native_handle(
+        std::exchange(g_csv, dstd::INVALID_HANDLE));
     g_fork_gate.unlock();
 }
 
@@ -348,20 +345,18 @@ bool long_enough(const Registry& r, const Done& d) {
     return static_cast<std::uint64_t>(d.wall_us) >= r.min_us;
 }
 
-// Returns 0 or the errno of the write that failed.
-int write_all(int fd, dstd::StringView text) {
-    while (!text.empty()) {
-        const auto wrote = ::write(fd, text.data(), text.size());
-        if (wrote < 0 && errno == EINTR) continue;
-        if (wrote <= 0) return wrote < 0 ? errno : EIO;
-        text.remove_prefix(static_cast<std::size_t>(wrote));
-    }
-    return 0;
-}
-
 // Writes the rows kept so far. The caller holds rows_mutex.
 void flush_csv(Registry& r) {
-    if (r.csv_errno == 0) r.csv_errno = write_all(r.csv.get(), r.csv_text);
+    dstd::StringView text = r.csv_text;
+    while (!text.empty() && !r.csv_error) {
+        const auto wrote = r.csv.append(text);
+        if (!wrote)
+            r.csv_error = wrote.error();
+        else if (*wrote == 0)
+            r.csv_error = dstd::Error(dstd::Condition::Io, "wrote 0 bytes");
+        else
+            text.remove_prefix(*wrote);
+    }
     r.csv_text.clear();
 }
 
@@ -376,12 +371,13 @@ void write_row(Registry& r, const Done& d, bool ended) {
     }
     // Without the lock of stderr, which a forked child on macOS waits for.
     if (ended && r.mode == Mode::Trace)
-        (void)write_all(STDERR_FILENO,
-                        dstd::fmt<"[monitor] {} [{:.3f} ms]\n">(
-                            name, static_cast<double>(d.wall_us) / 1000.0));
+        (void)dstd::internal::write_all(
+            dstd::internal::STDERR_DESCRIPTOR,
+            dstd::fmt<"[monitor] {} [{:.3f} ms]\n">(
+                name, static_cast<double>(d.wall_us) / 1000.0));
     name = csv_field(std::move(name));
     const std::lock_guard<std::mutex> held(r.rows_mutex);
-    if (!r.csv.valid()) return;
+    if (!r.csv.is_open()) return;
     dstd::fmt_append<"{},{},{},{},{},{},{}\n">(
         r.csv_text, d.id, d.parent, kind_str(d.kind), name, d.spawn_tid,
         d.finish_tid, d.wall_us);
@@ -419,21 +415,21 @@ void at_exit_render() noexcept {
     if (r.writes_rows)
         for (const Done& d : waiting) write_row(r, d, /*ended=*/false);
     all.insert(all.end(), waiting.begin(), waiting.end());
-    int csv_errno = 0;
+    dstd::Optional<dstd::Error> csv_error;
     {
         const std::lock_guard<std::mutex> no_fork(g_fork_gate);
         const std::lock_guard<std::mutex> held(r.rows_mutex);
-        g_csv_fd = -1;
+        g_csv = dstd::INVALID_HANDLE;
         r.names.reset();
-        if (r.csv.valid()) flush_csv(r);
-        r.csv.reset();
+        if (r.csv.is_open()) flush_csv(r);
+        r.csv = dstd::File();
         dstd::String().swap(r.csv_text);
-        csv_errno = r.csv_errno;
+        csv_error = std::exchange(r.csv_error, dstd::nullopt);
     }
-    if (csv_errno != 0)
+    if (csv_error)
         std::fprintf(stderr,
                      "DFTRACER_UTILS_MONITOR_FILE: rows are missing: %s\n",
-                     dstd::internal::errno_text(csv_errno).c_str());
+                     csv_error->c_str());
     if (all.empty()) return;
     // Stable ordering by id so the tree/table are deterministic across shards.
     std::sort(all.begin(), all.end(),
@@ -585,7 +581,7 @@ void monitor_await_end(const void* handle) {
 
 // What of the environment the monitor could not use.
 struct StartFaults {
-    int file_errno = 0;
+    dstd::Optional<dstd::Error> file_error;
     bool min_is_wrong = false;
 };
 
@@ -599,14 +595,17 @@ StartFaults start_monitor() {
         common::Env::get<dstd::StringView>("DFTRACER_UTILS_MONITOR_FILE");
     if (file.has_value()) {
         const std::lock_guard<std::mutex> held(r.rows_mutex);
-        r.csv.reset(::open(dstd::String(*file).c_str(),
-                           O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666));
-        if (r.csv.valid()) {
-            g_csv_fd = r.csv.get();
+        auto opened = dstd::File::open(dstd::PathView(*file),
+                                       {.access = dstd::Access::Append,
+                                        .creation = dstd::Creation::AlwaysNew,
+                                        .mode = 0666});
+        if (opened) {
+            r.csv = std::move(*opened);
+            g_csv = r.csv.native_handle();
             r.csv_text =
                 "id,parent,kind,coroutine,spawn_tid,finish_tid,micros\n";
         } else {
-            faults.file_errno = errno;
+            faults.file_error = std::move(opened.error());
         }
     }
     const auto min =
@@ -619,7 +618,7 @@ StartFaults start_monitor() {
             faults.min_is_wrong = true;
         }
     }
-    if (r.csv.valid() || mode == Mode::Trace) {
+    if (r.csv.is_open() || mode == Mode::Trace) {
         r.writes_rows = true;
         r.names = dstd::make_unique<NameMap>();
     }
@@ -653,11 +652,9 @@ StartFaults start_monitor() {
 }
 
 void report(const StartFaults& faults) {
-    if (faults.file_errno != 0)
-        DFTRACER_UTILS_LOG_ERROR(
-            "DFTRACER_UTILS_MONITOR_FILE: cannot write {}: {}",
-            *common::Env::get<dstd::StringView>("DFTRACER_UTILS_MONITOR_FILE"),
-            dstd::internal::errno_text(faults.file_errno));
+    if (faults.file_error)
+        DFTRACER_UTILS_LOG_ERROR("DFTRACER_UTILS_MONITOR_FILE: cannot write {}",
+                                 faults.file_error->message());
     if (faults.min_is_wrong)
         DFTRACER_UTILS_LOG_WARN(
             "DFTRACER_UTILS_MONITOR_MIN_US={} is not a whole number of "
@@ -671,9 +668,8 @@ void report(const StartFaults& faults) {
 void install_monitor_fork_hooks() noexcept {
     [[maybe_unused]] static const bool installed = [] {
         dstd::install_shutdown_fork_hooks();
-        if (::pthread_atfork(lock_for_fork, unlock_after_fork, stop_in_child) !=
-            0)
-            dstd::fatal("monitor: cannot register the fork handler");
+        dstd::internal::on_fork("monitor", lock_for_fork, unlock_after_fork,
+                                stop_in_child);
         return true;
     }();
 }

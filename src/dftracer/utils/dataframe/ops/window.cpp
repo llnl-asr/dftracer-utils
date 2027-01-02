@@ -302,7 +302,7 @@ dstd::Result<Series> delta_column(const Layout& lay, const ColumnReader& v,
     const auto put = [&](std::int64_t r, steps::Wide d) {
         if constexpr (std::is_same_v<T, std::int64_t>)
             overflowed |= !steps::fits_int64(d);
-        res.set(r, static_cast<T>(d));
+        res.set(r, dstd::int128_cast<T>(d));
     };
     const bool floating = v.kind() == Kind::Float;
     const bool uns = v.kind() == Kind::Unsigned;

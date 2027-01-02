@@ -2,12 +2,12 @@
 #ifndef DFTRACER_UTILS_DATAFRAME_INTERNAL_TEXT_WRITER_H
 #define DFTRACER_UTILS_DATAFRAME_INTERNAL_TEXT_WRITER_H
 
-#include <dftracer/utils/common/export.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/types.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 

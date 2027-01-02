@@ -2,13 +2,13 @@
 #ifndef DFTRACER_UTILS_DATAFRAME_INTERNAL_STRING_READER_H
 #define DFTRACER_UTILS_DATAFRAME_INTERNAL_STRING_READER_H
 
-#include <dftracer/utils/common/export.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/key_table.h>
 #include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/types.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>

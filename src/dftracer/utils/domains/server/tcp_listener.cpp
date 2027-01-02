@@ -50,7 +50,10 @@ coro::CoroTask<void> TcpListener::accept_loop(coro::Scope& scope,
     // each one shares ownership of the handler.
     const auto shared_handler =
         dstd::make_shared<const ConnectionHandler>(std::move(handler));
-    while (!g_shutdown_requested.load(std::memory_order_acquire)) {
+    // A shutdown sets the flag and then reads the listener, so this has to set
+    // the listener and then read the flag, all in one total order.
+    g_listen_fd.store(listener_.get());
+    while (!g_shutdown_requested.load()) {
         auto accepted =
             co_await runtime::io::accept_connection(listener_.get());
         if (!accepted) {
@@ -75,13 +78,7 @@ coro::CoroTask<void> TcpListener::accept_loop(coro::Scope& scope,
     // connection so the spawned coroutines return and the scope can join.
     shutdown_active();
 
-    // Take the listener back from the signal handler. One that a signal came
-    // for before is closed already.
-    if (g_listen_fd.exchange(dstd::INVALID_SOCKET_HANDLE,
-                             std::memory_order_acq_rel) ==
-            dstd::INVALID_SOCKET_HANDLE &&
-        g_shutdown_requested.load(std::memory_order_acquire))
-        listener_.release();
+    take_listener_back(listener_);
 }
 
 void TcpListener::shutdown_active() {

@@ -9,12 +9,11 @@
 #include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/dstd/algorithm.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/shutdown_singleton.h>
 #include <dftracer/utils/memory/budget.h>
-#include <pwd.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -68,10 +67,7 @@ bool mount_has_room(dstd::PathView mount, FilesystemKind kind,
 dstd::String current_user() {
     dstd::String u = env_str("USER");
     if (u.empty()) u = env_str("LOGNAME");
-    if (u.empty()) {
-        if (struct passwd* pw = ::getpwuid(::getuid()); pw && pw->pw_name)
-            u = pw->pw_name;
-    }
+    if (u.empty()) u = dstd::internal::user_name();
     return u.empty() ? dstd::String("nobody") : u;
 }
 
@@ -137,8 +133,9 @@ dstd::Vector<dstd::Path> compute_local_spill_roots() {
     };
     for (const auto& m : list_mounts())
         if (m.kind == FilesystemKind::Local) add(m.mountpoint);
-    if (filesystem_kind(dstd::Path("/var/tmp")) == FilesystemKind::Local)
-        add(dstd::Path("/var/tmp"));
+    if (dstd::Path temp = dstd::internal::large_temp_directory();
+        filesystem_kind(temp) == FilesystemKind::Local)
+        add(std::move(temp));
     // ~/.cache is made only when nothing else can hold spill files.
     if (const dstd::String home = env_str("HOME"); !home.empty()) {
         dstd::Path cache = dstd::PathView(home) / ".cache";

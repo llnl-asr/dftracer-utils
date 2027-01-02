@@ -52,8 +52,8 @@ What it does
 
    .. grid-item-card:: Async by construction
 
-      A C++20 coroutine runtime (io_uring on Linux, kqueue on macOS) with
-      channels and structured concurrency.
+      A C++20 coroutine runtime (io_uring on Linux, kqueue on macOS, I/O rings
+      on Windows) with channels and structured concurrency.
 
    .. grid-item-card:: Extensible
 

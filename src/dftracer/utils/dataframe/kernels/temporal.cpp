@@ -9,6 +9,7 @@
 #include <dftracer/utils/dataframe/internal/wrapping.h>
 #include <dftracer/utils/dataframe/kernels/kernels.h>
 #include <dftracer/utils/dataframe/types.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
@@ -339,9 +340,10 @@ std::int64_t part_of(std::int64_t t, std::int64_t per_second,
 
 // The parts of a Timestamp column in a zone: the wall time of each row. Kept
 // out of line so the loop of a naive or UTC column is the one it was.
-[[gnu::noinline]] bool zoned_parts(const dftu_series& v, const tz::Zone& zone,
-                                   std::int64_t per_second, dftu_dt_part part,
-                                   std::int64_t* out) {
+DFTRACER_UTILS_NOINLINE bool zoned_parts(const dftu_series& v,
+                                         const tz::Zone& zone,
+                                         std::int64_t per_second,
+                                         dftu_dt_part part, std::int64_t* out) {
     tz::OffsetCursor cursor(zone, per_second);
     for (std::int64_t i = 0; i < v.length; ++i) {
         std::int64_t wall = 0;
@@ -359,11 +361,12 @@ std::int64_t part_of(std::int64_t t, std::int64_t per_second,
 
 // Appends the text of row `i` of a Timestamp column in a zone; false when the
 // wall time does not fit Int64.
-[[gnu::noinline]] bool format_zoned(GrowingText& text, const dftu_series& v,
-                                    std::int64_t i, const tz::Zone& zone,
-                                    tz::OffsetCursor& cursor,
-                                    std::int64_t ns_per_unit,
-                                    dstd::StringView fmt) {
+DFTRACER_UTILS_NOINLINE bool format_zoned(GrowingText& text,
+                                          const dftu_series& v, std::int64_t i,
+                                          const tz::Zone& zone,
+                                          tz::OffsetCursor& cursor,
+                                          std::int64_t ns_per_unit,
+                                          dstd::StringView fmt) {
     const std::int64_t tick = value_at(v, i, false);
     std::int64_t wall = 0;
     if (!cursor.local(tick, &wall)) {

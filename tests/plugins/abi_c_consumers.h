@@ -67,8 +67,9 @@ dftu_status dftu_test_io_open(dftu_ctx*, const dftu_plugin_host*, const char*,
                               int64_t*, dftu_task**);
 dftu_status dftu_test_io_open_existing(dftu_ctx*, const dftu_plugin_host*,
                                        const char*, int64_t*, dftu_task**);
-dftu_status dftu_test_io_write(dftu_ctx*, const dftu_plugin_host*, int64_t,
-                               const void*, uint64_t, int64_t*, dftu_task**);
+dftu_status dftu_test_io_pwrite(dftu_ctx*, const dftu_plugin_host*, int64_t,
+                                const void*, uint64_t, uint64_t, int64_t*,
+                                dftu_task**);
 dftu_status dftu_test_io_pread(dftu_ctx*, const dftu_plugin_host*, int64_t,
                                void*, uint64_t, uint64_t, int64_t*,
                                dftu_task**);

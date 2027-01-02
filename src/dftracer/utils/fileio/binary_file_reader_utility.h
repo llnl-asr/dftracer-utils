@@ -8,6 +8,8 @@
 #include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -16,6 +18,7 @@
 
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <utility>
 
 namespace dftracer::utils::fileio {
@@ -67,12 +70,18 @@ inline coro::AsyncGenerator<dstd::Result<dstd::ByteView>> read_binary_file(
     }
     const dstd::File file = std::move(*opened);
 
+    dstd::Optional<std::uint64_t> offset;
+    if (!dstd::internal::keeps_position(file.native_handle())) offset = 0;
+
     dstd::Vector<unsigned char> buffer(chunk_size);
 
     while (true) {
-        // Sequential, as the path may be a FIFO.
-        const ssize_t bytes_read = co_await runtime::io::read(
-            file.native_handle(), buffer.data(), chunk_size);
+        auto reading =
+            offset ? runtime::io::pread(file.native_handle(), buffer.data(),
+                                        chunk_size, *offset)
+                   : runtime::io::read(file.native_handle(), buffer.data(),
+                                       chunk_size);
+        const std::int64_t bytes_read = co_await reading;
         if (bytes_read == -EINTR) continue;
         if (bytes_read < 0) {
             co_yield common::make_error<"Error reading file: {}">(
@@ -82,6 +91,7 @@ inline coro::AsyncGenerator<dstd::Result<dstd::ByteView>> read_binary_file(
         }
 
         if (bytes_read == 0) break;
+        if (offset) *offset += static_cast<std::uint64_t>(bytes_read);
 
         co_yield dstd::Result<dstd::ByteView>(dstd::ByteView(
             buffer.data(), static_cast<std::size_t>(bytes_read)));

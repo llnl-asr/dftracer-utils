@@ -5,6 +5,7 @@
 #include <dftracer/utils/coro/detail/parked.h>
 #include <dftracer/utils/coro/detail/resumption_helper.h>
 #include <dftracer/utils/coro/executor.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/fatal.h>
@@ -48,8 +49,9 @@ struct SharedState {
     static constexpr std::uintptr_t CANCELLED = 2;
 
     std::atomic<std::uintptr_t> flag{EMPTY};
-    [[no_unique_address]] std::conditional_t<std::is_void_v<T>, dstd::Monostate,
-                                             dstd::Optional<T>> result;
+    DFTRACER_UTILS_NO_UNIQUE_ADDRESS std::conditional_t<
+        std::is_void_v<T>, dstd::Monostate, dstd::Optional<T>>
+        result;
     /// The error the spawned task ended with. Written before DONE.
     dstd::Optional<dstd::Error> error;
     /// The spawned task stopped and gave no result. Written before DONE.

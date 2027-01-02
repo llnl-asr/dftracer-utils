@@ -2,8 +2,8 @@
 #ifndef DFTRACER_UTILS_DATAFRAME_INTERNAL_OP_FAILURE_H
 #define DFTRACER_UTILS_DATAFRAME_INTERNAL_OP_FAILURE_H
 
-#include <dftracer/utils/common/export.h>
 #include <dftracer/utils/dataframe/series.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/result.h>

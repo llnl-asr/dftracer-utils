@@ -4,6 +4,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/runtime/io/io_backend.h>
+#include <dftracer/utils/runtime/io/io_backend_factory.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/runtime/scheduler/task_executor.h>
 #include <doctest/doctest.h>
@@ -71,6 +72,14 @@ TEST_CASE("an unknown backend fails to start") {
     CHECK(result.output.find("start failed: ") != dstd::String::npos);
     CHECK(result.output.find(BACKEND_ENV) != dstd::String::npos);
     CHECK(result.output.find("'bogus_backend'") != dstd::String::npos);
+    CHECK(result.output.find("threadpool") != dstd::String::npos);
+    CHECK(result.output.find("iocp") == dstd::String::npos);
+}
+
+TEST_CASE("a backend of another system is refused") {
+    using runtime::io::IoBackendType;
+    for (const auto type : {IoBackendType::IoRing, IoBackendType::Iocp})
+        CHECK_FALSE(runtime::io::make_io_backend(1, type).has_value());
 }
 
 TEST_CASE("a runtime with a bogus backend ends the process") {

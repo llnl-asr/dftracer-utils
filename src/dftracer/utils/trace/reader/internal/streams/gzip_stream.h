@@ -24,7 +24,7 @@ namespace dftracer::utils::trace::reader::internal {
 class GzipStream : public StreamBase {
    protected:
     dstd::File fd_;
-    mutable off_t file_offset_ = 0;
+    mutable std::uint64_t file_offset_ = 0;
     mutable ReaderInflater inflater_;
     std::size_t current_position_;
     std::size_t target_end_bytes_;

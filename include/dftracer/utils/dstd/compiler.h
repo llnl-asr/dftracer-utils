@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: MIT
+#ifndef DFTRACER_UTILS_DSTD_COMPILER_H
+#define DFTRACER_UTILS_DSTD_COMPILER_H
+
+// What each compiler spells in its own way. Only the preprocessor, so that the
+// memory library can include it too.
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#define DFTRACER_UTILS_NOINLINE __declspec(noinline)
+/// For a small function on a hot path whose callers the compiler would not
+/// inline it into. It goes first in an `inline` function, and after the
+/// parameters of a lambda.
+#define DFTRACER_UTILS_ALWAYS_INLINE [[msvc::forceinline]]
+/// For a function that seldom runs: it stays out of its callers and away from
+/// the code that is hot.
+#define DFTRACER_UTILS_COLD __declspec(noinline)
+#else
+#define DFTRACER_UTILS_NOINLINE __attribute__((noinline))
+#define DFTRACER_UTILS_ALWAYS_INLINE __attribute__((always_inline))
+#define DFTRACER_UTILS_COLD __attribute__((noinline, cold))
+#endif
+
+/// A member that takes no room when its type is empty. Both compilers for
+/// Windows ignore the standard spelling.
+#if defined(_MSC_VER)
+#define DFTRACER_UTILS_NO_UNIQUE_ADDRESS [[msvc::no_unique_address]]
+#else
+#define DFTRACER_UTILS_NO_UNIQUE_ADDRESS [[no_unique_address]]
+#endif
+
+/// Where the function that holds this returns to, and an address in its part of
+/// the stack.
+#if defined(_MSC_VER)
+#define DFTRACER_UTILS_RETURN_ADDRESS() _ReturnAddress()
+#define DFTRACER_UTILS_FRAME_ADDRESS() _AddressOfReturnAddress()
+#else
+#define DFTRACER_UTILS_RETURN_ADDRESS() __builtin_return_address(0)
+#define DFTRACER_UTILS_FRAME_ADDRESS() __builtin_frame_address(0)
+#endif
+
+#endif  // DFTRACER_UTILS_DSTD_COMPILER_H

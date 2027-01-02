@@ -19,6 +19,7 @@
 #include <dftracer/utils/runtime/io/io_backend.h>
 #include <dftracer/utils/runtime/io/io_uring_backend.h>
 #include <dftracer/utils/runtime/io/ops.h>
+#include <dftracer/utils/runtime/io/ops_posix.h>
 #include <dftracer/utils/runtime/io/thread_pool_backend.h>
 #include <dftracer/utils/runtime/io/thread_pool_file_ops.h>
 #include <dftracer/utils/runtime/runtime.h>
@@ -369,6 +370,10 @@ dstd::UniquePtr<runtime::io::IoBackend> make_no_timed_enter(void*) {
         4, runtime::io::IoPoolOptions{}, IORING_FEAT_EXT_ARG);
 }
 
+dstd::UniquePtr<runtime::io::IoBackend> make_ring(void*) {
+    return dstd::make_unique<runtime::io::IoUringBackend>();
+}
+
 bool has_ring() {
 #ifdef DFTRACER_UTILS_VALGRIND_MODE
     // Valgrind before 3.23 keeps its thread lock while a thread waits in
@@ -617,6 +622,90 @@ TEST_CASE("io op: a completion arrives while its worker never reaps") {
     CHECK(done.load() == 1);
 }
 
+// Rounds of one operation that starts itself again in its completion.
+struct Chain {
+    IoOp op;
+    runtime::io::IoBackend* backend = nullptr;
+    int length = 0;
+    int left = 0;
+    std::atomic<int> started{0};
+    std::atomic<int> ended{0};
+    // With another kind than the first one, each step takes the other kind.
+    IoOpKind first;
+    IoOpKind second;
+    dstd::fs::FileStat stat;
+    dstd::Thread::Id thief;
+    int stolen = 0;
+
+    Chain(IoOpKind kind, IoOpKind other, int fd, int steps)
+        : length(steps), first(kind), second(other) {
+        op.handle = fd;
+        prepare(kind);
+        op.context = this;
+        op.complete = &Chain::again;
+    }
+
+    void prepare(IoOpKind kind) {
+        op.kind = kind;
+        if (kind == IoOpKind::Fstat) {
+            op.stat = &stat;
+        } else {
+            op.buffer = &stat;
+            op.length = 1;
+        }
+    }
+
+    void start_round() {
+        left = length;
+        const int round = ended.load(std::memory_order_acquire) + 1;
+        submit();
+        started.store(round, std::memory_order_release);
+    }
+
+    void submit() {
+        backend->submit(op);
+        backend->flush();
+    }
+
+    static void again(IoOp& op) noexcept {
+        Chain& own = *static_cast<Chain*>(op.context);
+        if (--own.left == 0) {
+            own.ended.fetch_add(1, std::memory_order_acq_rel);
+            return;
+        }
+        if (own.thief == dstd::Thread::current_id()) ++own.stolen;
+        own.prepare(op.kind == own.first ? own.second : own.first);
+        own.submit();
+    }
+
+    // How often the backend counted nothing while a round was under way.
+    int count_misses(int rounds) const {
+        for (int missed = 0;;) {
+            const int before = started.load(std::memory_order_acquire);
+            const std::size_t count = backend->in_flight();
+            const int after = ended.load(std::memory_order_acquire);
+            if (after == rounds) return missed;
+            if (count == 0 && after < before) ++missed;
+        }
+    }
+};
+
+TEST_CASE("io op: work that a completion starts on a thread pool is counted") {
+    // A write at the file position, a stat and an fsync run on different
+    // threads.
+    for (const IoOpKind other : {IoOpKind::Write, IoOpKind::Fsync}) {
+        CAPTURE(static_cast<int>(other));
+        TempFile file;
+        // Outlives the runtime, whose threads may still return from a
+        // completion.
+        Chain chain(other, IoOpKind::Fstat, file.fd(), 60000);
+        Runtime rt(ExecutorConfig{.thread_count = 1});
+        chain.backend = &rt.executor()->io_backend();
+        chain.start_round();
+        CHECK(chain.count_misses(1) == 0);
+    }
+}
+
 TEST_CASE("io op: a retired worker's writes all end") {
     // A thread's exit makes the kernel cancel what it submitted, and a ring it
     // destroyed never completes anything, so a worker must drain first.
@@ -698,6 +787,58 @@ TEST_CASE("io op: new work wakes a worker parked on its own ring") {
 }
 
 #ifdef DFTRACER_UTILS_HAVE_IO_URING
+TEST_CASE("io op: work that a completion starts on a ring is counted") {
+    if (!has_ring()) {
+        MESSAGE("skipped: needs the io_uring backend");
+        return;
+    }
+    constexpr int ROUNDS = 3000;
+    TempFile file;
+    Chain chain(IoOpKind::Fsync, IoOpKind::Fsync, file.fd(), 4);
+    Runtime rt(
+        ExecutorConfig{.thread_count = 1, .io_backend_factory = &make_ring});
+    runtime::io::IoBackend& backend = rt.executor()->io_backend();
+    REQUIRE(backend.name() == "io_uring");
+    chain.backend = &backend;
+    // The walk over the rings reads the ring of the thief first and the one of
+    // the starter last, with many unused places between them.
+    std::atomic<int> attached{0};
+    dstd::Thread starter([&] {
+        backend.attach_thread();
+        attached.store(1, std::memory_order_release);
+        while (attached.load(std::memory_order_acquire) != 2)
+            std::this_thread::yield();
+        for (int round = 0; round < ROUNDS; ++round) {
+            chain.start_round();
+            // Never polls, so another thread ends what is on its ring. The
+            // rare flush is for a request that the kernel refused.
+            for (int turn = 1;
+                 chain.ended.load(std::memory_order_acquire) <= round; ++turn) {
+                if (turn % 1000000 == 0) backend.flush();
+                std::this_thread::yield();
+            }
+        }
+        backend.detach_thread();
+    });
+    while (attached.load(std::memory_order_acquire) != 1)
+        std::this_thread::yield();
+    // Each call takes one more place.
+    for (int i = 0; i < 200; ++i) backend.attach_thread();
+    dstd::Thread thief([&] {
+        backend.attach_thread();
+        chain.thief = dstd::Thread::current_id();
+        attached.store(2, std::memory_order_release);
+        while (chain.ended.load(std::memory_order_acquire) != ROUNDS)
+            backend.poll(0);
+        backend.detach_thread();
+    });
+    CHECK(chain.count_misses(ROUNDS) == 0);
+    starter.join();
+    thief.join();
+    backend.detach_thread();
+    CHECK(chain.stolen > 0);
+}
+
 namespace {
 
 struct RepeatedRead {

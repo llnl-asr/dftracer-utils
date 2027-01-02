@@ -2,7 +2,7 @@
 #ifndef DFTRACER_UTILS_DATAFRAME_INTERNAL_SMALL_BLOCKS_H
 #define DFTRACER_UTILS_DATAFRAME_INTERNAL_SMALL_BLOCKS_H
 
-#include <dftracer/utils/common/export.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/try_reserve.h>

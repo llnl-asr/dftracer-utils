@@ -15,10 +15,10 @@
 #include <dftracer/utils/runtime/fs/local_stat.h>
 #include <dftracer/utils/runtime/fs/on_io.h>
 #include <dftracer/utils/runtime/io/ops.h>
-#include <unistd.h>
 
 #include <atomic>
 #include <cerrno>
+#include <cstdint>
 #include <mutex>
 #include <type_traits>
 #include <utility>
@@ -100,12 +100,12 @@ class LocalFile final : public FileSystemFile {
     coro::CoroTask<dstd::Expected<std::size_t, dstd::Error>> read_at(
         std::uint64_t offset, dstd::Span<std::uint8_t> out) override {
         for (;;) {
-            const int fd = file_.native_handle();
+            const dstd::NativeHandle fd = file_.native_handle();
             auto reading =
                 has_offsets_
                     ? runtime::io::pread(fd, out.data(), out.size(), offset)
                     : runtime::io::read(fd, out.data(), out.size());
-            const ssize_t got = co_await reading;
+            const std::int64_t got = co_await reading;
             if (got == -EINTR) continue;
             if (got < 0) {
                 co_return dstd::Unexpected(dstd::internal::errno_error(
@@ -118,7 +118,7 @@ class LocalFile final : public FileSystemFile {
     coro::CoroTask<dstd::Expected<std::size_t, dstd::Error>> write_at(
         std::uint64_t offset, dstd::ByteView data) override {
         for (;;) {
-            const ssize_t put = co_await runtime::io::pwrite(
+            const std::int64_t put = co_await runtime::io::pwrite(
                 file_.native_handle(), data.data(), data.size(), offset);
             if (put == -EINTR) continue;
             if (put < 0) {
@@ -142,8 +142,8 @@ class LocalFile final : public FileSystemFile {
     dstd::File file_;
     dstd::Path path_;
     // Asked once, not learned from ESPIPE: io_uring reads a pipe at any offset,
-    // in a way that a shutdown cannot cancel. This query does no I/O.
-    bool has_offsets_ = ::lseek(file_.native_handle(), 0, SEEK_CUR) >= 0;
+    // in a way that a shutdown cannot cancel.
+    bool has_offsets_ = dstd::internal::has_offsets(file_.native_handle());
 };
 
 class LocalFileSystem final : public FileSystem {

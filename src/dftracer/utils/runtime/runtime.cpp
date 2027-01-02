@@ -13,6 +13,7 @@
 #include <dftracer/utils/coro/yield.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/fork.h>
 #include <dftracer/utils/dstd/future.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/no_destructor.h>
@@ -26,7 +27,6 @@
 #include <dftracer/utils/runtime/scheduler/task_executor.h>
 #include <dftracer/utils/runtime/scheduler/thread_pool_executor.h>
 #include <dftracer/utils/runtime/spawn_detached.h>
-#include <pthread.h>
 
 #include <algorithm>
 #include <atomic>
@@ -314,10 +314,8 @@ DFTRACER_UTILS_NO_THREAD_SAFETY_ANALYSIS void drop_inherited_default() {
 [[maybe_unused]] const bool FORK_HANDLER_REGISTERED = [] {
     dstd::install_shutdown_fork_hooks();
     coro::detail::install_monitor_fork_hooks();
-    if (::pthread_atfork(lock_default_for_fork, unlock_default_after_fork,
-                         drop_inherited_default) != 0) {
-        dstd::fatal("runtime: cannot register the fork handler");
-    }
+    dstd::internal::on_fork("runtime", lock_default_for_fork,
+                            unlock_default_after_fork, drop_inherited_default);
     return true;
 }();
 

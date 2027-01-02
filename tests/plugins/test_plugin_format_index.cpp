@@ -23,7 +23,6 @@
 #include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/index/plan/prune.h>
 #include <dftracer/utils/trace/index/tables.h>
-#include <dlfcn.h>
 #include <doctest/doctest.h>
 #include <index_test_helpers.h>
 #include <plugins/lazy_queries.h>
@@ -61,41 +60,27 @@ namespace {
 
 using plugin_test::cmp_i64;
 using plugin_test::int64_values;
+using plugin_test::kept_symbol;
 using plugin_test::require_load_all;
 
 constexpr std::int64_t CHUNK_ROWS = 4;
 
-// A plugin's counters. The test keeps its own reference to each plugin library
-// for the whole run, so the counters stay readable after ~Plugins drops the
-// host's reference.
-template <class Fn>
-Fn plugin_symbol(dstd::PathView path, dstd::CStringView symbol) {
-    static dstd::Vector<void*> handles;
-    void* handle =
-        dlopen(dstd::String(path.str()).c_str(), RTLD_NOW | RTLD_LOCAL);
-    REQUIRE(handle != nullptr);
-    handles.push_back(handle);
-    auto fn = reinterpret_cast<Fn>(dlsym(handle, symbol.c_str()));
-    REQUIRE(fn != nullptr);
-    return fn;
-}
-
 void reset_counters(dstd::CStringView plugin) {
-    plugin_symbol<void (*)()>(plugin, "chunked_format_reset")();
+    kept_symbol<void (*)()>(plugin, "chunked_format_reset")();
 }
 
 // The chunks the plugin's scan() opened since the last reset, in order.
 dstd::Vector<std::int64_t> scanned_chunks(dstd::CStringView plugin) {
     std::int64_t log[256];
     const std::int64_t n =
-        plugin_symbol<std::int64_t (*)(std::int64_t*, std::int64_t)>(
+        kept_symbol<std::int64_t (*)(std::int64_t*, std::int64_t)>(
             plugin, "chunked_format_scan_log")(log, 256);
     return dstd::Vector<std::int64_t>(log, log + n);
 }
 
 std::int64_t opened_files(dstd::CStringView plugin) {
-    return plugin_symbol<std::int64_t (*)()>(plugin,
-                                             "chunked_format_open_count")();
+    return kept_symbol<std::int64_t (*)()>(plugin,
+                                           "chunked_format_open_count")();
 }
 
 struct Scratch : plugin_test::Scratch {

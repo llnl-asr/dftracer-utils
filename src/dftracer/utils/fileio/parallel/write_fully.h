@@ -12,8 +12,8 @@
 namespace dftracer::utils::fileio::parallel {
 
 /// Writes all of @p data at @p offset, or at the position of the file when no
-/// offset is given. Gives 0 or a negative errno, which the caller logs with its
-/// path.
+/// offset is given, which needs a file whose position the system keeps. Gives 0
+/// or a negative errno, which the caller logs with its path.
 coro::CoroTask<int> write_fully(
     dstd::NativeHandle file, dstd::ByteView data,
     dstd::Optional<std::uint64_t> offset = dstd::nullopt);

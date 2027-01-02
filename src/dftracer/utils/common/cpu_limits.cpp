@@ -9,10 +9,6 @@
 
 #include <algorithm>
 
-#if defined(__linux__)
-#include <sched.h>
-#endif
-
 namespace dftracer::utils::common {
 
 namespace {
@@ -100,14 +96,6 @@ std::size_t cgroup_thread_room(const CgroupFs& fs) {
     return room == 0 ? UNLIMITED_THREADS : room - 1;
 }
 
-std::size_t thread_room() {
-#if defined(__linux__)
-    return cgroup_thread_room();
-#else
-    return UNLIMITED_THREADS;
-#endif
-}
-
 std::size_t default_worker_threads(std::size_t cpus, std::size_t room) {
     if (room == UNLIMITED_THREADS) return cpus;
     const std::size_t free =
@@ -126,19 +114,8 @@ std::size_t hardware_concurrency() {
     if (const auto v = Env::get<std::uint64_t>("DFTRACER_UTILS_HW_CONCURRENCY");
         v && *v > 0)
         return static_cast<std::size_t>(*v);
-    std::size_t n = dstd::Thread::hardware_concurrency();
-#if defined(__linux__)
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
-        const int allowed = CPU_COUNT(&set);
-        if (allowed > 0) n = static_cast<std::size_t>(allowed);
-    }
-    // The quota is read once: callers ask often and a group's quota rarely
-    // changes under a running process.
-    static const std::size_t quota = cgroup_cpu_limit();
-    if (quota != 0) n = n == 0 ? quota : std::min(n, quota);
-#endif
+    const std::size_t n =
+        detail::allowed_cpus(dstd::Thread::hardware_concurrency());
     return n == 0 ? 1 : n;
 }
 

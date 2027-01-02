@@ -14,6 +14,7 @@
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/dstd/random.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -29,7 +30,6 @@
 #include <dftracer/utils/store/scope_filter.h>
 #include <dftracer/utils/store/varint.h>
 #include <fcntl.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -800,7 +800,7 @@ dstd::Expected<DataFileWriter, dstd::Error> DataFileWriter::create(
     writer.extent_size_ = extent_size;
     writer.host_.assign(host.data(), host.size());
     writer.label_.assign(label.data(), label.size());
-    writer.pid_ = static_cast<std::uint32_t>(::getpid());
+    writer.pid_ = static_cast<std::uint32_t>(dstd::internal::process_id());
     writer.writer_random_ = dstd::unique_bits();
     writer.creation_time_ = dstd::system_now_ns();
 

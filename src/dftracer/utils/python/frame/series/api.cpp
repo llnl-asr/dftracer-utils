@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/kernels/rows.h>
+#include <dftracer/utils/dstd/compiler.h>
 #include <dftracer/utils/python/core/api_methods.h>
 #include <dftracer/utils/python/core/errors.h>
 #include <dftracer/utils/python/core/scalar_helpers.h>
@@ -99,7 +100,7 @@ dftu_op_tok arg_token(Args a) {
 // out. Null, with a Python error set, when the op does not match.
 std::array<dftu_op_generic_fn, ROW_COUNT> g_bound{};
 
-[[gnu::noinline]] dftu_op_generic_fn bind_fn(std::size_t id) {
+DFTRACER_UTILS_NOINLINE dftu_op_generic_fn bind_fn(std::size_t id) {
     const Row& row = ROWS[id];
     const dftu_op_desc* d = dftu_op_find(row.op);
     dftu_op_tok want_result = DFTU_TOK_SERIES;

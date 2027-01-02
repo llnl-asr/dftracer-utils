@@ -9,13 +9,13 @@
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/path_list.h>
 #include <dftracer/utils/dstd/shutdown.h>
 #include <dftracer/utils/dstd/singleton.h>
 #include <dftracer/utils/plugins/host/global_plugins.h>
 #include <dftracer/utils/plugins/host/plugins.h>
 #include <dftracer/utils/trace/views/view.h>
 
-#include <cstddef>
 #include <mutex>
 #include <utility>
 
@@ -104,14 +104,8 @@ dstd::Result<void> ensure_global_plugins() {
     const std::lock_guard<std::mutex> lock(s.mutex);
     if (s.env_done) return {};
     const auto list = common::Env::get(common::constants::plugins::PLUGINS_ENV);
-    dstd::StringView rest = list ? *list : dstd::StringView();
-    while (!rest.empty()) {
-        const std::size_t cut = rest.find(':');
-        const dstd::StringView path =
-            cut == dstd::StringView::npos ? rest : rest.substr(0, cut);
-        rest = cut == dstd::StringView::npos ? dstd::StringView()
-                                             : rest.substr(cut + 1);
-        if (path.empty()) continue;
+    for (const dstd::StringView path :
+         dstd::split_path_list(list.value_or(dstd::StringView()))) {
         // A failure leaves the environment not done: the next call retries the
         // paths that are not loaded yet.
         if (auto loaded = load_locked(s, path, true); !loaded)

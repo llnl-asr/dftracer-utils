@@ -747,7 +747,8 @@ namespace {
 // Where the queries of a test wait until the last of them is there.
 struct Meeting {
     explicit Meeting(int of) : missing(of) {}
-    int missing;
+    // A runtime of one worker can start another one while the first waits.
+    std::atomic<int> missing;
     coro::AsyncEvent all{};
     dstd::Function<void()> then;
 };
@@ -774,7 +775,7 @@ coro::CoroTask<dstd::Result<std::int64_t>> count_rows(LazyFrame plan,
         }
         count += rows.num_rows();
         if (Meeting* const at = std::exchange(meeting, nullptr)) {
-            if (--at->missing == 0) {
+            if (at->missing.fetch_sub(1) == 1) {
                 at->then();
                 at->all.set();
             }

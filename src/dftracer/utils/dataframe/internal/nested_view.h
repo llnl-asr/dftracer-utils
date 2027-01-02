@@ -6,6 +6,7 @@
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -61,6 +62,14 @@ class NestedPiece {
     dstd::SharedPtr<dftu_series> keep_;  // null when the piece borrows
     std::int64_t base_;
 };
+
+/// The rows of each child that the rows [@p first, @p first + @p count) of the
+/// FLAT nested column @p col show: the values of its lists, none for no rows,
+/// or the same rows of the fields of a Struct. Nullopt for a list with no
+/// child, or with rows and no offsets.
+dstd::Optional<ValueRange> child_rows_of(const dftu_series& col,
+                                         std::int64_t first,
+                                         std::int64_t count) noexcept;
 
 /// @p col as one FLAT piece: borrows a FLAT column, else joins a CHUNKED
 /// one or materializes a SELECTION or DICTIONARY one (a copy). An error for a

@@ -203,7 +203,7 @@ _AT = {
     24: ["reverse", "drop_nans", "take of a list"],
     26: ["filter", "sample"],
     30: ["filter", "head", "tail"],
-    32: ["head", "tail", "drop_nulls"],
+    32: ["head", "tail", "drop_nulls", "reverse"],
     120: ["unstack"],
 }
 # The calls at every limit of _LIMITS: which of them is refused moves with the
@@ -274,6 +274,8 @@ _REFUSED = [
 _ALWAYS = ["item of a dictionary chunk", "item of a struct"]
 # The step that asks for the memory, where it is not the call itself.
 _STEPS = {
+    "sort": ("scan", "sort"),
+    "tail": ("positions", "tail"),
     "sample of a frame": ("with_row_index", "sample"),
     "take of a frame": ("with_row_index", "take"),
     "tail of a frame": ("positions", "tail"),
@@ -398,7 +400,7 @@ def test_a_refused_call_gives_a_memory_error_that_names_it(mib):
         if name == "past the end":
             assert text.startswith("IndexError|take: "), text
             continue
-        steps = ("scan", "sort") if name == "sort" else (name.replace("ops ", "").split(" of ")[0],)
+        steps = _STEPS.get(name, (name.replace("ops ", "").split(" of ")[0],))
         assert text == f"OK|{_WANT[name]}" or text.startswith(
             tuple(f"MemoryError|{step}: no memory for " for step in steps)
         ), (name, text)

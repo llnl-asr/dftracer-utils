@@ -48,6 +48,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <numeric>
 #include <thread>
 #include <utility>
 
@@ -357,6 +358,19 @@ TEST_SUITE("spill") {
         cols.push_back(Series::list(offsets, child.share()));
         CHECK(spill::columns_bytes(cols) >=
               spill::columns_bytes(dstd::Span<const Series>(&child, 1)));
+    }
+
+    TEST_CASE("a slice of a list of texts counts the text of its own rows") {
+        constexpr std::size_t TEXT = 100;
+        const dstd::Vector<dstd::String> items(1000, dstd::String(TEXT, 'x'));
+        dstd::Vector<std::int32_t> offsets(items.size() + 1);
+        std::iota(offsets.begin(), offsets.end(), 0);
+        const Series list = Series::list(offsets, Series::strings(items));
+        const Series part = list.slice(990, 10);
+        REQUIRE(part.valid());
+        const std::size_t bytes =
+            spill::columns_bytes(dstd::Span<const Series>(&part, 1));
+        CHECK(bytes == 10 * TEXT + 2 * 11 * sizeof(std::int32_t));
     }
 
     TEST_CASE("a constant column counts its value once a row") {

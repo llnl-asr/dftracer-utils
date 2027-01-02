@@ -6,6 +6,7 @@
 #include <dataframe/series_reprs.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/series.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
@@ -14,9 +15,14 @@
 
 namespace dftracer::utils::dataframe::test_types {
 
-inline Series with_nulls(Series c, std::uint8_t valid) {
-    set_validity(c.handle(), &valid, c.length());
+/// `c` with the nulls of `valid`, a bit a row.
+inline Series with_valid(Series c, dstd::Span<const std::uint8_t> valid) {
+    set_validity(c.handle(), valid.data(), c.length());
     return c;
+}
+
+inline Series with_nulls(Series c, std::uint8_t valid) {
+    return with_valid(std::move(c), {&valid, 1});
 }
 
 inline Series one_field(dstd::StringView name, Series field) {

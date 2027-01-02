@@ -150,6 +150,23 @@ std::size_t new_buffer_bytes(dstd::Span<const Series> cols,
     return total;
 }
 
+namespace {
+// The bytes the rows of `h` hold. A slice of a FLAT text keeps the text before
+// its rows too, which does not count.
+std::size_t held_by_rows(const dftu_series& h) {
+    if (h.encoding != Encoding::Flat)
+        return static_cast<std::size_t>(dftu_series_buffer_bytes(&h));
+    std::size_t total = h.validity.size() + h.offsets.size();
+    total = dstd::bits::add_sat(total, is_text_field_type(h.type)
+                                           ? text_bytes(h, 0, h.length)
+                                           : h.data.size());
+    for (const dftu_nested& n : h.nested)
+        if (n.series)
+            total = dstd::bits::add_sat(total, held_by_rows(*n.series));
+    return total;
+}
+}  // namespace
+
 std::size_t columns_bytes(dstd::Span<const Series> cols) {
     std::size_t total = 0;
     for (const Series& c : cols) {
@@ -170,9 +187,7 @@ std::size_t columns_bytes(dstd::Span<const Series> cols) {
                    c.encoding() == Encoding::Chunked ||
                    c.encoding() == Encoding::Selection || nested) {
             // A nested column's bytes are mostly in its children.
-            total = dstd::bits::add_sat<std::size_t>(
-                total,
-                static_cast<std::size_t>(dftu_series_buffer_bytes(c.handle())));
+            total = dstd::bits::add_sat(total, held_by_rows(*c.handle()));
         } else if (c.encoding() == Encoding::Constant && n > 0 &&
                    (t == TypeId::String || t == TypeId::Binary ||
                     is_wide_offset_type(t))) {
@@ -1159,8 +1174,8 @@ dstd::Result<RunSize> write_pieces(Writer& w, dstd::Span<const Series> cols,
     RunSize largest;
     const bool can_cut = offsets || w.promise();
     rows_per_morsel = std::max<std::int64_t>(rows_per_morsel, 1);
-    // A frame slice gathers the columns a plain slice cannot cut (constant
-    // and nested). Other runs slice each column in place.
+    // A frame slice gathers the columns a plain slice cannot cut: a constant,
+    // also below a nested one. Other runs slice each column in place.
     const bool has_gathered =
         std::any_of(cols.begin(), cols.end(), [](auto& c) {
             return c.encoding() == Encoding::Constant || is_nested(c.type());

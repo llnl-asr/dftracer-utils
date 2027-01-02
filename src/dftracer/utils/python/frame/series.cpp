@@ -859,7 +859,8 @@ PyMethodDef Series_methods[] = {
          (core::kw_pair<"slice", Series_slice, "offset", "length">)),
      METH_VARARGS | METH_KEYWORDS,
      "slice(offset, length) -> view Series of a row range, sharing the "
-     "value buffers and keeping the layout; raises for list, map and struct."},
+     "value buffers and keeping the layout, those of a list, map or struct "
+     "too; raises for a constant column."},
     {"str_eq",
      DFTRACER_UTILS_PYCFUNCTION(
          (core::kw_one<"str_eq", "rhs", str_kernel<&Series::str_eq>>)),

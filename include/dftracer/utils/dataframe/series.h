@@ -482,7 +482,8 @@ class Series {
 
     /// The rows [offset, offset+len) as a view with a gather's values and
     /// nulls, keeping the layout and sharing the value buffers (see
-    /// dftu_series_slice). Invalid for a list, map, struct or constant column.
+    /// dftu_series_slice). Invalid for a constant column and for a nested one
+    /// with a constant one below it.
     Series slice(std::int64_t offset, std::int64_t len) const noexcept;
 
     // Each returns a new owned Series (move-only) so calls chain; binary ops

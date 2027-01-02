@@ -11,6 +11,7 @@
 #include <dataframe/morsel_stream.h>
 #include <dataframe/peak_sampler.h>
 #include <dataframe/series_reprs.h>
+#include <dftracer/utils/common/spill_dir.h>
 #include <dftracer/utils/coro/async_generator.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/c_api.h>
@@ -1418,6 +1419,7 @@ TEST_CASE("a copy of active structs with a null counts every copy") {
     bool copied = false;
     for (std::size_t room = 4; room <= 24; ++room) {
         CAPTURE(room);
+        const std::uint64_t written = common::spill_bytes().written;
         const Squeezed run = squeeze(plan, ROWS, ROWS, 2 * ROWS, room << 20);
         if (!run.got) {
             CHECK(run.got.error().is(dstd::Condition::OutOfMemory));
@@ -1425,7 +1427,7 @@ TEST_CASE("a copy of active structs with a null counts every copy") {
         }
         CHECK(run.got->rows == ROWS + REACHED - 2);
         CHECK(run.got->order == order);
-        wrote = wrote || run.grew < 0;
+        wrote = wrote || common::spill_bytes().written > written;
         copied = copied || run.grew >= COPIED * WIDE;
     }
     CHECK(wrote);

@@ -1329,11 +1329,10 @@ dstd::Result<void> trim_list_child(Series& column, Series& child,
     if (first == 0 && last == child.length()) return {};
     DFTRACER_UTILS_TRY(child, child_rows(child, first, last - first));
     if (first == 0) return {};
-    DFTRACER_UTILS_TRY(BufferView rebased,
-                       try_make_buffer(offsets.size_bytes()));
-    auto* out = reinterpret_cast<Off*>(writable(rebased));
-    for (Off offset : offsets) *out++ = offset - first;
-    column.handle()->offsets = std::move(rebased);
+    DFTRACER_UTILS_TRY(
+        column.handle()->offsets,
+        offsets_from_zero(offsets.data(),
+                          static_cast<std::int64_t>(offsets.size()) - 1));
     return {};
 }
 

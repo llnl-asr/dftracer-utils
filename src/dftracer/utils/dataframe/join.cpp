@@ -435,9 +435,10 @@ struct RowSizer {
 };
 
 // One side of a join output, sized by how it leaves: `copied` when some rows
-// leave, or `shared` when all do, in order. A slice copies the nested columns
-// only. A shared FLAT column takes nothing, and one in another layout takes
-// what the reader of the output makes FLAT.
+// leave, or `shared` when all do, in order. A nested column counts as a copy
+// also in a slice, which may need new offsets and bits. A shared FLAT column
+// takes nothing, and one in another layout takes what the reader of the output
+// makes FLAT.
 struct SideSizer {
     RowSizer copied;
     RowSizer shared;

@@ -92,7 +92,7 @@ PartBytes part_bytes(const Series& c, std::int64_t first, std::int64_t rows) {
 }
 
 // The rows [first, first + rows) of `c`, invalid when it has no slice. That
-// takes no more than a new null map.
+// takes no more than new null maps and offsets.
 dstd::Result<Series> slice_of(const Series& c, std::int64_t first,
                               std::int64_t rows) {
     if (rows == c.length()) return c.share();

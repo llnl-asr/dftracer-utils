@@ -603,8 +603,8 @@ std::size_t window_bytes(const Series& c, const Series& s, std::int64_t b,
 }
 
 // The rows [b, b + len) of `c`, whose slice is `s`, as one flat column: a
-// view when they sit in one chunk. slice() refuses a nested or constant
-// column, which is gathered instead.
+// view when they sit in one chunk. slice() refuses a constant column, also
+// below a nested one, which is gathered instead.
 dstd::Result<Series> window_rows(const Series& c, const Series& s,
                                  std::int64_t b, std::int64_t len) {
     if (s.valid()) return flat_or_ref(s, false);

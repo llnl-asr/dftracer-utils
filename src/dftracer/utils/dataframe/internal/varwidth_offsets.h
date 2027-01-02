@@ -2,8 +2,10 @@
 #ifndef DFTRACER_UTILS_DATAFRAME_INTERNAL_VARWIDTH_OFFSETS_H
 #define DFTRACER_UTILS_DATAFRAME_INTERNAL_VARWIDTH_OFFSETS_H
 
+#include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/types.h>
+#include <dftracer/utils/dstd/result.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -36,6 +38,18 @@ constexpr std::size_t nulls_bytes(const DataType& type,
         : byte_width(type) ? static_cast<std::size_t>(n) * *byte_width(type)
                            : offsets_bytes(type.id, n);
     return cells + static_cast<std::size_t>((n + 7) / 8);
+}
+
+/// The `n + 1` offsets at `from` counted from the first of them.
+template <class Off>
+dstd::Result<BufferView> offsets_from_zero(const Off* from, std::int64_t n) {
+    DFTRACER_UTILS_TRY(
+        BufferView out,
+        try_make_buffer((static_cast<std::size_t>(n) + 1) * sizeof(Off)));
+    Off* const to = reinterpret_cast<Off*>(writable(out));
+    const Off base = from[0];
+    for (std::int64_t i = 0; i <= n; ++i) to[i] = from[i] - base;
+    return out;
 }
 
 /// The offsets buffer of `c`, read at width `Off`.

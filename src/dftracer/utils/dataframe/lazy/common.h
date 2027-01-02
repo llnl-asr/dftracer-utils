@@ -28,6 +28,7 @@
 #include <dftracer/utils/dataframe/internal/lazy_plan.h>
 #include <dftracer/utils/dataframe/internal/name_cache.h>
 #include <dftracer/utils/dataframe/internal/native_transform.h>
+#include <dftracer/utils/dataframe/internal/nested_view.h>
 #include <dftracer/utils/dataframe/internal/op_failure.h>    // named
 #include <dftracer/utils/dataframe/internal/rest_column.h>
 #include <dftracer/utils/dataframe/internal/schema_types.h>  // dftu_schema
@@ -236,47 +237,6 @@ inline std::int64_t end_place(const Morsel& m) {
            (m.ids == RowIds::Rows ? std::max<std::int64_t>(m.rows, 1) : 1);
 }
 
-// The bytes try_slice_morsel copies for `len` rows of `m` from `off`: a
-// validity bitmap, bool bits, and each column that is not FLAT made FLAT with
-// an index a row, but for a text dictionary or view, which stays shared with no
-// room. Only the rows asked for count, as a few can hold most of the text.
-inline dstd::Result<std::size_t> slice_copy_bytes(const Morsel& m,
-                                                  std::int64_t len,
-                                                  std::int64_t off = 0) {
-    if (m.rows <= 0 || len <= 0) return std::size_t{0};
-    const auto rows = static_cast<std::size_t>(m.rows);
-    const auto n = static_cast<std::size_t>(len);
-    const std::size_t bitmap = (n + 7) / 8;
-    std::size_t need = 0;
-    for (const Series& c : m.columns) {
-        const TypeId t = c.type();
-        const Encoding e = c.encoding();
-        const bool text = t == TypeId::String || t == TypeId::LargeString ||
-                          t == TypeId::Binary || t == TypeId::LargeBinary;
-        if (c.handle()->validity.block())
-            need = dstd::bits::add_sat(need, bitmap);
-        if (text && (e == Encoding::Dictionary || e == Encoding::View))
-            continue;
-        if (e == Encoding::Flat && !is_nested(t)) {
-            if (t == TypeId::Bool) need = dstd::bits::add_sat(need, bitmap);
-            continue;
-        }
-        Series part;
-        if (!is_nested(t)) {
-            DFTRACER_UTILS_TRY(part, try_slice(*c.handle(), off, len));
-        }
-        if (part.valid() && part.encoding() == Encoding::Flat) continue;
-        need = dstd::bits::add_sat(
-            need, dstd::bits::add_sat(
-                      dstd::bits::add_sat(
-                          part.valid() ? spill::flat_bytes(part)
-                                       : spill::part_flat_bytes(c, n, rows),
-                          spill::child_index_bytes(c)),
-                      dstd::bits::mul_sat(n, sizeof(std::int64_t))));
-    }
-    return need;
-}
-
 // The most a count block of a shared handle to a new series takes. It holds a
 // table pointer, two counts, the pointer, its deleter and its allocator.
 inline constexpr std::size_t SHARE_BLOCK_BYTES = 6 * sizeof(void*);
@@ -289,7 +249,8 @@ inline std::size_t nested_list_bytes(dstd::Span<const dftu_nested> list) {
     return total;
 }
 
-// True when slice_unnamed shares the buffers of a flat (not chunked) column.
+// True when slice_unnamed shares the buffers of a column that has no chunks and
+// no children.
 inline bool slices_in_place(const dftu_series& s) {
     const bool text = s.type == TypeId::String || s.type == TypeId::Binary ||
                       s.type == TypeId::LargeString ||
@@ -309,8 +270,8 @@ inline bool slices_in_place(const dftu_series& s) {
 }
 
 // The bytes slice_unnamed allocates for `len` rows of `s` from `off`, the new
-// series and its repacked bitmaps and chunk table included. `ok` is false when
-// the slice gives up, and the bytes are then those it held before that.
+// series, its repacked bitmaps, offsets and chunk table included. `ok` is false
+// when the slice gives up, and the bytes are then those it held before that.
 inline std::size_t slice_body_bytes(const dftu_series& s, std::int64_t off,
                                     std::int64_t len, bool& ok) {
     using dstd::bits::add_sat;
@@ -346,7 +307,8 @@ inline std::size_t slice_body_bytes(const dftu_series& s, std::int64_t off,
         return add_sat(total,
                        slice_body_bytes(*s.nested.front().series, 0, 0, ok));
     }
-    if (!slices_in_place(s)) {
+    const bool flat_nested = s.encoding == Encoding::Flat && is_nested(s.type);
+    if (!flat_nested && !slices_in_place(s)) {
         ok = false;
         return 0;
     }
@@ -357,8 +319,89 @@ inline std::size_t slice_body_bytes(const dftu_series& s, std::int64_t off,
     const bool null_map = s.validity.block() && !on_byte && len > 0;
     const std::size_t maps = (bool_map ? 1u : 0u) + (null_map ? 1u : 0u);
     // The slice also copies the list of child columns.
-    return add_sat(sizeof(dftu_series) + nested_list_bytes(s.nested),
-                   maps * static_cast<std::size_t>((len + 7) / 8));
+    std::size_t total =
+        add_sat(sizeof(dftu_series) + nested_list_bytes(s.nested),
+                maps * static_cast<std::size_t>((len + 7) / 8));
+    if (!flat_nested) return total;
+    const auto rows = child_rows_of(s, off, len);
+    ok = rows.has_value();
+    if (!ok) return total;
+    const bool has_offsets =
+        s.type != TypeId::Struct && s.type != TypeId::FixedSizeList;
+    if (has_offsets && (len == 0 || rows->lo != 0))
+        total = add_sat(total, offsets_bytes(s.type, len));
+    for (const dftu_nested& child : s.nested) {
+        if (rows->lo == 0 && rows->hi == child.series->length) continue;
+        total = add_sat(total, slice_body_bytes(*child.series, rows->lo,
+                                                rows->hi - rows->lo, ok));
+        if (!ok) return total;
+        total = add_sat(total, SHARE_BLOCK_BYTES);
+    }
+    return total;
+}
+
+// Whether the rows [off, off + len) of `s` are all in one FLAT column: `s`
+// itself or one of its chunks.
+inline bool is_in_flat_part(const dftu_series& s, std::int64_t off,
+                            std::int64_t len) {
+    if (!s.is_chunked()) return s.encoding == Encoding::Flat;
+    std::int64_t local = 0;
+    const dftu_series& part = s.chunk_at(off, local);
+    return part.encoding == Encoding::Flat && local + len <= part.length;
+}
+
+// The bytes try_slice_morsel copies for `len` rows of `m` from `off`: bitmaps,
+// the offsets of lists, and each other column that is not FLAT with an index a
+// row. A text dictionary or view stays shared. Only the rows asked for count,
+// as a few can hold most of the text.
+inline dstd::Result<std::size_t> slice_copy_bytes(const Morsel& m,
+                                                  std::int64_t len,
+                                                  std::int64_t off = 0) {
+    if (m.rows <= 0 || len <= 0) return std::size_t{0};
+    const auto rows = static_cast<std::size_t>(m.rows);
+    const auto n = static_cast<std::size_t>(len);
+    const std::size_t bitmap = (n + 7) / 8;
+    std::size_t need = 0;
+    for (const Series& c : m.columns) {
+        const TypeId t = c.type();
+        const Encoding e = c.encoding();
+        const bool text = t == TypeId::String || t == TypeId::LargeString ||
+                          t == TypeId::Binary || t == TypeId::LargeBinary;
+        if (c.handle()->validity.block() && !is_nested(t))
+            need = dstd::bits::add_sat(need, bitmap);
+        if (text && (e == Encoding::Dictionary || e == Encoding::View))
+            continue;
+        if (e == Encoding::Flat && !is_nested(t)) {
+            if (t == TypeId::Bool) need = dstd::bits::add_sat(need, bitmap);
+            continue;
+        }
+        Series part;
+        if (is_nested(t)) {
+            bool is_shared = true;
+            const std::size_t shared =
+                slice_body_bytes(*c.handle(), off, len, is_shared);
+            if (is_shared) {
+                need = dstd::bits::add_sat(need, shared);
+                if (is_in_flat_part(*c.handle(), off, len)) continue;
+                need = dstd::bits::add_sat(
+                    need, dstd::bits::add_sat(
+                              spill::nested_gather_bytes(c, off, len),
+                              dstd::bits::mul_sat(n, sizeof(std::int64_t))));
+                continue;
+            }
+        } else {
+            DFTRACER_UTILS_TRY(part, try_slice(*c.handle(), off, len));
+        }
+        if (part.valid() && part.encoding() == Encoding::Flat) continue;
+        need = dstd::bits::add_sat(
+            need, dstd::bits::add_sat(
+                      dstd::bits::add_sat(
+                          part.valid() ? spill::flat_bytes(part)
+                                       : spill::part_flat_bytes(c, n, rows),
+                          spill::child_index_bytes(c)),
+                      dstd::bits::mul_sat(n, sizeof(std::int64_t))));
+    }
+    return need;
 }
 
 // The bytes dftu_series_slice allocates. It slices the body, and each label
@@ -1655,7 +1698,7 @@ class InMemoryCursor : public Cursor {
 
     // Under the hard cap each column slices once. The room for what a slice
     // allocates is asked first, then the room for the columns that cannot
-    // slice in place, such as nested ones, which a take copies. A plan cannot
+    // slice in place, such as constant ones, which a take copies. A plan cannot
     // go on without them, so a budget that its steps have filled refuses none.
     dstd::Result<void> slice_capped(std::int64_t len,
                                     dstd::Vector<Series>& cols) const {

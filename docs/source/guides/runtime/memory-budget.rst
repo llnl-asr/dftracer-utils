@@ -86,8 +86,8 @@ file and read back through read-only mappings, so the resident set stays near
 the budget plus one part. The returned frame has the same values, nulls and
 types as a collect with no budget. A nested column (list, struct, map) goes to
 the file too, with all the columns below it. What stays in memory is the distinct
-values of a dictionary, a constant, and a nested column with a column in chunks or
-one of picked rows below it. ``NO_SPILL_BUDGET`` never spills.
+values of a dictionary, a constant, and a nested column that has a constant,
+repeated text, a column in chunks or one of picked rows below it. ``NO_SPILL_BUDGET`` never spills.
 
 The spill file is unlinked as soon as it is created, so nothing stays in the
 spill directory while the frame lives or after it is freed. The mappings keep
@@ -119,7 +119,7 @@ folder has a quota. A RAM-backed directory is never chosen, since
 the spilled data would stay in memory.
 
 With no usable directory the first spill fails. When all that is found is
-RAM-backed, a sort, a group-by and the result of a collect or of an operation on
+RAM-backed, a sort, a join, a group-by and the result of a collect or of an operation on
 a table stay in memory up to the hard limit instead. When the variable is set, only the
 directories in it are used, and the error names each one and its cause.
 
@@ -175,7 +175,7 @@ The rows, their order and their types are the same as with no budget.
 
 These operations write to disk past the budget:
 
-- ``join``, ``asof``, ``interval`` and ``compare_agg`` run in memory while their index, their row lists and their result fit the budget.
+- ``join`` with each ``how``, ``asof``, ``interval`` and ``compare_agg`` run in memory while their index, their row lists and their result fit the budget.
   Past it they run again as the plan does, which writes its rows to disk.
 - ``explode``, ``unnest``, ``unpivot`` and ``to_dummies`` make their result in pieces.
   The pieces past the budget go to a spill file like those of a ``collect``.
@@ -187,10 +187,10 @@ These operations write to disk past the budget:
 
 These stay in memory whatever the budget:
 
-- A nested column (list, struct, map) of a result, and the output of ``gap_fill``.
+- The output of ``gap_fill``, and a nested column that a collect keeps in memory too, as `Collect past the budget`_ says.
+- The list that a ``join`` with ``nest`` makes for one row.
 - The output of one input row of an ``explode`` or ``unnest``, such as one list that is longer than the budget, until it is whole.
   Then it can go to disk.
-- A ``join`` with ``lookup`` or ``nest``.
 - A ``group_by`` with ``col("v").arg_max()`` or ``col("v").arg_min()``, the position of a value in its group, or with a user-defined aggregate that must see the rows in turn.
   ``col("name").argmax(by)`` and ``col("name").argmin(by)`` follow the budget.
 - A ``group_by`` that aggregates the result of a volatile user-defined function, because a sample would call the function again for some rows.

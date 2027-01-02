@@ -76,7 +76,7 @@ int child_main(int argc, char** argv) {
 #endif
     if (job == "--child-killed") {
 #ifdef _WIN32
-        ::TerminateProcess(::GetCurrentProcess(), KILLED);
+        ::TerminateProcess(::GetCurrentProcess(), static_cast<UINT>(KILLED));
 #else
         ::kill(::getpid(), KILLED);
 #endif

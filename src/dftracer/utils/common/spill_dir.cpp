@@ -550,7 +550,7 @@ struct PrivateDirs {
 // What another thread of the parent was changing at the fork is made anew, as
 // is what it had locked while it read the free space. The live bytes stay, as
 // the child has the open files too.
-void renew_in_child() noexcept {
+[[maybe_unused]] void renew_in_child() noexcept {
     g_written_by_parent.store(g_written.load(std::memory_order_relaxed),
                               std::memory_order_relaxed);
     const auto renew = []<typename State>(State& held) {

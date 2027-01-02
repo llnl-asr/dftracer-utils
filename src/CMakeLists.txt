@@ -2014,8 +2014,7 @@ foreach(variant objects shared static)
   if(TARGET ${VARIANT_TARGET})
     if(variant STREQUAL "objects")
       target_set_warnings(dftracer_utils_artifact_objects)
-      target_compile_options(dftracer_utils_artifact_objects
-                             PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>)
+      target_disable_exceptions(dftracer_utils_artifact_objects)
       # Calls to header-inline code (dstd, dataframe) stay inside artifact and do
       # not bind through the PLT to another library's copy, which is built
       # with other flags.
@@ -3366,6 +3365,7 @@ if(DFTRACER_UTILS_BUILD_EXAMPLES)
 
 
     target_set_warnings(${example_name})
+    target_disable_exceptions(${example_name})
 
     # Apply coverage flags if enabled
     if(DFTRACER_UTILS_COVERAGE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

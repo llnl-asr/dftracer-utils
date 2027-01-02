@@ -81,7 +81,7 @@ TEST_CASE("C++ Indexer - Basic functionality") {
 
     SUBCASE("Move semantics") {
         auto indexer1 =
-            dftu_utils_test::create_indexer(fx.gz_file, fx.idx_file, 1.0);
+            dftu_utils_test::create_indexer(fx.gz_file, fx.idx_file, 1);
         REQUIRE(indexer1 != nullptr);
 
         // Move constructor
@@ -281,7 +281,7 @@ TEST_CASE("C++ API - Memory safety stress test" * doctest::test_suite("vg")) {
     for (int i = 0; i < 3; ++i) {  // Reduced from 100 to 3 for easier debugging
         char buffer[1024];
         std::size_t total_bytes = 0;
-        std::size_t bytes_read;
+        std::size_t bytes_read = 0;
         std::size_t offset = 0;
         std::size_t end =
             std::min<std::size_t>(4 * 1024 * 1024, reader->max_bytes());
@@ -872,7 +872,7 @@ TEST_CASE("C++ Reader - Raw reading functionality") {
         dstd::String result;
         std::size_t total_calls = 0;
 
-        std::size_t bytes_read;
+        std::size_t bytes_read = 0;
         std::size_t offset = 0;
         std::size_t end = 200;
         while (offset < end &&

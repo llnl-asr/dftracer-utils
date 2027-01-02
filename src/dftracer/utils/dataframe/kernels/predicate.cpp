@@ -275,7 +275,7 @@ dftu_series* validity_mask(const dftu_series* v,
     if (v->rowwise_nulls()) {
         std::uint8_t* dst = writable(out->data);
         for (std::int64_t i = 0; i < v->length; ++i)
-            if (dftu_series_is_null(v, i) != valid)
+            if ((dftu_series_is_null(v, i) != 0) != valid)
                 dst[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
         return out;
     }

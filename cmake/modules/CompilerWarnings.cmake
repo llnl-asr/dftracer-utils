@@ -41,7 +41,22 @@ function(target_set_warnings TARGET_NAME)
               /w14906 # string literal cast to 'LPWSTR'
               /w14928 # illegal copy-initialization; more than one user-defined
                       # conversion has been implicitly applied
+              $<$<COMPILE_LANGUAGE:CXX>:/wd4033> # A coroutine that never ends
+                                                 # has no co_return
+              /wd4251 # A private member of an exported class is not exported
+              /wd4268 # A constant is filled with zeros, as asked
+              /wd4324 # alignas pads the struct, as asked
+              /wd4459 # A local hides a global, which -Wshadow checks
+              /wd4506 # A [[noreturn]] function of a template
+              /wd4702 # Code after an if constexpr that always returns
+              /wd4714 # Boost marks a function __forceinline that is too large
+              /wd4756 # A constant made to overflow to infinity
     )
+    # clang-cl takes the headers of the system as such on its own.
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      target_compile_options(${TARGET_NAME} PRIVATE /external:env:INCLUDE
+                                                    /external:W0)
+    endif()
 
     if(DFTRACER_UTILS_WARNINGS_AS_ERRORS)
       target_compile_options(${TARGET_NAME} PRIVATE /WX)

@@ -35,7 +35,7 @@ void write_hex(dstd::StringView label, std::uint64_t value) {
         text[at++] = DIGITS[(value >> shift) & 0xf];
     }
     text[at++] = '\n';
-    ssize_t written = ::write(STDERR_FILENO, text, at);
+    ssize_t written = ::write(STDERR_FILENO, text, static_cast<unsigned>(at));
     (void)written;
 }
 

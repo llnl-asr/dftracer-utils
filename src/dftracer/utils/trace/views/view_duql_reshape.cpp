@@ -95,8 +95,9 @@ Status Applier::stage(const duql::PipelinePlugin& p) {
         else
             ++takes_scalars;
     }
-    if (p.scalars.size() > takes_scalars || p.arg2.has_value() > takes_series ||
-        p.str.has_value() > takes_str)
+    if (p.scalars.size() > takes_scalars ||
+        (p.arg2.has_value() && takes_series == 0) ||
+        (p.str.has_value() && takes_str == 0))
         return plugin_refusal(dstd::String(p.op), op,
                               "the arguments do not fit");
     const dftu_scalar a =

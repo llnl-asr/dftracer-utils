@@ -231,7 +231,7 @@ class DataFileWriter {
         io_fault::WriteKind kind = io_fault::WriteKind::Extent);
 
     /// The descriptor this writer appends to, -1 once closed.
-    int fd() const noexcept { return fd_.native_handle(); }
+    dstd::NativeHandle fd() const noexcept { return fd_.native_handle(); }
     /// The file this writer appends to, closed once the writer closes.
     const dstd::File& file() const noexcept { return fd_; }
     void add(RecordItem item);

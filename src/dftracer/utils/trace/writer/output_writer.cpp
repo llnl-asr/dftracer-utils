@@ -20,6 +20,7 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/process.h>
+#include <dftracer/utils/dstd/process_internal.h>
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
 #include <dftracer/utils/fileio/gzip_line_writer.h>
 #include <dftracer/utils/json/json_escape.h>
@@ -486,7 +487,7 @@ bool is_leftover_id(dstd::StringView name, dstd::StringView prefix) {
     std::uint64_t number = 0;
     for (const char c : pid)
         number = number * 10 + static_cast<std::uint64_t>(c - '0');
-    return number != static_cast<std::uint64_t>(::getpid()) &&
+    return number != dstd::internal::process_id() &&
            !dstd::process_is_alive(number);
 }
 
@@ -2092,7 +2093,7 @@ dstd::Result<OutputWriter> OutputWriter::open(OutputOptions options) {
         return common::make_error<"{} already exists">(
             ErrorCode::InvalidArgument, s.target.str());
     if (auto swept = s.sweep_leftovers(); !swept) return swept.error();
-    s.id = dstd::fmt<"{}-{}">(static_cast<std::uint64_t>(::getpid()),
+    s.id = dstd::fmt<"{}-{}">(dstd::internal::process_id(),
                               g_staging_counter.fetch_add(1));
     s.staging =
         s.parent / dstd::fmt<".{}.tmp-{}">(s.leaf, dstd::StringView(s.id));

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <converted.h>
 #include <dataframe/builders_types.h>
 #include <dataframe/columns_match.h>
 #include <dataframe/heap_room.h>
@@ -452,7 +453,7 @@ TEST_CASE("agg_deserialize refuses a corrupt zero-only sketch") {
     const auto at =
         blob.find(reinterpret_cast<const char*>(bytes.data()), 0, bytes.size());
     REQUIRE(at != dstd::String::npos);
-    std::fill_n(blob.data() + at, bytes.size(), 0);
+    std::fill_n(blob.data() + at, bytes.size(), '\0');
     CHECK_FALSE(agg_deserialize(blob));
 }
 
@@ -5522,7 +5523,7 @@ TEST_CASE("the price of a fold covers a state that grows or changes its form") {
     constexpr std::int64_t GROUPS = dftu_utils_test::grown_room(1 << 16);
     dstd::Vector<std::int64_t> ints(static_cast<std::size_t>(GROUPS));
     std::iota(ints.begin(), ints.end(), std::int64_t{0});
-    dstd::Vector<double> floats(ints.begin(), ints.end());
+    const auto floats = dftu_utils_test::converted<double>(ints);
     dstd::Vector<dstd::String> texts, controls;
     for (std::int64_t r = 0; r < GROUPS; ++r) {
         texts.push_back(dstd::fmt<"a text that is long enough {}">(r));
@@ -6301,7 +6302,7 @@ TEST_CASE("the price of a merge covers parts of any forms") {
         texts.push_back(dstd::fmt<"a text that is long enough {}">(r));
         controls.push_back(dstd::String(400, '\x01') + dstd::to_string(r));
     }
-    const dstd::Vector<double> floats(ints.begin(), ints.end());
+    const auto floats = dftu_utils_test::converted<double>(ints);
     const Series key = Series::flat_i64(ints.data(), GROUPS);
     const Series below = Series::flat_i64(low.data(), GROUPS);
     const Series above = Series::flat_i64(high.data(), GROUPS);

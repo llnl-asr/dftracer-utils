@@ -5,6 +5,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 
+#include <converted.h>
 #include <dataframe/frame_values.h>
 #include <dataframe/native_sample.h>
 #include <dataframe/selection_over.h>
@@ -349,7 +350,7 @@ TEST_SUITE("kernels keep layouts") {
         for (const Case& c : cases()) {
             CAPTURE(c.name);
             const Idx idx = gather_idx();
-            dstd::Vector<std::int32_t> idx32(idx.begin(), idx.end());
+            const auto idx32 = dftu_utils_test::converted<std::int32_t>(idx);
             Series t = take32(c.col, idx32);
             check_layout(c, t);
             CHECK(rows_of(t) == pick(c.rows, idx));

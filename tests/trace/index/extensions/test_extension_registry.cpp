@@ -740,12 +740,14 @@ TEST_CASE("an arg that a top-level key spells stores nothing for the chunk") {
         FoldEvent e = make_event(intern, "read", 1, dstd::nullopt);
         trace::mark_arg_key(e.loose, c.leaf);
         CHECK(is_loose(e.loose, trace::LooseAxis::ArgKey));
-        e.schema_leaves.push_back({intern.get_or_insert(c.leaf), 0});
+        e.schema_leaves.push_back(
+            {intern.get_or_insert(c.leaf), std::uint8_t{0}});
         if (c.has_hashes) {
             e.fhash_id = intern.get_or_insert("f0");
             e.hhash_id = intern.get_or_insert("h0");
             for (const char* leaf : {"args.fhash", "args.hhash"})
-                e.schema_leaves.push_back({intern.get_or_insert(leaf), 0});
+                e.schema_leaves.push_back(
+                    {intern.get_or_insert(leaf), std::uint8_t{0}});
         }
         const auto chunks = one_event_chunks(std::move(e));
         const auto data = build_columns_in(env, log, chunks, intern);

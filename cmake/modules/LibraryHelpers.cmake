@@ -15,6 +15,7 @@ function(_export_all_names TARGET)
       dftracer_utils_list_exports
       ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../tools/list_exports.cpp)
     target_compile_features(dftracer_utils_list_exports PRIVATE cxx_std_20)
+    target_disable_exceptions(dftracer_utils_list_exports)
   endif()
   set(_base ${CMAKE_CURRENT_BINARY_DIR}/${TARGET}-$<CONFIG>)
   set(_objects $<TARGET_PROPERTY:${TARGET},DFTRACER_UTILS_EXPORTED_OBJECTS>)

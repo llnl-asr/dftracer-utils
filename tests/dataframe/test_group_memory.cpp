@@ -5,6 +5,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <capture_log.h>
+#include <converted.h>
 #include <dataframe/builders_types.h>
 #include <dataframe/frame_values.h>
 #include <dataframe/group_by_runs.h>
@@ -1512,7 +1513,7 @@ TEST_CASE("a key of another type in the last blob changes all groups") {
     constexpr std::int64_t GROUPS = 50'000;
     dstd::Vector<std::int64_t> whole(static_cast<std::size_t>(GROUPS));
     std::iota(whole.begin(), whole.end(), std::int64_t{0});
-    dstd::Vector<double> all(whole.begin(), whole.end());
+    auto all = dftu_utils_test::converted<double>(whole);
     all.push_back(0.5);
     const Series whole_keys = Series::flat_i64(whole.data(), GROUPS);
     const Series floats = Series::flat_f64(all.data(), GROUPS + 1);

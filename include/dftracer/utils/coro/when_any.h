@@ -463,7 +463,7 @@ struct WhenAnyTupleState : detail::WhenAnyCompletionState {
     void hook_timers(std::index_sequence<Is...>) noexcept {
         (
             [&] {
-                auto& aw = std::get<Is>(*awaitables);
+                [[maybe_unused]] auto& aw = std::get<Is>(*awaitables);
                 if constexpr (requires { aw.on_fire(&timer_fired<Is>, this); })
                     aw.on_fire(&timer_fired<Is>, this);
             }(),

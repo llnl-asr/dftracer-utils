@@ -538,7 +538,7 @@ TEST_CASE("DDSketch::deserialize rejects truncated and hostile bytes") {
     CHECK(poke(8, &nan, sizeof nan).empty());
     CHECK(poke(16, &nan, sizeof nan).empty());
     auto empty_with_bins = bytes;
-    std::fill_n(empty_with_bins.data() + 24, 8, 0);
+    std::fill_n(empty_with_bins.data() + 24, 8, std::uint8_t{0});
     CHECK_FALSE(DDSketch::try_deserialize(empty_with_bins.data(),
                                           empty_with_bins.size()));
     const auto empty = DDSketch{}.serialize();
@@ -558,7 +558,7 @@ TEST_CASE("DDSketch::deserialize rejects truncated and hostile bytes") {
     CHECK(poke(24, &count, sizeof count).empty());
     CHECK(poke(32, &count, sizeof count).empty());
     auto neg = sketch_of({-1}).serialize();
-    std::fill(neg.end() - 4, neg.end(), 0);
+    std::fill(neg.end() - 4, neg.end(), std::uint8_t{0});
     CHECK(DDSketch::deserialize(neg.data(), neg.size()).empty());
 
     // The offset sits after gamma, min, max, count and zero_count.

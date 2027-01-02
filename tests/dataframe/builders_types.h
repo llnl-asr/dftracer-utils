@@ -8,6 +8,7 @@
 // (the same one the Arrow import produces), so a test builds its input without
 // going through Arrow. Header-only so a doctest TU can use REQUIRE inside them.
 
+#include <converted.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
@@ -198,8 +199,7 @@ inline FewUsed make_few_used(CellSpan values) {
 /// A dictionary, as the Arrow import makes it of codes of each width but Int64.
 inline Series make_few_used_entries(CellSpan values) {
     FewUsed made = make_few_used(values);
-    const dstd::Vector<std::int32_t> codes(made.codes.begin(),
-                                           made.codes.end());
+    const auto codes = dftu_utils_test::converted<std::int32_t>(made.codes);
     return dictionary_from_codes(codes, std::move(made.entries),
                                  made.valid.data());
 }

@@ -136,7 +136,7 @@ double build_seconds(dstd::Vector<dstd::Path> files, dstd::PathView index_dir) {
 struct Stored {
     dstd::Map<Key, schemas::dft::agg::AggPartial> merged;
     std::size_t count = 0;
-    dstd::Set<std::uint32_t> chunks;
+    dstd::Set<std::uint64_t> chunks;
 };
 
 dstd::Result<Stored> try_read_partials(const trace::index::Snapshot& snapshot,
@@ -145,7 +145,7 @@ dstd::Result<Stored> try_read_partials(const trace::index::Snapshot& snapshot,
     Stored out;
     auto walked = trace::index::for_each_agg_partial(
         snapshot, file,
-        [&](std::uint32_t chunk, std::uint32_t cat, std::uint32_t name,
+        [&](std::uint64_t chunk, std::uint32_t cat, std::uint32_t name,
             std::uint32_t, std::uint32_t, schemas::dft::agg::PartialKind,
             dstd::Span<const std::uint8_t> bytes) {
             ++out.count;
@@ -744,14 +744,14 @@ TEST_SUITE("AggPartialsStore") {
         const FileTexts hash_of(snapshot, file);
         dstd::Map<dstd::String, std::uint64_t> got;
         dstd::Map<dstd::String, std::uint64_t> got_dur;
-        dstd::Set<std::uint32_t> chunks;
+        dstd::Set<std::uint64_t> chunks;
         dftu_utils_test::ok(trace::index::for_each_agg_file_partial(
             snapshot, file,
             [&](std::uint64_t chunk, std::uint32_t file_id,
                 schemas::dft::agg::PartialKind kind,
                 dstd::Span<const std::uint8_t> bytes) {
                 CHECK(kind == schemas::dft::agg::PartialKind::Event);
-                chunks.insert(static_cast<std::uint32_t>(chunk));
+                chunks.insert(chunk);
                 const dstd::String name =
                     file_id == trace::index::store::layout::agg_kind::NO_FILE
                         ? dstd::String()
@@ -805,10 +805,10 @@ TEST_SUITE("AggPartialsStore") {
         const auto snapshot = open_index(
             trace::internal::determine_index_path(gz, index_dir.str()));
         dstd::Map<Bin, std::uint64_t> got;
-        dstd::Set<std::uint32_t> chunks;
+        dstd::Set<std::uint64_t> chunks;
         dftu_utils_test::ok(trace::index::for_each_agg_partial(
             snapshot, file_of(snapshot, gz),
-            [&](std::uint32_t chunk, std::uint32_t, std::uint32_t,
+            [&](std::uint64_t chunk, std::uint32_t, std::uint32_t,
                 std::uint32_t, std::uint32_t, schemas::dft::agg::PartialKind,
                 dstd::Span<const std::uint8_t> bytes) {
                 chunks.insert(chunk);

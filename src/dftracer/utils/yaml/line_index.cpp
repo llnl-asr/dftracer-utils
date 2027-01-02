@@ -1857,7 +1857,7 @@ bool Builder::process_any_line(std::uint32_t start, std::uint32_t nl_pos) {
             has_tab_ && std::memchr(t_ + start, '\t', end - start) != nullptr;
     }
     LineParts pt;
-    PlainLine pl;
+    PlainLine pl{};
     const bool plain = !has_tab && batch_ != nullptr && start >= batch_->base &&
                        classify_plain(*batch_, text_, start, end, pl);
     if (plain) {

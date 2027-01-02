@@ -473,7 +473,7 @@ std::size_t partial_count(const Fixture& fx) {
         REQUIRE(file);
         dftu_utils_test::ok(trace::index::for_each_agg_partial(
             snapshot, *file,
-            [&](std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
+            [&](std::uint64_t, std::uint32_t, std::uint32_t, std::uint32_t,
                 std::uint32_t, trace::index::schemas::dft::agg::PartialKind,
                 dstd::Span<const std::uint8_t>) {
                 ++n;

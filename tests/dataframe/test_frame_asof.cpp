@@ -716,9 +716,11 @@ TEST_CASE("asof matches a nested-loop reference") {
                             dstd::to_strings(left.names);
                         names.emplace_back("rid");
 
-                        const DataFrame out =
-                            dftu_utils_test::ok(dataframe::asof(
-                                left, right, "t", by_names(by_mode), dir, tol));
+                        dstd::Optional<double> tolerance;
+                        if (tol) tolerance = static_cast<double>(*tol);
+                        const DataFrame out = dftu_utils_test::ok(
+                            dataframe::asof(left, right, "t", by_names(by_mode),
+                                            dir, tolerance));
                         CHECK(dstd::to_strings(out.names) == names);
                         CHECK(i64_col_checked(out, "lid") == lids);
                         CHECK(i64_col_checked(out, "rid") == rids);

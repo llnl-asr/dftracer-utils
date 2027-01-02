@@ -74,7 +74,8 @@ void say(dstd::StringView line) {
     std::lock_guard<std::mutex> lock(g_say_mutex);
     std::size_t done = 0;
     while (done < out.size()) {
-        const ssize_t wrote = ::write(1, out.data() + done, out.size() - done);
+        const ssize_t wrote = ::write(1, out.data() + done,
+                                      static_cast<unsigned>(out.size() - done));
         if (wrote <= 0) std::_Exit(3);
         done += static_cast<std::size_t>(wrote);
     }

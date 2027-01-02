@@ -4,6 +4,7 @@
 // survives, and the next good batch counts.
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <converted.h>
 #include <dataframe/builders_types.h>
 #include <dataframe/nested_cells.h>
 #include <dftracer/utils/common/constants.h>
@@ -864,7 +865,7 @@ TEST_CASE("a batch that does not fit the hard cap keeps the store clean") {
     }
     SUBCASE("a delta that joins a copy") {
         values = ints(dstd::Vector<std::int64_t>(ROWS, 1));
-        float_keys = floats(dstd::Vector<double>(keys.begin(), keys.end()));
+        float_keys = floats(dftu_utils_test::converted<double>(keys));
         // Enough for the delta and its merge, not for the bytes between.
         SUBCASE("with little room") {}
         SUBCASE("with room for a part") { room = std::size_t{96} << 20; }

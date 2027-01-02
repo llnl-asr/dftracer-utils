@@ -79,7 +79,8 @@ Series i64s(dstd::Vector<I> v) {
                         static_cast<std::int64_t>(d.size()), bits.data());
 }
 
-// A null time is a null in half the rows and a NaN in the others.
+// The halves of `v`. A null time is a null in half the rows and a NaN in the
+// others.
 Series f64s(dstd::Vector<I> v) {
     dstd::Vector<double> d(v.size());
     dstd::Vector<bool> valid(v.size());
@@ -1837,7 +1838,7 @@ TEST_CASE("asof settles one type for a key whose morsels have two") {
         return frame({"ts", "v"}, std::move(ts), i64s(std::move(id)));
     };
     const DataFrame ints_then_floats[] = {
-        part(i64s({I{10}, I{2}}), {I{0}, I{1}}), part(f64s({1.5}), {I{2}})};
+        part(i64s({I{10}, I{2}}), {I{0}, I{1}}), part(f64s({I{3}}), {I{2}})};
     const DataFrame ints_then_json[] = {
         part(i64s({I{10}, I{2}}), {I{0}, I{1}}),
         part(json({dstd::String("1.5"), dstd::String("9")}), {I{2}, I{3}})};
@@ -1846,7 +1847,8 @@ TEST_CASE("asof settles one type for a key whose morsels have two") {
     const DataFrame sides[] = {
         frame({"ts", "id"}, i64s({I{9}, I{1}, I{2}, I{10}}),
               i64s({I{0}, I{1}, I{2}, I{3}})),
-        frame({"ts", "id"}, f64s({9.5, 1.0, 1.5}), i64s({I{0}, I{1}, I{2}}))};
+        frame({"ts", "id"}, f64s({I{19}, I{2}, I{3}}),
+              i64s({I{0}, I{1}, I{2}}))};
     for (const auto& parts : mixed)
         for (const DataFrame& side : sides)
             for (const bool is_limited : {false, true})

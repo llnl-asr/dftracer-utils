@@ -230,7 +230,7 @@ TEST_SUITE("ExecutorWakeups") {
                                      {.access = dstd::Access::Write,
                                       .creation = dstd::Creation::AlwaysNew});
         REQUIRE(file);
-        const int fd = file->native_handle();
+        const dstd::NativeHandle fd = file->native_handle();
         static const char BYTE = 'x';
 
         Runtime rt(ExecutorConfig{.thread_count = WORKERS,

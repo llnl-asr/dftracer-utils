@@ -40,6 +40,7 @@ set_target_properties(
 target_include_directories(duration_histogram_plugin
                            PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_enable_coroutine(duration_histogram_plugin)
+target_disable_exceptions(duration_histogram_plugin)
 # plugins::Batch/Event (plugin.h) resolve columns through the dataframe C ABI.
 if(TARGET dftracer_utils_dataframe::shared)
   target_link_libraries(duration_histogram_plugin
@@ -63,6 +64,7 @@ set_target_properties(
 target_include_directories(duration_report_plugin
                            PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_enable_coroutine(duration_report_plugin)
+target_disable_exceptions(duration_report_plugin)
 if(TARGET dftracer_utils_dataframe::shared)
   target_link_libraries(duration_report_plugin
                         PRIVATE dftracer_utils_dataframe::shared)
@@ -85,6 +87,7 @@ set_target_properties(
 target_include_directories(duration_udfs_plugin
                            PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_enable_coroutine(duration_udfs_plugin)
+target_disable_exceptions(duration_udfs_plugin)
 if(TARGET dftracer_utils_dataframe::shared)
   target_link_libraries(duration_udfs_plugin
                         PRIVATE dftracer_utils_dataframe::shared)
@@ -108,6 +111,7 @@ set_target_properties(
 target_include_directories(stats_udafs_plugin
                            PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_enable_coroutine(stats_udafs_plugin)
+target_disable_exceptions(stats_udafs_plugin)
 if(TARGET dftracer_utils_dataframe::shared)
   target_link_libraries(stats_udafs_plugin
                         PRIVATE dftracer_utils_dataframe::shared)
@@ -129,6 +133,7 @@ set_target_properties(
 target_include_directories(query_filter_plugin
                            PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_enable_coroutine(query_filter_plugin)
+target_disable_exceptions(query_filter_plugin)
 # plugins::Batch/Event (plugin.h) resolve columns through the dataframe C ABI.
 if(TARGET dftracer_utils_dataframe::shared)
   target_link_libraries(query_filter_plugin
@@ -152,6 +157,7 @@ set_target_properties(
              CXX_EXTENSIONS OFF)
 target_include_directories(csv_sink_plugin PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_enable_coroutine(csv_sink_plugin)
+target_disable_exceptions(csv_sink_plugin)
 if(TARGET dftracer_utils_dataframe::shared)
   target_link_libraries(csv_sink_plugin PRIVATE dftracer_utils_dataframe::shared)
 elseif(TARGET dftracer_utils_dataframe::static)
@@ -173,6 +179,7 @@ set_target_properties(
              CXX_EXTENSIONS OFF)
 target_include_directories(csv_reader_plugin PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_enable_coroutine(csv_reader_plugin)
+target_disable_exceptions(csv_reader_plugin)
 if(TARGET dftracer_utils_dataframe::shared)
   target_link_libraries(csv_reader_plugin
                         PRIVATE dftracer_utils_dataframe::shared)
@@ -195,6 +202,7 @@ set_target_properties(
              CXX_EXTENSIONS OFF)
 target_include_directories(sessionize_plugin PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_enable_coroutine(sessionize_plugin)
+target_disable_exceptions(sessionize_plugin)
 if(TARGET dftracer_utils_dataframe::shared)
   target_link_libraries(sessionize_plugin
                         PRIVATE dftracer_utils_dataframe::shared)
@@ -218,6 +226,7 @@ set_target_properties(
 target_include_directories(two_phase_normalize_plugin
                            PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_enable_coroutine(two_phase_normalize_plugin)
+target_disable_exceptions(two_phase_normalize_plugin)
 # plugins::Batch/Event (plugin.h) resolve columns through the dataframe C ABI.
 if(TARGET dftracer_utils_dataframe::shared)
   target_link_libraries(two_phase_normalize_plugin
@@ -242,6 +251,7 @@ set_target_properties(
 target_include_directories(range_provider_plugin
                            PRIVATE ${CMAKE_SOURCE_DIR}/include)
 target_enable_coroutine(range_provider_plugin)
+target_disable_exceptions(range_provider_plugin)
 if(TARGET dftracer_utils_dataframe::shared)
   target_link_libraries(range_provider_plugin
                         PRIVATE dftracer_utils_dataframe::shared)

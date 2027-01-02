@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <converted.h>
 #include <dataframe/frame_values.h>
 #include <dataframe/heap_room.h>
 #include <dataframe/peak_sampler.h>
@@ -54,7 +55,7 @@ Peak group_by_peak(bool is_float, std::int64_t aggs, bool narrow_key) {
     std::mt19937_64 rng(1);
     dstd::Vector<std::int64_t> key(ROWS);
     for (auto& v : key) v = static_cast<std::int64_t>(rng() % GROUPS);
-    dstd::Vector<std::int32_t> key32(key.begin(), key.end());
+    const auto key32 = dftu_utils_test::converted<std::int32_t>(key);
     DataFrame df;
     df.names.emplace_back("g");
     df.columns.push_back(narrow_key

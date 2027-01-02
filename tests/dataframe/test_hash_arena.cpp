@@ -197,7 +197,7 @@ TEST_SUITE("hash arena") {
         lazy_internal::HashArena a;
         std::uint64_t at = 0;
         for (int round = 0; round < 20; ++round) {
-            const std::size_t keys = 1u << (round % 12);
+            const std::size_t keys = std::size_t{1} << (round % 12);
             dstd::Vector<dstd::String> batch;
             std::size_t key_bytes = 0;
             for (std::size_t k = 0; k < keys; ++k) {

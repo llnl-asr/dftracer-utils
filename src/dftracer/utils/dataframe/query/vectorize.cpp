@@ -1389,7 +1389,10 @@ dstd::Optional<ListParts> list_parts(const dataframe::Series& s) {
 dataframe::Series make_list(dstd::Span<const std::int64_t> offsets,
                             dataframe::Series values,
                             dstd::Span<const std::uint8_t> valid) {
-    dstd::Vector<std::int32_t> off(offsets.begin(), offsets.end());
+    dstd::Vector<std::int32_t> off(offsets.size());
+    std::transform(
+        offsets.begin(), offsets.end(), off.begin(),
+        [](std::int64_t at) { return static_cast<std::int32_t>(at); });
     dataframe::Series out = dataframe::Series::list(off, std::move(values));
     if (std::all_of(valid.begin(), valid.end(), [](bool v) { return v; }))
         return out;

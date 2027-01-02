@@ -715,11 +715,12 @@ coro::CoroTask<dstd::Result<void>> Task::scan_file(
         if (!texts) co_return texts.error();
         auto walked = trace::index::for_each_agg_file_partial(
             *src_.snapshot, *file,
-            [&](std::uint32_t chunk, std::uint32_t file_id, AggKind kind,
+            [&](std::uint64_t chunk, std::uint32_t file_id, AggKind kind,
                 dstd::Span<const std::uint8_t> bytes) {
                 ++seen;
                 ++stats.partials_read;
-                take_partial(chunk, file_group(file_id, kind), bytes);
+                take_partial(static_cast<std::uint32_t>(chunk),
+                             file_group(file_id, kind), bytes);
                 return !failure_;
             });
         if (!walked) co_return walked.error();
@@ -736,7 +737,7 @@ coro::CoroTask<dstd::Result<void>> Task::scan_file(
         };
         auto walked = trace::index::for_each_agg_partial(
             *src_.snapshot, *file,
-            [&](std::uint32_t chunk, std::uint32_t cat_root,
+            [&](std::uint64_t chunk, std::uint32_t cat_root,
                 std::uint32_t name_root, std::uint32_t host_root,
                 std::uint32_t extra_root, AggKind kind,
                 dstd::Span<const std::uint8_t> bytes) {
@@ -763,7 +764,8 @@ coro::CoroTask<dstd::Result<void>> Task::scan_file(
                                    : r_.rules.strings.get_or_insert(text);
                     });
                 if (failure_) return false;
-                take_partial(chunk, {cat, name, host, extra, kind}, bytes);
+                take_partial(static_cast<std::uint32_t>(chunk),
+                             {cat, name, host, extra, kind}, bytes);
                 return !failure_;
             });
         if (!walked) co_return walked.error();

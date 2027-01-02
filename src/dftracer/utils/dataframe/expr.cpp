@@ -913,7 +913,7 @@ bool decode_translate_table(dftracer::utils::dstd::StringView text,
         if (n == 0) return false;
         pos += n;
         koff.push_back(static_cast<std::int32_t>(pos));
-        std::uint32_t count;
+        std::uint32_t count = 0;
         const std::size_t ln =
             vpos < text2.size() ? step(text2, vpos, count) : 0;
         if (ln == 0) return false;

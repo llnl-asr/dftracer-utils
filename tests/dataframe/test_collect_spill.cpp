@@ -4,6 +4,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 
+#include <converted.h>
 #include <dataframe/builders_types.h>
 #include <dataframe/frame_values.h>
 #include <dataframe/heap_room.h>
@@ -294,9 +295,8 @@ TEST_CASE("a few rows over many shared values sort with no spill file") {
     const Series values = Series::strings(entries);
     dstd::Vector<std::int64_t> at(ROWS);
     for (std::int64_t i = 0; i < ROWS; ++i) at[i] = i % 2;
-    const Series dictionary =
-        dictionary_from_codes(dstd::Vector<std::int32_t>(at.begin(), at.end()),
-                              values.share(), nullptr);
+    const Series dictionary = dictionary_from_codes(
+        dftu_utils_test::converted<std::int32_t>(at), values.share(), nullptr);
     Series text;
     SUBCASE("dictionary") { text = dictionary.share(); }
     SUBCASE("chunks over one dictionary") {

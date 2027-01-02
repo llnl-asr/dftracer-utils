@@ -3731,7 +3731,8 @@ void PartForms::put_blank(dstd::Vector<DataType>& types, std::size_t at,
 }
 
 void PartForms::put_bits(std::size_t slot, TypeId type, std::uint8_t sign) {
-    if (bits_.size() <= slot) bits_.resize(slot + 1, {TypeId::Unknown, 0});
+    if (bits_.size() <= slot)
+        bits_.resize(slot + 1, {TypeId::Unknown, std::uint8_t{0}});
     auto& [held, flags] = bits_[slot];
     flags |= sign;
     held = bw_type_meet(held, type, flags);

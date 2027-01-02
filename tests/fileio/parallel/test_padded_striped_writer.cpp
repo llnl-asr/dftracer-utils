@@ -61,7 +61,8 @@ int run_padded(dstd::PathView path, std::size_t workers,
 
 // Compress `data` into a standalone gzip member with zlib.
 dstd::Vector<std::uint8_t> gzip_member(dstd::StringView data) {
-    uLongf bound = compressBound(data.size()) + 64;
+    const std::size_t bound =
+        std::size_t{compressBound(static_cast<uLong>(data.size()))} + 64;
     dstd::Vector<std::uint8_t> out(bound);
     z_stream s{};
     REQUIRE(deflateInit2(&s, Z_BEST_SPEED, Z_DEFLATED, 15 | 16, 8,

@@ -64,7 +64,8 @@ class Helper {
         std::size_t done = 0;
         while (done < out.size()) {
             const ssize_t wrote =
-                ::write(to_.fd, out.data() + done, out.size() - done);
+                ::write(to_.fd, out.data() + done,
+                        static_cast<unsigned>(out.size() - done));
             if (wrote <= 0) return;
             done += static_cast<std::size_t>(wrote);
         }

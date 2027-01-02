@@ -205,7 +205,7 @@ void map_case(CaseMap map, dstd::StringView s, Put&& put) {
             ++i;
             continue;
         }
-        Mapped out;
+        Mapped out{};
         switch (map) {
             case CaseMap::Lower:
                 out = to_lower(s, i, step);

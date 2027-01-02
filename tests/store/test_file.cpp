@@ -1022,7 +1022,7 @@ TEST_SUITE("index store file") {
                 corrupted.begin() + static_cast<std::ptrdiff_t>(record_offset),
                 corrupted.begin() +
                     static_cast<std::ptrdiff_t>(record_offset + EXTENT_SIZE),
-                0);
+                std::uint8_t{0});
             if (bad_header) corrupt_header(corrupted);
 
             const dstd::Path copy_path = temp.file("missing_middle_copy.dfs");
@@ -1213,7 +1213,7 @@ TEST_SUITE("index store file") {
             corrupted.begin() + static_cast<std::ptrdiff_t>(extent->offset),
             corrupted.begin() +
                 static_cast<std::ptrdiff_t>(extent->offset + extent->length),
-            0);
+            std::uint8_t{0});
 
         const dstd::Path copy_path = temp.file("zero_extent_copy.dfs");
         write_file(copy_path, corrupted);

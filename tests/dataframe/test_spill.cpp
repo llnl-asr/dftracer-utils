@@ -61,6 +61,7 @@ dstd::Optional<Morsel> run(dftracer::utils::coro::CoroTask<MorselResult> t) {
         dftracer::utils::default_runtime().submit(std::move(t)).get());
 }
 
+#ifndef _WIN32
 // Reads `plan` two rows at a time. The count of its rows, or -1 when a value of
 // the first column is not the number of its row.
 coro::CoroTask<std::int64_t> count_ordered_rows(LazyFrame plan) {
@@ -77,6 +78,11 @@ coro::CoroTask<std::int64_t> count_ordered_rows(LazyFrame plan) {
     co_return rows;
 }
 
+std::int64_t wait_count(coro::CoroTask<std::int64_t> count) {
+    return dftu_utils_test::ok(
+        default_runtime().submit(std::move(count)).get());
+}
+
 // count_ordered_rows of `plan` while `others` more reads of it have each given
 // one part.
 coro::CoroTask<std::int64_t> count_beside_others(LazyFrame plan, int others) {
@@ -88,11 +94,6 @@ coro::CoroTask<std::int64_t> count_beside_others(LazyFrame plan, int others) {
         REQUIRE(*part);
     }
     co_return co_await count_ordered_rows(plan);
-}
-
-std::int64_t wait_count(coro::CoroTask<std::int64_t> count) {
-    return dftu_utils_test::ok(
-        default_runtime().submit(std::move(count)).get());
 }
 
 // The rows of one run of sort_of_runs.
@@ -119,8 +120,6 @@ LazyFrame sort_of_runs(std::int64_t runs) {
     return df.lazy().sort_by("ts").memory_budget(RUN_ROWS * ROW_COST);
 }
 
-using RunPtr = dstd::SharedPtr<const common::SpillFile>;
-
 // The bytes that a sort of `runs` runs writes. It must give its rows in order.
 std::uint64_t bytes_to_sort(std::int64_t runs) {
     const std::uint64_t before = common::spill_bytes().written;
@@ -128,6 +127,9 @@ std::uint64_t bytes_to_sort(std::int64_t runs) {
           runs * RUN_ROWS);
     return common::spill_bytes().written - before;
 }
+#endif
+
+using RunPtr = dstd::SharedPtr<const common::SpillFile>;
 
 spill::Writer new_writer() {
     return dftu_utils_test::ok(spill::Writer::create());

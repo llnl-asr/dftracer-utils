@@ -1250,7 +1250,7 @@ TEST_SUITE("join spill") {
             Series out = row_numbers(rows, 0);
             dstd::Vector<std::uint8_t> valid(static_cast<std::size_t>(rows / 8),
                                              0);
-            std::fill_n(valid.begin(), MATCHED / 8, 0xFF);
+            std::fill_n(valid.begin(), MATCHED / 8, std::uint8_t{0xFF});
             test_types::set_validity(out.handle(), valid.data(), rows);
             return out;
         };

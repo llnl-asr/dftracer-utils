@@ -858,7 +858,9 @@ dstd::Result<AggInputSpec> make_agg_input_spec(const ViewPlan& plan) {
     // fold applies time_scale, floors (ts*scale - origin)/interval toward -inf,
     // rescales by the interval width, and shifts back by origin.
     if (has_bucket) {
-        if (plan.time_bucket_us > std::numeric_limits<std::int64_t>::max() ||
+        if (plan.time_bucket_us >
+                static_cast<std::uint64_t>(
+                    std::numeric_limits<std::int64_t>::max()) ||
             !(plan.time_scale > 0 && std::isfinite(plan.time_scale)))
             return common::make_error(common::ErrorCode::InvalidArgument,
                                       "invalid time bucket width or scale");

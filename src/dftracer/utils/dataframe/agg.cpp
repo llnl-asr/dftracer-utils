@@ -1199,7 +1199,7 @@ AggSpecBytes agg_spec_bytes(dstd::Span<const AggSpec> specs) {
         agg_approx_bytes(light) - none_light + udaf_spec_bytes(light, true);
     // A blob leaves out what is zero, so nothing is.
     std::fill(light.light.begin(), light.light.end(), ~std::uint64_t{0});
-    std::fill(light.light_top.begin(), light.light_top.end(), 1);
+    std::fill(light.light_top.begin(), light.light_top.end(), char{1});
     for (std::size_t f = 0; f < light.nf; ++f) {
         light.field_domain[f] = FieldStatDomain::I64;
         light.light_carry[f] = 1;

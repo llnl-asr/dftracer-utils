@@ -47,7 +47,7 @@ dftu_status open_channels(plugins::Ports& ports, dstd::CStringView q_name,
     if (!q) return plugins::status_of(q.error());
     plugins::ChannelOptions fixed;
     fixed.credits = 4;
-    fixed.max_msg_bytes = sizeof(Reading);
+    fixed.max_msg_bytes = std::uint32_t{sizeof(Reading)};
     auto readings = ports.open(readings_name, fixed);
     if (!readings) return plugins::status_of(readings.error());
     return DFTU_OK;

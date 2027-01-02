@@ -118,6 +118,16 @@ TEST_SUITE("Log2Histogram") {
         CHECK(result.find("no data") != dstd::String::npos);
     }
 
+    TEST_CASE("render_blocks gives UTF-8") {
+        Log2Histogram h;
+        h.add(1, 16);
+        h.add(8, 4);
+        const dstd::String out = h.render_blocks(2, "us");
+        // Two full blocks, and the lower half of one.
+        CHECK(out.find("\xE2\x96\x88\xE2\x96\x88 16\n") != dstd::String::npos);
+        CHECK(out.find("\xE2\x96\x84  4\n") != dstd::String::npos);
+    }
+
     TEST_CASE("to_json / from_json round-trip") {
         Log2Histogram original;
         original.add(0, 3);

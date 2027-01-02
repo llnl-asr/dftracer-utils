@@ -98,7 +98,8 @@ TEST_CASE("a cut inside the first line keeps nothing") {
 
 TEST_CASE("invalid deflate data is not recovered") {
     auto comp = gzip(lines(100));
-    std::fill(comp.begin() + 10, comp.end(), 0xFF);  // reserved block type
+    // A reserved block type.
+    std::fill(comp.begin() + 10, comp.end(), std::uint8_t{0xFF});
     dstd::Vector<std::uint8_t> out;
     CHECK_FALSE(
         fileio::compress::decode_truncated_member(comp.data(), comp.size(), out)

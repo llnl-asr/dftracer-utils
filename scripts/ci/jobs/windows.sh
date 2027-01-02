@@ -11,7 +11,7 @@ one_of "$compiler" clang-cl cl
 
 build() {
   if [[ "$suite" == cpp ]]; then
-    local flags=(-DDFTRACER_UTILS_BUILD_PYTHON=OFF)
+    local flags=(-DDFTRACER_UTILS_BUILD_PYTHON=OFF -DDFTRACER_UTILS_WARNINGS_AS_ERRORS=ON)
     # As on a machine with no clang-cl, where cl builds Vectorscan too.
     if [[ "$compiler" == cl ]]; then flags+=(-DDFTRACER_UTILS_CLANG_CL=); fi
     cmake --preset tests-windows "${flags[@]}"

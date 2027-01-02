@@ -885,7 +885,8 @@ TEST_SUITE("CatalogFold") {
             dstd::Vector<trace::views::detail::FoldEvent> events(1);
             for (std::size_t i = 0; i < PATHS; ++i)
                 events[0].schema_leaves.push_back(
-                    {intern.get_or_insert(dstd::fmt<"args.p{}">(i)), 1});
+                    {intern.get_or_insert(dstd::fmt<"args.p{}">(i)),
+                     std::uint8_t{1}});
             events[0].phase = trace::RecordPhase::Complete;
             auto build = built_from(fold, events, gz, charge, *pool);
             auto other = charge->open(CAP - charge->exact() - LEFT);
@@ -919,7 +920,8 @@ TEST_SUITE("CatalogFold") {
             trace::index::extensions::CatalogFold fold(intern, 0);
             dstd::Vector<trace::views::detail::FoldEvent> events(1);
             events[0].schema_leaves.push_back(
-                {intern.get_or_insert(dstd::String(4 * CAP, 'p')), 1});
+                {intern.get_or_insert(dstd::String(4 * CAP, 'p')),
+                 std::uint8_t{1}});
             events[0].phase = trace::RecordPhase::Complete;
             auto build = built_from(fold, events, gz, charge, *pool);
             const auto first = put_catalog(fold, build, *charge);
@@ -956,7 +958,7 @@ TEST_SUITE("CatalogFold") {
                 dstd::String path = dstd::fmt<"{:08}">(i);
                 path.resize(PATH_BYTES, 'p');
                 events[0].schema_leaves.push_back(
-                    {intern.get_or_insert(path), 1});
+                    {intern.get_or_insert(path), std::uint8_t{1}});
             }
             events[0].phase = trace::RecordPhase::Complete;
             trace::views::detail::ScanUnit unit;

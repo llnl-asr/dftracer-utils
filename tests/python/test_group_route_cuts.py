@@ -7,9 +7,11 @@ by-key driver), text keys of 13 to 16 bytes in every layout (the packed
 driver), a compare filter that a group sum reads next (the fold over kept
 rows) and blocks of rows that each start with keys of their own (the lanes'
 group count joined over every chunk), and a float sum over many dense groups
-(the blocked fold's ranges). Each runs over every key type the route takes, eager and collected at
-batch sizes 0, 1 and 4096 (64 in place of 1 for the blocked fold), on the
-default pool and on 1, 2 and 8 threads. A minimum of -0.0 and +0.0 is -0.0 and a maximum +0.0 on every route, and the
+(the blocked fold's ranges). Each runs over every key type the route takes, eager
+and collected at batch sizes 0 and 4096 (64 too for the blocked fold), on the
+default pool and on 1, 2 and 8 threads. Blocks of one row never reach a route, so
+they run over every key type on a short frame and over a few on the long ones. A
+minimum of -0.0 and +0.0 is -0.0 and a maximum +0.0 on every route, and the
 minimum and maximum of NaNs alone is the NaN with the smallest bits.
 """
 
@@ -55,20 +57,15 @@ ALL = (*INTS, *TEXT, *OTHER)
 UNDER_VALGRIND = bool(os.environ.get("DFTRACER_UTILS_VALGRIND"))
 # The plain builds run every case.
 FEW_CASES = UNDER_VALGRIND or bool(os.environ.get("DFTRACER_UTILS_COVERAGE"))
-# Set on pull requests only, so a run that does not know it holds every case.
-QUICK = os.environ.get("DFTRACER_UTILS_QUICK_TESTS") == "1"
 if FEW_CASES:
     MODES, ALL = ("eager", "collect(4096)"), ("int64", "nullable", "long")
 
 
 def _cases(kinds, one_row):
-    """Each kind in each mode. Blocks of one row take most of the time, so a
-    quick run gives them to the kinds of `one_row` only."""
+    """Each kind in each mode. Blocks of one row take most of the time and reach no
+    route, so only the kinds of `one_row` get them on a long frame."""
     return [
-        (kind, mode)
-        for kind in kinds
-        for mode in MODES
-        if not QUICK or mode != "collect(1)" or kind in one_row
+        (kind, mode) for kind in kinds for mode in MODES if mode != "collect(1)" or kind in one_row
     ]
 
 
@@ -251,7 +248,8 @@ def _block_ids(kind: str) -> np.ndarray:
 
 
 def _short_ids(kind: str) -> np.ndarray:
-    return np.random.default_rng(13).integers(0, _cap(kind, 500), 4000)
+    # Blocks of one row over every key type: the tables of the groups still grow.
+    return np.random.default_rng(13).integers(0, _cap(kind, 3000), 12_000)
 
 
 IDS = {
@@ -319,7 +317,7 @@ def test_a_hot_prefix_before_a_tail_of_new_keys_matches_a_plain_fold(kind, mode)
     _check_route("prefix", kind, mode)
 
 
-@pytest.mark.parametrize(("text", "mode"), _cases(TEXTS, ("string:16", "string:17")))
+@pytest.mark.parametrize(("text", "mode"), _cases(TEXTS, ("string:16", "view:17")))
 def test_text_keys_at_the_packed_bound_match_a_plain_fold(text, mode):
     _check_route("text", text, mode)
 
@@ -381,9 +379,8 @@ def test_a_float_sum_over_many_dense_groups_matches_a_plain_fold(kind, mode):
     _check_blocked(kind, mode)
 
 
-# Blocks of one row take most of the time of the repeat on each pool size, so a
-# quick run repeats them on the short frame only.
-POOL_MODES = tuple(m for m in MODES if not (QUICK and m == "collect(1)"))
+# The short frames have the blocks of one row on each pool size.
+POOL_MODES = tuple(m for m in MODES if m != "collect(1)")
 
 
 def _check_whole_route(route: str) -> None:

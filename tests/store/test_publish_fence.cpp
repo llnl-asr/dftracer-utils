@@ -2124,7 +2124,9 @@ TEST_SUITE("store publish fence") {
         for (const dstd::String& name : names_in(dir))
             if (name.starts_with(".live.replace.")) kept = dir / name;
         REQUIRE_FALSE(kept.empty());
-        CHECK(refused.find(kept.str()) != dstd::String::npos);
+        // The store names the folder with no link in its path.
+        const dstd::Path real = dstd::fs::canonical(kept.view()).value();
+        CHECK(refused.find(real.str()) != dstd::String::npos);
         {
             Helper old(kept / "old");
             CHECK(value_of(old, "raw", "/x", "k") == "live");

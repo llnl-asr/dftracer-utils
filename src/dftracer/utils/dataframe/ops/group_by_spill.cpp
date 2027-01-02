@@ -218,8 +218,9 @@ dstd::Result<void> GroupByOp::spill_base() {
     return write_state(*base_, *room);
 }
 
-// The most bytes of a piece that has more than one group, and of the values in
-// a slice, which are fewer where less room may be left to read them back.
+// The most bytes of a piece that has more than one group, and of a slice that
+// has more than one item, which is less where less room may be left to read it
+// back.
 std::uint64_t GroupByOp::piece_limit() const {
 #if DFTRACER_UTILS_TEST_PROBES
     if (const std::uint64_t set = group_by_probe().piece_limit) return set;
@@ -312,8 +313,8 @@ std::uint64_t GroupByOp::write_work(const Added& more) const {
 
 // The room for the write of `state`, one of the `live` states: that of the
 // promise, and what the smallest pieces lack beside it. With less room the
-// pieces are smaller, down to the largest group, whose values for exact
-// quantiles go out in slices.
+// pieces are smaller, down to the largest group, whose growing slots go out in
+// slices.
 dstd::Result<GroupByOp::WriteRoom> GroupByOp::ask_write(
     const AggState& state, StateBytes::States live) const {
     const std::size_t groups = agg_group_count(state);
@@ -425,7 +426,7 @@ dstd::Result<void> GroupByOp::write_state(const AggState& state,
         std::size_t end = 0;
         // Of the state that it becomes, or of its blob when that is more.
         std::size_t bytes = 0;
-        // One group whose values go out in slices.
+        // One group whose growing slots go out in slices.
         bool is_sliced = false;
     };
     const bool has_inner = agg_has_inner(state);
@@ -434,10 +435,6 @@ dstd::Result<void> GroupByOp::write_state(const AggState& state,
         of.groups = count;
         of.cells = cells_of_group(state.light_on);
         return of;
-    };
-    const auto values_of = [&](std::size_t g) {
-        return dstd::Span<const dstd::Vector<double>>(state.qv).subspan(
-            g * state.n_qv, state.n_qv);
     };
     const std::uint64_t longest =
         has_inner && state.n_qv == 0 ? agg_longest_inner(state) : 0;
@@ -463,11 +460,10 @@ dstd::Result<void> GroupByOp::write_state(const AggState& state,
             std::size_t bytes = room.group + room.loose_each;
             if (has_inner) {
                 const auto g = static_cast<std::size_t>(order[piece.end]);
-                const std::size_t values = kept_bytes(values_of(g));
-                piece.is_sliced = values > room.limit;
-                bytes += agg_inner_bytes(state, g).rest +
-                         agg_sketch_spill_bytes(state, g) +
-                         (piece.is_sliced ? 0 : values);
+                const AggInner inner = agg_inner_bytes(state, g);
+                piece.is_sliced = inner.copied > room.limit;
+                bytes += inner.rest + agg_sketch_spill_bytes(state, g) +
+                         (piece.is_sliced ? 0 : inner.copied);
             }
             const bool is_first = piece.end == piece.begin;
             if (!is_first &&
@@ -498,40 +494,37 @@ dstd::Result<void> GroupByOp::write_state(const AggState& state,
                       dstd::bits::add_sat(in_order, bytes));
         return more.has_value();
     };
-    // The kept values of one group. The first slice has the rest of the group,
-    // so that it merges one time.
+    // The growing slots of one group. The first slice has the rest of the
+    // group, so that it merges one time.
     const auto write_sliced = [&](const Piece& piece) -> dstd::Result<void> {
         const std::int64_t g = order[piece.begin];
-        const std::size_t most = room.limit / sizeof(double);
         bool rest = true;
 #if DFTRACER_UTILS_TEST_PROBES
         group_by_probe().sliced_groups.fetch_add(1);
 #endif
-        for (std::size_t slot = 0; slot < state.n_qv; ++slot) {
-            const std::size_t count =
-                values_of(static_cast<std::size_t>(g))[slot].size();
-            for (std::size_t from = 0; from < count; from += most) {
-                const std::size_t end = std::min(from + most, count);
-                const std::size_t need = dstd::bits::mul_sat(
-                    room.copies,
-                    (rest ? piece.bytes : room.empty + room.group) +
-                        (end - from) * sizeof(double));
-                if (!has_room(need)) return merge_out_of_memory(need);
-                DFTRACER_UTILS_TRY(
-                    const AggStatePtr slice,
-                    agg_extract_slice(state, g, slot, from, end, rest));
-                rest = false;
-                DFTRACER_UTILS_TRY(dstd::String blob, blob_of(*slice));
-                const dstd::Pair<std::size_t, Blob> target{piece.part,
-                                                           groups_of(1)};
-                auto wrote = append_blobs({&blob, 1}, {&target, 1});
-                if (!wrote) return wrote;
+        AggItems items;
+        while (true) {
+            const auto next = agg_next_items(state, static_cast<std::size_t>(g),
+                                             items, room.limit);
+            if (!next) return {};
+            items = *next;
+            const std::size_t need = dstd::bits::mul_sat(
+                room.copies,
+                (rest ? piece.bytes : room.empty + room.group) + items.bytes);
+            if (!has_room(need)) return merge_out_of_memory(need);
+            DFTRACER_UTILS_TRY(const AggStatePtr slice,
+                               agg_extract_slice(state, g, items.slot,
+                                                 items.begin, items.end, rest));
+            rest = false;
+            DFTRACER_UTILS_TRY(dstd::String blob, blob_of(*slice));
+            const dstd::Pair<std::size_t, Blob> target{piece.part,
+                                                       groups_of(1)};
+            auto wrote = append_blobs({&blob, 1}, {&target, 1});
+            if (!wrote) return wrote;
 #if DFTRACER_UTILS_TEST_PROBES
-                group_by_probe().slices.fetch_add(1);
+            group_by_probe().slices.fetch_add(1);
 #endif
-            }
         }
-        return {};
     };
 
     // Several pieces are made at once and written side by side while they stay

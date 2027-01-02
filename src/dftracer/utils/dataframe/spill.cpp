@@ -2004,10 +2004,6 @@ dstd::Result<AggRun> write_agg_run(AggState& state, common::SpillFile& file) {
         used += bytes.size();
         return {};
     };
-    std::uint64_t most = std::numeric_limits<std::uint32_t>::max();
-#if DFTRACER_UTILS_TEST_PROBES
-    if (const std::uint64_t set = agg_size_probe().run_group) most = set;
-#endif
     const auto put_groups = [&]() -> dstd::Result<void> {
         const std::int64_t ng = agg_group_count(state);
         for (std::int64_t g = 0; g < ng; ++g) {
@@ -2015,11 +2011,7 @@ dstd::Result<AggRun> write_agg_run(AggState& state, common::SpillFile& file) {
                                agg_extract_group(state, g));
             DFTRACER_UTILS_TRY(const dstd::String blob,
                                agg_serialize(*one, true));
-            if (blob.size() > most)
-                return common::make_error<
-                    "agg spill: a group state is over 4 GiB">(
-                    common::ErrorCode::Io);
-            const auto len = static_cast<std::uint32_t>(blob.size());
+            const std::uint64_t len = blob.size();
             auto wrote =
                 put({reinterpret_cast<const char*>(&len), sizeof(len)});
             if (wrote) wrote = put(dstd::ByteView(blob));
@@ -2108,24 +2100,30 @@ dstd::Result<void> AggRunReader::read_group() {
         valid_ = false;
         return {};
     }
-    std::uint32_t len = 0;
-    if (end_ - pos_ < sizeof(len))
+    std::uint64_t stored = 0;
+    if (end_ - pos_ < sizeof(stored))
         return common::make_error<"agg spill: truncated run">(
             common::ErrorCode::Io);
-    if (auto got = read({reinterpret_cast<std::uint8_t*>(&len), sizeof(len)});
+    if (auto got =
+            read({reinterpret_cast<std::uint8_t*>(&stored), sizeof(stored)});
         !got)
         return got;
-    if (len > end_ - pos_)
+    if (stored > end_ - pos_)
         return common::make_error<"agg spill: corrupt run (bad state size)">(
             common::ErrorCode::Parse);
+    if (!std::in_range<std::size_t>(stored))
+        return dstd::Unexpected(
+            dstd::Error::from_format<"agg spill: a state of {} bytes is too "
+                                     "large to read">(
+                dstd::Condition::OutOfMemory, stored));
+    const auto len = static_cast<std::size_t>(stored);
     // Under the hard cap the blob and the one-group state it builds are asked
     // first and held until the state exists. Dyn cells grow the most when
     // read back, so every blob is asked as if it held them.
     memory::Reservation room;
     if (memory::explicit_hard_cap() != 0) {
         const std::size_t need = dstd::bits::add_sat(
-            dstd::bits::mul_sat(std::size_t{len}, 1 + DYN_GROWTH),
-            group_fixed_);
+            dstd::bits::mul_sat(len, 1 + DYN_GROWTH), group_fixed_);
         room = memory::detail::current_pool().try_reserve(need);
         if (!room)
             return dstd::Unexpected(

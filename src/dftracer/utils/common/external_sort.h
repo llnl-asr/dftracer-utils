@@ -37,8 +37,8 @@ class ExternalSorter {
                   "padding; add an explicit zeroed pad member");
 
    public:
-    /// Asked once for each block that is written or read, but not by add_run().
-    /// Its error ends the sort.
+    /// Asked before each run that add() writes and each read of a merge, but
+    /// not by add_run(). Its error ends the sort.
     using StopCheck = dstd::Function<dstd::Result<void>()>;
 
     /// A merge holds the list of runs, a window of at least 64 records for each

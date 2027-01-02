@@ -382,8 +382,8 @@ class GroupByOp final {
         const memory::Reservation* promise;
         // What that lacks.
         memory::Reservation room;
-        // The most bytes of a piece of two groups, and of the values in a
-        // slice.
+        // The most bytes of a piece of two groups, and of the items in a slice
+        // that has two.
         std::uint64_t limit = 0;
         // The most that all the groups take, or no limit when that is not
         // known.
@@ -695,6 +695,8 @@ class GroupByOp final {
     dstd::Optional<DataFrame> output_;
     // Of the states on disk.
     PartForms forms_{PartForms::Meet::Hash};
+    // Before the pass, whose sort asks it whether to stop.
+    dstd::SharedPtr<GroupMemory> memory_;
     Pass pass_;
     dstd::Vector<Part> todo_;
     // Pieces of few groups, which leave together, and their bytes and rows.
@@ -703,7 +705,6 @@ class GroupByOp final {
     std::int64_t small_rows_ = 0;
     // The pieces that leave next, in order.
     dstd::Deque<dstd::Result<DataFrame>> ready_;
-    dstd::SharedPtr<GroupMemory> memory_;
 };
 
 /// The group-by of whole columns, run by a GroupByOp on this thread, which

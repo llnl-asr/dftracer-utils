@@ -179,11 +179,27 @@ struct FrontBytes {
 FrontBytes agg_front_bytes(const AggState& st, std::size_t n,
                            std::size_t loose);
 
-/// A state of the one group `g` of `st` that holds only the values [begin, end)
-/// that the exact-quantile `slot` keeps, for a group too large to copy whole.
-/// With `rest` it also holds all the group has but its kept values, of any
-/// slot. Pieces that cover the values of every slot, one of them with `rest`,
-/// merge in any order to the content of @ref agg_extract_group.
+/// Items of one growing slot of a group: what it keeps for exact quantiles,
+/// unbounded lists, sets and points in time, which has as many items as the
+/// rows gave. @ref agg_each_growing numbers the slots.
+struct AggItems {
+    std::size_t slot = 0;
+    std::size_t begin = 0;
+    std::size_t end = 0;
+    /// What a copy of them takes, its container included.
+    std::size_t bytes = 0;
+};
+/// The items of group `g` after `last`, of at most `limit` bytes or else one
+/// alone. None after the last ones; a default `last` starts at the first.
+dstd::Optional<AggItems> agg_next_items(const AggState& st, std::size_t g,
+                                        const AggItems& last,
+                                        std::size_t limit);
+
+/// A state of the one group `g` of `st` that holds only the items [begin, end)
+/// of the growing `slot`, for a group too large to copy whole. With `rest` it
+/// also holds all the group has outside its growing slots. Pieces that cover
+/// the items of every slot, one of them with `rest`, merge in any order to the
+/// content of @ref agg_extract_group.
 dstd::Result<AggStatePtr> agg_extract_slice(const AggState& st, std::int64_t g,
                                             std::size_t slot, std::size_t begin,
                                             std::size_t end, bool rest);
@@ -301,9 +317,19 @@ std::size_t agg_name_bytes(const AggState& st);
 /// The bytes that one group holds outside its cells, but for the memory that
 /// its UDAF states allocate.
 struct AggInner {
-    /// The values that the exact quantiles keep.
+    /// What its growing slots hold (see @ref AggItems).
     std::size_t values = 0;
     std::size_t rest = 0;
+    /// What a copy of `values` takes, which has no spare room.
+    std::size_t copied = 0;
+    /// The largest item of them.
+    std::size_t item = 0;
+    /// The most that a slice of them takes, of `limit` bytes or one item. It
+    /// counts spare room, which fills with no change of the pool.
+    std::size_t slice(std::uint64_t limit) const {
+        return static_cast<std::size_t>(std::min<std::uint64_t>(
+            std::max(values, copied), std::max<std::uint64_t>(limit, item)));
+    }
 };
 AggInner agg_inner_bytes(const AggState& st, std::size_t g);
 /// A bound of the bytes that a group of `st` holds so: the longest cell of each
@@ -431,7 +457,7 @@ struct StateBytes {
     /// The most bytes of one group outside its cells at the last walk, or a
     /// little more when that is small.
     std::uint64_t widest = 0;
-    /// The same with at most `limit` bytes of its values for exact quantiles.
+    /// The same with one slice of its growing slots.
     std::uint64_t piece = 0;
     /// As in @ref AggSketches, for all states.
     std::uint64_t spread = 0;
@@ -454,8 +480,7 @@ struct StateBytes {
     }
     /// The most bytes that a group holds outside its cells.
     std::uint64_t most_inner() const { return bound_of(widest); }
-    /// The same in a blob, with the values for exact quantiles cut as in
-    /// `piece`.
+    /// The same in a blob, with the growing slots cut as in `piece`.
     std::uint64_t most_piece() const {
         return dstd::bits::add_sat(bound_of(piece), most_spread);
     }
@@ -603,12 +628,10 @@ AggWindowProbe& agg_window_probe();
 
 /// Limits of size that a test lowers; 0 for the real one.
 struct AggSizeProbe {
-    /// The values of one list in a stored state.
+    /// The values of one list or set in a stored state.
     std::atomic<std::uint64_t> list{0};
     /// The values of all lists of one result column.
     std::atomic<std::uint64_t> list_column{0};
-    /// The bytes of one group in a run of an AggSpiller.
-    std::atomic<std::uint64_t> run_group{0};
 };
 AggSizeProbe& agg_size_probe();
 #endif
@@ -3450,6 +3473,29 @@ class AggState : public dstd::HeapObject {
         udaf_adopt(other);
     }
 };
+
+/// Calls `each(cells, stride, i)` for each growing slot, in the order of their
+/// numbers: cell `i` of each group in the member `cells`, which has `stride` of
+/// them a group. The bounded lists are not among them.
+template <class Each>
+void agg_each_growing(const AggState& st, Each&& each) {
+    for (std::size_t i = 0; i < st.n_qv; ++i) each(&AggState::qv, st.n_qv, i);
+    for (std::size_t i = 0; i < st.n_lst; ++i)
+        if (st.lst_k[i] == 0) each(&AggState::lst, st.n_lst, i);
+    for (std::size_t i = 0; i < st.n_set; ++i)
+        each(&AggState::sets, st.n_set, i);
+    for (std::size_t i = 0; i < st.n_occ; ++i)
+        each(&AggState::occ_deltas, st.n_occ, i);
+}
+
+/// The items of a growing cell by index: a table has them in an array too.
+template <class Cell>
+const auto& agg_items_of(const Cell& cell) {
+    if constexpr (requires { cell.bucket_count(); })
+        return cell.values();
+    else
+        return cell;
+}
 
 /// `st` with its light accumulators folded into fstats (a representation
 /// change only, so a const reader may ask for it).

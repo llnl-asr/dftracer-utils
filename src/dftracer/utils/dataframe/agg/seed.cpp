@@ -97,16 +97,17 @@ dstd::Result<void> agg_sort_groups(AggState& st) {
     R(has_prod, n_prod, &AggState::prod_acc)                                \
     R(has_msk, n_msk, &AggState::msk)                                       \
     R(has_kmv, n_kmv, &AggState::kmv)                                       \
-    R(has_lst, n_lst, &AggState::lst)                                       \
     R(has_ss, n_ss, &AggState::ss_counters)                                 \
     R(has_co, n_co, &AggState::co)                                          \
-    R(has_set, n_set, &AggState::sets)                                      \
-    R(has_occ, n_occ, &AggState::occ_deltas, &AggState::occ_total,          \
-      &AggState::occ_ts, &AggState::occ_te)
-// The same and the values the exact quantiles keep, which have no fixed size.
+    R(has_occ, n_occ, &AggState::occ_total, &AggState::occ_ts,              \
+      &AggState::occ_te)
+// The same and the members with growing slots.
 #define DFTRACER_UTILS_AGG_MEMBER_ROWS(R) \
     DFTRACER_UTILS_AGG_FIXED_ROWS(R)      \
-    R(has_qv, n_qv, &AggState::qv)
+    R(has_qv, n_qv, &AggState::qv)        \
+    R(has_lst, n_lst, &AggState::lst)     \
+    R(has_set, n_set, &AggState::sets)    \
+    R(has_occ, n_occ, &AggState::occ_deltas)
 
 // Moves the blocks of `stride` cells of every member to the order of `perm`.
 template <class... Vs>
@@ -272,8 +273,8 @@ void add_group_like(AggState& out, const AggState& st, std::size_t g) {
     out.grow_group();
 }
 
-// Copies the cells of group `g` to group `o`, but for the kept values of the
-// exact quantiles and the UDAF states.
+// Copies the cells of group `g` to group `o`, but for the growing slots and the
+// UDAF states.
 void copy_cells(AggState& out, const AggState& st, std::size_t o,
                 std::size_t g) {
     out.counts[o] = st.counts[g];
@@ -290,6 +291,9 @@ void copy_cells(AggState& out, const AggState& st, std::size_t o,
     if (st.flag) copy_members(out, st, st.stride, o, g, __VA_ARGS__);
     DFTRACER_UTILS_AGG_FIXED_ROWS(DFTRACER_UTILS_COPY_ROW)
 #undef DFTRACER_UTILS_COPY_ROW
+    for (std::size_t i = 0; i < st.n_lst; ++i)
+        if (st.lst_k[i] != 0)
+            out.lst[o * st.n_lst + i] = st.lst[g * st.n_lst + i];
     if (st.has_dyn) {
         if (st.dyn_light_on)
             out.dyn_light[o] = st.dyn_light[g];
@@ -313,7 +317,10 @@ dstd::Result<AggStatePtr> agg_extract_groups(
         const auto g = static_cast<std::size_t>(groups[o]);
         add_group_like(*out, st, g);
         copy_cells(*out, st, o, g);
-        if (st.has_qv) copy_group(out->qv, st.qv, st.n_qv, o, g);
+        agg_each_growing(
+            st, [&](auto cells, std::size_t stride, std::size_t i) {
+                ((*out).*cells)[o * stride + i] = (st.*cells)[g * stride + i];
+            });
     }
     if (!st.has_udaf) return out;
     DFTRACER_UTILS_TRY(const Scratch<std::int64_t> all, groups_of(*out));
@@ -421,6 +428,23 @@ dstd::Result<AggStatePtr> agg_extract_group(const AggState& st,
     return agg_extract_groups(st, dstd::Span<const std::int64_t>(&g, 1));
 }
 
+namespace {
+
+// Gives the empty `to` the items [begin, end) of `from`.
+template <class Cell>
+dstd::Result<void> copy_items(Cell& to, const Cell& from, std::size_t begin,
+                              std::size_t end) {
+    DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(to, end - begin));
+    const auto* items = agg_items_of(from).data();
+    if constexpr (requires { to.bucket_count(); })
+        to.insert(items + begin, items + end);
+    else
+        to.assign(items + begin, items + end);
+    return {};
+}
+
+}  // namespace
+
 dstd::Result<AggStatePtr> agg_extract_slice(const AggState& st, std::int64_t g,
                                             std::size_t slot, std::size_t begin,
                                             std::size_t end, bool rest) {
@@ -430,9 +454,14 @@ dstd::Result<AggStatePtr> agg_extract_slice(const AggState& st, std::int64_t g,
     AggStatePtr out = empty_like(st);
     adopt_light(*out, st);
     add_group_like(*out, st, gi);
-    DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(out->qv[slot], end - begin));
-    const double* values = st.qv[gi * st.n_qv + slot].data();
-    out->qv[slot].assign(values + begin, values + end);
+    dstd::Result<void> copied;
+    std::size_t at = 0;
+    agg_each_growing(st, [&](auto cells, std::size_t stride, std::size_t i) {
+        if (at++ == slot)
+            copied = copy_items(((*out).*cells)[i],
+                                (st.*cells)[gi * stride + i], begin, end);
+    });
+    DFTRACER_UTILS_TRY_VOID(copied);
     if (!rest) return out;
     copy_cells(*out, st, 0, gi);
     constexpr std::int64_t FIRST[] = {0};

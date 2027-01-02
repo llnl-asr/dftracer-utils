@@ -2294,6 +2294,78 @@ TEST_CASE("a group of a list past the budget gives its rows and one warning") {
     dftu_utils_test::expect_condition(refused, dstd::Condition::OutOfMemory);
 }
 
+// One key with a number and a text of each row that no other row has.
+static DataFrame one_large_group(std::int64_t rows) {
+    dstd::Vector<std::int64_t> k(static_cast<std::size_t>(rows), 7);
+    dstd::Vector<std::int64_t> at, dur;
+    dstd::Vector<double> v;
+    dstd::Vector<dstd::String> t;
+    for (std::int64_t r = 0; r < rows; ++r) {
+        at.push_back(r * 7919 % rows * 10);
+        dur.push_back(1 + r % 6);
+        v.push_back(static_cast<double>(r * 104729 % 1'000'003) / 4);
+        t.push_back(dstd::fmt<"text of {}">(r * 31 % rows));
+    }
+    return test_types::frame(
+        {"k", "at", "dur", "v", "t"}, Series::flat_i64(k.data(), rows),
+        Series::flat_i64(at.data(), rows), Series::flat_i64(dur.data(), rows),
+        Series::flat_f64(v.data(), rows), Series::strings(t));
+}
+
+TEST_CASE("one group of 20 times the budget needs no second copy to leave") {
+    constexpr std::int64_t ROWS = 160'000;
+    constexpr std::size_t BUDGET = 2 * MIB;
+    const DataFrame in = one_large_group(ROWS);
+    dstd::Vector<GroupAgg> aggs = medians();
+    aggs.push_back(agg(Agg::ListSorted, "t", "list", 0.0, "v"));
+    aggs.push_back(agg(Agg::SetUnion, "t", "texts"));
+    aggs.push_back(agg(Agg::SetUnion, "at", "times", 1.0));
+    aggs.push_back(agg(Agg::Busy, "at", "busy", 0.0, "dur"));
+    const DataFrame want = answer(in, aggs);
+    const SpillDir dir;
+    Fed run(in, aggs, BUDGET);
+    const Counts before;
+    const std::size_t peak = dftu_utils_test::peak_of([&] {
+        ok(run.give_all(in, 16384));
+        static_cast<void>(ok(run.op->spill()));
+    });
+    CHECK(peak <= BUDGET * 5 / 4);
+    const Counts did = before.since();
+    CHECK(did.sliced == did.written);
+    // The states that left were 20 times the budget.
+    CHECK(did.written >= 20);
+    check_same(ok(run.groups()), want);
+}
+
+TEST_CASE("one text longer than the limit of a slice leaves between others") {
+    constexpr std::int64_t ROWS = 30'000;
+    const DataFrame some = one_large_group(ROWS);
+    dstd::Vector<dstd::String> t;
+    for (std::int64_t r = 0; r < ROWS; ++r)
+        t.push_back(r == ROWS / 2 ? dstd::String(MIB, 'x')
+                                  : dstd::fmt<"text {}">(r % 9000));
+    const DataFrame in =
+        test_types::frame({"k", "v", "t"}, some.columns[0].share(),
+                          some.columns[3].share(), Series::strings(t));
+    dstd::Vector<GroupAgg> aggs = sums();
+    aggs.push_back(agg(Agg::ListSorted, "t", "list", 0.0, "v"));
+    aggs.push_back(agg(Agg::SetUnion, "t", "texts"));
+    aggs.push_back(agg(Agg::SetUnion, "t", "list_of_texts", 1.0));
+    const DataFrame want = answer(in, aggs);
+    const SpillDir dir;
+    const Forced forced;
+    ops::group_by_probe().piece_limit = 64 << 10;
+    Fed run(in, aggs, 64 * MIB);
+    ok(run.give_all(in, ROWS));
+    const Counts before;
+    const std::size_t peak = dftu_utils_test::peak_of(
+        [&] { static_cast<void>(ok(run.op->spill())); });
+    // The long text and its blob, one slot after another.
+    CHECK(peak <= 2 * MIB + MIB / 2);
+    CHECK(before.since().slices > 3 * 9);
+    check_same(ok(run.groups()), want);
+}
+
 TEST_CASE("a column with no slice behind its first row is copied in parts") {
     constexpr std::int64_t ROWS = 1 << 17;
     constexpr std::size_t BUDGET = 8 * MIB;

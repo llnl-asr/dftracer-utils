@@ -478,10 +478,10 @@ class ReaderInflater {
             if (is_complete) tail_.clear();
             if (is_complete ? broken || (cut && end < file_size_)
                             : ended || cut)
-                co_return damaged();
+                co_return lose_text(damaged());
         }
         if (broken) {
-            if (filled == 0) co_return damaged();
+            if (filled == 0) co_return lose_text(damaged());
             failure_ = damaged();
             end_stream();
             comp_.clear();

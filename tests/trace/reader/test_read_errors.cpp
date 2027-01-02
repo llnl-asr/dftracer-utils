@@ -47,12 +47,14 @@ constexpr std::uint64_t CKPT = 128u << 10;
 constexpr std::size_t LINES_BYTES = 512u << 10;
 constexpr std::size_t LONG_LINE_BYTES = 6u << 20;
 
+#if DFTRACER_UTILS_TEST_PROBES
 std::atomic<std::uint64_t> g_large_requests{0};
 
 bool note_large(std::size_t bytes, bool) noexcept {
     if (bytes > trace::index::UNASKED_BYTES) ++g_large_requests;
     return true;
 }
+#endif
 
 // Fails the pread number `fail_at` with EIO and runs every other operation.
 struct Fault {
@@ -569,6 +571,7 @@ TEST_SUITE("read errors") {
         }
     }
 
+#if DFTRACER_UTILS_TEST_PROBES
     TEST_CASE("the text of a failed read" * doctest::skip()) {
         fresh_process::announce();
         const dstd::String text = long_line_text();
@@ -613,6 +616,7 @@ TEST_SUITE("read errors") {
     TEST_CASE("a failed read asks for the room of the text it keeps") {
         CHECK(fresh_process::run("the text of a failed read").ok());
     }
+#endif
 
     TEST_CASE("a failed read of a member reader gives its cause") {
         const dstd::String text = hex_lines(LONG_LINE_BYTES, 1);

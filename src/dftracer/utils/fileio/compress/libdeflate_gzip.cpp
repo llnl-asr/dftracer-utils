@@ -255,7 +255,8 @@ GzipDecode decode_truncated_member(const void* comp, std::size_t comp_size,
         if (rc == InflateStatus::Ok) continue;
         if (rc != InflateStatus::BufError) return GzipDecode::BadData;
         if (gz.avail_out() == 0) continue;
-        if (gz.avail_in() != 0 || in_left != 0) return GzipDecode::BadData;
+        if (gz.avail_in() != 0) return GzipDecode::BadData;
+        if (in_left != 0) continue;
         break;
     }
     while (produced > 0 && text[produced - 1] != '\n') --produced;

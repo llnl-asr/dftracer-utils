@@ -70,10 +70,12 @@ inline coro::CoroTask<dstd::Result<memory::Reservation>> wait_for_cap(
     co_return dstd::no_memory(step, bytes);
 }
 
-/// dstd::admit() for @p bytes of a step, which skips a small one.
+/// dstd::admit() for @p bytes of a step, which skips up to @p unasked bytes.
+/// Steps whose memory adds up ask for each byte, with 0.
 inline dstd::Result<void> admit_step(memory::Reservation& room,
-                                     std::size_t bytes, dstd::StringView step) {
-    if (bytes <= UNASKED_BYTES || !dstd::has_hard_limit()) return {};
+                                     std::size_t bytes, dstd::StringView step,
+                                     std::size_t unasked = UNASKED_BYTES) {
+    if (bytes <= unasked || !dstd::has_hard_limit()) return {};
 #if DFTRACER_UTILS_TEST_PROBES
     if (refuse_ask()) return dstd::no_memory(step, bytes);
 #endif
@@ -84,18 +86,19 @@ inline dstd::Result<void> admit_step(memory::Reservation& room,
 /// refusal reads it again once the ticket of the file is settled.
 template <class Bytes>
 dstd::Result<void> admit_step(FileCharge* meter, memory::Reservation& room,
-                              Bytes bytes, dstd::StringView step) {
+                              Bytes bytes, dstd::StringView step,
+                              std::size_t unasked = UNASKED_BYTES) {
     if (!dstd::has_hard_limit()) return {};
-    auto done = admit_step(room, bytes(), step);
+    auto done = admit_step(room, bytes(), step, unasked);
     if (done || meter == nullptr || !meter->settle_ticket()) return done;
-    return admit_step(room, bytes(), step);
+    return admit_step(room, bytes(), step, unasked);
 }
 
 /// admit_step() that waits up to cap_wait() for the room.
-inline coro::CoroTask<dstd::Result<void>> wait_step(memory::Reservation& room,
-                                                    std::size_t bytes,
-                                                    dstd::StringView step) {
-    if (bytes <= UNASKED_BYTES) co_return dstd::Result<void>{};
+inline coro::CoroTask<dstd::Result<void>> wait_step(
+    memory::Reservation& room, std::size_t bytes, dstd::StringView step,
+    std::size_t unasked = UNASKED_BYTES) {
+    if (bytes <= unasked) co_return dstd::Result<void>{};
 #if DFTRACER_UTILS_TEST_PROBES
     if (refuse_ask()) co_return dstd::no_memory(step, bytes);
 #endif

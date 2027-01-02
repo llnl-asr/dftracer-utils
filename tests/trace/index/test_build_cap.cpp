@@ -39,6 +39,7 @@
 #include <dftracer/utils/trace/index/file_charge.h>
 #include <dftracer/utils/trace/index/gzip/gzip_indexer.h>
 #include <dftracer/utils/trace/index/indexer.h>
+#include <dftracer/utils/trace/index/write_feed.h>
 #include <dftracer/utils/trace/internal/utils.h>
 #include <dftracer/utils/trace/reader/internal/inflater.h>
 #include <dftracer/utils/trace/reader/internal/member_decode_cache.h>
@@ -1012,4 +1013,104 @@ TEST_CASE("a read after a refused start" * doctest::skip()) {
 
 TEST_CASE("a read after a refused start gives the error again") {
     CHECK(runs_alone("a read after a refused start", 60000));
+}
+
+TEST_CASE("the room of what adds up in small steps" * doctest::skip()) {
+    fresh_process::announce();
+    auto temp = dftu_utils_test::make_temp_dir("index-cap");
+    ConfigGuard guard(CapGuard::with(4096 * MIB, 4096 * MIB));
+    SUBCASE("the texts that a write gives its index") {
+        const dstd::String text = lines_of(UNASKED_BYTES / 2);
+        constexpr std::uint64_t TEXTS = 64;
+        const auto feed_texts =
+            [&](coro::Scope& scope) -> coro::CoroTask<dstd::Result<void>> {
+            IndexerOptions options;
+            options.index_dir = temp.path() / "idx";
+            auto feed = ok(WriteFeed::open(std::move(options)));
+            auto* const file = ok(feed.add_file(temp.path() / "fed.pfw.gz"));
+            dstd::Result<void> fed;
+            for (std::uint64_t t = 0; t < TEXTS && fed; ++t) {
+                auto feeding = feed.lines(*file, text, scope);
+                fed = co_await std::move(feeding);
+            }
+            auto abandoning = feed.abandon();
+            co_await std::move(abandoning);
+            co_return fed;
+        };
+        const auto run = [&] {
+            dstd::Result<void> fed;
+            const auto body = [&](coro::Scope& scope) -> coro::CoroTask<void> {
+                auto feeding = feed_texts(scope);
+                fed = co_await std::move(feeding);
+            };
+            ok(default_runtime().block_on(
+                coro::named("index_cap_feed", coro::with_scope(body))));
+            return fed;
+        };
+        g_cap_asks = 0;
+        ok(run());
+        CHECK(g_cap_asks.load() >= TEXTS);
+        const Refusal refusal(0, NEVER);
+        const auto refused = run();
+        REQUIRE_FALSE(refused);
+        check_no_memory(refused.error());
+    }
+    SUBCASE("the windows of the restart points") {
+        const dstd::Path path = write_bytes(
+            temp.path(), gzip_member_helpers::gzip_member(
+                             gzip_member_helpers::hex_lines(8 * MIB, 1)));
+        g_cap_asks = 0;
+        const auto built = ok(read_members(path, MIB / 8));
+        CAPTURE(built.restart_windows.size());
+        CHECK(built.restart_windows.size() > 16);
+        CHECK(g_cap_asks.load() > built.restart_windows.size());
+    }
+}
+
+TEST_CASE("each part of what adds up asks for its room") {
+    CHECK(runs_alone("the room of what adds up in small steps"));
+}
+
+TEST_CASE("a visitor that fails when it gives room back" * doctest::skip()) {
+    fresh_process::announce();
+    // Fails the first time, and then goes on as if it had not.
+    struct Visitor : build::IndexVisitor {
+        void begin(std::size_t) override {}
+        coro::CoroTask<dstd::Result<void>> on_checkpoint(std::size_t) override {
+            co_return dstd::Result<void>{};
+        }
+        coro::CoroTask<dstd::Result<void>> on_chunk(dstd::StringView,
+                                                    std::size_t) override {
+            co_return dstd::Result<void>{};
+        }
+        coro::CoroTask<dstd::Result<void>> drain_pending() override {
+            if (drains++ == 0) co_return error;
+            co_return dstd::Result<void>{};
+        }
+        const dstd::Error error{common::ErrorCode::Io, "the drain failed"};
+        int drains = 0;
+    };
+    auto temp = dftu_utils_test::make_temp_dir("index-cap");
+    const dstd::Path path = write_trace(temp.path(), 24 * MIB);
+    ConfigGuard guard(CapGuard::with(4096 * MIB, 4096 * MIB));
+    int failures = 0;
+    std::uint64_t ask = 0;
+    for (bool is_asked = true; is_asked; ++ask) {
+        CAPTURE(ask);
+        Visitor visitor;
+        gzip::CheckpointIndexer::VisitorList visitors;
+        visitors.emplace_back(visitor);
+        Refusal refusal(ask, ask + 1);
+        const auto built = read_members(path, 32 * MIB, visitors);
+        is_asked = g_cap_asks.load() > ask;
+        if (visitor.drains == 0) continue;
+        ++failures;
+        REQUIRE_FALSE(built);
+        CHECK(built.error().message() == visitor.error.message());
+    }
+    CHECK(failures > 0);
+}
+
+TEST_CASE("the error of a visitor that gives room back ends the read") {
+    CHECK(runs_alone("a visitor that fails when it gives room back"));
 }

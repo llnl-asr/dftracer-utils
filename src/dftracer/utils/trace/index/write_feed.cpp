@@ -327,7 +327,8 @@ coro::CoroTask<dstd::Result<void>> WriteFeed::lines(File& file,
         auto permitting = file.budget->permit(head.size());
         auto held = co_await permitting;
         memory::Reservation room;
-        while (!admit_step(room, head.size(), STEP)) {
+        // The stage can be behind by many small texts, so each one asks.
+        while (!admit_step(room, head.size(), STEP, 0)) {
             const dstd::StringView half = first_lines(head, head.size() / 2);
             if (head.size() > build::IndexFoldDriver::MIN_PARSE_PIECE_BYTES &&
                 half.size() < head.size()) {
@@ -336,7 +337,7 @@ coro::CoroTask<dstd::Result<void>> WriteFeed::lines(File& file,
             }
             // The stage gives room back as it steps, and waits no longer than
             // this does when it finds none.
-            auto waiting = wait_step(room, head.size(), STEP);
+            auto waiting = wait_step(room, head.size(), STEP, 0);
             auto waited = co_await std::move(waiting);
             if (!waited) co_return waited;
             break;

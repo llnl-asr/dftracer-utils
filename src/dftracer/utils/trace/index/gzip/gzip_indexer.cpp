@@ -1296,12 +1296,13 @@ class MemberLog {
             return sink_.charge ? sink_.charge->past_ticket(bytes, room.bytes())
                                 : bytes;
         };
-        if (!admit_step(sink_.charge, asked, past, STEP)) {
+        // The records and windows add up over the file, so each one asks.
+        if (!admit_step(sink_.charge, asked, past, STEP, 0)) {
             // Another unit can need the token that the allowance holds.
             room.end();
             auto wrote = co_await write_finished();
             if (!wrote) co_return wrote;
-            auto waiting = wait_step(asked, past(), STEP);
+            auto waiting = wait_step(asked, past(), STEP, 0);
             auto waited = co_await std::move(waiting);
             if (!waited) co_return waited;
         }
@@ -1596,6 +1597,7 @@ static dftracer::utils::coro::CoroTask<dstd::Result<bool>> parallel_dispatcher(
     };
 
     using Budget = dftracer::utils::coro::AsyncSemaphore;
+    dstd::Optional<dstd::Error> drain_error;
     // The next message of a range, after an answer to each that found no room.
     auto receive = [&](ParallelChan& chan)
         -> dftracer::utils::coro::CoroTask<dstd::Optional<ParallelInflateMsg>> {
@@ -1604,9 +1606,8 @@ static dftracer::utils::coro::CoroTask<dstd::Result<bool>> parallel_dispatcher(
             if (!msg || !msg->starved) co_return msg;
             plan->buffers.trim();
             for (auto& v : visitors) {
-                // The next call of the visitor gives its error.
                 auto drained = co_await v.get().drain_pending();
-                std::move(drained).discard();
+                if (!drained && !drain_error) drain_error = drained.error();
             }
             msg->starved->release(1);
         }
@@ -1714,6 +1715,7 @@ static dftracer::utils::coro::CoroTask<dstd::Result<bool>> parallel_dispatcher(
                 auto consumed = co_await consume(*chan, budget.get());
                 if (!consumed) co_return consumed;
             }
+            if (drain_error) co_return *drain_error;
             if (r + plan->ring.size() < ranges)
                 plan->open(r + plan->ring.size());
             plan->permits.release(1);

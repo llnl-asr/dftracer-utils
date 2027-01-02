@@ -335,6 +335,60 @@ std::uint64_t bytes_of(dstd::Span<const DataFrame> frames) {
     return bytes;
 }
 
+// Right rows as they are read. A split writes small pieces, and the columns of
+// one share heap pages, so join_rows() would free no page before the last
+// column. Pieces are thus joined until each column has pages of its own, when
+// that takes little of the `room` that was asked for.
+class RowGather {
+   public:
+    explicit RowGather(std::uint64_t room) : room_(room) {}
+
+    void add(DataFrame rows) {
+        const std::uint64_t most = rows.columns.size() * COLUMN_BYTES;
+        const std::uint64_t bytes = spill::columns_bytes(rows.columns);
+        can_join_ = most <= room_ / share::SMALL;
+        if (small_bytes_ + bytes > most) join_small();
+        bytes_ += bytes;
+        small_bytes_ += bytes;
+        parts_.push_back(std::move(rows));
+    }
+    std::uint64_t bytes() const noexcept { return bytes_; }
+    dstd::Vector<DataFrame> take() && {
+        join_small();
+        return std::move(parts_);
+    }
+
+   private:
+    // Two heap pages. A column just over one page would waste most of a second.
+    static constexpr std::uint64_t COLUMN_BYTES = std::uint64_t{128} << 10;
+
+    // With no room for the copy the pieces stay as they are.
+    void join_small() {
+        small_bytes_ = 0;
+        const std::size_t from = std::exchange(joined_, parts_.size());
+        const auto small = dstd::Span<const DataFrame>(parts_).subspan(from);
+        if (!can_join_ || small.size() < 2 ||
+            concat_how_for(small) != ConcatHow::Vertical)
+            return;
+        dstd::Vector<const DataFrame*> ptrs;
+        ptrs.reserve(small.size());
+        for (const DataFrame& f : small) ptrs.push_back(&f);
+        auto one = concat(ptrs, ConcatHow::Vertical);
+        if (!one) return;
+        parts_.resize(from);
+        parts_.push_back(std::move(*one));
+        joined_ = parts_.size();
+    }
+
+    std::uint64_t room_;
+    std::uint64_t bytes_ = 0;
+    std::uint64_t small_bytes_ = 0;
+    bool can_join_ = false;
+    // The parts before this one stay as they are.
+    std::size_t joined_ = 0;
+    dstd::Vector<DataFrame> parts_;
+};
+
 // `rows` rows of `frames` from row `at` on, shared.
 dstd::Result<dstd::Vector<DataFrame>> rows_from(
     dstd::Span<const DataFrame> frames, std::int64_t at, std::int64_t rows) {
@@ -860,20 +914,22 @@ coro::CoroTask<FrameResult> GraceJoin::next_frame(
     co_return dstd::Optional<DataFrame>(morsel_rows(names, std::move(*m)));
 }
 
-// All rows of `from`, for which the caller has asked.
+// All rows of `from`, for which the caller has asked `room` bytes. The heap
+// counts the rows that came, so they leave the promise.
 coro::CoroTask<dstd::Result<dstd::Vector<DataFrame>>> GraceJoin::read_right(
-    spill::Spool& from, std::int64_t max_rows) {
+    spill::Spool& from, std::int64_t max_rows, std::uint64_t room) {
     auto reader = from.reader();
     if (!reader) co_return reader.error();
-    dstd::Vector<DataFrame> out;
+    RowGather out(room);
     for (;;) {
         auto task = (*reader)->next(max_rows);
         auto m = co_await std::move(task).or_fail();
         if (!m) break;
         count_read_rows(m->rows);
-        out.push_back(morsel_rows(right_names_, std::move(*m)));
+        out.add(morsel_rows(right_names_, std::move(*m)));
+        keep(out.bytes(), dstd::bits::sub_sat(room, out.bytes()));
     }
-    co_return out;
+    co_return std::move(out).take();
 }
 
 DataFrame GraceJoin::empty_right() const {
@@ -1321,11 +1377,11 @@ coro::CoroTask<dstd::Result<dstd::Vector<DataFrame>>> GraceJoin::read_group(
     const auto asked = co_await std::move(asking);
     if (!asked) co_return asked.error();
     if (is_all) {
-        auto reading = read_right(run, max_rows);
+        auto reading = read_right(run, max_rows, size);
         co_return co_await std::move(reading);
     }
     keep(0, size);
-    dstd::Vector<DataFrame> parts;
+    RowGather rows(size);
     const auto pick = [&](DataFrame f) -> dstd::Result<void> {
         DFTRACER_UTILS_TRY(auto key_columns, flat_keys(f, right_key_));
         RowKeys keys(std::move(key_columns));
@@ -1339,7 +1395,8 @@ coro::CoroTask<dstd::Result<dstd::Vector<DataFrame>>> GraceJoin::read_group(
         const auto picks = in_group.of(0);
         if (picks.empty()) return {};
         DFTRACER_UTILS_TRY(f.columns, take_rows(f.columns, picks));
-        parts.push_back(std::move(f));
+        rows.add(std::move(f));
+        keep(rows.bytes(), dstd::bits::sub_sat(size, rows.bytes()));
         return {};
     };
     auto reader = run.reader();
@@ -1352,7 +1409,7 @@ coro::CoroTask<dstd::Result<dstd::Vector<DataFrame>>> GraceJoin::read_group(
         auto picked = pick(std::move(*frame));
         if (!picked) co_return picked.error();
     }
-    co_return parts;
+    co_return std::move(rows).take();
 }
 
 // Reads the right rows of the next key group of a nest into `rows`. False after
@@ -1849,7 +1906,7 @@ coro::CoroTask<dstd::Result<bool>> GraceJoin::start_whole(
     const auto asked = co_await std::move(asking);
     dstd::Result<dstd::Vector<DataFrame>> rows;
     if (asked) {
-        auto reading = read_right(p.right, max_rows);
+        auto reading = read_right(p.right, max_rows, need);
         rows = co_await std::move(reading);
     } else {
         rows = asked.error();

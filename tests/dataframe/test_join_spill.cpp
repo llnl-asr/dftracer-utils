@@ -1960,14 +1960,20 @@ TEST_SUITE("join spill") {
         // Two keys of 16 MiB in fixed-width columns, and 200 small ones.
         constexpr std::uint64_t BUDGET = MIB;
         constexpr std::int64_t KEYS = 202;
-        const dstd::Vector<std::int64_t> keys = keys_no_split_cuts(KEYS, 32);
+        const dstd::Vector<std::int64_t> keys = keys_no_split_cuts(KEYS, 64);
         const DataFrame right = fixed_rows(keys, 2, 32 * MIB);
         const DataFrame left =
             test_types::frame({"k"}, Series::flat_i64(keys.data(), KEYS));
         auto join = spilled_nest(left, right, BUDGET, 16'000);
+#if DFTRACER_UTILS_TEST_PROBES
+        const std::uint64_t splits = g_grace_split_count.load();
+#endif
         NestCount seen;
         const std::size_t peak = dftu_utils_test::peak_of(
             [&] { seen = dftu_utils_test::ok(drained(*join)); });
+#if DFTRACER_UTILS_TEST_PROBES
+        CHECK(g_grace_split_count.load() - splits == 1);
+#endif
         CHECK(seen.rows == KEYS);
         CHECK(seen.listed == right.num_rows());
         CAPTURE(peak);
@@ -2166,7 +2172,7 @@ TEST_SUITE("join spill") {
         constexpr std::int64_t KEYS = 203;
         constexpr std::size_t STEP = 2 * MIB;
         constexpr int RUNS = 30;
-        const dstd::Vector<std::int64_t> keys = keys_no_split_cuts(KEYS, 32);
+        const dstd::Vector<std::int64_t> keys = keys_no_split_cuts(KEYS, 64);
         const DataFrame left =
             test_types::frame({"k"}, Series::flat_i64(keys.data(), KEYS));
         DataFrame right;
@@ -2179,17 +2185,19 @@ TEST_SUITE("join spill") {
                 auto join = spilled_nest(left, right, MIB, morsel);
                 const CapGuard cap(
                     cap_with(static_cast<std::size_t>(run) * STEP));
+                const std::uint64_t splits = g_grace_split_count.load();
                 const auto seen = drained(*join);
                 if (seen.has_value()) {
                     ++fitted;
+                    CHECK(g_grace_split_count.load() - splits == 1);
                     CHECK(seen->rows == KEYS);
                     CHECK(seen->listed == right.num_rows());
                 } else {
                     ++refused;
                     dftu_utils_test::expect_condition(
                         seen, dstd::Condition::OutOfMemory);
-                    // With 40 MiB of room nothing is refused.
-                    CHECK(run * STEP < 40 * MIB);
+                    // The rows of the key are there once, beside their index.
+                    CHECK(run * STEP < 26 * MIB);
                 }
             }
             CHECK(fitted > 0);

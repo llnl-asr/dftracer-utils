@@ -305,7 +305,7 @@ class GraceJoin final : public Offer {
         Cursor& from, std::uint64_t largest,
         dstd::Span<const dstd::SharedString> names, std::int64_t max_rows);
     coro::CoroTask<dstd::Result<dstd::Vector<DataFrame>>> read_right(
-        spill::Spool& from, std::int64_t max_rows);
+        spill::Spool& from, std::int64_t max_rows, std::uint64_t room);
     DataFrame empty_right() const;
     coro::CoroTask<dstd::Result<dstd::Vector<DataFrame>>> right_block(
         std::int64_t max_rows);

@@ -16,6 +16,12 @@ namespace dftracer::utils::runtime::scheduler {
 /// a full @ref LocalQueue. FIFO. Thread safe.
 class InjectQueue {
    public:
+    /// The tasks that fit before a push takes memory: a wake cannot fail, and
+    /// most of them come when other memory is refused.
+    static constexpr std::size_t START_CAPACITY = 2048;
+
+    InjectQueue();
+
     void push(void* task);
     void push_batch(void* const* tasks, std::size_t count, void* last);
 

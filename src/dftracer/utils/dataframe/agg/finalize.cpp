@@ -6,11 +6,13 @@
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/decimal_arith.h>
 #include <dftracer/utils/dataframe/internal/float16.h>
+#include <dftracer/utils/dataframe/internal/lost_digits.h>
 #include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/quantile_lerp.h>
 #include <dftracer/utils/dataframe/internal/text_writer.h>
 #include <dftracer/utils/dataframe/kernels/cast.h>
 #include <dftracer/utils/dataframe/kernels/stats.h>
+#include <dftracer/utils/dstd/big_endian.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/raw_buffer.h>
@@ -323,34 +325,80 @@ double parsed_float(dstd::StringView text) {
     return static_cast<double>(static_cast<float>(parsed<double>(text)));
 }
 
+// Calls `make` with how the text of a number of type `et` in a set gives its
+// value, and with the order of the values.
+template <class Make>
+auto with_numbers(TypeId et, Make&& make) {
+    switch (col_domain(et)) {
+        case FieldStatDomain::F64: {
+            const auto less = [](double a, double b) {
+                return total_order_key(a) < total_order_key(b);
+            };
+            return et == TypeId::Float32 ? make(&parsed_float, less)
+                                         : make(&parsed<double>, less);
+        }
+        case FieldStatDomain::U64:
+            return make(&parsed<std::uint64_t>, std::less<>{});
+        case FieldStatDomain::I64:
+            break;
+    }
+    return make(&parsed<std::int64_t>, std::less<>{});
+}
+
+// The `n` items of the typed set of spec `spec` as a column. The set holds the
+// text of each (decimal, shortest round-trip floats, 0/1 bools, the raw bytes
+// of a Decimal128). `texts()` gives those that stay as they are, and
+// `numbers(to, parse, less)` writes the values of the others, both in order.
+template <class Texts, class Numbers>
+dstd::Result<Series> set_items(const AggState& st, std::size_t spec,
+                               std::int64_t n, const Texts& texts,
+                               const Numbers& numbers) {
+    const DataType type = agg_set_item_type(st, spec);
+    if (type.id == TypeId::String || type.id == TypeId::Decimal128) {
+        DFTRACER_UTILS_TRY(const dstd::Span<const dstd::StringView> all,
+                           texts());
+        const auto text_at = [&](std::int64_t i) {
+            return all[static_cast<std::size_t>(i)];
+        };
+        return type.id == TypeId::String
+                   ? filled_text(type.id, n, text_at)
+                   : bytes_column(type, sizeof(I128), n, text_at);
+    }
+    DFTRACER_UTILS_TRY(
+        BufferView cells,
+        try_make_buffer(static_cast<std::size_t>(n) * sizeof(std::uint64_t)));
+    with_numbers(agg_set_value_type(st, spec),
+                 [&]<class T>(T parse(dstd::StringView), const auto& less) {
+                     numbers(reinterpret_cast<T*>(writable(cells)), parse,
+                             less);
+                 });
+    const auto value_at = [&](std::int64_t i) {
+        return reinterpret_cast<const std::int64_t*>(cells.data())[i];
+    };
+    if (is_temporal_type(type.id)) return temporal_column(type, n, value_at);
+    if (type.id != TypeId::Bool) return flat_over(type.id, std::move(cells), n);
+    DFTRACER_UTILS_TRY(MarkedBits out, MarkedBits::try_make(n));
+    for (std::int64_t i = 0; i < n; ++i) out.set(i, value_at(i) == 1);
+    return out.finish();
+}
+
 // A typed SetUnion: each group's set as a list of the element type, ascending.
-// The set holds element text (decimal, shortest round-trip floats, 0/1 bools,
-// a Decimal128's raw bytes), parsed back here; an element type the state never
-// saw falls back to string. Dates, timestamps and decimals keep their type.
 dstd::Result<Series> set_list_column(const AggState& st, std::size_t spec,
                                      std::int64_t ng) {
     const auto slot = static_cast<std::size_t>(st.spec_set[spec]);
-    const double p = st.specs[spec].param;
-    TypeId et = p >= 2.0 ? static_cast<TypeId>(static_cast<int>(p) - 1)
-                         : TypeId::String;
-    if (et == TypeId::LargeString) et = TypeId::String;
     DFTRACER_UTILS_TRY(ListPlaces places,
                        list_places(st, spec, ng, [&](std::int64_t g) {
                            return set_at(st, slot, g).size();
                        }));
-    const auto n = static_cast<std::int64_t>(places.items);
-    const DataType held =
-        slot < st.set_elem_type.size() ? st.set_elem_type[slot] : DataType{};
-    const auto as_list = [&](Series child) {
-        return list_over(std::move(places.offsets), std::move(child), ng);
-    };
-
-    if (et == TypeId::String || et == TypeId::Decimal128) {
-        SortedTexts sorted, all;
+    SortedTexts all;
+    const auto texts =
+        [&]() -> dstd::Result<dstd::Span<const dstd::StringView>> {
+        const bool is_text = agg_set_value_type(st, spec) == TypeId::String;
+        SortedTexts sorted;
         DFTRACER_UTILS_TRY_VOID(all.try_reserve(places.items));
         for (std::int64_t g = 0; g < ng; ++g) {
             const AggState::StringSet& gset = set_at(st, slot, g);
-            if (et == TypeId::String)
+            if (is_text)
                 DFTRACER_UTILS_TRY_VOID(sort_set(gset, sorted, std::less<>{}));
             else
                 DFTRACER_UTILS_TRY_VOID(sort_set(
@@ -359,71 +407,98 @@ dstd::Result<Series> set_list_column(const AggState& st, std::size_t spec,
                     }));
             for (const dstd::StringView x : sorted) all.push_back(x);
         }
-        const auto text_at = [&](std::int64_t i) {
-            return all[static_cast<std::size_t>(i)];
-        };
-        DataType as_bytes = scalar(TypeId::Decimal128);
-        as_bytes.set_decimal(held.decimal_precision(), held.decimal_scale());
-        DFTRACER_UTILS_TRY(
-            Series child,
-            et == TypeId::String
-                ? filled_text(TypeId::String, n, text_at)
-                : bytes_column(as_bytes, sizeof(I128), n, text_at));
-        return as_list(std::move(child));
-    }
-
+        return dstd::Span<const dstd::StringView>(all.data(), all.size());
+    };
     // The values of each group, parsed straight into the child and sorted
     // there.
-    const auto numbers = [&]<class T>(T parse(dstd::StringView),
-                                      auto&& less) -> dstd::Result<BufferView> {
-        DFTRACER_UTILS_TRY(BufferView cells,
-                           try_make_buffer(places.items * sizeof(T)));
-        T* to = reinterpret_cast<T*>(writable(cells));
+    const auto numbers = [&]<class T>(T* to, T parse(dstd::StringView),
+                                      const auto& less) {
         for (std::int64_t g = 0; g < ng; ++g) {
             T* const from = to;
             for (const dstd::StringView x : set_at(st, slot, g))
                 *to++ = parse(x);
             std::sort(from, to, less);
         }
-        return cells;
     };
-    const FieldStatDomain dom = col_domain(et);
-    const bool is_date =
-        et == TypeId::Date32 || et == TypeId::Date64 || et == TypeId::Timestamp;
-    if (dom == FieldStatDomain::F64) {
-        const auto less = [](double a, double b) {
-            return total_order_key(a) < total_order_key(b);
-        };
-        DFTRACER_UTILS_TRY(BufferView cells,
-                           et == TypeId::Float32
-                               ? numbers(&parsed_float, less)
-                               : numbers(&parsed<double>, less));
-        return as_list(flat_over(TypeId::Float64, std::move(cells), n));
-    }
-    if (dom == FieldStatDomain::U64) {
-        DFTRACER_UTILS_TRY(BufferView cells,
-                           numbers(&parsed<std::uint64_t>, std::less<>{}));
-        return as_list(flat_over(TypeId::Uint64, std::move(cells), n));
-    }
-    DFTRACER_UTILS_TRY(BufferView cells,
-                       numbers(&parsed<std::int64_t>, std::less<>{}));
-    if (!is_date && et != TypeId::Bool)
-        return as_list(flat_over(TypeId::Int64, std::move(cells), n));
-    const auto* const values =
-        reinterpret_cast<const std::int64_t*>(cells.data());
-    if (is_date) {
-        DFTRACER_UTILS_TRY(
-            Series child,
-            temporal_column(held.id == et ? held : scalar(et), n,
-                            [&](std::int64_t i) { return values[i]; }));
-        return as_list(std::move(child));
-    }
-    DFTRACER_UTILS_TRY(MarkedBits child, MarkedBits::try_make(n));
-    for (std::int64_t i = 0; i < n; ++i) child.set(i, values[i] == 1);
-    return as_list(child.finish());
+    DFTRACER_UTILS_TRY(
+        Series items,
+        set_items(st, spec, static_cast<std::int64_t>(places.items), texts,
+                  numbers));
+    return list_over(std::move(places.offsets), std::move(items), ng);
+}
+
+constexpr std::uint64_t SIGN_BIT = std::uint64_t{1} << 63;
+
+// The bytes of `text` from `at` on as a number that compares as they do, with
+// zeros for those that it lacks.
+std::uint64_t text_word(dstd::StringView text, std::size_t at) {
+    std::uint8_t bytes[sizeof(std::uint64_t)] = {};
+    if (at < text.size())
+        std::memcpy(bytes, text.data() + at,
+                    std::min(text.size() - at, sizeof(bytes)));
+    return dstd::read_be<std::uint64_t>(bytes);
 }
 
 }  // namespace
+
+TypeId agg_set_value_type(const AggState& st, std::size_t spec) {
+    const double p = st.specs[spec].param;
+    if (p < 2.0) return TypeId::String;
+    const auto type = static_cast<TypeId>(static_cast<int>(p) - 1);
+    return type == TypeId::LargeString ? TypeId::String : type;
+}
+
+DataType agg_set_item_type(const AggState& st, std::size_t spec) {
+    const TypeId type = agg_set_value_type(st, spec);
+    const auto slot = static_cast<std::size_t>(st.spec_set[spec]);
+    const DataType held =
+        slot < st.set_elem_type.size() ? st.set_elem_type[slot] : DataType{};
+    return set_union_element_type(held.id == type ? held : scalar(type));
+}
+
+dstd::Result<Series> agg_set_items(const AggState& st, std::size_t spec,
+                                   dstd::Span<const dstd::StringView> texts) {
+    return set_items(
+        st, spec, static_cast<std::int64_t>(texts.size()),
+        [&]() -> dstd::Result<dstd::Span<const dstd::StringView>> {
+            return texts;
+        },
+        [&]<class T>(T* to, T parse(dstd::StringView), const auto&) {
+            std::transform(texts.begin(), texts.end(), to, parse);
+        });
+}
+
+ItemWords agg_set_words(TypeId type, dstd::StringView text) {
+    if (type == TypeId::String) return {text_word(text, 0), text_word(text, 8)};
+    if (type == TypeId::Decimal128) {
+        const I128 v = load_i128(text.data());
+        return {static_cast<std::uint64_t>(v >> 64) ^ SIGN_BIT,
+                static_cast<std::uint64_t>(v)};
+    }
+    return with_numbers(type, [&]<class T>(T parse(dstd::StringView),
+                                           const auto&) {
+        const T value = parse(text);
+        if constexpr (std::is_same_v<T, double>)
+            return ItemWords{total_order_key(value), 0};
+        else if constexpr (std::is_same_v<T, std::int64_t>)
+            return ItemWords{static_cast<std::uint64_t>(value) ^ SIGN_BIT, 0};
+        else
+            return ItemWords{value, 0};
+    });
+}
+
+ItemWords agg_list_words(const OrderKey& by) {
+    // An integer that no double equals is beside the double next to it.
+    const auto words = [](auto value) {
+        return ItemWords{
+            sortable_key(static_cast<double>(value)),
+            static_cast<std::uint64_t>(lost_by_double(value)) ^ SIGN_BIT};
+    };
+    if (by.kind == 2) return words(std::bit_cast<std::int64_t>(by.bits));
+    if (by.kind == 3) return words(by.bits);
+    return {sortable_key(positive_zero(std::bit_cast<double>(by.bits))),
+            SIGN_BIT};
+}
 
 // The error for a JSON key column past one column's text: JSON has no Large
 // form.

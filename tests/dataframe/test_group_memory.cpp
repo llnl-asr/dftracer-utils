@@ -2557,8 +2557,11 @@ TEST_CASE("a group of a list past the budget gives its rows and one warning") {
     const std::int64_t key[] = {7};
     const DataFrame in = values_of(key, ROWS);
     const dstd::Vector<GroupAgg> aggs{
-        agg(Agg::ListSorted, "v", "l", static_cast<double>(ROWS), "v")};
+        agg(Agg::TopK, "v", "l", static_cast<double>(ROWS), "v")};
     const DataFrame want = answer(in, aggs);
+    const dstd::Vector<GroupAgg> whole{
+        agg(Agg::ListSorted, "v", "l", 0.0, "v")};
+    const DataFrame want_whole = answer(in, whole);
     const SpillDir dir;
     {
         // A query warns one time, and other cases ran in the pool of this one.
@@ -2581,10 +2584,20 @@ TEST_CASE("a group of a list past the budget gives its rows and one warning") {
     Fed run(in, aggs, 2 * MIB);
     ok(run.give_all(in, 16384));
     static_cast<void>(ok(run.op->spill()));
-    const CapGuard guard(cap_with(3 * MIB));
-    if (!cap_holds()) return;
-    const auto refused = run.groups();
-    dftu_utils_test::expect_condition(refused, dstd::Condition::OutOfMemory);
+    Fed on_disk(in, whole, 2 * MIB);
+    ok(on_disk.give_all(in, 16384));
+    static_cast<void>(ok(on_disk.op->spill()));
+    dstd::Optional<DataFrame> got;
+    {
+        const CapGuard guard(cap_with(3 * MIB));
+        if (!cap_holds()) return;
+        const auto refused = run.groups();
+        dftu_utils_test::expect_condition(refused,
+                                          dstd::Condition::OutOfMemory);
+        // A list with no bound is sorted on disk.
+        got = ok(on_disk.groups());
+    }
+    check_same(*got, want_whole);
 }
 
 // One key with a number and a text of each row that no other row has.

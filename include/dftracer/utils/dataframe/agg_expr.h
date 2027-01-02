@@ -97,8 +97,9 @@ AggExprSpec agg_set_union(Expr value, dstd::String out = "set_union",
 /// `by` column and lacks it, a value of a type its op does not take, and any
 /// @ref eval or @ref group_agg error come back as an error result. When an
 /// explicit hard cap has no room for the groups, they go through part files on
-/// disk, and then come in no set order. With no key only an exact quantile and
-/// the time of intervals go there. A computed key column stays in memory.
+/// disk, and then come in no set order. With no key only an exact quantile, a
+/// sorted list, a set union and the time of intervals go there. A computed key
+/// column stays in memory.
 dstd::Result<DataFrame> group_agg_expr(
     dstd::Span<const Expr> keys, dstd::Span<const AggExprSpec> specs,
     dstd::Span<const Series* const> inputs,

@@ -33,13 +33,14 @@ class ValueWriter {
     using StopCheck = common::SpillFile::StopCheck;
 
     /// A column of `rows` rows, exact. `type` is a List of texts or of values
-    /// of a fixed size, or a text type. `name` is for the errors. What the
-    /// writer needs past `promise` is asked here, and is an OutOfMemory error
-    /// when it is not there. The caller keeps `promise` while the writer lives.
+    /// of a fixed size, or a text type. `name` is for the errors. The caller
+    /// has `room` bytes for the writer while it lives. What that needs past
+    /// them is asked here, and is an OutOfMemory error when it is not there.
     /// `stop` is asked once a block, and its error ends the work.
-    static dstd::Result<ValueWriter> try_make(
-        dstd::SharedString name, DataType type, std::int64_t rows,
-        const memory::Reservation& promise, StopCheck stop = {});
+    static dstd::Result<ValueWriter> try_make(dstd::SharedString name,
+                                              DataType type, std::int64_t rows,
+                                              std::uint64_t room,
+                                              StopCheck stop = {});
     /// The buffers of a column of `type` that are live at once, at their least.
     /// A list column also takes ROW_BYTES for each row and for one more.
     static std::uint64_t least_bytes(const DataType& type) noexcept;

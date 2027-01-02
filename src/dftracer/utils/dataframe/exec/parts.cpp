@@ -43,7 +43,9 @@ bool make_flat(dstd::Vector<Series>& columns) {
 }
 
 bool is_in_file(const dftu_series& s) {
+    // Texts that are all empty have only offsets there.
     return spill::is_in_part_file(s.data) ||
+           spill::is_in_part_file(s.offsets) ||
            std::ranges::any_of(s.nested, [](const dftu_nested& n) {
                return is_in_file(*n.series);
            });
@@ -68,7 +70,8 @@ bool is_same_but_width(const dftu_series& a, const dftu_series& b) {
 
 // Gives the texts of `pieces`, which are is_same_but_width() and have no other
 // owner, one width.
-dstd::Result<void> meet_widths(dstd::Span<dftu_series* const> pieces) {
+dstd::Result<void> meet_widths(dstd::Span<dftu_series* const> pieces,
+                               const common::SpillFile::StopCheck& stop) {
     if (is_text_field_type(pieces.front()->type)) {
         dstd::Vector<dftu_series*> narrow;
         for (dftu_series* piece : pieces)
@@ -76,7 +79,8 @@ dstd::Result<void> meet_widths(dstd::Span<dftu_series* const> pieces) {
         if (narrow.empty() || narrow.size() == pieces.size()) return {};
         const dstd::Vector<const dftu_series*> texts(narrow.begin(),
                                                      narrow.end());
-        DFTRACER_UTILS_TRY(auto offsets, spill::PartFile::widen_offsets(texts));
+        DFTRACER_UTILS_TRY(auto offsets,
+                           spill::PartFile::widen_offsets(texts, stop));
         for (std::size_t i = 0; i < narrow.size(); ++i) {
             narrow[i]->offsets = std::move(offsets[i]);
             narrow[i]->type = wide_text_type(narrow[i]->type);
@@ -92,13 +96,14 @@ dstd::Result<void> meet_widths(dstd::Span<dftu_series* const> pieces) {
             child = adopt_series(new dftu_series(*child));
             children.push_back(child.get());
         }
-        DFTRACER_UTILS_TRY_VOID(meet_widths(children));
+        DFTRACER_UTILS_TRY_VOID(meet_widths(children, stop));
     }
     return {};
 }
 
 // The chunks of one column whose types differ, joined.
-dstd::Result<Series> join_types(dstd::Vector<Series> chunks) {
+dstd::Result<Series> join_types(dstd::Vector<Series> chunks,
+                                const common::SpillFile::StopCheck& stop) {
     const bool keeps_text =
         std::ranges::any_of(
             chunks, [](const Series& s) { return is_in_file(*s.handle()); }) &&
@@ -112,7 +117,7 @@ dstd::Result<Series> join_types(dstd::Vector<Series> chunks) {
         s = s.share();
         pieces.push_back(s.handle());
     }
-    DFTRACER_UTILS_TRY_VOID(meet_widths(pieces));
+    DFTRACER_UTILS_TRY_VOID(meet_widths(pieces, stop));
     return chunked_column(std::move(chunks));
 }
 
@@ -228,14 +233,18 @@ dstd::Vector<DataFrame> PartHolder::take() {
 }
 
 PartJoin::PartJoin(dstd::Vector<DataFrame> parts, ConcatPlan plan,
-                   memory::Reservation room)
-    : room_(std::move(room)), parts_(std::move(parts)), plan_(std::move(plan)) {
+                   memory::Reservation room, StopCheck stop)
+    : room_(std::move(room)),
+      parts_(std::move(parts)),
+      plan_(std::move(plan)),
+      stop_(std::move(stop)) {
     out_.names = plan_.names();
     out_.columns.resize(out_.names.size());
     failed_.resize(out_.columns.size());
 }
 
-dstd::Result<PartJoin> PartJoin::make(dstd::Vector<DataFrame> parts) {
+dstd::Result<PartJoin> PartJoin::make(dstd::Vector<DataFrame> parts,
+                                      StopCheck stop) {
     // Room for a chunk of each part and column, with its first row, and two
     // lists of the parts for the column at hand.
     memory::Reservation room;
@@ -264,7 +273,8 @@ dstd::Result<PartJoin> PartJoin::make(dstd::Vector<DataFrame> parts) {
     for (const DataFrame& p : parts) ptrs.push_back(&p);
     auto plan = ConcatPlan::make(ptrs, concat_how_for(parts));
     if (!plan) return plan.error();
-    return PartJoin(std::move(parts), std::move(*plan), std::move(room));
+    return PartJoin(std::move(parts), std::move(*plan), std::move(room),
+                    std::move(stop));
 }
 
 void PartJoin::join(std::size_t c) {
@@ -277,7 +287,7 @@ void PartJoin::join(std::size_t c) {
         return s.data_type() == chunks->front().data_type();
     });
     auto column = is_one_type ? chunked_column(std::move(*chunks))
-                              : join_types(std::move(*chunks));
+                              : join_types(std::move(*chunks), stop_);
     if (column)
         out_.columns[c] = std::move(*column);
     else
@@ -290,11 +300,12 @@ dstd::Result<DataFrame> PartJoin::finish() {
     return std::move(out_);
 }
 
-dstd::Result<DataFrame> join_parts_now(dstd::Vector<DataFrame> parts) {
+dstd::Result<DataFrame> join_parts_now(dstd::Vector<DataFrame> parts,
+                                       PartJoin::StopCheck stop) {
     if (parts.empty()) return DataFrame{};
     // Concat cannot rejoin a nested column, which a single part may carry.
     if (parts.size() == 1) return std::move(parts.front());
-    auto made = PartJoin::make(std::move(parts));
+    auto made = PartJoin::make(std::move(parts), std::move(stop));
     if (!made) return made.error();
     for (std::size_t c = 0; c < made->num_columns(); ++c) made->join(c);
     return made->finish();

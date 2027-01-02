@@ -6,12 +6,10 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/frame_values.h>
 #include <dataframe/group_by_runs.h>
-#include <dataframe/peak_sampler.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg_expr.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/internal/step_loop.h>
-#include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/ops/group_by.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/span.h>
@@ -26,7 +24,6 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -93,35 +90,6 @@ dstd::Vector<GroupAgg> all_kinds() {
     return out;
 }
 
-// A part never splits, and its sort has the least room that it can go with.
-struct OneLevel : Forced {
-    explicit OneLevel(std::uint64_t sort_bytes = 1) {
-        ops::group_by_probe().max_depth = 0;
-        ops::group_by_probe().sort_bytes = sort_bytes;
-    }
-};
-
-// The groups of a plan in the order of their keys.
-dstd::Result<DataFrame> run(const DataFrame& in,
-                            dstd::Span<const dstd::String> keys,
-                            dstd::Vector<GroupAgg> aggs, std::uint64_t budget) {
-    const LazyFrame rows = scan(in, {4096});
-    dstd::Vector<dstd::String> by(keys.begin(), keys.end());
-    auto got = collected(
-        rows.group_by(std::move(by), std::move(aggs)).memory_budget(budget),
-        4096);
-    if (!got || keys.empty()) return got;
-    return by_key(*got);
-}
-
-DataFrame in_memory(const DataFrame& in, dstd::Span<const dstd::String> keys,
-                    dstd::Span<const GroupAgg> aggs) {
-    return keys.empty() ? ok(in.reduce(aggs))
-                        : by_key(ok(in.group_by(keys, aggs)));
-}
-
-const dstd::Vector<dstd::String> NO_KEYS{};
-
 // Sets the budget of the process for the operations on whole tables.
 struct ProcessBudget : ConfigGuard {
     explicit ProcessBudget(std::size_t budget)
@@ -159,8 +127,8 @@ TEST_CASE("the time of intervals of one large group is swept from disk") {
             CAPTURE(aggs.front().out);
             CAPTURE(keys.size());
             const Counts before;
-            check_same(ok(run(in, keys, aggs, SMALL)),
-                       in_memory(in, keys, aggs));
+            check_same(ok(lazy_groups(in, keys, aggs, SMALL)),
+                       table_groups(in, keys, aggs));
             CHECK(before.since().sorted > 0);
             CHECK(before.since().sort_runs > 2);
             CHECK(dir.empty());
@@ -182,7 +150,7 @@ TEST_CASE("a reduction of a table in memory goes to disk past the budget") {
     // The state of these is as large on disk.
     const Counts again;
     static_cast<void>(ok(in.reduce(dstd::Vector<GroupAgg>{
-        agg(Agg::Sum, "v", "s"), agg(Agg::SetUnion, "v", "set")})));
+        agg(Agg::Sum, "v", "s"), agg(Agg::TopK, "v", "top", 1e5, "v")})));
     CHECK(again.since().runs == 0);
 }
 
@@ -191,11 +159,11 @@ TEST_CASE("a fold that memory refuses goes to disk") {
     const SpillDir dir;
     for (const dstd::Vector<dstd::String>& keys : {by_k(), NO_KEYS}) {
         CAPTURE(keys.size());
-        const DataFrame want = in_memory(in, keys, all_kinds());
+        const DataFrame want = table_groups(in, keys, all_kinds());
         const CapGuard guard(cap_with(6 * MIB));
         if (!cap_holds()) return;
         const Counts before;
-        check_same(in_memory(in, keys, all_kinds()), want);
+        check_same(table_groups(in, keys, all_kinds()), want);
         CHECK(before.since().sorted == 1);
         CHECK(dir.empty());
     }
@@ -219,8 +187,8 @@ TEST_CASE("groups of intervals that fit open no sort") {
     ops::group_by_probe().spill_at = ops::GroupByProbe::EVERY;
     for (const dstd::Vector<dstd::String>& keys : {by_k(), NO_KEYS}) {
         const Counts before;
-        check_same(ok(run(in, keys, all_kinds(), 4 * MIB)),
-                   in_memory(in, keys, all_kinds()));
+        check_same(ok(lazy_groups(in, keys, all_kinds(), 4 * MIB)),
+                   table_groups(in, keys, all_kinds()));
         CHECK(before.since().written > 0);
         CHECK(before.since().sorted == 0);
     }
@@ -236,27 +204,7 @@ TEST_CASE("one busy group of 20 times the budget keeps to it until it leaves") {
         // The points alone take 48 bytes a row, and twice that in a table.
         const dstd::Vector<GroupAgg> aggs =
             has_median ? all_kinds() : busy_family();
-        const DataFrame want = in_memory(in, NO_KEYS, aggs);
-        const SpillDir dir;
-        std::size_t start = 0;
-        dstd::Optional<dftu_utils_test::PeakSampler> sampler;
-        const LazyFrame plan = scan(in, {MORSEL},
-                                    [&](std::int64_t i) -> dstd::Result<void> {
-                                        if (i == 0) {
-                                            start = dftu_utils_test::live();
-                                            sampler.emplace();
-                                        }
-                                        return {};
-                                    })
-                                   .group_by(NO_KEYS, aggs)
-                                   .memory_budget(BUDGET);
-        const Counts before;
-        const DataFrame got = ok(collected(plan, MORSEL));
-        const std::size_t most = sampler->stop() - start;
-        CAPTURE(most);
-        CHECK(most <= BUDGET * 5 / 4);
-        CHECK(before.since().sorted == 1);
-        check_same(got, want);
+        check_one_group_peak(in, aggs, MORSEL, BUDGET);
     }
 }
 
@@ -376,14 +324,14 @@ TEST_CASE("each request for room of a sort that is refused ends well") {
     const SpillDir dir;
     const OneLevel forced;
     for (const dstd::Vector<dstd::String>& keys : {by_k(), NO_KEYS}) {
-        const DataFrame want = in_memory(in, keys, all_kinds());
+        const DataFrame want = table_groups(in, keys, all_kinds());
         int refused = 0;
         int sorted = 0;
         for (int nth = 1;; ++nth) {
             CAPTURE(nth);
             const Counts before;
             g_refused_ask = nth;
-            const auto got = run(in, keys, all_kinds(), SMALL);
+            const auto got = lazy_groups(in, keys, all_kinds(), SMALL);
             const bool is_past = g_refused_ask.exchange(0) != 0;
             sorted += before.since().sorted > 0;
             CHECK(dir.empty());
@@ -404,7 +352,7 @@ TEST_CASE("each request for room of a sort that is refused ends well") {
 
 TEST_CASE("a sort under a hard limit gives the rows or a clear error") {
     const DataFrame in = intervals(40'000, 3);
-    const DataFrame want = in_memory(in, by_k(), all_kinds());
+    const DataFrame want = table_groups(in, by_k(), all_kinds());
     const SpillDir dir;
     const OneLevel forced(MIB);
     bool has_rows = false;
@@ -442,14 +390,10 @@ TEST_CASE("a sort under a hard limit gives the rows or a clear error") {
 
 TEST_CASE("a sort of intervals with no disk is an error and leaves no file") {
     const DataFrame in = intervals(HOT_ROWS, 3);
-    const DataFrame want = in_memory(in, NO_KEYS, all_kinds());
+    const DataFrame want = table_groups(in, NO_KEYS, all_kinds());
     const OneLevel forced;
     dftu_utils_test::SpillFolders folders;
-    // A full folder sends the files to the next one.
-    folders.first.room = 16 << 10;
-    check_same(ok(run(in, NO_KEYS, all_kinds(), SMALL)), want);
-    CHECK(folders.first.refused > 0);
-    folders.second.error = EIO;
+    fill_folders(folders, in, all_kinds(), SMALL, want);
     for (const bool fails_in_sort : {false, true}) {
         CAPTURE(fails_in_sort);
         const Counts before;
@@ -457,7 +401,7 @@ TEST_CASE("a sort of intervals with no disk is an error and leaves no file") {
         folders.on_create = [&] {
             if (before.since().sorted > 0) folders.second.room = 0;
         };
-        const auto got = run(in, NO_KEYS, all_kinds(), SMALL);
+        const auto got = lazy_groups(in, NO_KEYS, all_kinds(), SMALL);
         REQUIRE_FALSE(got.has_value());
         dftu_utils_test::expect_error(got, common::ErrorCode::Io);
         CHECK(before.since().sorted == (fails_in_sort ? 1 : 0));
@@ -468,13 +412,14 @@ TEST_CASE("a sort of intervals with no disk is an error and leaves no file") {
 
 TEST_CASE("two queries that sort at once give their own rows") {
     const DataFrame in = intervals(HOT_ROWS, SMALL_GROUPS);
-    const DataFrame want = in_memory(in, by_k(), all_kinds());
-    const DataFrame whole = in_memory(in, NO_KEYS, all_kinds());
+    const DataFrame want = table_groups(in, by_k(), all_kinds());
+    const DataFrame whole = table_groups(in, NO_KEYS, all_kinds());
     const SpillDir dir;
     const OneLevel forced;
     dstd::Optional<DataFrame> got;
-    dstd::Thread other([&] { got = ok(run(in, by_k(), all_kinds(), SMALL)); });
-    const DataFrame mine = ok(run(in, NO_KEYS, all_kinds(), SMALL));
+    dstd::Thread other(
+        [&] { got = ok(lazy_groups(in, by_k(), all_kinds(), SMALL)); });
+    const DataFrame mine = ok(lazy_groups(in, NO_KEYS, all_kinds(), SMALL));
     other.join();
     check_same(mine, whole);
     REQUIRE(got.has_value());
@@ -484,7 +429,7 @@ TEST_CASE("two queries that sort at once give their own rows") {
 
 TEST_CASE("a forked child leaves the sort of its parent as it is") {
     const DataFrame in = intervals(HOT_ROWS, 3);
-    const DataFrame want = in_memory(in, by_k(), all_kinds());
+    const DataFrame want = table_groups(in, by_k(), all_kinds());
     const SpillDir dir;
     const OneLevel forced;
     auto op = group_op(in, all_kinds(), SMALL);

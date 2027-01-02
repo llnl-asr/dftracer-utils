@@ -182,7 +182,7 @@ These operations write to disk past the budget:
 - ``group_by`` with at least one key writes its groups to disk when a sample of the rows shows that they pass the budget.
   A group-by of many rows with few groups stays in memory.
   When a few hundred rows or their groups already take more than a quarter of the budget, it goes to disk with no sample.
-- A group-by or a ``reduce`` with no key goes to disk in the same way when it has an exact ``quantile`` or ``median``, or one of ``busy``, ``concurrency``, ``utilization`` and ``active``.
+- A group-by or a ``reduce`` with no key goes to disk in the same way when it has an exact ``quantile`` or ``median``, a ``list_sorted``, a ``set_union``, or one of ``busy``, ``concurrency``, ``utilization`` and ``active``.
 - ``sort_by`` and ``sort_by_multi`` sort on disk.
 
 These stay in memory whatever the budget:
@@ -359,16 +359,18 @@ The op also makes its whole result in memory, so such an op holds one column and
 
 A ``group_by`` splits a spill part that is too large up to three times.
 When a part is still too large, the values of an exact ``quantile`` or ``median`` are sorted on disk.
-So are the start and end times of ``busy``, ``concurrency``, ``utilization`` and ``active``.
-So one group may keep more values or intervals than the budget, and so may a group-by with no key.
+So are the start and end times of ``busy``, ``concurrency``, ``utilization`` and ``active``, and the items of ``list_sorted`` and ``set_union``.
+So one group may keep more values, intervals or items than the budget, and so may a group-by with no key.
 A part that fits in memory is never sorted.
 It gives an out-of-memory error when the sort has no room either.
 With a budget of a few MiB, the sort of a group of hundreds of MiB merges its runs in several passes.
-Its files then take up to twice the space of the sorted values and times.
+Its files then take up to twice the space of the sorted values, times and items.
 With other aggregates only, such a part stays in memory, and a group is never split.
-A part that also has a ``list_sorted`` or a ``set_union`` keeps its times in memory.
-``list_sorted`` and ``set_union`` keep every value of a group.
-Their result for the group is as large as the group, so the budget cannot bound them.
+The result of ``list_sorted`` and ``set_union`` for a group is as large as the group.
+A part that was sorted on disk gives these columns from a mapped file, so they cost memory only while you read them.
+The file goes away with the last column that uses it.
+An eager ``group_by`` with keys then puts its groups in order, and that copies these columns to memory.
+One ``list_sorted`` or typed ``set_union`` holds at most 2,147,483,647 items, and a longer one is an error that names the column and the group.
 ``distinct`` and ``pct`` keep a sketch of fixed size.
 A ``group_by`` that spills finds equal keys by value, also when a key column has two types in two parts of the input.
 It refuses two integers that round to one ``float64`` beside floats.

@@ -229,6 +229,15 @@ dstd::Result<void> agg_finalize_sorted(const AggState& st, std::size_t slot,
                                        std::size_t count, SortedValues next,
                                        dstd::Span<dstd::Optional<double>> row);
 
+/// The type whose texts the set of spec `spec` holds: String for text, for a
+/// set that gives one joined text and for one that saw no value.
+TypeId agg_set_value_type(const AggState& st, std::size_t spec);
+/// The type of the items that the typed set of spec `spec` gives.
+DataType agg_set_item_type(const AggState& st, std::size_t spec);
+/// The values of `texts`, items of that set, as a column of that type.
+dstd::Result<Series> agg_set_items(const AggState& st, std::size_t spec,
+                                   dstd::Span<const dstd::StringView> texts);
+
 /// A walk over the changes of the depth of some intervals in the order of time,
 /// one for each time.
 class DepthSweep {
@@ -1076,6 +1085,17 @@ inline void replace_text(dstd::String& old, dstd::StringView text) {
     dstd::String fresh(text);
     old.swap(fresh);
 }
+
+/// Two numbers that say the place of an item, the first one before the second.
+/// Items with the same two are in the order of their texts.
+struct ItemWords {
+    std::uint64_t first = 0;
+    std::uint64_t second = 0;
+};
+/// For an item of a set with the @ref agg_set_value_type `type`.
+ItemWords agg_set_words(TypeId type, dstd::StringView text);
+/// For an item of a ListSorted.
+ItemWords agg_list_words(const OrderKey& by);
 
 using ListItem = dstd::Pair<OrderKey, dstd::String>;
 using ListItems = dstd::Vector<ListItem>;

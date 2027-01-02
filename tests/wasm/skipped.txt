@@ -234,6 +234,16 @@ dataframe/test_eager_joins: a join by order of eight budgets stays near the budg
 dataframe/test_eager_joins: an interval join of many pairs stays near the budget
 dataframe/test_eager_joins: an outer, cut or cross join stays near the budget
 dataframe/test_eager_joins: small parts that come in order are joined
+dataframe/test_group_lists: a list on disk outlives its operator and a slice shares its file
+dataframe/test_group_lists: a part with lists past one column leaves in ranges of its rows
+dataframe/test_group_lists: a sort of lists with no disk is an error and leaves no file
+dataframe/test_group_lists: each list and set of one large group is read from disk
+dataframe/test_group_lists: each request for room of a sort of lists that is refused ends well
+dataframe/test_group_lists: lists of blobs that come after a sort has begun change no answer
+dataframe/test_group_lists: lists, sets, points and quantiles of a group are sorted together
+dataframe/test_group_lists: one list of 20 times the budget keeps to it until it leaves
+dataframe/test_group_lists: one list past the most of a column names the column and the key
+dataframe/test_group_lists: the lists of a table in memory go to disk past the budget
 dataframe/test_join_spill: a join counts each retained text buffer up to its largest extent
 dataframe/test_join_spill: a spill stores a repeated text view once per part
 dataframe/test_join_spill: parts past the budget stay in memory when there is no disk
@@ -255,14 +265,17 @@ dataframe/test_value_writer: a copy never returns to a folder that was full
 dataframe/test_value_writer: a file that something cut gives no column
 dataframe/test_value_writer: a finished column is mapped and outlives its writer
 dataframe/test_value_writer: a folder that fills at any block sends its buffers to the next
+dataframe/test_value_writer: a stop ends the offsets that are written again
 dataframe/test_value_writer: a stop ends the work and leaves no file
 dataframe/test_value_writer: a stop in a move to another folder leaves no file
 dataframe/test_value_writer: a writer holds its least bytes and one block
 dataframe/test_value_writer: items of a list written as texts one by one
 dataframe/test_value_writer: many calls make the bytes of one row of a text column
+dataframe/test_value_writer: offsets go on after bytes that leave no room for one
 dataframe/test_value_writer: one list past the item limit is an error that names the column
 dataframe/test_value_writer: pieces with both widths of text offsets keep their text in place
 dataframe/test_value_writer: text past the limit of 32-bit offsets gets 64-bit ones
+dataframe/test_value_writer: texts that are all empty stay in their file
 dataframe/test_value_writer: the batches of a column share its file
 dataframe/test_value_writer: the next folder can fill in the middle of a copy
 

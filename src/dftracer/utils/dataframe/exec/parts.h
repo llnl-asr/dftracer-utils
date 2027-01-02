@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_DATAFRAME_EXEC_PARTS_H
 
 #include <dftracer/utils/common/spill_dir_internal.h>
+#include <dftracer/utils/common/spill_file.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/budget_share.h>
@@ -118,9 +119,15 @@ dstd::Result<void> add_slices(PartHolder& to, std::int64_t rows,
 /// spill::PartFile::widen_offsets). Join each column one time, then finish.
 class PartJoin {
    public:
+    /// Safe to call on several threads at once.
+    using StopCheck = common::SpillFile::StopCheck;
+
     /// At least two parts. Under a hard cap the join is admitted first, and the
-    /// OutOfMemory error comes back when the room is not there.
-    static dstd::Result<PartJoin> make(dstd::Vector<DataFrame> parts);
+    /// OutOfMemory error comes back when the room is not there. `stop` is asked
+    /// once a block of the offsets that are written again, and its error is
+    /// that of the join.
+    static dstd::Result<PartJoin> make(dstd::Vector<DataFrame> parts,
+                                       StopCheck stop = {});
 
     std::size_t num_columns() const { return out_.columns.size(); }
     /// Safe to call for different columns at once.
@@ -129,17 +136,20 @@ class PartJoin {
 
    private:
     PartJoin(dstd::Vector<DataFrame> parts, ConcatPlan plan,
-             memory::Reservation room);
+             memory::Reservation room, StopCheck stop);
 
     memory::Reservation room_;
     dstd::Vector<DataFrame> parts_;
     ConcatPlan plan_;
     DataFrame out_;
     dstd::Vector<dstd::Optional<dstd::Error>> failed_;
+    StopCheck stop_;
 };
 
 /// The parts as one frame, joined on this thread. No part gives an empty frame.
-dstd::Result<DataFrame> join_parts_now(dstd::Vector<DataFrame> parts);
+/// `stop` is as for @ref PartJoin::make.
+dstd::Result<DataFrame> join_parts_now(dstd::Vector<DataFrame> parts,
+                                       PartJoin::StopCheck stop = {});
 
 /// The parts of `held` as the result of an op on a frame in memory: flat
 /// columns while they fit its budget, else @ref join_parts_now. `who` is as for

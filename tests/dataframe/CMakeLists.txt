@@ -68,6 +68,7 @@ set(DATAFRAME_TEST_SOURCES test_mask.cpp test_series.cpp test_series_math_bitwis
 if(DFTRACER_UTILS_TEST_PROBES)
   list(APPEND DATAFRAME_TEST_SOURCES test_group_windows.cpp test_group_op.cpp
                                      test_group_memory.cpp
+                                     test_group_lists.cpp
                                      test_group_points.cpp
                                      test_group_refused.cpp
                                      test_rows_refused.cpp test_first_error.cpp

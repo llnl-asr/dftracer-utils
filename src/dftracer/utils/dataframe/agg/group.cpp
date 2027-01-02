@@ -8,6 +8,7 @@
 #include <dftracer/utils/dataframe/agg/group_sample.h>
 #include <dftracer/utils/dataframe/batch_ops.h>             // concat, take
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/exec/parts.h>
 #include <dftracer/utils/dataframe/internal/budget_share.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>  // dftu_series
 #include <dftracer/utils/dataframe/internal/column_read.h>
@@ -5340,12 +5341,15 @@ double most_kept(dstd::Span<const Series* const> keys,
 }
 
 // Whether a state gets smaller on disk. That of one group does for the values
-// of an exact quantile and the points in time of intervals.
+// of an exact quantile, the points in time of intervals and, where files can be
+// mapped, the items of a list or a set.
 bool can_shrink(dstd::Span<const Series* const> keys,
                 dstd::Span<const AggSpec> specs) {
     return !keys.empty() ||
            std::any_of(specs.begin(), specs.end(), [](const AggSpec& sp) {
-               return row_items_bytes(sp.op) != 0;
+               return row_items_bytes(sp.op) != 0 ||
+                      (exec::CAN_MAP_FILES && (sp.op == AggOp::SetUnion ||
+                                               sp.op == AggOp::ListSorted));
            });
 }
 

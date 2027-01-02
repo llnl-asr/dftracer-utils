@@ -116,6 +116,39 @@ struct AddChanges {
 
 using PointSorter = common::ExternalSorter<KeptPoint, PointOrder, AddChanges>;
 
+/// An item of a list or a set that a group keeps, with its text behind it.
+/// `slot` is the number that @ref agg_each_growing has, and SET for a set.
+struct KeptItem {
+    static constexpr std::uint32_t SET = std::uint32_t{1} << 31;
+
+    std::uint32_t slot;
+    std::uint32_t group;
+    std::uint64_t first;
+    std::uint64_t second;
+    std::uint64_t text_bytes;
+};
+struct ItemOrder {
+    using Item = common::Texted<KeptItem>;
+
+    bool operator()(const Item& a, const Item& b) const {
+        const KeptItem& x = a.record;
+        const KeptItem& y = b.record;
+        if (x.slot != y.slot) return x.slot < y.slot;
+        if (x.group != y.group) return x.group < y.group;
+        if (x.first != y.first) return x.first < y.first;
+        if (x.second != y.second) return x.second < y.second;
+        return a.text() < b.text();
+    }
+};
+/// A set has each text one time, and a list has them all.
+struct DropSame {
+    bool operator()(const ItemOrder::Item&, const ItemOrder::Item& next) const {
+        return (next.record.slot & KeptItem::SET) != 0;
+    }
+};
+
+using ItemSorter = common::ExternalSorter<KeptItem, ItemOrder, DropSame>;
+
 /// The bytes that the rows of `m` take. A column that gives a few rows of
 /// values it shares counts those rows, as the others stay without it.
 std::uint64_t rows_bytes(const Morsel& m);
@@ -216,7 +249,8 @@ class GroupMemory final : private Offer {
 /// merged so far go to a new split by another hash, and so does the rest of it.
 /// A part that no split makes small enough, such as one group with more values
 /// of an exact quantile than the budget, sorts those values on disk, and so the
-/// points in time of its intervals.
+/// points in time of its intervals and the items of its lists and sets. The
+/// lists that it then gives are in files too.
 class GroupByOp final {
     struct Bound {};
 
@@ -290,8 +324,8 @@ class GroupByOp final {
     /// Whether it has nothing to give: no group in memory or on disk, and no
     /// piece or error for @ref take_piece.
     bool empty() const {
-        return !spilled_ && ready_.empty() && small_.empty() && !output_ &&
-               (!base_ || agg_group_count(*base_) == 0);
+        return !spilled_ && ready_.empty() && small_.empty() &&
+               output_.empty() && (!base_ || agg_group_count(*base_) == 0);
     }
 
     /// What the states held when they were last counted.
@@ -354,17 +388,30 @@ class GroupByOp final {
         dstd::SharedPtr<common::SpillFile> file;
         dstd::Vector<Part> parts;
     };
-    // The values for exact quantiles of a state and the points of its
-    // intervals, sorted on disk. Each sort holds `each` bytes at most.
+    // What the groups of a state keep, sorted on disk: the values for exact
+    // quantiles, the points of intervals and the items of lists and sets. Each
+    // sort holds `each` bytes at most.
     struct KeptSort {
         KeptSort(std::uint64_t each, const GroupMemory& memory)
             : values({}, each, [&memory] { return memory.check_stop(); }),
-              points({}, each, [&memory] { return memory.check_stop(); }) {}
+              points({}, each, [&memory] { return memory.check_stop(); }),
+              items({}, each, [&memory] { return memory.check_stop(); }) {}
+
+        std::uint64_t held_bytes() const {
+            return values.held_bytes() + points.held_bytes() +
+                   items.held_bytes() + counts.capacity() * sizeof(std::size_t);
+        }
+        // The lists of the runs, which come on top of `each`.
+        std::uint64_t list_bytes() const {
+            return values.list_bytes() + points.list_bytes() +
+                   items.list_bytes();
+        }
 
         KeptSorter values;
         // How many values each group has in each slot.
         dstd::Vector<std::size_t> counts;
         PointSorter points;
+        ItemSorter items;
     };
     // One walk over the rows of the input, or over the blobs of a part, into
     // the base.
@@ -380,8 +427,8 @@ class GroupByOp final {
         std::uint64_t end = 0;
         // Whether the states have the form of all parts.
         bool is_met = false;
-        // Where the states go when they do not fit: to a split, or their values
-        // and points to a sort. `share` is the least that this sort holds, or
+        // Where the states go when they do not fit: to a split, or what their
+        // groups keep to a sort. `share` is the least that this sort holds, or
         // what it got, and 0 for a pass with no sort.
         Split split;
         std::uint64_t share = 0;
@@ -655,24 +702,41 @@ class GroupByOp final {
     // the values of `groups` groups.
     std::uint64_t sort_held_bytes() const;
     std::uint64_t sort_work(std::uint64_t share, std::uint64_t groups) const;
-    // Whether groups keep lists or sets, which no sort takes.
-    bool has_lists() const;
-    // Whether the sort takes the points too. Beside a list they stay.
-    bool sorts_points() const { return shape_->n_occ != 0 && !has_lists(); }
+    // Whether groups keep sets or lists with no bound.
+    bool has_items() const;
+    // Whether the sort takes them. The result needs files that can be mapped.
+    bool sorts_items() const;
     // How many sorts there are, and the least share of them, 0 with none.
     std::uint64_t sort_count() const {
-        return (shape_->has_qv ? 1U : 0U) + (sorts_points() ? 1U : 0U);
+        return (shape_->has_qv ? 1U : 0U) + (shape_->n_occ != 0 ? 1U : 0U) +
+               (sorts_items() ? 1U : 0U);
     }
     std::uint64_t least_sort_bytes() const;
-    // Sorts the values and points of the base on disk from here on.
+    // Sorts what the groups of the base keep on disk from here on.
     dstd::Result<void> open_sort();
     dstd::Result<void> sort_values();
     // What the output of a sort takes beside the columns.
     std::uint64_t sorted_read_bytes() const;
+    // The same for the columns of lists and sets, and all that helps them.
+    struct ItemsWork {
+        std::uint64_t least = 0;
+        std::uint64_t want = 0;
+    };
+    ItemsWork items_work() const;
     struct SortedColumn;
-    dstd::Result<DataFrame> finalize_sorted();
+    using Batches = dstd::Vector<Series>;
+    // `spare` bytes are there beside the least of items_work(). The rows come
+    // in more than one frame when a list column needs that.
+    dstd::Result<dstd::Deque<DataFrame>> finalize_sorted(std::uint64_t spare);
     dstd::Result<void> read_quantiles(dstd::Span<SortedColumn> columns);
     dstd::Result<void> sweep_points(dstd::Span<SortedColumn> columns);
+    // Reads the items into the columns of `out`, which has the keys. A column
+    // has its rows in the batches of its spec.
+    dstd::Result<dstd::Vector<Batches>> read_items(const DataFrame& out,
+                                                   std::uint64_t spare);
+    // `out` in ranges of rows that have one batch of each column in `columns`.
+    dstd::Result<dstd::Deque<DataFrame>> in_ranges(
+        DataFrame out, dstd::Vector<Batches> columns) const;
     dstd::Result<bool> next_groups(dstd::Optional<DataFrame>& out,
                                    bool has_waited);
     void queue_small();
@@ -757,9 +821,9 @@ class GroupByOp final {
     KeySpan range_;
     AggDynLayout layout_;
     bool has_layout_ = false;
-    // The groups of the base that left, and those of the last step.
+    // How many groups of the base left, and the frames of the last step.
     std::size_t given_ = 0;
-    dstd::Optional<DataFrame> output_;
+    dstd::Deque<DataFrame> output_;
     // Of the states on disk.
     PartForms forms_{PartForms::Meet::Hash};
     // Before the pass, whose sort asks it whether to stop.

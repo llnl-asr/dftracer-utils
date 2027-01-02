@@ -1022,10 +1022,10 @@ dstd::Result<dstd::SharedPtr<const PartFile::Segment>> PartFile::map_segment(
 }
 
 dstd::Result<dstd::Vector<BufferView>> PartFile::widen_offsets(
-    dstd::Span<const dftu_series* const> texts) {
+    dstd::Span<const dftu_series* const> texts,
+    const common::SpillFile::StopCheck& stop) {
     DFTRACER_UTILS_TRY(BufferView spare, try_make_buffer(SPOOL_WRITE_BYTES));
-    const common::SpillFile::StopCheck never{};
-    const BufferWriter::Move move{{writable(spare), spare.size()}, never};
+    const BufferWriter::Move move{{writable(spare), spare.size()}, stop};
     DFTRACER_UTILS_TRY(BufferWriter out,
                        BufferWriter::try_make(SPOOL_WRITE_BYTES));
     constexpr std::int32_t NO_ROWS = 0;

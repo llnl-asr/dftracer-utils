@@ -201,10 +201,11 @@ class PartFile {
 
     /// The 32-bit offsets of each FLAT text column of `texts` as 64-bit ones,
     /// for columns whose text stays where it is. They are written block by
-    /// block to a file of their own, as a @ref BufferWriter does. Call it from
-    /// any thread.
+    /// block to a file of their own, as a @ref BufferWriter does. `stop` is
+    /// asked at each block, and its error comes back. Call it from any thread.
     static dstd::Result<dstd::Vector<BufferView>> widen_offsets(
-        dstd::Span<const dftu_series* const> texts);
+        dstd::Span<const dftu_series* const> texts,
+        const common::SpillFile::StopCheck& stop);
 
     /// Mapped bytes of a part of the file from `at` on. A mapping keeps the
     /// whole part on the disk, so it holds the charge of that part too.
@@ -254,6 +255,7 @@ class BufferWriter {
     dstd::Result<void> put_offsets(const From* from, std::int64_t n, By by,
                                    const Move& move) {
         while (n > 0) {
+            if (room() < sizeof(To)) DFTRACER_UTILS_TRY_VOID(flush(move));
             const std::int64_t some =
                 std::min(n, static_cast<std::int64_t>(room() / sizeof(To)));
             move_offsets(from, some, by, reinterpret_cast<To*>(next()));

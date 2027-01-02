@@ -547,10 +547,7 @@ AggStatePtr GroupByOp::new_state() const {
 std::size_t GroupByOp::state_bytes() const { return StateBytes::in(*states_); }
 
 std::uint64_t GroupByOp::sort_held_bytes() const {
-    if (!pass_.sort) return 0;
-    const KeptSort& sort = *pass_.sort;
-    return sort.values.held_bytes() + sort.points.held_bytes() +
-           sort.counts.capacity() * sizeof(std::size_t);
+    return pass_.sort ? pass_.sort->held_bytes() : 0;
 }
 
 void GroupByOp::read_states(std::uint64_t gain) {
@@ -1789,9 +1786,13 @@ GroupWork GroupByOp::output_work() const {
         work.least =
             std::min(work.want, std::max(largest, slice_from(0, limit).second));
     }
-    if (pass_.sort)
-        work.least = work.want =
+    if (pass_.sort) {
+        const std::uint64_t others =
             dstd::bits::add_sat(work.want, sorted_read_bytes());
+        const ItemsWork items = items_work();
+        work.least = dstd::bits::add_sat(others, items.least);
+        work.want = dstd::bits::add_sat(others, items.want);
+    }
     // The groups are written or given, and not both.
     if (!pass_.sort) work.has = memory_->write_room(*this);
     work.least = dstd::bits::sub_sat<std::uint64_t>(work.least, work.has);
@@ -1805,9 +1806,16 @@ dstd::Result<void> GroupByOp::give_groups(const GroupWork& work,
                                           std::uint64_t bytes) {
     const auto groups = static_cast<std::size_t>(agg_group_count(*base_));
     can_write_ = false;
+    if (pass_.sort) {
+        given_ = groups;
+        DFTRACER_UTILS_TRY(
+            output_,
+            finalize_sorted(bytes > work.least ? bytes - work.least : 0));
+        return {};
+    }
     dstd::Result<DataFrame> out{DataFrame{}};
     if (given_ == 0 && bytes >= work.want) {
-        out = pass_.sort ? finalize_sorted() : finalize(*base_);
+        out = finalize(*base_);
         given_ = groups;
     } else {
         const std::size_t end =
@@ -1825,7 +1833,7 @@ dstd::Result<void> GroupByOp::give_groups(const GroupWork& work,
         given_ = end;
     }
     if (!out) return out.error();
-    output_ = std::move(*out);
+    output_.push_back(std::move(*out));
     return {};
 }
 
@@ -2392,7 +2400,8 @@ dstd::Result<DataFrame> group_columns(dstd::Span<const Series* const> keys,
     }
     const bool sorted = !in_order || !op->spilled();
     op.reset();
-    auto out = exec::join_parts_now(parts.take());
+    auto out = exec::join_parts_now(parts.take(),
+                                    [&memory] { return memory->check_stop(); });
     if (out && !sorted) out = sort_by(*out, first_row, false);
     if (out && in_order) {
         out->names.pop_back();

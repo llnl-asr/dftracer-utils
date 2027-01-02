@@ -166,11 +166,16 @@ coro::CoroTask<void> each_column(std::size_t n,
 
 coro::CoroTask<dstd::Result<DataFrame>> join_parts(
     dstd::Vector<DataFrame> parts) {
+    const coro::CancelView cancel = co_await coro::this_coro::cancel_view;
+    const auto stop = [cancel]() -> dstd::Result<void> {
+        if (!cancel.requested()) return {};
+        return dstd::Error(dstd::Condition::Cancelled, "the query stopped");
+    };
     // Under a hard cap the columns join in turn: a worker's heap pages are not
     // in the room asked.
     if (memory::explicit_hard_cap() != 0)
-        co_return exec::join_parts_now(std::move(parts));
-    auto made = exec::PartJoin::make(std::move(parts));
+        co_return exec::join_parts_now(std::move(parts), stop);
+    auto made = exec::PartJoin::make(std::move(parts), stop);
     if (!made) co_return made.error();
     auto join = [&made](std::size_t c) { made->join(c); };
     co_await each_column(made->num_columns(), join);

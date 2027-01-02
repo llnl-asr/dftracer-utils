@@ -151,8 +151,8 @@ dstd::Result<dstd::Vector<Series>> written(const Sizes& sizes,
     DFTRACER_UTILS_TRY(
         ValueWriter out,
         ValueWriter::try_make(dstd::SharedString("c"), type,
-                              static_cast<std::int64_t>(sizes.size()), promise,
-                              std::move(stop)));
+                              static_cast<std::int64_t>(sizes.size()),
+                              promise.bytes(), std::move(stop)));
     DFTRACER_UTILS_TRY_VOID(fill(out, sizes, items));
     return out.finish();
 }
@@ -204,7 +204,7 @@ TEST_CASE("items of a list written as texts one by one") {
     const auto promise = promise_for(type, ROWS.size());
     auto out = ok(ValueWriter::try_make(dstd::SharedString("c"), type,
                                         static_cast<std::int64_t>(ROWS.size()),
-                                        promise));
+                                        promise.bytes()));
     std::int64_t at = 0;
     for (const std::int64_t n : ROWS) {
         for (const std::int64_t end = at + n; at < end; ++at)
@@ -249,7 +249,7 @@ TEST_CASE("many calls make the bytes of one row of a text column") {
     const auto promise = promise_for(type, 0);
     auto out = ok(ValueWriter::try_make(dstd::SharedString("t"), type,
                                         static_cast<std::int64_t>(want.size()),
-                                        promise));
+                                        promise.bytes()));
     for (const dstd::String& row : want) {
         for (std::size_t at = 0; at < row.size(); at += 5)
             ok(out.add_text(dstd::StringView(row).substr(at, 5)));
@@ -297,8 +297,8 @@ TEST_CASE("a wrong call is an error that stays") {
     const DataType type = list_of({}, ints(0)).data_type();
     const auto promise = promise_for(type, 1);
     const auto make = [&] {
-        return ok(
-            ValueWriter::try_make(dstd::SharedString("c"), type, 1, promise));
+        return ok(ValueWriter::try_make(dstd::SharedString("c"), type, 1,
+                                        promise.bytes()));
     };
     using common::ErrorCode;
     auto other = make();
@@ -321,23 +321,28 @@ TEST_CASE("a wrong call is an error that stays") {
     ok(done.finish());
     dftu_utils_test::expect_error(done.finish(), ErrorCode::InvalidArgument);
     dftu_utils_test::expect_error(
+        ValueWriter::try_make(dstd::SharedString("c"), type, -1,
+                              promise.bytes()),
+        ErrorCode::InvalidArgument);
+    dftu_utils_test::expect_error(
         ValueWriter::try_make(dstd::SharedString("c"), scalar(TypeId::Int64), 1,
-                              promise),
+                              promise.bytes()),
         ErrorCode::InvalidArgument);
 }
 
-TEST_CASE("a stop ends the work and leaves no file") {
-    const Series items = with_nulls_from(texts(sum(ROWS)), 300);
+// Stops `work`, which takes a stop check, at each of its blocks.
+template <class Work>
+static void stop_at_each_block(int least, const Work& work) {
     const std::uint64_t before = live_files();
     int blocks = 0;
-    ok(written(ROWS, items, [&]() -> dstd::Result<void> {
+    ok(work([&]() -> dstd::Result<void> {
         ++blocks;
         return {};
     }));
-    REQUIRE(blocks > 10);
+    REQUIRE(blocks > least);
     for (int last = 0; last < blocks; ++last) {
         int asked = 0;
-        const auto got = written(ROWS, items, [&]() -> dstd::Result<void> {
+        const auto got = work([&]() -> dstd::Result<void> {
             if (asked++ < last) return {};
             return dstd::Error(dstd::Condition::Cancelled, "stopped");
         });
@@ -345,6 +350,13 @@ TEST_CASE("a stop ends the work and leaves no file") {
         CHECK(asked == last + 1);
         CHECK(live_files() == before);
     }
+}
+
+TEST_CASE("a stop ends the work and leaves no file") {
+    const Series items = with_nulls_from(texts(sum(ROWS)), 300);
+    stop_at_each_block(10, [&](exec::PartJoin::StopCheck stop) {
+        return written(ROWS, items, std::move(stop));
+    });
 }
 
 TEST_CASE("a writer holds its least bytes and one block") {
@@ -357,7 +369,7 @@ TEST_CASE("a writer holds its least bytes and one block") {
     std::size_t most = before;
     {
         auto out = ok(ValueWriter::try_make(
-            dstd::SharedString("c"), type, 1, promise,
+            dstd::SharedString("c"), type, 1, promise.bytes(),
             [&]() -> dstd::Result<void> {
                 most = std::max(most, dftu_utils_test::live());
                 return {};
@@ -452,6 +464,46 @@ TEST_CASE("pieces with both widths of text offsets keep their text in place") {
         CHECK(now == at);
         CHECK(nested_texts(c) == want);
     }
+}
+
+TEST_CASE("a stop ends the offsets that are written again") {
+    constexpr std::int64_t N = 20000;
+    const Series pieces[] = {texts(N), texts(N, TypeId::LargeString)};
+    stop_at_each_block(1, [&](exec::PartJoin::StopCheck stop) {
+        return exec::join_parts_now(held_parts(pieces, 64 << 10),
+                                    std::move(stop));
+    });
+}
+
+TEST_CASE("texts that are all empty stay in their file") {
+    constexpr std::int64_t N = 20000;
+    const Series empty = Series::strings(
+        dstd::Vector<dstd::String>(static_cast<std::size_t>(N)));
+    const Series both[] = {empty.share(), empty.cast(TypeId::LargeString)};
+    auto parts = held_parts(both, 64 << 10);
+    REQUIRE(spill::is_in_part_file(parts[0].columns[0].handle()->offsets));
+    const DataFrame got = ok(exec::join_parts_now(std::move(parts)));
+    CHECK(got.columns[0].handle()->is_chunked());
+    CHECK(got.columns[0].type() == TypeId::LargeString);
+    CHECK(got.num_rows() == 2 * N);
+    CHECK(got.columns[0].string_at(2 * N - 1).empty());
+}
+
+TEST_CASE("offsets go on after bytes that leave no room for one") {
+    auto out = ok(spill::BufferWriter::try_make(64));
+    dstd::Vector<std::uint8_t> block(64);
+    const common::SpillFile::StopCheck never{};
+    const spill::BufferWriter::Move move{{block.data(), block.size()}, never};
+    const std::uint8_t head[61] = {7};
+    const std::int32_t offsets[] = {0, 5, 9};
+    ok(out.put({head, sizeof(head)}, move));
+    ok(out.put_offsets<std::int64_t>(offsets, 3, std::int64_t{100}, move));
+    const auto got = ok(out.finish(move));
+    REQUIRE(got.size() == sizeof(head) + 3 * sizeof(std::int64_t));
+    CHECK(got.data()[0] == 7);
+    std::int64_t last = 0;
+    std::memcpy(&last, got.data() + got.size() - sizeof(last), sizeof(last));
+    CHECK(last == 109);
 }
 
 TEST_CASE("pieces of one width, or in memory, take no file") {
@@ -556,8 +608,8 @@ TEST_CASE("text past the limit of 32-bit offsets gets 64-bit ones") {
     const Probe<std::uint64_t> limit(g_value_text_bytes, 10000);
     const DataType type = scalar(TypeId::Binary);
     const auto promise = promise_for(type, 0);
-    auto out =
-        ok(ValueWriter::try_make(dstd::SharedString("t"), type, 2, promise));
+    auto out = ok(ValueWriter::try_make(dstd::SharedString("t"), type, 2,
+                                        promise.bytes()));
     ok(out.add_text(dstd::String(10000, 'a')));
     ok(out.end_row());
     ok(out.add_text("b"));
@@ -683,8 +735,8 @@ TEST_CASE("a file that something cut gives no column") {
     const Series items = ints(5120);
     const DataType type = list_of({}, ints(0)).data_type();
     const auto promise = promise_for(type, 1);
-    auto out =
-        ok(ValueWriter::try_make(dstd::SharedString("c"), type, 1, promise));
+    auto out = ok(ValueWriter::try_make(dstd::SharedString("c"), type, 1,
+                                        promise.bytes()));
     ok(fill(out, {5120}, items));
     REQUIRE(files_in(folders.first) == 1);
     for (const auto& entry : dftu_utils_test::walk_dir(folders.first.path))

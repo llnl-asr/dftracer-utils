@@ -117,23 +117,27 @@ std::uint64_t ValueWriter::least_bytes(const DataType& type) noexcept {
     return (file_count(type) + 1) * LEAST_BLOCK;
 }
 
-dstd::Result<ValueWriter> ValueWriter::try_make(
-    dstd::SharedString name, DataType type, std::int64_t rows,
-    const memory::Reservation& promise, StopCheck stop) {
+dstd::Result<ValueWriter> ValueWriter::try_make(dstd::SharedString name,
+                                                DataType type,
+                                                std::int64_t rows,
+                                                std::uint64_t room,
+                                                StopCheck stop) {
     const DataType& item = item_of(type);
     const bool is_list = type.id == TypeId::List;
     if (!is_text_field_type(item.id) && !(is_list && byte_width(item)))
         return invalid_argument<
             "column '{}': cannot write values of type {} to a file">(
             name.view(), type_name(item.id));
+    if (rows < 0)
+        return invalid_argument<"column '{}': it cannot have {} rows">(
+            name.view(), rows);
     const std::size_t files = file_count(type);
     const std::uint64_t ends =
         is_list ? static_cast<std::uint64_t>(rows) + 1 : 0;
     const std::uint64_t rows_bytes =
         dstd::bits::mul_sat<std::uint64_t>(ends, ROW_BYTES);
     const std::uint64_t share =
-        dstd::bits::sub_sat<std::uint64_t>(promise.bytes(), rows_bytes) /
-        (files + 1);
+        dstd::bits::sub_sat<std::uint64_t>(room, rows_bytes) / (files + 1);
     const auto block = static_cast<std::size_t>(
         std::clamp<std::uint64_t>(share / LEAST_BLOCK * LEAST_BLOCK,
                                   LEAST_BLOCK, spill::SPOOL_WRITE_BYTES));
@@ -142,11 +146,11 @@ dstd::Result<ValueWriter> ValueWriter::try_make(
         static_cast<std::size_t>(ends) * sizeof(std::int64_t);
     const std::size_t now = dstd::bits::add_sat(
         static_cast<std::size_t>((files + 1) * block), starts_bytes);
-    auto room = room_past(promise.bytes(), now);
+    const auto more = room_past(room, now);
     auto later =
-        room_past(dstd::bits::sub_sat<std::uint64_t>(promise.bytes(), now),
+        room_past(dstd::bits::sub_sat<std::uint64_t>(room, now),
                   static_cast<std::size_t>(ends) * sizeof(std::int32_t));
-    if (!room || !later)
+    if (!more || !later)
         return dstd::Error::from_format<
             "column '{}': no memory for {} bytes to write its values">(
             dstd::Condition::OutOfMemory, name.view(),

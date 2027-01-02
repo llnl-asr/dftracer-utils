@@ -8,6 +8,7 @@
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/spill_dir.h>
 #include <dftracer/utils/common/spill_file.h>
+#include <dftracer/utils/coro/run_loop.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
@@ -16,6 +17,7 @@
 #include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
+#include <dftracer/utils/dataframe/internal/view_builder.h>
 #include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/clock.h>
@@ -222,7 +224,10 @@ TEST_SUITE("spill") {
         for (std::size_t p = 0; p < PARTS; ++p) CHECK(parts[p]->rows() == ROWS);
     }
 
-    TEST_CASE("an open compressed file holds no more memory than a plain one") {
+    // Each thread of a runtime that has run holds up to 128 KiB of its own in
+    // live(), so this process starts none and reads on its one thread.
+    TEST_CASE("fresh: open compressed and plain files" * doctest::skip()) {
+        fresh_process::announce();
         constexpr std::int64_t ROWS = 8192;
         constexpr int FILES = 32;
         constexpr std::size_t SLACK = std::size_t{256} << 10;
@@ -238,20 +243,13 @@ TEST_SUITE("spill") {
             std::size_t writer_bytes = 0;
             std::size_t reader_bytes = 0;
         };
-        // A read that is done can still hold its morsel for a moment.
-        const auto settled_live = [] {
-            std::size_t least = dftu_utils_test::live();
-            for (int i = 0; i < 20; ++i) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                least = std::min(least, dftu_utils_test::live());
-            }
-            return least;
-        };
         const auto held = [&](dstd::CStringView mode) {
             const dftu_utils_test::ScopedEnv env(
                 "DFTRACER_UTILS_SPILL_COMPRESS", mode);
             Held held_now;
-            std::size_t before = settled_live();
+            coro::RunLoop loop;
+            const coro::CurrentScope bind{loop};
+            std::size_t before = dftu_utils_test::live();
             dstd::Vector<spill::Writer> writers;
             for (int f = 0; f < FILES; ++f) {
                 writers.push_back(new_writer());
@@ -260,27 +258,33 @@ TEST_SUITE("spill") {
                     writers.back().max_compressed_bytes();
                 CHECK((stored > SLACK / FILES) == (mode == "on"));
             }
-            held_now.writer_bytes = settled_live() - before;
+            held_now.writer_bytes = dftu_utils_test::live() - before;
             dstd::Vector<RunPtr> files;
             for (spill::Writer& w : writers) {
                 dftu_utils_test::ok(w.close());
                 files.push_back(w.file());
             }
             writers = dstd::Vector<spill::Writer>();
-            before = settled_live();
+            before = dftu_utils_test::live();
             dstd::Vector<dstd::UniquePtr<spill::Reader>> readers;
             for (int f = 0; f < FILES; ++f) {
                 readers.push_back(open_reader(files[f]));
-                REQUIRE(run(readers.back()->next(0)).has_value());
+                REQUIRE(dftu_utils_test::ok(readers.back()->next(0).get())
+                            .has_value());
             }
-            held_now.reader_bytes = settled_live() - before;
+            held_now.reader_bytes = dftu_utils_test::live() - before;
             return held_now;
         };
-        held("off");  // starts the runtime
+        held("off");  // makes what stays for the whole process
         const Held plain = held("off");
         const Held packed = held("on");
         CHECK(packed.writer_bytes < plain.writer_bytes + SLACK);
         CHECK(packed.reader_bytes < plain.reader_bytes + SLACK);
+    }
+
+    TEST_CASE("an open compressed file holds no more memory than a plain one") {
+        CHECK(
+            fresh_process::run("fresh: open compressed and plain files").ok());
     }
 
     TEST_CASE("a string slice is zero copy and spills only its own bytes") {
@@ -360,6 +364,55 @@ TEST_SUITE("spill") {
             }
             CHECK(dftu_series_offsets(level)[0] == 0);
             CHECK(level->data.size() == 3);
+        }
+    }
+
+    TEST_CASE("a file part drops row labels that have no slice") {
+        Series label = test_types::make_string({"k"});
+        label.handle()->encoding = Encoding::Constant;
+        label.handle()->length = 2;
+        const auto labeled = [&](const Series& c) {
+            auto labels = dstd::make_shared<dftu_labels>();
+            labels->levels.push_back(
+                {adopt_series(label.share().release()), dstd::String("k")});
+            Series out = c.share();
+            out.handle()->labels = std::move(labels);
+            REQUIRE(!out.slice(0, 1).valid());
+            return out;
+        };
+        const Series text = test_types::make_string({"abc", "DEF", "GHI"});
+        ViewBuilder same;
+        for (int i = 0; i < 2; ++i) REQUIRE(same.append_row(*text.handle(), 0));
+        dstd::Vector<Series> cols;
+        cols.push_back(labeled(
+            Series::list(dstd::Vector<std::int32_t>{1, 2, 3}, text.share())));
+        cols.push_back(labeled(same.finish(TypeId::String, false)));
+        auto file = dftu_utils_test::ok(spill::PartFile::create());
+        for (const Series& c : cols) {
+            const auto mapped = dftu_utils_test::ok(file->append({&c, 1}));
+            CHECK(test_types::is_in_file(*mapped[0].handle()));
+            CHECK(test_types::nested_texts(mapped[0]) ==
+                  test_types::nested_texts(c));
+        }
+    }
+
+    TEST_CASE("a file part keeps no values of a level with no rows") {
+        // One empty list over no lists, which still hold 64 KiB of items.
+        const dstd::Vector<std::int64_t> ints(8192);
+        const Series items = Series::flat_i64(ints.data(), 8192);
+        const dstd::Vector<std::int32_t> none{0};
+        const dstd::Vector<std::int32_t> empty{0, 0};
+        dstd::Vector<Series> cols;
+        cols.push_back(Series::list(empty, items.share()));
+        cols.push_back(Series::list(empty, Series::list(none, items.share())));
+        auto file = dftu_utils_test::ok(spill::PartFile::create());
+        const auto mapped = dftu_utils_test::ok(file->append(cols));
+        for (std::size_t c = 0; c < cols.size(); ++c) {
+            CAPTURE(c);
+            CHECK(mapped[c].data_type() == cols[c].data_type());
+            CHECK(test_types::nested_texts(mapped[c]) ==
+                  test_types::nested_texts(cols[c]));
+            CHECK(test_types::kept_block_bytes(*mapped[c].handle()) < 256);
         }
     }
 

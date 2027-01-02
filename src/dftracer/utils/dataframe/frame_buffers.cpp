@@ -5,6 +5,7 @@
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/decimal_arith.h>
 #include <dftracer/utils/dataframe/internal/frame_buffers.h>
+#include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/dstd/bits.h>
@@ -132,10 +133,9 @@ class Writer {
                 base = wide ? s.offsets64()[0] : s.offsets()[0];
                 last = wide ? s.offsets64()[n] : s.offsets()[n];
             }
-            if (wide)
-                add_offsets(h.offsets, s.offsets64(), n, base);
-            else
-                add_offsets(h.offsets, s.offsets(), n, base);
+            DFTRACER_UTILS_TRY_VOID(
+                wide ? add_offsets(h.offsets, s.offsets64(), n)
+                     : add_offsets(h.offsets, s.offsets(), n));
             const std::int64_t count = last - base;
             if (is_text(t)) {
                 if (h.data.size() < static_cast<std::size_t>(last))
@@ -165,19 +165,19 @@ class Writer {
     }
 
     template <class Off>
-    void add_offsets(const BufferView& offsets, const Off* offs, std::int64_t n,
-                     std::int64_t base) {
+    dstd::Result<void> add_offsets(const BufferView& offsets, const Off* offs,
+                                   std::int64_t n) {
         const std::size_t bytes = static_cast<std::size_t>(n + 1) * sizeof(Off);
         // An empty slice can keep one offset that is not 0.
-        if (n > 0 && base == 0 && offsets.size() >= bytes) {
+        if (n > 0 && offs[0] == 0 && offsets.size() >= bytes) {
             add(offsets.slice(0, bytes));
-            return;
+            return {};
         }
-        BufferView rebased = new_buffer(bytes);
-        auto* dst = reinterpret_cast<Off*>(writable(rebased));
-        for (std::int64_t i = 0; i <= n; ++i)
-            dst[i] = n > 0 ? static_cast<Off>(offs[i] - base) : Off{0};
+        constexpr Off NONE = 0;
+        DFTRACER_UTILS_TRY(BufferView rebased,
+                           offsets_from_zero(n > 0 ? offs : &NONE, n));
         add(std::move(rebased));
+        return {};
     }
 
     // The `count` values of `child` from `base`, sharing its buffers where a

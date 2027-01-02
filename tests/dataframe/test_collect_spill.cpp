@@ -264,6 +264,35 @@ TEST_SUITE("collect spill") {
         CHECK(var.entries() == 0);
     }
 
+    TEST_CASE(
+        "the last part of a collect keeps no items that it does not show") {
+        // The last morsel is one empty list after a morsel with all items.
+        constexpr std::int64_t ROWS = MORSEL + 1;
+        constexpr std::int64_t ITEMS = MORSEL * 100;
+        constexpr std::size_t SMALL = 16 << 10;
+        dstd::Vector<std::int32_t> off;
+        for (std::int64_t i = 0; i < ROWS; ++i)
+            off.push_back(static_cast<std::int32_t>(i * 100));
+        off.push_back(off.back());
+        const dstd::Vector<std::int64_t> ints(static_cast<std::size_t>(ITEMS));
+        const Series items = Series::flat_i64(ints.data(), ITEMS);
+        dstd::Vector<std::int32_t> each(static_cast<std::size_t>(ITEMS) + 1);
+        for (std::size_t i = 0; i < each.size(); ++i)
+            each[i] = static_cast<std::int32_t>(i);
+        DataFrame df = test_types::frame(
+            {"flat", "deep"}, Series::list(off, items.share()),
+            Series::list(off, Series::list(each, items.share())));
+        const DataFrame got = run(lazy_of(df, 1).collect(MORSEL));
+        same_nested(got, df);
+        for (std::size_t c = 0; c < got.columns.size(); ++c) {
+            CAPTURE(got.names[c]);
+            CHECK(test_types::kept_block_bytes(*df.columns[c].handle()) >
+                  4 * SMALL);
+            CHECK(test_types::kept_block_bytes(*got.columns[c].handle()) <
+                  SMALL);
+        }
+    }
+
     TEST_CASE("a second collect writes no nested values again") {
         const DataFrame df = make_nested_frame();
         const auto written = [] { return common::spill_bytes().written; };

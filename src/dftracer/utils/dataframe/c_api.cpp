@@ -922,14 +922,9 @@ Result<Series> slice_unnamed(const dftu_series* col, std::int64_t offset,
                              std::int64_t len);
 
 // The offsets of the rows [offset, offset + len) of a FLAT list or map from 0,
-// shared when they start there.
+// shared when they start there. `len` is more than 0.
 Result<BufferView> window_offsets(const dftu_series& col, std::int64_t offset,
                                   std::int64_t len) {
-    // A column of zero rows may come with no offsets.
-    if (len == 0) {
-        constexpr std::int64_t ZERO = 0;
-        return try_copy_buffer(&ZERO, offsets_bytes(col.type, 0));
-    }
     const auto cut = [&](const auto* all) -> Result<BufferView> {
         constexpr std::size_t WIDTH = sizeof(*all);
         const auto* const from = all + offset;
@@ -944,13 +939,15 @@ Result<BufferView> window_offsets(const dftu_series& col, std::int64_t offset,
 
 // Cuts the children of `out`, those of the FLAT nested `col`, to what the rows
 // [offset, offset + len) show, and gives it their offsets. False when a child
-// has no slice.
+// has no slice. A child that is its own slice stays the same column.
 Result<bool> slice_children(const dftu_series& col, std::int64_t offset,
                             std::int64_t len, dftu_series& out) {
     const auto rows = child_rows_of(col, offset, len);
     if (!rows) return false;
     for (dftu_nested& child : out.nested) {
-        if (rows->lo == 0 && rows->hi == child.series->length) continue;
+        if (rows->lo == 0 && rows->hi == child.series->length &&
+            is_own_slice(*child.series))
+            continue;
         DFTRACER_UTILS_TRY(
             Series part,
             slice_unnamed(child.series.get(), rows->lo, rows->hi - rows->lo));
@@ -961,6 +958,50 @@ Result<bool> slice_children(const dftu_series& col, std::int64_t offset,
         return true;
     DFTRACER_UTILS_TRY(out.offsets, window_offsets(col, offset, len));
     return true;
+}
+
+// No rows of `col`, sharing nothing but its dictionary. Invalid for a layout
+// with no slice.
+Result<Series> slice_of_none(const dftu_series& col) {
+    Series made{new dftu_series()};
+    dftu_series& out = *made.handle();
+    dftracer::utils::dataframe::adopt_type_from(out, col);
+    out.encoding = col.encoding;
+    out.arrow_dictionary = col.arrow_dictionary;
+    if (col.encoding != Encoding::Flat || !is_nested(col.type)) {
+        DFTRACER_UTILS_TRY(out.data, try_make_buffer(0));
+    }
+    switch (col.encoding) {
+        case Encoding::Flat:
+            if (has_offsets(col.type)) {
+                constexpr std::int64_t ZERO = 0;
+                DFTRACER_UTILS_TRY(
+                    out.offsets,
+                    try_copy_buffer(&ZERO, offsets_bytes(col.type, 0)));
+            }
+            break;
+        case Encoding::View:
+            out.blobs = dftracer::utils::dstd::make_shared<
+                dftracer::utils::dstd::Vector<BufferView>>();
+            break;
+        case Encoding::Selection:
+        case Encoding::Dictionary:
+            break;
+        default:
+            return Series{};
+    }
+    if (col.has_dictionary()) {
+        out.nested = col.nested;
+        return made;
+    }
+    out.nested.reserve(col.nested.size());
+    for (const dftu_nested& child : col.nested) {
+        DFTRACER_UTILS_TRY(Series none,
+                           slice_unnamed(child.series.get(), 0, 0));
+        if (!none.valid()) return none;
+        out.nested.push_back({adopt_series(none.release()), child.name});
+    }
+    return made;
 }
 
 // Invalid for a layout with no slice.
@@ -992,6 +1033,7 @@ Result<Series> slice_unnamed(const dftu_series* col, std::int64_t offset,
         return Series{
             dftracer::utils::dataframe::make_chunked(std::move(parts))};
     }
+    if (len == 0) return slice_of_none(*col);
     const auto width = byte_width(col->type, col->fixed_size());
     const std::size_t w = width.value_or(0);
     const bool text =
@@ -1059,7 +1101,7 @@ Result<Series> slice_unnamed(const dftu_series* col, std::int64_t offset,
         out->data = window(col->data, static_cast<std::size_t>(offset) * w,
                            static_cast<std::size_t>(len) * w);
     }
-    if (col->validity.block() && len > 0) {
+    if (col->validity.block()) {
         DFTRACER_UTILS_TRY(out->validity,
                            window_bits(col->validity, offset, len, false));
         out->null_count = count_nulls(out->validity.data(), len);

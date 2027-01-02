@@ -211,6 +211,7 @@ dataframe/test_collect_spill: a single oversized part and an eager sort need a s
 dataframe/test_collect_spill: an unusable directory fails naming it and the variable
 dataframe/test_collect_spill: nested columns past the budget are in the file
 dataframe/test_collect_spill: the items of a list keep their file after the list is gone
+dataframe/test_collect_spill: the last part of a collect keeps no items that it does not show
 dataframe/test_eager_budget: a direct call before any runtime reads the memory settings
 dataframe/test_eager_budget: a filtering join past the budget keeps its rows
 dataframe/test_eager_budget: a join past the budget keeps its rows and their order

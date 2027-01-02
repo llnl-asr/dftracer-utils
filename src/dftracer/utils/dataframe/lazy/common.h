@@ -249,6 +249,9 @@ inline std::size_t nested_list_bytes(dstd::Span<const dftu_nested> list) {
     return total;
 }
 
+std::size_t slice_body_bytes(const dftu_series& s, std::int64_t off,
+                             std::int64_t len, bool& ok);
+
 // True when slice_unnamed shares the buffers of a column that has no chunks and
 // no children.
 inline bool slices_in_place(const dftu_series& s) {
@@ -267,6 +270,25 @@ inline bool slices_in_place(const dftu_series& s) {
         default:
             return false;
     }
+}
+
+// The bytes slice_unnamed allocates for no rows of `s`, which has no chunks.
+inline std::size_t empty_slice_bytes(const dftu_series& s, bool& ok) {
+    using dstd::bits::add_sat;
+    ok = s.encoding != Encoding::Constant;
+    if (!ok) return 0;
+    std::size_t total = sizeof(dftu_series) + nested_list_bytes(s.nested);
+    if (s.encoding == Encoding::View)
+        total += sizeof(dstd::Vector<BufferView>) + SHARE_BLOCK_BYTES;
+    if (s.has_dictionary()) return total;
+    if (s.encoding == Encoding::Flat && has_offsets(s.type))
+        total += offsets_bytes(s.type, 0);
+    for (const dftu_nested& child : s.nested) {
+        total = add_sat(total, slice_body_bytes(*child.series, 0, 0, ok));
+        if (!ok) return total;
+        total = add_sat(total, SHARE_BLOCK_BYTES);
+    }
+    return total;
 }
 
 // The bytes slice_unnamed allocates for `len` rows of `s` from `off`, the new
@@ -308,6 +330,7 @@ inline std::size_t slice_body_bytes(const dftu_series& s, std::int64_t off,
                        slice_body_bytes(*s.nested.front().series, 0, 0, ok));
     }
     const bool flat_nested = s.encoding == Encoding::Flat && is_nested(s.type);
+    if (len == 0) return empty_slice_bytes(s, ok);
     if (!flat_nested && !slices_in_place(s)) {
         ok = false;
         return 0;
@@ -316,7 +339,7 @@ inline std::size_t slice_body_bytes(const dftu_series& s, std::int64_t off,
     const bool bool_map = s.type == TypeId::Bool &&
                           s.encoding == Encoding::Flat &&
                           !(on_byte && (len & 7) == 0);
-    const bool null_map = s.validity.block() && !on_byte && len > 0;
+    const bool null_map = s.validity.block() && !on_byte;
     const std::size_t maps = (bool_map ? 1u : 0u) + (null_map ? 1u : 0u);
     // The slice also copies the list of child columns.
     std::size_t total =
@@ -326,12 +349,12 @@ inline std::size_t slice_body_bytes(const dftu_series& s, std::int64_t off,
     const auto rows = child_rows_of(s, off, len);
     ok = rows.has_value();
     if (!ok) return total;
-    const bool has_offsets =
-        s.type != TypeId::Struct && s.type != TypeId::FixedSizeList;
-    if (has_offsets && (len == 0 || rows->lo != 0))
+    if (has_offsets(s.type) && rows->lo != 0)
         total = add_sat(total, offsets_bytes(s.type, len));
     for (const dftu_nested& child : s.nested) {
-        if (rows->lo == 0 && rows->hi == child.series->length) continue;
+        if (rows->lo == 0 && rows->hi == child.series->length &&
+            is_own_slice(*child.series))
+            continue;
         total = add_sat(total, slice_body_bytes(*child.series, rows->lo,
                                                 rows->hi - rows->lo, ok));
         if (!ok) return total;

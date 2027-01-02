@@ -23,6 +23,22 @@ constexpr bool same_offset_family(TypeId a, TypeId b) noexcept {
     return a != b && narrow_varwidth_type(a) == narrow_varwidth_type(b);
 }
 
+/// Whether a FLAT column of `type` has offsets: a text, a list or a map.
+constexpr bool has_offsets(TypeId type) noexcept {
+    switch (type) {
+        case TypeId::String:
+        case TypeId::Binary:
+        case TypeId::List:
+        case TypeId::Map:
+        case TypeId::LargeString:
+        case TypeId::LargeBinary:
+        case TypeId::LargeList:
+            return true;
+        default:
+            return false;
+    }
+}
+
 /// The bytes of the offsets of `n` rows of a text or a list of `type`.
 constexpr std::size_t offsets_bytes(TypeId type, std::int64_t n) noexcept {
     return (static_cast<std::size_t>(n) + 1) * (is_wide_offset_type(type)

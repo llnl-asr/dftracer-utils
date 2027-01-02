@@ -126,6 +126,13 @@ struct dftu_series : dftracer::utils::dstd::HeapObject {
     bool is_chunked() const noexcept {
         return encoding == dftracer::utils::dataframe::Encoding::Chunked;
     }
+    /// A DICTIONARY or a SELECTION that came from an Arrow one: `nested` holds
+    /// the dictionary, which is a part of what the column is.
+    bool has_dictionary() const noexcept {
+        return encoding == dftracer::utils::dataframe::Encoding::Dictionary ||
+               (encoding == dftracer::utils::dataframe::Encoding::Selection &&
+                arrow_dictionary);
+    }
     /// A DICTIONARY whose values column is FLAT.
     bool is_flat_dictionary() const noexcept {
         return encoding == dftracer::utils::dataframe::Encoding::Dictionary &&

@@ -396,8 +396,9 @@ DFTU_EXPORT dftu_series* dftu_series_share(const dftu_series* col);
  * shares its children, each a slice in turn: the offsets start at 0, made anew
  * when those of `col` do not at `offset`, and the child holds exactly the items
  * of these rows. The result is owned by the caller (free with dftu_series_free)
- * and keeps the base buffers alive after `col` is freed. NULL for a NULL `col`
- * and for a CONSTANT column or a nested one with a CONSTANT one below it. */
+ * and keeps the base buffers alive after `col` is freed. A column or child of
+ * no rows keeps none of them but its dictionary. NULL for a NULL `col` and for
+ * a CONSTANT column or a nested one with a CONSTANT one below it. */
 DFTU_EXPORT dftu_series* dftu_series_slice(const dftu_series* col,
                                            int64_t offset, int64_t len);
 

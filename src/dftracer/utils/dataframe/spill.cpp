@@ -834,16 +834,13 @@ dstd::Result<void> plan_levels(const dftu_series& s, ColumnPlan& cp,
     }
     cp.from = &s;
     if (!is_nested(s.type)) return plan_values(cp, region);
-    const ValueRange rows = *child_rows_of(s, 0, s.length);
-    const bool is_whole =
-        rows.lo == 0 &&
-        std::ranges::all_of(s.nested, [&](const dftu_nested& n) {
-            return n.series->length == rows.hi;
-        });
-    if (!is_whole) {
-        // The slice starts its offsets and its children at 0.
-        DFTRACER_UTILS_TRY(cp.made, try_slice(s, 0, s.length));
+    if (!is_own_slice(s)) {
+        // The slice starts its offsets and its children at 0. The labels, which
+        // the file does not keep, may have none.
+        const Series rows = Series{dftu_series_share(&s)}.without_index();
+        DFTRACER_UTILS_TRY(cp.made, try_slice(*rows.handle(), 0, s.length));
         cp.from = cp.made.handle();
+        if (cp.from == nullptr) return {};
     }
     DFTRACER_UTILS_TRY_VOID(plan_validity(cp, region));
     if (cp.from->offsets.block())
@@ -923,7 +920,8 @@ bool is_one_text(const Series& c) {
 
 // The rows of `c`, all one text, as views of one copy of it.
 dstd::Result<Series> views_of_one_text(const Series& c) {
-    DFTRACER_UTILS_TRY(Series one, try_slice(*c.handle(), 0, 1));
+    DFTRACER_UTILS_TRY(Series one,
+                       try_slice(*c.without_index().handle(), 0, 1));
     DFTRACER_UTILS_TRY(one, try_materialize(*one.handle()));
     ViewBuilder views;
     views.reserve(c.length());

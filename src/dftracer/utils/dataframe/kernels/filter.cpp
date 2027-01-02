@@ -6,6 +6,7 @@
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/filter_simd.h>
+#include <dftracer/utils/dataframe/internal/nested_view.h>
 #include <dftracer/utils/dataframe/internal/numeric_dispatch.h>
 #include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/scalar.h>
@@ -1648,12 +1649,49 @@ dstd::Vector<Series> select_rows(dstd::Span<const Series> columns,
 }  // namespace dftracer::utils::dataframe
 
 namespace dftracer::utils::dataframe {
-// Whether a take of a run of `n` rows is a slice, which keeps the whole
-// column's buffers alive: what it holds is at most SLICE_SHARE times the bytes
-// it shows.
 static bool is_long_run(std::int64_t rows, std::int64_t n) {
     constexpr std::int64_t SLICE_SHARE = 8;
     return n >= rows / SLICE_SHARE + (rows % SLICE_SHARE != 0);
+}
+
+// Adds to `shown` the rows of every level below the nested column `c` that its
+// rows [first, first + n) show, and to `held` those that a slice of them keeps.
+static void add_child_rows(const dftu_series& c, std::int64_t first,
+                           std::int64_t n, std::int64_t& shown,
+                           std::int64_t& held) {
+    if (c.is_chunked()) {
+        c.every_chunk([&](const dftu_series* chunk, std::int64_t start) {
+            const std::int64_t lo = std::max(first, start);
+            const std::int64_t hi = std::min(first + n, start + chunk->length);
+            if (lo < hi)
+                add_child_rows(*chunk, lo - start, hi - lo, shown, held);
+            return true;
+        });
+        return;
+    }
+    if (c.encoding != Encoding::Flat || !is_nested(c.type)) return;
+    const auto rows = child_rows_of(c, first, n);
+    // A slice keeps nothing of a child that shows no rows.
+    if (!rows || rows->lo == rows->hi) return;
+    for (const dftu_nested& child : c.nested) {
+        shown += rows->hi - rows->lo;
+        held += child.series->length;
+        add_child_rows(*child.series, rows->lo, rows->hi - rows->lo, shown,
+                       held);
+    }
+}
+
+// Whether a take of the run of `n` rows from `first` is a slice, which keeps
+// the whole buffers of `c` alive: it shows at least one in SLICE_SHARE of the
+// rows and of the items below them. The text that they show does not count.
+static bool is_long_run(const dftu_series& c, std::int64_t first,
+                        std::int64_t n) {
+    if (!is_long_run(c.length, n)) return false;
+    if (!is_nested(c.type)) return true;
+    std::int64_t shown = 0;
+    std::int64_t held = 0;
+    add_child_rows(c, first, n, shown, held);
+    return is_long_run(held, shown);
 }
 
 dstd::Result<Series> try_take_flat(const dftu_series& v,
@@ -1951,7 +1989,8 @@ static dstd::Result<dstd::Vector<Series>> take_known(
     out.reserve(columns.size());
     for (const Series& c : columns) {
         Series rows;
-        if (info.run && info.top < c.length() && is_long_run(c.length(), n)) {
+        if (info.run && info.top < c.length() &&
+            is_long_run(*c.handle(), idx[0], n)) {
             DFTRACER_UTILS_TRY(rows, try_slice(*c.handle(), idx[0], n));
         }
         if (!rows.valid()) {

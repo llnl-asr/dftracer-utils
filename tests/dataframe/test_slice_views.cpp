@@ -10,10 +10,12 @@
 #include <dataframe/nested_cells.h>
 #include <dataframe/selection_over.h>
 #include <dataframe/series_reprs.h>
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/view_builder.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -278,6 +280,39 @@ dstd::Vector<Case> nested_cases() {
     return out;
 }
 
+// The rows [first, first + count) of a frame of `c` by a take of them.
+Series run_of(const Series& c, std::int64_t first, std::int64_t count) {
+    const Idx rows = range(first, count);
+    return std::move(take_all({&c, 1}, rows.data(), count).front());
+}
+
+// Items of each layout, `rows` in all.
+dstd::Vector<Case> many_items(std::int64_t rows) {
+    const auto count = static_cast<std::size_t>(rows);
+    const dstd::Vector<std::int64_t> numbers(count, 7);
+    const dstd::Vector<std::uint8_t> bits(count, 0x55);
+    const Series ints = Series::flat_i64(numbers.data(), rows);
+    const Series text =
+        Series::strings(dstd::Vector<dstd::String>(count, "a text of 16 by."));
+    dstd::Vector<std::int32_t> each(count + 1);
+    for (std::size_t i = 0; i <= count; ++i)
+        each[i] = static_cast<std::int32_t>(i);
+    dstd::Vector<Series> fields;
+    fields.push_back(ints.share());
+    fields.push_back(text.share());
+    dstd::Vector<Case> out;
+    out.push_back({"int64", ints.share()});
+    out.push_back(
+        {"bool", Series::flat(TypeId::Bool, bits.data(), rows, bits.data())});
+    out.push_back({"string", text.share()});
+    out.push_back({"dictionary", text.dictionary_encode()});
+    out.push_back({"selection",
+                   selection_over(text, Idx(numbers.begin(), numbers.end()))});
+    out.push_back({"list", Series::list(each, text.share())});
+    out.push_back({"struct", Series::structs({"i", "t"}, std::move(fields))});
+    return out;
+}
+
 // Each list below `c` starts at the first item of its child and ends at the
 // last one, as an Arrow export of its chunks needs.
 void check_whole_children(const dftu_series& c) {
@@ -456,6 +491,101 @@ TEST_SUITE("slice views") {
               row.child(0).data<std::int64_t>() + 9);
     }
 
+    TEST_CASE("rows with no items keep none of the other rows") {
+        constexpr std::int64_t ITEMS_A_ROW = 1024;
+        constexpr std::size_t SMALL = 256;
+        dstd::Vector<std::int32_t> off{0, 0};
+        for (std::int32_t i = 1; i < 8; ++i)
+            off.push_back(i * static_cast<std::int32_t>(ITEMS_A_ROW));
+        for (const Case& c : many_items(7 * ITEMS_A_ROW)) {
+            CAPTURE(c.name);
+            const Series list = Series::list(off, c.col.share());
+            REQUIRE(test_types::kept_block_bytes(*list.handle()) > 4 * SMALL);
+            dstd::Vector<Series> parts;
+            for (int i = 0; i < 2; ++i) parts.push_back(list.share());
+            const Series chunks =
+                dftu_utils_test::ok(chunked_column(std::move(parts)));
+            dstd::Vector<Series> fields;
+            fields.push_back(list.share());
+            const Series row = Series::structs({"l"}, std::move(fields));
+            const Series deep =
+                Series::list(dstd::Vector<std::int32_t>{0, 1, 8}, list.share());
+            for (const Series* base : {&list, &chunks, &row, &deep}) {
+                const Series want = base->take(Idx{0}).materialize();
+                for (const Series& got :
+                     {base->slice(0, 1), run_of(*base, 0, 1)}) {
+                    REQUIRE(got.valid());
+                    CHECK(got.length() == 1);
+                    CHECK(got.data_type() == base->data_type());
+                    CHECK(test_types::nested_texts(got) ==
+                          test_types::nested_texts(want));
+                    CHECK(test_types::kept_block_bytes(*got.handle()) < SMALL);
+                }
+                const Series none = base->slice(3, 0);
+                REQUIRE(none.valid());
+                CHECK(none.length() == 0);
+                CHECK(none.data_type() == base->data_type());
+                CHECK(test_types::kept_block_bytes(*none.handle()) < SMALL);
+                CHECK(none.slice(0, 0).valid());
+            }
+        }
+    }
+
+    TEST_CASE("a take shares the items of a run only when they are many") {
+        // The first two rows of nine have 901 of 7901 items.
+        constexpr std::int64_t ITEMS_IN_ALL = 7901;
+        dstd::Vector<std::int32_t> off{0, 1};
+        for (std::int32_t i = 0; i < 8; ++i) off.push_back(901 + i * 1000);
+        for (const Case& c : many_items(ITEMS_IN_ALL)) {
+            CAPTURE(c.name);
+            const Series list = Series::list(off, c.col.share());
+            const Series few = run_of(list, 0, 2);
+            CHECK(test_types::kept_block_bytes(*few.handle()) <
+                  test_types::kept_block_bytes(*list.handle()) / 4);
+            CHECK(test_types::nested_texts(few) ==
+                  test_types::nested_texts(list.slice(0, 2)));
+        }
+        const Series ints = many_items(ITEMS_IN_ALL).front().col.share();
+        const Series list = Series::list(off, ints.share());
+        // Two rows of nine, with a quarter of the items.
+        const Series many = run_of(list, 1, 2);
+        CHECK(many.child(0).data<std::int64_t>() ==
+              ints.data<std::int64_t>() + 1);
+        dstd::Vector<Series> parts;
+        for (int i = 0; i < 2; ++i) parts.push_back(list.share());
+        const Series chunks =
+            dftu_utils_test::ok(chunked_column(std::move(parts)));
+        const Series some = run_of(chunks, 1, 3);
+        CHECK(some.child(0).data<std::int64_t>() ==
+              ints.data<std::int64_t>() + 1);
+    }
+
+    TEST_CASE("a slice cuts a child that is shown whole and starts late") {
+        // One outer row over the one inner row, which shows the last of two
+        // items.
+        const Series items = Series::flat_i64(Idx{10, 20}.data(), 2);
+        const Series inner =
+            Series::list(dstd::Vector<std::int32_t>{1, 2}, items.share());
+        const Series outer =
+            Series::list(dstd::Vector<std::int32_t>{0, 1, 1}, inner.share());
+        dstd::Vector<Series> fields;
+        fields.push_back(inner.share());
+        const Series row = Series::structs({"l"}, std::move(fields));
+        const dstd::Vector<dstd::String> want = test_types::nested_texts(outer);
+        for (const std::int64_t len : {1, 2}) {
+            const Series got = outer.slice(0, len);
+            REQUIRE(got.valid());
+            check_whole_children(*got.handle());
+            CHECK(test_types::nested_texts(got) ==
+                  dstd::Vector<dstd::String>(want.begin(), want.begin() + len));
+        }
+        check_whole_children(*row.slice(0, 1).handle());
+        // A child that needs no cut is the same one.
+        const Series whole =
+            Series::list(dstd::Vector<std::int32_t>{0, 2, 2}, items.share());
+        CHECK(whole.slice(0, 2).handle()->child() == whole.handle()->child());
+    }
+
     TEST_CASE("a slice of no rows needs no offsets") {
         for (const TypeId type : {TypeId::List, TypeId::LargeList}) {
             auto* col = new dftu_series();
@@ -479,7 +609,8 @@ TEST_SUITE("slice views") {
         dstd::Vector<Series> fields;
         fields.push_back(std::move(one));
         const Series row = Series::structs({"a"}, std::move(fields));
-        CHECK(dftu_series_slice(row.handle(), 0, 2) == nullptr);
+        for (const std::int64_t len : {0, 2, 4})
+            CHECK(dftu_series_slice(row.handle(), 0, len) == nullptr);
         CHECK(dftu_series_slice(nullptr, 0, 2) == nullptr);
     }
 

@@ -1495,6 +1495,20 @@ TEST_CASE("a slice of a nested column counts its offsets and bitmaps only") {
     const Series row = Series::structs({"i"}, std::move(fields));
     CHECK(price(row, 3, 16) == NESTED + 1 + 2 * CHILD + sizeof(dftu_nested) +
                                    17 * sizeof(std::int32_t));
+    // No rows take a new column for each level, and one offset for each list.
+    const auto none = [](const Series& c) {
+        return lazy_internal::slice_repack_bytes(*c.handle(), 3, 0);
+    };
+    CHECK(none(ints) == NESTED + CHILD + sizeof(std::int32_t));
+    CHECK(none(row) ==
+          NESTED + 1 + 2 * CHILD + sizeof(dftu_nested) + sizeof(std::int32_t));
+    // A child shown whole is cut when its own offsets do not start at 0.
+    const Series late = Series::list(dstd::Vector<std::int32_t>{1, 3},
+                                     Series::flat_i64(v.data(), PART));
+    const Series outer =
+        Series::list(dstd::Vector<std::int32_t>{0, 1}, late.share());
+    CHECK(price(outer, 0, 1) ==
+          NESTED + 2 * CHILD + sizeof(dftu_nested) + 2 * sizeof(std::int32_t));
 }
 
 TEST_CASE("a slice of a list column fits where its items do not") {

@@ -71,6 +71,11 @@ dstd::Optional<ValueRange> child_rows_of(const dftu_series& col,
                                          std::int64_t first,
                                          std::int64_t count) noexcept;
 
+/// Whether the slice of all rows of @p col is @p col itself: each list starts
+/// at the first value of its child and ends at the last one, and each level
+/// has a slice and rows. A level of no rows can keep the values of others.
+bool is_own_slice(const dftu_series& col) noexcept;
+
 /// @p col as one FLAT piece: borrows a FLAT column, else joins a CHUNKED
 /// one or materializes a SELECTION or DICTIONARY one (a copy). An error for a
 /// column that is not nested or cannot be made flat.

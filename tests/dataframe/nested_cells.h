@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <utility>
 
@@ -56,6 +57,21 @@ inline bool is_in_file(const dftu_series& c) {
     for (const dftu_nested& n : c.nested)
         if (!is_in_file(*n.series)) return false;
     return true;
+}
+
+/// The bytes of the heap blocks that `c` keeps, whole, but those of a
+/// dictionary.
+inline std::size_t kept_block_bytes(const dftu_series& c) {
+    std::size_t total = 0;
+    const auto add = [&](const BufferView& b) {
+        if (b.block() && is_owned(b)) total += b.block().get()->size();
+    };
+    for (const BufferView* b : {&c.data, &c.offsets, &c.validity}) add(*b);
+    if (c.blobs)
+        for (const BufferView& b : *c.blobs) add(b);
+    if (c.encoding == Encoding::Dictionary) return total;
+    for (const dftu_nested& n : c.nested) total += kept_block_bytes(*n.series);
+    return total;
 }
 
 /// Row `i` of `c` and all cells below it as text.

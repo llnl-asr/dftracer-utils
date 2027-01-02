@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -235,6 +236,7 @@ void write_report(std::string_view text) noexcept {
     std::size_t left = text.size();
     while (left > 0) {
         ssize_t n = ::write(STDERR_FILENO, data, left);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
         data += n;
         left -= static_cast<std::size_t>(n);

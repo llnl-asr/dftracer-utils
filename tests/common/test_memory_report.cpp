@@ -3,17 +3,32 @@
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/memory_config.h>
 #include <dftracer/utils/common/spill_file.h>
+#include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/no_destructor.h>
+#include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/scoped_fd.h>
 #include <dftracer/utils/dstd/shutdown.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
+#include <fcntl.h>
 #include <memory/fresh_process.h>
+#include <pthread.h>
 #include <scoped_env.h>
+#include <signal.h>
+#include <unistd.h>
 
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
+
+#include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -124,3 +139,81 @@ TEST_CASE("no report without the variable") {
     REQUIRE(result.ok());
     CHECK(result.output.find("dftracer-utils memory:") == dstd::String::npos);
 }
+
+#if defined(__linux__)
+namespace {
+
+// Whether the thread is in a write to standard error now.
+bool is_in_write(pid_t thread) {
+    const dstd::Path file(
+        dstd::fmt<"/proc/self/task/{}/syscall">(static_cast<int>(thread)));
+    const auto call = dstd::fs::read_file(file.view());
+    return call && call->starts_with(
+                       dstd::fmt<"{} 0x2 ">(static_cast<long>(SYS_write)));
+}
+
+std::atomic<int> g_signals{0};
+
+}  // namespace
+
+TEST_CASE("a signal in the middle of a report cuts nothing from it") {
+    int ends[2];
+    REQUIRE(::pipe(ends) == 0);
+    const dstd::ScopedFd out(ends[0]);
+    // A full pipe, so the report waits.
+    REQUIRE(::fcntl(ends[1], F_SETFL, O_NONBLOCK) == 0);
+    const dstd::String filler(4096, '.');
+    std::size_t filled = 0;
+    for (ssize_t n = 0; n >= 0; n = ::write(ends[1], filler.data(), 4096))
+        filled += static_cast<std::size_t>(n);
+    REQUIRE(errno == EAGAIN);
+    REQUIRE(::fcntl(ends[1], F_SETFL, 0) == 0);
+    std::fflush(stderr);
+    const dstd::ScopedFd before(::dup(STDERR_FILENO));
+    REQUIRE(::dup2(ends[1], STDERR_FILENO) == STDERR_FILENO);
+    ::close(ends[1]);
+
+    // Without SA_RESTART, so the kernel does not go on with the write.
+    struct sigaction counted{};
+    struct sigaction old{};
+    counted.sa_handler = [](int) { ++g_signals; };
+    ::sigaction(SIGUSR1, &counted, &old);
+    std::atomic<pid_t> writer{0};
+    std::atomic<pthread_t> handle{};
+    dstd::Thread thread([&] {
+        sigset_t usr1;
+        ::sigemptyset(&usr1);
+        ::sigaddset(&usr1, SIGUSR1);
+        ::pthread_sigmask(SIG_UNBLOCK, &usr1, nullptr);
+        handle = ::pthread_self();
+        writer = static_cast<pid_t>(::syscall(SYS_gettid));
+        memory::detail::report_line("the whole line\n");
+    });
+    const auto until = [](const auto& ready) {
+        for (int i = 0; i < 5000 && !ready(); ++i) ::usleep(1000);
+        return ready();
+    };
+    const bool waited =
+        until([&] { return writer != 0 && is_in_write(writer); });
+    if (waited) ::pthread_kill(handle, SIGUSR1);
+    const bool signalled = waited && until([] { return g_signals == 1; });
+    dstd::String text;
+    char buf[4096];
+    while (text.size() < filled) {
+        const ssize_t n = ::read(out.get(), buf, sizeof(buf));
+        if (n <= 0) break;
+        text.append(buf, static_cast<std::size_t>(n));
+    }
+    thread.join();
+    ::dup2(before.get(), STDERR_FILENO);
+    ::sigaction(SIGUSR1, &old, nullptr);
+    while (true) {
+        const ssize_t n = ::read(out.get(), buf, sizeof(buf));
+        if (n <= 0) break;
+        text.append(buf, static_cast<std::size_t>(n));
+    }
+    CHECK(waited);
+    CHECK(signalled);
+    CHECK(text.substr(filled) == "the whole line\n");
+}
+#endif

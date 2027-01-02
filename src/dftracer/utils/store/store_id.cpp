@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/clock.h>
+#include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -55,9 +56,22 @@ dstd::Expected<dstd::String, dstd::Error> read_at(const dstd::File& dir,
     return text;
 }
 
-/// Replaces store.id with a whole file with a new id in one rename, so no
-/// reader sees a short one.
-bool replace_store_id(const dstd::File& dir) {
+/// Names the whole file `name` store.id when there is none. False when there is
+/// one, and on an error. A file system without a rename that does not replace
+/// takes a hard link.
+bool name_new_store_id(const dstd::Dir& dir, dstd::StringView name) {
+    auto named = dir.rename_no_replace(name, dir, STORE_ID_FILE);
+    if (!named.has_value() && named.error().is(dstd::Condition::Unsupported))
+        named = dir.link(name, dir, STORE_ID_FILE);
+    return named.has_value() && *named;
+}
+
+enum class OldId { Keep, Replace };
+
+/// Writes a new id to a file of its own name and then gives that file the name
+/// store.id, so no reader sees a short one. False when store.id is not the file
+/// made here.
+bool make_store_id(const dstd::File& dir, OldId old) {
     const auto id = dstd::random_bits();
     if (!id) return false;
     const auto temp_id = dstd::random_bits();
@@ -73,15 +87,21 @@ bool replace_store_id(const dstd::File& dir) {
         if (!temp) return false;
         const bool written =
             temp->write_all_at(0, {text.data(), text.size()}).has_value();
-        temp->close().discard();
-        if (!written) {
+        const bool closed = temp->close().has_value();
+        if (!written || !closed) {
             dir.remove_at(name).discard();
             return false;
         }
     }
-    if (dir.rename_at(name, STORE_ID_FILE).has_value()) return true;
-    dir.remove_at(name).discard();
-    return false;
+    bool is_named = false;
+    if (old == OldId::Replace) {
+        is_named = dir.rename_at(name, STORE_ID_FILE).has_value();
+    } else if (const auto opened = dstd::Dir::open_fd(dir.native_handle())) {
+        is_named = name_new_store_id(*opened, name);
+    }
+    // A hard link leaves the first name too.
+    if (!is_named || old == OldId::Keep) dir.remove_at(name).discard();
+    return is_named;
 }
 
 }  // namespace
@@ -109,9 +129,9 @@ StoreIdRead read_store_id(const dstd::File& dir) {
         if (hex && text->size() == STORE_ID_DIGITS) {
             return {IdFile::Found, id};
         }
-        // Anything that is not the start of an id was not written by a
-        // creator, and is replaced at once. A creator makes the file and then
-        // writes it, so the start of an id is a write in progress.
+        // A creator of an older version writes the id into store.id itself,
+        // so the start of an id can be a write in progress. Anything else was
+        // not written by a creator, and is replaced at once.
         if (!hex || text->size() > STORE_ID_DIGITS) {
             return {IdFile::Invalid, 0};
         }
@@ -137,28 +157,16 @@ std::uint64_t ensure_store_id(const dstd::File& dir, IdFile* seen) {
     StoreIdRead found = read_store_id(dir);
     if (seen) *seen = found.state;
     if (found.state == IdFile::Missing) {
-        const auto mine = dstd::random_bits();
-        if (!mine) return 0;
-        const dstd::String text = dstd::fmt<"{:016x}">(*mine);
-        auto made =
-            dstd::File::open_at(dir, STORE_ID_FILE,
-                                {.access = dstd::Access::Write,
-                                 .creation = dstd::Creation::OnlyIfNew});
-        if (made) {
-            const bool written =
-                made->write_all_at(0, {text.data(), text.size()}).has_value();
-            made->close().discard();
-            if (written && ensure_marker_file(dir, *mine)) return *mine;
-            return 0;
-        }
-        // Another process made it first, or this one cannot write.
+        // It fails too when another process made the file first, whose id the
+        // read gives.
+        static_cast<void>(make_store_id(dir, OldId::Keep));
         found = read_store_id(dir);
         if (seen) *seen = found.state;
     }
     if (found.state == IdFile::Invalid) {
         // The creator died before it wrote the id. Racing repairs each rename
         // a whole file, and every one of them reads the winner's.
-        if (!replace_store_id(dir)) return 0;
+        if (!make_store_id(dir, OldId::Replace)) return 0;
         found = read_store_id(dir);
         if (seen) *seen = found.state;
     }

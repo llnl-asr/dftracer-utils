@@ -19,6 +19,7 @@
 #include <dftracer/utils/trace/index/schemas/dft/agg/aggregation_config.h>
 #include <dftracer/utils/trace/views/live_view.h>
 #include <doctest/doctest.h>
+#include <small_files.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <trace/index/trace_index_helpers.h>
@@ -351,6 +352,25 @@ TEST_SUITE("ViewMV") {
             dftu_utils_test::ok(reads().sink_json(again).get());
         CHECK(sorted_lines(again) == want);  // same rows
         CHECK(astats.events_scanned == 30);  // only the MV's rows scanned
+    }
+
+    TEST_CASE("MV - a save on a full disk serves no part of a view") {
+        const SizedTrace t(IndexMode::Full);
+        const View view = t.view().duql("size > 100");
+        const auto want = t.over(100, false);
+        int full_count = 0;
+        for (rlim_t room = 16;; room *= 2) {
+            CAPTURE(room);
+            REQUIRE(room < rlim_t{1} << 32);
+            const auto saved = [&] {
+                const dftu_utils_test::SmallFiles guard(room);
+                return view.materialize().get();
+            }();
+            check_export(view, want, saved.has_value());
+            if (saved) break;
+            ++full_count;
+        }
+        CHECK(full_count > 2);
     }
 
     TEST_CASE("MV - a narrower query is served by re-filtering the MV") {

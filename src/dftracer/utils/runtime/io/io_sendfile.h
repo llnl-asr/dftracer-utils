@@ -30,7 +30,9 @@ inline std::int64_t platform_sendfile(int out_fd, int in_fd, off_t offset,
 #elif defined(__APPLE__)
     off_t len = static_cast<off_t>(count);
     int ret = ::sendfile(in_fd, out_fd, offset, &len, nullptr, 0);
-    return (ret == 0 || errno == EAGAIN) ? len : -1;
+    // An interrupted call has sent `len` bytes.
+    return (ret == 0 || errno == EAGAIN || (errno == EINTR && len > 0)) ? len
+                                                                        : -1;
 #else
     char tmp[8192];
     std::int64_t result = 0;
@@ -39,11 +41,13 @@ inline std::int64_t platform_sendfile(int out_fd, int in_fd, off_t offset,
     while (remaining > 0) {
         std::size_t chunk = remaining < sizeof(tmp) ? remaining : sizeof(tmp);
         ssize_t r = ::pread(in_fd, tmp, chunk, off);
+        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) {
             if (result == 0) result = r;
             break;
         }
         ssize_t w = ::write(out_fd, tmp, static_cast<std::size_t>(r));
+        if (w < 0 && errno == EINTR) continue;
         if (w < 0) {
             if (result == 0) result = w;
             break;

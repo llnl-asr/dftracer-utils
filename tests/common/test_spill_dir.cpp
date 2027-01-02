@@ -721,11 +721,14 @@ TEST_CASE("a forked child leaves the spill folder that its parent made") {
     const pid_t pid = ::fork();
     REQUIRE(pid >= 0);
     if (pid == 0) {
+        ::alarm(20);
         folder.reset();
         ::_exit(0);
     }
     int status = 0;
     REQUIRE(::waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
     CHECK(dstd::fs::exists(hidden).value());
     folder.reset();
     CHECK_FALSE(dstd::fs::exists(hidden).value());

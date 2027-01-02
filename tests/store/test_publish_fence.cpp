@@ -139,6 +139,28 @@ dstd::Vector<dstd::String> names_in(dstd::PathView dir) {
     return names;
 }
 
+#if DFTRACER_UTILS_TEST_PROBES
+/// A closed root at `live` and one at `staged`. The key k of the scope /x
+/// tells which is which.
+void make_two_roots(const dstd::Path& live, const dstd::Path& staged) {
+    using Root = dstd::Pair<const dstd::Path*, dstd::StringView>;
+    for (const auto& [path, value] :
+         {Root(&live, "live"), Root(&staged, "staged")}) {
+        Helper helper(*path);
+        helper.ok(dstd::fmt<"put raw /x k {}">(value));
+        helper.ok("close");
+    }
+}
+
+/// No staging container of a root next to `dir`/live is left.
+void check_no_container(dstd::PathView dir) {
+    for (const dstd::String& name : names_in(dir)) {
+        INFO(name);
+        CHECK((name == ".live.root.lock" || !name.starts_with(".live.")));
+    }
+}
+#endif
+
 /// Waits until no store of an earlier test is open. A task of a store can hold
 /// it after the test dropped it, and its close would then pass the points that
 /// this test pauses.
@@ -2040,6 +2062,106 @@ TEST_SUITE("store publish fence") {
             if (name == ".live.root.lock") continue;
             CHECK_FALSE(name.starts_with(".live."));
         }
+    }
+
+    TEST_CASE("a replace whose second rename fails puts the old root back") {
+        dftu_utils_test::ScopedTestDir root("fence_replace_undo");
+        const dstd::Path live = root.file("live");
+        const dstd::Path staged = root.file("staged");
+        make_two_roots(live, staged);
+        // The replacer is the holder's process, so a retired mark would reach
+        // the holder's handle.
+        Helper holder(live);
+        holder.ok("put raw /y k held");
+        holder.ok("close");
+        holder.ok("noexchange 1");
+        holder.ok("failrename");
+        const dstd::String replace =
+            dstd::fmt<"replace {} {}">(staged.str(), live.str());
+        const dstd::String refused = holder.call(replace);
+        INFO(refused);
+        CHECK(refused.starts_with("ERR"));
+        holder.ok("put raw /z k late");
+        holder.ok("close");
+        {
+            Helper old(live);
+            CHECK(value_of(old, "raw", "/x", "k") == "live");
+            CHECK(value_of(old, "raw", "/y", "k") == "held");
+            CHECK(value_of(old, "raw", "/z", "k") == "late");
+            Helper fresh(staged);
+            CHECK(value_of(fresh, "raw", "/x", "k") == "staged");
+        }
+        check_no_container(root.path());
+        holder.ok(replace);
+        Helper reader(live);
+        CHECK(value_of(reader, "raw", "/x", "k") == "staged");
+        CHECK(value_of(reader, "raw", "/y", "k") == "-");
+        check_no_container(root.path());
+    }
+
+    TEST_CASE("a replace that cannot name either root says where both are") {
+        // Root renames in a folder of any mode.
+        if (::geteuid() == 0) return;
+        dftu_utils_test::ScopedTestDir root("fence_replace_stuck");
+        const dstd::Path dir = root.file("dir");
+        const dstd::Path live = dir / "live";
+        const dstd::Path staged = root.file("staged");
+        make_two_roots(live, staged);
+        Helper replacer(root.file("replacer"));
+        replacer.ok("noexchange 1");
+        replacer.send(dstd::fmt<"pause replacemoved replace {} {}">(
+            staged.str(), live.str()));
+        REQUIRE(replacer.reply() == "PAUSED");
+        // The old root is out of its place. No rename works there now.
+        REQUIRE(::chmod(dir.c_str(), 0555) == 0);
+        replacer.send("GO");
+        const dstd::String refused = replacer.reply();
+        REQUIRE(::chmod(dir.c_str(), 0755) == 0);
+        INFO(refused);
+        CHECK(refused.starts_with("ERR"));
+        CHECK_FALSE(dstd::fs::exists(live).value());
+        dstd::Path kept;
+        for (const dstd::String& name : names_in(dir))
+            if (name.starts_with(".live.replace.")) kept = dir / name;
+        REQUIRE_FALSE(kept.empty());
+        CHECK(refused.find(kept.str()) != dstd::String::npos);
+        {
+            Helper old(kept / "old");
+            CHECK(value_of(old, "raw", "/x", "k") == "live");
+            Helper fresh(kept / "root");
+            CHECK(value_of(fresh, "raw", "/x", "k") == "staged");
+        }
+        REQUIRE(dstd::fs::rename(kept / "old", live).has_value());
+        Helper reader(live);
+        CHECK(value_of(reader, "raw", "/x", "k") == "live");
+        reader.ok("put raw /x k later");
+        CHECK(value_of(reader, "raw", "/x", "k") == "later");
+    }
+
+    TEST_CASE("a replace in a locked folder leaves both roots") {
+        if (::geteuid() == 0) return;
+        dftu_utils_test::ScopedTestDir root("fence_replace_locked");
+        const dstd::Path dir = root.file("dir");
+        const dstd::Path live = dir / "live";
+        const dstd::Path staged = root.file("staged");
+        make_two_roots(live, staged);
+        Helper replacer(root.file("replacer"));
+        const dstd::String replace =
+            dstd::fmt<"replace {} {}">(staged.str(), live.str());
+        REQUIRE(::chmod(dir.c_str(), 0555) == 0);
+        const dstd::String refused = replacer.call(replace);
+        REQUIRE(::chmod(dir.c_str(), 0755) == 0);
+        INFO(refused);
+        CHECK(refused.starts_with("ERR"));
+        {
+            Helper old(live);
+            CHECK(value_of(old, "raw", "/x", "k") == "live");
+            Helper fresh(staged);
+            CHECK(value_of(fresh, "raw", "/x", "k") == "staged");
+        }
+        replacer.ok(replace);
+        Helper reader(live);
+        CHECK(value_of(reader, "raw", "/x", "k") == "staged");
     }
 
     TEST_CASE("an adopt waits for a replacement of its source") {

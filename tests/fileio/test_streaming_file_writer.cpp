@@ -170,6 +170,24 @@ TEST_CASE("StreamingFileWriterUtility - Append Mode") {
     dstd::fs::remove(test_file).discard();
 }
 
+TEST_CASE("two writers that append keep the chunks of each other") {
+    const dstd::Path file = make_unique_test_path("test_two_writers.txt");
+    write_chunk(file, dstd::ByteView("first\n"));
+    {
+        auto one =
+            dftu_utils_test::ok(StreamingFileWriterUtility::open(file, true));
+        auto two =
+            dftu_utils_test::ok(StreamingFileWriterUtility::open(file, true));
+        CHECK(one.process(dstd::ByteView("one\n")).get().has_value());
+        CHECK(two.process(dstd::ByteView("two\n")).get().has_value());
+        CHECK(one.process(dstd::ByteView("end\n")).get().has_value());
+        CHECK(one.close().has_value());
+        CHECK(two.close().has_value());
+    }
+    CHECK(dftu_utils_test::read_text(file) == "first\none\ntwo\nend\n");
+    dstd::fs::remove(file).discard();
+}
+
 TEST_CASE("StreamingFileWriterUtility - Directory Creation") {
     dstd::Path test_root = make_unique_test_path("test_nested");
     dstd::Path test_dir = test_root / "dir" / "structure";
@@ -403,12 +421,8 @@ TEST_CASE("streaming reports the cause of open and write failures") {
     TestEnvironment env(0);
     auto directory = StreamingFileWriterUtility::open(env.dir());
     REQUIRE_FALSE(directory);
-#ifdef _WIN32
-    constexpr dstd::StringView CAUSE = "Permission denied";
-#else
-    constexpr dstd::StringView CAUSE = "Is a directory";
-#endif
-    CHECK(directory.error().message().find(CAUSE) != dstd::StringView::npos);
+    CHECK(directory.error().message().find("Is a directory") !=
+          dstd::StringView::npos);
 #ifndef _WIN32
     const auto path = env.dir() / "out";
     auto writer = StreamingFileWriterUtility::open(path);

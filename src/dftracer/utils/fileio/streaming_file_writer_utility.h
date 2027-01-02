@@ -6,16 +6,15 @@
 #include <dftracer/utils/common/str_format.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/byte_view.h>
-#include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fs.h>
-#include <dftracer/utils/dstd/os.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
-#include <dftracer/utils/dstd/scoped_file.h>
+#include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/fileio/types/streaming.h>
 
-#include <cerrno>
-#include <cstdio>
+#include <cstddef>
 #include <utility>
 
 namespace dftracer::utils::fileio {
@@ -62,12 +61,13 @@ class StreamingFileWriterUtility {
             }
         }
 
-        writer.file_.reset(
-            dstd::internal::open_stream(writer.path_.c_str(), append));
-        if (!writer.file_) {
-            return writer.file_error(errno, "Cannot open file for writing");
-        }
-        writer.opened_ = true;
+        auto file = dstd::File::open(
+            writer.path_, {.access = dstd::Access::Append,
+                           .creation = append ? dstd::Creation::IfNeeded
+                                              : dstd::Creation::AlwaysNew,
+                           .mode = 0666});
+        if (!file) return file.error();
+        writer.file_ = std::move(*file);
         return writer;
     }
 
@@ -78,14 +78,7 @@ class StreamingFileWriterUtility {
     StreamingFileWriterUtility& operator=(const StreamingFileWriterUtility&) =
         delete;
 
-    StreamingFileWriterUtility(StreamingFileWriterUtility&& other) noexcept
-        : file_(std::move(other.file_)),
-          path_(std::move(other.path_)),
-          total_bytes_(other.total_bytes_),
-          total_chunks_(other.total_chunks_),
-          opened_(other.opened_) {
-        other.opened_ = false;
-    }
+    StreamingFileWriterUtility(StreamingFileWriterUtility&&) noexcept = default;
 
     StreamingFileWriterUtility& operator=(StreamingFileWriterUtility&&) =
         delete;
@@ -99,7 +92,7 @@ class StreamingFileWriterUtility {
      */
     coro::CoroTask<dstd::Result<StreamWriteResult>> process(
         dstd::ByteView chunk) {
-        if (!opened_) {
+        if (is_closed()) {
             co_return common::make_error(common::ErrorCode::Io,
                                          "Cannot write to closed file");
         }
@@ -109,9 +102,16 @@ class StreamingFileWriterUtility {
                                                         total_chunks_);
         }
 
-        if (std::fwrite(chunk.as<char>(), 1, chunk.size(), file_.get()) !=
-            chunk.size()) {
-            co_return file_error(errno, "Error writing to file");
+        dstd::ByteView left = chunk;
+        while (!left.empty()) {
+            const auto wrote = file_.append(left);
+            if (!wrote)
+                co_return file_error(wrote.error(), "Error writing to file");
+            if (*wrote == 0)
+                co_return file_error(
+                    dstd::Error(dstd::Condition::Io, "wrote 0 bytes"),
+                    "Error writing to file");
+            left = left.subspan(*wrote);
         }
 
         total_bytes_ += chunk.size();
@@ -122,35 +122,34 @@ class StreamingFileWriterUtility {
     }
 
     /**
-     * @brief Flush and close the file, reporting a buffered write failure.
+     * @brief Close the file, reporting a write that failed late.
      */
     dstd::Result<void> close() {
-        if (!opened_) return {};
-        opened_ = false;
-        if (::fclose(file_.release()) != 0)
-            return file_error(errno, "Cannot finish file");
+        if (is_closed()) return {};
+        const auto closed = file_.close();
+        if (!closed) return file_error(closed.error(), "Cannot finish file");
         return {};
     }
 
     std::size_t total_bytes() const { return total_bytes_; }
     std::size_t total_chunks() const { return total_chunks_; }
     const dstd::Path& path() const { return path_; }
-    bool is_closed() const { return !opened_; }
+    bool is_closed() const { return !file_.is_open(); }
 
    private:
     explicit StreamingFileWriterUtility(dstd::PathView path)
         : path_(path.str()) {}
 
-    dstd::Error file_error(int error, dstd::StringView what) const {
-        return dstd::internal::errno_error(
-            error, dstd::fmt<"{}: {}">(what, path_.str()));
+    dstd::Error file_error(const dstd::Error& cause,
+                           dstd::StringView what) const {
+        return dstd::reword_error<"{}: {}: {}">(cause, cause.condition(), what,
+                                                path_.str(), cause.message());
     }
 
-    dstd::ScopedFile file_;
+    dstd::File file_;
     dstd::Path path_;
     std::size_t total_bytes_ = 0;
     std::size_t total_chunks_ = 0;
-    bool opened_ = false;
 };
 
 }  // namespace dftracer::utils::fileio

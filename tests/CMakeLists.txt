@@ -424,6 +424,18 @@ add_test(
     sh -c
     "bad=$(grep -rnE '[A-Za-z_][A-Za-z_0-9]*::now[[:space:]]*\\(\\)|clock_gettime|gettimeofday|mach_absolute_time|rdtsc|timespec_get|(::|[^A-Za-z0-9_.:])time[[:space:]]*\\([[:space:]]*(nullptr|NULL|0)[[:space:]]*\\)' \"$0/include\" \"$0/src\" \"$0/tests\" \"$0/benchmarks\" \"$0/examples\" --include='*.h' --include='*.hpp' --include='*.c' --include='*.cc' --include='*.cpp' --include='*.inl' | grep -v 'dftracer/utils/dstd/vendor/' | grep -vE '^[^:]*/dftracer/utils/dstd/clock\\.(h|cpp):'); if [ -n \"$bad\" ]; then echo \"direct clock read; use dstd::steady_now(), dstd::steady_now_ns(), dstd::coarse_now_ns(), dstd::system_now_ns() or, for a clock a syscall names, dstd::posix_clock_now_ns():\"; echo \"$bad\"; exit 1; fi"
     ${CMAKE_SOURCE_DIR})
+# A FILE* or a bare descriptor loses errors and leaks, so files open through
+# dstd::File and dstd::fs. The allow list holds dstd, the system files that
+# memory reads (it links no library), the log sink, the calls that runtime io
+# runs for a caller, and dftracer_view, whose output can be a pipe or stdout.
+add_test(
+  NAME no_bare_files
+  COMMAND
+    sh -c
+    "bad=$(grep -rnE '(^|[^A-Za-z0-9_])(_?w?fopen|internal::open_stream|fdopen|freopen|tmpfile|popen|mkstemp|mkostemp|openat|creat|CreateFile[AW2]?)[[:space:]]*\\(|(^|[^A-Za-z0-9_])[io]?fstream([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_>])::open[[:space:]]*\\(|(^|[^A-Za-z0-9_])open[[:space:]]*\\(.*[^A-Za-z0-9_]O_[A-Z]' \"$0/include\" \"$0/src\" --include='*.h' --include='*.cpp' | grep -vE '^[^:]*/dftracer/utils/(dstd/|memory/text_file\\.h|common/logging\\.|runtime/io/|cli/dftracer_view\\.cpp)'); if [ -n \"$bad\" ]; then echo 'bare file handle; use dstd::File or dstd::fs:'; echo \"$bad\"; exit 1; fi"
+    ${CMAKE_SOURCE_DIR})
+add_test(NAME no_bare_files_self
+         COMMAND sh -c "printf '%s\\n' 'f = std::fopen(p, 0);' 'int fd = ::open(p, 0);' 'fd = open(p, O_RDONLY);' 'fd = openat(d, p, 0);' 'fd = creat(p, 0);' 'std::ofstream out(p);' 'f = ::_wfopen(p, m);' 'f = dstd::internal::open_stream(p, false);' | grep -cE '(^|[^A-Za-z0-9_])(_?w?fopen|internal::open_stream|fdopen|freopen|tmpfile|popen|mkstemp|mkostemp|openat|creat|CreateFile[AW2]?)[[:space:]]*\\(|(^|[^A-Za-z0-9_])[io]?fstream([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_>])::open[[:space:]]*\\(|(^|[^A-Za-z0-9_])open[[:space:]]*\\(.*[^A-Za-z0-9_]O_[A-Z]' | grep -qx 8")
 # The 64-bit hash mixing constants live in
 # <dftracer/utils/dstd/hash/constants.h>, so a typo cannot fork a hash. The
 # allow list holds code that cannot include it: memory links nothing else, and

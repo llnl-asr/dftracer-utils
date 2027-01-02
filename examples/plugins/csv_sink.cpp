@@ -5,7 +5,7 @@
 //
 //   path   the file to write (required)
 //
-// Use: dftracer_view ./traces -q '| where dur > 1000' --plugin ./csv.dylib
+// Use: dftracer_view ./traces -q 'dur > 1000' --plugin ./csv.dylib
 //                                             --sink csv.write --sink-option
 //                                             path=out.csv
 //

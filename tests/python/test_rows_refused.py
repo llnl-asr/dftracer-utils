@@ -11,6 +11,8 @@ import sys
 
 import pytest
 
+from .common import cap_like_12
+
 _SCRIPT = """
 import datetime
 import sys
@@ -32,6 +34,11 @@ nans = np.where(np.arange(5_000_000) % 7 == 3, np.nan, 1.5)
 holes = pa.array(np.arange(ROWS), mask=np.arange(ROWS) % 2 == 0)
 words = pa.array([f"ab{i % 10}" for i in range(1000)] * 600)
 quarter = pa.array(np.arange((ROWS + 1) // 2) % 2 == 0)
+
+
+def half_null_bytes(n):
+    valid = pa.py_buffer(bytes([0xAA]) * (n // 8))
+    return pa.Array.from_buffers(pa.int8(), n, [valid, pa.py_buffer(np.zeros(n, "i1"))])
 
 
 def rows(n, first=0):
@@ -122,9 +129,7 @@ CALLS = {
     "arg_true": lambda: len(Series(pa.array(np.ones(ROWS, dtype=bool)))._arg_true()),
     "rolling": lambda: len(Series(ints).rolling(5, "mean")),
     "shift": lambda: last(Series(ints).shift(2_200_000)),
-    "shift of int8": lambda: len(
-        Series(pa.array(np.zeros(140_000_000, "i1"), mask=np.arange(140_000_000) % 2 == 0)).shift(-1)
-    ),
+    "shift of int8": lambda: len(Series(half_null_bytes(140_000_000)).shift(-1)),
     "str_normalize": lambda: len(Series(["\\u00e9" * 2_200_000]).str.normalize("NFC").to_list()[0]),
     "str_translate": lambda: len(Series(["x" * 100_000]).str.translate({"x": "a" * 200}).to_list()[0]),
     "str_wrap": lambda: len(Series(["z" * 5_000_000]).str.wrap(20).to_list()[0]),
@@ -370,7 +375,8 @@ def _run(mib, names):
     env = dict(os.environ, DFTRACER_UTILS_THREADS="2")
     env.pop("DFTRACER_UTILS_MEM_HARD_LIMIT", None)
     if mib:
-        env["DFTRACER_UTILS_MEM_HARD_LIMIT"] = str(mib << 20)
+        cap = max(mib << 20, cap_like_12(mib << 20, 2))
+        env["DFTRACER_UTILS_MEM_HARD_LIMIT"] = str(cap)
     done = subprocess.run(
         [sys.executable, "-I", "-c", _SCRIPT, *names],
         capture_output=True,

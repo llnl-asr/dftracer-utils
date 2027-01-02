@@ -1,31 +1,22 @@
 # SPDX-License-Identifier: MIT
-# Installs the build into a scratch prefix, then compiles every installed header
-# alone: one source file per header holding only that include, C++20, with the
-# prefix as the only include path. A header that needs src/ or a third-party
-# include fails here. The abi and c_api headers also compile as plain C.
+# Compiles every header of an installed package alone: one source file per
+# header holding only that include, C++20, with the prefix as the only include
+# path. A header that needs src/ or a third-party include fails here. The abi
+# and c_api headers also compile as plain C.
 #
-# Usage: cmake -DBUILD_DIR=<build tree> -DWORK_DIR=<scratch dir> -DGENERATOR=...
+# Usage: cmake -DPREFIX=<install prefix> -DWORK_DIR=<scratch dir> -DGENERATOR=...
 #              -DC_COMPILER=... -DCXX_COMPILER=... -DCXX_FLAGS=... -P this file
 
 cmake_minimum_required(VERSION 3.20)
 
-foreach(var BUILD_DIR WORK_DIR GENERATOR C_COMPILER CXX_COMPILER)
+foreach(var PREFIX WORK_DIR GENERATOR C_COMPILER CXX_COMPILER)
   if(NOT DEFINED ${var})
     message(FATAL_ERROR "check_public_headers_compile.cmake requires -D${var}=...")
   endif()
 endforeach()
 
-set(PREFIX "${WORK_DIR}/prefix")
 set(PROJECT_DIR "${WORK_DIR}/project")
 file(REMOVE_RECURSE "${WORK_DIR}")
-
-execute_process(
-  COMMAND "${CMAKE_COMMAND}" --install "${BUILD_DIR}" --prefix "${PREFIX}"
-  OUTPUT_QUIET
-  RESULT_VARIABLE rc)
-if(rc)
-  message(FATAL_ERROR "the install into ${PREFIX} failed: ${rc}")
-endif()
 
 set(HEADER_ROOT "${PREFIX}/include")
 file(GLOB_RECURSE headers RELATIVE "${HEADER_ROOT}" "${HEADER_ROOT}/dftracer/*.h"

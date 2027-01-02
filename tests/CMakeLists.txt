@@ -1734,23 +1734,25 @@ if(DFTRACER_UTILS_PACKAGE_TESTS)
   add_test(
     NAME install_package
     COMMAND
-      ${CMAKE_COMMAND} --install ${CMAKE_BINARY_DIR} --prefix
-      ${TEST_INSTALL_PREFIX})
-  set_tests_properties(install_package PROPERTIES FIXTURES_SETUP
-                                                   "installed_package")
+      ${CMAKE_COMMAND} -DBUILD_DIR=${CMAKE_BINARY_DIR}
+      -DPREFIX=${TEST_INSTALL_PREFIX} -P
+      ${CMAKE_SOURCE_DIR}/cmake/scripts/install_test_package.cmake)
+  # A build test (c_abi_guard) can configure this build tree again while the
+  # install copies its files.
+  set_tests_properties(
+    install_package PROPERTIES FIXTURES_SETUP "installed_package" RESOURCE_LOCK
+                                                                  build_tree)
 
   add_test(
     NAME public_headers_compile
     COMMAND
-      ${CMAKE_COMMAND} -DBUILD_DIR=${CMAKE_BINARY_DIR}
+      ${CMAKE_COMMAND} -DPREFIX=${TEST_INSTALL_PREFIX}
       -DWORK_DIR=${CMAKE_BINARY_DIR}/public_headers_compile
       "-DGENERATOR=${CMAKE_GENERATOR}" -DC_COMPILER=${CMAKE_C_COMPILER}
       -DCXX_COMPILER=${CMAKE_CXX_COMPILER} "-DCXX_FLAGS=${CMAKE_CXX_FLAGS}" -P
       ${CMAKE_SOURCE_DIR}/cmake/scripts/check_public_headers_compile.cmake)
-  # Both install from this build tree, which a build test (c_abi_guard) can
-  # configure again while they copy its files.
-  set_tests_properties(install_package public_headers_compile
-                       PROPERTIES RESOURCE_LOCK build_tree)
+  set_tests_properties(public_headers_compile PROPERTIES FIXTURES_REQUIRED
+                                                         "installed_package")
 
   # ==========================================================================
   # pkg-config discovery tests

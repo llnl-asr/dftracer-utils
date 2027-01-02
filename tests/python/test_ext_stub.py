@@ -19,6 +19,7 @@ _PYI = _ROOT / "python/dftracer/utils/dftracer_utils_ext.pyi"
 # Opaque handles that are capsules at run time, and the protocol for an object
 # that owns a native Runtime; the .pyi names them for the checkers.
 _TYPING_ONLY = {"_UdfHandle", "_UdafHandle", "_RuntimeHolder"}
+_TEST_BUILD_ONLY = {"_plain_blocks_start", "_plain_blocks_stop", "_plain_blocks_frames"}
 _DEAD_EXPORTS = [
     "TraceReaderIterator",
     "_ArrowStreamingIterator",
@@ -99,6 +100,8 @@ def test_the_extension_declares_what_the_stub_file_declares():
         "declared in the .pyi, not in the extension"
     )
     undeclared = runtime - names - {"Scalar", "T_co"}
+    if undeclared >= _TEST_BUILD_ONLY:
+        undeclared -= _TEST_BUILD_ONLY
     assert sorted(undeclared) == [], "in the extension, not in the .pyi"
 
 

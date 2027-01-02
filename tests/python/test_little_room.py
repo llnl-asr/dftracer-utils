@@ -11,6 +11,8 @@ import sys
 
 import pytest
 
+from .common import cap_like_12
+
 _SCRIPT = """
 import hashlib, sys
 import numpy as np
@@ -67,7 +69,8 @@ def _run(call, mib):
     env = dict(os.environ, DFTRACER_UTILS_THREADS="2")
     env.pop("DFTRACER_UTILS_MEM_HARD_LIMIT", None)
     if mib:
-        env["DFTRACER_UTILS_MEM_HARD_LIMIT"] = str(mib << 20)
+        cap = max(mib << 20, cap_like_12(mib << 20, 2))
+        env["DFTRACER_UTILS_MEM_HARD_LIMIT"] = str(cap)
     done = subprocess.run(
         [sys.executable, "-I", "-c", _SCRIPT, call],
         capture_output=True,

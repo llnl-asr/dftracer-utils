@@ -12,6 +12,8 @@ import sys
 
 import pytest
 
+from .common import cap_like_12
+
 _STREAM = """
 import numpy as np
 from dftracer.utils import DataFrame
@@ -145,26 +147,10 @@ except MemoryError as e:
 """
 
 
-def _cap_like_12(cap, workers):
-    """The cap that leaves data the room `cap` leaves it with 12 processors."""
-
-    def room(cap, processors):
-        # The heaps the engine expects, of the processors or of the workers.
-        heaps = max(processors + 2, workers + 3)
-        return cap - min(max(cap // 8, heaps * (320 << 10)), 64 << 20)
-
-    want = room(cap, 12)
-    here = os.cpu_count() or 1
-    # Each step leaves at most an eighth of the distance.
-    for _ in range(16):
-        cap += want - room(cap, here)
-    return cap
-
-
 def _run(script, mib, threads, **more):
     env = dict(os.environ, DFTRACER_UTILS_THREADS=threads, **more)
     if mib:
-        env["DFTRACER_UTILS_MEM_HARD_LIMIT"] = str(_cap_like_12(int(mib * (1 << 20)), int(threads)))
+        env["DFTRACER_UTILS_MEM_HARD_LIMIT"] = str(cap_like_12(int(mib * (1 << 20)), int(threads)))
     else:
         env.pop("DFTRACER_UTILS_MEM_HARD_LIMIT", None)
     done = subprocess.run(
@@ -645,7 +631,7 @@ def test_a_query_in_a_callback_waits_at_a_full_limit_without_the_gil(tmp_path):
     pytest.importorskip("pyarrow")
     env = dict(
         os.environ,
-        DFTRACER_UTILS_MEM_HARD_LIMIT=str(_cap_like_12(128 << 20, 4)),
+        DFTRACER_UTILS_MEM_HARD_LIMIT=str(cap_like_12(128 << 20, 4)),
         DFTRACER_UTILS_THREADS="4",
         DFTRACER_UTILS_SPILL_DIR=str(tmp_path),
     )

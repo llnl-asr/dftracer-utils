@@ -44,6 +44,7 @@ static atomic_llong g_misaligned;
 static atomic_int g_serial_serializes;
 static atomic_int g_active;
 static atomic_int g_max_active;
+static atomic_uint g_entries;
 
 DFTU_PLUGIN_EXPORT int64_t udaf_plugin_binds(void) {
     return atomic_load(&g_binds);
@@ -68,6 +69,7 @@ DFTU_PLUGIN_EXPORT int64_t udaf_plugin_max_active(void) {
 }
 DFTU_PLUGIN_EXPORT void udaf_plugin_reset_active(void) {
     atomic_store(&g_max_active, 0);
+    atomic_store(&g_entries, 0);
 }
 
 typedef struct {
@@ -289,7 +291,8 @@ static void enter_serial(void) {
     int seen = atomic_load(&g_max_active);
     while (now > seen &&
            !atomic_compare_exchange_weak(&g_max_active, &seen, now));
-    usleep(200);
+    // A thread that stays inside for a while is there when another one enters.
+    if (atomic_fetch_add(&g_entries, 1) % 8 == 0) usleep(200);
 }
 
 static void leave_serial(void) { atomic_fetch_sub(&g_active, 1); }

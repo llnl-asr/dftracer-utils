@@ -1086,9 +1086,9 @@ static std::uint64_t lazy_range_bytes(std::uint64_t ckpt_size) {
                     common::constants::indexer::INDEX_RANGE_MIN_BYTES);
 }
 
-// A message without bytes is small, so a worker may run far ahead of the
-// dispatcher when nothing reads the text.
-constexpr std::size_t UNSHIPPED_MESSAGES = 1024;
+// A message without bytes is small, so a worker may run this far ahead of the
+// dispatcher. The channel allocates a slot for each.
+constexpr std::size_t MOST_MESSAGES = 1024;
 
 struct RangeSlot {
     dstd::SharedPtr<ParallelChan> chan;
@@ -1199,8 +1199,9 @@ struct InflatePlan {
     }
     dstd::SharedPtr<ParallelChan> channel(std::size_t r) const {
         return dftracer::utils::coro::make_channel<ParallelInflateMsg>(
-            ship_bytes && !lazy ? cut.range(r).messages + 1
-                                : UNSHIPPED_MESSAGES);
+            ship_bytes && !lazy
+                ? std::min(cut.range(r).messages + 1, MOST_MESSAGES)
+                : MOST_MESSAGES);
     }
     void open(std::size_t r) {
         RangeSlot& slot = ring[r % ring.size()];

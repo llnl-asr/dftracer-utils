@@ -4,6 +4,7 @@
 // index that a build with no cap writes.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/cap_guard.h>
+#include <dataframe/query_waits.h>
 #include <dftracer/utils/common/constants.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/named.h>
@@ -1075,6 +1076,34 @@ TEST_CASE("the room of what adds up in small steps" * doctest::skip()) {
         const auto refused = run();
         REQUIRE_FALSE(refused);
         check_no_memory(refused.error());
+    }
+    SUBCASE("the members that a write gives its index") {
+        constexpr std::uint64_t MEMBERS = 1 << 16;
+        dstd::Result<void> finished;
+        const auto body = [&](coro::Scope& scope) -> coro::CoroTask<void> {
+            IndexerOptions options;
+            options.index_dir = temp.path() / "idx";
+            auto feed = ok(WriteFeed::open(std::move(options)));
+            auto* const file = ok(feed.add_file(temp.path() / "fed.pfw.gz"));
+            for (std::uint64_t m = 0; m < MEMBERS; ++m) {
+                auto ending = feed.end_member(*file, scope);
+                ok(co_await std::move(ending));
+            }
+            auto draining = feed.drain(*file);
+            ok(co_await std::move(draining));
+            dstd::Vector<FedMember> members(MEMBERS);
+            {
+                const auto held = dataframe::query_waits::take_all_but(
+                    memory::detail::current_pool(), MIB);
+                finished = feed.finish(*file, std::move(members), -1);
+            }
+            auto abandoning = feed.abandon();
+            co_await std::move(abandoning);
+        };
+        ok(default_runtime().block_on(
+            coro::named("index_cap_members", coro::with_scope(body))));
+        REQUIRE_FALSE(finished);
+        check_no_memory(finished.error());
     }
     SUBCASE("the texts of small members") {
         constexpr std::size_t MEMBERS = 300;

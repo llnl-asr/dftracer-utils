@@ -226,6 +226,8 @@ struct StageEnd {
     }
 };
 
+constexpr dstd::StringView MEMBERS_STEP = "index of a write, members";
+
 // Steps the driver with what the writer sends, in the order it sent it, until
 // the file is finished or the channel closes. After an error it keeps
 // receiving, so the writer never waits on a stage that stopped, and the budget
@@ -257,8 +259,12 @@ coro::CoroTask<void> feed_stage(WriteFeed::File* file) {
             // file parse at once; only the end of the file waits for them.
             auto closing = file->driver->on_checkpoint(file->fed_bytes.size());
             step = co_await std::move(closing);
-            file->fed_bytes.push_back(file->member_bytes);
-            file->fed_lines.push_back(file->member_lines);
+            if (step) step = dstd::grow(file->fed_bytes, 1, MEMBERS_STEP);
+            if (step) step = dstd::grow(file->fed_lines, 1, MEMBERS_STEP);
+            if (step) {
+                file->fed_bytes.push_back(file->member_bytes);
+                file->fed_lines.push_back(file->member_lines);
+            }
             file->member_bytes = 0;
             file->member_lines = 0;
         } else {
@@ -389,6 +395,8 @@ dstd::Result<void> WriteFeed::finish(File& file,
             file.fed_bytes.size());
     gzip::GzipBuildArtifacts a;
     a.checkpoint_size = impl_->options.checkpoint_size;
+    if (auto room = dstd::grow(a.members, members.size(), MEMBERS_STEP); !room)
+        return room;
     std::uint64_t compressed = 0;
     for (std::size_t i = 0; i < members.size(); ++i) {
         const FedMember& m = members[i];

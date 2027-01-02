@@ -8,6 +8,9 @@
 #include <dftracer/utils/memory/heap_page.h>
 #include <dftracer/utils/memory/heap_system.h>
 #include <dftracer/utils/memory/settings.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 #include <unistd.h>
 
 #include <algorithm>
@@ -52,11 +55,16 @@ std::atomic<std::size_t> g_map_budget{0};
 std::atomic<std::size_t> g_expected_heaps{0};
 
 // The thread heaps the cap leaves fatal room for before they exist: the most
-// a thread pool said it runs, and at least a worker a processor besides the
-// main thread and the pool monitor.
+// a thread pool said it runs, and at least a worker for each processor that
+// this process may use, besides the main thread and the pool monitor.
 std::size_t expected_heaps() noexcept {
     static const std::size_t cpus = [] {
-        const long n = ::sysconf(_SC_NPROCESSORS_ONLN);
+        long n = ::sysconf(_SC_NPROCESSORS_ONLN);
+#if defined(__linux__)
+        cpu_set_t allowed;
+        if (::sched_getaffinity(0, sizeof(allowed), &allowed) == 0)
+            n = CPU_COUNT(&allowed);
+#endif
         return static_cast<std::size_t>(n > 0 ? n : 1) + 2;
     }();
     return std::max(cpus, g_expected_heaps.load(std::memory_order_relaxed));

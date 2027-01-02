@@ -20,9 +20,13 @@
 #include <memory/child.h>
 #include <memory/fallible_full.h>
 #include <memory/fresh_process.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -525,6 +529,32 @@ TEST_CASE("a reallocate on a cold thread at a full hard cap names its size") {
         fresh_process::run("cold reallocate at a full hard cap", 300000);
     CHECK(result.aborted_with("out of memory allocating 4096 bytes"));
 }
+
+#if defined(__linux__)
+TEST_CASE("the room a cap keeps on one processor" * doctest::skip()) {
+    fresh_process::announce();
+    constexpr std::size_t HEAPS = 3;
+    constexpr std::size_t CAP = 8 * MIB;
+    REQUIRE(page_heap_count() <= HEAPS);
+    CHECK(CAP - fallible_cap_for(CAP) ==
+          std::max(CAP / 8, HEAPS * HEAP_FATAL_PAGES * HEAP_PAGE_SIZE));
+}
+
+TEST_CASE("the cap keeps room only for the processors a process may use") {
+    cpu_set_t before;
+    REQUIRE(::sched_getaffinity(0, sizeof(before), &before) == 0);
+    int cpu = 0;
+    while (!CPU_ISSET(cpu, &before)) ++cpu;
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    CPU_SET(cpu, &one);
+    REQUIRE(::sched_setaffinity(0, sizeof(one), &one) == 0);
+    const auto child =
+        fresh_process::run("the room a cap keeps on one processor", 60000);
+    CHECK(::sched_setaffinity(0, sizeof(before), &before) == 0);
+    CHECK(child.ok());
+}
+#endif
 
 TEST_CASE("a required C block takes the room a fallible one may not") {
     trim(Mode::All);

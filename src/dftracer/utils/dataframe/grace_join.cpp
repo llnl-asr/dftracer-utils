@@ -1926,7 +1926,8 @@ coro::CoroTask<dstd::Result<bool>> GraceJoin::start_whole(
 // Starts the join of a partition, or queues its parts.
 coro::CoroTask<dstd::Result<void>> GraceJoin::start_part(
     Work work, std::int64_t max_rows) {
-    cur_.emplace();
+    // Clang 18 does not see that Current needs no argument.
+    cur_.emplace(Current{});
     Current& c = *cur_;
     c.part = std::move(work.part);
     Part& p = *c.part;

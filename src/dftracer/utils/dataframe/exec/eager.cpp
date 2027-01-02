@@ -47,13 +47,14 @@ dstd::Result<std::uint64_t> EagerWork::take(std::uint64_t least,
         return want;
     }
     // A holder with nothing on offer may pass its bound, so this looks first.
+    StepLoop& asks = loop();
     const std::uint64_t free = left();
     is_short_ = least > free && can_stream();
     if (is_short_)
         return dstd::Error::from_format<"{}: no memory for {} bytes to {}">(
             dstd::Condition::OutOfMemory, name_, least, what);
     want = std::max(least, std::min(want, free));
-    const auto asked = loop().room(least, want, what, true);
+    const auto asked = asks.room(least, want, what, true);
     is_short_ = !asked.has_value();
     if (is_short_) return asked.error();
     const std::uint64_t got = asked->value_or(0);

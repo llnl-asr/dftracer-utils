@@ -113,16 +113,11 @@ bool has_value_key(const Series& key) {
     }
 }
 
-// A key column as KeyView reads it: FLAT, or text VIEW kept as it is (a
-// frame filter's view of one too).
-bool reads_flat(const Series& c) {
-    return c.encoding() == Encoding::Flat ||
-           (c.encoding() == Encoding::View && is_string_column(*c.handle()));
-}
-
+// A key column as KeyView reads it. Text VIEW stays as it is, also that of a
+// frame filter.
 dstd::Result<Series> flat(const Series& in) {
     DFTRACER_UTILS_TRY(const Series c, try_view_rows(in));
-    if (reads_flat(c)) return c.share();
+    if (reads_in_place(c)) return c.share();
     return try_materialize(*c.handle());
 }
 
@@ -1023,7 +1018,7 @@ void JoinBuildPrice::add(const DataFrame& part) {
         const bool is_view = h.encoding == Encoding::Selection &&
                              !h.validity.block() && h.child() &&
                              h.child()->encoding == Encoding::View;
-        const bool needs_flat = !is_view && !reads_flat(key);
+        const bool needs_flat = !is_view && !reads_in_place(key);
         const auto left = std::find_if(
             left_fields_.begin(), left_fields_.end(), [&](const Field& f) {
                 return k < left_on_.size() && f.name == left_on_[k];
@@ -1209,7 +1204,7 @@ dstd::Result<void> HashJoin::make_keys(std::size_t more,
         for (std::size_t p = index_.keys.size(); p < right_on_.size(); ++p) {
             DFTRACER_UTILS_TRY(Series view, try_view_rows(right_key(p)));
             const Series& c = views.emplace_back(std::move(view));
-            if (!reads_flat(c)) copied.add(c);
+            if (!reads_in_place(c)) copied.add(c);
             // The FLAT key is there until its other form is made.
             if (index_.forms[p] == KeyForm::Text) copied.add(c);
             if (index_.forms[p] == KeyForm::Double)
@@ -2305,7 +2300,7 @@ dstd::Result<void> HashJoin::keep_keys(const DataFrame& left,
             DFTRACER_UTILS_TRY(
                 const Series c,
                 try_view_rows(left.columns[static_cast<std::size_t>(k)]));
-            if (!reads_flat(c)) need += spill::flat_bytes(c);
+            if (!reads_in_place(c)) need += spill::flat_bytes(c);
         }
         if (!take_room(room, promise_, need)) return no_room(need);
     }
@@ -3023,7 +3018,7 @@ std::size_t EagerJoin::left_key_bytes() const {
         const Series& key = left.columns[static_cast<std::size_t>(l)];
         const Series other = right.column(right_on[k]);
         const std::size_t flat_bytes = spill::flat_bytes(key);
-        if (!reads_flat(key)) bytes = add_sat(bytes, flat_bytes);
+        if (!reads_in_place(key)) bytes = add_sat(bytes, flat_bytes);
         // In the type of the right key it is made once more.
         if (key.data_type() != other.data_type())
             bytes = add_sat(bytes, flat_bytes);

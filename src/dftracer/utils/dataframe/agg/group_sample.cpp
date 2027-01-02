@@ -58,13 +58,6 @@ GroupSample sample_of(dstd::Span<const std::uint64_t> group_rows) {
     return count_groups(group_rows);
 }
 
-bool reads_in_place(const Series& c) {
-    const TypeId narrow = narrow_varwidth_type(c.type());
-    return c.encoding() == Encoding::Flat ||
-           (c.encoding() == Encoding::View &&
-            (narrow == TypeId::String || narrow == TypeId::Binary));
-}
-
 dstd::Result<GroupSample> sample_groups(dstd::Span<const KeyView> keys,
                                         std::int64_t rows) {
     return sample_hashes(keys, rows, [](std::int64_t i) { return i; });

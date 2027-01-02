@@ -26,9 +26,6 @@ struct GroupSample {
 // From the rows of each group. A group of none does not count.
 GroupSample sample_of(dstd::Span<const std::uint64_t> group_rows);
 
-// Whether a KeyView reads the rows of `c` where they are.
-bool reads_in_place(const Series& c);
-
 // What sample_groups() takes for a row: at most four slots of a hash and a
 // count.
 inline constexpr std::size_t SAMPLE_ROW_BYTES =

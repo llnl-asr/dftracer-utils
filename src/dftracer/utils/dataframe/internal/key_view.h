@@ -193,6 +193,12 @@ struct KeyView {
     }
 };
 
+// Whether a KeyView reads the rows of `c` where they are.
+inline bool reads_in_place(const Series& c) {
+    return c.encoding() == Encoding::Flat ||
+           (c.encoding() == Encoding::View && is_string_column(*c.handle()));
+}
+
 }  // namespace dftracer::utils::dataframe
 
 #endif  // DFTRACER_UTILS_DATAFRAME_INTERNAL_KEY_VIEW_H

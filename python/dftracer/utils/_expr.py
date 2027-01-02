@@ -42,6 +42,7 @@ from typing import (
     Collection,
     ContextManager,
     Generator,
+    Iterable,
     Iterator,
     Literal,
     Mapping,
@@ -69,6 +70,8 @@ from ._enums import (
 from ._series import (
     NormForm,
     Series,
+    _key_column,
+    _python_scalars,
     any_case_regex,
     norm_form_code,
     require_utf8,
@@ -81,6 +84,7 @@ if TYPE_CHECKING:
     from typing_extensions import Concatenate, ParamSpec
 
     from ._eval import Columnar, Frame, Source
+    from ._series import _ArrayLike, _ArrowArray
 
 _R = TypeVar("_R")
 if TYPE_CHECKING:
@@ -999,14 +1003,14 @@ class Expr(_Namespaces):
         string too)."""
         return self.fullmatch("[\\x00-\\x7f]*")
 
-    def is_in(self, values: Sequence[Value] | Series) -> Expr:
+    def is_in(self, values: Sequence[Value] | Series | _ArrayLike | _ArrowArray) -> Expr:
         """Membership predicate: the value is one of ``values`` (all numbers, all
-        strings or all times, or a Series). A bool among them is the number 0
+        strings or all times, or a Series or array). A bool among them is the number 0
         or 1. Two times compare as times whatever their units; two kinds of
         time, such as a timestamp and a duration, raise."""
         return _IsIn(self, values, negate=False)
 
-    def not_in(self, values: Sequence[Value] | Series) -> Expr:
+    def not_in(self, values: Sequence[Value] | Series | _ArrayLike | _ArrowArray) -> Expr:
         """Exclusion predicate: the value is none of ``values``, as
         :meth:`is_in` reads them."""
         return _IsIn(self, values, negate=True)
@@ -1879,13 +1883,23 @@ class _IsIn(Expr):
     """``arg in [...]`` / ``arg not in [...]``: a Bool mask in memory, and on a
     bare field the DSL membership form."""
 
-    def __init__(self, arg: Expr, values: Sequence[Value] | Series, negate: bool) -> None:
+    def __init__(
+        self,
+        arg: Expr,
+        values: Sequence[Value] | Series | _ArrayLike | _ArrowArray,
+        negate: bool,
+    ) -> None:
+        column = _key_column(values, copy=True)
+        if column is not None:
+            # A null matches no row, and an empty column may have any type.
+            column = column.drop_nulls() if column.null_count else column
+            values = column if len(column) else []
         # Times stay a column, which knows their kind and unit.
         times = values if isinstance(values, Series) and values.dtype.is_temporal else None
         vals: list[Value] = []
         if times is None:
             given = values.to_list() if isinstance(values, Series) else values
-            vals = cast("list[Value]", list(given))
+            vals = cast("list[Value]", _python_scalars(list(cast("Iterable[object]", given))))
         if vals and all(isinstance(v, _TIMES) for v in vals):
             times = Series.from_list(vals)
         elif vals and not (

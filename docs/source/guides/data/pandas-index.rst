@@ -221,6 +221,13 @@ A Series with no labels has the positions as labels.
 So ``s.loc[1]`` is the second element and a result is labelled by the positions it keeps.
 ``loc`` on a frame with no index gives the result a default index, where pandas keeps the original positions.
 ``loc`` with a Series of labels takes them in the Series' order.
+A 1-D NumPy array, a pandas ``Series``, flat ``Index`` or array, a polars ``Series`` and an Arrow array work as a key too: labels in ``loc``, positions in ``iloc``.
+
+So does a pandas ``MultiIndex`` or an array of tuples in ``loc``.
+Bools are a mask there and in ``df[mask]``, ``s[mask]`` and ``filter``.
+A mask has one value for each row, and a missing value leaves its row out.
+The index of a pandas ``Series`` does not count: its values go by position.
+A lazy frame takes no position from its end, because its length is not known before it runs.
 
 ``s[label]`` follows pandas 3.
 An integer is a label on a Series with labels.

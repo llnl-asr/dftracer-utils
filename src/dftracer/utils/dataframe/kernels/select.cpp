@@ -342,8 +342,9 @@ dstd::Result<Series> is_in_impl(const Series& v, const Series& values) {
         !has_constant_layer(*v.handle()) &&
         !has_constant_layer(*values.handle()))
         return is_in_strings(*v.handle(), *values.handle());
-    const IntKind v_int = int_kind(v.type());
-    const IntKind vals_int = int_kind(values.type());
+    // A time is its tick, an integer.
+    const IntKind v_int = int_kind(physical_type(v.type()));
+    const IntKind vals_int = int_kind(physical_type(values.type()));
     if (v_int != IntKind::None &&
         (vals_int != IntKind::None || is_float_type(values.type())))
         return is_in_integers(v, values);

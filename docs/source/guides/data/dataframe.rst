@@ -235,7 +235,7 @@ Filter, take the top/bottom rows, sort, sample, or slice.
          DataFrame first_page = df.slice(0, 100);
          DataFrame some = df.sample(50, /*seed=*/0);
 
-``filter`` takes a boolean mask ``Series`` the same length as the frame, usually
+``filter`` takes a boolean mask ``Series`` or array the same length as the frame, usually
 the output of a comparison or string predicate on one of its columns.
 ``filter_mask(series)``, ``tail(n)``, ``reverse()``, ``take(indices)``, and
 ``with_row_index("i")`` are also available.

@@ -80,7 +80,7 @@ from ._label_join import (
 from ._levels import LevelArg, pick_levels
 from ._pandas_frame import FramePandasMixin, named_table
 from ._polars_frame import FramePolarsMixin, _require_polars
-from ._series import Series, _column_of
+from ._series import Series, _column_of, _is_numpy, _key_column
 from ._series_index import (
     all_names,
     default_name,
@@ -106,7 +106,7 @@ if TYPE_CHECKING:
     from ._groupby import GroupBy
     from ._lazyframe import LazyFrame
     from ._loc import At, ILoc, Loc, Resampler
-    from ._series import Cell, ColumnData, FrameData
+    from ._series import Cell, ColumnData, FrameData, _ArrayLike, _ArrowArray
     from ._table import JsonValue
     from ._time_index import TimeResampler
     from .dftracer_utils_ext import Scalar
@@ -1457,6 +1457,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
         that shares every untouched column."""
         from ._loc import Labels, Rows, assign_rows, rows_by_label
 
+        key = _mask_or_names(key)
         if isinstance(key, str):
             assign_rows(self, Rows.all(), [key], value, one_for_all=False)
         elif isinstance(key, (list, tuple)):
@@ -1931,10 +1932,14 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
     @overload
     def __getitem__(self, key: str, /) -> Series: ...
     @overload
-    def __getitem__(self, key: list[str] | tuple[str, ...] | Series, /) -> Self: ...
-    def __getitem__(self, key: str | list[str] | tuple[str, ...] | Series, /) -> Series | Self:
+    def __getitem__(
+        self, key: list[str] | tuple[str, ...] | Series | _ArrayLike | _ArrowArray, /
+    ) -> Self: ...
+    def __getitem__(
+        self, key: str | list[str] | tuple[str, ...] | Series | _ArrayLike | _ArrowArray, /
+    ) -> Series | Self:
         """A column by name, a frame of the listed columns or a frame of the
-        rows a Bool Series keeps. As pandas, a list takes the columns of
+        rows a Bool Series or array keeps. As pandas, a list takes the columns of
         :attr:`columns`, each column of a repeated name, and the frame keeps its
         index."""
         if isinstance(key, str):
@@ -1942,6 +1947,7 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
             if (marks := getattr(self, "_marks", None)) and key in marks:
                 _note_kind(column, marks[key][0])
             return column
+        key = cast("list[str] | tuple[str, ...] | Series", _mask_or_names(key))
         if isinstance(key, (list, tuple)):
             if _ext.DataFrame.index_names(self):
                 names, levels, data, _ = self._apart()
@@ -2906,13 +2912,13 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
     @_keeps_marks
     def filter(
         self,
-        predicate: Series | Expr | None = None,
+        predicate: Series | _ArrayLike | _ArrowArray | Expr | None = None,
         *,
         items: Sequence[str] | None = None,
         like: str | None = None,
         regex: str | None = None,
     ) -> DataFrame:
-        """Rows or columns. With ``predicate`` (a Bool Series, or a column expression
+        """Rows or columns. With ``predicate`` (a Bool Series or array, or a column expression
         evaluated against this frame): the rows where it is true. With the
         pandas keywords ``items`` / ``like`` / ``regex``: the columns whose
         name is listed / contains ``like`` / matches ``regex``."""
@@ -2931,9 +2937,10 @@ class DataFrame(FramePandasMixin, FramePolarsMixin, WriteVerbs, _ext.DataFrame):
             return self._columns_at([i for i, n in enumerate(have) if pat.search(n)])
         if predicate is None:
             raise TypeError("filter() needs a row mask or one of items= / like= / regex=")
-        if not isinstance(predicate, Series):
-            predicate = predicate.apply(self)
-        return _bound(_ext.DataFrame.filter(self, predicate))
+        mask = predicate.apply(self) if isinstance(predicate, Expr) else _key_column(predicate)
+        if mask is None:
+            raise TypeError(f"filter() expects a Bool mask, not {type(predicate).__name__}")
+        return _bound(_ext.DataFrame.filter(self, mask))
 
     def select(self, *items: SelectItem) -> DataFrame:
         """Project to ``items``: column names, bare column expressions, or
@@ -3993,6 +4000,16 @@ def _native_columns(
                 col = with_levels(col, *seen[1])
         cols.append(col)
     return list(mapping), cols
+
+
+def _mask_or_names(key: object) -> object:
+    """A key ``df[key]`` with an array of bools as a Series and one of names as a list."""
+    column = None if isinstance(key, (str, list, tuple, Series)) else _key_column(key)
+    if column is None:
+        if _is_numpy(key) and key.ndim > 1:
+            raise ValueError("a key of a frame has one dimension")
+        return key
+    return column if column.dtype == DType.BOOL else column.to_list()
 
 
 def _assigned_column(frame: DataFrame, name: str, value: object) -> Series:

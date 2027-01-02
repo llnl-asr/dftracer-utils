@@ -577,7 +577,6 @@ def _arrays():
         "text": np.array(["a", "b"]),
         "datetime64": np.array(["2026-01-01", "2026-01-02"], dtype="datetime64[D]"),
         "object_ints": np.array([1, 3], dtype=object),
-        "object_zero_dim": np.array(1, dtype=object),
     }
 
 
@@ -623,6 +622,14 @@ def test_a_numpy_array_value_is_read_as_it_was_when_the_step_was_added():
     plan.loc[:, "new"] = value
     value[...] = 0
     assert plan.collect().to_dicts() == want_frame.to_dicts()
+
+
+def test_an_array_of_no_dimension_is_the_label_it_held_when_the_step_was_added():
+    for dtype in (object, "i8"):
+        key = np.array(1, dtype=dtype)
+        plan = _plan().set_index("k").loc[key]
+        key[...] = 99
+        assert _snap(plan.collect) == _snap(lambda: _eager().set_index("k").loc[[1]])
 
 
 @pytest.mark.parametrize("accessor", ["loc", "iloc"])

@@ -16,9 +16,11 @@ from __future__ import annotations
 import builtins
 import datetime
 import decimal
+import numbers
+import operator
 import sys
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Sequence, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Sequence, SupportsIndex, TypeVar, cast
 
 from . import dftracer_utils_ext as _ext
 from ._agg import AggForm, AggKeyword, AggTuple, free_name, reduce_tuples
@@ -40,13 +42,10 @@ from ._convert import (
 from ._enums import UNIT_NS, DType, unit_letters
 from ._expr import Expr, col, collect_columns, lit, when
 from ._groupby import can_free, freed, keys_shown
-from ._series import Series, _column_of, _is_numpy, _is_series
+from ._series import Series, _column_of, _is_numpy, _is_series, _key_column, _python_scalars
 from ._series_index import drop_levels, frame_under
 
 if TYPE_CHECKING:
-    import numpy as np
-    import numpy.typing as npt
-
     from ._dataframe import DataFrame
     from ._expr import Expr
     from ._lazyframe import LazyFrame
@@ -113,14 +112,24 @@ def _is_all(key: object) -> bool:
 
 
 def _bool_list(values: Sequence[object]) -> bool:
-    return len(values) > 0 and all(isinstance(v, bool) for v in values)
+    numpy = sys.modules.get("numpy")
+    bools = bool if numpy is None else (bool, numpy.bool_)
+    return len(values) > 0 and all(isinstance(v, bools) for v in values)
+
+
+def _position(value: object) -> int:
+    """A Python or NumPy integer as an int."""
+    try:
+        if not isinstance(value, bool):
+            return operator.index(cast("SupportsIndex", value))
+    except TypeError:
+        pass
+    raise TypeError("iloc: positions must be ints")
 
 
 def _positions(n: int, values: Sequence[object]) -> list[int]:
     out: list[int] = []
-    for v in values:
-        if isinstance(v, bool) or not isinstance(v, int):
-            raise TypeError("iloc: positions must be ints")
+    for v in map(_position, values):
         p = v + n if v < 0 else v
         if p < 0 or p >= n:
             raise IndexError(f"iloc: position {v} is out of bounds for {n} rows")
@@ -132,8 +141,17 @@ def _is_bool(series: Series) -> bool:
     return series.dtype == DType.BOOL
 
 
+def position_key(key: object, copy: bool = False) -> object:
+    """An ``iloc`` key with an array as a Series and a NumPy integer as an int."""
+    column = _key_column(key, copy)
+    if column is not None:
+        return column
+    return _position(key) if hasattr(type(key), "__index__") and not isinstance(key, bool) else key
+
+
 def rows_by_position(n: int, key: object) -> tuple[Rows, bool]:
     """``iloc`` rows: the selection and whether it names one row."""
+    key = position_key(key)
     if _is_all(key):
         return Rows.all(), False
     if isinstance(key, bool):
@@ -229,14 +247,21 @@ class _Unkeyable(Exception):
 
 _TEXT = frozenset({DType.STRING, DType.LARGE_STRING, DType.BINARY, DType.LARGE_BINARY})
 _NARROW_FLOATS = frozenset({DType.FLOAT16, DType.FLOAT32})
+# Types whose columns look up each other's values as they are; a decimal has a scale.
+_ONE_FORM = _TEXT | {DType.FLOAT64, DType.DATE32, DType.DATE64, DType.TIMESTAMP, DType.DURATION}
+
+
+def _numpy_kind(value: object) -> str:
+    return getattr(getattr(value, "dtype", None), "kind", "")
 
 
 def _awareness_differs(values: list[object], tz: object) -> bool:
     """Whether a datetime key is timezone aware where the level is not, or the
     other way round (pandas raises ``KeyError`` for both)."""
     return any(
-        isinstance(v, datetime.datetime) and (v.tzinfo is not None) != (tz is not None)
+        (getattr(v, "tzinfo", None) is not None) != (tz is not None)
         for v in values
+        if isinstance(v, datetime.datetime) or _numpy_kind(v) == "M"
     )
 
 
@@ -252,6 +277,12 @@ def _key_unit(values: list[object], level: Series) -> str:
     return "ns" if any(getattr(v, "nanosecond", 0) for v in values) else "us"
 
 
+def _rounds(values: Sequence[object]) -> bool:
+    """Whether ``values`` hold an integer that a double, which it becomes beside a
+    float, can round."""
+    return any(isinstance(v, numbers.Integral) and abs(int(v)) > 1 << 53 for v in values)
+
+
 def _key_series(labels: Labels, level: int, values: list[object], scalar: bool = False) -> Series:
     """``values`` as the key column of index level ``level``."""
     own = labels.dtype(level)
@@ -264,6 +295,8 @@ def _key_series(labels: Labels, level: int, values: list[object], scalar: bool =
     except (TypeError, ValueError, OverflowError):
         series = None
     if series is not None and own in _PLAIN and series.dtype in _PLAIN:
+        if series.dtype == DType.FLOAT64 and _rounds(values):
+            raise _Unkeyable
         if scalar and own in _NARROW_FLOATS and series.dtype.is_numeric:
             # As pandas, one key is cast to the level's float type first (a
             # list of keys is not).
@@ -276,8 +309,10 @@ def _key_series(labels: Labels, level: int, values: list[object], scalar: bool =
     zone = lv.timezone if own == DType.TIMESTAMP else ""
     if _awareness_differs(values, zone or None):
         raise _Unkeyable
+    if own in _SPANS and any(isinstance(v, int) or _numpy_kind(v) in ("i", "u") for v in values):
+        raise _Unkeyable
     try:
-        if own in (DType.TIMESTAMP, DType.DURATION):
+        if own in _SPANS:
             return temporal_from_values(values, own, _key_unit(values, lv), zone)
         return values_like(values, lv)
     except (MemoryError, OSError):
@@ -334,7 +369,7 @@ def _missing_error(items: list[object], missing: list[int], one: bool) -> KeyErr
 
 
 def _is_labels_list(key: object) -> bool:
-    return isinstance(key, (list, range, set, frozenset)) or _is_numpy(key)
+    return isinstance(key, (list, range, set, frozenset))
 
 
 def _slice_bound(labels: Labels, bound: object) -> list[Series]:
@@ -370,14 +405,50 @@ def _named(labels: Labels, depth: int) -> tuple[int, ...]:
     return tuple(range(depth)) if depth < labels.depth else ()
 
 
-def _is_integer_array(key: object) -> bool:
-    """Whether ``key`` is a one-dimensional numpy array of integers: its labels
-    go to the native lookup as a column, not one by one."""
-    return (
-        type(key).__module__ == "numpy"
-        and getattr(key, "ndim", 0) == 1
-        and getattr(getattr(key, "dtype", None), "kind", "") in ("i", "u")
-    )
+def _in_own_form(key: Series, own: DType | None) -> object:
+    """``key`` as a list when its type is not the one of the index and a lookup would
+    compare the two digit by digit."""
+    if own is None or own in _PLAIN or _is_bool(key):
+        return key
+    if key.dtype in _PLAIN or own == DType.DECIMAL128:
+        return key.to_list()
+    if own not in _TIMES or key.dtype not in _TIMES or key.dtype == own:
+        return key
+    values = key.to_list()
+    # A Python time holds no nanosecond.
+    ticks = key.astype(DType.INT64).to_list() if unit_letters(key.time_unit) == "ns" else []
+    if any(t % 1000 for t in ticks if t is not None):
+        raise KeyError(f"{values} not in index")
+    return values
+
+
+def _label_key(key: object, own: DType | None = None, copy: bool = False) -> object:
+    """A ``loc`` key with an array as a column: a mask, or labels. Labels of objects,
+    and with ``own`` those of a type other than it, are a list, which takes the
+    type of the labels value by value."""
+    if isinstance(key, Series):
+        return _in_own_form(key, own)
+    if _is_numpy(key) and key.ndim != 1:
+        if key.ndim:
+            raise ValueError("loc: a row key has one dimension")
+        return key[()]
+    column = _key_column(key, copy)
+    if str(getattr(key, "dtype", "")).lower() == "object":
+        if column is None or not _is_bool(column):
+            return list(cast("Sequence[object]", key))
+    if column is None:
+        return list(key) if _is_numpy(key) else key
+    if own is None or _is_bool(column):
+        return column
+    if column.dtype.is_integer:
+        return _in_own_form(column, own)
+    if _is_numpy(key):
+        return list(key)
+    # A Python time holds no nanosecond.
+    fine = column.dtype.is_temporal and unit_letters(column.time_unit) == "ns"
+    if fine or (column.dtype == own and own in _ONE_FORM):
+        return _in_own_form(column, own)
+    return column.to_list()
 
 
 def rows_by_label(labels: Labels, key: object) -> Rows:
@@ -385,24 +456,29 @@ def rows_by_label(labels: Labels, key: object) -> Rows:
     naming the leading levels of a MultiIndex) or a list of them selects the
     rows that hold it, a list in its own order with a repeated label giving
     its rows again; a label slice is inclusive on both ends (binary search on
-    a sorted index, else both bounds must be single labels); a Bool Series or
-    list is a mask. A label no row holds is a ``KeyError``."""
+    a sorted index, else both bounds must be single labels); a Bool Series,
+    list or array is a mask. A label no row holds is a ``KeyError``."""
 
     if isinstance(key, builtins.slice) and _is_all(key):
         return Rows.all()
     if isinstance(key, Expr):
         return Rows.masked(key)
+    key = _label_key(key, labels.dtype(0))
     if isinstance(key, Series):
         if _is_bool(key):
             return Rows.masked(key)
+        level = labels.level(0)
+        if len(key) and level is not None and key.dtype == level.dtype:
+            zones = key.dtype == DType.TIMESTAMP and bool(key.timezone) != bool(level.timezone)
+            # The lookup compares a wide decimal without its scale.
+            if zones or key._decimal[1] != level._decimal[1]:
+                raise KeyError(f"{key.to_list()} not in index")
         positions, missing = labels.locate([key])
         if missing:
-            raise KeyError(f"{[key.to_list()[i] for i in missing]} not in index")
+            raise KeyError(f"{key.gather(missing).to_list()} not in index")
         return Rows.take(positions, drop=_named(labels, 1))
     if isinstance(key, builtins.slice):
         return _label_slice(labels, key)
-    if _is_integer_array(key):
-        return rows_by_label(labels, Series.from_numpy(cast("npt.NDArray[np.generic]", key)))
     if _is_labels_list(key):
         values = list(cast("Sequence[object]", key))
         if _bool_list(values):
@@ -424,7 +500,7 @@ def rows_by_label(labels: Labels, key: object) -> Rows:
             raise _missing_error(values, missing, False)
         return Rows.take(positions, drop=_named(labels, depth))
     if isinstance(key, tuple):
-        if not 1 <= len(key) <= labels.depth:
+        if not 1 <= len(key) <= labels.depth or any(_is_many(k) for k in key):
             raise KeyError(key)
         positions, missing = _locate_items(labels, [key], len(key), True, True)
         depth = len(key)
@@ -530,6 +606,13 @@ def columns_by_name(names: list[str], key: object, new_ok: bool = False) -> tupl
     raise TypeError(f"loc: cannot select columns with {type(key).__name__}")
 
 
+def _is_plain_label(value: object) -> bool:
+    numpy = sys.modules.get("numpy")
+    if numpy is not None and isinstance(value, numpy.generic):
+        value = value.item()
+    return isinstance(value, (int, float, str)) and not isinstance(value, bool)
+
+
 def _split(key: object, levels: int = 1, names: Sequence[str] = ()) -> tuple[object, object]:
     """``[rows]`` or ``[rows, columns]``. On a several-column index a tuple
     of plain labels whose second item is not a column name is one row label
@@ -539,7 +622,7 @@ def _split(key: object, levels: int = 1, names: Sequence[str] = ()) -> tuple[obj
         if (
             levels > 1
             and 1 <= len(key) <= levels
-            and all(isinstance(k, (int, float, str)) and not isinstance(k, bool) for k in key)
+            and all(_is_plain_label(k) for k in key)
             and (len(key) == 1 or key[1] not in names)
         ):
             return key, None
@@ -1378,14 +1461,18 @@ def _row_series(out: DataFrame, places: list[int], label: object) -> Series | Ro
     return named.rename(label if isinstance(label, str) else None)
 
 
+def _is_many(key: object) -> bool:
+    return hasattr(key, "__len__") and not isinstance(key, (str, bytes))
+
+
 def _is_one_label(key: object, depth: int) -> bool:
     """Whether ``key`` names one whole row label: a value, or a tuple with a
     value for every index level."""
     if isinstance(key, tuple):
         return len(key) == depth and not any(
-            isinstance(k, (list, tuple, dict, Series, builtins.slice)) for k in key
+            _is_many(k) or isinstance(k, builtins.slice) for k in key
         )
-    return depth == 1 and not isinstance(key, (list, dict, Series, Expr, builtins.slice))
+    return depth == 1 and not _is_many(key) and not isinstance(key, (Expr, builtins.slice))
 
 
 def _row_values(
@@ -1602,17 +1689,17 @@ def lazy_rows_by_label(lf: LazyFrame, key: object) -> Rows:
         return Rows.all()
     if isinstance(key, Expr):
         return Rows.masked(key)
-    if isinstance(key, Series):
-        if _is_bool(key):
-            return Rows.masked(key)
-        raise TypeError("loc on a LazyFrame takes labels as a list, not a Series")
     names = lf._index_names()
     index = col(names[0])
+    key = _label_key(key, copy=True)
+    if isinstance(key, Series):
+        return Rows.masked(key if _is_bool(key) else index.is_in(key))
 
-    def label(value: object) -> Expr:
-        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+    def label(value: object, index: Expr = index) -> Expr:
+        one = _python_scalars([value])[0]
+        if isinstance(one, bool) or not isinstance(one, (int, float, str)):
             raise TypeError(f"loc: a label must be a number or a str, not {type(value).__name__}")
-        return index == value
+        return index == one
 
     def label_tuple(values: tuple[object, ...]) -> Expr:
         if not values or len(values) > len(names):
@@ -1621,11 +1708,7 @@ def lazy_rows_by_label(lf: LazyFrame, key: object) -> Rows:
             )
         mask = label(values[0])
         for name, value in zip(names[1:], values[1:]):
-            if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-                raise TypeError(
-                    f"loc: a label must be a number or a str, not {type(value).__name__}"
-                )
-            mask = mask & (col(name) == value)
+            mask = mask & label(value, col(name))
         return mask
 
     if isinstance(key, tuple):
@@ -1650,6 +1733,10 @@ def lazy_rows_by_label(lf: LazyFrame, key: object) -> Rows:
             for v in tuples[1:]:
                 mask = mask | label_tuple(v)
             return Rows.masked(mask)
+        floats = [v for v in _python_scalars(values) if isinstance(v, float)]
+        if floats and _rounds(values):
+            others = [v for v in _python_scalars(values) if not isinstance(v, float)]
+            return Rows.masked(index.is_in(cast("list[int]", others)) | index.is_in(floats))
         return Rows.masked(index.is_in(values))
     return Rows.masked(label(key))
 
@@ -1734,17 +1821,27 @@ def lazy_assign_rows(lf: LazyFrame, rows: Rows, columns: list[str], value: objec
     lf._forget_marks(list(writes))
 
 
+_NO_END = "iloc on a LazyFrame takes a non-negative row position"
+
+
+def _plan_positions(values: Sequence[object]) -> list[int]:
+    if any(_position(v) < 0 for v in values):
+        raise IndexError(_NO_END)
+    return _positions(_LAZY_END, values)
+
+
 def lazy_rows_by_position(key: object) -> Rows:
     """``iloc`` rows on a plan, whose length is unknown until it runs: a
     position or a unit-step slice must be non-negative (``slice`` / ``take``
-    plan steps); a Bool Series or list is a mask."""
+    plan steps); a Bool Series, list or array is a mask."""
+    key = position_key(key, copy=True)
     if _is_all(key):
         return Rows.all()
     if isinstance(key, bool):
         raise TypeError("iloc: a bool is not a position")
     if isinstance(key, int):
         if key < 0:
-            raise IndexError("iloc on a LazyFrame takes a non-negative row position")
+            raise IndexError(_NO_END)
         return Rows.slice(key, 1)
     if isinstance(key, builtins.slice):
         lo = key.start or 0
@@ -1756,12 +1853,12 @@ def lazy_rows_by_position(key: object) -> Rows:
     if isinstance(key, Series):
         if _is_bool(key):
             return Rows.masked(key)
-        return Rows.take(_positions(_LAZY_END, key.to_list()))
+        return Rows.take(_plan_positions(key.to_list()))
     if isinstance(key, (list, tuple, range)):
         values = list(key)
         if _bool_list(values):
             return Rows.masked(Series.from_list(values))
-        return Rows.take(_positions(_LAZY_END, values))
+        return Rows.take(_plan_positions(values))
     raise TypeError(f"iloc: cannot select rows with {type(key).__name__}")
 
 

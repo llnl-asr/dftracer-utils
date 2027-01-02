@@ -216,8 +216,7 @@ def test_lazy_iloc_loc_and_assignment():
     assert _d(k.loc[20].collect())["s"] == ["y"]
     assert k.loc[[10, 40]].collect().columns == ["a", "s"]
     assert _d(k.loc[Series([False, True, True, False]), "a"].collect()) == {"a": [2, 3]}
-    with pytest.raises(TypeError):
-        k.loc[Series([10, 20])]
+    assert _d(k.loc[Series([20, 10]), "a"].collect()) == {"a": [1, 2]}
     assert k.reset_index().index_names() == []
     assert k.reset_index(drop=True).columns == ["a", "s"]
     assert lf.reset_index().columns == ["index", "k", "a", "s"]

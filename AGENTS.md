@@ -18,6 +18,7 @@ make lint && make typecheck  # the pinned ruff and ty of CI
 # C and C++ format only (clang-format). Python uses the line above; web uses npm.
 make format            # apply
 make check-format      # verify; the pre-push hook checks the files that the pushed commits change
+make check-copies      # fails when the commits of this branch add copied C or C++ code; the pre-push hook and the style job of CI run it too
 # Web viewer
 cd web && npm ci && npm run test && npm run typecheck && npm run lint && npm run format:check && npm run build
 # Docs; this also generates the Doxygen XML. Never run `doxygen` by hand.
@@ -95,6 +96,7 @@ Eighteen libraries, each built shared and static as `libdftracer_utils_<library>
 
 Before you add a function, type or constant, search by what it does with `rg` or the clangd index, and reuse or extend what is close.
 Write new code only when nothing fits.
+A change adds no copied code: when `make check-copies` names a place, use the code that is there or move both into one shared function.
 
 | Kind | Home | Rule |
 |---|---|---|

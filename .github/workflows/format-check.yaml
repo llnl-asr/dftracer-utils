@@ -30,6 +30,7 @@ jobs:
             - '**/*.{cpp,h,hpp,c}'
             - '.clang-format'
             - 'scripts/formatting/**'
+            - 'scripts/check_copies.py'
             - '.github/workflows/format-check.yaml'
             - 'cmake/**'
             - 'CMakeLists.txt'
@@ -47,11 +48,19 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7.0.1
+      with:
+        fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
 
     - uses: astral-sh/setup-uv@v10.4.2
 
     - name: Test formatting
       run: ./scripts/formatting/check-formatting.sh
+
+    - name: Check for copied code
+      if: ${{ !cancelled() }}
+      run: python3 scripts/check_copies.py "$BASE" HEAD
+      env:
+        BASE: ${{ github.event_name == 'push' && github.event.before || 'HEAD^1' }}
 
   sdist:
     runs-on: ubuntu-latest

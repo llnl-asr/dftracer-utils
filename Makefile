@@ -1,4 +1,4 @@
-.PHONY: coverage coverage-clean coverage-view coverage-open test test-coverage test-py test-single build clean format check-format cmake-format lint typecheck help \
+.PHONY: coverage coverage-clean coverage-view coverage-open test test-coverage test-py test-single build clean format check-format check-copies cmake-format lint typecheck help \
         valgrind valgrind-cpp valgrind-py valgrind-mpi valgrind-build valgrind-shell valgrind-clean \
         docker-test-gcc12 docker-test-latest ci-short ci-full ci-mac
 
@@ -23,6 +23,7 @@ help:
 	@echo "  test-single     - Build, ctest and pytest with the single library option"
 	@echo "  format          - Format code using clang-format"
 	@echo "  check-format    - Check code formatting"
+	@echo "  check-copies    - Check that the commits of this branch add no copied C++ code"
 	@echo "  cmake-format    - Format CMake files"
 	@echo "  lint            - Run ruff linter on Python code"
 	@echo "  typecheck       - Run ty type checker on Python code"
@@ -175,6 +176,9 @@ format:
 check-format:
 	@echo "Checking code format..."
 	@./scripts/formatting/check-formatting.sh
+
+check-copies:
+	@./scripts/check_copies.py
 
 cmake-format:
 	@echo "Formatting CMake files..."

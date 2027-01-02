@@ -20,6 +20,7 @@
 #include <dftracer/utils/dataframe/internal/holder.h>
 #include <dftracer/utils/dataframe/internal/query_run.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
+#include <dftracer/utils/dataframe/ops/group_by.h>
 #include <dftracer/utils/dataframe/udf.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/function.h>
@@ -38,6 +39,7 @@
 #include <memory/fresh_process.h>
 #include <memory/stopped_at.h>
 #include <runtime/cap_wait.h>
+#include <spill_folders.h>
 #include <task_result.h>
 #include <testing_runtime.h>
 
@@ -995,8 +997,10 @@ class AskedPause {
         has_some_.count_down();
         may_go_.wait();
     }
-    // Whether `large` ends as stopped once it goes on.
-    bool ends(TypedTaskHandle<dstd::Result<DataFrame>>& large) {
+    // Whether `large` ends as stopped once it goes on. Another query asks for
+    // that after `part` milliseconds.
+    bool ends(TypedTaskHandle<dstd::Result<DataFrame>>& large,
+              int part = 3000) {
         const auto let_go = [&] {
             may_go_.open();
             large.wait().discard();
@@ -1009,7 +1013,7 @@ class AskedPause {
         Query b(2 * MIB);
         const memory::Reservation rest =
             take_all_but(memory::detail::Manager::get().root(), 8 * MIB);
-        auto task = rt.submit(wait_in(&b, 32 * MIB, times_of(3000)));
+        auto task = rt.submit(wait_in(&b, 32 * MIB, times_of(part)));
         const auto end_task = dstd::defer([&] {
             let_go();
             task.wait().discard();
@@ -1057,6 +1061,27 @@ TEST_CASE("a stopped query ends before it reads the rest of its input") {
         CHECK(asked.ends(large));
         CHECK(last_read.load() == 2);
     }
+}
+
+TEST_CASE("a stopped query ends in the middle of the sort of a group") {
+    const CapGuard cap(cap_with(256 * MIB));
+    dftu_utils_test::SpillFolders folders;
+    AskedPause asked;
+    ops::GroupByProbe& probe = ops::group_by_probe();
+    const std::uint64_t sorted = probe.sorted_parts.load();
+    const std::uint64_t ended = probe.sorted_runs.load();
+    std::atomic<int> made{0};
+    folders.on_create = [&] {
+        if (probe.sorted_parts.load() != sorted && ++made == 1) asked.pause();
+    };
+    auto large = run(scan_rows({}, 1).memory_budget(MIB).group_by(
+        dstd::Vector<dstd::String>{},
+        dstd::Vector<GroupAgg>{GroupAgg{Agg::Busy, "k", "busy", 0.0, "v"}}));
+    CHECK(asked.ends(large, 100));
+    CHECK(probe.sorted_parts.load() == sorted + 1);
+    CHECK(probe.sorted_runs.load() == ended);
+    for (const auto* folder : {&folders.first, &folders.second})
+        CHECK(dftu_utils_test::list_dir(folder->path).empty());
 }
 
 namespace {

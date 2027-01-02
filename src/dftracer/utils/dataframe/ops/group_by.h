@@ -92,6 +92,29 @@ struct KeptOrder {
 
 using KeptSorter = common::ExternalSorter<KeptValue, KeptOrder>;
 
+/// How the depth of the intervals of a group changes at a time. `slot` is the
+/// number that @ref agg_each_growing has for the points.
+struct KeptPoint {
+    std::uint32_t slot;
+    std::uint32_t group;
+    std::uint64_t time;
+    std::int64_t change;
+};
+struct PointOrder {
+    bool operator()(const KeptPoint& x, const KeptPoint& y) const {
+        if (x.slot != y.slot) return x.slot < y.slot;
+        if (x.group != y.group) return x.group < y.group;
+        return x.time < y.time;
+    }
+};
+struct AddChanges {
+    void operator()(KeptPoint& into, const KeptPoint& next) const {
+        into.change += next.change;
+    }
+};
+
+using PointSorter = common::ExternalSorter<KeptPoint, PointOrder, AddChanges>;
+
 /// The bytes that the rows of `m` take. A column that gives a few rows of
 /// values it shares counts those rows, as the others stay without it.
 std::uint64_t rows_bytes(const Morsel& m);
@@ -191,7 +214,8 @@ class GroupMemory final : private Offer {
 /// memory on its own and given as one piece. When it does not fit, the states
 /// merged so far go to a new split by another hash, and so does the rest of it.
 /// A part that no split makes small enough, such as one group with more values
-/// of an exact quantile than the budget, sorts those values on disk.
+/// of an exact quantile than the budget, sorts those values on disk, and so the
+/// points in time of its intervals.
 class GroupByOp final {
     struct Bound {};
 
@@ -329,14 +353,17 @@ class GroupByOp final {
         dstd::SharedPtr<common::SpillFile> file;
         dstd::Vector<Part> parts;
     };
-    // The values for exact quantiles of a state, sorted on disk.
+    // The values for exact quantiles of a state and the points of its
+    // intervals, sorted on disk. Each sort holds `each` bytes at most.
     struct KeptSort {
-        KeptSort(std::uint64_t share, KeptSorter::StopCheck stop)
-            : values({}, share, std::move(stop)) {}
+        KeptSort(std::uint64_t each, const GroupMemory& memory)
+            : values({}, each, [&memory] { return memory.check_stop(); }),
+              points({}, each, [&memory] { return memory.check_stop(); }) {}
 
         KeptSorter values;
         // How many values each group has in each slot.
         dstd::Vector<std::size_t> counts;
+        PointSorter points;
     };
     // One walk over the rows of the input, or over the blobs of a part, into
     // the base.
@@ -353,8 +380,8 @@ class GroupByOp final {
         // Whether the states have the form of all parts.
         bool is_met = false;
         // Where the states go when they do not fit: to a split, or their values
-        // to a sort. `share` is the least that this sort holds, or what it got,
-        // and 0 for a pass with no sort.
+        // and points to a sort. `share` is the least that this sort holds, or
+        // what it got, and 0 for a pass with no sort.
         Split split;
         std::uint64_t share = 0;
         dstd::UniquePtr<KeptSort> sort;
@@ -602,10 +629,24 @@ class GroupByOp final {
     // the values of `groups` groups.
     std::uint64_t sort_held_bytes() const;
     std::uint64_t sort_work(std::uint64_t share, std::uint64_t groups) const;
-    // Sorts the values of the base on disk from here on.
+    // Whether groups keep lists or sets, which no sort takes.
+    bool has_lists() const;
+    // Whether the sort takes the points too. Beside a list they stay.
+    bool sorts_points() const { return shape_->n_occ != 0 && !has_lists(); }
+    // How many sorts there are, and the least share of them, 0 with none.
+    std::uint64_t sort_count() const {
+        return (shape_->has_qv ? 1U : 0U) + (sorts_points() ? 1U : 0U);
+    }
+    std::uint64_t least_sort_bytes() const;
+    // Sorts the values and points of the base on disk from here on.
     dstd::Result<void> open_sort();
     dstd::Result<void> sort_values();
+    // What the output of a sort takes beside the columns.
+    std::uint64_t sorted_read_bytes() const;
+    struct SortedColumn;
     dstd::Result<DataFrame> finalize_sorted();
+    dstd::Result<void> read_quantiles(dstd::Span<SortedColumn> columns);
+    dstd::Result<void> sweep_points(dstd::Span<SortedColumn> columns);
     dstd::Result<bool> next_groups(dstd::Optional<DataFrame>& out,
                                    bool has_waited);
     void queue_small();
@@ -767,7 +808,7 @@ struct GroupByProbe {
     Count blobs_written{0}, blobs_read{0};
     /// Reads whose states took more than their price.
     Count reads_past_price{0};
-    /// Parts whose quantile values went to a sort on disk, and the runs of the
+    /// Parts whose values or points went to a sort on disk, and the runs of the
     /// sorts that ended.
     Count sorted_parts{0}, sorted_runs{0};
     /// The splits a part may take, below 0 for the default, and the bytes of

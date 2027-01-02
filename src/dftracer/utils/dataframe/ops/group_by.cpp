@@ -399,7 +399,7 @@ std::size_t GroupByOp::state_bytes() const { return StateBytes::in(*states_); }
 std::uint64_t GroupByOp::sort_held_bytes() const {
     if (!pass_.sort) return 0;
     const KeptSort& sort = *pass_.sort;
-    return sort.values.held_bytes() +
+    return sort.values.held_bytes() + sort.points.held_bytes() +
            sort.counts.capacity() * sizeof(std::size_t);
 }
 
@@ -1437,6 +1437,9 @@ GroupWork GroupByOp::output_work() const {
         work.least =
             std::min(work.want, std::max(largest, slice_from(0, limit).second));
     }
+    if (pass_.sort)
+        work.least = work.want =
+            dstd::bits::add_sat(work.want, sorted_read_bytes());
     // The groups are written or given, and not both.
     if (!pass_.sort) work.has = memory_->write_room(*this);
     work.least = dstd::bits::sub_sat<std::uint64_t>(work.least, work.has);
@@ -1902,7 +1905,7 @@ class ColumnRows {
         for (const dstd::Span<const Series* const> in : {keys, values})
             for (const Series* c : in)
                 if (c) columns_.push_back(c->share());
-        if (!columns_.empty()) left_ = columns_.front().length();
+        left_ = fold_rows(keys, values, &computed);
     }
 
     // Rows that memory refuses are asked for again once the rows in hand are
@@ -1939,7 +1942,6 @@ class ColumnRows {
     // What the next `n` rows take beside the columns.
     std::size_t copy_bytes(std::int64_t n) const {
         std::size_t bytes = 0;
-        if (n == columns_.front().length()) return bytes;
         for (const Series& c : columns_)
             bytes = dstd::bits::add_sat(bytes, part_bytes(c, at_, n).bytes);
         return bytes;

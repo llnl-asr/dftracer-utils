@@ -229,6 +229,33 @@ dstd::Result<void> agg_finalize_sorted(const AggState& st, std::size_t slot,
                                        std::size_t count, SortedValues next,
                                        dstd::Span<dstd::Optional<double>> row);
 
+/// A walk over the changes of the depth of some intervals in the order of time,
+/// one for each time.
+class DepthSweep {
+   public:
+    void add(std::uint64_t time, std::int64_t change) {
+        if (depth_ > 0) busy_ += time - last_;
+        depth_ += change;
+        if (depth_ > 0)
+            peak_ = std::max(peak_, static_cast<std::uint64_t>(depth_));
+        last_ = time;
+    }
+    /// The time that the intervals cover, and the most of them at once.
+    std::uint64_t busy() const { return busy_; }
+    std::uint64_t peak() const { return peak_; }
+
+   private:
+    std::int64_t depth_ = 0;
+    std::uint64_t last_ = 0;
+    std::uint64_t busy_ = 0;
+    std::uint64_t peak_ = 0;
+};
+
+/// What the occupancy spec `s` of `st` gives for group `g`, whose points
+/// `sweep` has seen.
+double agg_occupancy(const AggState& st, std::size_t s, std::int64_t g,
+                     const DepthSweep& sweep);
+
 // Give the leading key columns of `out` their input `types` back where the
 // fold keyed a narrow number by its 64-bit form.
 dstd::Result<void> narrow_group_keys(dstd::Span<const TypeId> types,
@@ -307,8 +334,9 @@ std::size_t agg_cell_bytes(const AggState& st);
 /// What a state holds that is of no one group.
 std::size_t agg_fixed_bytes(const AggState& st);
 
-/// The part of agg_approx_bytes in the values that lists and sets keep, which
-/// grows with the rows and not with the groups alone.
+/// The part of agg_approx_bytes in the values that lists and sets keep and in
+/// the points of intervals, which grows with the rows and not with the groups
+/// alone.
 std::size_t agg_item_bytes(const AggState& st);
 
 /// The part of agg_approx_bytes in the table of the dyn names.
@@ -873,6 +901,12 @@ inline std::size_t agg_param_k(double param, std::size_t fallback) {
         2.0;
     return param >= 1.0 && param < LIMIT ? static_cast<std::size_t>(param)
                                          : fallback;
+}
+
+/// Whether `op` is one of the four aggregates of the time of intervals.
+inline bool agg_is_occupancy(AggOp op) {
+    return op == AggOp::Busy || op == AggOp::Concurrency ||
+           op == AggOp::Utilization || op == AggOp::Active;
 }
 
 /// Whether `op` is one of the three bitwise reductions.
@@ -2463,9 +2497,7 @@ class AggState : public dstd::HeapObject {
         n_occ = 0;
         for (std::size_t s = 0; s < specs.size(); ++s) {
             const AggSpec& sp = specs[s];
-            if (sp.op != AggOp::Busy && sp.op != AggOp::Concurrency &&
-                sp.op != AggOp::Utilization && sp.op != AggOp::Active)
-                continue;
+            if (!agg_is_occupancy(sp.op)) continue;
             const std::uint64_t cell = static_cast<std::uint64_t>(sp.param);
             int slot = find_slot(n_occ, [&](std::size_t k) {
                 return occ_val_col[k] == sp.value_col &&

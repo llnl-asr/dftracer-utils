@@ -2519,8 +2519,10 @@ static dstd::Result<DataFrame> group_by_raw(const DataFrame& b,
     if (key_cols.empty()) {
         AggComputed whole;
         whole.rows = b.num_rows();
-        return group_agg_computed(key_cols, values, std::move(*specs), keys,
-                                  whole);
+        return in_memory ? group_agg_computed_in_memory(
+                               key_cols, values, std::move(*specs), keys, whole)
+                         : group_agg_computed(key_cols, values,
+                                              std::move(*specs), keys, whole);
     }
     return in_memory
                ? group_agg_in_memory(key_cols, values, std::move(*specs), keys)

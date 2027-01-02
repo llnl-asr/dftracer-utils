@@ -33,17 +33,6 @@ namespace dftracer::utils::dataframe {
 
 namespace {
 
-// One group's occupancy scalars from its endpoint delta-map. Reproduces
-// view_aggregate.cpp occupancy_summary byte-for-byte: busy is the exact
-// interval union (depth-sweep over sorted deltas), active the peak depth, span
-// the makespan, total the raw sum(dur).
-struct OccResult {
-    std::uint64_t busy = 0;
-    std::uint64_t active = 0;
-    std::uint64_t total = 0;
-    std::uint64_t span = 0;
-};
-
 // An interval edge: the change of the depth at a time.
 struct Edge {
     std::uint64_t at;
@@ -51,34 +40,17 @@ struct Edge {
 };
 
 // `pts` is scratch.
-dstd::Result<OccResult> occ_summarize(const AggState& st, std::size_t slot,
+dstd::Result<DepthSweep> sweep_deltas(const AggState::OccDeltas& deltas,
                                       dstd::RawBuffer<Edge>& pts) {
-    const AggState::OccDeltas& deltas = st.occ_deltas[slot];
-    const std::uint64_t ts = st.occ_ts[slot];
-    const std::uint64_t te = st.occ_te[slot];
-    OccResult o;
-    o.total = st.occ_total[slot];
-    o.span = te > ts ? te - ts : 0;
-    if (deltas.empty()) return o;
+    DepthSweep out;
+    if (deltas.empty()) return out;
     DFTRACER_UTILS_TRY_VOID(pts.try_resize(deltas.size()));
     std::transform(deltas.begin(), deltas.end(), pts.begin(),
                    [](const auto& d) { return Edge{d.first, d.second}; });
     std::sort(pts.begin(), pts.end(),
               [](const Edge& x, const Edge& y) { return x.at < y.at; });
-    std::int64_t depth = 0;
-    std::uint64_t last = 0, busy = 0, peak = 0;
-    bool started = false;
-    for (const auto& [t, dlt] : pts) {
-        if (started && depth > 0) busy += t - last;
-        depth += dlt;
-        if (depth > 0 && static_cast<std::uint64_t>(depth) > peak)
-            peak = static_cast<std::uint64_t>(depth);
-        last = t;
-        started = true;
-    }
-    o.busy = busy;
-    o.active = peak;
-    return o;
+    for (const Edge& e : pts) out.add(e.at, e.change);
+    return out;
 }
 
 // KMV (bottom-k min-hash) distinct estimate: (k-1) / u_max, where u_max is the
@@ -728,27 +700,12 @@ dstd::Result<Series> occupancy_column(const AggState& st, std::size_t s) {
     dstd::RawBuffer<Edge> edges;
     for (std::int64_t g = 0; g < ng; ++g) {
         DFTRACER_UTILS_TRY(
-            const OccResult o,
-            occ_summarize(st,
-                          static_cast<std::size_t>(g) * st.n_occ +
-                              static_cast<std::size_t>(st.spec_occ[s]),
-                          edges));
-        const auto busy = static_cast<double>(o.busy);
-        double r = 0.0;
-        switch (st.specs[s].op) {
-            case AggOp::Busy:
-                r = busy;
-                break;
-            case AggOp::Concurrency:
-                r = o.busy ? static_cast<double>(o.total) / busy : 0.0;
-                break;
-            case AggOp::Utilization:
-                r = o.busy && o.span ? busy / static_cast<double>(o.span) : 0.0;
-                break;
-            default:  // Active
-                r = static_cast<double>(o.active);
-        }
-        out.set(g, r);
+            const DepthSweep sweep,
+            sweep_deltas(
+                st.occ_deltas[static_cast<std::size_t>(g) * st.n_occ +
+                              static_cast<std::size_t>(st.spec_occ[s])],
+                edges));
+        out.set(g, agg_occupancy(st, s, g, sweep));
     }
     return std::move(out).finish(TypeId::Float64);
 }
@@ -1366,6 +1323,30 @@ dstd::Result<void> agg_finalize_sorted(const AggState& st, std::size_t slot,
             ends[r.spec].lower, ends[r.spec].upper, sp.interp, sp.form));
     }
     return {};
+}
+
+double agg_occupancy(const AggState& st, std::size_t s, std::int64_t g,
+                     const DepthSweep& sweep) {
+    const std::size_t at = static_cast<std::size_t>(g) * st.n_occ +
+                           static_cast<std::size_t>(st.spec_occ[s]);
+    const auto busy = static_cast<double>(sweep.busy());
+    switch (st.specs[s].op) {
+        case AggOp::Busy:
+            return busy;
+        case AggOp::Concurrency:
+            return sweep.busy() != 0
+                       ? static_cast<double>(st.occ_total[at]) / busy
+                       : 0.0;
+        case AggOp::Utilization: {
+            // A group of no interval has its end before its start.
+            const bool has_span = st.occ_te[at] > st.occ_ts[at];
+            return has_span ? busy / static_cast<double>(st.occ_te[at] -
+                                                         st.occ_ts[at])
+                            : 0.0;
+        }
+        default:  // Active
+            return static_cast<double>(sweep.peak());
+    }
 }
 
 dstd::Result<DataFrame> agg_finalize(const AggState& st,

@@ -350,6 +350,126 @@ TEST_CASE("a stop in a pass or in a flush ends the sort with its error") {
     CHECK(n == TaggedSorter::least_bytes() / sizeof(Tagged));
 }
 
+namespace {
+
+struct Change {
+    std::int64_t key;
+    std::int64_t sum;
+};
+struct ByChangeKey {
+    bool operator()(const Change& a, const Change& b) const {
+        return a.key < b.key;
+    }
+};
+struct AddChange {
+    void operator()(Change& into, const Change& next) const {
+        into.sum += next.sum;
+    }
+};
+using ChangeSorter = common::ExternalSorter<Change, ByChangeKey, AddChange>;
+
+constexpr std::int64_t CHANGE_KEYS = 700;
+
+}  // namespace
+
+TEST_CASE("records equal in order are joined in memory, runs and passes") {
+    // Each third key adds to 0 and still has to come out.
+    dstd::Vector<Change> in;
+    std::mt19937_64 rng(11);
+    for (std::int64_t i = 0; i < 40 * CHANGE_KEYS; ++i) {
+        const std::int64_t key = i % CHANGE_KEYS;
+        const std::int64_t round = i / CHANGE_KEYS;
+        in.push_back({key, key % 3 != 0 ? key + round : round % 2 * 2 - 1});
+    }
+    std::shuffle(in.begin(), in.end(), rng);
+    dstd::Vector<std::int64_t> want(CHANGE_KEYS);
+    for (const Change& c : in) want[static_cast<std::size_t>(c.key)] += c.sum;
+    struct Shape {
+        std::uint64_t budget;
+        bool on_disk;
+    };
+    for (const Shape& shape :
+         {Shape{1 << 20, false}, Shape{64 << 10, true}, Shape{1, true}})
+        for (const std::size_t block :
+             {std::size_t{0}, std::size_t{1}, std::size_t{7},
+              std::size_t{CHANGE_KEYS}, std::size_t{1000}}) {
+            CAPTURE(shape.budget);
+            CAPTURE(block);
+            const std::uint64_t disk = live_spill();
+            std::uint64_t held = 0;
+            const ChangeSorter* self = nullptr;
+            {
+                ChangeSorter s({}, shape.budget, [&]() -> dstd::Result<void> {
+                    held = std::max(held, self->held_bytes());
+                    return {};
+                });
+                self = &s;
+                for (const Change& c : in) REQUIRE(s.add(c).has_value());
+                dstd::Vector<Change> out;
+                if (block == 0) {
+                    REQUIRE(s.drain([&](const Change& c) {
+                                 out.push_back(c);
+                             }).has_value());
+                } else {
+                    dstd::Vector<Change> part(block);
+                    for (;;) {
+                        const auto got = s.next(part);
+                        REQUIRE(got.has_value());
+                        out.insert(
+                            out.end(), part.begin(),
+                            part.begin() + static_cast<std::ptrdiff_t>(*got));
+                        if (*got < block) break;
+                    }
+                    CHECK(*s.next(part) == 0);
+                }
+                CHECK((s.runs() > 0) == shape.on_disk);
+                REQUIRE(out.size() == want.size());
+                std::int64_t wrong = 0;
+                for (std::size_t i = 0; i < out.size(); ++i)
+                    wrong += out[i].key != static_cast<std::int64_t>(i) ||
+                             out[i].sum != want[i];
+                CHECK(wrong == 0);
+                CHECK(held <=
+                      s.list_bytes() +
+                          std::max(shape.budget, ChangeSorter::least_bytes()));
+                if (shape.on_disk) CHECK(s.held_bytes() == s.list_bytes());
+            }
+            CHECK(live_spill() == disk);
+        }
+}
+
+TEST_CASE("joined records are not written again") {
+    // Each buffer holds all 64 keys many times, so a run is 64 records.
+    constexpr std::int64_t KEYS = 64;
+    ChangeSorter s({}, 64 << 10);
+    const std::uint64_t before = common::spill_bytes().written;
+    for (std::int64_t i = 0; i < 16 * 4096; ++i)
+        REQUIRE(s.add({i % KEYS, 1}).has_value());
+    std::int64_t seen = 0;
+    REQUIRE(s.drain([&](const Change& c) {
+                 seen += c.sum == 16 * 4096 / KEYS;
+             }).has_value());
+    CHECK(seen == KEYS);
+    CHECK(s.runs() == 16);
+    CHECK(common::spill_bytes().written - before == 16 * KEYS * sizeof(Change));
+}
+
+TEST_CASE("a run of its own is joined and the floor holds one record more") {
+    ChangeSorter s({}, 1);
+    dstd::Vector<Change> run;
+    for (std::int64_t i = 0; i < 10; ++i) run.push_back({i % 2, 1});
+    const std::uint64_t before = common::spill_bytes().written;
+    REQUIRE(s.add_run(run).has_value());
+    CHECK(common::spill_bytes().written - before == 2 * sizeof(Change));
+    dstd::Vector<Change> out(4);
+    REQUIRE(s.next(out).value() == 2);
+    CHECK(out[0].sum == 5);
+    CHECK(out[1].sum == 5);
+    CHECK(ChangeSorter::least_bytes() ==
+          common::ExternalSorter<Change, ByChangeKey>::least_bytes() +
+              sizeof(Change));
+}
+
 TEST_CASE("an empty sorter drains nothing") {
     CHECK(sorted_through({}, 1024, nullptr).empty());
 }

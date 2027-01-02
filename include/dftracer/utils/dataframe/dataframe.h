@@ -341,8 +341,9 @@ struct DataFrame {
                                      dstd::Span<const GroupAgg> aggs) const;
     /// The two-step form: the keys now, the aggregates on the returned
     /// @ref GroupBy (`df.group_by({"k"}).sum()`, `.agg(specs)`). Empty keys
-    /// make the whole frame one group, which never goes through disk. A key the
-    /// frame lacks is reported by the first aggregate, as a NotFound error.
+    /// make the whole frame one group, which goes through disk only for an
+    /// exact quantile and the time of intervals. A key the frame lacks is
+    /// reported by the first aggregate, as a NotFound error.
     GroupBy group_by(dstd::Vector<dstd::String> keys = {}) const;
     /// Group by an expression key and compute each expression aggregate in one
     /// CSE'd, pruned pass (see group_agg_expr). A bare column-ref key uses that

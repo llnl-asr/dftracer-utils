@@ -36,6 +36,7 @@ coro/test_process_timers: a forked child's process timers fire and stop
 coro/test_process_timers: a shutdown inside the first use leaves the timers stopped
 coro/test_process_timers: first use after shutdown starts nothing
 coro/test_process_timers: the timer thread stays stopped once shutdown stopped it
+dataframe/test_group_points: a forked child leaves the sort of its parent as it is
 dataframe/test_holder: a fork leaves an open holder usable in both processes
 dataframe/test_op_peak_memory: each op stays within its bound at a small budget
 dataframe/test_query_run: a fork at the first use of the queries leaves a child that works

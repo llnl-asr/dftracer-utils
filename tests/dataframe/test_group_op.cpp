@@ -930,9 +930,9 @@ TEST_CASE("a budget of one byte spills and gives the answer") {
     CHECK(did.rows == 1500);
     CHECK(did.folds > 1);
     CHECK(did.spills > 1);
-    // The states of the spills, and of the rows after the last one.
-    CHECK(did.written == did.spills + 1);
-    CHECK(did.sorted == 0);
+    // A spill writes a state or starts the sort of a part, and the rows after
+    // the last spill are a state too.
+    CHECK(did.written == did.spills - did.sorted + 1);
 }
 
 // Whether the group-by went to disk, or never held as much as half of `room`.

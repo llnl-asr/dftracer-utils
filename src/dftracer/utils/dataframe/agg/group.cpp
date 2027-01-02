@@ -856,10 +856,6 @@ dstd::Result<Computed> compile_computed(const AggComputed* c) {
     return out;
 }
 
-namespace {
-
-// The rows a driver folds: the keys', else a value column's, else the
-// computed columns'.
 std::int64_t fold_rows(dstd::Span<const Series* const> keys,
                        dstd::Span<const Series* const> values,
                        const Computed* cw) {
@@ -868,6 +864,8 @@ std::int64_t fold_rows(dstd::Span<const Series* const> keys,
         if (v != nullptr) return v->length();
     return cw != nullptr ? cw->rows : 0;
 }
+
+namespace {
 
 // The windows of a group-by with no computed values.
 const Computed NO_COMPUTED{};
@@ -2116,6 +2114,9 @@ struct RoomPlan {
     std::size_t state = 0;
     std::size_t key_text = 0;
     std::size_t kept = 0;
+    // The values of exact quantiles and the points of intervals, as their
+    // arrays grow and the lanes merge. No output has them.
+    std::size_t items = 0;
 
     // The heap already counts the tables when the result is made.
     std::size_t output(std::size_t count) const {
@@ -2140,7 +2141,7 @@ struct RoomPlan {
         const auto text = add_sat(kept, add_sat(key_text, key_text / 2));
         return add_sat(
             add_sat(mul_sat(tables, table_group), mul_sat(states, state)),
-            add_sat(output(out), text));
+            add_sat(add_sat(output(out), text), items));
     }
 
     std::size_t by_key(std::size_t groups_seen, std::size_t partitions,
@@ -3552,6 +3553,16 @@ std::size_t repr_row_bytes(const Series& v) {
 // slot, at the set's lowest load.
 constexpr std::size_t KEPT_ENTRY_BYTES = 64;
 
+// An end of an interval in a state, with a link and a bucket.
+constexpr std::size_t POINT_BYTES = 4 * sizeof(std::uint64_t);
+
+// What a row brings to a group that keeps all its values or its points, 0 for
+// other aggregates.
+std::size_t row_items_bytes(AggOp op) {
+    if (op == AggOp::Quantile) return sizeof(double);
+    return agg_is_occupancy(op) ? 2 * POINT_BYTES : 0;
+}
+
 // What a set union keeps of `count` rows of a list from `first` on: each
 // element, as text.
 std::size_t list_element_bytes(const dftu_series& h, std::int64_t first,
@@ -3728,6 +3739,19 @@ dstd::Result<RoomPlan> RoomPlan::with_specs(
     out.spec_count = specs.size();
     out.state = agg_empty_bytes(specs);
     out.kept = dstd::bits::add_sat(kept_value_bytes(specs, values), *made);
+    out.items = 0;
+    for (const AggSpec& sp : specs) {
+        const std::size_t row = row_items_bytes(sp.op);
+        if (row == 0 || sp.value_col < 0) continue;
+        const Series* v = values[static_cast<std::size_t>(sp.value_col)];
+        const std::int64_t count = v != nullptr ? v->length()
+                                   : computed != nullptr
+                                       ? computed_rows(*computed)
+                                       : 0;
+        out.items = dstd::bits::add_sat(
+            out.items, dstd::bits::mul_sat(static_cast<std::size_t>(count),
+                                           row * (AGG_GROWTH_COPIES + 1)));
+    }
     return out;
 }
 
@@ -4321,19 +4345,18 @@ std::uint64_t whole_copy_limit() {
 // The rows a sample of a frame folds.
 constexpr std::int64_t PROBE_ROWS = AGG_GRAIN / 8;
 
-// The bytes that `lanes` folds of a group-by hold in all, about, from a fold of
-// rows all over the frame. It takes more rows while its state keeps to a share
-// of the budget. Nothing when a few hundred rows do not, and 0 when the rows
-// give an error, which the group-by itself then reports.
+// The bytes that `lanes` folds of a group-by of `n` rows hold in all, about,
+// from a fold of rows all over the frame. It takes more rows while its state
+// keeps to a share of the budget. Nothing when a few hundred rows do not, and 0
+// when the rows give an error, which the group-by itself then reports.
 dstd::Optional<double> state_estimate(dstd::Span<const Series* const> keys,
                                       dstd::Span<const Series* const> values,
                                       dstd::Span<const AggSpec> specs,
                                       const AggComputed* computed,
-                                      std::int64_t lanes) {
+                                      std::int64_t n, std::int64_t lanes) {
     constexpr std::int64_t FIRST_ROWS = 16;
     constexpr std::int64_t FEW_ROWS = 256;
     constexpr double FEW_PAIRS = 8;
-    const std::int64_t n = keys.front()->length();
     const std::uint64_t most = memory::resolve_spill_budget(0) / share::CHUNK;
     const dstd::Result<memory::Reservation> object_room =
         admit_tables(object_bytes(keys, values, specs));
@@ -4513,8 +4536,8 @@ bool windows_pay(dstd::Span<const Series* const> keys,
         return false;
     if (keys.front()->length() <= PROBE_ROWS || agg_specs_serial(specs))
         return true;
-    const dstd::Optional<double> state =
-        state_estimate(keys, values, specs, nullptr, LANES);
+    const dstd::Optional<double> state = state_estimate(
+        keys, values, specs, nullptr, keys.front()->length(), LANES);
     return !state || *state < (fits ? copy / 2 : copy);
 }
 
@@ -5331,10 +5354,10 @@ namespace {
 // Refuses a key, an input of the roots or the value column of a spec that is
 // not there, and a column with fewer rows than the fold reads. A root makes the
 // value column that it stands for.
-dstd::Result<void> check_columns(dstd::Span<const Series* const> keys,
-                                 dstd::Span<const Series* const> values,
-                                 dstd::Span<const AggSpec> specs,
-                                 const AggComputed* computed) {
+dstd::Result<std::int64_t> check_columns(dstd::Span<const Series* const> keys,
+                                         dstd::Span<const Series* const> values,
+                                         dstd::Span<const AggSpec> specs,
+                                         const AggComputed* computed) {
     const auto has_root = [&](std::size_t v) {
         return computed != nullptr && v < computed->roots.size() &&
                computed->roots[v].valid();
@@ -5373,22 +5396,22 @@ dstd::Result<void> check_columns(dstd::Span<const Series* const> keys,
                 "group_by: aggregate '{}' names a value column that is not "
                 "there">(dstd::Condition::InvalidArgument, sp.out);
     }
-    return {};
+    return rows;
 }
 
 // The most bytes the keys and the values that a group-by keeps take, about. It
 // reads no row.
 double most_kept(dstd::Span<const Series* const> keys,
                  dstd::Span<const Series* const> values,
-                 dstd::Span<const AggSpec> specs) {
+                 dstd::Span<const AggSpec> specs, std::int64_t row_count) {
     // A list or set keeps each number as a text of its own.
     constexpr double ITEM_COPIES =
         static_cast<double>(KEPT_ENTRY_BYTES) / sizeof(std::int64_t);
-    const auto rows = static_cast<double>(keys.front()->length());
+    const auto rows = static_cast<double>(row_count);
     double bytes = 0;
     for (const Series* k : keys) bytes += flat_estimate(*k);
     for (const AggSpec& sp : specs) {
-        if (sp.op == AggOp::Quantile) bytes += 2.0 * sizeof(double) * rows;
+        bytes += 2.0 * static_cast<double>(row_items_bytes(sp.op)) * rows;
         if (sp.op != AggOp::First && sp.op != AggOp::Last &&
             !agg_uses_raw_value(sp.op))
             continue;
@@ -5402,26 +5425,36 @@ double most_kept(dstd::Span<const Series* const> keys,
     return bytes;
 }
 
-// Whether the state of a group-by in memory passes `budget`, as far as a
-// sample shows. It does when no sample can be made. Specs that must read the
-// rows in turn may run user code, which a sample must not, and a volatile root
-// runs once a row.
+// Whether a state gets smaller on disk. That of one group does for the values
+// of an exact quantile and the points in time of intervals.
+bool can_shrink(dstd::Span<const Series* const> keys,
+                dstd::Span<const AggSpec> specs) {
+    return !keys.empty() ||
+           std::any_of(specs.begin(), specs.end(), [](const AggSpec& sp) {
+               return row_items_bytes(sp.op) != 0;
+           });
+}
+
+// Whether the state of a group-by of `rows` rows passes `budget` in memory, as
+// far as a sample shows. It does when no sample can be made. Specs that must
+// read the rows in turn may run user code, which a sample must not, and a
+// volatile root runs once a row.
 bool past_budget(dstd::Span<const Series* const> keys,
                  dstd::Span<const Series* const> values,
                  dstd::Span<const AggSpec> specs, const AggComputed* computed,
-                 std::uint64_t budget) {
-    if (keys.empty() || keys.front()->length() == 0) return false;
+                 std::int64_t rows, std::uint64_t budget) {
+    if (rows == 0) return false;
     if (computed != nullptr &&
         std::any_of(computed->roots.begin(), computed->roots.end(),
                     expr_is_volatile))
         return false;
     const auto most = static_cast<double>(budget);
-    const auto rows = static_cast<double>(keys.front()->length());
-    const double kept = most_kept(keys, values, specs);
+    const double kept = most_kept(keys, values, specs, rows);
+    const auto most_groups = static_cast<double>(keys.empty() ? 1 : rows);
     // With each row a group of its own. The exact bytes of a group take a state
     // to measure, which a small frame does not pay for.
     const auto fits = [&](std::size_t group) {
-        return kept + rows * static_cast<double>(group) <= most;
+        return kept + most_groups * static_cast<double>(group) <= most;
     };
     // A UDAF sets the size of its own state, which can pass object_bytes.
     const bool has_udaf =
@@ -5432,7 +5465,7 @@ bool past_budget(dstd::Span<const Series* const> keys,
         agg_specs_serial(specs))
         return false;
     const dstd::Optional<double> state =
-        state_estimate(keys, values, specs, computed, 1);
+        state_estimate(keys, values, specs, computed, rows, 1);
     return !state || *state > most;
 }
 
@@ -5444,8 +5477,8 @@ dstd::Result<DataFrame> group_agg_within_cap(
     dstd::Span<const Series* const> values, dstd::Vector<AggSpec> specs,
     dstd::Span<const dstd::String> key_names, const AggComputed* computed,
     InMemory in_memory) {
-    if (auto known = check_columns(keys, values, specs, computed); !known)
-        return known.error();
+    DFTRACER_UTILS_TRY(const std::int64_t rows,
+                       check_columns(keys, values, specs, computed));
     if (key_names.size() > keys.size())
         return dstd::Error::from_format<"group_by: {} names for {} keys">(
             dstd::Condition::InvalidArgument, key_names.size(), keys.size());
@@ -5456,17 +5489,17 @@ dstd::Result<DataFrame> group_agg_within_cap(
             names.push_back(dstd::fmt<"key{}">(names.size()));
         key_names = names;
     }
-    bool has_values = true;
+    bool can_spill = can_shrink(keys, specs);
     for (std::size_t i = 0; i < values.size(); ++i)
-        has_values &= values[i] != nullptr ||
-                      (computed != nullptr && i < computed->roots.size() &&
-                       computed->roots[i].valid());
+        can_spill &= values[i] != nullptr ||
+                     (computed != nullptr && i < computed->roots.size() &&
+                      computed->roots[i].valid());
     if (auto known = common::configure_memory_from_env(); !known)
         return known.error();
     const std::size_t cap = memory::explicit_hard_cap();
     const std::uint64_t budget = memory::resolve_spill_budget(0);
-    if (has_values && (cap == 0 || budget < cap) &&
-        past_budget(keys, values, specs, computed, budget)) {
+    if (can_spill && (cap == 0 || budget < cap) &&
+        past_budget(keys, values, specs, computed, rows, budget)) {
         dstd::Result<DataFrame> out = keep_key_types(
             keys, ops::group_columns(keys, values, specs, key_names, computed,
                                      budget));
@@ -5476,7 +5509,7 @@ dstd::Result<DataFrame> group_agg_within_cap(
     if (cap == 0) return in_memory(std::move(specs), key_names);
     dstd::Result<DataFrame> out = in_memory(specs, key_names);
     if (out || out.error().condition() != dstd::Condition::OutOfMemory ||
-        keys.empty() || !has_values)
+        !can_spill)
         return out;
 #if DFTRACER_UTILS_TEST_PROBES
     if (ops::group_by_probe().no_disk.load()) return out;
@@ -5511,7 +5544,7 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_kept(
     return dstd::Optional<DataFrame>{};
 }
 
-static dstd::Result<DataFrame> group_agg_computed_in_memory(
+dstd::Result<DataFrame> group_agg_computed_in_memory(
     dstd::Span<const Series* const> keys,
     dstd::Span<const Series* const> values, dstd::Vector<AggSpec> specs,
     dstd::Span<const dstd::String> key_names, const AggComputed& computed) {
@@ -5576,7 +5609,8 @@ dstd::Result<DataFrame> group_agg(const Series& key,
                                   dstd::StringView key_name) {
     const Series* const key_ptr = &key;
     const dstd::Span<const Series* const> keys(&key_ptr, 1);
-    if (auto known = check_columns(keys, values, specs, nullptr); !known)
+    if (auto known = check_columns(keys, values, specs, nullptr);
+        !known.has_value())
         return known.error();
     const dstd::String name(key_name);
     return named_bare(
@@ -6254,9 +6288,9 @@ std::size_t fold_bytes(const AggState& state, const AggSpecBytes& each,
                 mul_sat(add_sat(dyn_name_bytes, dyn_names), std::size_t{2})));
     }
     // A row in a group that is there brings its values for the quantiles and
-    // the two ends of its time, each with a link and a bucket.
-    constexpr std::size_t END = 4 * sizeof(std::uint64_t);
-    const std::size_t row = state.n_qv * sizeof(double) + state.n_occ * 2 * END;
+    // the two ends of its time.
+    const std::size_t row =
+        state.n_qv * sizeof(double) + state.n_occ * 2 * POINT_BYTES;
     const auto fresh = static_cast<std::size_t>(groups);
     return add_sat(add_sat(mul_sat(fresh, mul_sat(group, AGG_GROWTH_COPIES)),
                            mul_sat(static_cast<std::size_t>(rows),

@@ -21,15 +21,21 @@
 
 namespace dftracer::utils::common {
 
+/// The `Join` of an @ref ExternalSorter that gives each record it took.
+struct NoJoin {};
+
 /// Sorts fixed-size records that do not fit in memory: a full buffer becomes a
 /// sorted run in a @ref SpillFile, and drain() or next() merges the runs. Runs
 /// too many for one merge are merged with their neighbours first, in files of
 /// at most twice the record bytes. Input that fits the budget uses no disk.
 ///
 /// `Less` must be a strict total order for a deterministic result; equal
-/// records come out run by run. Not thread-safe. Errors are @ref SpillFile's
-/// and those of the stop check, and each read after one gives it again.
-template <class Rec, class Less>
+/// records come out run by run. A `Join` with `operator()(Rec& into, const Rec&
+/// next)` makes one record of those that are equal in order, in any order and
+/// grouping, before they go to disk where it can. Not thread-safe. Errors are
+/// @ref SpillFile's and those of the stop check, and each read after one gives
+/// it again.
+template <class Rec, class Less, class Join = NoJoin>
 class ExternalSorter {
     static_assert(std::is_trivially_copyable_v<Rec>);
     static_assert(std::has_unique_object_representations_v<Rec>,
@@ -53,7 +59,7 @@ class ExternalSorter {
 
     /// The least budget: a merge of two runs into a third.
     static constexpr std::uint64_t least_bytes() noexcept {
-        return 2 * LEAST_WAY_BYTES + MIN_CHUNK * sizeof(Rec);
+        return 2 * LEAST_WAY_BYTES + MIN_CHUNK * sizeof(Rec) + JOIN_BYTES;
     }
 
     dstd::Result<void> add(const Rec& r) {
@@ -69,7 +75,7 @@ class ExternalSorter {
     /// caller that fills buffers on several threads. Calls of add_run() may
     /// overlap each other, not add() or drain().
     dstd::Result<void> add_run(dstd::Vector<Rec>& run) {
-        std::sort(run.begin(), run.end(), less_);
+        sort(run);
         SpillFile* file = nullptr;
         {
             std::lock_guard<std::mutex> lock(mu_);
@@ -98,7 +104,8 @@ class ExternalSorter {
         return (buf_.capacity() + windows_.capacity() + block_.capacity()) *
                    sizeof(Rec) +
                readers_.capacity() * sizeof(Reader) +
-               heap_.capacity() * sizeof(std::size_t) + list_bytes();
+               heap_.capacity() * sizeof(std::size_t) +
+               (waiting_ ? sizeof(Rec) : 0) + list_bytes();
     }
 
     /// The part of held_bytes() for the list of runs, which grows with them.
@@ -133,6 +140,9 @@ class ExternalSorter {
 
    private:
     static constexpr std::size_t MIN_CHUNK = 64;
+    static constexpr bool HAS_JOIN = !std::is_same_v<Join, NoJoin>;
+    // A merge with a join keeps one record until it sees the next.
+    static constexpr std::uint64_t JOIN_BYTES = HAS_JOIN ? sizeof(Rec) : 0;
 
     struct Run {
         std::uint64_t offset;
@@ -168,9 +178,23 @@ class ExternalSorter {
         return stop_ ? stop_() : dstd::Result<void>{};
     }
 
+    void sort(dstd::Vector<Rec>& run) {
+        std::sort(run.begin(), run.end(), less_);
+        if constexpr (HAS_JOIN) {
+            if (run.empty()) return;
+            auto last = run.begin();
+            for (auto it = last + 1; it != run.end(); ++it)
+                if (less_(*last, *it))
+                    *++last = *it;
+                else
+                    join_(*last, *it);
+            run.erase(last + 1, run.end());
+        }
+    }
+
     dstd::Result<void> flush() {
         if (auto stopped = check_stop(); !stopped) return stopped;
-        std::sort(buf_.begin(), buf_.end(), less_);
+        sort(buf_);
         if (!file_) {
             auto created = SpillFile::create();
             if (!created) return dstd::Unexpected(created.error());
@@ -183,10 +207,11 @@ class ExternalSorter {
         return {};
     }
 
-    // What a merge may hold beside the list of runs.
+    // What a merge may hold beside the list of runs and the record that waits.
     std::uint64_t merge_bytes() const noexcept {
         return std::max(dstd::bits::sub_sat(budget_, list_bytes()),
-                        least_bytes());
+                        least_bytes()) -
+               JOIN_BYTES;
     }
 
     // False at the end of the run.
@@ -246,12 +271,26 @@ class ExternalSorter {
     // Gives `f` the next records of the open merge until it returns false.
     template <class F>
     dstd::Result<void> merge(F&& f) {
+        const auto give = [&](const Rec& r) {
+            if constexpr (!HAS_JOIN) {
+                return f(r);
+            } else if (!waiting_) {
+                waiting_ = r;
+                return true;
+            } else if (less_(*waiting_, r)) {
+                const Rec done = std::exchange(*waiting_, r);
+                return f(done);
+            } else {
+                join_(*waiting_, r);
+                return true;
+            }
+        };
         bool wanted = true;
         while (wanted && !heap_.empty()) {
             std::pop_heap(heap_.begin(), heap_.end(), After{this});
             const std::size_t i = heap_.back();
             Reader& rd = readers_[i];
-            wanted = f(*rd.at);
+            wanted = give(*rd.at);
             if (++rd.at == rd.end) {
                 auto more = refill(i);
                 if (!more.has_value()) return dstd::Unexpected(more.error());
@@ -262,6 +301,11 @@ class ExternalSorter {
             }
             std::push_heap(heap_.begin(), heap_.end(), After{this});
         }
+        if constexpr (HAS_JOIN)
+            if (wanted && waiting_) {
+                f(std::as_const(*waiting_));
+                waiting_.reset();
+            }
         return {};
     }
 
@@ -332,7 +376,7 @@ class ExternalSorter {
 
     dstd::Result<void> open() {
         if (runs_.empty()) {
-            std::sort(buf_.begin(), buf_.end(), less_);
+            sort(buf_);
             return {};
         }
         if (!buf_.empty()) {
@@ -367,6 +411,7 @@ class ExternalSorter {
     }
 
     Less less_;
+    [[no_unique_address]] Join join_;
     StopCheck stop_;
     std::uint64_t budget_;
     std::size_t cap_;
@@ -379,7 +424,8 @@ class ExternalSorter {
     std::size_t window_ = 0;
     dstd::Vector<Reader> readers_;
     dstd::Vector<std::size_t> heap_;
-    dstd::Vector<Rec> block_;  // the records that a pass writes next
+    dstd::Optional<Rec> waiting_;  // what the join of a merge may still change
+    dstd::Vector<Rec> block_;      // the records that a pass writes next
     std::size_t at_ = 0;
     bool opened_ = false;
     dstd::Optional<dstd::Error> failed_;

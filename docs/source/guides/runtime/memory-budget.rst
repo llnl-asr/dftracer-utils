@@ -182,6 +182,7 @@ These operations write to disk past the budget:
 - ``group_by`` with at least one key writes its groups to disk when a sample of the rows shows that they pass the budget.
   A group-by of many rows with few groups stays in memory.
   When a few hundred rows or their groups already take more than a quarter of the budget, it goes to disk with no sample.
+- A group-by or a ``reduce`` with no key goes to disk in the same way when it has an exact ``quantile`` or ``median``, or one of ``busy``, ``concurrency``, ``utilization`` and ``active``.
 - ``sort_by`` and ``sort_by_multi`` sort on disk.
 
 These stay in memory whatever the budget:
@@ -193,7 +194,7 @@ These stay in memory whatever the budget:
 - A ``group_by`` with ``col("v").arg_max()`` or ``col("v").arg_min()``, the position of a value in its group, or with a user-defined aggregate that must see the rows in turn.
   ``col("name").argmax(by)`` and ``col("name").argmin(by)`` follow the budget.
 - A ``group_by`` that aggregates the result of a volatile user-defined function, because a sample would call the function again for some rows.
-- ``pivot``, ``group_by_dynamic`` and a reduction with no key.
+- ``pivot``, ``group_by_dynamic`` and a reduction with no key that has other aggregates only.
 
 A sum or mean of floats that goes through disk adds the rows in other groups of rows, so its last digits can differ.
 
@@ -357,14 +358,15 @@ An op that needs one contiguous column (a sort, a rank, a running op) copies tha
 The op also makes its whole result in memory, so such an op holds one column and its whole result.
 
 A ``group_by`` splits a spill part that is too large up to three times.
-A part that is still too large with an exact ``quantile`` or ``median`` has the values of these sorted on disk.
-So one group may keep more values than the budget.
-The sort buffer takes at least 1 MiB, so a budget alone never sends a part to the sort that takes less than that in memory.
-Under a hard limit, a part that has no room in memory goes to the sort at any size.
+When a part is still too large, the values of an exact ``quantile`` or ``median`` are sorted on disk.
+So are the start and end times of ``busy``, ``concurrency``, ``utilization`` and ``active``.
+So one group may keep more values or intervals than the budget, and so may a group-by with no key.
+A part that fits in memory is never sorted.
 It gives an out-of-memory error when the sort has no room either.
 With a budget of a few MiB, the sort of a group of hundreds of MiB merges its runs in several passes.
-Its files then take up to twice the space of the sorted values.
+Its files then take up to twice the space of the sorted values and times.
 With other aggregates only, such a part stays in memory, and a group is never split.
+A part that also has a ``list_sorted`` or a ``set_union`` keeps its times in memory.
 ``list_sorted`` and ``set_union`` keep every value of a group.
 Their result for the group is as large as the group, so the budget cannot bound them.
 ``distinct`` and ``pct`` keep a sketch of fixed size.

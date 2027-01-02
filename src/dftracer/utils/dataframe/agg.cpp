@@ -520,6 +520,8 @@ std::size_t agg_item_bytes(const AggState& st) {
     std::size_t total = 0;
     for (const ListItems& items : st.lst) total += list_bytes(items);
     for (const AggState::StringSet& set : st.sets) total += set_bytes(set);
+    for (const AggState::OccDeltas& points : st.occ_deltas)
+        total += table_bytes(points);
     return total;
 }
 

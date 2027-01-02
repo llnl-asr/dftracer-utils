@@ -32,6 +32,7 @@ layer that composes all below it.
 
    dataframe
    arrow
+   artifact
    duql
 
 .. toctree::

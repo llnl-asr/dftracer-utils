@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_TRACE_INDEX_BUILD_BATCH_BUILDER_H
 
 #include <dftracer/utils/common/constants.h>
+#include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/error.h>

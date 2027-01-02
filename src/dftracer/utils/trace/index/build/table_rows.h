@@ -24,6 +24,10 @@ class TableShape {
     static dstd::SharedPtr<const TableShape> from_header_line(
         dstd::StringView line);
 
+    /// The most from_header_line() takes for `line` while it runs, past what
+    /// the shape keeps.
+    static std::size_t read_bytes(dstd::StringView line);
+
     std::int64_t nrows() const { return nrows_; }
 
    private:

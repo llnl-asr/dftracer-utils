@@ -123,6 +123,9 @@ class BloomFold : public trace::views::detail::Fold {
     class Lane;
     /// open() spills the chunks `lag` or more checkpoints before the batch's.
     Lane open(const trace::views::detail::FoldBatch& batch, std::uint64_t lag);
+    /// What open() and the first events make for a batch of checkpoint `cp`
+    /// when it is new: the filters of the chunk.
+    std::uint64_t open_bytes(std::uint64_t cp) const;
     /// SPILL_LAG, or 0 while the file is past its mark, so the chunks
     /// before the batch's go to disk at once. Reads the meter once per
     /// checkpoint `cp`, since a batch inside a chunk moves no spill on.

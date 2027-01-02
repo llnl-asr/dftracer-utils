@@ -1,13 +1,28 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/json/parser_bytes.h>
 #include <dftracer/utils/trace/index/build/table_rows.h>
 #include <dftracer/utils/trace/table/table_header.h>
 
 namespace dftracer::utils::trace::index::build {
 
+namespace {
+
+bool names_format(dstd::StringView line) {
+    return line.find(table::detail::FORMAT) != dstd::StringView::npos;
+}
+
+}  // namespace
+
+std::size_t TableShape::read_bytes(dstd::StringView line) {
+    if (!names_format(line)) return 0;
+    const std::size_t size = line.size();
+    return json::on_demand_parser_bytes(size) + json::padded_copy_bytes(size) +
+           json::decoded_text_bytes(size) + size;
+}
+
 dstd::SharedPtr<const TableShape> TableShape::from_header_line(
     dstd::StringView line) {
-    if (line.find(table::detail::FORMAT) == dstd::StringView::npos)
-        return nullptr;
+    if (!names_format(line)) return nullptr;
     dstd::String text(line);
     const std::size_t capacity = text.size() + simdjson::SIMDJSON_PADDING;
     text.resize(capacity, '\0');

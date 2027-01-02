@@ -852,6 +852,7 @@ endif()
 # These read counters that exist only when DFTRACER_UTILS_TEST_PROBES is ON.
 if(DFTRACER_UTILS_TEST_PROBES)
   list(APPEND TEST_CPP_SOURCES
+    trace/index/test_build_cap.cpp
     trace/index/test_build_memory.cpp
     trace/index/test_concurrent_build.cpp
     trace/index/test_design_a.cpp

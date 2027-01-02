@@ -123,7 +123,9 @@ struct FilePoolMeter {
     FilePoolMeter(const FilePoolMeter&) = delete;
     FilePoolMeter& operator=(const FilePoolMeter&) = delete;
     ~FilePoolMeter() {
-        if (charge) charge->measure(nullptr);
+        if (!charge) return;
+        charge->measure(nullptr);
+        charge->read_in(nullptr);
     }
 };
 
@@ -369,7 +371,10 @@ static coro::CoroTask<void> parse_and_write_worker(
                     read_pool = state_pool->child("index read",
                                                   memory::PoolKind::Results);
                 measured.charge = ticket.charge();
-                if (measured.charge) measured.charge->measure(state_pool.get());
+                if (measured.charge) {
+                    measured.charge->measure(state_pool.get());
+                    measured.charge->read_in(read_pool.get());
+                }
                 {
                     dstd::Optional<memory::detail::Scope> file_scope;
                     if (state_pool) file_scope.emplace(*state_pool);
@@ -876,7 +881,6 @@ static coro::CoroTask<void> parse_and_write_worker(
 static void fail_all(BatchWriteState& state, const dstd::Error& error) {
     for (std::size_t i = 0; i < state.file_count; ++i) {
         auto& result = (*state.results)[i];
-        result.success = false;
         result.file_path = (*state.prepared)[i].file_path;
         result.index_path = (*state.prepared)[i].index_path;
         result.error = error;

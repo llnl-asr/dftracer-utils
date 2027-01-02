@@ -3,6 +3,7 @@
 // with an OutOfMemory error, and never end the process.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <cap_sweep.h>
+#include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/coro/named.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
@@ -18,6 +19,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/gzip_line_writer.h>
 #include <dftracer/utils/runtime/runtime.h>
+#include <dftracer/utils/trace/index/cap_room.h>
 #include <dftracer/utils/trace/table/table_codec.h>
 #include <dftracer/utils/trace/table/table_source.h>
 #include <dftracer/utils/trace/views/view.h>
@@ -207,6 +209,10 @@ TEST_CASE("a table write under a hard cap ends with an error") {
 
 TEST_CASE("sinks under a hard cap" * doctest::skip()) {
     fresh_process::announce();
+#if DFTRACER_UTILS_TEST_PROBES
+    // A refused index build waits for room first, which here never comes.
+    trace::index::g_cap_wait_ms = 200;
+#endif
     const DataFrame frame = rows();
     for (const char* build_index : {"false", "true"}) {
         for (const char* partition_by : {"", "k"}) {

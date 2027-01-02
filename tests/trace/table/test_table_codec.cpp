@@ -311,8 +311,8 @@ Series int32_lists(dstd::Span<const Row> rows) {
     const auto row_bits = pack(row_valid);
     const Series mask = Series::flat(TypeId::Bool, row_bits.data(),
                                      static_cast<std::int64_t>(rows.size()));
-    return list.where(mask, dataframe::null_column_like(
-                                list, static_cast<std::int64_t>(rows.size())));
+    return list.where(mask, ok(dataframe::try_null_column_like(
+                                list, static_cast<std::int64_t>(rows.size()))));
 }
 
 dstd::Vector<Row> read_int32_lists(const Series& column) {

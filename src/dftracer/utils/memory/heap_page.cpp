@@ -641,7 +641,7 @@ void push_free_heap(Heap* h) noexcept {
 }
 
 bool before_map(std::size_t bytes, BackCharge& charge);
-template <class Attempt>
+template <bool Waits, class Attempt>
 std::invoke_result_t<Attempt&> retry_with_idle_room(std::size_t bytes,
                                                     Attempt attempt);
 
@@ -851,7 +851,8 @@ Heap* local_heap_or_null() {
 // page when there is none.
 [[gnu::noinline]] Heap& attach_heap_or_die(std::size_t request) {
     Heap* h = attach_heap();
-    if (h == nullptr) h = retry_with_idle_room(HEAP_PAGE_SIZE, attach_heap);
+    if (h == nullptr)
+        h = retry_with_idle_room<true>(HEAP_PAGE_SIZE, attach_heap);
     if (h == nullptr) out_of_memory(request);
     return *h;
 }
@@ -1578,7 +1579,7 @@ void retry_beside_givers(Trim trim, Try is_over, CanRetry can_retry) {
 // when the map would pass the budget. On true the bytes are charged; a caller
 // whose backing then fails gives @p charge to refund_backing().
 bool before_map(std::size_t bytes, BackCharge& charge) {
-    const Limit limit = limit_for(t_fallible);
+    const Limit limit = block_limit(t_fallible);
     std::size_t budget = map_budget();
     if (budget != 0) {
         std::size_t backed = page_reserved();
@@ -1596,11 +1597,12 @@ bool before_map(std::size_t bytes, BackCharge& charge) {
     return true;
 }
 
-// Repeats a fatal request that the cap refused while other threads can give
-// room back: a running thread purges its heap as it frees or parks, and a
+// Gives back the idle pages this thread can reach and repeats a request that
+// the cap refused. A fatal one waits: it repeats while other threads can give
+// room back, as a running thread purges its heap when it frees or parks, and a
 // sleeping one lends it. Null when none can or the time is up. A thread that
 // gives back pages itself never waits, so no two wait for each other.
-template <class Attempt>
+template <bool Waits, class Attempt>
 [[gnu::noinline]] std::invoke_result_t<Attempt&> retry_with_idle_room(
     std::size_t bytes, Attempt attempt) {
     std::invoke_result_t<Attempt&> got = nullptr;
@@ -1608,18 +1610,23 @@ template <class Attempt>
         t_giving != 0)
         return got;
     const CapSnapshot snapshot(last_refused_cap());
+    std::uint32_t owned = 0;
+    const auto trim_heaps = [&] {
+        // The caches stay: an attempt purges what it needs of them.
+        const GivingBack giving;
+        trim_own_heap(now_ms());
+        trim_dormant_heaps(now_ms());
+        // Read first: a thread that ends after this can still give room.
+        owned = g_owned_heaps.load(std::memory_order_acquire);
+    };
+    if constexpr (!Waits) {
+        trim_heaps();
+        return attempt();
+    }
     g_room_asks.fetch_add(1, std::memory_order_relaxed);
     RoomWait wait{ROOM_WAIT_NS};
-    std::uint32_t owned = 0;
     retry_beside_givers(
-        [&] {
-            // The caches stay: an attempt purges what it needs of them.
-            const GivingBack giving;
-            trim_own_heap(now_ms());
-            trim_dormant_heaps(now_ms());
-            // Read first: a thread that ends after this can still give room.
-            owned = g_owned_heaps.load(std::memory_order_acquire);
-        },
+        trim_heaps,
         [&] {
             CapSnapshot::raise();
             got = attempt();
@@ -1786,16 +1793,14 @@ template <bool Fatal>
     slow_path(h);
     PageDesc* d = h.avail[cls];
     if (d == nullptr) d = new_small_page(h, cls);
-    if constexpr (Fatal) {
-        if (d == nullptr) {
-            d = retry_with_idle_room(HEAP_PAGE_SIZE, [&] {
-                slow_path(h);
-                PageDesc* page = h.avail[cls];
-                return page != nullptr ? page : new_small_page(h, cls);
-            });
-        }
-        if (d == nullptr) out_of_memory(size);
+    if (d == nullptr) {
+        d = retry_with_idle_room<Fatal>(HEAP_PAGE_SIZE, [&] {
+            slow_path(h);
+            PageDesc* page = h.avail[cls];
+            return page != nullptr ? page : new_small_page(h, cls);
+        });
     }
+    if (Fatal && d == nullptr) out_of_memory(size);
     return d;
 }
 
@@ -2120,11 +2125,9 @@ template <bool Fatal>
                    : allocate_mapped(h, size, align);
     };
     void* p = attempt();
-    if constexpr (Fatal) {
-        if (p == nullptr) [[unlikely]] {
-            p = retry_with_idle_room(size, attempt);
-            if (p == nullptr) out_of_memory(size);
-        }
+    if (p == nullptr) [[unlikely]] {
+        p = retry_with_idle_room<Fatal>(size, attempt);
+        if (Fatal && p == nullptr) out_of_memory(size);
     }
     return p;
 }
@@ -2373,8 +2376,10 @@ void* page_grow_huge(void* p, std::size_t size, std::size_t align) {
     void* grown;
     {
         const CapSnapshot snapshot;
-        ScopeOverride scope{local_heap(size).attrib, s->pool_id};
-        grown = page_try_allocate(size, align);
+        Heap* hp = local_heap_or_null();
+        if (hp == nullptr) return nullptr;
+        ScopeOverride scope{hp->attrib, s->pool_id};
+        grown = page_try_allocate(size, align, !t_fallible);
     }
     if (grown == nullptr) return nullptr;
     std::memcpy(grown, p, s->size);
@@ -2383,10 +2388,12 @@ void* page_grow_huge(void* p, std::size_t size, std::size_t align) {
 #endif
 }
 
+template <bool Fatal>
 void* page_reallocate(void* p, std::size_t old_size, std::size_t new_size,
                       std::size_t align) {
     check_align(align);
-    if (p == nullptr) return page_allocate(new_size, align);
+    if (p == nullptr) return allocate_in<Fatal>(new_size, align);
+    [[maybe_unused]] const Fallible<!Fatal> fallible;
     SpanHeader* s = span_of(p);
 #ifdef DFTRACER_UTILS_MEMORY_CHECKS
     if (s->kind != SpanKind::Standard) {
@@ -2406,24 +2413,32 @@ void* page_reallocate(void* p, std::size_t old_size, std::size_t new_size,
         (addr(p) & (align - 1)) == 0) {
         void* grown = page_grow_huge(p, new_size, align);
         if (grown == nullptr) [[unlikely]] {
-            grown = retry_with_idle_room(
+            grown = retry_with_idle_room<Fatal>(
                 new_size, [&] { return page_grow_huge(p, new_size, align); });
-            if (grown == nullptr) out_of_memory(new_size);
+            if (Fatal && grown == nullptr) out_of_memory(new_size);
         }
         return grown;
     }
-    void* moved;
-    {
-        // A cold thread's heap page and the moved block meet one limit.
-        const CapSnapshot snapshot;
-        ScopeOverride scope{local_heap(new_size).attrib, pool_of(s, p)};
-        moved = page_allocate(new_size, align);
-    }
-    // An unchecked build cannot trust old_size.
-    std::memcpy(moved, p, std::min({old_size, new_size, capacity_of(s, p)}));
-    page_deallocate(p, old_size);
-    return moved;
+    return move_block(
+        pool_of(s, p),
+        [&]() -> AttribCache* {
+            Heap* hp = heap_for<Fatal>(new_size);
+            return hp == nullptr ? nullptr : &hp->attrib;
+        },
+        [&] { return allocate_in<Fatal>(new_size, align); },
+        [&](void* moved) {
+            // An unchecked build cannot trust old_size.
+            std::memcpy(
+                moved, p,
+                std::min({old_size, new_size, capacity_of(span_of(p), p)}));
+            page_deallocate(p, old_size);
+        });
 }
+
+template void* page_reallocate<true>(void*, std::size_t, std::size_t,
+                                     std::size_t);
+template void* page_reallocate<false>(void*, std::size_t, std::size_t,
+                                      std::size_t);
 
 std::size_t page_reserved() noexcept {
     const std::ptrdiff_t reserved =

@@ -11,6 +11,7 @@
 #include <dftracer/utils/dataframe/ops/group_by.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/bits.h>
+#include <dftracer/utils/dstd/try_reserve.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
 
@@ -35,7 +36,6 @@ std::uint64_t lazy_internal::group_by_spills() {
 namespace ops {
 
 using namespace lazy_internal;
-using memory::detail::Scope;
 
 namespace {
 
@@ -364,7 +364,8 @@ dstd::Result<GroupByOp::WriteRoom> GroupByOp::ask_write(
 // however wide, leaves no split with one part.
 dstd::Result<void> GroupByOp::write_state(const AggState& state,
                                           const WriteRoom& room) {
-    if (auto merged = agg_check(state); !merged) return merged;
+    DFTRACER_UTILS_TRY_VOID(agg_check(state));
+    const memory::detail::GrantedScope granted;
 #if DFTRACER_UTILS_TEST_PROBES
     const WriteCount counted;
 #endif
@@ -482,10 +483,8 @@ dstd::Result<void> GroupByOp::write_state(const AggState& state,
     };
 
     const std::size_t in_order = order_bytes(groups);
-    const auto blob_of = [&](const AggState& piece,
-                             dstd::String& blob) -> dstd::Result<void> {
-        blob = agg_serialize_piece(piece, room.bytes(), in_order + room.loose);
-        return agg_check(piece);
+    const auto blob_of = [&](const AggState& piece) {
+        return agg_serialize_piece(piece, room.bytes(), in_order + room.loose);
     };
     // Whether `bytes` have the room of the write beside its order, and what
     // they lack is there.
@@ -516,11 +515,11 @@ dstd::Result<void> GroupByOp::write_state(const AggState& state,
                     (rest ? piece.bytes : room.empty + room.group) +
                         (end - from) * sizeof(double));
                 if (!has_room(need)) return merge_out_of_memory(need);
-                const AggStatePtr slice =
-                    agg_extract_slice(state, g, slot, from, end, rest);
+                DFTRACER_UTILS_TRY(
+                    const AggStatePtr slice,
+                    agg_extract_slice(state, g, slot, from, end, rest));
                 rest = false;
-                dstd::String blob;
-                if (auto made = blob_of(*slice, blob); !made) return made;
+                DFTRACER_UTILS_TRY(dstd::String blob, blob_of(*slice));
                 const dstd::Pair<std::size_t, Blob> target{piece.part,
                                                            groups_of(1)};
                 auto wrote = append_blobs({&blob, 1}, {&target, 1});
@@ -586,25 +585,29 @@ dstd::Result<void> GroupByOp::write_state(const AggState& state,
 #if DFTRACER_UTILS_TEST_PROBES
         std::atomic<std::uint64_t> bytes_made{0};
 #endif
+        const auto put = [&](const Piece& piece,
+                             dstd::String& blob) -> dstd::Result<void> {
+            DFTRACER_UTILS_TRY(
+                const AggStatePtr some,
+                agg_extract_groups(
+                    state, dstd::Span<const std::int64_t>(order).subspan(
+                               piece.begin, piece.end - piece.begin)));
+            DFTRACER_UTILS_TRY(blob, blob_of(*some));
+#if DFTRACER_UTILS_TEST_PROBES
+            bytes_made.fetch_add(agg_approx_bytes(*some) + blob.capacity());
+#endif
+            return {};
+        };
         const auto count = static_cast<std::int64_t>(pieces.size());
         const auto in_batch =
             static_cast<std::int64_t>(pieces.back().end - pieces.front().begin);
-        parallel_for(
-            count, std::max<std::int64_t>(count * MERGE_GRAIN / in_batch, 1),
-            [&](std::int64_t b, std::int64_t e) {
-                for (auto z = static_cast<std::size_t>(b);
-                     z < static_cast<std::size_t>(e); ++z) {
-                    const AggStatePtr piece = agg_extract_groups(
-                        state,
-                        dstd::Span<const std::int64_t>(order).subspan(
-                            pieces[z].begin, pieces[z].end - pieces[z].begin));
-                    made[z] = blob_of(*piece, blobs[z]);
-#if DFTRACER_UTILS_TEST_PROBES
-                    bytes_made.fetch_add(agg_approx_bytes(*piece) +
-                                         blobs[z].capacity());
-#endif
-                }
-            });
+        parallel_for(count,
+                     std::max<std::int64_t>(count * MERGE_GRAIN / in_batch, 1),
+                     [&](std::int64_t b, std::int64_t e) {
+                         for (auto z = static_cast<std::size_t>(b);
+                              z < static_cast<std::size_t>(e); ++z)
+                             made[z] = put(pieces[z], blobs[z]);
+                     });
 #if DFTRACER_UTILS_TEST_PROBES
         if (pieces.size() > 1) {
             GroupByProbe& probe = group_by_probe();
@@ -766,9 +769,11 @@ dstd::Result<void> GroupByOp::read_blobs(std::uint64_t bytes) {
     dstd::Vector<dstd::String> raw(count);
     {
         coro::BlockingRegion blocking;
+        const memory::detail::GrantedScope granted;
         for (dstd::String& blob : raw) {
             const Blob& stored = pass_.blobs[pass_.next++];
-            blob.assign(stored.bytes, '\0');
+            DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(blob, stored.bytes));
+            blob.resize(stored.bytes);
             auto got = pass_.in->read(stored.at, blob.data(), blob.size());
             if (!got) return got;
 #if DFTRACER_UTILS_TEST_PROBES
@@ -785,7 +790,7 @@ dstd::Result<void> GroupByOp::read_blobs(std::uint64_t bytes) {
     partials_.resize(count);
     dstd::Vector<dstd::Optional<dstd::Error>> failed(count);
     auto load = [&](std::int64_t b, std::int64_t e) {
-        const Scope in_states(*states_);
+        const StateScope in_states(*states_);
         for (auto z = static_cast<std::size_t>(b);
              z < static_cast<std::size_t>(e); ++z) {
             auto state = agg_deserialize(raw[z], true, shape_.get());
@@ -840,9 +845,8 @@ dstd::Result<void> GroupByOp::meet_states() {
     const std::uint64_t before = state_bytes();
     const auto meet = [&](const AggStatePtr& st) -> dstd::Result<void> {
         if (!st) return {};
-        const Scope in_states(*states_);
-        if (auto met = forms_.meet(*st); !met) return met;
-        return agg_check(*st);
+        const StateScope in_states(*states_);
+        return forms_.meet(*st);
     };
     if (auto met = meet(base_); !met) return met;
     for (const AggStatePtr& st : partials_)

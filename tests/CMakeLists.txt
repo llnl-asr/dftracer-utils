@@ -592,6 +592,12 @@ add_test(NAME no_exceptions_self
 add_test(NAME no_exceptions
          COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -P
                  ${CMAKE_SOURCE_DIR}/cmake/scripts/check_no_exceptions.cmake)
+add_test(NAME alias_template_args_self
+         COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DSELF_TEST=ON -P
+                 ${CMAKE_SOURCE_DIR}/cmake/scripts/check_alias_template_args.cmake)
+add_test(NAME alias_template_args
+         COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -P
+                 ${CMAKE_SOURCE_DIR}/cmake/scripts/check_alias_template_args.cmake)
 add_test(NAME extern_c_only_in_c_api_self
          COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DSELF_TEST=ON -P
                  ${CMAKE_SOURCE_DIR}/cmake/scripts/check_extern_c_only_in_c_api.cmake)
@@ -859,6 +865,51 @@ if(DFTRACER_UTILS_TEST_PROBES)
     )
 endif()
 
+# Runs `target` on each heap as <name>_<heap>, and on each debug heap with the
+# arguments that follow, in parts after PART_ENDS, as add_test_parts() says.
+# DEBUG_PART_ENDS is for the debug page heap. On the system heap a debug run and
+# one in WebAssembly leave out SLOW_ON_DEBUG, which the page heap covers.
+function(add_heap_tests name target)
+  cmake_parse_arguments(PARSE_ARGV 2 arg "" "SLOW_ON_DEBUG"
+                        "PART_ENDS;DEBUG_PART_ENDS")
+  foreach(heap system page_heap)
+    foreach(debug "" _debug)
+      # Such a test takes too long in WebAssembly and under TSan.
+      if(debug AND arg_SLOW_ON_DEBUG AND (EMSCRIPTEN
+                                          OR DFTRACER_UTILS_ENABLE_TSAN))
+        continue()
+      endif()
+      set(test ${name}_${heap}${debug})
+      set(env "DFTRACER_UTILS_MEMORY_BACKEND=${heap}")
+      set(debug_args)
+      set(part_ends ${arg_PART_ENDS})
+      if(debug)
+        list(APPEND env "DFTRACER_UTILS_MEMORY_DEBUG=1")
+        set(debug_args ${arg_UNPARSED_ARGUMENTS})
+        if(heap STREQUAL "page_heap" AND arg_DEBUG_PART_ENDS)
+          set(part_ends ${arg_DEBUG_PART_ENDS})
+        endif()
+      endif()
+      if(heap STREQUAL "system" AND arg_SLOW_ON_DEBUG AND (debug OR EMSCRIPTEN))
+        set(part_ends)
+        list(APPEND debug_args "--test-case-exclude=${arg_SLOW_ON_DEBUG}")
+      endif()
+      if(part_ends)
+        list(LENGTH part_ends last_part)
+        add_test_parts(${test} ${target} "${part_ends}" FILTER ${debug_args})
+        set(tests)
+        foreach(part RANGE ${last_part})
+          list(APPEND tests ${test}_part${part})
+        endforeach()
+      else()
+        set(tests ${test})
+        add_test(NAME ${test} COMMAND ${target} ${debug_args})
+      endif()
+      set_tests_properties(${tests} PROPERTIES ENVIRONMENT "${env}")
+    endforeach()
+  endforeach()
+endfunction()
+
 # The last part also runs any cases added at the end of the file. FILTER is a
 # doctest filter, and the parts then count only the cases that it keeps.
 function(add_test_parts name target ends)
@@ -1022,6 +1073,12 @@ foreach(test_file ${TEST_CPP_SOURCES})
     set_tests_properties(${bin_exec}_system PROPERTIES
       TIMEOUT ${default_test_timeout} RUN_SERIAL TRUE
       ENVIRONMENT "DFTRACER_UTILS_MEMORY_BACKEND=system")
+  endif()
+
+  if(bin_exec STREQUAL "dstd/test_raw_buffer")
+    # The debug heap keeps freed blocks, so there only the refusals run.
+    add_heap_tests(${bin_exec} ${target_name}
+                   "--test-case=a refused*,a size that overflows*")
   endif()
 
   # The sanitizer presets run on the system heap, where this case returns.

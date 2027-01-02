@@ -63,7 +63,7 @@ Series keys_as(dstd::Vector<Row> keys, Layout layout) {
             return flat.dictionary_encode();
         case Layout::View: {
             ViewBuilder b;
-            b.append_column(*flat.handle());
+            dftu_utils_test::ok(b.try_append_column(*flat.handle()));
             return b.finish(TypeId::String, false);
         }
     }
@@ -107,8 +107,8 @@ Cells fold(dstd::Vector<Morsel> morsels, dstd::Vector<Layout> layouts,
                 {&v}),
             0, len));
     }
-    DataFrame out =
-        agg_finalize(*st, dstd::Vector<dstd::String>{"k", "o"}.at(0));
+    DataFrame out = dftu_utils_test::ok(
+        agg_finalize(*st, dstd::Vector<dstd::String>{"k", "o"}.at(0)));
     return cells_of(out);
 }
 

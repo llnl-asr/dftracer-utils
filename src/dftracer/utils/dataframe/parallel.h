@@ -2,7 +2,7 @@
 #ifndef DFTRACER_UTILS_DATAFRAME_PARALLEL_H
 #define DFTRACER_UTILS_DATAFRAME_PARALLEL_H
 
-#include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/dstd/raw_buffer.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -68,6 +68,31 @@ struct SerialScope {
     SerialScope& operator=(const SerialScope&) = delete;
     bool prev;
 };
+
+/// One T for each range of a parallel run, or none when the memory is not
+/// available.
+template <class T>
+class RangeValues {
+   public:
+    RangeValues(std::int64_t ranges, const T& value) {
+        const auto n = static_cast<std::size_t>(ranges);
+        if (slots_.try_resize(n)) std::uninitialized_fill_n(data(), n, value);
+    }
+    ~RangeValues() { std::destroy_n(data(), slots_.size()); }
+    RangeValues(const RangeValues&) = delete;
+    RangeValues& operator=(const RangeValues&) = delete;
+
+    explicit operator bool() const { return !slots_.empty(); }
+    T& operator[](std::int64_t range) { return data()[range]; }
+
+   private:
+    struct alignas(T) Slot {
+        unsigned char bytes[sizeof(T)];
+    };
+    T* data() { return reinterpret_cast<T*>(slots_.data()); }
+
+    dstd::RawBuffer<Slot> slots_;
+};
 }  // namespace detail
 
 /// Run `body(begin, end)` over [0, n) in grain-sized chunks. Blocks until all
@@ -83,19 +108,24 @@ void parallel_for(std::int64_t n, std::int64_t grain, Body&& body) {
 
 /// Data-parallel reduction over [0, n): `map(begin, end)` produces a partial
 /// per chunk, combined pairwise by `combine`. `identity` must be a neutral
-/// element for `combine`. `T` must be copyable.
+/// element for `combine`. `T` must be copyable. The chunks run one after the
+/// other when there is no memory for their partials.
 template <class T, class Map, class Combine>
 T parallel_reduce(std::int64_t n, std::int64_t grain, T identity, Map&& map,
                   Combine&& combine) {
     if (n <= 0) return identity;
     const std::int64_t chunks = (n + grain - 1) / grain;
     if (chunks <= 1) return combine(std::move(identity), map(0, n));
-    dstd::Vector<T> partials(static_cast<std::size_t>(chunks), identity);
-    parallel_for(n, grain, [&](std::int64_t b, std::int64_t e) {
-        partials[static_cast<std::size_t>(b / grain)] = map(b, e);
-    });
+    detail::RangeValues<T> partials(chunks, identity);
+    if (partials)
+        parallel_for(n, grain, [&](std::int64_t b, std::int64_t e) {
+            partials[b / grain] = map(b, e);
+        });
     T acc = std::move(identity);
-    for (T& p : partials) acc = combine(std::move(acc), std::move(p));
+    for (std::int64_t c = 0; c < chunks; ++c)
+        acc = combine(std::move(acc),
+                      partials ? std::move(partials[c])
+                               : map(c * grain, std::min(n, (c + 1) * grain)));
     return acc;
 }
 
@@ -106,7 +136,8 @@ T parallel_reduce(std::int64_t n, std::int64_t grain, T identity, Map&& map,
 /// folds the preceding chunks' combined result into an already-scanned chunk.
 /// `combine` folds two chunk totals together and must share the same
 /// identity element as `local`'s seed. Falls back to one `local(0, n)` call
-/// when no backend is installed or `n <= grain`.
+/// when no backend is installed, `n <= grain` or there is no memory for the
+/// chunk totals.
 template <class T, class Local, class Apply, class Combine>
 void parallel_prefix_scan(std::int64_t n, std::int64_t grain, T identity,
                           Local&& local, Apply&& apply, Combine&& combine) {
@@ -120,22 +151,23 @@ void parallel_prefix_scan(std::int64_t n, std::int64_t grain, T identity,
     const auto each_chunk = [&](auto&& body) {
         parallel_for(n, grain, [&](std::int64_t begin, std::int64_t end) {
             for (std::int64_t b = begin; b < end; b += grain)
-                body(b, std::min(end, b + grain),
-                     static_cast<std::size_t>(b / grain));
+                body(b, std::min(end, b + grain), b / grain);
         });
     };
-    dstd::Vector<T> totals(static_cast<std::size_t>(chunks));
-    each_chunk([&](std::int64_t b, std::int64_t e, std::size_t c) {
+    detail::RangeValues<T> totals(chunks, identity);
+    if (!totals) {
+        local(0, n);
+        return;
+    }
+    each_chunk([&](std::int64_t b, std::int64_t e, std::int64_t c) {
         totals[c] = local(b, e);
     });
-    dstd::Vector<T> offsets(static_cast<std::size_t>(chunks));
+    // Each total becomes what comes before its chunk.
     T acc = identity;
-    for (std::int64_t c = 0; c < chunks; ++c) {
-        offsets[static_cast<std::size_t>(c)] = acc;
-        acc = combine(acc, totals[static_cast<std::size_t>(c)]);
-    }
-    each_chunk([&](std::int64_t b, std::int64_t e, std::size_t c) {
-        apply(b, e, offsets[c]);
+    for (std::int64_t c = 0; c < chunks; ++c)
+        acc = combine(acc, std::exchange(totals[c], acc));
+    each_chunk([&](std::int64_t b, std::int64_t e, std::int64_t c) {
+        apply(b, e, totals[c]);
     });
 }
 

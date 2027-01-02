@@ -30,6 +30,7 @@ using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
 using dftu_utils_test::ok;
 using test_types::frame;
+using test_types::untyped_nulls;
 
 namespace {
 
@@ -210,8 +211,9 @@ TEST_CASE("the types of a view come from each row below it once") {
                        rows));
     DataFrame types;
     // Each row on its own would take 256 MiB.
-    CHECK(dftu_utils_test::peak_of([&] { types = type_rows(views); }) <
-          16 * MIB);
+    CHECK(dftu_utils_test::peak_of([&] {
+              types = dftu_utils_test::ok(type_rows(views));
+          }) < 16 * MIB);
     const Series& lists = types.columns.front();
     REQUIRE(lists.type() == TypeId::List);
     const Series kinds = lists.child(0);
@@ -277,7 +279,8 @@ TEST_CASE("a group state of a plan with no step reads blocks of one type") {
                               .submit(plan.collect_group_state(
                                   {"v"}, {GroupAgg{Agg::Count, "v", "n"}}))
                               .get());
-    const DataFrame out = agg_finalize(*state, dstd::Vector<dstd::String>{"v"});
+    const DataFrame out = dftu_utils_test::ok(
+        agg_finalize(*state, dstd::Vector<dstd::String>{"v"}));
     CHECK(out.num_rows() == 2);
     CHECK(out.columns.front().type() == TypeId::Float64);
 }

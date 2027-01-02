@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/refuse_steps.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/dataframe.h>
@@ -50,7 +51,7 @@ dataframe::AggStatePtr make_state(dstd::Vector<double> values) {
 dataframe::DataFrame merge_persist_finalize(CacheStore& db, std::uint64_t sig,
                                             dataframe::AggState& a,
                                             const dataframe::AggState& b) {
-    dataframe::agg_merge(a, b);
+    dftu_utils_test::ok(dataframe::agg_merge(a, b));
     dftu_utils_test::ok(persist_rollup(db, sig, /*rest_sig=*/0,
                                        /*time_bucket_us=*/0,
                                        /*group_by=*/{}, a));
@@ -58,7 +59,7 @@ dataframe::DataFrame merge_persist_finalize(CacheStore& db, std::uint64_t sig,
     CHECK(dftu_utils_test::ok(rollup_exists(db, sig)));
     auto got = dftu_utils_test::ok(read_rollup(db, sig));
     REQUIRE(got);
-    return dataframe::agg_finalize(*got, "grp");
+    return dftu_utils_test::ok(dataframe::agg_finalize(*got, "grp"));
 }
 
 }  // namespace
@@ -123,6 +124,42 @@ TEST_SUITE("RollupStore") {
         CHECK(by_group["g2"].second == doctest::Approx(150));
         CHECK(by_group["g3"].first == 1);
         CHECK(by_group["g3"].second == doctest::Approx(7));
+
+        dstd::fs::remove_all(dir).discard();
+    }
+
+    TEST_CASE("a refused read gives its error and keeps the rollup") {
+        using dataframe::op_inputs::RefuseNth;
+        const dstd::Path dir = dftu_utils_test::make_unique_test_path(
+            "dftu_rollup_store_refused_test");
+        dstd::fs::remove_all(dir).discard();
+
+        auto db = open_rollup_db(dir, CacheStore::Mode::ReadWrite);
+        REQUIRE(db);
+        const std::uint64_t sig = 0xBEEF02;
+        const auto state = make_state_kv({"g1", "g1", "g2"}, {10, 20, 100});
+        dftu_utils_test::ok(persist_rollup(*db, sig, 0, 0, {}, *state));
+
+        int nth = 0;
+        for (;; ++nth) {
+            CAPTURE(nth);
+            dstd::Result<dataframe::AggStatePtr> got = dataframe::AggStatePtr();
+            bool was_refused = false;
+            {
+                const RefuseNth hook(nth);
+                got = read_rollup(*db, sig);
+                was_refused = hook.was_refused();
+            }
+            REQUIRE(got.has_value() != was_refused);
+            if (!was_refused) {
+                REQUIRE(*got);
+                CHECK(dataframe::agg_group_count(**got) == 2);
+                break;
+            }
+            CHECK(got.error().is(dstd::Condition::OutOfMemory));
+            CHECK(dftu_utils_test::ok(rollup_exists(*db, sig)));
+        }
+        CHECK(nth > 0);
 
         dstd::fs::remove_all(dir).discard();
     }

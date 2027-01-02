@@ -5,6 +5,8 @@
 #include <dftracer/utils/dataframe/internal/decimal.h>
 #include <dftracer/utils/dataframe/internal/float16.h>
 #include <dftracer/utils/dataframe/internal/numeric_dispatch.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
+#include <dftracer/utils/dataframe/internal/text_writer.h>
 #include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
 #include <dftracer/utils/dataframe/kernels/cast.h>
 #include <dftracer/utils/dataframe/parallel.h>
@@ -78,14 +80,20 @@ void cast_from(const void* sv, std::int32_t dtype, void* dv, std::size_t n) {
 bool cast_from_float16(const void* sv, std::int32_t dtype, void* dv,
                        std::size_t n) {
     const auto* h = static_cast<const std::uint16_t*>(sv);
-    dstd::Vector<float> decoded(n);
-    for (std::size_t i = 0; i < n; ++i) decoded[i] = half_to_float(h[i]);
-    if (static_cast<TypeId>(dtype) == TypeId::Float16) {
-        auto* d = static_cast<std::uint16_t*>(dv);
-        for (std::size_t i = 0; i < n; ++i) d[i] = h[i];
+    auto* d = static_cast<std::uint8_t*>(dv);
+    const auto to = static_cast<TypeId>(dtype);
+    if (to == TypeId::Float16) {
+        std::memcpy(d, h, n * sizeof(*h));
         return true;
     }
-    cast_from<float>(decoded.data(), dtype, dv, n);
+    const std::size_t width = byte_width(to).value_or(0);
+    std::array<float, 1024> decoded;
+    for (std::size_t from = 0; from < n; from += decoded.size()) {
+        const std::size_t rows = std::min(decoded.size(), n - from);
+        for (std::size_t i = 0; i < rows; ++i)
+            decoded[i] = half_to_float(h[from + i]);
+        cast_from<float>(decoded.data(), dtype, d + from * width, rows);
+    }
     return true;
 }
 
@@ -156,38 +164,20 @@ dstd::Optional<T> parse_trimmed(dstd::StringView s) {
     return dstd::from_chars<T>(s.substr(b, e - b));
 }
 
-template <class T, class Off>
-dftu_series* parse_numbers_w(const dftu_series& v, TypeId mid) {
-    const std::int64_t n = v.length;
-    auto* out = new dftu_series();
-    out->type = mid;
-    out->encoding = Encoding::Flat;
-    out->length = n;
-    out->null_count = 0;
-    out->data = new_buffer(buffer_bytes(mid, n));
-    out->validity = new_buffer(buffer_bytes(TypeId::Bool, n));
-    std::memset(writable(out->validity), 0, out->validity.size());
+template <class Off, class T>
+dstd::Result<Series> parse_numbers_as(const dftu_series& v, TypeId type) {
+    DFTRACER_UTILS_TRY(auto out, MarkedColumn<T>::try_make(v.length, T{}));
     const Off* off = reinterpret_cast<const Off*>(offsets_of<Off>(v).data());
     const char* data = reinterpret_cast<const char*>(v.data.data());
-    auto* cells = reinterpret_cast<T*>(writable(out->data));
-    for (std::int64_t i = 0; i < n; ++i) {
-        if (!row_valid(v, i)) {
-            cells[i] = T{};
-            ++out->null_count;
-            continue;
-        }
-        const dstd::StringView text(
-            data + off[i], static_cast<std::size_t>(off[i + 1] - off[i]));
-        const dstd::Optional<T> x = parse_trimmed<T>(text);
-        cells[i] = x.value_or(T{});
-        if (x)
-            writable(out->validity)[i >> 3] |=
-                static_cast<std::uint8_t>(1u << (i & 7));
-        else
-            ++out->null_count;
+    for (std::int64_t i = 0; i < v.length; ++i) {
+        if (!row_valid(v, i)) continue;
+        const auto x = parse_trimmed<T>(dstd::StringView(
+            data + off[i], static_cast<std::size_t>(off[i + 1] - off[i])));
+        if (!x) continue;
+        out[i] = *x;
+        out.mark(i);
     }
-    if (out->null_count == 0) out->validity = {};
-    return out;
+    return std::move(out).finish(type);
 }
 
 // A shortest round-trip float text with ".0" added when it is only digits, so
@@ -211,12 +201,14 @@ bool is_plain_number(TypeId t) {
 }
 
 template <class T>
-void number_texts(const void* sv, const dftu_series& v,
-                  dstd::Vector<dstd::String>& owned) {
+void number_texts(const void* sv, const dftu_series& v, GrowingText& made) {
     const T* s = static_cast<const T*>(sv);
     for (std::int64_t i = 0; i < v.length; ++i) {
-        if (!row_valid(v, i)) continue;
-        dstd::String& out = owned[static_cast<std::size_t>(i)];
+        if (!row_valid(v, i)) {
+            if (!made.add_null()) return;
+            continue;
+        }
+        dstd::String out;
         if constexpr (std::is_same_v<T, float>)
             out = float_repr(dftracer::utils::dstd::float_text(s[i]));
         else if constexpr (std::is_same_v<T, double>)
@@ -225,27 +217,29 @@ void number_texts(const void* sv, const dftu_series& v,
             out = dstd::to_string(static_cast<std::int64_t>(s[i]));
         else
             out = dstd::to_string(static_cast<std::uint64_t>(s[i]));
+        if (!made.add(out)) return;
     }
 }
 
 // A Bool or plain-number column as String: decimal digits, shortest float
 // text, "true" / "false". A null stays null.
 dftu_series* to_text(const dftu_series& v) {
-    const std::size_t n = static_cast<std::size_t>(v.length);
-    dstd::Vector<dstd::String> owned(n);
+    constexpr std::size_t TYPICAL_BYTES = 8;
+    const auto n = static_cast<std::size_t>(v.length);
+    GrowingText out(n, n * TYPICAL_BYTES);
     if (v.type == TypeId::Bool) {
         const auto* bits = static_cast<const std::uint8_t*>(v.data.data());
-        for (std::size_t i = 0; i < n; ++i)
-            if (row_valid(v, static_cast<std::int64_t>(i)))
-                owned[i] = ((bits[i >> 3] >> (i & 7)) & 1) ? "true" : "false";
+        for (std::int64_t i = 0; i < v.length; ++i) {
+            const bool is_true = (bits[i >> 3] >> (i & 7)) & 1;
+            if (!(row_valid(v, i) ? out.add(is_true ? "true" : "false")
+                                  : out.add_null()))
+                break;
+        }
     } else {
         DFTRACER_UTILS_NUMERIC_DISPATCH(v.type, number_texts, v.data.data(), v,
-                                        owned)
+                                        out)
     }
-    dstd::Vector<dstd::StringView> views(owned.begin(), owned.end());
-    return Series::strings(dstd::Span<const dstd::StringView>(views),
-                           v.validity.block() ? v.validity.data() : nullptr)
-        .release();
+    return std::move(out).finish().release();
 }
 
 template <class T>
@@ -270,14 +264,11 @@ void nonzero_bits(const void* sv, const dftu_series& v, std::uint8_t* data,
 // a float NaN are null.
 dftu_series* to_bool(const dftu_series& v) {
     const std::int64_t n = v.length;
-    auto* out = new dftu_series();
-    out->type = TypeId::Bool;
-    out->encoding = Encoding::Flat;
-    out->length = n;
-    out->data = new_buffer(buffer_bytes(TypeId::Bool, n));
-    std::memset(writable(out->data), 0, out->data.size());
-    out->validity = new_buffer(buffer_bytes(TypeId::Bool, n));
-    std::memset(writable(out->validity), 0, out->validity.size());
+    Series made{new_bool_series(n)};
+    if (!made.valid()) return nullptr;
+    dftu_series* const out = made.handle();
+    out->validity = or_empty(try_make_bitmap(n));
+    if (!out->validity.block()) return nullptr;
     std::int64_t nulls = 0;
     // No input nulls: the SIMD path packs the bits (and a float's NaN mask).
     const std::int64_t simd_nulls =
@@ -297,19 +288,22 @@ dftu_series* to_bool(const dftu_series& v) {
     }
     out->null_count = nulls;
     if (nulls == 0) out->validity = {};
-    return out;
+    return made.release();
+}
+
+template <class Off>
+dstd::Result<Series> parse_numbers_w(const dftu_series& v, TypeId mid) {
+    return mid == TypeId::Int64 ? parse_numbers_as<Off, std::int64_t>(v, mid)
+           : mid == TypeId::Uint64
+               ? parse_numbers_as<Off, std::uint64_t>(v, mid)
+               : parse_numbers_as<Off, double>(v, mid);
 }
 
 dftu_series* parse_numbers(const dftu_series& v, TypeId mid) {
     if (v.encoding != Encoding::Flat) return nullptr;
-    const auto as = [&](auto cell) {
-        using T = decltype(cell);
-        return is_wide_offset_type(v.type)
-                   ? parse_numbers_w<T, std::int64_t>(v, mid)
-                   : parse_numbers_w<T, std::int32_t>(v, mid);
-    };
-    if (mid == TypeId::Uint64) return as(std::uint64_t{});
-    return mid == TypeId::Int64 ? as(std::int64_t{}) : as(double{});
+    return or_null(is_wide_offset_type(v.type)
+                       ? parse_numbers_w<std::int64_t>(v, mid)
+                       : parse_numbers_w<std::int32_t>(v, mid));
 }
 
 // `v` (Binary or LargeBinary) as `text` (String or LargeString): the same
@@ -321,7 +315,9 @@ dftu_series* bytes_to_text_w(const dftu_series& v, TypeId text) {
     const Off* off = reinterpret_cast<const Off*>(offsets_of<Off>(v).data());
     const std::uint8_t* valid =
         v.validity.block() ? v.validity.data() : nullptr;
-    dstd::Vector<std::uint8_t> bits((n + 7) / 8, 0);
+    BufferView checked = or_empty(try_make_bitmap(v.length));
+    if (!checked.block()) return nullptr;
+    std::uint8_t* const bits = writable(checked);
     std::int64_t nulls = 0;
     for (std::size_t i = 0; i < n; ++i) {
         const bool present = !valid || ((valid[i >> 3] >> (i & 7)) & 1);
@@ -334,12 +330,7 @@ dftu_series* bytes_to_text_w(const dftu_series& v, TypeId text) {
     dftu_series* out = dftu_series_share(&v);
     out->type = text;
     out->null_count = nulls;
-    if (nulls == 0) {
-        out->validity = {};
-    } else {
-        out->validity = new_buffer(bits.size());
-        std::memcpy(writable(out->validity), bits.data(), bits.size());
-    }
+    out->validity = nulls == 0 ? BufferView{} : std::move(checked);
     return out;
 }
 
@@ -415,9 +406,11 @@ dftu_series* retype_views(const dftu_series& v, TypeId dst) {
 template <typename From, typename To>
 dftu_series* rewidth_offsets(const dftu_series& v, TypeId dst) {
     const auto n = static_cast<std::size_t>(v.length);
+    BufferView offsets = or_empty(try_make_buffer((n + 1) * sizeof(To)));
+    if (!offsets.block()) return nullptr;
     dftu_series* out = dftu_series_share(&v);
     out->type = dst;
-    out->offsets = new_buffer((n + 1) * sizeof(To));
+    out->offsets = std::move(offsets);
     To* to = reinterpret_cast<To*>(writable(out->offsets));
     if (!v.offsets.block()) {
         std::memset(to, 0, (n + 1) * sizeof(To));
@@ -446,7 +439,13 @@ dftu_series* rewidth_offsets(const dftu_series& v, TypeId dst) {
 
 Series cast(const Series& v, TypeId target) {
     return Series{
-        dftu_series_cast(v.handle(), static_cast<dftu_dtype>(target))};
+        entry(dftu_series_cast, v.handle(), static_cast<dftu_dtype>(target))};
+}
+
+dstd::Result<Series> try_cast(const Series& v, TypeId target) {
+    if (v.valid() && v.type() == target) return v.share();
+    return try_entry(dftu_series_cast, v.handle(),
+                     static_cast<dftu_dtype>(target));
 }
 
 bool cast_supported(TypeId src, TypeId dst) {
@@ -490,6 +489,7 @@ bool cast_supported(TypeId src, TypeId dst) {
 }  // namespace dftracer::utils::dataframe
 
 dftu_series* dftu_series_cast(const dftu_series* v, dftu_dtype target) {
+    const dftracer::utils::dataframe::EntryName entry_name("cast");
     // A chunked column changes its offsets chunk by chunk, so the bytes stay
     // where they are.
     if (v->is_chunked() &&
@@ -519,7 +519,6 @@ dftu_series* dftu_series_cast(const dftu_series* v, dftu_dtype target) {
     using dftracer::utils::dataframe::buffer_bytes;
     using dftracer::utils::dataframe::byte_width;
     using dftracer::utils::dataframe::Encoding;
-    using dftracer::utils::dataframe::new_buffer;
     using dftracer::utils::dataframe::TypeId;
     using dftracer::utils::dataframe::writable;
     TypeId src = v->type;
@@ -527,20 +526,14 @@ dftu_series* dftu_series_cast(const dftu_series* v, dftu_dtype target) {
     if (v->encoding != Encoding::Flat) return nullptr;
     if (src == TypeId::Bool && dftracer::utils::dataframe::is_numeric(dst)) {
         // Unpack the bits to 0 / 1 as Int64, then widen or narrow from there.
-        const std::size_t n = static_cast<std::size_t>(v->length);
-        dftracer::utils::dstd::Vector<std::int64_t> ones(n);
         const auto* bits = static_cast<const std::uint8_t*>(v->data.data());
-        for (std::size_t i = 0; i < n; ++i)
-            ones[i] = (bits[i >> 3] >> (i & 7)) & 1;
-        auto* as_i64 = new dftu_series();
-        as_i64->type = TypeId::Int64;
-        as_i64->encoding = Encoding::Flat;
-        as_i64->length = v->length;
+        dftu_series* const as_i64 =
+            dftu_int64_column(v->length, [&](std::int64_t i) {
+                return static_cast<std::int64_t>((bits[i >> 3] >> (i & 7)) & 1);
+            });
+        if (!as_i64) return nullptr;
         as_i64->null_count = v->null_count;
         as_i64->validity = v->validity;
-        as_i64->data = new_buffer(buffer_bytes(TypeId::Int64, v->length));
-        std::memcpy(writable(as_i64->data), ones.data(),
-                    n * sizeof(std::int64_t));
         if (dst == TypeId::Int64) return as_i64;
         dftu_series* out = dftu_series_cast(as_i64, target);
         dftu_series_free(as_i64);
@@ -626,14 +619,11 @@ dftu_series* dftu_series_cast(const dftu_series* v, dftu_dtype target) {
         return nullptr;
     if (dst == TypeId::Decimal128 || dst == TypeId::Decimal256) return nullptr;
 
-    auto* out = new dftu_series();
-    out->type = dst;
-    out->encoding = Encoding::Flat;
-    out->length = v->length;
-    out->null_count = v->null_count;
-    out->validity = v->validity;
-    out->data = new_buffer(buffer_bytes(dst, v->length));
-
+    dftracer::utils::dataframe::Series made{
+        dftracer::utils::dataframe::new_flat_like(
+            *v, dst, buffer_bytes(dst, v->length))};
+    if (!made.valid()) return nullptr;
+    dftu_series* const out = made.handle();
     const void* sv = v->data.data();
     void* dv = writable(out->data);
     std::size_t n = static_cast<std::size_t>(v->length);
@@ -646,7 +636,9 @@ dftu_series* dftu_series_cast(const dftu_series* v, dftu_dtype target) {
             src, sv, static_cast<std::int32_t>(byte_width(src).value_or(0)),
             v->decimal_scale(), static_cast<std::int32_t>(dst), dv, n);
     } else if (dst == TypeId::Float16) {
-        auto tmp = dftracer::utils::dstd::Vector<double>(n);
+        auto tmp = dftracer::utils::dataframe::or_empty(
+            dftracer::utils::dataframe::Scratch<double>::try_make(n));
+        if (!tmp.data()) return nullptr;
         DFTRACER_UTILS_NUMERIC_DISPATCH(
             src, dftracer::utils::dataframe::cast_from, sv,
             static_cast<std::int32_t>(TypeId::Float64), tmp.data(), n)
@@ -658,5 +650,5 @@ dftu_series* dftu_series_cast(const dftu_series* v, dftu_dtype target) {
         DFTRACER_UTILS_NUMERIC_DISPATCH(
             src, dftracer::utils::dataframe::cast_from, sv, target, dv, n)
     }
-    return out;
+    return made.release();
 }

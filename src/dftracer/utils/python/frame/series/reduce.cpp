@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dataframe/internal/scalar.h>
 #include <dftracer/utils/python/frame/series_detail.h>
 
 #include <cstdint>
@@ -6,8 +7,7 @@
 namespace dftracer::utils::python::frame::series_detail {
 
 // A tagged scalar as the matching Python value: a number, a str for a STR
-// scalar, or a TypeError carrying the message of an ERR scalar (a reduction the
-// engine refuses).
+// scalar, or the error of an ERR scalar (a reduction the engine refuses).
 PyObject* scalar_to_py(dftu_scalar v) {
     switch (v.kind) {
         case DFTU_SCALAR_TAG_I64:
@@ -23,11 +23,7 @@ PyObject* scalar_to_py(dftu_scalar v) {
         case DFTU_SCALAR_TAG_NULL:
             Py_RETURN_NONE;
         case DFTU_SCALAR_TAG_ERR:
-            PyErr_SetString(PyExc_TypeError,
-                            v.value.err != nullptr && v.value.err->message
-                                ? v.value.err->message
-                                : "reduction failed");
-            return nullptr;
+            return reduction_error(dataframe::reduction_result(v).error());
     }
     PyErr_SetString(PyExc_RuntimeError, "unknown scalar tag");
     return nullptr;
@@ -35,26 +31,23 @@ PyObject* scalar_to_py(dftu_scalar v) {
 
 PyObject* Series_all(PyObject* self, PyObject*) {
     Held held_a(self);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
-    return PyBool_FromLong(without_gil(a->length(), [&] { return a->all(); }));
+    const auto out = counted(*a, [&] { return a->all(); });
+    return out ? PyBool_FromLong(*out) : nullptr;
 }
 PyObject* Series_any(PyObject* self, PyObject*) {
     Held held_a(self);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
-    return PyBool_FromLong(without_gil(a->length(), [&] { return a->any(); }));
+    const auto out = counted(*a, [&] { return a->any(); });
+    return out ? PyBool_FromLong(*out) : nullptr;
 }
 PyObject* Series_dot(PyObject* self, PyObject* other) {
-    Held held_a(self);
-    Series* a = held_a.get();
-    if (!a) return nullptr;
-    Held held_b(other);
-    Series* b = held_b.get();
-    if (!b) return nullptr;
-    return scalar_to_py(without_gil(a->length(), [&] {
-        return dftu_series_dot(a->handle(), b->handle());
-    }));
+    return with_two_held(self, other, [](HeldSeries& a, HeldSeries& b) {
+        return scalar_to_py(without_gil(
+            {a, b}, [&] { return dftu_series_dot(a.handle(), b.handle()); }));
+    });
 }
 
 }  // namespace dftracer::utils::python::frame::series_detail

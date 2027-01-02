@@ -289,7 +289,7 @@ inline void append_padded(String& out, std::int64_t v, int width) {
     char buf[24];
     const auto r = dstd::to_chars(buf, buf + sizeof buf, v);
     for (std::ptrdiff_t n = r.ptr - buf; n < width; ++n) out.push_back('0');
-    out.append(buf, r.ptr);
+    out.append(dstd::StringView{buf, r.ptr});
 }
 
 template <class String>
@@ -313,7 +313,7 @@ inline void append_wide(String& out, CalendarWide v) {
         *--p = static_cast<char>('0' + static_cast<int>(v % 10));
         v /= 10;
     } while (v != 0);
-    out.append(p, buf + sizeof buf);
+    out.append(dstd::StringView{p, buf + sizeof buf});
 }
 
 constexpr dstd::StringView WEEKDAYS[7] = {"Monday",   "Tuesday", "Wednesday",

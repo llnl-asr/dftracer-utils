@@ -249,10 +249,12 @@ TEST_CASE("an order column sorts its bytes as arg_max orders the values") {
     const auto n = static_cast<std::int64_t>(by.size());
     const auto doubles = dataframe::Series::flat_f64(by.data(), n);
     const auto digits = dataframe::Series::flat_i64(lost.data(), n);
-    const auto split = dataframe::query::order_column(doubles, &digits);
-    const auto signs = dataframe::query::order_column(ints({-5}), nullptr);
-    const auto whole = dataframe::query::order_column(
-        dataframe::Series::flat(dataframe::TypeId::Uint64, high, 4), nullptr);
+    const auto split =
+        dftu_utils_test::ok(dataframe::query::order_column(doubles, &digits));
+    const auto signs = dftu_utils_test::ok(
+        dataframe::query::order_column(ints({-5}), nullptr));
+    const auto whole = dftu_utils_test::ok(dataframe::query::order_column(
+        dataframe::Series::flat(dataframe::TypeId::Uint64, high, 4), nullptr));
     CHECK(split.string_at(0) == signs.string_at(0));
     for (int i = 0; i < 4; ++i)
         CHECK(split.string_at(5 + i) == whole.string_at(i));
@@ -262,19 +264,19 @@ TEST_CASE("an order column sorts its bytes as arg_max orders the values") {
     for (std::int64_t i = 3; i + 1 < n; ++i)
         CHECK(split.string_at(i) < split.string_at(i + 1));
 
-    const auto kinds = dataframe::query::order_column(
+    const auto kinds = dftu_utils_test::ok(dataframe::query::order_column(
         strs({"false", "true", "-2.5", "0", "7", "\"\"", "\"-9\"", "[1]", "{}",
               dstd::nullopt})
             .as_json(),
-        nullptr);
+        nullptr));
     for (int i = 0; i < 6; ++i)
         CHECK(kinds.string_at(i) < kinds.string_at(i + 1));
     for (int i = 7; i < 10; ++i) CHECK(kinds.is_null(i));
 
     const double zeros[] = {-0.0, 0.0,
                             std::numeric_limits<double>::quiet_NaN()};
-    const auto zero = dataframe::query::order_column(
-        dataframe::Series::flat_f64(zeros, 3), nullptr);
+    const auto zero = dftu_utils_test::ok(dataframe::query::order_column(
+        dataframe::Series::flat_f64(zeros, 3), nullptr));
     CHECK(zero.string_at(0) == zero.string_at(1));
     CHECK(zero.is_null(2));
 }

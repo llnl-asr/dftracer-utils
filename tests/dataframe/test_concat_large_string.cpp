@@ -243,6 +243,30 @@ TEST_SUITE("concat string and large_string") {
         CHECK(picked(3, 0).cast(TypeId::String).type() == TypeId::String);
     }
 
+    TEST_CASE("where takes text past 2 GiB beside short text") {
+        // As FLAT columns the two have offsets of different widths.
+        constexpr std::int64_t ROWS = 2049;
+        const Series big =
+            make_string({dstd::String(std::size_t{1} << 20, 'x')});
+        const dstd::Vector<const Series*> parts(ROWS, &big);
+        const Series wide =
+            dftu_utils_test::ok(dataframe::concat_columns(parts));
+        const Series one = make_string({"short"});
+        const Series brief = selection_over(
+            one, dstd::Vector<std::int64_t>(static_cast<std::size_t>(ROWS), 0));
+        dstd::Vector<std::uint8_t> first(static_cast<std::size_t>(ROWS), 0);
+        first[0] = 1;
+        const Series mask = bool_column(first);
+        const Series left = wide.where(mask, brief);
+        const Series right = brief.where(mask, wide.slice(0, ROWS));
+        REQUIRE(left.valid());
+        CHECK(left.string_at(0).size() == std::size_t{1} << 20);
+        CHECK(left.string_at(ROWS - 1) == "short");
+        REQUIRE(right.valid());
+        CHECK(right.string_at(0) == "short");
+        CHECK(right.string_at(ROWS - 1) == big.string_at(0));
+    }
+
     TEST_CASE("an index under a null row is not read") {
         // As an Arrow dictionary with int64 indices and its own bitmap.
         const auto with_null = [](const Series& base) {

@@ -175,8 +175,13 @@ void Error::release_context(Context* context) noexcept {
     if (context->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
     if (context->attachment != nullptr)
         context->attachment->release(context->attachment);
-    memory::detail::deallocate(context,
-                               sizeof(Context) + context->capacity + 1);
+    const std::size_t size = sizeof(Context) + context->capacity + 1;
+    memory::detail::deallocate(context, size);
+}
+
+Error no_memory(std::size_t bytes) noexcept {
+    return Error::from_format<"no memory for {} bytes">(Condition::OutOfMemory,
+                                                        bytes);
 }
 
 }  // namespace dftracer::utils::dstd

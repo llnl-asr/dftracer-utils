@@ -8,6 +8,7 @@
 
 #include <dataframe/series_reprs.h>
 #include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -29,6 +30,16 @@ inline const I NI = dstd::nullopt;
 
 inline DataFrame run(coro::CoroTask<dstd::Result<DataFrame>> t) {
     return dftu_utils_test::ok(default_runtime().submit(std::move(t)).get());
+}
+
+/// `n` nulls of the type of `like`.
+inline Series null_column_like(const Series& like, std::int64_t n) {
+    return dftu_utils_test::ok(try_null_column_like(like, n));
+}
+
+/// `n` nulls whose type no value has said, in cells of type `kept`.
+inline Series untyped_nulls(std::int64_t n, TypeId kept = TypeId::Int64) {
+    return dftu_utils_test::ok(try_untyped_nulls(n, kept));
 }
 
 template <class... Cols>

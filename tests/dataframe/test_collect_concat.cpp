@@ -27,6 +27,7 @@
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
+using test_types::untyped_nulls;
 
 namespace {
 

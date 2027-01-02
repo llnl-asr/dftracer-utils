@@ -247,7 +247,8 @@ TEST_CASE("the series group_by kernel keys a float as one value per rule") {
         Series::flat_f64(k.data(), static_cast<std::int64_t>(k.size()));
     Series values =
         Series::flat_i64(ones.data(), static_cast<std::int64_t>(ones.size()));
-    const DataFrame g = group_by(keys, values, DFTU_REDUCE_COUNT);
+    const DataFrame g =
+        dftu_utils_test::ok(group_by(keys, values, DFTU_REDUCE_COUNT));
     CHECK(g.num_rows() == 3);
 }
 

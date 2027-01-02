@@ -103,9 +103,10 @@ void debug_drain_held(std::uint16_t pool) noexcept;
 
 /// Move a block to a new one of @p new_size bytes in the pool of the old one,
 /// recorded at @p site. The free of the old block is checked as a sized free
-/// of @p old_size. It may use the room the hard cap keeps back.
+/// of @p old_size. With @p may_use_kept it may use the room the hard cap
+/// keeps back.
 void* debug_reallocate(void* p, std::size_t old_size, std::size_t new_size,
-                       std::size_t align, void* site);
+                       std::size_t align, void* site, bool may_use_kept);
 
 /// Release every quarantined block so pool counters match.
 void debug_drain() noexcept;

@@ -3,6 +3,7 @@
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/nested_view.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 
 #include <algorithm>
 
@@ -65,11 +66,11 @@ dstd::Result<NestedPiece> nested_whole(const dftu_series& col) {
     if (!is_list_like(col.type) && col.type != TypeId::Struct)
         return invalid_argument<"not a nested column">();
     if (col.encoding == Encoding::Flat) return NestedPiece{&col, {}, 0};
-    dftu_series* flat = dftu_series_materialize(&col);
-    if (!flat)
+    DFTRACER_UTILS_TRY(Series flat, try_materialize(col));
+    if (!flat.valid())
         return invalid_argument<"a nested column that cannot be made flat">();
-    dstd::SharedPtr<dftu_series> keep = adopt_series(flat);
-    return NestedPiece{flat, std::move(keep), 0};
+    const dftu_series* const whole = flat.handle();
+    return NestedPiece{whole, adopt_series(flat.release()), 0};
 }
 
 dstd::Result<NestedPiece> nested_whole(const Series& col) {

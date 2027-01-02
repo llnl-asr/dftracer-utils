@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_DATAFRAME_KERNELS_CAST_H
 
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dstd/result.h>
 
 namespace dftracer::utils::dataframe {
 
@@ -11,6 +12,9 @@ namespace dftracer::utils::dataframe {
 /// new FLAT column carrying the source validity. Invalid (empty) for any other
 /// pair.
 Series cast(const Series& v, TypeId target);
+/// The same, or @ref dstd::Condition::OutOfMemory when it has no room. A column
+/// of the type `target` is shared, whatever its layout.
+dstd::Result<Series> try_cast(const Series& v, TypeId target);
 
 /// Whether a column of type `src` casts to `dst`: the pairs for which @ref
 /// cast, and dftu_series_cast, return a column and not an invalid one.

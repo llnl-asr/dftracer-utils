@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/c_api.h>
+#include <dftracer/utils/dataframe/internal/borrowed_inputs.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/decimal_text.h>
 #include <dftracer/utils/dataframe/internal/float_key.h>
@@ -180,8 +181,13 @@ inline dstd::String cell_to_string(const Series& c, std::int64_t i) {
     }
 }
 
-inline bool try_append_cell(dstd::String& key, const Series& c, std::int64_t i,
-                            TypeId& refused);
+inline dstd::StringView raw_bytes(const void* bytes, std::size_t n) {
+    return {static_cast<const char*>(bytes), n};
+}
+
+template <class Key>
+bool try_append_cell(Key& key, const Series& c, std::int64_t i,
+                     TypeId& refused);
 
 /// Whether @ref try_append_cell has a key for a cell of the type `t`.
 inline bool has_cell_key(TypeId t) {
@@ -192,20 +198,33 @@ inline bool has_cell_key(TypeId t) {
 /// fields: two cells are equal when every field present in either is equal,
 /// a field one of them lacks counting as null. False, with the field's type in
 /// `refused`, when a field is a column @ref try_append_cell refuses.
-inline bool try_append_struct_cell(dstd::String& key, const Series& c,
-                                   std::int64_t i, TypeId& refused) {
-    dstd::Vector<dstd::Pair<dstd::String, Series>> fields;
-    for (std::int64_t f = 0; f < c.num_children(); ++f)
-        fields.emplace_back(c.field_name(f), c.child(f));
-    std::sort(fields.begin(), fields.end(),
-              [](const auto& a, const auto& b) { return a.first < b.first; });
+template <class Key>
+bool try_append_struct_cell(Key& key, const Series& c, std::int64_t i,
+                            TypeId& refused) {
+    const dstd::Vector<dftu_nested>& fields = c.handle()->nested;
+    // A struct has few fields, so the next one by name is found each time.
+    const auto is_before = [](const dftu_nested* x, const dftu_nested* y) {
+        const int order = x->name.compare(y->name);
+        return order != 0 ? order < 0 : x < y;
+    };
+    const dftu_nested* last = nullptr;
     key.push_back('\2');
-    for (const auto& [name, field] : fields) {
-        if (field.is_null(i)) continue;
-        const auto len = static_cast<std::int32_t>(name.size());
-        key.append(reinterpret_cast<const char*>(&len), sizeof(len));
-        key.append(name);
-        if (!try_append_cell(key, field, i, refused)) return false;
+    for (std::size_t done = 0; done < fields.size(); ++done) {
+        const dftu_nested* next = nullptr;
+        for (const dftu_nested& field : fields)
+            if ((!last || is_before(last, &field)) &&
+                (!next || is_before(&field, next)))
+                next = &field;
+        last = next;
+        const bool is_added =
+            with_borrowed(next->series.get(), [&](const Series& field) {
+                if (field.is_null(i)) return true;
+                const auto len = static_cast<std::int32_t>(next->name.size());
+                key.append(raw_bytes(&len, sizeof(len)));
+                key.append(next->name);
+                return try_append_cell(key, field, i, refused);
+            });
+        if (!is_added) return false;
     }
     key.push_back('\3');
     return true;
@@ -216,9 +235,11 @@ inline bool try_append_struct_cell(dstd::String& key, const Series& c,
 /// never collide and equal cells always match (-0.0 matches 0.0, NaN matches
 /// any NaN). The building block for row dedupe keys. A flat Struct keys by
 /// field name (try_append_struct_cell). Returns false, with the column type in
-/// `refused`, for any other nested column; `key` is then unfinished.
-inline bool try_append_cell(dstd::String& key, const Series& c, std::int64_t i,
-                            TypeId& refused) {
+/// `refused`, for any other nested column; `key` is then unfinished. `Key` is
+/// dstd::String or a type with its `push_back` and `append`.
+template <class Key>
+bool try_append_cell(Key& key, const Series& c, std::int64_t i,
+                     TypeId& refused) {
     const TypeId t = c.type();
     if (!has_cell_key(t)) {
         refused = t;
@@ -242,8 +263,8 @@ inline bool try_append_cell(dstd::String& key, const Series& c, std::int64_t i,
     if (value_domain(t) == ValueDomain::Bytes) {
         if (!is_text) bytes = read_bytes(c, i);
         const auto len = static_cast<std::int32_t>(bytes.size());
-        key.append(reinterpret_cast<const char*>(&len), sizeof(len));
-        key.append(bytes.data(), bytes.size());
+        key.append(raw_bytes(&len, sizeof(len)));
+        key.append(bytes);
         return true;
     }
     const auto* d =
@@ -258,10 +279,10 @@ inline bool try_append_cell(dstd::String& key, const Series& c, std::int64_t i,
         // Keyed as unique() and group_by key it: -0.0 is 0.0, NaNs are one.
         const std::uint64_t bits =
             canonical_float_at(cell, static_cast<unsigned>(w));
-        key.append(reinterpret_cast<const char*>(&bits), w);
+        key.append(raw_bytes(&bits, w));
         return true;
     }
-    key.append(reinterpret_cast<const char*>(cell), w);
+    key.append(raw_bytes(cell, w));
     return true;
 }
 
@@ -274,8 +295,9 @@ inline dstd::Unexpected<dstd::Error> cell_key_error(TypeId refused) {
 
 /// Exact dedupe key of row `i` across `cols` (already FLAT), appended to `k`.
 /// False, with the column type in `refused`, when a column has no per-row key.
-inline bool try_row_key(dstd::Span<const Series> cols, std::int64_t i,
-                        dstd::String& k, TypeId& refused) {
+template <class Key>
+bool try_row_key(dstd::Span<const Series> cols, std::int64_t i, Key& k,
+                 TypeId& refused) {
     for (const Series& c : cols)
         if (!try_append_cell(k, c, i, refused)) return false;
     return true;
@@ -326,8 +348,9 @@ class ConcurrentKeyRefusal {
 
 /// @ref try_append_cell with the refusal kept in `refusal`; `key` is then
 /// unfinished and the caller must not use it.
-inline void append_cell(dstd::String& key, const Series& c, std::int64_t i,
-                        KeyRefusal& refusal) {
+template <class Key>
+void append_cell(Key& key, const Series& c, std::int64_t i,
+                 KeyRefusal& refusal) {
     TypeId refused = TypeId::Unknown;
     if (!try_append_cell(key, c, i, refused)) refusal.set(refused);
 }

@@ -3,7 +3,10 @@
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/holder.h>
+#include <dftracer/utils/dataframe/internal/value_ids.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/kernels/order.h>
+#include <dftracer/utils/dataframe/kernels/rows.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/fatal.h>
@@ -39,18 +42,25 @@ namespace {
 struct KeyData {
     enum class Kind { Int, Uint64, Float, Bytes, Dec128, Dec256 };
     Kind kind = Kind::Int;
-    dstd::Vector<std::int64_t> ints;
-    dstd::Vector<double> floats;
-    dstd::Vector<dstd::StringView> bytes;  // strings, binary and decimal cells
-    dstd::Vector<std::uint8_t> nulls;
+    RowVector ints;
+    dstd::RawBuffer<double> floats;
+    // Strings, binary and decimal cells.
+    dstd::RawBuffer<dstd::StringView> bytes;
+    dstd::RawBuffer<std::uint8_t> nulls;
 
     // The key is read by its physical type, so a Date, Timestamp, Time or
     // Duration orders as the integer it is stored as.
-    explicit KeyData(const Series& c) {
+    static dstd::Result<KeyData> try_make(const Series& c) {
+        KeyData out;
+        DFTRACER_UTILS_TRY_VOID(out.read(c));
+        return out;
+    }
+
+    dstd::Result<void> read(const Series& c) {
         const std::int64_t n = c.length();
         const auto size = static_cast<std::size_t>(n);
         if (c.null_count() > 0) {
-            nulls.resize(size);
+            DFTRACER_UTILS_TRY_VOID(nulls.try_resize(size));
             for (std::int64_t i = 0; i < n; ++i)
                 nulls[static_cast<std::size_t>(i)] = c.is_null(i) ? 1 : 0;
         }
@@ -60,16 +70,16 @@ struct KeyData {
             case TypeId::Binary:
             case TypeId::FixedSizeBinary:
                 kind = Kind::Bytes;
-                bytes.resize(size);
+                DFTRACER_UTILS_TRY_VOID(bytes.try_resize(size));
                 for (std::int64_t i = 0; i < n; ++i)
-                    if (!null_at(i))
-                        bytes[static_cast<std::size_t>(i)] = read_bytes(c, i);
+                    bytes[static_cast<std::size_t>(i)] =
+                        null_at(i) ? dstd::StringView{} : read_bytes(c, i);
                 break;
             case TypeId::Decimal128:
             case TypeId::Decimal256: {
                 const std::size_t width = t == TypeId::Decimal128 ? 16 : 32;
                 kind = t == TypeId::Decimal128 ? Kind::Dec128 : Kind::Dec256;
-                bytes.resize(size);
+                DFTRACER_UTILS_TRY_VOID(bytes.try_resize(size));
                 const char* base =
                     reinterpret_cast<const char*>(c.data<std::uint8_t>());
                 for (std::size_t i = 0; i < size; ++i)
@@ -78,30 +88,31 @@ struct KeyData {
             }
             case TypeId::Float16:
                 kind = Kind::Float;
-                floats.resize(size);
+                DFTRACER_UTILS_TRY_VOID(floats.try_resize(size));
                 for (std::int64_t i = 0; i < n; ++i)
                     floats[static_cast<std::size_t>(i)] = static_cast<double>(
                         half_to_float(c.data<std::uint16_t>()[i]));
                 break;
             case TypeId::Float32:
                 kind = Kind::Float;
-                floats.resize(size);
+                DFTRACER_UTILS_TRY_VOID(floats.try_resize(size));
                 for (std::int64_t i = 0; i < n; ++i)
                     floats[static_cast<std::size_t>(i)] =
                         static_cast<double>(c.data<float>()[i]);
                 break;
             case TypeId::Float64:
                 kind = Kind::Float;
-                floats.resize(size);
+                DFTRACER_UTILS_TRY_VOID(floats.try_resize(size));
                 for (std::int64_t i = 0; i < n; ++i)
                     floats[static_cast<std::size_t>(i)] = c.data<double>()[i];
                 break;
             default:
                 kind = t == TypeId::Uint64 ? Kind::Uint64 : Kind::Int;
-                ints.resize(size);
+                DFTRACER_UTILS_TRY_VOID(ints.try_resize(size));
                 for (std::int64_t i = 0; i < n; ++i)
                     ints[static_cast<std::size_t>(i)] = int_cell(c, t, i);
         }
+        return {};
     }
 
     bool null_at(std::int64_t i) const {
@@ -211,12 +222,15 @@ bool has_inexact_ints(const Series& c) {
 // Whether two neighbours of a sorted key differ and are one float. With `was`
 // only those count that were in the other order.
 template <class T>
-bool has_new_ties(const Series& key, dstd::Span<const std::int64_t> was) {
+dstd::Result<bool> has_new_ties(const Series& key,
+                                dstd::Span<const std::int64_t> was) {
     constexpr std::int64_t BLOCK_ROWS = 4096;
     for (std::int64_t at = 0; at < key.length() - 1; at += BLOCK_ROWS) {
         // The first row of the next block closes this one.
         const std::int64_t n = std::min(BLOCK_ROWS + 1, key.length() - at);
-        const Series block = key.slice(at, n).materialize();
+        DFTRACER_UTILS_TRY(const Series rows, try_slice(*key.handle(), at, n));
+        if (!rows.valid()) return true;
+        DFTRACER_UTILS_TRY(const Series block, try_materialize(*rows.handle()));
         if (!block.valid()) return true;
         const T* const v = block.data<T>();
         for (std::int64_t i = 0; i < n - 1; ++i) {
@@ -363,8 +377,9 @@ class RunMerger : public Cursor {
         block_ = Block{};
         block_.open.assign(cur_.size(), -1);
         const auto rows = static_cast<std::size_t>(max_rows);
-        block_.out_segment.reserve(rows);
-        block_.out_at.reserve(rows);
+        auto sized = block_.out_segment.try_reserve(rows);
+        if (sized) sized = block_.out_at.try_reserve(rows);
+        if (!sized) co_return sized.error();
         std::int64_t out_rows = 0;
         while (out_rows < max_rows && !heap.empty()) {
             const int w = heap.top();
@@ -408,7 +423,8 @@ class RunMerger : public Cursor {
             pos_[k] += take_n;
             out_rows += take_n;
             if (pos_[k] >= cur_[k]->rows) {
-                close_segment(k);
+                auto closed = close_segment(k);
+                if (!closed) co_return closed.error();
                 auto advancing = advance(k, max_rows);
                 auto advanced = co_await std::move(advancing);
                 if (!advanced) co_return advanced.error();
@@ -418,7 +434,10 @@ class RunMerger : public Cursor {
             }
         }
         for (std::size_t k = 0; k < cur_.size(); ++k)
-            if (block_.open[k] >= 0) close_segment(k);
+            if (block_.open[k] >= 0) {
+                auto closed = close_segment(k);
+                if (!closed) co_return closed.error();
+            }
         co_return give(out_rows);
     }
 
@@ -462,22 +481,26 @@ class RunMerger : public Cursor {
         return bytes;
     }
 
-    void close_segment(std::size_t k) {
+    dstd::Result<void> close_segment(std::size_t k) {
         const std::size_t segment = segment_of(k);
         const std::int64_t rows = block_.segment_rows[segment];
-        dstd::Vector<std::int64_t> picked(static_cast<std::size_t>(rows));
-        std::iota(picked.begin(), picked.end(), pos_[k] - rows);
+        DFTRACER_UTILS_TRY(const RowVector picked,
+                           run_of_rows(pos_[k] - rows, rows));
         dstd::Vector<Series> cols;
         cols.reserve(cur_[k]->columns.size());
-        for (const Series& c : cur_[k]->columns) cols.push_back(c.take(picked));
+        for (const Series& c : cur_[k]->columns) {
+            DFTRACER_UTILS_TRY(Series taken, try_take(*c.handle(), picked));
+            cols.push_back(std::move(taken));
+        }
         block_.segments[segment] = std::move(cols);
         block_.uncounted.push_back(segment);
         block_.open[k] = -1;
+        return {};
     }
 
     // The rows of the block in merge order.
     MorselResult give(std::int64_t rows) {
-        const Block block = std::exchange(block_, Block{});
+        Block block = std::exchange(block_, Block{});
         if (rows == 0) return MorselResult(dstd::nullopt);
         Morsel out;
         out.rows = rows;
@@ -485,14 +508,14 @@ class RunMerger : public Cursor {
             for (const Series& c : block.segments.front())
                 out.columns.push_back(c.share());
         } else {
-            dstd::Vector<std::int64_t> order(static_cast<std::size_t>(rows));
             dstd::Vector<std::int64_t> offset(block.segments.size(), 0);
             for (std::size_t s = 1; s < offset.size(); ++s)
                 offset[s] = offset[s - 1] + block.segment_rows[s - 1];
+            // The place of each row in all the segments.
+            RowVector& order = block.out_at;
             for (std::size_t j = 0; j < order.size(); ++j)
-                order[j] =
-                    offset[static_cast<std::size_t>(block.out_segment[j])] +
-                    block.out_at[j];
+                order[j] +=
+                    offset[static_cast<std::size_t>(block.out_segment[j])];
             const std::size_t columns = block.segments.front().size();
             out.columns.reserve(columns);
             // Then no column needs a count of its own.
@@ -557,15 +580,20 @@ class RunMerger : public Cursor {
             const Series& key =
                 cur_[k]->columns[static_cast<std::size_t>(order_.at[i])];
             if (!keys_[i].varies()) {
-                run_keys_[k].emplace_back(key);
+                auto read = KeyData::try_make(key);
+                if (!read) co_return read.error();
+                run_keys_[k].push_back(std::move(*read));
                 continue;
             }
             // The keys of the runs compare in the one type they have together.
             auto cells = keys_[i].cells(key);
             if (!cells) co_return cells.error();
-            const Series& flat =
-                cast_keys_[k].emplace_back(cells->materialize());
-            run_keys_[k].emplace_back(flat);
+            auto flat = try_materialize(*cells->handle());
+            if (!flat) co_return flat.error();
+            auto read = KeyData::try_make(*flat);
+            if (!read) co_return read.error();
+            cast_keys_[k].push_back(std::move(*flat));
+            run_keys_[k].push_back(std::move(*read));
         }
         co_return dstd::Result<void>{};
     }
@@ -593,8 +621,8 @@ class RunMerger : public Cursor {
         dstd::Vector<dstd::Vector<Series>> segments;
         dstd::Vector<std::int64_t> segment_rows;
         dstd::Vector<int> open;  // the segment that each run adds to, or -1
-        dstd::Vector<std::int32_t> out_segment;
-        dstd::Vector<std::int64_t> out_at;
+        IdVector out_segment;
+        RowVector out_at;
         // The FLAT bytes of the segments that are done but for those in
         // `uncounted`, and of all, which are counted as the widest rows unless
         // `is_exact`.
@@ -609,28 +637,25 @@ class RunMerger : public Cursor {
 };
 
 // The rows of a run with each key in the type that all runs have together.
-class JoinedKeys : public Cursor {
+class JoinedKeys : public MapCursor<JoinedKeys> {
+    friend class MapCursor<JoinedKeys>;
+
    public:
     // `keys` and `at`, their columns, must outlive it.
     JoinedKeys(dstd::UniquePtr<spill::Reader> run,
                dstd::Span<const JoinedColumn> keys, dstd::Span<const int> at)
-        : run_(std::move(run)), keys_(keys), at_(at) {}
-
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        auto reading = run_->next(max_rows);
-        MorselResult m = co_await std::move(reading);
-        if (!m || !*m) co_return m;
-        for (std::size_t i = 0; i < keys_.size(); ++i) {
-            Series& key = (*m)->columns[static_cast<std::size_t>(at_[i])];
-            auto cells = keys_[i].cells(key);
-            if (!cells) co_return cells.error();
-            key = cells->materialize();
-        }
-        co_return m;
-    }
+        : MapCursor<JoinedKeys>(std::move(run)), keys_(keys), at_(at) {}
 
    private:
-    dstd::UniquePtr<spill::Reader> run_;
+    MorselResult apply(Morsel&& m) {
+        for (std::size_t i = 0; i < keys_.size(); ++i) {
+            Series& key = m.columns[static_cast<std::size_t>(at_[i])];
+            DFTRACER_UTILS_TRY(const Series cells, keys_[i].cells(key));
+            DFTRACER_UTILS_TRY(key, try_materialize(*cells.handle()));
+        }
+        return std::move(m);
+    }
+
     dstd::Span<const JoinedColumn> keys_;
     dstd::Span<const int> at_;
 };
@@ -750,6 +775,7 @@ class SortMergeCursor : public EndingCursor {
         co_return MorselResult(std::move(m));
     }
 
+    dstd::StringView step_name() const override { return "sort"; }
     void close() override {
         in_.reset();
         merger_.reset();
@@ -829,8 +855,8 @@ class SortMergeCursor : public EndingCursor {
     };
 
     // `rows` gets the row of `df` that each row of the result was.
-    dstd::Result<DataFrame> sort_rows(
-        DataFrame df, dstd::Vector<std::int64_t>* rows = nullptr) const {
+    dstd::Result<DataFrame> sort_rows(DataFrame df,
+                                      RowVector* rows = nullptr) const {
         if (keys_.size() == 1)
             return sort_in_memory(
                 df, static_cast<std::size_t>(order_.at.front()),
@@ -848,18 +874,23 @@ class SortMergeCursor : public EndingCursor {
     // Whether the rows of a sorted run stay where they are when any of its
     // integer keys become floats. `was` is the row that each of them was. Two
     // integers that are one float leave the order to the keys after them.
-    bool keeps_order_as_floats(dstd::Span<const Series> cols,
-                               dstd::Span<const std::int64_t> was) const {
+    dstd::Result<bool> keeps_order_as_floats(
+        dstd::Span<const Series> cols,
+        dstd::Span<const std::int64_t> was) const {
         for (std::size_t i = 0; i < order_.at.size(); ++i) {
             const Series& key = cols[static_cast<std::size_t>(order_.at[i])];
             const auto last = i + 1 == order_.at.size()
                                   ? was
                                   : dstd::Span<const std::int64_t>();
-            if ((key.type() == TypeId::Int64 &&
-                 has_new_ties<std::int64_t>(key, last)) ||
-                (key.type() == TypeId::Uint64 &&
-                 has_new_ties<std::uint64_t>(key, last)))
-                return false;
+            bool has_ties = false;
+            if (key.type() == TypeId::Int64) {
+                DFTRACER_UTILS_TRY(has_ties,
+                                   has_new_ties<std::int64_t>(key, last));
+            } else if (key.type() == TypeId::Uint64) {
+                DFTRACER_UTILS_TRY(has_ties,
+                                   has_new_ties<std::uint64_t>(key, last));
+            }
+            if (has_ties) return false;
         }
         return true;
     }
@@ -943,9 +974,11 @@ class SortMergeCursor : public EndingCursor {
             if (!run_.parts.empty() &&
                 spill::same_types(run_.parts.back(), cols))
                 co_return dstd::Result<void>{};
-            for (Series& c : cols)
-                if (Series none = null_column_like(c, 0); none.valid())
-                    c = std::move(none);
+            for (Series& c : cols) {
+                auto none = try_null_column_like(c, 0);
+                if (!none.has_value()) co_return none.error();
+                if (none->valid()) c = std::move(*none);
+            }
             run_.parts.push_back(std::move(cols));
             co_return dstd::Result<void>{};
         }
@@ -1003,8 +1036,13 @@ class SortMergeCursor : public EndingCursor {
             if ((this->*work)(run_.rows + rest) > run_.work)
                 taken = rows_in_work(cols, at, one, rest, widest, work);
             const auto n = static_cast<std::int64_t>(taken.rows);
-            run_.parts.push_back(n == rows ? std::move(cols)
-                                           : part_of(cols, at, n));
+            if (n == rows) {
+                run_.parts.push_back(std::move(cols));
+            } else {
+                auto part = part_of(cols, at, n);
+                if (!part) co_return part.error();
+                run_.parts.push_back(std::move(*part));
+            }
             run_.rows.add(taken);
             at += n;
             run_.bytes = dstd::bits::add_sat(run_.bytes, taken.flat);
@@ -1024,7 +1062,7 @@ class SortMergeCursor : public EndingCursor {
     dstd::Result<void> check_keys(dstd::Span<const Series> cols) {
         for (std::size_t i = 0; i < order_.at.size(); ++i) {
             const Series& key = cols[static_cast<std::size_t>(order_.at[i])];
-            joined_keys_[i].add(key);
+            DFTRACER_UTILS_TRY_VOID(joined_keys_[i].add(key));
             if (auto known = joined_keys_[i].check(false); !known)
                 return known.error();
             if (key.null_count() == key.length()) continue;
@@ -1112,9 +1150,9 @@ class SortMergeCursor : public EndingCursor {
         for (dstd::Vector<Series>& part : run_.parts)
             for (Series& c : part) {
                 if (c.encoding() != Encoding::Flat) {
-                    Series flat = c.materialize();
-                    if (!flat.valid()) return false;
-                    c = std::move(flat);
+                    auto flat = try_materialize(*c.handle());
+                    if (!flat || !flat->valid()) return false;
+                    c = std::move(*flat);
                     continue;
                 }
                 const Series* const one[] = {&c};
@@ -1125,12 +1163,13 @@ class SortMergeCursor : public EndingCursor {
         return true;
     }
 
-    static dstd::Vector<Series> part_of(dstd::Span<const Series> cols,
-                                        std::int64_t first, std::int64_t n) {
+    static dstd::Result<dstd::Vector<Series>> part_of(
+        dstd::Span<const Series> cols, std::int64_t first, std::int64_t n) {
         DataFrame whole;
         whole.columns.reserve(cols.size());
         for (const Series& c : cols) whole.columns.push_back(c.share());
-        return slice(whole, first, n).columns;
+        DFTRACER_UTILS_TRY(DataFrame part, try_slice({}, whole, first, n));
+        return std::move(part.columns);
     }
 
     // Sorts the rows in memory into a run on disk. `rest` is a morsel of
@@ -1140,7 +1179,7 @@ class SortMergeCursor : public EndingCursor {
         const RowBytes rows = run_.rows;
         auto joined = join_run();
         if (!joined) return joined.error();
-        dstd::Vector<std::int64_t> was;
+        RowVector was;
         auto sorted =
             sort_rows(std::move(*joined), has_inexact_ints_ ? &was : nullptr);
         if (!sorted) return sorted.error();
@@ -1150,14 +1189,23 @@ class SortMergeCursor : public EndingCursor {
         bool has_plain_text = false;
         for (std::size_t i = 0; i < order_.at.size(); ++i) {
             const Series& key = columns[static_cast<std::size_t>(order_.at[i])];
-            joined_keys_[i].add(key);
+            DFTRACER_UTILS_TRY_VOID(joined_keys_[i].add(key));
             has_plain_text |= is_varwidth_text(key.type()) && !key.is_json();
         }
-        const bool has_row_numbers =
-            !was.empty() && !keeps_order_as_floats(columns, was);
-        if (has_row_numbers)
-            columns.push_back(Series::flat(TypeId::Int64, was.data(), total));
-        was = dstd::Vector<std::int64_t>();
+        bool has_row_numbers = false;
+        if (!was.empty()) {
+            DFTRACER_UTILS_TRY(const bool keeps_order,
+                               keeps_order_as_floats(columns, was));
+            has_row_numbers = !keeps_order;
+        }
+        if (has_row_numbers) {
+            DFTRACER_UTILS_TRY(
+                BufferView cells,
+                try_copy_buffer(was.data(), was.size() * sizeof(std::int64_t)));
+            columns.push_back(
+                flat_over(TypeId::Int64, std::move(cells), total));
+        }
+        was.release();
         // The sorted rows take the promise of the work that made them. Text can
         // still be in the morsel that waits.
         spill::BufferExtents seen;

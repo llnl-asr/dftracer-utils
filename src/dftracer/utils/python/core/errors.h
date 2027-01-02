@@ -51,6 +51,10 @@ void set_typed_py_error(const std::exception &e);
 // py_error_type_for chooses for it.
 void set_py_error(const dftracer::utils::dstd::Error &error);
 
+/// Sets the Python error from @p error: a MemoryError for a refused
+/// allocation, else a @p type.
+void set_py_error_as(PyObject *type, const dftracer::utils::dstd::Error &error);
+
 /// An error for the Python exception that is pending on this thread: the
 /// exception is taken and cleared, and its message is the error's. The
 /// exception is kept, so that set_py_error and set_typed_py_error raise it as

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/refuse_steps.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/query/overlap.h>
 #include <dftracer/utils/dataframe/series.h>
@@ -71,9 +72,15 @@ bool usable(const Table& t, std::size_t i) {
            t.duration[i] >= 0;
 }
 
-dftracer::utils::dataframe::query::OverlapMatches nested_loop(
-    const Table& rows, const Table& side) {
-    dftracer::utils::dataframe::query::OverlapMatches out;
+using Rows = dstd::Vector<std::int64_t>;
+
+struct Lists {
+    Rows offsets;
+    Rows rows;
+};
+
+Lists nested_loop(const Table& rows, const Table& side) {
+    Lists out;
     out.offsets.push_back(0);
     for (std::size_t i = 0; i < rows.key.size(); ++i) {
         if (usable(rows, i))
@@ -107,10 +114,9 @@ TEST_CASE("overlap equals a nested loop") {
         const dftracer::utils::dataframe::query::OverlapMatches got =
             dftu_utils_test::ok(
                 overlap_matches(columns_of(rows), columns_of(side)));
-        const dftracer::utils::dataframe::query::OverlapMatches want =
-            nested_loop(rows, side);
-        CHECK(got.offsets == want.offsets);
-        CHECK(got.rows == want.rows);
+        const Lists want = nested_loop(rows, side);
+        CHECK(dftu_utils_test::listed(got.offsets) == want.offsets);
+        CHECK(dftu_utils_test::listed(got.rows) == want.rows);
     }
 }
 
@@ -131,8 +137,8 @@ TEST_CASE("overlap is half open and zero-length intervals sit inside") {
     // is inside [0,10) only; [4,8) takes [0,10) and the zero-length row at 5.
     const dstd::Vector<std::int64_t> rows_want = {1, 0, 1, 0, 0, 2};
     const dstd::Vector<std::int64_t> offsets_want = {0, 1, 3, 4, 6};
-    CHECK(m.offsets == offsets_want);
-    CHECK(m.rows == rows_want);
+    CHECK(dftu_utils_test::listed(m.offsets) == offsets_want);
+    CHECK(dftu_utils_test::listed(m.rows) == rows_want);
 }
 
 #if DFTRACER_UTILS_TEST_PROBES
@@ -156,6 +162,36 @@ TEST_CASE("overlap does not scan pairs") {
     constexpr std::uint64_t PER_ROW = 4 * 16;
     CHECK(steps <= N * PER_ROW + 4 * m.rows.size());
 }
+
+TEST_CASE("overlap asks for no block that it cannot be refused") {
+    const auto lists = [](int n) -> dstd::Result<dataframe::DataFrame> {
+        Rng rng{13};
+        // Each row has a key of its own.
+        const Table rows = random_table(rng, n, n, 100, 50);
+        const Table side = random_table(rng, n, n, 100, 50);
+        DFTRACER_UTILS_TRY(const OverlapMatches m,
+                           overlap_matches(columns_of(rows), columns_of(side)));
+        dataframe::DataFrame out;
+        for (const dataframe::RowVector* v : {&m.offsets, &m.rows})
+            out.columns.push_back(dataframe::Series::flat_i64(
+                v->data(), static_cast<std::int64_t>(v->size())));
+        return out;
+    };
+    const auto plain_bytes = [&](int n) {
+        Rng rng{13};
+        const Table rows = random_table(rng, n, n, 100, 50);
+        const OverlapColumns mine = columns_of(rows);
+        const OverlapColumns theirs = columns_of(rows);
+        memory::detail::PlainBlocks blocks;
+        const auto m = overlap_matches(mine, theirs);
+        blocks.stop();
+        CHECK(m.has_value());
+        return blocks.total();
+    };
+    plain_bytes(100);
+    CHECK(plain_bytes(40'000) < plain_bytes(2000) + 10'000);
+    CHECK(dataframe::op_inputs::refuse_steps([&] { return lists(300); }) > 10);
+}
 #endif
 
 TEST_CASE("overlap compares doubles and scaled durations") {
@@ -173,7 +209,7 @@ TEST_CASE("overlap compares doubles and scaled durations") {
     rows.duration = dataframe::Series::flat_i64(&len, 1);
     rows.scale = 0.001;  // 3000 ns is 3 in the unit of the start
     const auto m = dftu_utils_test::ok(overlap_matches(rows, side));
-    CHECK(m.rows == dstd::Vector<std::int64_t>{0, 1});
+    CHECK(dftu_utils_test::listed(m.rows) == dstd::Vector<std::int64_t>{0, 1});
 }
 
 TEST_CASE("overlap refuses a start that is not a number") {

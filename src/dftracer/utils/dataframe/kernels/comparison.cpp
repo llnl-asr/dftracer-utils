@@ -6,6 +6,7 @@
 #include <dftracer/utils/dataframe/internal/exact_cells.h>
 #include <dftracer/utils/dataframe/internal/numeric_dispatch.h>
 #include <dftracer/utils/dataframe/internal/one_tick.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/scalar.h>
 #include <dftracer/utils/dataframe/internal/string_reader.h>
 #include <dftracer/utils/dataframe/kernels/comparison.h>
@@ -281,6 +282,7 @@ void exact_rhs(TypeId phys, std::int32_t& op, dftu_scalar& rhs) {
 
 dftu_series* dftu_series_compare(const dftu_series* v, dftu_cmp_op op,
                                  dftu_scalar rhs) {
+    const dftracer::utils::dataframe::EntryName entry_name("compare");
     if (!v) return nullptr;
     DFTU_PER_CHUNK(v, dftu_series_compare, op, rhs);
     // numpy rounds a number to the column's float16 before it compares.
@@ -325,11 +327,8 @@ dftu_series* dftu_series_compare(const dftu_series* v, dftu_cmp_op op,
     }
     DFTU_FLAT_OPERAND(v, flat_v, dftu_series_compare(flat_v, op, rhs));
 
-    using dftracer::utils::dataframe::buffer_bytes;
-    using dftracer::utils::dataframe::BufferView;
     using dftracer::utils::dataframe::compare_impl;
     using dftracer::utils::dataframe::Encoding;
-    using dftracer::utils::dataframe::new_buffer;
     using dftracer::utils::dataframe::TypeId;
     using dftracer::utils::dataframe::writable;
 
@@ -352,6 +351,7 @@ dftu_series* dftu_series_compare(const dftu_series* v, dftu_cmp_op op,
     op = static_cast<dftu_cmp_op>(exact_op);
 
     auto* out = dftracer::utils::dataframe::new_bool_series(v->length);
+    if (!out) return nullptr;
     out->null_count = v->null_count;
     out->validity = v->validity;  // shared: nulls propagate
     std::uint8_t* bits = writable(out->data);
@@ -443,6 +443,7 @@ void compare_series_impl(const void* pa, const void* pb, std::int64_t b,
 
 dftu_series* dftu_series_compare_series(const dftu_series* a,
                                         const dftu_series* b, dftu_cmp_op op) {
+    const dftracer::utils::dataframe::EntryName entry_name("compare_series");
     if (!a || !b || a->length != b->length) return nullptr;
     if (dftracer::utils::dataframe::two_kinds_of_time(a->type, b->type))
         return nullptr;
@@ -454,11 +455,8 @@ dftu_series* dftu_series_compare_series(const dftu_series* a,
     DFTU_FLAT_OPERAND(b, flat_b, dftu_series_compare_series(a, flat_b, op));
     DFTU_HALF_OPERAND(a, wide_a, dftu_series_compare_series(wide_a, b, op));
     DFTU_HALF_OPERAND(b, wide_b, dftu_series_compare_series(a, wide_b, op));
-    using dftracer::utils::dataframe::buffer_bytes;
-    using dftracer::utils::dataframe::BufferView;
     using dftracer::utils::dataframe::Encoding;
     using dftracer::utils::dataframe::narrow_varwidth_type;
-    using dftracer::utils::dataframe::new_buffer;
     using dftracer::utils::dataframe::read_bytes;
     using dftracer::utils::dataframe::TypeId;
     using dftracer::utils::dataframe::writable;
@@ -490,9 +488,11 @@ dftu_series* dftu_series_compare_series(const dftu_series* a,
         (!is_numeric_dispatchable(ta) || !is_numeric_dispatchable(tb)))
         return nullptr;
 
-    auto* out = dftracer::utils::dataframe::new_bool_series(n);
+    Series made{dftracer::utils::dataframe::new_bool_series(n)};
+    if (!made.valid()) return nullptr;
+    dftu_series* const out = made.handle();
+    if (!dftracer::utils::dataframe::and_validity(a, b, out)) return nullptr;
     std::uint8_t* bits = writable(out->data);
-    dftracer::utils::dataframe::and_validity(a, b, out);
 
     constexpr std::int64_t GRAIN = std::int64_t{1} << 16;
     dftracer::utils::dataframe::parallel_for(
@@ -530,5 +530,5 @@ dftu_series* dftu_series_compare_series(const dftu_series* a,
                 });
             }
         });
-    return out;
+    return made.release();
 }

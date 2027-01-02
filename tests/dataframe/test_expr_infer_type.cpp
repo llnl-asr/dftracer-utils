@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/builders_types.h>
 #include <dataframe/expr_ok.h>
+#include <dataframe/frame_values.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/series.h>
@@ -16,6 +17,7 @@
 using namespace dftracer::utils;
 
 using namespace dftracer::utils::dataframe;
+using test_types::untyped_nulls;
 
 namespace {
 

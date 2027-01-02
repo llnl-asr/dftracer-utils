@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/c_api_error.h>
+#include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/function_registry.h>
 #include <dftracer/utils/dataframe/internal/validate.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/op.h>
 #include <dftracer/utils/dataframe/udaf_registry.h>
 #include <dftracer/utils/dataframe/udf.h>
@@ -40,12 +42,18 @@ dstd::Result<Series> mask_nulls(const UdfRecord& udf, Series out,
     Series valid;
     for (const Series* arg : args) {
         if (arg->null_count() == 0) continue;
-        Series mask = arg->valid_mask();
-        valid = valid.valid() ? valid.logical_and(mask) : std::move(mask);
+        DFTRACER_UTILS_TRY(Series mask,
+                           try_series([&] { return arg->valid_mask(); }));
+        if (valid.valid()) {
+            DFTRACER_UTILS_TRY(
+                mask, try_series([&] { return valid.logical_and(mask); }));
+        }
+        valid = std::move(mask);
     }
     if (!valid.valid()) return out;
-    Series nulls = Series::nulls(out.type(), rows);
-    Series masked = out.where(valid, nulls);
+    DFTRACER_UTILS_TRY(const Series nulls, try_nulls(out.type(), rows));
+    DFTRACER_UTILS_TRY(Series masked,
+                       try_series([&] { return out.where(valid, nulls); }));
     if (!masked.valid())
         return dstd::Unexpected(dstd::Error::from_format<
                                 "udf '{}' result of type {} cannot be nulled">(
@@ -228,7 +236,8 @@ dstd::Result<Series> UdfBinding::run(dstd::Span<const Series* const> args,
     flat.reserve(args.size());
     handles.reserve(args.size());
     for (const Series* arg : args) {
-        flat.push_back(arg->materialize());
+        DFTRACER_UTILS_TRY(Series cells, try_materialize(*arg->handle()));
+        flat.push_back(std::move(cells));
         handles.push_back(flat.back().handle());
     }
     CallContext ctx;

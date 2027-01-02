@@ -609,7 +609,7 @@ TEST_CASE("arrow stream: a query that was stopped holds nothing") {
         REQUIRE((code != 0 || batch.release != nullptr));
         if (code == 0) batch.release(&batch);
     }
-    CHECK(code == EIO);
+    CHECK(code == ENOMEM);
     CHECK(dstd::StringView{out.stream.get_last_error(&out.stream)}.find(
               "stopped to free") != dstd::StringView::npos);
     query_waits::finish(task);

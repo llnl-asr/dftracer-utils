@@ -377,8 +377,11 @@ Status Applier::window_arg(WindowPasses& p, const duql::PipelineWinCall& c,
             [at = *index(s.by), lost = lost ? index(*lost) : dstd::nullopt,
              out](
                 dataframe::DataFrame f) -> dstd::Result<dataframe::DataFrame> {
-                f.columns.push_back(dataframe::query::order_column(
-                    f.columns[at], lost ? &f.columns[*lost] : nullptr));
+                DFTRACER_UTILS_TRY(
+                    dataframe::Series order,
+                    dataframe::query::order_column(
+                        f.columns[at], lost ? &f.columns[*lost] : nullptr));
+                f.columns.push_back(std::move(order));
                 f.names.emplace_back(out);
                 return f;
             },

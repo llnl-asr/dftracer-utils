@@ -32,7 +32,9 @@ namespace {
 
 bool put(lazy_internal::HashArena& a, std::uint64_t hash,
          dstd::StringView key) {
-    return a.insert(hash, key);
+    const std::int32_t id = a.insert(hash, key);
+    REQUIRE(id != lazy_internal::HashArena::REFUSED);
+    return id == lazy_internal::HashArena::NEW;
 }
 
 bool has(const lazy_internal::HashArena& a, std::uint64_t hash,

@@ -3,17 +3,19 @@
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/governor.h>
 #include <dftracer/utils/dataframe/kernels/order.h>
+#include <dftracer/utils/dataframe/kernels/rows.h>
 #include <dftracer/utils/dataframe/kernels/running.h>
+#include <dftracer/utils/dataframe/lazy/hash_arena.h>
 #include <dftracer/utils/dataframe/lazy/numeric.h>
 #include <dftracer/utils/dataframe/lazy/window_large.h>
 #include <dftracer/utils/dataframe/ops/ops_common.h>
 #include <dftracer/utils/dstd/bits.h>
-#include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/fmt.h>
-#include <dftracer/utils/dstd/hash_map.h>
+#include <dftracer/utils/dstd/hash/xxh3.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -28,17 +30,38 @@ using namespace lazy_internal;
 
 namespace {
 
+// The row of `col` at `at`, or a null for -1.
+dstd::Result<Series> one_row(const Series& col, std::int64_t at) {
+    return try_take_flat(*col.handle(), {&at, 1});
+}
+
+// The rows `at` of `carried`, whose one row is row 0, and of `rows` after it.
+// A null for -1.
+dstd::Result<Series> take_after(const Series& carried, const Series& rows,
+                                dstd::Span<const std::int64_t> at) {
+    const Series* const pair[] = {&carried, &rows};
+    DFTRACER_UTILS_TRY(const Series all, concat_columns(pair));
+    return try_take_flat(*all.handle(), at);
+}
+
+// `parts` joined and FLAT.
+dstd::Result<Series> join_flat(dstd::Span<const Series* const> parts) {
+    if (parts.size() == 1) return try_materialize(*parts.front()->handle());
+    DFTRACER_UTILS_TRY(const Series joined, concat_columns(parts));
+    return try_materialize(*joined.handle());
+}
+
 // The order column as doubles, and whether each value is missing (null or NaN,
 // which sort last).
-void order_values(const Series& col, dstd::Vector<double>& ov,
-                  dstd::Vector<char>& miss) {
+dstd::Result<void> order_values(const Series& col, dstd::RawBuffer<double>& ov,
+                                dstd::RawBuffer<char>& miss) {
     NumClass cls = NumClass::Signed;
     if (!num_class(col.type(), cls))
         dstd::fatal("window: a non-numeric order column");
-    const NumCells cells = read_cells(col);
+    DFTRACER_UTILS_TRY(const NumCells cells, read_cells(col));
     const std::size_t n = cells.bits.size();
-    ov.resize(n);
-    miss.assign(n, 0);
+    DFTRACER_UTILS_TRY_VOID(ov.try_resize(n));
+    DFTRACER_UTILS_TRY_VOID(miss.try_resize(n));
     for (std::size_t i = 0; i < n; ++i) {
         double v = 0.0;
         switch (cls) {
@@ -56,6 +79,7 @@ void order_values(const Series& col, dstd::Vector<double>& ov,
         ov[i] = v;
         miss[i] = (!cells.ok[i] || v != v) ? 1 : 0;
     }
+    return {};
 }
 
 double cell_double(NumClass cls, std::uint64_t bits) {
@@ -66,6 +90,123 @@ double cell_double(NumClass cls, std::uint64_t bits) {
                       : static_cast<double>(bits));
 }
 
+// What one value column of a partition gives.
+struct ColumnFigures {
+    std::int64_t nonnull = 0;
+    steps::Extreme min{}, max{};
+    steps::FrameSumInt sum{};
+    steps::SumF64 fsum{};    // in the window's order only
+    steps::Spread spread{};  // the same, for whole_var
+    // The same figures over the rows whose order value is present, for a
+    // range frame to the partition end (by_order).
+    std::int64_t nm_nonnull = 0;
+    steps::FrameSumInt nm_sum{};
+};
+
+// The figures of partitions, by their number from 0 on.
+class Figures {
+   public:
+    struct Rows {
+        std::int64_t all = 0;
+        std::int64_t ordered = 0;  // rows with an order value (by_order)
+    };
+
+    Figures() = default;
+    // For partitions of `cols` value columns.
+    explicit Figures(std::size_t cols) : nc_(cols) {}
+
+    std::size_t size() const { return rows_.size(); }
+    Rows& rows(std::size_t p) { return rows_[p]; }
+    const Rows& rows(std::size_t p) const { return rows_[p]; }
+    ColumnFigures& col(std::size_t p, std::size_t j) {
+        return cols_[p * nc_ + j];
+    }
+    const ColumnFigures& col(std::size_t p, std::size_t j) const {
+        return cols_[p * nc_ + j];
+    }
+    // The bytes of one partition.
+    std::size_t part_bytes() const {
+        return sizeof(Rows) + nc_ * sizeof(ColumnFigures);
+    }
+
+    // Adds a partition with no rows.
+    dstd::Result<void> add() {
+        const std::size_t p = size();
+        DFTRACER_UTILS_TRY_VOID(cols_.try_resize((p + 1) * nc_));
+        std::fill_n(cols_.data() + p * nc_, nc_, ColumnFigures{});
+        return rows_.try_push_back(Rows{});
+    }
+    // Adds the partitions of the rows [first, first + n) that pack() gave.
+    dstd::Result<void> add(dstd::Span<const Series> packed, std::int64_t first,
+                           std::int64_t n) {
+        const std::size_t p = size();
+        const std::size_t to = p + static_cast<std::size_t>(n);
+        DFTRACER_UTILS_TRY_VOID(cols_.try_resize(to * nc_));
+
+        DFTRACER_UTILS_TRY_VOID(rows_.try_resize(to));
+        unpack(packed[0], first, n, 1, rows_.data() + p);
+        unpack(packed[1], first, n, nc_, cols_.data() + p * nc_);
+
+        return {};
+    }
+    // Drops all partitions but the last one, which gets the number 0.
+    void keep_last() {
+        const std::size_t p = size() - 1;
+        if (p == 0) return;
+        std::copy_n(cols_.data() + p * nc_, nc_, cols_.data());
+
+        rows_[0] = rows_[p];
+        rows_.resize(1);
+    }
+    void clear() { rows_.clear(); }
+
+    // The first `n` partitions as columns of plain bytes, a row for each.
+    static constexpr std::size_t PACKED_COLUMNS = 2;
+    dstd::Result<dstd::Vector<Series>> pack(std::int64_t n) const {
+        dstd::Vector<Series> out;
+        DFTRACER_UTILS_TRY(Series rows, packed(rows_.data(), 1, n));
+        out.push_back(std::move(rows));
+        DFTRACER_UTILS_TRY(Series cols, packed(cols_.data(), nc_, n));
+        out.push_back(std::move(cols));
+
+        return out;
+    }
+
+   private:
+    template <class T>
+    static dstd::Result<Series> packed(const T* data, std::size_t each,
+                                       std::int64_t n) {
+        static_assert(std::is_trivially_copyable_v<T>);
+        const auto un = static_cast<std::size_t>(n);
+        const std::size_t width = each * sizeof(T);
+        DFTRACER_UTILS_TRY(BufferView bytes, try_copy_buffer(data, un * width));
+        DFTRACER_UTILS_TRY(BufferView offsets,
+                           try_make_buffer((un + 1) * sizeof(std::int64_t)));
+        auto* const at = reinterpret_cast<std::int64_t*>(writable(offsets));
+        for (std::size_t i = 0; i <= un; ++i)
+            at[i] = static_cast<std::int64_t>(i * width);
+        Series made = flat_over(TypeId::LargeBinary, std::move(bytes), n);
+        made.handle()->offsets = std::move(offsets);
+        return made;
+    }
+    template <class T>
+    static void unpack(const Series& col, std::int64_t first, std::int64_t n,
+                       std::size_t each, T* to) {
+        for (std::int64_t i = first; each > 0 && i < first + n;
+             ++i, to += each) {
+            const dstd::StringView bytes = read_bytes(col, i);
+            if (bytes.size() != each * sizeof(T))
+                dstd::fatal("window: a figure of the wrong size");
+            std::memcpy(static_cast<void*>(to), bytes.data(), bytes.size());
+        }
+    }
+
+    std::size_t nc_ = 0;
+    // The size of rows_ is the count. cols_ can be longer.
+    dstd::RawBuffer<Rows> rows_;
+    dstd::RawBuffer<ColumnFigures> cols_;
+};
+
 // Figures per partition for the functions that need the size, the totals or
 // the last row of a whole partition before they can answer for its first row.
 // They come from the table `add` fills while the window's sort reads its
@@ -73,24 +214,6 @@ double cell_double(NumClass cls, std::uint64_t bits) {
 // float sum or a variance) and for a window with more partitions than the table
 // holds, from one pass over the sorted stream (sort_pass).
 struct PartitionStats {
-    struct Col {
-        std::int64_t nonnull = 0;
-        steps::Extreme min{}, max{};
-        steps::FrameSumInt sum{};
-        steps::SumF64 fsum{};    // in the window's order only
-        steps::Spread spread{};  // the same, for whole_var
-        // The same figures over the rows whose order value is present, for a
-        // range frame to the partition end (by_order).
-        std::int64_t nm_nonnull = 0;
-        steps::FrameSumInt nm_sum{};
-    };
-    struct Part {
-        std::int64_t rows = 0;
-        std::int64_t nm_rows = 0;  // rows with a present order value (by_order)
-        dstd::Vector<Col> cols;
-        dstd::Vector<Series> last;
-    };
-
     dstd::Vector<std::size_t> part_cols;
     dstd::Vector<std::size_t> value_cols;
     dstd::Vector<std::size_t> last_cols;
@@ -101,11 +224,12 @@ struct PartitionStats {
     bool whole_var = false;  // a variance over a whole partition
     bool by_order = false;   // a range frame to the end: split by order value
     std::size_t order_col = 0;
-    dstd::HashMap<dstd::String, Part> parts;
+    // The table: the key of a partition gives its number.
+    dstd::Optional<HashArena> keys;
+    Figures figures;
 
-    const Part* find(dstd::StringView key) const {
-        const auto it = parts.find(key);
-        return it == parts.end() ? nullptr : &it->second;
+    std::int32_t find(dstd::StringView key) const {
+        return keys ? keys->find(dstd::hash::xxh3_64(key), key) : -1;
     }
 
     int slot_of(std::size_t column) const {
@@ -120,53 +244,17 @@ struct PartitionStats {
         return -1;
     }
 
-    Part fresh() const {
-        Part p;
-        p.cols.resize(value_cols.size());
-        return p;
-    }
-
-    // A figure as it is stored in the spool: the rows, the rows with an order
-    // value and the columns' figures, as plain bytes.
-    std::size_t figure_bytes() const {
-        return 2 * sizeof(std::int64_t) + value_cols.size() * sizeof(Col);
-    }
-
-    dstd::String encode(const Part& p) const {
-        dstd::String blob(figure_bytes(), '\0');
-        char* at = blob.data();
-        std::memcpy(at, &p.rows, sizeof p.rows);
-        at += sizeof p.rows;
-        std::memcpy(at, &p.nm_rows, sizeof p.nm_rows);
-        at += sizeof p.nm_rows;
-        if (!value_cols.empty())
-            std::memcpy(at, p.cols.data(), value_cols.size() * sizeof(Col));
-        return blob;
-    }
-
-    Part decode(dstd::StringView blob) const {
-        if (blob.size() != figure_bytes())
-            dstd::fatal("window: a figure of the wrong size");
-        Part p = fresh();
-        const char* at = blob.data();
-        std::memcpy(&p.rows, at, sizeof p.rows);
-        at += sizeof p.rows;
-        std::memcpy(&p.nm_rows, at, sizeof p.nm_rows);
-        at += sizeof p.nm_rows;
-        if (!value_cols.empty())
-            std::memcpy(p.cols.data(), at, value_cols.size() * sizeof(Col));
-        return p;
-    }
+    Figures no_figures() const { return Figures(value_cols.size()); }
 
     // The value columns of one morsel read once.
     struct Cells {
         dstd::Vector<NumCells> cells;
         dstd::Vector<NumClass> cls;
         dstd::Vector<char> numeric;
-        dstd::Vector<char> omiss;  // the order value is missing (by_order)
+        dstd::RawBuffer<char> omiss;  // no order value (by_order)
     };
 
-    Cells cells_of(const Morsel& m) const {
+    dstd::Result<Cells> cells_of(const Morsel& m) const {
         const std::size_t nv = value_cols.size();
         Cells c;
         c.cells.resize(nv);
@@ -175,30 +263,33 @@ struct PartitionStats {
         for (std::size_t j = 0; j < nv; ++j) {
             const Series& col = m.columns[value_cols[j]];
             c.numeric[j] = num_class(col.type(), c.cls[j]) ? 1 : 0;
-            if (c.numeric[j]) c.cells[j] = read_cells(col);
+            if (!c.numeric[j]) continue;
+            DFTRACER_UTILS_TRY(c.cells[j], read_cells(col));
         }
         NumClass oc = NumClass::Signed;
         if (by_order && num_class(m.columns[order_col].type(), oc)) {
-            dstd::Vector<double> ov;
-            order_values(m.columns[order_col], ov, c.omiss);
+            dstd::RawBuffer<double> ov;
+            DFTRACER_UTILS_TRY_VOID(
+                order_values(m.columns[order_col], ov, c.omiss));
         }
         return c;
     }
 
-    // Adds row `r` of `m` to `p`. `in_order` says the rows arrive in the
-    // order the window reads them, which the rounding of a double depends on.
-    void tally(Part& p, const Cells& c, const Morsel& m, std::int64_t r,
-               bool in_order) const {
+    // Adds row `r` of `m` to the partition `p` of `to`. `in_order` says the
+    // rows arrive in the order the window reads them, which the rounding of a
+    // double depends on.
+    void tally(Figures& to, std::size_t p, const Cells& c, const Morsel& m,
+               std::int64_t r, bool in_order) const {
         const std::size_t nv = value_cols.size();
         const auto z = static_cast<std::size_t>(r);
         const bool by_nm = by_order && !(z < c.omiss.size() && c.omiss[z]);
-        ++p.rows;
-        if (by_nm) ++p.nm_rows;
+        ++to.rows(p).all;
+        if (by_nm) ++to.rows(p).ordered;
         for (std::size_t j = 0; j < nv; ++j) {
             const bool ok = c.numeric[j] ? c.cells[j].ok[z] != 0
                                          : !m.columns[value_cols[j]].is_null(r);
             if (!ok) continue;
-            Col& col = p.cols[j];
+            ColumnFigures& col = to.col(p, j);
             ++col.nonnull;
             if (by_nm) ++col.nm_nonnull;
             if (!c.numeric[j]) continue;
@@ -229,100 +320,57 @@ struct PartitionStats {
 
     dstd::Result<void> add(const Morsel& m) {
         if (overflow || m.rows == 0) return {};
-        const dstd::Vector<Series> pk = key_columns(m.columns, part_cols);
-        const std::size_t nv = value_cols.size();
-        const Cells cells = cells_of(m);
+        if (!keys) {
+            keys.emplace();
+            figures = no_figures();
+        }
+        DFTRACER_UTILS_TRY(const auto pk, key_columns(m.columns, part_cols));
+        DFTRACER_UTILS_TRY(const Cells cells, cells_of(m));
         KeyRefusal refusal;
         for (std::int64_t r = 0; r < m.rows; ++r) {
-            dstd::String key = row_key(pk, r, refusal);
-            auto it = parts.find(key);
-            if (it == parts.end()) {
-                bytes += key.size() + sizeof(Part) + nv * sizeof(Col) + 64;
-                if (bytes > cap_bytes) {
-                    overflow = true;
-                    parts.clear();
-                    if (refusal.refused()) return refusal.error();
-                    return {};
-                }
-                it = parts.emplace(std::move(key), fresh()).first;
+            const dstd::String key = row_key(pk, r, refusal);
+            std::int32_t p = keys->insert(dstd::hash::xxh3_64(key), key);
+            // A table with no room is one that is too large: sort_pass gives
+            // the figures then.
+            if (p == HashArena::REFUSED ||
+                (p == HashArena::NEW && !add_part(key.size()))) {
+                overflow = true;
+                figures = Figures{};
+                keys.reset();
+                break;
             }
-            tally(it->second, cells, m, r, false);
+            if (p == HashArena::NEW)
+                p = static_cast<std::int32_t>(keys->size()) - 1;
+            tally(figures, static_cast<std::size_t>(p), cells, m, r, false);
         }
         if (refusal.refused()) return refusal.error();
         return {};
     }
+
+   private:
+    bool add_part(std::size_t key_size) {
+        bytes += key_size + figures.part_bytes() + 64;
+        return bytes <= cap_bytes && figures.add().has_value();
+    }
 };
 
 // Passes morsels through and tallies them into PartitionStats.
-// Writes the figures of partitions, in their order, to a spool FIGURE_ROWS at a
-// time; decode_figures reads them back.
-class FigureWriter {
-   public:
-    static constexpr std::size_t FIGURE_ROWS = 4096;
+class StatsCursor : public MapCursor<StatsCursor> {
+    friend class MapCursor<StatsCursor>;
 
-    FigureWriter(const PartitionStats& st, std::uint64_t memory)
-        : st_(st),
-          spool_(dstd::make_unique<spill::Spool>(memory)),
-          lasts_(st.last_cols.size()) {}
-
-    dstd::Result<void> add(const PartitionStats::Part& p,
-                           dstd::Span<const Series> last) {
-        blobs_.push_back(st_.encode(p));
-        for (std::size_t j = 0; j < lasts_.size(); ++j)
-            lasts_[j].push_back(last[j].share());
-        if (blobs_.size() >= FIGURE_ROWS) return flush();
-        return {};
-    }
-
-    dstd::Result<dstd::UniquePtr<spill::Spool>> finish() {
-        auto flushed = flush();
-        if (!flushed) return flushed.error();
-        return std::move(spool_);
-    }
-
-   private:
-    dstd::Result<void> flush() {
-        if (blobs_.empty()) return {};
-        dstd::Vector<Series> cols;
-        cols.push_back(Series::strings(blobs_));
-        for (dstd::Vector<Series>& l : lasts_) {
-            auto joined = concat_columns(column_ptrs(l));
-            if (!joined) return joined.error();
-            cols.push_back(joined->materialize());
-            l.clear();
-        }
-        auto added = spool_->add(std::move(cols),
-                                 static_cast<std::int64_t>(blobs_.size()));
-        blobs_.clear();
-        return added;
-    }
-
-    const PartitionStats& st_;
-    dstd::UniquePtr<spill::Spool> spool_;
-    dstd::Vector<dstd::String> blobs_;
-    dstd::Vector<dstd::Vector<Series>> lasts_;
-};
-
-class StatsCursor : public Cursor {
    public:
     StatsCursor(dstd::UniquePtr<Cursor> in,
                 dstd::SharedPtr<PartitionStats> stats)
-        : in_(std::move(in)), stats_(std::move(stats)) {}
-
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        auto task = in_->next(max_rows);
-        auto m = co_await std::move(task).or_fail();
-        if (m) {
-            auto added = stats_->add(*m);
-            if (!added) co_return added.error();
-        }
-        co_return MorselResult(std::move(m));
-    }
+        : MapCursor<StatsCursor>(std::move(in)), stats_(std::move(stats)) {}
 
     coro::CoroTask<bool> narrow(const Expr&) override { co_return false; }
 
    private:
-    dstd::UniquePtr<Cursor> in_;
+    MorselResult apply(Morsel&& m) {
+        DFTRACER_UTILS_TRY_VOID(stats_->add(m));
+        return std::move(m);
+    }
+
     dstd::SharedPtr<PartitionStats> stats_;
 };
 
@@ -332,12 +380,13 @@ dstd::Unexpected<dstd::Error> missing_figures() {
 }
 
 // Each suffix block comes from one body piece and can split further.
-class AppendCursor : public Cursor {
+class AppendCursor : public EndingCursor {
    public:
     AppendCursor(dstd::UniquePtr<Cursor> rows, dstd::UniquePtr<Cursor> extra)
         : rows_(std::move(rows)), extra_(std::move(extra)) {}
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
         if (!body_) {
             auto task = rows_->next(max_rows);
             body_ = co_await std::move(task).or_fail();
@@ -565,6 +614,49 @@ bool window_needs_stats(dstd::Vector<WindowSpecInfo>& specs, PartitionStats& st,
     return need;
 }
 
+// The figures that were read and that no chunk has used, in the order of their
+// partitions.
+class FigureQueue {
+   public:
+    std::int64_t size() const { return size_; }
+    void push(Morsel m) {
+        size_ += m.rows;
+        held_.push_back(std::move(m));
+    }
+    // Moves the first `n` partitions to the end of `to`. Each list of `last`
+    // gets the parts of a column with the last rows of them.
+    dstd::Result<void> pop(std::int64_t n, Figures& to,
+                           dstd::Vector<dstd::Vector<Series>>& last) {
+        std::size_t used = 0;
+        for (size_ -= n; n > 0;) {
+            const Morsel& m = held_[used];
+            const std::int64_t some = std::min(n, m.rows - at_);
+            DFTRACER_UTILS_TRY_VOID(to.add(m.columns, at_, some));
+            for (std::size_t j = 0; j < last.size(); ++j) {
+                DFTRACER_UTILS_TRY(
+                    Series part,
+                    try_slice(*m.columns[Figures::PACKED_COLUMNS + j].handle(),
+                              at_, some));
+                last[j].push_back(std::move(part));
+            }
+            n -= some;
+            at_ += some;
+            if (at_ == m.rows) {
+                at_ = 0;
+                ++used;
+            }
+        }
+        held_.erase(held_.begin(),
+                    held_.begin() + static_cast<std::ptrdiff_t>(used));
+        return {};
+    }
+
+   private:
+    dstd::Vector<Morsel> held_;
+    std::int64_t at_ = 0;  // the first row of held_ that is left
+    std::int64_t size_ = 0;
+};
+
 // Runs the window over a stream sorted by (partition, order), a chunk of about
 // `chunk_bytes` at a time. When every function can continue across a cut, a
 // chunk may end inside a partition and the next one is given what the
@@ -653,6 +745,12 @@ class WindowStreamCursor : public EndingCursor {
 
    protected:
     coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
+        auto task = next_chunk(max_rows);
+        MorselResult out = co_await std::move(task);
+        co_return named(name_, std::move(out));
+    }
+
+    coro::CoroTask<MorselResult> next_chunk(std::int64_t max_rows) {
         if (std::exchange(output_reserved_, false))
             gov_.gave_out(held_bytes_, partition_bytes());
         while (true) {
@@ -702,27 +800,25 @@ class WindowStreamCursor : public EndingCursor {
             dstd::Vector<Series> cols;
             cols.reserve(wide);
             for (std::size_t c = 0; c < wide; ++c) {
-                dstd::Vector<Series> parts;
-                for (const Morsel& m : held_)
-                    parts.push_back(m.columns[c].share());
-                if (parts.size() == 1) {
-                    cols.push_back(parts[0].materialize());
-                } else {
-                    auto joined = concat_columns(column_ptrs(parts));
-                    if (!joined) co_return joined.error();
-                    cols.push_back(joined->materialize());
-                }
+                dstd::Vector<const Series*> parts;
+                for (const Morsel& m : held_) parts.push_back(&m.columns[c]);
+                auto joined = join_flat(parts);
+                if (!joined) co_return joined.error();
+                cols.push_back(std::move(*joined));
             }
             held_.clear();
             const std::int64_t n = held_rows_;
-            const dstd::Vector<Series> pk = key_columns(cols, part_);
+            const auto pk = key_columns(cols, part_);
+            if (!pk) co_return pk.error();
             KeyRefusal refusal;
             const auto key = [&](std::int64_t i) {
-                return row_key(pk, i, refusal);
+                return row_key(*pk, i, refusal);
             };
 
-            const std::int64_t emit = emit_count(cols, n, key, refusal);
+            const auto ready = emit_count(cols, n, key, refusal);
+            if (!ready) co_return ready.error();
             if (refusal.refused()) co_return refusal.error();
+            const std::int64_t emit = *ready;
             const bool pressed = std::exchange(pressed_, false);
             // Rows of this partition that left before cannot be read again.
             if (emit <= 0 && can_spill_ &&
@@ -755,23 +851,22 @@ class WindowStreamCursor : public EndingCursor {
             const std::int64_t take_n = mode_ == Carry::Aligned ? emit : n;
             dstd::Vector<Series> fcols;
             fcols.reserve(ncols);
+            RowVector head;
             for (std::size_t c = 0; c < ncols + aside_.size(); ++c) {
                 const Series& from = cols[c < ncols ? c : aside_[c - ncols]];
                 Series body = from.share();
                 if (take_n < n) {
-                    dstd::Vector<std::int64_t> head(
-                        static_cast<std::size_t>(take_n));
-                    std::iota(head.begin(), head.end(), std::int64_t{0});
-                    body = from.take(head).materialize();
+                    auto first = try_run(*from.handle(), 0, take_n, head);
+                    if (!first) co_return first.error();
+                    body = std::move(*first);
                 }
                 if (ctx_n > 0) {
                     const Series* const pair[] = {&ctx_[c], &body};
-                    auto joined = concat_columns(pair);
+                    auto joined = join_flat(pair);
                     if (!joined) co_return joined.error();
-                    fcols.push_back(joined->materialize());
-                } else {
-                    fcols.push_back(std::move(body));
+                    body = std::move(*joined);
                 }
+                fcols.push_back(std::move(body));
             }
             if (seq_) {
                 auto fetching = fetch_figures(emit, key);
@@ -790,7 +885,9 @@ class WindowStreamCursor : public EndingCursor {
                 run_frame_op(op_.get(), kernel_args_ ? *kernel_args_ : *args_,
                              std::move(frame), name_, sch_);
             DataFrame out = co_await std::move(running).or_fail();
-            DataFrame res = out.slice(ctx_n, emit);
+            auto results = try_slice({}, out, ctx_n, emit);
+            if (!results) co_return results.error();
+            DataFrame res = std::move(*results);
             for (SpecState& s : specs_)
                 if (s.kind == Kind::Dense)
                     s.ctx_rank = ctx_n > 0
@@ -808,7 +905,11 @@ class WindowStreamCursor : public EndingCursor {
                 drop(res.names);
                 drop(res.columns);
             }
-            for (Series& c : res.columns) c = c.materialize();
+            for (Series& c : res.columns) {
+                auto flat = try_materialize(*c.handle());
+                if (!flat) co_return flat.error();
+                c = std::move(*flat);
+            }
 
             if (mode_ != Carry::Aligned) {
                 auto carried = carry(cols, fcols, res, key, refusal, n, emit);
@@ -819,13 +920,11 @@ class WindowStreamCursor : public EndingCursor {
             held_rows_ = n - emit;
             held_bytes_ = 0;
             if (n > emit) {
-                dstd::Vector<std::int64_t> tail(
-                    static_cast<std::size_t>(n - emit));
-                std::iota(tail.begin(), tail.end(), emit);
+                auto tail = take_run(cols, emit, n - emit);
+                if (!tail) co_return tail.error();
                 Morsel rest;
                 rest.rows = n - emit;
-                for (std::size_t c = 0; c < wide; ++c)
-                    rest.columns.push_back(cols[c].take(tail).materialize());
+                rest.columns = std::move(*tail);
                 held_bytes_ = spill::columns_bytes(rest.columns);
                 held_.push_back(std::move(rest));
             }
@@ -839,7 +938,7 @@ class WindowStreamCursor : public EndingCursor {
                 output_reserved_ = !pressed;
             }
             out_names_ = dstd::to_strings(res.names);
-            co_return MorselResult(morsel_of(std::move(res)));
+            co_return morsel_of(name_, res);
         }
     }
 
@@ -852,9 +951,9 @@ class WindowStreamCursor : public EndingCursor {
         suffix_spool_.reset();
         stats_.reset();
         specs_ = dstd::Vector<SpecState>();
-        figs_buf_ = dstd::Deque<PartitionStats::Part>();
-        seq_parts_ = dstd::Vector<PartitionStats::Part>();
-        carry_part_ = PartitionStats::Part();
+        figs_queue_ = FigureQueue();
+        figs_ = Figures();
+        figs_last_ = dstd::Vector<Series>();
         held_ = dstd::Vector<Morsel>();
         ctx_ = dstd::Vector<Series>();
         gov_.spilled(0);
@@ -899,7 +998,7 @@ class WindowStreamCursor : public EndingCursor {
             bool present = false;
             bool miss = false;
         };
-        dstd::Deque<Cell> win;
+        steps::SlidingRows<Cell> win;
         std::int64_t win_lo = 0;
         std::int64_t win_hi = -1;
         std::int64_t win_count = 0;
@@ -953,6 +1052,19 @@ class WindowStreamCursor : public EndingCursor {
     }
     static bool any_int(TypeId t) {
         return narrow_int(t) || t == TypeId::Int64 || t == TypeId::Uint64;
+    }
+
+    // The rows [first, first + n) of each column, FLAT and apart from the rest.
+    static dstd::Result<dstd::Vector<Series>> take_run(
+        dstd::Span<const Series> cols, std::int64_t first, std::int64_t n) {
+        DFTRACER_UTILS_TRY(const RowVector rows, run_of_rows(first, n));
+        dstd::Vector<Series> out;
+        out.reserve(cols.size());
+        for (const Series& c : cols) {
+            DFTRACER_UTILS_TRY(Series run, try_take_flat(*c.handle(), rows));
+            out.push_back(std::move(run));
+        }
+        return out;
     }
 
     // What the functions of the spec list ask of a cut.
@@ -1210,12 +1322,13 @@ class WindowStreamCursor : public EndingCursor {
                 end_input();
                 break;
             }
-            const dstd::Vector<Series> pk = key_columns(m->columns, part_);
+            const auto pk = key_columns(m->columns, part_);
+            if (!pk) co_return pk.error();
             KeyRefusal refusal;
             std::int64_t same = 0, other = m->rows;
             while (same < other) {
                 const std::int64_t mid = same + (other - same) / 2;
-                if (row_key(pk, mid, refusal) == part_key)
+                if (row_key(*pk, mid, refusal) == part_key)
                     same = mid + 1;
                 else
                     other = mid;
@@ -1239,7 +1352,11 @@ class WindowStreamCursor : public EndingCursor {
         if (seq_) {
             auto reading = read_figures(1);
             co_await std::move(reading).or_fail();
-            figs_buf_.pop_front();
+            // The partition answers for itself.
+            Figures unread = stats_->no_figures();
+            dstd::Vector<dstd::Vector<Series>> none;
+            auto popped = figs_queue_.pop(1, unread, none);
+            if (!popped) co_return popped;
         }
         ctx_.clear();
         ctx_rows_ = 0;
@@ -1398,55 +1515,60 @@ class WindowStreamCursor : public EndingCursor {
     // both back in step. `first` is the morsel already read.
     coro::CoroTask<dstd::Result<void>> sort_pass(Morsel first,
                                                  std::int64_t max_rows) {
-        static_assert(std::is_trivially_copyable_v<PartitionStats::Col>);
         body_ = dstd::make_unique<spill::Spool>(budget_ / share::SPOOL);
+        figures_ = dstd::make_unique<spill::Spool>(budget_ / share::SMALL);
         const PartitionStats& st = *stats_;
         const std::size_t nl = st.last_cols.size();
-        FigureWriter figures(st, budget_ / share::SMALL);
-        PartitionStats::Part cur;
-        bool open = false;
+        // The partitions that end in a morsel, then the one still open.
+        Figures figs = st.no_figures();
         dstd::String cur_key;
-        dstd::Vector<Series> prev_last;
-        dstd::Optional<dstd::Error> close_error;
-        const auto close = [&](dstd::Span<const Series> last) {
-            auto added = figures.add(cur, last);
-            if (!added && !close_error) close_error = added.error();
-        };
+        dstd::Vector<Series> prev_last(nl);  // the last row before the morsel
+        RowVector ends;  // of those that end, 0 for prev_last
         dstd::Optional<Morsel> m = std::move(first);
         while (m) {
             if (m->rows > 0) {
-                const dstd::Vector<Series> pk =
-                    key_columns(m->columns, st.part_cols);
-                const PartitionStats::Cells cells = st.cells_of(*m);
+                const auto pk = key_columns(m->columns, st.part_cols);
+                if (!pk) co_return pk.error();
+                const auto cells = st.cells_of(*m);
+                if (!cells) co_return cells.error();
                 KeyRefusal refusal;
+                ends.clear();
                 for (std::int64_t r = 0; r < m->rows; ++r) {
-                    dstd::String key = row_key(pk, r, refusal);
-                    if (!open || key != cur_key) {
-                        if (open) {
-                            dstd::Vector<Series> last;
-                            const std::int64_t at = r - 1;
-                            for (std::size_t j = 0; j < nl; ++j)
-                                last.push_back(r > 0
-                                                   ? m->columns[st.last_cols[j]]
-                                                         .take({&at, 1})
-                                                         .materialize()
-                                                   : prev_last[j].share());
-                            close(last);
+                    dstd::String key = row_key(*pk, r, refusal);
+                    if (figs.size() == 0 || key != cur_key) {
+                        if (figs.size() > 0) {
+                            auto ended = ends.try_push_back(r);
+                            if (!ended) co_return ended;
                         }
-                        cur = st.fresh();
+                        auto opened = figs.add();
+                        if (!opened) co_return opened;
                         cur_key = std::move(key);
-                        open = true;
                     }
-                    st.tally(cur, cells, *m, r, true);
+                    st.tally(figs, figs.size() - 1, *cells, *m, r, true);
                 }
                 if (refusal.refused()) co_return refusal.error();
-                if (close_error) co_return *close_error;
-                prev_last.clear();
-                const std::int64_t last_row = m->rows - 1;
-                for (std::size_t j = 0; j < nl; ++j)
-                    prev_last.push_back(m->columns[st.last_cols[j]]
-                                            .take({&last_row, 1})
-                                            .materialize());
+                dstd::Vector<Series> last(nl);
+                for (std::size_t j = 0; j < nl; ++j) {
+                    const Series& col = m->columns[st.last_cols[j]];
+                    if (!ends.empty()) {
+                        auto none = prev_last[j].valid() ? prev_last[j].share()
+                                                         : one_row(col, -1);
+                        if (!none) co_return none.error();
+                        auto rows = take_after(*none, col, ends);
+                        if (!rows) co_return rows.error();
+                        last[j] = std::move(*rows);
+                    }
+                    auto end = one_row(col, m->rows - 1);
+                    if (!end) co_return end.error();
+                    prev_last[j] = std::move(*end);
+                }
+                if (!ends.empty()) {
+                    auto written = write_figures(
+                        figs, static_cast<std::int64_t>(ends.size()),
+                        std::move(last), *figures_);
+                    if (!written) co_return written;
+                    figs.keep_last();
+                }
                 auto added = body_->add(std::move(m->columns), m->rows);
                 if (!added) co_return added;
                 auto governed = govern();
@@ -1456,11 +1578,11 @@ class WindowStreamCursor : public EndingCursor {
             m = co_await std::move(task).or_fail();
         }
         gov_.settle();
-        if (open) close(prev_last);
-        if (close_error) co_return *close_error;
-        auto finished = figures.finish();
-        if (!finished) co_return finished.error();
-        figures_ = std::move(*finished);
+        if (figs.size() > 0) {
+            auto written =
+                write_figures(figs, 1, std::move(prev_last), *figures_);
+            if (!written) co_return written;
+        }
         if (suffix_.empty()) {
             auto reader = body_->reader();
             if (!reader) co_return reader.error();
@@ -1493,6 +1615,16 @@ class WindowStreamCursor : public EndingCursor {
                                              : s.variance();
     }
 
+    // Adds the first `n` partitions of `figs` to `to`, with the columns that
+    // hold the last row of each.
+    static dstd::Result<void> write_figures(const Figures& figs, std::int64_t n,
+                                            dstd::Vector<Series> last,
+                                            spill::Spool& to) {
+        DFTRACER_UTILS_TRY(auto cols, figs.pack(n));
+        for (Series& l : last) cols.push_back(std::move(l));
+        return to.add(std::move(cols), n);
+    }
+
     // The columns of `suffix_`, from the sorted rows read backwards: for each
     // row, what the rows from it to the end of its partition give. They are
     // written in the morsels of the rows, last first, and read back from the
@@ -1514,13 +1646,13 @@ class WindowStreamCursor : public EndingCursor {
             dstd::Optional<ColumnReader> view;
             dstd::Optional<ColumnReader> carried_view;
             Series carried;
-            dstd::Vector<std::int64_t> out;
-            dstd::Vector<double> answer;
-            std::int64_t best = -1;  // the row of the best, -1 the carried
+            RowVector out;
+            BufferView answer;
+            double* answers = nullptr;  // in `answer`
+            std::int64_t best = -1;     // the row of the best, -1 the carried
         };
         suffix_spool_ = dstd::make_unique<spill::Spool>(budget_ / share::SPOOL);
         dstd::Vector<Back> back(suffix_.size());
-        const dstd::Vector<std::int64_t> null_row{-1};
         auto rev_opened = body_->reverse_reader(spill::Spool::Reverse::Pieces);
         if (!rev_opened) co_return rev_opened.error();
         auto rev = std::move(*rev_opened);
@@ -1534,7 +1666,8 @@ class WindowStreamCursor : public EndingCursor {
             auto task = rev->next(max_rows);
             auto m = co_await std::move(task).or_fail();
             if (!m) break;
-            const dstd::Vector<Series> pk = key_columns(m->columns, part_);
+            const auto pk = key_columns(m->columns, part_);
+            if (!pk) co_return pk.error();
             KeyRefusal refusal;
             const auto rows = static_cast<std::size_t>(m->rows);
             dstd::Vector<Work> work(suffix_.size());
@@ -1543,22 +1676,35 @@ class WindowStreamCursor : public EndingCursor {
                     m->columns[static_cast<std::size_t>(suffix_[j].value)];
                 Work& wk = work[j];
                 if (suffix_[j].folds()) {
-                    wk.answer.assign(rows, 0.0);
+                    auto made = try_make_buffer(rows * sizeof(double));
+                    if (!made) co_return made.error();
+                    wk.answer = std::move(*made);
+                    wk.answers = reinterpret_cast<double*>(writable(wk.answer));
+                    std::fill_n(wk.answers, rows, 0.0);
                     num_class(col.type(), wk.cls);
-                    wk.cells = read_cells(col);
+                    auto read = read_cells(col);
+                    if (!read) co_return read.error();
+                    wk.cells = std::move(*read);
                 } else {
-                    wk.out.assign(rows, -1);
+                    auto made = wk.out.try_assign(rows, -1);
+                    if (!made) co_return made;
                     wk.view.emplace(col);
-                    wk.carried = back[j].have ? back[j].best.share()
-                                              : col.take(null_row);
+                    auto best =
+                        back[j].have ? back[j].best.share() : one_row(col, -1);
+                    if (!best) co_return best.error();
+                    wk.carried = std::move(*best);
                     wk.carried_view.emplace(wk.carried);
                 }
             }
-            dstd::Vector<double> ov;
-            dstd::Vector<char> miss;
-            if (by_order) order_values(m->columns[order_.front()], ov, miss);
+            dstd::RawBuffer<double> ov;
+            dstd::RawBuffer<char> miss;
+            if (by_order) {
+                auto ordered =
+                    order_values(m->columns[order_.front()], ov, miss);
+                if (!ordered) co_return ordered;
+            }
             for (std::int64_t i = m->rows - 1; i >= 0; --i) {
-                dstd::String key = row_key(pk, i, refusal);
+                dstd::String key = row_key(*pk, i, refusal);
                 if (by_order) {
                     const bool missing = miss[static_cast<std::size_t>(i)] != 0;
                     if (std::exchange(after_missing, missing) && !missing)
@@ -1585,14 +1731,14 @@ class WindowStreamCursor : public EndingCursor {
                             case DFTU_WINDOW_FRAME_STD:
                                 if (ok) b.spread.add(x);
                                 if (b.count > 1)
-                                    wk.answer[z] = spread_answer(
+                                    wk.answers[z] = spread_answer(
                                         suffix_[j].func, b.spread);
                                 break;
                             default:
                                 if (ok) b.sum.add(x);
                                 if (b.count > 0)
-                                    wk.answer[z] = sum_answer(suffix_[j].func,
-                                                              b.sum, b.count);
+                                    wk.answers[z] = sum_answer(suffix_[j].func,
+                                                               b.sum, b.count);
                                 break;
                         }
                         continue;
@@ -1620,17 +1766,18 @@ class WindowStreamCursor : public EndingCursor {
                     m->columns[static_cast<std::size_t>(suffix_[j].value)];
                 Work& wk = work[j];
                 if (suffix_[j].folds()) {
-                    cols.push_back(Series::flat_f64(wk.answer.data(), m->rows));
+                    cols.push_back(flat_over(TypeId::Float64,
+                                             std::move(wk.answer), m->rows));
                     continue;
                 }
-                const Series* const pair[] = {&wk.carried, &col};
-                auto joined = concat_columns(pair);
-                if (!joined) co_return joined.error();
-                cols.push_back(
-                    joined->materialize().take(wk.out).materialize());
-                if (wk.best >= 0)
-                    back[j].best = col.take(dstd::Vector<std::int64_t>{wk.best})
-                                       .materialize();
+                auto best = take_after(wk.carried, col, wk.out);
+                if (!best) co_return best.error();
+                cols.push_back(std::move(*best));
+                if (wk.best >= 0) {
+                    auto row = one_row(col, wk.best);
+                    if (!row) co_return row.error();
+                    back[j].best = std::move(*row);
+                }
             }
             auto added = suffix_spool_->add(std::move(cols), m->rows);
             if (!added) co_return added;
@@ -1649,8 +1796,7 @@ class WindowStreamCursor : public EndingCursor {
     std::uint64_t carried_bytes() const noexcept {
         std::uint64_t bytes = spill::columns_bytes(ctx_);
         for (const SpecState& s : specs_) {
-            bytes += s.win.size() * sizeof(SpecState::Cell) +
-                     s.win_sum.bytes() + s.win_spread.bytes();
+            bytes += s.win.bytes() + s.win_sum.bytes() + s.win_spread.bytes();
             if (s.have_hist) bytes += spill::columns_bytes({&s.hist, 1});
         }
         return bytes;
@@ -1699,20 +1845,6 @@ class WindowStreamCursor : public EndingCursor {
         return {};
     }
 
-    void decode_figures(const Morsel& m) { decode_figures(m, figs_buf_); }
-
-    void decode_figures(const Morsel& m,
-                        dstd::Deque<PartitionStats::Part>& into) const {
-        const std::size_t nl = stats_->last_cols.size();
-        for (std::int64_t i = 0; i < m.rows; ++i) {
-            PartitionStats::Part p =
-                stats_->decode(read_bytes(m.columns[0], i));
-            for (std::size_t j = 0; j < nl; ++j)
-                p.last.push_back(m.columns[1 + j].take({&i, 1}).materialize());
-            into.push_back(std::move(p));
-        }
-    }
-
     // Reads the figures of the partitions that start among the first `emit`
     // rows of the held chunk.
     template <class Key>
@@ -1735,19 +1867,20 @@ class WindowStreamCursor : public EndingCursor {
 
     // Reads until the figures of the next `n` partitions are held.
     coro::CoroTask<dstd::Result<void>> read_figures(std::int64_t n) {
-        while (static_cast<std::int64_t>(figs_buf_.size()) < n) {
+        while (figs_queue_.size() < n) {
             auto task = figures_reader_->next(1 << 20);
             auto m = co_await std::move(task).or_fail();
             if (!m) co_return missing_figures();
-            decode_figures(*m);
+            figs_queue_.push(std::move(*m));
         }
         co_return dstd::Result<void>{};
     }
 
     // The rows of the held chunk that can leave now.
     template <class Key>
-    std::int64_t emit_count(dstd::Span<const Series> cols, std::int64_t n,
-                            const Key& key, KeyRefusal& refusal) {
+    dstd::Result<std::int64_t> emit_count(dstd::Span<const Series> cols,
+                                          std::int64_t n, const Key& key,
+                                          KeyRefusal& refusal) {
         if (mode_ == Carry::Aligned) {
             if (eof_) return n;
             const dstd::String last = key(n - 1);
@@ -1758,9 +1891,10 @@ class WindowStreamCursor : public EndingCursor {
         if (eof_) return n;
         std::int64_t emit = n - after_;
         if (range_) {
-            dstd::Vector<double> ov;
-            dstd::Vector<char> miss;
-            order_values(cols[order_.front()], ov, miss);
+            dstd::RawBuffer<double> ov;
+            dstd::RawBuffer<char> miss;
+            DFTRACER_UTILS_TRY_VOID(
+                order_values(cols[order_.front()], ov, miss));
             const dstd::String last = key(n - 1);
             std::int64_t i = n - 1;
             while (i > 0 && key(i - 1) == last) --i;
@@ -1774,9 +1908,9 @@ class WindowStreamCursor : public EndingCursor {
             emit = std::min(emit, done);
         }
         if (tie_cut_) {
-            dstd::Vector<Series> tk = key_columns(cols, part_);
-            for (Series& c : key_columns(cols, order_))
-                tk.push_back(std::move(c));
+            DFTRACER_UTILS_TRY(auto tk, key_columns(cols, part_));
+            DFTRACER_UTILS_TRY(auto ordered, key_columns(cols, order_));
+            for (Series& c : ordered) tk.push_back(std::move(c));
             const dstd::String last = row_key(tk, n - 1, refusal);
             std::int64_t t = n - 1;
             while (t > 0 && row_key(tk, t - 1, refusal) == last) --t;
@@ -1785,22 +1919,18 @@ class WindowStreamCursor : public EndingCursor {
         return emit;
     }
 
-    template <class F>
-    static Series patched(const Series& col, std::int64_t run, F f) {
+    // The result `col` of type T with `fn` over its first `run` cells.
+    template <class T, class Fn>
+    static dstd::Result<void> patch(Series& col, std::int64_t run, Fn fn) {
         const std::int64_t n = col.length();
-        if (col.type() == TypeId::Uint64) {
-            dstd::Vector<std::uint64_t> v(col.data<std::uint64_t>(),
-                                          col.data<std::uint64_t>() + n);
-            for (std::int64_t i = 0; i < run; ++i)
-                v[static_cast<std::size_t>(i)] =
-                    f(v[static_cast<std::size_t>(i)]);
-            return Series::flat(TypeId::Uint64, v.data(), n);
-        }
-        dstd::Vector<std::int64_t> v(col.data<std::int64_t>(),
-                                     col.data<std::int64_t>() + n);
-        for (std::int64_t i = 0; i < run; ++i)
-            v[static_cast<std::size_t>(i)] = f(v[static_cast<std::size_t>(i)]);
-        return Series::flat_i64(v.data(), n);
+        DFTRACER_UTILS_TRY(
+            BufferView data,
+            try_copy_buffer(col.data<T>(),
+                            static_cast<std::size_t>(n) * sizeof(T)));
+        T* const v = reinterpret_cast<T*>(writable(data));
+        for (std::int64_t i = 0; i < run; ++i) v[i] = fn(v[i]);
+        col = flat_over(col.type(), std::move(data), n);
+        return {};
     }
 
     // The place of the result of `w` among the columns the kernel gave. By
@@ -1812,6 +1942,13 @@ class WindowStreamCursor : public EndingCursor {
     void put(DataFrame& res, const WindowSpecInfo& w, Series col) const {
         res.columns[result_index(w)] = std::move(col);
     }
+    dstd::Result<void> put(DataFrame& res, const WindowSpecInfo& w,
+                           const NumCells& cells, NumClass cls,
+                           TypeId type) const {
+        DFTRACER_UTILS_TRY(Series col, make_numeric(cells, cls, type));
+        put(res, w, std::move(col));
+        return {};
+    }
 
     // The functions this cursor answers itself, over the emitted rows of the
     // chunk. `cols` holds all `n` rows held (the ones after `emit` are only
@@ -1819,38 +1956,42 @@ class WindowStreamCursor : public EndingCursor {
     // emitted before.
     // Per-row facts of one chunk that the native functions read.
     struct RowInfo {
-        dstd::Vector<char> new_part, tie_prev;
-        dstd::Vector<std::int64_t> pos, group_end, run_last;
-        dstd::Vector<const PartitionStats::Part*> part_of;
-        dstd::Vector<double> ov;
-        dstd::Vector<char> miss;
+        dstd::RawBuffer<char> new_part, tie_prev;
+        RowVector pos, group_end, run_last;
+        const Figures* figs = nullptr;
+        RowVector part_of;  // the number of the partition in `figs`
+        dstd::RawBuffer<double> ov;
+        dstd::RawBuffer<char> miss;
+
+        const Figures::Rows& rows(std::size_t r) const {
+            return figs->rows(static_cast<std::size_t>(part_of[r]));
+        }
+        const ColumnFigures& col(std::size_t r, int slot) const {
+            return figs->col(static_cast<std::size_t>(part_of[r]),
+                             static_cast<std::size_t>(slot));
+        }
     };
 
-    void native_ntile(SpecState& s, DataFrame& res, std::size_t ue,
-                      const RowInfo& row) {
+    dstd::Result<void> native_ntile(SpecState& s, DataFrame& res,
+                                    std::size_t ue, const RowInfo& row) {
         const WindowSpecInfo& w = s.info;
-        dstd::Vector<std::int64_t> v(ue, 0);
-        dstd::Vector<std::uint8_t> okv(ue, 1);
+        DFTRACER_UTILS_TRY(NumCells out, NumCells::try_make(ue));
         for (std::size_t r = 0; r < ue; ++r) {
-            if (w.buckets <= 0) {
-                okv[r] = 0;
-                continue;
-            }
-            v[r] = ntile_of(row.pos[r] - 1, row.part_of[r]->rows, w.buckets);
+            if (w.buckets <= 0)
+                out.ok[r] = 0;
+            else
+                out.bits[r] = static_cast<std::uint64_t>(
+                    ntile_of(row.pos[r] - 1, row.rows(r).all, w.buckets));
         }
-        dstd::Vector<std::uint64_t> bits(ue);
-        for (std::size_t r = 0; r < ue; ++r)
-            bits[r] = static_cast<std::uint64_t>(v[r]);
-        put(res, w, make_numeric(bits, okv, NumClass::Signed, TypeId::Int64));
+        return put(res, w, out, NumClass::Signed, TypeId::Int64);
     }
 
-    void native_distribution(SpecState& s, DataFrame& res, std::size_t ue,
-                             const RowInfo& row) {
+    dstd::Result<void> native_distribution(SpecState& s, DataFrame& res,
+                                           std::size_t ue, const RowInfo& row) {
         const WindowSpecInfo& w = s.info;
-        dstd::Vector<std::uint64_t> bits(ue);
-        const dstd::Vector<std::uint8_t> okv(ue, 1);
+        DFTRACER_UTILS_TRY(NumCells cells, NumCells::try_make(ue));
         for (std::size_t r = 0; r < ue; ++r) {
-            const std::int64_t sz = row.part_of[r]->rows;
+            const std::int64_t sz = row.rows(r).all;
             double out = 0.0;
             if (s.kind == Kind::Percent) {
                 if (row.new_part[r] || !row.tie_prev[r]) {
@@ -1864,43 +2005,38 @@ class WindowStreamCursor : public EndingCursor {
                 out = static_cast<double>(row.group_end[r]) /
                       static_cast<double>(sz);
             }
-            bits[r] = dstd::double_bits(out);
+            cells.bits[r] = dstd::double_bits(out);
         }
-        put(res, w, make_numeric(bits, okv, NumClass::Float, TypeId::Float64));
+        return put(res, w, cells, NumClass::Float, TypeId::Float64);
     }
 
-    void native_whole(SpecState& s, dstd::Span<const Series> cols,
-                      DataFrame& res, std::size_t ue, const RowInfo& row) {
+    dstd::Result<void> native_whole(SpecState& s, dstd::Span<const Series> cols,
+                                    DataFrame& res, std::size_t ue,
+                                    const RowInfo& row) {
         const WindowSpecInfo& w = s.info;
         const TypeId vt = cols[static_cast<std::size_t>(w.value)].type();
         NumClass cls = NumClass::Signed;
         const bool numeric = num_class(vt, cls);
-        dstd::Vector<std::uint64_t> bits(ue, 0);
-        dstd::Vector<std::uint8_t> okv(ue, 1);
+        DFTRACER_UTILS_TRY(NumCells out, NumCells::try_make(ue));
+        auto& [bits, okv] = out;
         TypeId out_type = TypeId::Int64;
         NumClass out_cls = NumClass::Signed;
         const bool is_mean = w.func == DFTU_WINDOW_FRAME_MEAN;
         if (is_spread(w)) {
             for (std::size_t r = 0; r < ue; ++r) {
-                const steps::Spread& all =
-                    row.part_of[r]
-                        ->cols[static_cast<std::size_t>(s.slot)]
-                        .spread;
+                const steps::Spread& all = row.col(r, s.slot).spread;
                 if (all.n < 2 || all.n < w.min_count) {
                     okv[r] = 0;
                     continue;
                 }
                 bits[r] = dstd::double_bits(spread_answer(w.func, all));
             }
-            put(res, w,
-                make_numeric(bits, okv, NumClass::Float, TypeId::Float64));
-            return;
+            return put(res, w, out, NumClass::Float, TypeId::Float64);
         }
         const bool as_double = is_mean || (w.func == DFTU_WINDOW_FRAME_SUM &&
                                            cls == NumClass::Float);
         for (std::size_t r = 0; r < ue; ++r) {
-            const PartitionStats::Col& c =
-                row.part_of[r]->cols[static_cast<std::size_t>(s.slot)];
+            const ColumnFigures& c = row.col(r, s.slot);
             if (w.func == DFTU_WINDOW_FRAME_COUNT) {
                 bits[r] = static_cast<std::uint64_t>(c.nonnull);
                 continue;
@@ -1940,7 +2076,7 @@ class WindowStreamCursor : public EndingCursor {
             out_cls = cls;
             out_type = vt;
         }
-        put(res, w, make_numeric(bits, okv, out_cls, out_type));
+        return put(res, w, out, out_cls, out_type);
     }
 
     template <class Key>
@@ -1953,13 +2089,13 @@ class WindowStreamCursor : public EndingCursor {
         if (!any) return {};
         const auto un = static_cast<std::size_t>(n);
         RowInfo row;
-        dstd::Vector<char>& new_part = row.new_part;
-        dstd::Vector<char>& tie_prev = row.tie_prev;
-        dstd::Vector<std::int64_t>& pos = row.pos;
-        new_part.assign(un, 0);
-        tie_prev.assign(un, 0);
-        pos.assign(un, 0);
-        const dstd::Vector<Series> ok = key_columns(cols, order_);
+        dstd::RawBuffer<char>& new_part = row.new_part;
+        dstd::RawBuffer<char>& tie_prev = row.tie_prev;
+        RowVector& pos = row.pos;
+        DFTRACER_UTILS_TRY_VOID(new_part.try_resize(un));
+        DFTRACER_UTILS_TRY_VOID(tie_prev.try_resize(un));
+        DFTRACER_UTILS_TRY_VOID(pos.try_resize(un));
+        DFTRACER_UTILS_TRY(const auto ok, key_columns(cols, order_));
         dstd::String prev_key, prev_order;
         for (std::int64_t r = 0; r < n; ++r) {
             const auto z = static_cast<std::size_t>(r);
@@ -1979,131 +2115,143 @@ class WindowStreamCursor : public EndingCursor {
             prev_order = std::move(o);
         }
         // The position of the last row of each row's tie group.
-        dstd::Vector<std::int64_t>& group_end = row.group_end;
-        group_end.assign(un, 0);
+        RowVector& group_end = row.group_end;
+        DFTRACER_UTILS_TRY_VOID(group_end.try_resize(un));
         for (std::int64_t r = n - 1; r >= 0; --r) {
             const auto z = static_cast<std::size_t>(r);
             group_end[z] = (r + 1 < n && !new_part[z + 1] && tie_prev[z + 1])
                                ? group_end[z + 1]
                                : pos[z];
         }
-        row.run_last.assign(un, n - 1);
+        DFTRACER_UTILS_TRY_VOID(row.run_last.try_assign(un, n - 1));
         for (std::int64_t r = n - 2; r >= 0; --r) {
             const auto z = static_cast<std::size_t>(r);
             row.run_last[z] = new_part[z + 1] ? r : row.run_last[z + 1];
         }
         for (const SpecState& s : specs_)
             if (s.kind == Kind::Frame && s.info.range) {
-                order_values(cols[order_.front()], row.ov, row.miss);
+                DFTRACER_UTILS_TRY_VOID(
+                    order_values(cols[order_.front()], row.ov, row.miss));
                 break;
             }
         // The stats of the partition of each row.
-        dstd::Vector<const PartitionStats::Part*>& part_of = row.part_of;
-        part_of.assign(un, nullptr);
+        RowVector& part_of = row.part_of;
+        DFTRACER_UTILS_TRY_VOID(part_of.try_resize(un));
         const auto ue = static_cast<std::size_t>(emit);
         if (seq_) {
-            seq_parts_.clear();
-            seq_parts_.reserve(static_cast<std::size_t>(figs_need_) + 1);
-            if (continuing) seq_parts_.push_back(std::move(carry_part_));
+            DFTRACER_UTILS_TRY_VOID(next_figures(continuing));
+            row.figs = &figs_;
+            std::int64_t cur = continuing ? 0 : -1;
             for (std::size_t z = 0; z < ue; ++z) {
-                if (new_part[z]) {
-                    if (figs_buf_.empty()) return missing_figures();
-                    seq_parts_.push_back(std::move(figs_buf_.front()));
-                    figs_buf_.pop_front();
-                }
-                part_of[z] = &seq_parts_.back();
+                if (new_part[z] &&
+                    ++cur >= static_cast<std::int64_t>(figs_.size()))
+                    return missing_figures();
+                part_of[z] = cur;
             }
-            const PartitionStats::Part& tail = seq_parts_.back();
-            carry_part_.rows = tail.rows;
-            carry_part_.nm_rows = tail.nm_rows;
-            carry_part_.cols = tail.cols;
-            carry_part_.last.clear();
-            for (const Series& l : tail.last)
-                carry_part_.last.push_back(l.share());
         } else if (stats_) {
-            const PartitionStats::Part* cur = nullptr;
+            row.figs = &stats_->figures;
+            std::int64_t cur = -1;
             for (std::int64_t r = 0; r < n; ++r) {
                 const auto z = static_cast<std::size_t>(r);
                 if (r == 0 || new_part[z]) cur = stats_->find(key(r));
-                if (cur == nullptr) return missing_figures();
+                if (cur < 0) return missing_figures();
                 part_of[z] = cur;
             }
         }
         for (SpecState& s : specs_) {
             switch (s.kind) {
                 case Kind::Ntile:
-                    native_ntile(s, res, ue, row);
+                    DFTRACER_UTILS_TRY_VOID(native_ntile(s, res, ue, row));
                     break;
                 case Kind::Percent:
                 case Kind::Cume:
-                    native_distribution(s, res, ue, row);
+                    DFTRACER_UTILS_TRY_VOID(
+                        native_distribution(s, res, ue, row));
                     break;
                 case Kind::Whole:
-                    native_whole(s, cols, res, ue, row);
+                    DFTRACER_UTILS_TRY_VOID(
+                        native_whole(s, cols, res, ue, row));
                     break;
                 case Kind::Session:
-                    native_session(s, cols, res, ue, new_part);
+                    DFTRACER_UTILS_TRY_VOID(
+                        native_session(s, cols, res, ue, new_part));
                     break;
-                case Kind::Frame: {
-                    auto framed = native_frame(s, cols, res, ue, row);
-                    if (!framed) return framed;
+                case Kind::Frame:
+                    DFTRACER_UTILS_TRY_VOID(
+                        native_frame(s, cols, res, ue, row));
                     break;
-                }
-                case Kind::Pick: {
-                    auto picked = native_pick(s, cols, res, ue, row);
-                    if (!picked) return picked;
+                case Kind::Pick:
+                    DFTRACER_UTILS_TRY_VOID(native_pick(s, cols, res, ue, row));
                     break;
-                }
-                case Kind::Extreme: {
-                    auto extreme = native_extreme(s, cols, res, ue, row);
-                    if (!extreme) return extreme;
+                case Kind::Extreme:
+                    DFTRACER_UTILS_TRY_VOID(
+                        native_extreme(s, cols, res, ue, row));
                     break;
-                }
-                case Kind::Last: {
-                    auto last = native_last(s, cols, res, ue, row);
-                    if (!last) return last;
+                case Kind::Last:
+                    DFTRACER_UTILS_TRY_VOID(native_last(s, res, ue, row));
                     break;
-                }
                 default:
                     break;
             }
         }
-        if (need_tie_) {
-            const dstd::Vector<Series> okc = key_columns(cols, order_);
-            last_order_key_ = row_key(okc, emit - 1, refusal);
+        if (need_tie_) last_order_key_ = row_key(ok, emit - 1, refusal);
+        return {};
+    }
+
+    // Puts the figures of the partitions of a chunk in `figs_`: the last one
+    // of the chunk before, when this one goes on with it, and those that
+    // fetch_figures read.
+    dstd::Result<void> next_figures(bool continuing) {
+        if (!continuing)
+            figs_ = stats_->no_figures();
+        else
+            figs_.keep_last();
+        const std::size_t nl = stats_->last_cols.size();
+        dstd::Vector<dstd::Vector<Series>> last(nl);
+        for (std::size_t j = 0; continuing && j < nl; ++j) {
+            DFTRACER_UTILS_TRY(
+                Series row, one_row(figs_last_[j], figs_last_[j].length() - 1));
+            last[j].push_back(std::move(row));
+        }
+        DFTRACER_UTILS_TRY_VOID(figs_queue_.pop(figs_need_, figs_, last));
+        figs_last_.resize(nl);
+        for (std::size_t j = 0; j < nl; ++j) {
+            DFTRACER_UTILS_TRY(figs_last_[j], join_flat(column_ptrs(last[j])));
         }
         return {};
     }
 
-    void native_session(SpecState& s, dstd::Span<const Series> cols,
-                        DataFrame& res, std::size_t emit,
-                        dstd::Span<const char> new_part) {
+    dstd::Result<void> native_session(SpecState& s,
+                                      dstd::Span<const Series> cols,
+                                      DataFrame& res, std::size_t emit,
+                                      dstd::Span<const char> new_part) {
         const WindowSpecInfo& w = s.info;
-        const NumCells t = read_cells(cols[static_cast<std::size_t>(w.time)]);
+        DFTRACER_UTILS_TRY(const NumCells t,
+                           read_cells(cols[static_cast<std::size_t>(w.time)]));
         NumClass tc = NumClass::Signed;
         num_class(cols[static_cast<std::size_t>(w.time)].type(), tc);
         NumCells e;
         NumClass ec = NumClass::Signed;
         if (w.end >= 0) {
-            e = read_cells(cols[static_cast<std::size_t>(w.end)]);
+            DFTRACER_UTILS_TRY(
+                e, read_cells(cols[static_cast<std::size_t>(w.end)]));
             num_class(cols[static_cast<std::size_t>(w.end)].type(), ec);
         }
-        dstd::Vector<std::uint64_t> bits(emit, 0);
-        dstd::Vector<std::uint8_t> okv(emit, 1);
+        DFTRACER_UTILS_TRY(NumCells out, NumCells::try_make(emit));
         for (std::size_t r = 0; r < emit; ++r) {
             if (new_part[r]) s.session = SessionSteps{};
             if (!t.ok[r]) {
-                okv[r] = 0;
+                out.ok[r] = 0;
                 continue;
             }
             const double at = cell_double(tc, t.bits[r]);
             double end = at;
             if (w.end >= 0 && e.ok[r])
                 end = std::max(at, cell_double(ec, e.bits[r]));
-            bits[r] = static_cast<std::uint64_t>(
+            out.bits[r] = static_cast<std::uint64_t>(
                 s.session.step(at, end, w.gap, w.span));
         }
-        put(res, w, make_numeric(bits, okv, NumClass::Signed, TypeId::Int64));
+        return put(res, w, out, NumClass::Signed, TypeId::Int64);
     }
 
     // A frame answered by the kernel's own steps, from the state of the rows
@@ -2119,11 +2267,10 @@ class WindowStreamCursor : public EndingCursor {
         const bool numeric = num_class(vcol.type(), cls);
         NumCells cells;
         if (numeric) {
-            cells = read_cells(vcol);
+            DFTRACER_UTILS_TRY(cells, read_cells(vcol));
         } else {
             const auto len = static_cast<std::size_t>(vcol.length());
-            cells.bits.assign(len, 0);
-            cells.ok.resize(len);
+            DFTRACER_UTILS_TRY(cells, NumCells::try_make(len));
             for (std::size_t i = 0; i < len; ++i)
                 cells.ok[i] =
                     vcol.is_null(static_cast<std::int64_t>(i)) ? 0 : 1;
@@ -2155,17 +2302,17 @@ class WindowStreamCursor : public EndingCursor {
         // The answer of the rows from each row to the partition end.
         const bool to_end_fold = w.to_end && (float_acc || var_fn);
         NumCells rest;
-        if (to_end_fold) rest = read_cells(cols[s.ext_at]);
+        if (to_end_fold) {
+            DFTRACER_UTILS_TRY(rest, read_cells(cols[s.ext_at]));
+        }
         Series hist;
         std::int64_t hist_size = 0;
-        dstd::Vector<std::int64_t> src;
+        RowVector src;
         if (suffix) {
-            hist = s.have_hist ? s.hist.share()
-                               : cols[s.ext_at]
-                                     .take(dstd::Vector<std::int64_t>{-1})
-                                     .materialize();
+            DFTRACER_UTILS_TRY(hist, s.have_hist ? s.hist.share()
+                                                 : one_row(cols[s.ext_at], -1));
             hist_size = hist.length();
-            src.assign(emit, -1);
+            DFTRACER_UTILS_TRY_VOID(src.try_assign(emit, -1));
         }
         const auto cell_at = [&](std::size_t i) {
             SpecState::Cell c;
@@ -2181,6 +2328,8 @@ class WindowStreamCursor : public EndingCursor {
             }
             return c;
         };
+        TaskRefusals refused;
+        // False with no room for the row, which `refused` tells.
         const auto enter = [&](const SpecState::Cell& c) {
             if (c.present) {
                 if (sum_fn && !float_acc) {
@@ -2196,7 +2345,7 @@ class WindowStreamCursor : public EndingCursor {
                 }
                 ++s.win_count;
             }
-            if (keep) s.win.push_back(c);
+            return !keep || s.win.push(c, refused);
         };
         const auto leave = [&]() {
             const SpecState::Cell c = s.win.front();
@@ -2210,8 +2359,8 @@ class WindowStreamCursor : public EndingCursor {
                 s.win_isum.leave_i(static_cast<std::int64_t>(c.bits));
         };
 
-        dstd::Vector<std::uint64_t> bits(emit, 0);
-        dstd::Vector<std::uint8_t> okv(emit, 1);
+        DFTRACER_UTILS_TRY(NumCells out, NumCells::try_make(emit));
+        auto& [bits, okv] = out;
         const double inf = std::numeric_limits<double>::infinity();
         for (std::size_t r = 0; r < emit; ++r) {
             if (row.new_part[r]) {
@@ -2227,11 +2376,10 @@ class WindowStreamCursor : public EndingCursor {
                 if (w.to_end) {
                     // Every row of the partition (of a range frame, every row
                     // with an order value) is in the frame of its first row.
-                    const PartitionStats::Part& p = *row.part_of[r];
-                    const std::int64_t in_frame = w.range ? p.nm_rows : p.rows;
+                    const Figures::Rows& p = row.rows(r);
+                    const std::int64_t in_frame = w.range ? p.ordered : p.all;
                     if (s.slot >= 0) {
-                        const PartitionStats::Col& c =
-                            p.cols[static_cast<std::size_t>(s.slot)];
+                        const ColumnFigures& c = row.col(r, s.slot);
                         s.win_count = w.range ? c.nm_nonnull : c.nonnull;
                         s.win_isum = w.range ? c.nm_sum : c.sum;
                     } else {
@@ -2252,25 +2400,25 @@ class WindowStreamCursor : public EndingCursor {
                 // The rows whose order value is missing are peers of each
                 // other: the frame of each is those rows.
                 if (s.first_missing < 0) {
-                    const PartitionStats::Part& p = *row.part_of[r];
-                    s.first_missing = p.nm_rows;
+                    const Figures::Rows& p = row.rows(r);
+                    s.first_missing = p.ordered;
                     s.win.clear();
-                    s.win.push_back(cell_at(r));
+                    if (!s.win.push(cell_at(r), refused))
+                        return refused.result();
                     if (s.slot >= 0) {
-                        const PartitionStats::Col& c =
-                            p.cols[static_cast<std::size_t>(s.slot)];
+                        const ColumnFigures& c = row.col(r, s.slot);
                         s.win_count = c.nonnull - c.nm_nonnull;
                         s.win_isum.sum = c.sum.sum - c.nm_sum.sum;
                     } else {
-                        s.win_count = p.rows - p.nm_rows;
+                        s.win_count = p.all - p.ordered;
                     }
-                    s.win_lo = p.nm_rows;
-                    s.win_hi = p.rows - 1;
+                    s.win_lo = p.ordered;
+                    s.win_hi = p.all - 1;
                 }
                 lo = s.win_lo;
                 hi = s.win_hi;
             } else if (w.to_end) {
-                s.win.push_back(cell_at(r));
+                if (!s.win.push(cell_at(r), refused)) return refused.result();
                 lo = std::max<std::int64_t>(0, local - w.before);
                 if (w.range) {
                     const double lo_val = row.ov[r] - w.pre;
@@ -2313,7 +2461,7 @@ class WindowStreamCursor : public EndingCursor {
                     ++hi;
             }
             for (std::int64_t q = s.win_hi + 1; q <= hi; ++q)
-                enter(cell_at(at(q)));
+                if (!enter(cell_at(at(q)))) return refused.result();
             if (keep)
                 for (std::int64_t q = s.win_lo; q < lo; ++q) leave();
             s.win_lo = lo;
@@ -2331,9 +2479,11 @@ class WindowStreamCursor : public EndingCursor {
             if (to_end_fold)
                 folded = s.win.front().v;
             else if (var_fn)
-                folded = spread_answer(w.func, s.win_spread.move(lo, hi, read));
+                folded = spread_answer(
+                    w.func, s.win_spread.move(lo, hi, refused, read));
             else if (float_acc)
-                folded = sum_answer(w.func, s.win_sum.move(lo, hi, read), cnt);
+                folded = sum_answer(w.func,
+                                    s.win_sum.move(lo, hi, refused, read), cnt);
 
             if (count_fn) {
                 bits[r] = static_cast<std::uint64_t>(cnt);
@@ -2356,37 +2506,32 @@ class WindowStreamCursor : public EndingCursor {
                 bits[r] = s.best;
             }
         }
+        DFTRACER_UTILS_TRY_VOID(refused.result());
         if (suffix) {
             const Series* const pair[] = {&hist, &cols[s.ext_at]};
-            auto joined = concat_columns(pair);
-            if (!joined) return joined.error();
-            const Series all = joined->materialize();
-            put(res, w, all.take(src).materialize());
+            DFTRACER_UTILS_TRY(const Series all, concat_columns(pair));
+            DFTRACER_UTILS_TRY(Series best, try_take_flat(*all.handle(), src));
+            put(res, w, std::move(best));
             const auto rows = static_cast<std::int64_t>(emit);
             const std::int64_t keep_n =
                 std::min(w.before, hist_size - 1 + rows);
-            dstd::Vector<std::int64_t> idx{-1};
-            for (std::int64_t i = 0; i < keep_n; ++i)
-                idx.push_back(hist_size + rows - keep_n + i);
-            s.hist = all.take(idx).materialize();
+            RowVector idx;
+            DFTRACER_UTILS_TRY_VOID(
+                idx.try_resize(static_cast<std::size_t>(keep_n) + 1));
+            idx[0] = -1;
+            std::iota(idx.begin() + 1, idx.end(), hist_size + rows - keep_n);
+            DFTRACER_UTILS_TRY(s.hist, try_take_flat(*all.handle(), idx));
             s.have_hist = true;
             return {};
         }
-        if (count_fn)
-            put(res, w,
-                make_numeric(bits, okv, NumClass::Signed, TypeId::Int64));
-        else if (var_fn || float_acc || mean_fn)
-            put(res, w,
-                make_numeric(bits, okv, NumClass::Float, TypeId::Float64));
-        else if (sum_fn)
-            put(res, w,
-                cls == NumClass::Unsigned
-                    ? make_numeric(bits, okv, NumClass::Unsigned,
-                                   TypeId::Uint64)
-                    : make_numeric(bits, okv, NumClass::Signed, TypeId::Int64));
-        else
-            put(res, w, make_numeric(bits, okv, cls, vcol.type()));
-        return {};
+        if (count_fn) return put(res, w, out, NumClass::Signed, TypeId::Int64);
+        if (var_fn || float_acc || mean_fn)
+            return put(res, w, out, NumClass::Float, TypeId::Float64);
+        if (sum_fn)
+            return put(
+                res, w, out, cls,
+                cls == NumClass::Unsigned ? TypeId::Uint64 : TypeId::Int64);
+        return put(res, w, out, cls, vcol.type());
     }
 
     // A min or max of a text column from the partition start to the row, or
@@ -2404,11 +2549,12 @@ class WindowStreamCursor : public EndingCursor {
         const Series& vcol = cols[static_cast<std::size_t>(w.value)];
         const bool smallest = w.func == DFTU_WINDOW_FRAME_MIN;
         const ColumnReader view(vcol);
-        const dstd::Vector<std::int64_t> null_row{-1};
-        const Series carried = s.have_ext ? s.ext.share() : vcol.take(null_row);
+        DFTRACER_UTILS_TRY(const Series carried,
+                           s.have_ext ? s.ext.share() : one_row(vcol, -1));
         const ColumnReader carried_view(carried);
         // 0 is the carried row, 1 + i the row i of the chunk, -1 a null.
-        dstd::Vector<std::int64_t> src(emit, -1);
+        RowVector src;
+        DFTRACER_UTILS_TRY_VOID(src.try_assign(emit, -1));
         bool have = s.have_ext;
         std::int64_t best = -1;  // the chunk row of the best, -1 the carried
         std::int64_t count = s.ext_count;
@@ -2440,16 +2586,14 @@ class WindowStreamCursor : public EndingCursor {
             }
             if (have && count >= w.min_count) src[r] = best >= 0 ? 1 + best : 0;
         }
-        const Series* const pair[] = {&carried, &vcol};
-        auto joined = concat_columns(pair);
-        if (!joined) return joined.error();
-        const Series all = joined->materialize();
-        put(res, w, all.take(src).materialize());
+        DFTRACER_UTILS_TRY(Series out, take_after(carried, vcol, src));
+        put(res, w, std::move(out));
         s.have_ext = have;
         s.ext_count = count;
         s.win_hi = hi;
-        if (best >= 0)
-            s.ext = vcol.take(dstd::Vector<std::int64_t>{best}).materialize();
+        if (best >= 0) {
+            DFTRACER_UTILS_TRY(s.ext, one_row(vcol, best));
+        }
         return {};
     }
 
@@ -2463,11 +2607,11 @@ class WindowStreamCursor : public EndingCursor {
         const Series& vcol = cols[static_cast<std::size_t>(w.value)];
         const std::int64_t k =
             w.func == DFTU_WINDOW_FIRST_VALUE ? std::int64_t{1} : w.nth;
-        const dstd::Vector<std::int64_t> null_row{-1};
-        const Series carried =
-            s.have_pick ? s.pick.share() : vcol.take(null_row);
+        DFTRACER_UTILS_TRY(const Series carried,
+                           s.have_pick ? s.pick.share() : one_row(vcol, -1));
         // 0 is the carried row, 1 + i the row i of the chunk, -1 a null.
-        dstd::Vector<std::int64_t> src(emit, -1);
+        RowVector src;
+        DFTRACER_UTILS_TRY_VOID(src.try_assign(emit, -1));
         std::int64_t pick_at = -1;
         for (std::size_t r = 0; r < emit && k >= 1; ++r) {
             const auto ri = static_cast<std::int64_t>(r);
@@ -2478,17 +2622,13 @@ class WindowStreamCursor : public EndingCursor {
                 src[r] = 1 + at;
             if (r + 1 == emit) pick_at = at;
         }
-        const Series* const pair[] = {&carried, &vcol};
-        auto joined = concat_columns(pair);
-        if (!joined) return joined.error();
-        const Series all = joined->materialize();
-        put(res, w, all.take(src).materialize());
+        DFTRACER_UTILS_TRY(Series out, take_after(carried, vcol, src));
+        put(res, w, std::move(out));
         if (emit == 0) return {};
         const auto last = static_cast<std::int64_t>(emit) - 1;
         if (row.pos[emit - 1] - 1 <= last) s.have_pick = false;
         if (k >= 1 && pick_at >= 0 && pick_at <= last) {
-            s.pick =
-                vcol.take(dstd::Vector<std::int64_t>{pick_at}).materialize();
+            DFTRACER_UTILS_TRY(s.pick, one_row(vcol, pick_at));
             s.have_pick = true;
         }
         return {};
@@ -2496,53 +2636,42 @@ class WindowStreamCursor : public EndingCursor {
 
     // last_value: the last row of the partition, which the figures collected
     // in sorted order hold.
-    dstd::Result<void> native_last(SpecState& s, dstd::Span<const Series> cols,
-                                   DataFrame& res, std::size_t emit,
-                                   const RowInfo& row) {
-        (void)cols;
-        const WindowSpecInfo& w = s.info;
-        dstd::Vector<const Series*> pieces;
-        dstd::Vector<std::int64_t> src(emit, 0);
-        const PartitionStats::Part* prev = nullptr;
-        for (std::size_t r = 0; r < emit; ++r) {
-            if (row.part_of[r] != prev) {
-                prev = row.part_of[r];
-                pieces.push_back(&prev->last[static_cast<std::size_t>(s.slot)]);
-            }
-            src[r] = static_cast<std::int64_t>(pieces.size()) - 1;
-        }
-        if (pieces.empty()) return {};
-        auto joined = concat_columns(pieces);
-        if (!joined) return joined.error();
-        put(res, w, joined->take(src).materialize());
+    dstd::Result<void> native_last(SpecState& s, DataFrame& res,
+                                   std::size_t emit, const RowInfo& row) {
+        if (emit == 0) return {};
+        DFTRACER_UTILS_TRY(
+            Series out,
+            try_take_flat(
+                *figs_last_[static_cast<std::size_t>(s.slot)].handle(),
+                {row.part_of.data(), emit}));
+        put(res, s.info, std::move(out));
         return {};
     }
 
     // A running sum across the cut: the first `run` rows of `out` are summed on
     // from the state of the rows before them, and the state is then that of the
     // partition of the last row, which begins at `start`.
-    static void fold_on(SpecState& s, const Series& value, std::int64_t run,
-                        std::int64_t start, Series& out) {
+    static dstd::Result<void> fold_on(SpecState& s, const Series& value,
+                                      std::int64_t run, std::int64_t start,
+                                      Series& out) {
         const ColumnReader v(value);
         switch (v.kind()) {
             case ColumnReader::Kind::Float:
-                fold_on(s.run_f, s.run_any, v, run, start, out,
-                        [&](std::int64_t i) { return v.get_double(i); });
-                break;
+                return fold_on(s.run_f, s.run_any, v, run, start, out,
+                               [&](std::int64_t i) { return v.get_double(i); });
             case ColumnReader::Kind::Unsigned:
-                fold_on(s.run_u, s.run_any, v, run, start, out,
-                        [&](std::int64_t i) { return v.get_uint(i); });
-                break;
+                return fold_on(s.run_u, s.run_any, v, run, start, out,
+                               [&](std::int64_t i) { return v.get_uint(i); });
             default:
-                fold_on(s.run_i, s.run_any, v, run, start, out,
-                        [&](std::int64_t i) { return v.get_int(i); });
-                break;
+                return fold_on(s.run_i, s.run_any, v, run, start, out,
+                               [&](std::int64_t i) { return v.get_int(i); });
         }
     }
     template <class Step, class Get>
-    static void fold_on(Step& step, bool& any, const ColumnReader& v,
-                        std::int64_t run, std::int64_t start, Series& out,
-                        Get get) {
+    static dstd::Result<void> fold_on(Step& step, bool& any,
+                                      const ColumnReader& v, std::int64_t run,
+                                      std::int64_t start, Series& out,
+                                      Get get) {
         const std::int64_t n = out.length();
         const auto feed = [&](std::int64_t i) {
             if (v.is_null(i)) return;
@@ -2551,25 +2680,22 @@ class WindowStreamCursor : public EndingCursor {
         };
         if (run > 0) {
             using T = decltype(steps::value_of(step));
-            dstd::Vector<T> rows(out.data<T>(), out.data<T>() + n);
-            dstd::Vector<std::uint8_t> valid =
-                ops::valid_bits(static_cast<std::size_t>(n));
-            for (std::int64_t i = run; i < n; ++i)
-                if (out.is_null(i))
-                    ops::set_null(valid, static_cast<std::size_t>(i));
+            DFTRACER_UTILS_TRY(auto rows, MarkedColumn<T>::try_make(n));
             for (std::int64_t i = 0; i < run; ++i) {
                 feed(i);
                 if (any && steps::has_value_of(step))
-                    rows[static_cast<std::size_t>(i)] = steps::value_of(step);
-                else
-                    ops::set_null(valid, static_cast<std::size_t>(i));
+                    rows.set(i, steps::value_of(step));
             }
-            out = Series::flat(out.type(), rows.data(), n, valid.data());
+            const T* const held = out.data<T>();
+            for (std::int64_t i = run; i < n; ++i)
+                if (!out.is_null(i)) rows.set(i, held[i]);
+            out = std::move(rows).finish(out.type());
         }
-        if (run == n) return;
+        if (run == n) return {};
         step = Step{};
         any = false;
         for (std::int64_t i = start; i < n; ++i) feed(i);
+        return {};
     }
 
     // The state after a chunk: the rows of the continuing partition are
@@ -2601,7 +2727,7 @@ class WindowStreamCursor : public EndingCursor {
             if (mode_ == Carry::Seed) {
                 k_same = 1;
             } else if (ctx_n > 0) {
-                const dstd::Vector<Series> ck = key_columns(ctx_, part_);
+                DFTRACER_UTILS_TRY(const auto ck, key_columns(ctx_, part_));
                 while (k_same < ctx_n &&
                        row_key(ck, ctx_n - 1 - k_same, refusal) == last_key_)
                     ++k_same;
@@ -2626,31 +2752,32 @@ class WindowStreamCursor : public EndingCursor {
             const bool is_dense = s.kind == Kind::Dense;
             if (continuing && run > 0) {
                 if (s.kind == Kind::Count && shift != 0) {
-                    col = patched(col, run,
-                                  [&](std::int64_t v) { return v + shift; });
+                    DFTRACER_UTILS_TRY_VOID(patch<std::int64_t>(
+                        col, run, [&](std::int64_t v) { return v + shift; }));
                 } else if (is_rank) {
-                    col = patched(col, run, [&](std::int64_t v) {
-                        return v == 1 ? s.last_i : v + shift;
-                    });
+                    DFTRACER_UTILS_TRY_VOID(
+                        patch<std::int64_t>(col, run, [&](std::int64_t v) {
+                            return v == 1 ? s.last_i : v + shift;
+                        }));
                 } else if (is_dense) {
-                    col = patched(col, run, [&](std::int64_t v) {
-                        return v - std::max<std::int64_t>(s.ctx_rank, 1) +
-                               s.last_i;
-                    });
+                    DFTRACER_UTILS_TRY_VOID(
+                        patch<std::int64_t>(col, run, [&](std::int64_t v) {
+                            return v - std::max<std::int64_t>(s.ctx_rank, 1) +
+                                   s.last_i;
+                        }));
                 }
             }
             if (is_rank || is_dense)
                 s.last_i = col.data<std::int64_t>()[emit - 1];
             if (s.acc == Acc::Fold)
-                fold_on(s, cols[static_cast<std::size_t>(s.info.value)], run,
-                        start, col);
+                DFTRACER_UTILS_TRY_VOID(
+                    fold_on(s, cols[static_cast<std::size_t>(s.info.value)],
+                            run, start, col));
         }
 
         auto natived = native(cols, res, n, emit, continuing, key, refusal);
         if (!natived) return natived;
 
-        const dstd::Vector<std::int64_t> last_row{emit - 1};
-        const dstd::Vector<std::int64_t> null_row{-1};
         ctx_.clear();
         if (mode_ == Carry::Seed) {
             for (std::size_t k = 0; k < sch_.size() + aside_.size(); ++k) {
@@ -2665,21 +2792,21 @@ class WindowStreamCursor : public EndingCursor {
                     if (holds && s.acc != Acc::None &&
                         s.info.value == static_cast<int>(c))
                         acc = &s;
-                if (!acc)
-                    ctx_.push_back(cols[c].take(last_row).materialize());
-                else if (acc->acc == Acc::Fold)
-                    ctx_.push_back(cols[c].take(null_row).materialize());
-                else
-                    ctx_.push_back(res.columns[result_index(acc->info)]
-                                       .take(last_row)
-                                       .materialize());
+                const bool carries = acc && acc->acc != Acc::Fold;
+                const Series& from =
+                    carries ? res.columns[result_index(acc->info)] : cols[c];
+                DFTRACER_UTILS_TRY(
+                    Series row, one_row(from, acc && !carries ? -1 : emit - 1));
+                ctx_.push_back(std::move(row));
             }
             ctx_rows_ = 1;
         } else if (range_) {
-            range_context(fcols, ctx_n, emit, n, refusal);
+            DFTRACER_UTILS_TRY_VOID(
+                range_context(fcols, ctx_n, emit, n, refusal));
         } else {
             const std::int64_t total = ctx_n + emit;
-            keep_tail(fcols, total, std::min(before_, total));
+            DFTRACER_UTILS_TRY_VOID(
+                keep_tail(fcols, total, std::min(before_, total)));
         }
 
         e_ = (start == 0 && continuing) ? e_ + emit : emit - start;
@@ -2689,13 +2816,14 @@ class WindowStreamCursor : public EndingCursor {
 
     // The context of a range frame: the emitted rows of the partition the next
     // row belongs to whose order value is within the preceding bound of it.
-    void range_context(dstd::Span<const Series> fcols, std::int64_t ctx_n,
-                       std::int64_t emit, std::int64_t n, KeyRefusal& refusal) {
+    dstd::Result<void> range_context(dstd::Span<const Series> fcols,
+                                     std::int64_t ctx_n, std::int64_t emit,
+                                     std::int64_t n, KeyRefusal& refusal) {
         const std::int64_t total = ctx_n + emit;
-        dstd::Vector<double> ov;
-        dstd::Vector<char> miss;
-        order_values(fcols[order_.front()], ov, miss);
-        const dstd::Vector<Series> pk = key_columns(fcols, part_);
+        dstd::RawBuffer<double> ov;
+        dstd::RawBuffer<char> miss;
+        DFTRACER_UTILS_TRY_VOID(order_values(fcols[order_.front()], ov, miss));
+        DFTRACER_UTILS_TRY(const auto pk, key_columns(fcols, part_));
         const std::int64_t target = emit < n ? total : total - 1;
         const dstd::String tkey = row_key(pk, target, refusal);
         std::int64_t keep = 0;
@@ -2713,17 +2841,16 @@ class WindowStreamCursor : public EndingCursor {
         }
         // Row frames in the same window read the rows behind the cut by count.
         keep = std::max(keep, std::min(before_, total));
-        keep_tail(fcols, total, keep);
+        return keep_tail(fcols, total, keep);
     }
 
     // Keeps the last `keep` of the `total` rows of `fcols` as the context.
-    void keep_tail(dstd::Span<const Series> fcols, std::int64_t total,
-                   std::int64_t keep) {
+    dstd::Result<void> keep_tail(dstd::Span<const Series> fcols,
+                                 std::int64_t total, std::int64_t keep) {
         ctx_rows_ = keep;
-        if (keep <= 0) return;
-        dstd::Vector<std::int64_t> idx(static_cast<std::size_t>(keep));
-        std::iota(idx.begin(), idx.end(), total - keep);
-        for (const Series& c : fcols) ctx_.push_back(c.take(idx).materialize());
+        if (keep <= 0) return {};
+        DFTRACER_UTILS_TRY(ctx_, take_run(fcols, total - keep, keep));
+        return {};
     }
 
     dstd::UniquePtr<Cursor> in_;
@@ -2755,10 +2882,11 @@ class WindowStreamCursor : public EndingCursor {
     dstd::UniquePtr<spill::Spool> suffix_spool_;
     dstd::UniquePtr<spill::Spool> figures_;
     dstd::UniquePtr<Cursor> figures_reader_;
-    dstd::Deque<PartitionStats::Part> figs_buf_;
-    dstd::Vector<PartitionStats::Part> seq_parts_;
-    PartitionStats::Part carry_part_;
-    std::int64_t figs_need_ = 0;
+    FigureQueue figs_queue_;
+    std::int64_t figs_need_ = 0;  // of figs_queue_ for the next chunk
+    // Of the partitions of the last chunk, with the last row of each.
+    Figures figs_;
+    dstd::Vector<Series> figs_last_;
     Carry mode_ = Carry::Aligned;
     std::int64_t before_ = 0;
     std::int64_t after_ = 0;

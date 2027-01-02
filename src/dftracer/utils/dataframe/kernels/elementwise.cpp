@@ -5,8 +5,10 @@
 #include <dftracer/utils/dataframe/internal/float16.h>
 #include <dftracer/utils/dataframe/internal/numeric_dispatch.h>
 #include <dftracer/utils/dataframe/internal/numpy_types.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/scalar.h>
 #include <dftracer/utils/dataframe/internal/temporal_arith.h>
+#include <dftracer/utils/dataframe/internal/text_writer.h>
 #include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
 #include <dftracer/utils/dataframe/internal/wrapping.h>
 #include <dftracer/utils/dataframe/kernels/elementwise.h>
@@ -699,14 +701,9 @@ bool is_valid(const dftu_series& v, std::int64_t i) {
 }
 
 dftu_series* alloc_like(const dftu_series* a, bool keep_validity) {
-    auto* out = new dftu_series();
-    out->type = a->type;
-    out->encoding = Encoding::Flat;
-    out->length = a->length;
-    out->null_count = keep_validity ? a->null_count : 0;
-    out->validity = keep_validity ? a->validity : BufferView{};
-    out->data = new_buffer(buffer_bytes(a->type, a->length));
-    return out;
+    const std::size_t bytes = buffer_bytes(a->type, a->length);
+    return keep_validity ? new_flat_like(*a, a->type, bytes)
+                         : new_flat(a->type, a->length, bytes);
 }
 
 // fillna over a Bool column: the packed bits are copied and each null row takes
@@ -727,6 +724,7 @@ dftu_series* fillna_bool(const dftu_series* a, dftu_scalar fill) {
             return nullptr;
     }
     dftu_series* out = alloc_like(a, false);
+    if (!out) return nullptr;
     auto* bits = static_cast<std::uint8_t*>(writable(out->data));
     std::memcpy(bits, a->data.data(), out->data.size());
     if (a->validity.block()) {
@@ -752,16 +750,25 @@ dftu_series* fillna_string(const dftu_series* a, dftu_scalar fill) {
     const char* text = reinterpret_cast<const char*>(a->data.data());
     const std::uint8_t* valid =
         a->validity.block() ? a->validity.data() : nullptr;
-    dstd::Vector<dstd::StringView> views(static_cast<std::size_t>(a->length));
-    for (std::int64_t i = 0; i < a->length; ++i)
-        views[static_cast<std::size_t>(i)] =
-            (!valid || ((valid[i >> 3] >> (i & 7)) & 1))
-                ? dstd::StringView(text + off[i], static_cast<std::size_t>(
-                                                      off[i + 1] - off[i]))
-                : fv;
-    return (sizeof(Off) == sizeof(std::int64_t) ? large_strings(views)
-                                                : Series::strings(views))
-        .release();
+    const auto cell = [&](std::int64_t i) {
+        return !valid || ((valid[i >> 3] >> (i & 7)) & 1)
+                   ? dstd::StringView(text + off[i], static_cast<std::size_t>(
+                                                         off[i + 1] - off[i]))
+                   : fv;
+    };
+    std::size_t total = 0;
+    for (std::int64_t i = 0; i < a->length; ++i) total += cell(i).size();
+    auto out = TextWriter::try_make(a->type,
+                                    static_cast<std::size_t>(a->length), total);
+    if (!out) {
+        keep_refusal(out.error());
+        return nullptr;
+    }
+    for (std::int64_t i = 0; i < a->length; ++i) {
+        out->append(cell(i));
+        out->end_row();
+    }
+    return std::move(*out).finish().release();
 }
 
 // cumsum and the running extrema are scalar (sequential prefix scans); one
@@ -1030,17 +1037,10 @@ void widen_f64(const dftu_series& a, double* out) {
         out[i] = static_cast<double>(in[i]);
 }
 
-// A fresh zeroed validity bitmap; the caller marks valid rows, then
-// attach_bitmap wires it in and computes null_count.
-BufferView new_bitmap(std::int64_t n) {
-    auto bytes = static_cast<std::size_t>((n + 7) / 8);
-    auto buf = new_buffer(bytes == 0 ? 1 : bytes);
-    std::memset(writable(buf), 0, bytes);
-    return buf;
-}
+// Gives `out` the validity bitmap `vbuf` and computes null_count.
 void attach_bitmap(dftu_series* out, BufferView vbuf) {
-    // Trailing bits past `length` are always 0 (new_bitmap zeroes the buffer
-    // and only rows < length are set), so a whole-byte count is exact.
+    // Trailing bits past `length` are always 0 (try_make_bitmap zeroes the
+    // buffer and only rows < length are set), so a whole-byte count is exact.
     const std::size_t nbytes = static_cast<std::size_t>((out->length + 7) / 8);
     const auto valid = static_cast<std::int64_t>(
         dstd::bits::popcount_bytes(vbuf.data(), nbytes));
@@ -1058,23 +1058,21 @@ bool lag_operand(const dftu_series& a, bool ticks) {
 // row next to a null left null.
 dftu_series* half_lag(const dftu_series& a,
                       void (*fill)(const dftu_series&, void*, std::uint8_t*)) {
-    dftu_series* out = alloc_like(&a, false);
-    auto vbuf = new_bitmap(a.length);
-    fill(a, writable(out->data), writable(vbuf));
-    attach_bitmap(out, std::move(vbuf));
-    return out;
+    Series out{alloc_like(&a, false)};
+    if (!out.valid()) return nullptr;
+    BufferView vbuf = or_empty(try_make_bitmap(a.length));
+    if (!vbuf.block()) return nullptr;
+    fill(a, writable(out.handle()->data), writable(vbuf));
+    attach_bitmap(out.handle(), std::move(vbuf));
+    return out.release();
 }
 
 // Allocate a Float64 output of length a.length (no validity) and widen a's
 // values into it.
 dftu_series* widen_to_f64(const dftu_series* a) {
-    auto* out = new dftu_series();
-    out->type = TypeId::Float64;
-    out->encoding = Encoding::Flat;
-    out->length = a->length;
-    out->null_count = a->null_count;
-    out->validity = a->validity;
-    out->data = new_buffer(buffer_bytes(TypeId::Float64, a->length));
+    dftu_series* const out = new_flat_like(
+        *a, TypeId::Float64, buffer_bytes(TypeId::Float64, a->length));
+    if (!out) return nullptr;
     auto* o = reinterpret_cast<double*>(writable(out->data));
     DFTRACER_UTILS_NUMERIC_DISPATCH(a->type, widen_f64, *a, o)
     return out;
@@ -1082,51 +1080,76 @@ dftu_series* widen_to_f64(const dftu_series* a) {
 
 }  // namespace
 
-Series abs(const Series& v) { return Series{dftu_series_abs(v.handle())}; }
-Series clip(const Series& v, dftu_scalar lo, dftu_scalar hi) {
-    return Series{dftu_series_clip(v.handle(), lo, hi)};
+Series abs(const Series& v) {
+    return Series{entry(dftu_series_abs, v.handle())};
 }
-Series round(const Series& v) { return Series{dftu_series_round(v.handle())}; }
+Series clip(const Series& v, dftu_scalar lo, dftu_scalar hi) {
+    return Series{entry(dftu_series_clip, v.handle(), lo, hi)};
+}
+Series round(const Series& v) {
+    return Series{entry(dftu_series_round, v.handle())};
+}
 Series fillna(const Series& v, dftu_scalar fill) {
-    return Series{dftu_series_fillna(v.handle(), fill)};
+    return Series{entry(dftu_series_fillna, v.handle(), fill)};
 }
 Series cumsum(const Series& v) {
-    return Series{dftu_series_cumsum(v.handle())};
+    return Series{entry(dftu_series_cumsum, v.handle())};
 }
 Series cummax(const Series& v) {
-    return Series{dftu_series_cummax(v.handle())};
+    return Series{entry(dftu_series_cummax, v.handle())};
 }
 Series cummin(const Series& v) {
-    return Series{dftu_series_cummin(v.handle())};
+    return Series{entry(dftu_series_cummin, v.handle())};
 }
 Series cum_prod(const Series& v) {
-    return Series{dftu_series_cum_prod(v.handle())};
+    return Series{entry(dftu_series_cum_prod, v.handle())};
 }
 Series cum_count(const Series& v) {
-    return Series{dftu_series_cum_count(v.handle())};
+    return Series{entry(dftu_series_cum_count, v.handle())};
 }
-Series ceil(const Series& v) { return Series{dftu_series_ceil(v.handle())}; }
-Series floor(const Series& v) { return Series{dftu_series_floor(v.handle())}; }
-Series trunc(const Series& v) { return Series{dftu_series_trunc(v.handle())}; }
-Series sign(const Series& v) { return Series{dftu_series_sign(v.handle())}; }
+Series ceil(const Series& v) {
+    return Series{entry(dftu_series_ceil, v.handle())};
+}
+Series floor(const Series& v) {
+    return Series{entry(dftu_series_floor, v.handle())};
+}
+Series trunc(const Series& v) {
+    return Series{entry(dftu_series_trunc, v.handle())};
+}
+Series sign(const Series& v) {
+    return Series{entry(dftu_series_sign, v.handle())};
+}
 Series negate(const Series& v) {
-    return Series{dftu_series_negate(v.handle())};
+    return Series{entry(dftu_series_negate, v.handle())};
 }
-Series diff(const Series& v) { return Series{dftu_series_diff(v.handle())}; }
+Series diff(const Series& v) {
+    return Series{entry(dftu_series_diff, v.handle())};
+}
 Series pct_change(const Series& v) {
-    return Series{dftu_series_pct_change(v.handle())};
+    return Series{entry(dftu_series_pct_change, v.handle())};
 }
-Series sqrt(const Series& v) { return Series{dftu_series_sqrt(v.handle())}; }
-Series exp(const Series& v) { return Series{dftu_series_exp(v.handle())}; }
-Series log(const Series& v) { return Series{dftu_series_log(v.handle())}; }
-Series log1p(const Series& v) { return Series{dftu_series_log1p(v.handle())}; }
-Series expm1(const Series& v) { return Series{dftu_series_expm1(v.handle())}; }
+Series sqrt(const Series& v) {
+    return Series{entry(dftu_series_sqrt, v.handle())};
+}
+Series exp(const Series& v) {
+    return Series{entry(dftu_series_exp, v.handle())};
+}
+Series log(const Series& v) {
+    return Series{entry(dftu_series_log, v.handle())};
+}
+Series log1p(const Series& v) {
+    return Series{entry(dftu_series_log1p, v.handle())};
+}
+Series expm1(const Series& v) {
+    return Series{entry(dftu_series_expm1, v.handle())};
+}
 
 }  // namespace dftracer::utils::dataframe
 
 using dftracer::utils::dataframe::TypeId;
 
 dftu_series* dftu_series_abs(const dftu_series* a) {
+    const dftracer::utils::dataframe::EntryName entry_name("abs");
     // A bool is its own absolute value, as pandas gives, in any encoding.
     if (a && a->type == TypeId::Bool) return dftu_series_share(a);
     DFTU_PER_CHUNK(a, dftu_series_abs);
@@ -1136,6 +1159,7 @@ dftu_series* dftu_series_abs(const dftu_series* a) {
     using namespace dftracer::utils::dataframe;
     if (a->encoding != Encoding::Flat || !is_numeric(a->type)) return nullptr;
     dftu_series* out = alloc_like(a, true);
+    if (!out) return nullptr;
     HWY_DYNAMIC_DISPATCH(AbsKernel)
     (static_cast<std::int32_t>(a->type), a->data.data(), writable(out->data),
      static_cast<std::size_t>(a->length));
@@ -1144,6 +1168,7 @@ dftu_series* dftu_series_abs(const dftu_series* a) {
 
 dftu_series* dftu_series_clip(const dftu_series* a, dftu_scalar lo,
                               dftu_scalar hi) {
+    const dftracer::utils::dataframe::EntryName entry_name("clip");
     using namespace dftracer::utils::dataframe;
     if (!a) return nullptr;
     DFTU_PER_CHUNK(a, dftu_series_clip, lo, hi);
@@ -1156,6 +1181,7 @@ dftu_series* dftu_series_clip(const dftu_series* a, dftu_scalar lo,
         a->type == TypeId::Bool)
         return nullptr;
     dftu_series* out = alloc_like(a, true);
+    if (!out) return nullptr;
     HWY_DYNAMIC_DISPATCH(ClipKernel)
     (static_cast<std::int32_t>(a->type), a->data.data(), lo, hi,
      writable(out->data), static_cast<std::size_t>(a->length));
@@ -1164,21 +1190,23 @@ dftu_series* dftu_series_clip(const dftu_series* a, dftu_scalar lo,
 
 // round, ceil, floor, trunc, sign and negate keep the type and differ only in
 // the kernel and whether Bool is a valid input.
-#define DFTRACER_UTILS_FLAT_UNARY_ENTRY(entry, kernel, NOT_BOOL)     \
-    dftu_series* entry(const dftu_series* a) {                       \
-        DFTU_PER_CHUNK(a, entry);                                    \
-        DFTU_DICTIONARY_ELEMENTWISE(a, entry);                       \
-        DFTU_FLAT_OPERAND(a, flat_a, entry(flat_a));                 \
-                                                                     \
-        using namespace dftracer::utils::dataframe;                  \
-        if (a->encoding != Encoding::Flat || !is_numeric(a->type) || \
-            (NOT_BOOL && a->type == TypeId::Bool))                   \
-            return nullptr;                                          \
-        dftu_series* out = alloc_like(a, true);                      \
-        HWY_DYNAMIC_DISPATCH(kernel)                                 \
-        (static_cast<std::int32_t>(a->type), a->data.data(),         \
-         writable(out->data), static_cast<std::size_t>(a->length));  \
-        return out;                                                  \
+#define DFTRACER_UTILS_FLAT_UNARY_ENTRY(entry, kernel, NOT_BOOL)        \
+    dftu_series* entry(const dftu_series* a) {                          \
+        const dftracer::utils::dataframe::EntryName entry_name(#entry); \
+        DFTU_PER_CHUNK(a, entry);                                       \
+        DFTU_DICTIONARY_ELEMENTWISE(a, entry);                          \
+        DFTU_FLAT_OPERAND(a, flat_a, entry(flat_a));                    \
+                                                                        \
+        using namespace dftracer::utils::dataframe;                     \
+        if (a->encoding != Encoding::Flat || !is_numeric(a->type) ||    \
+            (NOT_BOOL && a->type == TypeId::Bool))                      \
+            return nullptr;                                             \
+        dftu_series* out = alloc_like(a, true);                         \
+        if (!out) return nullptr;                                       \
+        HWY_DYNAMIC_DISPATCH(kernel)                                    \
+        (static_cast<std::int32_t>(a->type), a->data.data(),            \
+         writable(out->data), static_cast<std::size_t>(a->length));     \
+        return out;                                                     \
     }
 
 DFTRACER_UTILS_FLAT_UNARY_ENTRY(dftu_series_round, RoundKernel, false)
@@ -1195,6 +1223,7 @@ DFTRACER_UTILS_FLAT_UNARY_ENTRY(dftu_series_negate, NegateKernel, true)
 #undef DFTRACER_UTILS_FLAT_UNARY_ENTRY
 
 dftu_series* dftu_series_fillna(const dftu_series* a, dftu_scalar fill) {
+    const dftracer::utils::dataframe::EntryName entry_name("fillna");
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_fillna(flat_a, fill));
 
     using namespace dftracer::utils::dataframe;
@@ -1218,6 +1247,7 @@ dftu_series* dftu_series_fillna(const dftu_series* a, dftu_scalar fill) {
     if (fill.kind == DFTU_SCALAR_TAG_STR || fill.kind == DFTU_SCALAR_TAG_ERR)
         return nullptr;
     dftu_series* out = alloc_like(a, false);
+    if (!out) return nullptr;
     HWY_DYNAMIC_DISPATCH(FillKernel)
     (static_cast<std::int32_t>(a->type), a->data.data(),
      a->validity.block() ? a->validity.data() : nullptr, fill,
@@ -1368,7 +1398,9 @@ bool sum_rows(const T* in, const std::uint8_t* valid, T* out,
 // whose sum does not fit T is null.
 template <class T, class Step>
 dftu_series* cumsum_rows(const dftu_series& a, Step& sum) {
-    dftu_series* out = alloc_like(&a, true);
+    Series made{alloc_like(&a, true)};
+    if (!made.valid()) return nullptr;
+    dftu_series* out = made.handle();
     keep_time_params(out, &a);
     const T* in = reinterpret_cast<const T*>(a.data.data());
     const std::uint8_t* present =
@@ -1377,22 +1409,22 @@ dftu_series* cumsum_rows(const dftu_series& a, Step& sum) {
     std::uint64_t sizes = 0;
     if (sum_rows(in, present, reinterpret_cast<T*>(writable(out->data)), 0,
                  a.length, sum, sizes))
-        return out;
-    dstd::Vector<std::uint8_t> valid(buffer_bytes(TypeId::Bool, a.length), 0);
+        return made.release();
+    BufferView bits = or_empty(try_make_bitmap(a.length));
+    if (!bits.block()) return nullptr;
+    std::uint8_t* valid = writable(bits);
     std::int64_t nulls = 0;
     for (std::int64_t i = 0; i < a.length; ++i) {
         const bool is_present = is_valid(a, i);
         if (is_present) again.add(in[i]);
         if (is_present && again.fits())
-            valid[static_cast<std::size_t>(i >> 3)] |=
-                static_cast<std::uint8_t>(1u << (i & 7));
+            valid[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
         else
             ++nulls;
     }
-    out->validity = new_buffer(valid.size());
-    std::memcpy(writable(out->validity), valid.data(), valid.size());
+    out->validity = std::move(bits);
     out->null_count = nulls;
-    return out;
+    return made.release();
 }
 
 // The running sums of `n` integers, in parallel. False when one of them does
@@ -1440,6 +1472,7 @@ template <class T, class Step>
 dftu_series* integer_cumsum(const dftu_series& a, Step& sum) {
     if (a.validity.block()) return cumsum_rows<T>(a, sum);
     dftu_series* out = alloc_like(&a, false);
+    if (!out) return nullptr;
     keep_time_params(out, &a);
     if (dense_cumsum<T, Step>(reinterpret_cast<const T*>(a.data.data()),
                               reinterpret_cast<T*>(writable(out->data)),
@@ -1469,11 +1502,13 @@ Series cumsum_on(const Series& v, IntegerSum& so_far) {
 #define DFTRACER_UTILS_CUM_SCAN_ENTRY(entry, kernel, one, half, temporal,  \
                                       bool_out, widen)                     \
     dftu_series* entry(const dftu_series* a) {                             \
+        const dftracer::utils::dataframe::EntryName entry_name(#entry);    \
         DFTU_FLAT_OPERAND(a, flat_a, entry(flat_a));                       \
                                                                            \
         using namespace dftracer::utils::dataframe;                        \
         if (a->type == TypeId::Float16 && a->encoding == Encoding::Flat) { \
             dftu_series* out = alloc_like(a, true);                        \
+            if (!out) return nullptr;                                      \
             half(*a, writable(out->data));                                 \
             return out;                                                    \
         }                                                                  \
@@ -1490,6 +1525,7 @@ Series cumsum_on(const Series& v, IntegerSum& so_far) {
             to == a->type                                                  \
                 ? alloc_like(a, true)                                      \
                 : new_flat_like(*a, to, buffer_bytes(to, a->length));      \
+        if (!out) return nullptr;                                          \
         if (ticks) keep_time_params(out, a);                               \
         if (to != a->type)                                                 \
             DFTRACER_UTILS_NUMERIC_DISPATCH(phys, widen_cells, *a,         \
@@ -1513,6 +1549,7 @@ static DFTRACER_UTILS_CUM_SCAN_ENTRY(cumsum_scan, CumSumKernel, cumsum_one,
                                      widen_running)
 
     dftu_series* dftu_series_cumsum(const dftu_series* a) {
+    const dftracer::utils::dataframe::EntryName entry_name("cumsum");
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_cumsum(flat_a));
     using namespace dftracer::utils::dataframe;
     if (a->encoding == Encoding::Flat) {
@@ -1559,16 +1596,14 @@ DFTRACER_UTILS_CUM_SCAN_ENTRY(dftu_series_cum_prod, CumProdKernel, cumprod_one,
 constexpr std::int64_t CUM_ONE_SCAN_GRAIN = 1 << 20;
 
 dftu_series* dftu_series_cum_count(const dftu_series* a) {
+    const dftracer::utils::dataframe::EntryName entry_name("cum_count");
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_cum_count(flat_a));
 
     using namespace dftracer::utils::dataframe;
     if (a->encoding != Encoding::Flat) return nullptr;
-    auto* out = new dftu_series();
-    out->type = TypeId::Int64;
-    out->encoding = Encoding::Flat;
-    out->length = a->length;
-    out->null_count = 0;
-    out->data = new_buffer(buffer_bytes(TypeId::Int64, a->length));
+    dftu_series* const out = new_flat(TypeId::Int64, a->length,
+                                      buffer_bytes(TypeId::Int64, a->length));
+    if (!out) return nullptr;
     auto* o = reinterpret_cast<std::int64_t*>(writable(out->data));
     parallel_prefix_scan<std::int64_t>(
         a->length, CUM_ONE_SCAN_GRAIN, 0,
@@ -1588,6 +1623,7 @@ dftu_series* dftu_series_cum_count(const dftu_series* a) {
 }
 
 dftu_series* dftu_series_diff(const dftu_series* a) {
+    const dftracer::utils::dataframe::EntryName entry_name("diff");
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_diff(flat_a));
 
     using namespace dftracer::utils::dataframe;
@@ -1603,22 +1639,21 @@ dftu_series* dftu_series_diff(const dftu_series* a) {
     // int8 and int16, Float64 for every other integer and a float its own
     // width. It never wraps: it is exact in 128 bits and rounded once.
     const bool wide = !ticks && !is_float_id(a->type);
-    dftu_series* out;
+    const TypeId to = ticks  ? TypeId::Duration
+                      : wide ? diff_type(a->type)
+                             : a->type;
+    // A date or a time stores 4 bytes and its Duration takes 8.
+    Series made{new_flat(to, a->length, buffer_bytes(to, a->length))};
+    if (!made.valid()) return nullptr;
+    dftu_series* const out = made.handle();
     std::int64_t scale = 1;
     if (ticks) {
-        // A date or a time stores 4 bytes and its Duration takes 8.
-        out = new_flat_like(*a, TypeId::Duration,
-                            buffer_bytes(TypeId::Int64, a->length));
         const TimeUnit unit = date_diff_unit(a->type, a->time_unit());
         out->set_time_unit(unit);
         scale = tick_nanos(a->type, a->time_unit()) / nanos_per_unit(unit);
-    } else if (wide) {
-        const TypeId to = diff_type(a->type);
-        out = new_flat_like(*a, to, buffer_bytes(to, a->length));
-    } else {
-        out = alloc_like(a, false);
     }
-    auto vbuf = new_bitmap(a->length);
+    BufferView vbuf = or_empty(try_make_bitmap(a->length));
+    if (!vbuf.block()) return nullptr;
     if (!a->validity.block()) {
         // Dense column: fill validity in bulk and let the branch-free data-only
         // diff auto-vectorize. null_count is exactly 1 (row 0).
@@ -1649,10 +1684,11 @@ dftu_series* dftu_series_diff(const dftu_series* a) {
         }
         attach_bitmap(out, std::move(vbuf));
     }
-    return out;
+    return made.release();
 }
 
 dftu_series* dftu_series_pct_change(const dftu_series* a) {
+    const dftracer::utils::dataframe::EntryName entry_name("pct_change");
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_pct_change(flat_a));
 
     using namespace dftracer::utils::dataframe;
@@ -1665,13 +1701,11 @@ dftu_series* dftu_series_pct_change(const dftu_series* a) {
     const TypeId phys = physical_type(a->type);
     const TypeId to =
         a->type == TypeId::Float32 ? TypeId::Float32 : TypeId::Float64;
-    auto* out = new dftu_series();
-    out->type = to;
-    out->encoding = Encoding::Flat;
-    out->length = a->length;
-    out->null_count = 0;
-    out->data = new_buffer(buffer_bytes(to, a->length));
-    auto vbuf = new_bitmap(a->length);
+    Series made{new_flat(to, a->length, buffer_bytes(to, a->length))};
+    if (!made.valid()) return nullptr;
+    dftu_series* const out = made.handle();
+    BufferView vbuf = or_empty(try_make_bitmap(a->length));
+    if (!vbuf.block()) return nullptr;
     void* o = writable(out->data);
     if (!a->validity.block()) {
         // Dense column: bulk validity + branch-free data-only pct_change.
@@ -1685,7 +1719,7 @@ dftu_series* dftu_series_pct_change(const dftu_series* a) {
                                         writable(vbuf))
         attach_bitmap(out, std::move(vbuf));
     }
-    return out;
+    return made.release();
 }
 
 // A Float64 copy of a flat numeric column, null for any other column.
@@ -1699,19 +1733,20 @@ static dftu_series* widen_numeric_f64(const dftu_series* a) {
 
 // sqrt, exp and log widen to a Float64 buffer and run their kernel on it in
 // place, so one body spells all three.
-#define DFTRACER_UTILS_F64_KERNEL_ENTRY(entry, kernel)   \
-    dftu_series* entry(const dftu_series* a) {           \
-        DFTU_PER_CHUNK(a, entry);                        \
-        DFTU_DICTIONARY_ELEMENTWISE(a, entry);           \
-        DFTU_FLAT_OPERAND(a, flat_a, entry(flat_a));     \
-                                                         \
-        using namespace dftracer::utils::dataframe;      \
-        dftu_series* out = widen_numeric_f64(a);         \
-        if (!out) return nullptr;                        \
-        HWY_DYNAMIC_DISPATCH(kernel)                     \
-        (reinterpret_cast<double*>(writable(out->data)), \
-         static_cast<std::size_t>(a->length));           \
-        return out;                                      \
+#define DFTRACER_UTILS_F64_KERNEL_ENTRY(entry, kernel)                  \
+    dftu_series* entry(const dftu_series* a) {                          \
+        const dftracer::utils::dataframe::EntryName entry_name(#entry); \
+        DFTU_PER_CHUNK(a, entry);                                       \
+        DFTU_DICTIONARY_ELEMENTWISE(a, entry);                          \
+        DFTU_FLAT_OPERAND(a, flat_a, entry(flat_a));                    \
+                                                                        \
+        using namespace dftracer::utils::dataframe;                     \
+        dftu_series* out = widen_numeric_f64(a);                        \
+        if (!out) return nullptr;                                       \
+        HWY_DYNAMIC_DISPATCH(kernel)                                    \
+        (reinterpret_cast<double*>(writable(out->data)),                \
+         static_cast<std::size_t>(a->length));                          \
+        return out;                                                     \
     }
 
 DFTRACER_UTILS_F64_KERNEL_ENTRY(dftu_series_sqrt, SqrtKernel)
@@ -1723,18 +1758,19 @@ DFTRACER_UTILS_F64_KERNEL_ENTRY(dftu_series_log, LogKernel)
 
 // log1p and expm1 stay precise for a tiny x, where log(1 + x) and exp(x) - 1
 // lose every digit; libm gives them, one value at a time.
-#define DFTRACER_UTILS_F64_SCALAR_ENTRY(entry, fn)                    \
-    dftu_series* entry(const dftu_series* a) {                        \
-        DFTU_PER_CHUNK(a, entry);                                     \
-        DFTU_DICTIONARY_ELEMENTWISE(a, entry);                        \
-        DFTU_FLAT_OPERAND(a, flat_a, entry(flat_a));                  \
-                                                                      \
-        using namespace dftracer::utils::dataframe;                   \
-        dftu_series* out = widen_numeric_f64(a);                      \
-        if (!out) return nullptr;                                     \
-        double* p = reinterpret_cast<double*>(writable(out->data));   \
-        for (std::int64_t i = 0; i < a->length; ++i) p[i] = fn(p[i]); \
-        return out;                                                   \
+#define DFTRACER_UTILS_F64_SCALAR_ENTRY(entry, fn)                      \
+    dftu_series* entry(const dftu_series* a) {                          \
+        const dftracer::utils::dataframe::EntryName entry_name(#entry); \
+        DFTU_PER_CHUNK(a, entry);                                       \
+        DFTU_DICTIONARY_ELEMENTWISE(a, entry);                          \
+        DFTU_FLAT_OPERAND(a, flat_a, entry(flat_a));                    \
+                                                                        \
+        using namespace dftracer::utils::dataframe;                     \
+        dftu_series* out = widen_numeric_f64(a);                        \
+        if (!out) return nullptr;                                       \
+        double* p = reinterpret_cast<double*>(writable(out->data));     \
+        for (std::int64_t i = 0; i < a->length; ++i) p[i] = fn(p[i]);   \
+        return out;                                                     \
     }
 
 DFTRACER_UTILS_F64_SCALAR_ENTRY(dftu_series_log1p, std::log1p)
@@ -1752,19 +1788,15 @@ dftu_series* math_unary(const dftu_series* a, F f) {
     if (a->encoding != Encoding::Flat || !is_numeric_dispatchable(a->type))
         return nullptr;
     if (a->type == TypeId::Float32) {
-        auto* out = new dftu_series();
-        out->type = TypeId::Float32;
-        out->encoding = Encoding::Flat;
-        out->length = a->length;
-        out->null_count = a->null_count;
-        out->validity = a->validity;
-        out->data = new_buffer(buffer_bytes(TypeId::Float32, a->length));
+        dftu_series* const out = alloc_like(a, true);
+        if (!out) return nullptr;
         const auto* in = reinterpret_cast<const float*>(a->data.data());
         auto* o = reinterpret_cast<float*>(writable(out->data));
         for (std::int64_t i = 0; i < a->length; ++i) o[i] = f(in[i]);
         return out;
     }
     dftu_series* out = widen_to_f64(a);
+    if (!out) return nullptr;
     auto* p = reinterpret_cast<double*>(writable(out->data));
     for (std::int64_t i = 0; i < a->length; ++i) p[i] = f(p[i]);
     return out;
@@ -1773,12 +1805,13 @@ dftu_series* math_unary(const dftu_series* a, F f) {
 }  // namespace
 
 // The libm unary ops differ only in the call they make on each value.
-#define DFTRACER_UTILS_MATH_UNARY(entry, expr)             \
-    dftu_series* entry(const dftu_series* a) {             \
-        DFTU_PER_CHUNK(a, entry);                          \
-        DFTU_DICTIONARY_ELEMENTWISE(a, entry);             \
-        DFTU_FLAT_OPERAND(a, flat_a, entry(flat_a));       \
-        return math_unary(a, [](auto x) { return expr; }); \
+#define DFTRACER_UTILS_MATH_UNARY(entry, expr)                          \
+    dftu_series* entry(const dftu_series* a) {                          \
+        const dftracer::utils::dataframe::EntryName entry_name(#entry); \
+        DFTU_PER_CHUNK(a, entry);                                       \
+        DFTU_DICTIONARY_ELEMENTWISE(a, entry);                          \
+        DFTU_FLAT_OPERAND(a, flat_a, entry(flat_a));                    \
+        return math_unary(a, [](auto x) { return expr; });              \
     }
 
 // The ones whose body is `std::<fn>(x)`, the C name spelled as in the API.
@@ -1873,13 +1906,9 @@ dftu_series* bit_count_series(const dftu_series* a, BitCount k) {
     using namespace dftracer::utils::dataframe;
     if (a->encoding != Encoding::Flat || !is_bit_count_type(a->type))
         return nullptr;
-    auto* out = new dftu_series();
-    out->type = TypeId::Uint32;
-    out->encoding = Encoding::Flat;
-    out->length = a->length;
-    out->null_count = a->null_count;
-    out->validity = a->validity;
-    out->data = new_buffer(buffer_bytes(TypeId::Uint32, a->length));
+    dftu_series* const out = new_flat_like(
+        *a, TypeId::Uint32, buffer_bytes(TypeId::Uint32, a->length));
+    if (!out) return nullptr;
     auto* o = reinterpret_cast<std::uint32_t*>(writable(out->data));
     const void* in = a->data.data();
     switch (a->type) {
@@ -1927,31 +1956,43 @@ dftu_series* bit_count_series(const dftu_series* a, BitCount k) {
 }  // namespace
 
 dftu_series* dftu_series_bitwise_count_ones(const dftu_series* a) {
+    const dftracer::utils::dataframe::EntryName entry_name(
+        "bitwise_count_ones");
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_bitwise_count_ones(flat_a));
     return bit_count_series(a, BitCount::Ones);
 }
 
 dftu_series* dftu_series_bitwise_count_zeros(const dftu_series* a) {
+    const dftracer::utils::dataframe::EntryName entry_name(
+        "bitwise_count_zeros");
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_bitwise_count_zeros(flat_a));
     return bit_count_series(a, BitCount::Zeros);
 }
 
 dftu_series* dftu_series_bitwise_leading_ones(const dftu_series* a) {
+    const dftracer::utils::dataframe::EntryName entry_name(
+        "bitwise_leading_ones");
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_bitwise_leading_ones(flat_a));
     return bit_count_series(a, BitCount::LeadingOnes);
 }
 
 dftu_series* dftu_series_bitwise_leading_zeros(const dftu_series* a) {
+    const dftracer::utils::dataframe::EntryName entry_name(
+        "bitwise_leading_zeros");
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_bitwise_leading_zeros(flat_a));
     return bit_count_series(a, BitCount::LeadingZeros);
 }
 
 dftu_series* dftu_series_bitwise_trailing_ones(const dftu_series* a) {
+    const dftracer::utils::dataframe::EntryName entry_name(
+        "bitwise_trailing_ones");
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_bitwise_trailing_ones(flat_a));
     return bit_count_series(a, BitCount::TrailingOnes);
 }
 
 dftu_series* dftu_series_bitwise_trailing_zeros(const dftu_series* a) {
+    const dftracer::utils::dataframe::EntryName entry_name(
+        "bitwise_trailing_zeros");
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_bitwise_trailing_zeros(flat_a));
     return bit_count_series(a, BitCount::TrailingZeros);
 }

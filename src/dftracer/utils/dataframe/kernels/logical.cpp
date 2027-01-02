@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/kernels/logical.h>
 #include <dftracer/utils/dstd/bits.h>
 
@@ -75,13 +76,14 @@ HWY_EXPORT(NotBytes);
 
 Series logical_and(const Series& a, const Series& b) {
     return Series{
-        dftu_series_logical(a.handle(), b.handle(), DFTU_LOGICAL_AND)};
+        entry(dftu_series_logical, a.handle(), b.handle(), DFTU_LOGICAL_AND)};
 }
 Series logical_or(const Series& a, const Series& b) {
-    return Series{dftu_series_logical(a.handle(), b.handle(), DFTU_LOGICAL_OR)};
+    return Series{
+        entry(dftu_series_logical, a.handle(), b.handle(), DFTU_LOGICAL_OR)};
 }
 Series logical_not(const Series& a) {
-    return Series{dftu_series_logical_not(a.handle())};
+    return Series{entry(dftu_series_logical_not, a.handle())};
 }
 
 }  // namespace dftracer::utils::dataframe
@@ -110,16 +112,17 @@ void set_validity(dftu_series* out,
 // Kleene AND/OR: a row is known when either side decides it (a valid NO for
 // AND, a valid YES for OR) or both are valid. A null row stores data 0, so a
 // selection over data bits alone never keeps it.
-void kleene(const dftu_series* a, const dftu_series* b, bool is_and,
+// False when there is no memory for the validity.
+bool kleene(const dftu_series* a, const dftu_series* b, bool is_and,
             dftu_series* out, std::size_t bytes) {
-    using dftracer::utils::dataframe::BufferView;
-    using dftracer::utils::dataframe::new_buffer;
     using dftracer::utils::dataframe::writable;
     const std::uint8_t* pa = a->data.data();
     const std::uint8_t* pb = b->data.data();
     const std::uint8_t* va = a->validity.block() ? a->validity.data() : nullptr;
     const std::uint8_t* vb = b->validity.block() ? b->validity.data() : nullptr;
-    BufferView valid = new_buffer(bytes);
+    auto valid = dftracer::utils::dataframe::or_empty(
+        dftracer::utils::dataframe::try_make_buffer(bytes));
+    if (!valid.block()) return false;
     std::uint8_t* po = writable(out->data);
     std::uint8_t* pv = writable(valid);
     for (std::size_t i = 0; i < bytes; ++i) {
@@ -134,21 +137,21 @@ void kleene(const dftu_series* a, const dftu_series* b, bool is_and,
     }
     mask_tail(po, out->length);
     set_validity(out, std::move(valid), bytes);
+    return true;
 }
 
 }  // namespace
 
 dftu_series* dftu_series_logical(const dftu_series* a, const dftu_series* b,
                                  dftu_logical_op op) {
+    const dftracer::utils::dataframe::EntryName entry_name("logical");
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_logical(flat_a, b, op));
     DFTU_FLAT_OPERAND(b, flat_b, dftu_series_logical(a, flat_b, op));
 
     using namespace dftracer::utils::dataframe;
     using dftracer::utils::dataframe::buffer_bytes;
-    using dftracer::utils::dataframe::BufferView;
     using dftracer::utils::dataframe::Encoding;
     using dftracer::utils::dataframe::LogicalOp;
-    using dftracer::utils::dataframe::new_buffer;
     using dftracer::utils::dataframe::TypeId;
     using dftracer::utils::dataframe::writable;
     if (a->encoding != Encoding::Flat || b->encoding != Encoding::Flat)
@@ -159,18 +162,16 @@ dftu_series* dftu_series_logical(const dftu_series* a, const dftu_series* b,
         op > static_cast<std::int32_t>(LogicalOp::Or))
         return nullptr;
 
-    auto* out = new dftu_series();
-    out->type = TypeId::Bool;
-    out->encoding = Encoding::Flat;
-    out->length = a->length;
-    std::size_t bytes = buffer_bytes(TypeId::Bool, a->length);
-    out->data = new_buffer(bytes);
+    const std::size_t bytes = buffer_bytes(TypeId::Bool, a->length);
+    Series made{new_flat(TypeId::Bool, a->length, bytes)};
+    if (!made.valid()) return nullptr;
+    dftu_series* const out = made.handle();
 
-    if (a->validity.block() || b->validity.block()) {
-        kleene(a, b, op == static_cast<std::int32_t>(LogicalOp::And), out,
-               bytes);
-        return out;
-    }
+    if (a->validity.block() || b->validity.block())
+        return kleene(a, b, op == static_cast<std::int32_t>(LogicalOp::And),
+                      out, bytes)
+                   ? made.release()
+                   : nullptr;
     const std::uint8_t* pa = a->data.data();
     const std::uint8_t* pb = b->data.data();
     std::uint8_t* po = writable(out->data);
@@ -182,28 +183,24 @@ dftu_series* dftu_series_logical(const dftu_series* a, const dftu_series* b,
             HWY_DYNAMIC_DISPATCH(OrBytes)(pa, pb, po, bytes);
             break;
     }
-    return out;
+    return made.release();
 }
 
 dftu_series* dftu_series_logical_not(const dftu_series* a) {
+    const dftracer::utils::dataframe::EntryName entry_name("logical_not");
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_logical_not(flat_a));
 
     using namespace dftracer::utils::dataframe;
     using dftracer::utils::dataframe::buffer_bytes;
-    using dftracer::utils::dataframe::BufferView;
     using dftracer::utils::dataframe::Encoding;
-    using dftracer::utils::dataframe::new_buffer;
     using dftracer::utils::dataframe::TypeId;
     using dftracer::utils::dataframe::writable;
     if (a->encoding != Encoding::Flat || a->type != TypeId::Bool)
         return nullptr;
 
-    auto* out = new dftu_series();
-    out->type = TypeId::Bool;
-    out->encoding = Encoding::Flat;
-    out->length = a->length;
-    std::size_t bytes = buffer_bytes(TypeId::Bool, a->length);
-    out->data = new_buffer(bytes);
+    const std::size_t bytes = buffer_bytes(TypeId::Bool, a->length);
+    dftu_series* const out = new_flat(TypeId::Bool, a->length, bytes);
+    if (!out) return nullptr;
 
     const std::uint8_t* pa = a->data.data();
     std::uint8_t* po = writable(out->data);

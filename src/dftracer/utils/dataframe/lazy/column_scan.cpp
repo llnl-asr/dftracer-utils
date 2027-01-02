@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/numpy_types.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/scalar.h>
+#include <dftracer/utils/dataframe/kernels/cast.h>
 #include <dftracer/utils/dataframe/kernels/elementwise.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/lazy/numeric.h>
@@ -93,6 +95,7 @@ class ColumnScanCursor : public EndingCursor {
         co_return scan(std::move(none));
     }
 
+    dstd::StringView step_name() const override { return "column_op"; }
     void close() override {
         in_.reset();
         carry_ = Series();
@@ -104,10 +107,14 @@ class ColumnScanCursor : public EndingCursor {
         if (carry_mode_ == Carry::Sum) {
             Series& column = m.columns[column_];
             const TypeId wide = running_type(column.type());
-            column = cumsum_on(
-                (column.type() == wide ? column.share() : column.cast(wide))
-                    .materialize(),
-                sum_);
+            if (column.type() != wide) {
+                DFTRACER_UTILS_TRY(column, try_cast(column, wide));
+            }
+            if (!column.is_flat()) {
+                DFTRACER_UTILS_TRY(column, try_materialize(*column.handle()));
+            }
+            DFTRACER_UTILS_TRY(
+                column, try_series([&] { return cumsum_on(column, sum_); }));
             m.ordering = Ordering::Unordered;
             return MorselResult(std::move(m));
         }
@@ -115,10 +122,11 @@ class ColumnScanCursor : public EndingCursor {
         // A carried output wider than the column (a running product of Int32
         // is Int64) meets the next morsel in its own type; the widened cells
         // multiply to the same values.
-        const Series col = held > 0 && carry_mode_ == Carry::Output &&
-                                   carry_.type() != m.columns[column_].type()
-                               ? m.columns[column_].cast(carry_.type())
-                               : m.columns[column_].share();
+        Series col = m.columns[column_].share();
+        if (held > 0 && carry_mode_ == Carry::Output &&
+            carry_.type() != col.type()) {
+            DFTRACER_UTILS_TRY(col, try_cast(col, carry_.type()));
+        }
         Series whole;
         if (held > 0) {
             const dstd::Vector<const Series*> parts{&carry_, &col};
@@ -131,12 +139,12 @@ class ColumnScanCursor : public EndingCursor {
         dftu_op_arg arg{};
         arg.args[1].i64 = shift_;
         const dftu_series* in[1] = {whole.handle()};
-        dftu_series* raw = dftu_op_run(op_.get(), in, 1, &arg);
-        if (!raw)
+        DFTRACER_UTILS_TRY(Series res,
+                           try_entry(dftu_op_run, op_.get(), in, 1u, &arg));
+        if (!res.valid())
             return common::make_error<
                 "lazy frame op 'dftu.frame.column_op' failed: the op returned "
                 "no column">(common::ErrorCode::Internal);
-        Series res{raw};
         if (res.length() != whole.length())
             return common::make_error<
                 "lazy frame op 'dftu.frame.column_op' failed: the op is not "
@@ -144,15 +152,18 @@ class ColumnScanCursor : public EndingCursor {
         if (carry_mode_ == Carry::Output) {
             for (std::int64_t i = res.length() - 1; i >= 0; --i) {
                 if (res.is_null(i)) continue;
-                carry_ = res.slice(i, 1);
+                DFTRACER_UTILS_TRY(carry_, try_slice(*res.handle(), i, 1));
                 break;
             }
         } else if (keep_ > 0) {
             const std::int64_t k = std::min(keep_, whole.length());
-            carry_ = whole.slice(whole.length() - k, k);
+            DFTRACER_UTILS_TRY(
+                carry_, try_slice(*whole.handle(), whole.length() - k, k));
         }
-        m.columns[column_] =
-            held > 0 ? res.slice(held, m.rows) : std::move(res);
+        if (held > 0) {
+            DFTRACER_UTILS_TRY(res, try_slice(*res.handle(), held, m.rows));
+        }
+        m.columns[column_] = std::move(res);
         m.ordering = Ordering::Unordered;
         return MorselResult(std::move(m));
     }
@@ -203,8 +214,9 @@ class SeriesColumnCursor : public EndingCursor {
         if (offset_ + m->rows > operand_.columns[0].length())
             co_return invalid_argument<
                 "with_column: the column is shorter than the frame">();
-        Series part =
-            std::move(operand_.slice(offset_, m->rows).columns.front());
+        auto sliced = try_slice({}, operand_, offset_, m->rows);
+        if (!sliced) co_return sliced.error();
+        Series part = std::move(sliced->columns.front());
         offset_ += m->rows;
         if (at_ < m->columns.size())
             m->columns[at_] = std::move(part);
@@ -214,6 +226,7 @@ class SeriesColumnCursor : public EndingCursor {
         co_return MorselResult(std::move(m));
     }
 
+    dstd::StringView step_name() const override { return "with_column"; }
     void close() override {
         in_.reset();
         operand_ = DataFrame();

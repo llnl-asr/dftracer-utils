@@ -3,7 +3,9 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/string_reader.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/kernels/string_ops.h>
 #include <dftracer/utils/dataframe/mask.h>
 #include <dftracer/utils/dataframe/query/vectorize.h>
@@ -49,7 +51,14 @@ bool comparable(const Series& col, const LiteralValue& v) {
            !std::holds_alternative<bool>(v);
 }
 
-Series unknown(std::int64_t rows) { return Series::nulls(TypeId::Bool, rows); }
+// UNKNOWN on every row. The data and the validity share one block of zeros.
+dstd::Result<Series> unknown(std::int64_t rows) {
+    DFTRACER_UTILS_TRY(BufferView zeros, try_make_bitmap(rows));
+    Series made = flat_over(TypeId::Bool, zeros, rows);
+    made.handle()->validity = std::move(zeros);
+    made.handle()->null_count = rows;
+    return made;
+}
 
 int cmp_code(CompareOp op) {
     switch (op) {
@@ -69,7 +78,9 @@ int cmp_code(CompareOp op) {
     return DFTU_CMP_EQ;
 }
 
-Series negate(Series s) { return Series{dftu_series_logical_not(s.handle())}; }
+dstd::Result<Series> negate(const Series& s) {
+    return try_entry(dftu_series_logical_not, s.handle());
+}
 
 // A type mismatch is UNKNOWN on every row, as in the row evaluator.
 dstd::Result<Series> compare_mask(const Series& col, CompareOp op,
@@ -82,15 +93,17 @@ dstd::Result<Series> compare_mask(const Series& col, CompareOp op,
         rhs.kind = DFTU_SCALAR_TAG_STR;
         rhs.len = static_cast<std::uint32_t>(lit.size());
         rhs.value.s = lit.data();
-        Series m{dftu_series_compare(
-            col.handle(), static_cast<dftu_cmp_op>(cmp_code(op)), rhs)};
+        DFTRACER_UTILS_TRY(
+            Series m, try_entry(dftu_series_compare, col.handle(),
+                                static_cast<dftu_cmp_op>(cmp_code(op)), rhs));
         if (!m.handle())
             return unsupported("no comparison kernel for the column type");
         return m;
     }
     if (is_bool(col) && eq) {
         const bool want = (op == CompareOp::Eq) == std::get<bool>(v);
-        return want ? col.share() : negate(col.share());
+        if (want) return col.share();
+        return negate(col);
     }
     if (is_bool(col)) {
         const Series* const col_ptr = &col;
@@ -98,9 +111,10 @@ dstd::Result<Series> compare_mask(const Series& col, CompareOp op,
                                   expr_lit_bool(std::get<bool>(v))),
                     dstd::Span<const Series* const>(&col_ptr, 1));
     }
-    Series m{dftu_series_compare(col.handle(),
+    DFTRACER_UTILS_TRY(Series m,
+                       try_entry(dftu_series_compare, col.handle(),
                                  static_cast<dftu_cmp_op>(cmp_code(op)),
-                                 number_scalar(v).value())};
+                                 number_scalar(v).value()));
     if (!m.handle())
         return unsupported("no comparison kernel for the column type");
     return m;
@@ -116,24 +130,32 @@ dstd::Result<Series> in_mask(const Series& col,
             if (const auto* lit = std::get_if<dstd::String>(&e.value))
                 set.insert(*lit);
         if (set.empty()) return unknown(col.length());
-        Series m{string_mask(col.handle(), [&set](dstd::StringView s) {
-            return set.contains(s);
-        })};
+        DFTRACER_UTILS_TRY(Series m, try_entry([&] {
+                               return string_mask(col.handle(),
+                                                  [&set](dstd::StringView s) {
+                                                      return set.contains(s);
+                                                  });
+                           }));
         if (!m.handle())
             return unsupported("no comparison kernel for the column type");
-        return negated ? negate(std::move(m)) : std::move(m);
+        if (negated) return negate(m);
+        return m;
     }
     dstd::Optional<Series> acc;
     for (const LiteralNode& e : arr.elements) {
         if (!comparable(col, e.value)) continue;
         dstd::Result<Series> m = compare_mask(col, CompareOp::Eq, e.value);
         if (!m) return m.error();
-        acc = acc ? Series{dftu_series_logical(acc->handle(), m->handle(),
-                                               DFTU_LOGICAL_OR)}
-                  : std::move(*m);
+        if (!acc) {
+            acc = std::move(*m);
+            continue;
+        }
+        DFTRACER_UTILS_TRY(acc, try_entry(dftu_series_logical, acc->handle(),
+                                          m->handle(), DFTU_LOGICAL_OR));
     }
     if (!acc) return unknown(col.length());
-    return negated ? negate(std::move(*acc)) : std::move(*acc);
+    if (negated) return negate(*acc);
+    return std::move(*acc);
 }
 
 template <class Leaf>
@@ -171,6 +193,7 @@ dstd::Result<Series> leaf_mask(const duql::detail::ExprLeaf& leaf,
     truths.reserve(quants.size());
     for (const TQuant* q : quants) {
         auto t = quantify(*q, inputs, cols, FRAME_ARGS_FALLBACK);
+        if (!t && t.error().is(dstd::Condition::OutOfMemory)) return t.error();
         if (!t) return unsupported(t.error().message());
         truths.push_back(std::move(*t));
     }
@@ -193,7 +216,7 @@ dstd::Result<Series> lower_logical(const duql::detail::QueryNode& left,
     if (!a) return a.error();
     dstd::Result<Series> c = lower(right, b);
     if (!c) return c.error();
-    return Series{dftu_series_logical(a->handle(), c->handle(), op)};
+    return try_entry(dftu_series_logical, a->handle(), c->handle(), op);
 }
 
 dstd::Result<Series> lower(const duql::detail::QueryNode& node,
@@ -223,8 +246,8 @@ dstd::Result<Series> lower(const duql::detail::QueryNode& node,
                             eval(expr_str_pattern(expr_col(0), n.compiled),
                                  dstd::Span<const Series* const>(&c_ptr, 1));
                         if (!m) return m.error();
-                        return n.negated ? negate(std::move(*m))
-                                         : std::move(*m);
+                        if (n.negated) return negate(*m);
+                        return m;
                     });
             } else if constexpr (std::is_same_v<T, duql::detail::AndNode>) {
                 return lower_logical(*n.left, *n.right, b, DFTU_LOGICAL_AND);
@@ -233,7 +256,7 @@ dstd::Result<Series> lower(const duql::detail::QueryNode& node,
             } else if constexpr (std::is_same_v<T, duql::detail::NotNode>) {
                 dstd::Result<Series> operand = lower(*n.operand, b);
                 if (!operand) return operand.error();
-                return negate(std::move(*operand));
+                return negate(*operand);
             } else {
                 return leaf_mask(n, b);
             }
@@ -268,12 +291,13 @@ dstd::Result<Series> evaluate_mask(const duql::detail::QueryNode& node,
     dstd::Result<Series> lowered = lower(node, batch);
     if (!lowered) return lowered.error();
     Series m = std::move(*lowered);
-    if (m.handle() && m.handle()->encoding != Encoding::Flat)
-        m = Series{dftu_series_materialize(m.handle())};
+    if (m.handle() && m.handle()->encoding != Encoding::Flat) {
+        DFTRACER_UTILS_TRY(m, try_materialize(*m.handle()));
+    }
     dftu_series* s = m.handle();
     if (!s || !s->validity.block()) return m;
     const std::size_t bytes = buffer_bytes(s->type, s->length);
-    auto data = new_buffer(bytes);
+    DFTRACER_UTILS_TRY(BufferView data, try_make_buffer(bytes));
     const std::uint8_t* pd = s->data.data();
     const std::uint8_t* pv = s->validity.data();
     std::uint8_t* po = writable(data);

@@ -22,6 +22,7 @@ using namespace dftracer::utils::dataframe;
 using test_types::frame;
 using test_types::i64s;
 using test_types::make_string;
+using test_types::null_column_like;
 
 namespace {
 

@@ -47,8 +47,10 @@
 #include <few_files.h>
 #include <instrumentation.h>
 #include <mmix_lcg.h>
+#include <span_list.h>
 #include <task_result.h>
 #if DFTRACER_UTILS_TEST_PROBES
+#include <dataframe/refuse_steps.h>
 #include <runtime/cap_wait.h>
 #endif
 
@@ -68,6 +70,7 @@ namespace {
 using test_types::out_of_order;
 using test_types::PartsWithIds;
 using test_types::texts_of;
+using test_types::untyped_nulls;
 
 struct Rng {
     std::uint64_t x;
@@ -372,7 +375,7 @@ Series text_column(int rows, int wide, char fill) {
     return Series::strings(s);
 }
 
-Series row_numbers(std::int64_t rows, std::int64_t from) {
+Series numbered_rows(std::int64_t rows, std::int64_t from) {
     dstd::Vector<std::int64_t> v;
     for (std::int64_t i = 0; i < rows; ++i) v.push_back(from + i);
     return Series::flat_i64(v.data(), rows);
@@ -447,8 +450,8 @@ class ListParts : public UndeclaredParts {
         dstd::Vector<std::int32_t> offsets;
         for (std::int32_t i = 0; i <= ROWS; ++i) offsets.push_back(i * ITEMS);
         return test_types::frame(
-            {"k", "v"}, row_numbers(ROWS, at * ROWS),
-            Series::list(offsets, row_numbers(ROWS * ITEMS, at)));
+            {"k", "v"}, numbered_rows(ROWS, at * ROWS),
+            Series::list(offsets, numbered_rows(ROWS * ITEMS, at)));
     }
     class Rows : public Cursor {
        public:
@@ -481,7 +484,7 @@ DataFrame placed_rows(std::int64_t rows, dstd::StringView group,
     return test_types::frame({"k", dstd::String(group), dstd::String(at)},
                              Series::flat_i64(k.data(), rows),
                              Series::flat_i64(g.data(), rows),
-                             row_numbers(rows, 0));
+                             numbered_rows(rows, 0));
 }
 
 // The two sides of a join. Each has rows with no match, and key 3 of the right
@@ -524,9 +527,10 @@ DataFrame wide_rows(std::int64_t rows, std::int64_t from, std::int64_t step,
                              Series::strings(t));
 }
 
-HashJoin make_join(const DataFrame& right, JoinHow how) {
-    return dftu_utils_test::ok(HashJoin::make(right.slice(0, right.num_rows()),
-                                              {"k"}, {"k"}, how, "_r"));
+HashJoin make_join(const DataFrame& right, JoinHow how,
+                   dstd::Vector<dstd::String> on = {"k"}) {
+    return dftu_utils_test::ok(
+        HashJoin::make(right.slice(0, right.num_rows()), on, on, how, "_r"));
 }
 
 DataFrame collected(const LazyFrame& plan, std::int64_t rows = 1000) {
@@ -622,7 +626,7 @@ dstd::Vector<std::int64_t> keys_no_split_cuts(std::size_t count,
     dstd::Vector<std::int64_t> out;
     dstd::String key;
     for (std::int64_t from = 0; out.size() < count; from += BATCH) {
-        const Series batch = row_numbers(BATCH, from);
+        const Series batch = numbered_rows(BATCH, from);
         for (std::int64_t i = 0; i < BATCH && out.size() < count; ++i) {
             key.clear();
             query::append_cell_key(key, batch, i);
@@ -635,14 +639,15 @@ dstd::Vector<std::int64_t> keys_no_split_cuts(std::size_t count,
     return out;
 }
 
-// A nest of left(k) and `right` on k under `budget`, ready to give its rows.
+// A join of left(k) and `right` on k under `budget`, ready to give its rows.
 dstd::UniquePtr<GraceJoin> spilled_nest(const DataFrame& left,
                                         const DataFrame& right,
                                         std::uint64_t budget,
-                                        std::int64_t morsel) {
+                                        std::int64_t morsel,
+                                        JoinHow how = JoinHow::Nest) {
     auto join = dftu_utils_test::ok(GraceJoin::make(
         dstd::to_strings(left.names), dstd::to_strings(right.names), {"k"},
-        {"k"}, JoinHow::Nest, "m", budget));
+        {"k"}, how, "m", budget));
     for (std::int64_t at = 0; at < right.num_rows(); at += morsel)
         dftu_utils_test::ok(join->add_right(
             right.slice(at, std::min(morsel, right.num_rows() - at))));
@@ -668,8 +673,8 @@ DataFrame fixed_rows(dstd::Span<const std::int64_t> keys, std::size_t large,
         {"k"}, Series::flat_i64(k.data(), static_cast<std::int64_t>(rows)));
     for (std::size_t c = 1; c < COLUMNS; ++c) {
         f.names.emplace_back(dstd::StringView(dstd::fmt<"v{}">(c)));
-        f.columns.push_back(row_numbers(static_cast<std::int64_t>(rows),
-                                        static_cast<std::int64_t>(c)));
+        f.columns.push_back(numbered_rows(static_cast<std::int64_t>(rows),
+                                          static_cast<std::int64_t>(c)));
     }
     return f;
 }
@@ -827,7 +832,7 @@ TEST_SUITE("join spill") {
         for (std::int64_t i = 0; i < PARTS; ++i) {
             const std::int64_t rows = i == LARGE_AT ? LARGE_ROWS : ROWS;
             dftu_utils_test::ok(
-                held->add(test_types::frame({"v"}, row_numbers(rows, next))));
+                held->add(test_types::frame({"v"}, numbered_rows(rows, next))));
             next += rows;
         }
         const auto bytes = test_types::spill_slot_bytes() - before;
@@ -856,14 +861,14 @@ TEST_SUITE("join spill") {
         dstd::Vector<DataFrame> parts;
         for (std::int64_t from : {std::int64_t{0}, ROWS / 2})
             parts.push_back(
-                test_types::frame({"k"}, row_numbers(ROWS / 2, from)));
+                test_types::frame({"k"}, numbered_rows(ROWS / 2, from)));
         // One row, so most partitions hold Int64 keys only.
         parts.push_back(test_types::frame(
-            {"k"}, row_numbers(1, ROWS).cast(TypeId::Float64)));
+            {"k"}, numbered_rows(1, ROWS).cast(TypeId::Float64)));
         const LazyFrame right =
             LazyFrame::scan(dstd::make_shared<UntypedParts>(std::move(parts)));
         const DataFrame left = test_types::frame(
-            {"k"}, row_numbers(ROWS, ROWS / 2).cast(TypeId::Float64));
+            {"k"}, numbered_rows(ROWS, ROWS / 2).cast(TypeId::Float64));
         for (const JoinHow how : HOWS) {
             CAPTURE(static_cast<int>(how));
             const LazyFrame plan = left.lazy().join(right, {"k"}, how);
@@ -885,14 +890,14 @@ TEST_SUITE("join spill") {
         };
         const auto mixed = [&](std::int64_t from) {
             dstd::Vector<Series> keys;
-            keys.push_back(row_numbers(ROWS / 2, from));
+            keys.push_back(numbered_rows(ROWS / 2, from));
             keys.push_back(
-                row_numbers(ROWS / 2, from + ROWS / 2).cast(TypeId::Uint64));
+                numbered_rows(ROWS / 2, from + ROWS / 2).cast(TypeId::Uint64));
             return from_parts(std::move(keys));
         };
         const auto floats = [&](std::int64_t from) {
             dstd::Vector<Series> keys;
-            keys.push_back(row_numbers(ROWS, from).cast(TypeId::Float64));
+            keys.push_back(numbered_rows(ROWS, from).cast(TypeId::Float64));
             return from_parts(std::move(keys));
         };
         for (const JoinHow how : HOWS)
@@ -987,10 +992,10 @@ TEST_SUITE("join spill") {
             values.push_back(
                 dstd::fmt<"{}{}">(dstd::String(1024, 'x'), i % 256));
         const DataFrame right =
-            test_types::frame({"k", "v"}, row_numbers(ROWS, 0),
+            test_types::frame({"k", "v"}, numbered_rows(ROWS, 0),
                               Series::strings(values).dictionary_encode());
         REQUIRE(right.columns[1].encoding() == Encoding::Dictionary);
-        const DataFrame left = test_types::frame({"k"}, row_numbers(64, 0));
+        const DataFrame left = test_types::frame({"k"}, numbered_rows(64, 0));
         const auto before = test_types::spill_slot_bytes();
         auto parts = test_types::morsels(
             left.lazy().memory_budget(MIB).join(right.lazy(), {"k"},
@@ -1006,8 +1011,8 @@ TEST_SUITE("join spill") {
         dstd::Vector<std::int64_t> down(ROWS);
         std::iota(down.rbegin(), down.rend(), std::int64_t{0});
         const DataFrame right = test_types::frame(
-            {"k"}, selection_over(row_numbers(ROWS, 0), down));
-        const DataFrame left = test_types::frame({"k"}, row_numbers(64, 0));
+            {"k"}, selection_over(numbered_rows(ROWS, 0), down));
+        const DataFrame left = test_types::frame({"k"}, numbered_rows(64, 0));
         const auto before = test_types::spill_slot_bytes();
         std::int64_t rows = 0;
         for (const auto& part : test_types::morsels(
@@ -1020,7 +1025,7 @@ TEST_SUITE("join spill") {
 
     TEST_CASE("a spilled semi or anti join matches a null key when asked") {
         constexpr std::int64_t N = 4096;
-        Series with_nulls = row_numbers(N, 0);
+        Series with_nulls = numbered_rows(N, 0);
         const dstd::Vector<std::uint8_t> valid(N / 8, 0x7F);
         test_types::set_validity(with_nulls.handle(), valid.data(), N);
         const auto many = dstd::Vector<std::int64_t>(4 * N, N - 1);
@@ -1045,10 +1050,10 @@ TEST_SUITE("join spill") {
     TEST_CASE("a spilled anti join splits keys that have a null part") {
         constexpr std::int64_t N = 32768;
         const dstd::Vector<std::uint8_t> none(N / 8, 0);
-        Series tenant = row_numbers(N, 0);
+        Series tenant = numbered_rows(N, 0);
         test_types::set_validity(tenant.handle(), none.data(), N);
         const DataFrame right = test_types::frame(
-            {"tenant", "id"}, std::move(tenant), row_numbers(N, 0));
+            {"tenant", "id"}, std::move(tenant), numbered_rows(N, 0));
         const DataFrame left = right.slice(0, 1);
         const auto plan = left.lazy().memory_budget(64 << 10).join(
             right.lazy(), {"tenant", "id"}, JoinHow::Anti, "_right", true);
@@ -1066,7 +1071,7 @@ TEST_SUITE("join spill") {
         const Series id = test_types::make_string(ids);
         const auto side = [&](Series key) {
             const dstd::Vector<std::uint8_t> none(N / 8, 0);
-            Series tenant = row_numbers(N, 0);
+            Series tenant = numbered_rows(N, 0);
             test_types::set_validity(tenant.handle(), none.data(), N);
             return test_types::frame({"tenant", "id"}, std::move(tenant),
                                      std::move(key));
@@ -1130,11 +1135,12 @@ TEST_SUITE("join spill") {
             const DataFrame json = keyed(ids, [](std::int64_t i) { return i; });
             const Series plain = test_types::make_string(ids);
             check(test_types::frame({"k"}, plain.share()), json.lazy());
-            check(test_types::frame({"k"}, row_numbers(N, 1000)), json.lazy());
-            check(
-                test_types::frame({"k"}, json.columns[0].share()),
-                test_types::frame({"k", "v"}, plain.share(), row_numbers(N, 0))
-                    .lazy());
+            check(test_types::frame({"k"}, numbered_rows(N, 1000)),
+                  json.lazy());
+            check(test_types::frame({"k"}, json.columns[0].share()),
+                  test_types::frame({"k", "v"}, plain.share(),
+                                    numbered_rows(N, 0))
+                      .lazy());
         }
         SUBCASE("integers past 2^53 as text, JSON and numbers") {
             constexpr std::int64_t FAR = (std::int64_t{1} << 53) + 1;
@@ -1145,7 +1151,7 @@ TEST_SUITE("join spill") {
                     ids.push_back(dstd::to_string(from + i));
                 const DataFrame json =
                     keyed(ids, [](std::int64_t i) { return i; });
-                check(test_types::frame({"k"}, row_numbers(N, from)),
+                check(test_types::frame({"k"}, numbered_rows(N, from)),
                       json.lazy());
                 check(test_types::frame({"k"}, test_types::make_string(ids)),
                       json.lazy());
@@ -1161,7 +1167,7 @@ TEST_SUITE("join spill") {
                       {"k"}, test_types::make_string({"1", "1.0"}).as_json()),
                   right.lazy());
             // By value the two texts are one key, and their values differ.
-            check(test_types::frame({"k"}, row_numbers(2, 1)), right.lazy());
+            check(test_types::frame({"k"}, numbered_rows(2, 1)), right.lazy());
         }
         SUBCASE("a plain key before the same key as JSON") {
             dstd::Vector<DataFrame> parts;
@@ -1184,7 +1190,7 @@ TEST_SUITE("join spill") {
         constexpr std::int64_t PARTS = 128;
         const LazyFrame right =
             LazyFrame::scan(dstd::make_shared<ListParts>(PARTS));
-        const DataFrame left = test_types::frame({"k"}, row_numbers(4, 0));
+        const DataFrame left = test_types::frame({"k"}, numbered_rows(4, 0));
         const auto plan = left.lazy().memory_budget(MIB).join(
             right, {"k"}, JoinHow::Nest, "m");
         DataFrame got;
@@ -1242,16 +1248,16 @@ TEST_SUITE("join spill") {
         constexpr std::int64_t ROWS = 8192;
         constexpr std::int64_t MATCHED = 1024;
         const auto keys = [](std::int64_t rows) {
-            Series out = row_numbers(rows, 0);
+            Series out = numbered_rows(rows, 0);
             dstd::Vector<std::uint8_t> valid(static_cast<std::size_t>(rows / 8),
                                              0);
             std::fill_n(valid.begin(), MATCHED / 8, 0xFF);
             test_types::set_validity(out.handle(), valid.data(), rows);
             return out;
         };
-        const DataFrame right =
-            test_types::frame({"k", "v"}, keys(5 * MATCHED),
-                              row_numbers(5 * MATCHED, 0).cast(TypeId::Int32));
+        const DataFrame right = test_types::frame(
+            {"k", "v"}, keys(5 * MATCHED),
+            numbered_rows(5 * MATCHED, 0).cast(TypeId::Int32));
         const DataFrame part = test_types::frame({"k"}, keys(ROWS));
         dstd::Vector<DataFrame> parts;
         for (std::int64_t i = 0; i < MORSELS; ++i)
@@ -1285,8 +1291,8 @@ TEST_SUITE("join spill") {
         constexpr std::int64_t N = 4096;
         dstd::Vector<std::int32_t> offsets(N + 1);
         std::iota(offsets.begin(), offsets.end(), 0);
-        const DataFrame right =
-            test_types::frame({"k"}, Series::list(offsets, row_numbers(N, 0)));
+        const DataFrame right = test_types::frame(
+            {"k"}, Series::list(offsets, numbered_rows(N, 0)));
         const DataFrame left = right.slice(0, 0);
         const auto plan = left.lazy().join(right.lazy(), {"k"}, JoinHow::Left);
         for (const std::uint64_t budget :
@@ -1301,11 +1307,11 @@ TEST_SUITE("join spill") {
     TEST_CASE("a spilled join refuses a list key in a later right batch") {
         constexpr std::int64_t N = 4096;
         dstd::Vector<DataFrame> parts;
-        parts.push_back(test_types::frame({"k"}, row_numbers(N, 0)));
+        parts.push_back(test_types::frame({"k"}, numbered_rows(N, 0)));
         const std::int32_t offsets[] = {0, 1};
-        parts.push_back(
-            test_types::frame({"k"}, Series::list(offsets, row_numbers(1, 7))));
-        const DataFrame left = test_types::frame({"k"}, row_numbers(1, 7));
+        parts.push_back(test_types::frame(
+            {"k"}, Series::list(offsets, numbered_rows(1, 7))));
+        const DataFrame left = test_types::frame({"k"}, numbered_rows(1, 7));
         const auto got =
             left.lazy()
                 .join(LazyFrame::scan(
@@ -1323,14 +1329,14 @@ TEST_SUITE("join spill") {
         dstd::Vector<DataFrame> parts;
         for (int p = 0; p < 2; ++p)
             parts.push_back(test_types::frame({"k", p ? "y" : "x"},
-                                              row_numbers(128, 0),
-                                              row_numbers(128, 1000 * p)));
+                                              numbered_rows(128, 0),
+                                              numbered_rows(128, 1000 * p)));
         parts.push_back(
-            test_types::frame({"k", "x"}, row_numbers(128, 0),
-                              row_numbers(128, 2000).cast(TypeId::Float64)));
+            test_types::frame({"k", "x"}, numbered_rows(128, 0),
+                              numbered_rows(128, 2000).cast(TypeId::Float64)));
         const LazyFrame right = LazyFrame::scan(
             dstd::make_shared<UndeclaredParts>(std::move(parts)));
-        const DataFrame left = test_types::frame({"k"}, row_numbers(3, -1));
+        const DataFrame left = test_types::frame({"k"}, numbered_rows(3, -1));
         for (const JoinHow how :
              {JoinHow::Semi, JoinHow::Anti, JoinHow::Nest}) {
             CAPTURE(static_cast<int>(how));
@@ -1356,7 +1362,8 @@ TEST_SUITE("join spill") {
             CHECK(sorted_texts_of(got) == sorted_texts_of(want));
         };
         const auto nested = [&] {
-            const DataFrame left = test_types::frame({"k"}, row_numbers(4, -1));
+            const DataFrame left =
+                test_types::frame({"k"}, numbered_rows(4, -1));
             same_as_in_memory(left.lazy().join(
                 LazyFrame::scan(
                     dstd::make_shared<UndeclaredParts>(std::move(parts))),
@@ -1365,14 +1372,14 @@ TEST_SUITE("join spill") {
         SUBCASE("a list that only a later batch has") {
             dstd::Vector<std::int32_t> offsets(N + 1);
             std::iota(offsets.begin(), offsets.end(), 0);
-            parts.push_back(test_types::frame({"k"}, row_numbers(N, 0)));
+            parts.push_back(test_types::frame({"k"}, numbered_rows(N, 0)));
             parts.push_back(
-                test_types::frame({"k", "items"}, row_numbers(N, 0),
-                                  Series::list(offsets, row_numbers(N, 0))));
+                test_types::frame({"k", "items"}, numbered_rows(N, 0),
+                                  Series::list(offsets, numbered_rows(N, 0))));
             nested();
         }
         SUBCASE("a key and text with no value before a time") {
-            Series no_key = row_numbers(N, 0);
+            Series no_key = numbered_rows(N, 0);
             const dstd::Vector<std::uint8_t> all_null(N / 8, 0);
             test_types::set_validity(no_key.handle(), all_null.data(), N);
             parts.push_back(test_types::frame(
@@ -1409,16 +1416,16 @@ TEST_SUITE("join spill") {
                 test_types::set_validity(c.handle(), none.data(), c.length());
                 return test_types::frame({"k"}, std::move(c));
             };
-            parts.push_back(nulls(row_numbers(N, 0)));
-            parts.push_back(nulls(row_numbers(N, 0).cast(TypeId::Float64)));
-            DataFrame left = nulls(row_numbers(8, 0).cast(TypeId::Float64));
+            parts.push_back(nulls(numbered_rows(N, 0)));
+            parts.push_back(nulls(numbered_rows(N, 0).cast(TypeId::Float64)));
+            DataFrame left = nulls(numbered_rows(8, 0).cast(TypeId::Float64));
             std::uint64_t budget = 8192;
             // The last batch gives the type.
             SUBCASE("two batches") {}
             SUBCASE("three batches") {
                 budget = 16384;
-                parts.push_back(nulls(row_numbers(N, 0)));
-                left = nulls(row_numbers(8, 0));
+                parts.push_back(nulls(numbered_rows(N, 0)));
+                left = nulls(numbered_rows(8, 0));
             }
             same_as_in_memory(
                 left.lazy().join(
@@ -1431,7 +1438,7 @@ TEST_SUITE("join spill") {
 
     TEST_CASE(
         "a join counts each retained text buffer up to its largest extent") {
-        const DataFrame left = test_types::frame({"k"}, row_numbers(1, 1));
+        const DataFrame left = test_types::frame({"k"}, numbered_rows(1, 1));
         const auto check = [&](const LazyFrame& right, std::uint64_t budget,
                                std::int64_t rows, bool should_spill) {
             const auto before = test_types::spill_slot_bytes();
@@ -1475,7 +1482,7 @@ TEST_SUITE("join spill") {
         const DataFrame views = dftu_utils_test::ok(merge_morsels(parts));
         DataFrame right;
         right.names = views.names;
-        right.columns = select_rows(views.columns, row_numbers(60'000, 0));
+        right.columns = select_rows(views.columns, numbered_rows(60'000, 0));
         REQUIRE(views.columns[0].encoding() == Encoding::View);
         REQUIRE(right.columns[0].encoding() == Encoding::Selection);
         const DataFrame left =
@@ -1492,13 +1499,13 @@ TEST_SUITE("join spill") {
         "a join counts the build index of one repeated key and the optional "
         "filter") {
         constexpr std::int64_t ROWS = 1 << 20;
-        const DataFrame left = test_types::frame({"lk"}, row_numbers(2, 0));
+        const DataFrame left = test_types::frame({"lk"}, numbered_rows(2, 0));
         const dstd::Vector<std::int64_t> zeros(ROWS, 0);
         for (const bool is_skewed : {true, false}) {
             CAPTURE(is_skewed);
             const DataFrame right = test_types::frame(
                 {"rk"}, is_skewed ? Series::flat_i64(zeros.data(), ROWS)
-                                  : row_numbers(ROWS, 0));
+                                  : numbered_rows(ROWS, 0));
             // The build takes 34 MiB, and a quarter of the budget stays free
             // for the output.
             const std::size_t budget = (is_skewed ? 16 : 48) * MIB;
@@ -1524,9 +1531,9 @@ TEST_SUITE("join spill") {
     TEST_CASE("a join counts the build index against its memory budget") {
         constexpr std::size_t BUDGET = 16 * MIB;
         constexpr std::int64_t ROWS = 1 << 20;
-        const DataFrame left = test_types::frame({"lk"}, row_numbers(64, 0));
+        const DataFrame left = test_types::frame({"lk"}, numbered_rows(64, 0));
         const DataFrame right =
-            test_types::frame({"rk"}, row_numbers(ROWS, -1));
+            test_types::frame({"rk"}, numbered_rows(ROWS, -1));
         REQUIRE(spill::columns_bytes(right.columns) < BUDGET);
         const LazyFrame plan =
             make_join_plan(left, right, JoinHow::Inner, BUDGET, "");
@@ -1551,9 +1558,9 @@ TEST_SUITE("join spill") {
         constexpr std::int64_t ROWS = 2048;
         constexpr std::size_t BUDGET = 36 * ROWS;
         const DataFrame left = test_types::frame(
-            {"lk", "lv"}, row_numbers(128, -64), row_numbers(128, 1));
+            {"lk", "lv"}, numbered_rows(128, -64), numbered_rows(128, 1));
         const DataFrame right = test_types::frame(
-            {"rk", "rv"}, row_numbers(ROWS, 0), row_numbers(ROWS, 1));
+            {"rk", "rv"}, numbered_rows(ROWS, 0), numbered_rows(ROWS, 1));
         REQUIRE(spill::columns_bytes(right.columns) < BUDGET);
         for (const JoinHow how : HOWS) {
             CAPTURE(static_cast<int>(how));
@@ -1687,9 +1694,10 @@ TEST_SUITE("join spill") {
         };
         const auto check = [&](TypeId type, auto zero) {
             const DataFrame l = test_types::frame(
-                {"lk", "lv"}, keys(type, zero, 60, 7), row_numbers(60, 0));
-            const DataFrame r = test_types::frame(
-                {"rk", "rv"}, keys(type, zero, 120, 3), row_numbers(120, 1000));
+                {"lk", "lv"}, keys(type, zero, 60, 7), numbered_rows(60, 0));
+            const DataFrame r =
+                test_types::frame({"rk", "rv"}, keys(type, zero, 120, 3),
+                                  numbered_rows(120, 1000));
             CAPTURE(static_cast<int>(type));
             for (const JoinHow how :
                  {JoinHow::Inner, JoinHow::Outer, JoinHow::Anti}) {
@@ -1827,7 +1835,7 @@ TEST_SUITE("join spill") {
         const dstd::Vector<std::int64_t> keys = keys_no_split_cuts(KEYS, 16);
         const DataFrame right =
             test_types::frame({"k", "r"}, Series::flat_i64(keys.data(), KEYS),
-                              row_numbers(KEYS, 0));
+                              numbered_rows(KEYS, 0));
         // Every tenth key, and as many with no match.
         dstd::Vector<std::int64_t> some;
         for (std::size_t i = 0; i < keys.size(); i += 10) {
@@ -1922,7 +1930,7 @@ TEST_SUITE("join spill") {
         const dstd::Vector<std::int64_t> keys = keys_no_split_cuts(KEYS, 32);
         const DataFrame right =
             test_types::frame({"k", "r"}, Series::flat_i64(keys.data(), KEYS),
-                              row_numbers(KEYS, 0));
+                              numbered_rows(KEYS, 0));
         const DataFrame left =
             test_types::frame({"k"}, Series::flat_i64(keys.data(), KEYS));
         auto join = spilled_nest(left, right, 256, 1000);
@@ -1986,7 +1994,7 @@ TEST_SUITE("join spill") {
             for (std::int64_t i = 0; i < ROWS; ++i) rk.push_back(i % KEYS);
             const DataFrame left = test_types::frame({"k"}, keys_of(lk));
             const DataFrame right = test_types::frame({"k", "r"}, keys_of(rk),
-                                                      row_numbers(ROWS, 0));
+                                                      numbered_rows(ROWS, 0));
             for (const std::uint64_t budget :
                  {std::uint64_t{256}, std::uint64_t{4096},
                   std::uint64_t{MIB}}) {
@@ -2036,8 +2044,8 @@ TEST_SUITE("join spill") {
     }
 
     TEST_CASE("a nest refuses equal nulls with and without a budget") {
-        const DataFrame f = test_types::frame({"k", "v"}, row_numbers(3000, 0),
-                                              row_numbers(3000, 0));
+        const DataFrame f = test_types::frame(
+            {"k", "v"}, numbered_rows(3000, 0), numbered_rows(3000, 0));
         for (const std::uint64_t budget :
              {std::uint64_t{4096}, memory::NO_SPILL_BUDGET}) {
             const auto out =
@@ -2184,7 +2192,7 @@ TEST_SUITE("join spill") {
         constexpr std::size_t STEP = 8 * MIB;
         constexpr int RUNS = 12;
         const DataFrame rows = test_types::frame(
-            {"k", "v"}, row_numbers(ROWS, 0), row_numbers(ROWS, 0));
+            {"k", "v"}, numbered_rows(ROWS, 0), numbered_rows(ROWS, 0));
         for (const JoinHow how : {JoinHow::Inner, JoinHow::Outer}) {
             CAPTURE(static_cast<int>(how));
             const LazyFrame plan = rows.lazy()
@@ -2224,8 +2232,9 @@ TEST_SUITE("join spill") {
         for (std::int64_t i = 0; i < 4 * LEFTS; ++i) keys.push_back(i / 4);
         const DataFrame right = test_types::frame(
             {"k", "v"}, Series::flat_i64(keys.data(), 4 * LEFTS),
-            row_numbers(4 * LEFTS, 0));
-        const DataFrame left = test_types::frame({"k"}, row_numbers(LEFTS, 0));
+            numbered_rows(4 * LEFTS, 0));
+        const DataFrame left =
+            test_types::frame({"k"}, numbered_rows(LEFTS, 0));
         const LazyFrame plan = left.lazy()
                                    .memory_budget(BUDGET)
                                    .join(right.lazy(), {"k"})
@@ -2376,7 +2385,7 @@ TEST_SUITE("join spill") {
             for (int i = 0; i < rows; ++i) ends.push_back(ends.back() + i % 3);
             left.names.push_back(dstd::SharedString{"ll"});
             left.columns.push_back(
-                Series::list(ends, row_numbers(ends.back(), 0)));
+                Series::list(ends, numbered_rows(ends.back(), 0)));
             DataFrame right = test_types::frame(
                 {"k", "j", "rt"}, key_column(rng, rows, keys.count, keys.type),
                 key_column(rng, rows, 3, TypeId::Int64),
@@ -2441,10 +2450,10 @@ TEST_SUITE("join spill") {
             static_cast<std::size_t>(right_rows), 0);
         const DataFrame left = test_types::frame(
             {"k", "l"}, Series::flat_i64(zeros.data(), LEFT_ROWS_HELD),
-            row_numbers(LEFT_ROWS_HELD, 0));
+            numbered_rows(LEFT_ROWS_HELD, 0));
         const DataFrame right = test_types::frame(
             {"k", "r"}, Series::flat_i64(zeros.data(), right_rows),
-            row_numbers(right_rows, 0));
+            numbered_rows(right_rows, 0));
         for (const JoinHow how : {JoinHow::Inner, JoinHow::Outer}) {
             CAPTURE(static_cast<int>(how));
             const std::uint64_t budget = 2 * right_bytes;
@@ -2493,7 +2502,7 @@ TEST_SUITE("join spill") {
                               Series::strings(text));
         const DataFrame right =
             test_types::frame({"k", "r"}, Series::flat_i64(rk.data(), RIGHTS),
-                              row_numbers(RIGHTS, 0));
+                              numbered_rows(RIGHTS, 0));
         const std::uint64_t blocks = grace_join_blocks();
         const std::uint64_t pauses = join_probe_pauses();
         const auto cut = test_types::morsels(
@@ -2529,10 +2538,10 @@ TEST_SUITE("join spill") {
             g.push_back(i < HOT ? i : 99 - (i - HOT) % 50);
         const DataFrame left =
             test_types::frame({"k", "l"}, Series::flat_i64(lk.data(), LEFTS),
-                              row_numbers(LEFTS, 0));
+                              numbered_rows(LEFTS, 0));
         const DataFrame right = test_types::frame(
             {"k", "g", "r"}, Series::flat_i64(rk.data(), rights),
-            Series::flat_i64(g.data(), rights), row_numbers(rights, 0));
+            Series::flat_i64(g.data(), rights), numbered_rows(rights, 0));
         const auto firsts = [&](std::uint64_t budget) {
             const DataFrame f =
                 collected(left.slice(0, 200)
@@ -2558,12 +2567,12 @@ TEST_SUITE("join spill") {
         for (int p = 0; p < 4; ++p) {
             // Parts 0 and 2 hold `x`, parts 1 and 3 hold `y`.
             parts.push_back(test_types::frame(
-                {"c", p % 2 ? "y" : "x"}, row_numbers(rows / 4, p * rows),
-                row_numbers(rows / 4, p * rows + 7)));
+                {"c", p % 2 ? "y" : "x"}, numbered_rows(rows / 4, p * rows),
+                numbered_rows(rows / 4, p * rows + 7)));
         }
         const LazyFrame right = LazyFrame::scan(
             dstd::make_shared<UndeclaredParts>(std::move(parts)));
-        const DataFrame left = test_types::frame({"a"}, row_numbers(20, 100));
+        const DataFrame left = test_types::frame({"a"}, numbered_rows(20, 100));
         const std::uint64_t budget = static_cast<std::uint64_t>(rows) * 16;
         const LazyFrame whole = left.lazy().join(right, {}, JoinHow::Cross);
         const DataFrame want = collected(
@@ -2591,11 +2600,11 @@ TEST_SUITE("join spill") {
         };
         dstd::Vector<DataFrame> parts;
         parts.push_back(
-            test_types::frame({"k", "found", "said"}, row_numbers(40, 0),
+            test_types::frame({"k", "found", "said"}, numbered_rows(40, 0),
                               text(TypeId::String), text(TypeId::LargeString)));
         const LazyFrame right = LazyFrame::scan(
             dstd::make_shared<UndeclaredParts>(std::move(parts), true));
-        const DataFrame left = test_types::frame({"k"}, row_numbers(40, 0));
+        const DataFrame left = test_types::frame({"k"}, numbered_rows(40, 0));
         const DataFrame nested = collected(
             left.lazy().join(right, {"k"}, {"k"}, JoinHow::Nest, "n"));
         const Series list = nested.columns[1].materialize();
@@ -2624,11 +2633,11 @@ TEST_SUITE("join spill") {
 
     TEST_CASE("a side whose columns come from the data joins") {
         const std::int64_t rows = 400;
-        const DataFrame wide =
-            test_types::frame({"k", "c", "v"}, row_numbers(rows, 0),
-                              text_column(rows, 3, 'c'), row_numbers(rows, 7));
+        const DataFrame wide = test_types::frame(
+            {"k", "c", "v"}, numbered_rows(rows, 0), text_column(rows, 3, 'c'),
+            numbered_rows(rows, 7));
         const DataFrame other = test_types::frame(
-            {"k", "o"}, row_numbers(50, 9), text_column(50, 30, 'o'));
+            {"k", "o"}, numbered_rows(50, 9), text_column(50, 30, 'o'));
         const LazyFrame plan = wide.lazy().pivot("k", "c", "v");
         REQUIRE(plan.output_schema().fields.empty());
         const DataFrame found = collected(plan);
@@ -2653,9 +2662,9 @@ TEST_SUITE("join spill") {
     }
 
     TEST_CASE("a slice of a spooled cross join takes the rows it takes whole") {
-        const DataFrame left = test_types::frame({"a"}, row_numbers(30, 0));
+        const DataFrame left = test_types::frame({"a"}, numbered_rows(30, 0));
         const DataFrame right = test_types::frame(
-            {"c", "d"}, row_numbers(1500, 0), row_numbers(1500, 9));
+            {"c", "d"}, numbered_rows(1500, 0), numbered_rows(1500, 9));
         const auto part = [&](std::uint64_t budget) {
             return collected(left.lazy()
                                  .memory_budget(budget)
@@ -2698,16 +2707,16 @@ TEST_SUITE("join spill") {
         constexpr std::int64_t RIGHTS = 1000;
         constexpr std::uint64_t SHARE = 4096;
         const auto left_rows = [](std::int64_t rows, std::int64_t from) {
-            return test_types::frame({"k", "l"}, row_numbers(rows, from),
-                                     row_numbers(rows, 0));
+            return test_types::frame({"k", "l"}, numbered_rows(rows, from),
+                                     numbered_rows(rows, 0));
         };
         // Two right rows match, or none does.
         const DataFrame lefts[] = {left_rows(2, 499), left_rows(2, RIGHTS),
                                    left_rows(0, 0)};
         const DataFrame narrow = test_types::frame(
-            {"k", "r"}, row_numbers(RIGHTS, 0), row_numbers(RIGHTS, 7));
+            {"k", "r"}, numbered_rows(RIGHTS, 0), numbered_rows(RIGHTS, 7));
         const DataFrame texts =
-            test_types::frame({"k", "r"}, row_numbers(RIGHTS, 0),
+            test_types::frame({"k", "r"}, numbered_rows(RIGHTS, 0),
                               text_column(static_cast<int>(RIGHTS), 9000, 'w'));
         const auto check = [&](const DataFrame& left, const DataFrame& right,
                                JoinHow how) {
@@ -2738,12 +2747,12 @@ TEST_SUITE("join spill") {
         // The budget holds the right side, and a piece holds a part of it.
         constexpr std::int64_t RIGHTS = 500'000;
         dstd::Vector<DataFrame> left;
-        left.push_back(test_types::frame({"k"}, row_numbers(1, 0)));
+        left.push_back(test_types::frame({"k"}, numbered_rows(1, 0)));
         const DataFrame right = test_types::frame(
-            {"k", "g", "r"}, row_numbers(RIGHTS, 0),
+            {"k", "g", "r"}, numbered_rows(RIGHTS, 0),
             Series::flat_i64(dstd::Vector<std::int64_t>(RIGHTS, 0).data(),
                              RIGHTS),
-            row_numbers(RIGHTS, 0));
+            numbered_rows(RIGHTS, 0));
         const LazyFrame plan =
             LazyFrame::scan(dstd::make_shared<PartsWithIds>(
                                 std::move(left), dstd::Vector<std::int64_t>{7}))
@@ -2757,7 +2766,7 @@ TEST_SUITE("join spill") {
                     {"g"}, {GroupAgg{Agg::First, "r", "first"},
                             GroupAgg{Agg::Last, "r", "last"}}))
                 .get());
-        CHECK(rows_of(agg_finalize(*state, "g")) ==
+        CHECK(rows_of(dftu_utils_test::ok(agg_finalize(*state, "g"))) ==
               dstd::Vector<dstd::String>{"0,0,499999,"});
     }
 
@@ -2778,7 +2787,7 @@ TEST_SUITE("join spill") {
             test_types::frame({"k"}, Series::flat_i64(lk.data(), lefts));
         const DataFrame right =
             test_types::frame({"k", "r"}, Series::flat_i64(rk.data(), rights),
-                              row_numbers(rights, 0));
+                              numbered_rows(rights, 0));
         HashJoin once = make_join(right, JoinHow::Nest);
         dstd::Vector<DataFrame> whole;
         whole.push_back(dftu_utils_test::ok(once.probe(left)));
@@ -2800,7 +2809,7 @@ TEST_SUITE("join spill") {
         const DataFrame right =
             test_types::frame({"k", "f"}, Series::flat_i64(&other, 1),
                               test_types::make_fixed_size_list_i64(zeros));
-        const DataFrame left = test_types::frame({"k"}, row_numbers(8, 0));
+        const DataFrame left = test_types::frame({"k"}, numbered_rows(8, 0));
         for (const JoinHow how : {JoinHow::Left, JoinHow::Lookup}) {
             CAPTURE(static_cast<int>(how));
             HashJoin join = make_join(right, how);
@@ -2814,7 +2823,7 @@ TEST_SUITE("join spill") {
     TEST_CASE(
         "rows keep the order of the stream when some morsels have no id") {
         const auto part = [](std::int64_t k) {
-            return test_types::frame({"k"}, row_numbers(1, k));
+            return test_types::frame({"k"}, numbered_rows(1, k));
         };
         // Key 1 meets one right row, or two so that its morsel grows.
         const std::int64_t rk[] = {1, 1, 2, 3, 4};
@@ -2860,7 +2869,7 @@ TEST_SUITE("join spill") {
             {"k", "g"}, Series::flat_i64(rk, 6), Series::flat_i64(same, 6));
         dstd::Vector<DataFrame> parts;
         for (const std::int64_t k : {3, 1, 2})
-            parts.push_back(test_types::frame({"k"}, row_numbers(1, k)));
+            parts.push_back(test_types::frame({"k"}, numbered_rows(1, k)));
         const DataFrame f =
             collected(LazyFrame::scan(dstd::make_shared<PartsWithIds>(
                                           std::move(parts),
@@ -3112,7 +3121,9 @@ TEST_SUITE("join spill") {
         check("head", [](const LazyFrame& f) { return f.head(3); });
         check("tail", [](const LazyFrame& f) { return f.tail(3); });
         check("slice", [](const LazyFrame& f) { return f.slice(2, 4); });
-        check("take", [](const LazyFrame& f) { return f.take({4, 0}); });
+        check("take", [](const LazyFrame& f) {
+            return f.take(dftu_utils_test::span_of<std::int64_t>({4, 0}));
+        });
         check("reverse", [](const LazyFrame& f) { return f.reverse(); });
         check("row index", [](const LazyFrame& f) {
             return f.with_row_index("i").sort_by("k");
@@ -3308,7 +3319,9 @@ TEST_SUITE("join spill") {
                                    JoinHow::Left));
             });
         };
-        check("take", [](const LazyFrame& f) { return f.take({5, 0, 33}); });
+        check("take", [](const LazyFrame& f) {
+            return f.take(dftu_utils_test::span_of<std::int64_t>({5, 0, 33}));
+        });
         check("reverse", [](const LazyFrame& f) { return f.reverse(); });
         check("sample", [](const LazyFrame& f) { return f.sample(7, 3); });
         check("row index", [](const LazyFrame& f) {
@@ -3531,7 +3544,7 @@ TEST_SUITE("join spill") {
                                          GroupAgg{Agg::Last, "l", "last"}},
                                         {}, {}, 1000))
                         .get());
-                return rows_of(agg_finalize(*state, "g"));
+                return rows_of(dftu_utils_test::ok(agg_finalize(*state, "g")));
             };
             const std::uint64_t blocks = grace_join_blocks();
             CHECK(state_of(false, SPILLING_BUDGET) ==
@@ -3548,10 +3561,10 @@ TEST_SUITE("join spill") {
         for (int p = 0; p < 6; ++p)
             parts.push_back(test_types::frame({"k", p % 2 ? "y" : "x"},
                                               Series::flat_i64(keys.data(), 12),
-                                              row_numbers(12, 100 * p)));
+                                              numbered_rows(12, 100 * p)));
         const LazyFrame right = LazyFrame::scan(
             dstd::make_shared<UndeclaredParts>(std::move(parts)));
-        const DataFrame left = test_types::frame({"k"}, row_numbers(15, 0));
+        const DataFrame left = test_types::frame({"k"}, numbered_rows(15, 0));
         for (const JoinHow how :
              {JoinHow::Inner, JoinHow::Left, JoinHow::Outer}) {
             CAPTURE(static_cast<int>(how));
@@ -3592,14 +3605,14 @@ TEST_SUITE("join spill") {
     TEST_CASE("left rows join the same after some of another key type") {
         const double floats[] = {3, 20};
         const DataFrame ints = test_types::frame(
-            {"lk", "lv"}, row_numbers(3, 7), row_numbers(3, 0));
+            {"lk", "lv"}, numbered_rows(3, 7), numbered_rows(3, 0));
         const DataFrame others = test_types::frame(
-            {"lk", "lv"}, Series::flat_f64(floats, 2), row_numbers(2, 0));
+            {"lk", "lv"}, Series::flat_f64(floats, 2), numbered_rows(2, 0));
         for (const JoinHow how : {JoinHow::Lookup, JoinHow::Nest}) {
             CAPTURE(static_cast<int>(how));
             HashJoin join = dftu_utils_test::ok(HashJoin::make(
-                test_types::frame({"rk", "rv"}, row_numbers(9, 0),
-                                  row_numbers(9, 5)),
+                test_types::frame({"rk", "rv"}, numbered_rows(9, 0),
+                                  numbered_rows(9, 5)),
                 {"lk"}, {"rk"}, how, "m"));
             const auto rows = [&] {
                 const DataFrame out = dftu_utils_test::ok(join.probe(ints));
@@ -3618,7 +3631,7 @@ TEST_SUITE("join spill") {
             {"k", "v"},
             test_types::make_string({" \"x\" ", "\n5", "\t[1]", "true "})
                 .as_json(),
-            row_numbers(4, 0));
+            numbered_rows(4, 0));
         const Series plain = test_types::make_string({"x", "5", "[1]", "true"});
         for (const JoinHow how : {JoinHow::Inner, JoinHow::Lookup}) {
             CAPTURE(static_cast<int>(how));
@@ -3629,13 +3642,13 @@ TEST_SUITE("join spill") {
                 const DataFrame out = dftu_utils_test::ok(join.probe(left));
                 return out.num_rows() - out.columns.back().null_count();
             };
-            const DataFrame text =
-                test_types::frame({"k", "w"}, plain.share(), row_numbers(4, 0));
+            const DataFrame text = test_types::frame({"k", "w"}, plain.share(),
+                                                     numbered_rows(4, 0));
             CHECK(rows(text, spaced) == 4);
             CHECK(rows(spaced, text) == 4);
         }
         const LazyFrame plan =
-            test_types::frame({"k", "w"}, plain.share(), row_numbers(4, 0))
+            test_types::frame({"k", "w"}, plain.share(), numbered_rows(4, 0))
                 .lazy()
                 .join(spaced.lazy(), {"k"}, JoinHow::Inner);
         for (const std::uint64_t budget : {std::uint64_t{0}, std::uint64_t{64}})
@@ -3658,7 +3671,7 @@ TEST_SUITE("join spill") {
             Series::strings(dstd::Span<const dstd::StringView>(cells))
                 .as_json();
         const CapGuard cap(cap_with(144 * MIB));
-        const Series text = to_plain_text(json);
+        const Series text = dftu_utils_test::ok(to_plain_text(json));
         REQUIRE(text.string_at(0).size() == SIZE - 3);
         CHECK(text.string_at(0).starts_with("\nx"));
     }
@@ -3678,15 +3691,15 @@ TEST_SUITE("join spill") {
             if (!got) CHECK(got.error().is(dstd::Condition::OutOfMemory));
         };
         check(test_types::make_string({"x"}), TypeId::Int64);
-        check(row_numbers(1, 0), TypeId::String);
+        check(numbered_rows(1, 0), TypeId::String);
     }
 
     TEST_CASE("a right join that found no room gives its error or its rows") {
         constexpr std::int64_t ROWS = 2'000'000;
         const DataFrame right =
             test_types::frame({"k", "v"}, untyped_nulls(ROWS, TypeId::String),
-                              row_numbers(ROWS, 0));
-        const DataFrame left = test_types::frame({"k"}, row_numbers(1, 0));
+                              numbered_rows(ROWS, 0));
+        const DataFrame left = test_types::frame({"k"}, numbered_rows(1, 0));
         std::int64_t given_up = 0;
         for (std::size_t room = 4 * MIB; room <= 64 * MIB; room += 4 * MIB) {
             CAPTURE(room);
@@ -3719,7 +3732,7 @@ TEST_SUITE("join spill") {
         const auto side = [](dstd::StringView key, const Series& cells,
                              dstd::StringView value) {
             return test_types::frame({dstd::String(key), dstd::String(value)},
-                                     cells.share(), row_numbers(4, 0));
+                                     cells.share(), numbered_rows(4, 0));
         };
         for (const bool is_wide : {false, true}) {
             CAPTURE(is_wide);
@@ -3763,7 +3776,7 @@ TEST_SUITE("join spill") {
                 side(test_types::make_string({"x", "y", "z"}),
                      Series::flat_f64(halves, 3));
             HashJoin join = dftu_utils_test::ok(
-                HashJoin::make(side(nulls.share(), row_numbers(3, 7)),
+                HashJoin::make(side(nulls.share(), numbered_rows(3, 7)),
                                {"a", "b"}, {"a", "b"}, how, ""));
             CHECK(dftu_utils_test::ok(join.probe(left)).num_rows() ==
                   (how == JoinHow::Outer ? 3 : 0));
@@ -3787,12 +3800,12 @@ TEST_SUITE("join spill") {
             CAPTURE(static_cast<int>(how));
             HashJoin join = dftu_utils_test::ok(
                 HashJoin::make(test_types::frame({"rk", "rv"}, half.share(),
-                                                 row_numbers(3, 5)),
+                                                 numbered_rows(3, 5)),
                                {"lk"}, {"rk"}, how, "m"));
             const auto matched = [&](const Series& key) {
                 const DataFrame out =
                     dftu_utils_test::ok(join.probe(test_types::frame(
-                        {"lk", "lv"}, key.share(), row_numbers(3, 0))));
+                        {"lk", "lv"}, key.share(), numbered_rows(3, 0))));
                 const Series v = out.columns.back().materialize();
                 if (how == JoinHow::Nest) return v.child(0).length();
                 return v.length() - v.null_count();
@@ -3806,19 +3819,19 @@ TEST_SUITE("join spill") {
     TEST_CASE("left rows of a key type with no value key keep their matches") {
         const std::int64_t at[] = {10, 20, 30};
         const DataFrame ints = test_types::frame(
-            {"lk", "lv"}, row_numbers(2, 10), row_numbers(2, 0));
+            {"lk", "lv"}, numbered_rows(2, 10), numbered_rows(2, 0));
         const Series keys[] = {
             test_types::make_timestamp(at),
             test_types::make_string({"1", "[1,2]", "1.0"}).as_json()};
         for (const Series& key : keys) {
             CAPTURE(static_cast<int>(key.type()));
-            const DataFrame left =
-                test_types::frame({"lk", "lv"}, key.share(), row_numbers(3, 0));
+            const DataFrame left = test_types::frame({"lk", "lv"}, key.share(),
+                                                     numbered_rows(3, 0));
             for (const JoinHow how : {JoinHow::Lookup, JoinHow::Nest}) {
                 CAPTURE(static_cast<int>(how));
                 HashJoin join = dftu_utils_test::ok(
                     HashJoin::make(test_types::frame({"rk", "rv"}, key.share(),
-                                                     row_numbers(3, 5)),
+                                                     numbered_rows(3, 5)),
                                    {"lk"}, {"rk"}, how, "m"));
                 // The right value of each left row.
                 const auto values = [&] {
@@ -3906,7 +3919,7 @@ TEST_SUITE("join spill") {
                 CAPTURE(rows);
                 CAPTURE(static_cast<int>(how));
                 const DataFrame left =
-                    test_types::frame({"k"}, row_numbers(rows, 7));
+                    test_types::frame({"k"}, numbered_rows(rows, 7));
                 HashJoin join = make_join(text, how);
                 const cap_wait::CapRoom cap(VALUE / 2);
                 FlushPlace at;
@@ -3915,6 +3928,153 @@ TEST_SUITE("join spill") {
                 REQUIRE(out.has_value());
                 CHECK(out->num_rows() == 1);
             }
+        }
+    }
+
+    TEST_CASE("a key by value with no room gives an error") {
+        constexpr std::size_t VALUE = 16 << 20;
+        const dstd::String keys[] = {dstd::String(VALUE, 'k')};
+        const DataFrame text = test_types::frame({"k"}, Series::strings(keys));
+        const DataFrame number = test_types::frame({"k"}, numbered_rows(1, 0));
+        const dstd::Pair<const DataFrame*, const DataFrame*> sides[] = {
+            {&number, &text}, {&text, &number}};
+        for (const auto& [left, right] : sides) {
+            for (const JoinHow how : {JoinHow::Lookup, JoinHow::Nest}) {
+                CAPTURE(static_cast<int>(how));
+                CAPTURE(right == &text);
+                HashJoin join = make_join(*right, how);
+                {
+                    const cap_wait::CapRoom cap(VALUE / 2);
+                    const auto out = join.probe(*left);
+                    REQUIRE(!out.has_value());
+                    CHECK(out.error().is(dstd::Condition::OutOfMemory));
+                    CHECK(out.error().message().starts_with("join: "));
+                }
+                CHECK(dftu_utils_test::ok(join.probe(*left)).num_rows() == 1);
+            }
+        }
+    }
+
+    TEST_CASE("numbers behind a long text in a key ask for their room") {
+        constexpr std::size_t VALUE = 16 << 20;
+        const dstd::String keys[] = {dstd::String(VALUE, 'k')};
+        DataFrame text = test_types::frame({"k"}, Series::strings(keys));
+        DataFrame number = test_types::frame({"k"}, numbered_rows(1, 0));
+        dstd::Vector<dstd::String> on = {"k"};
+        for (int i = 0; i < 8; ++i) {
+            on.push_back(dstd::fmt<"n{}">(i));
+            for (DataFrame* side : {&text, &number}) {
+                side->names.emplace_back(on.back());
+                side->columns.push_back(numbered_rows(1, 0));
+            }
+        }
+        const dstd::Pair<const DataFrame*, const DataFrame*> sides[] = {
+            {&number, &text}, {&text, &number}};
+        for (const auto& [left, right] : sides) {
+            for (const JoinHow how : {JoinHow::Lookup, JoinHow::Nest}) {
+                CAPTURE(static_cast<int>(how));
+                CAPTURE(right == &text);
+                HashJoin join = make_join(*right, how, on);
+                // Room for the text of the key, not for its double.
+                const cap_wait::CapRoom cap(VALUE + VALUE / 2);
+                const auto out = join.probe(*left);
+                if (!out)
+                    CHECK(out.error().is(dstd::Condition::OutOfMemory));
+                else
+                    CHECK(out->num_rows() == 1);
+            }
+        }
+    }
+
+    TEST_CASE("the text of two right rows is compared with no copy") {
+        constexpr std::size_t VALUE = 16 << 20;
+        dstd::String texts[] = {dstd::String(VALUE, 'v'),
+                                dstd::String(VALUE, 'v')};
+        texts[1].back() = 'w';
+        const std::int64_t keys[] = {1, 1};
+        const DataFrame right = test_types::frame(
+            {"k", "v"}, Series::flat_i64(keys, 2), Series::strings(texts));
+        const DataFrame left =
+            test_types::frame({"k"}, Series::flat_i64(keys, 1));
+        const cap_wait::CapRoom cap(VALUE / 2);
+        HashJoin join = make_join(right, JoinHow::Lookup);
+        const auto out = join.probe(left);
+        REQUIRE(!out.has_value());
+        CHECK(out.error().is(dstd::Condition::InvalidArgument));
+    }
+
+    TEST_CASE("an index by value with no room leaves the typed one") {
+        constexpr std::int64_t ROWS = 200'000;
+        const DataFrame right = test_types::frame(
+            {"k", "r"}, numbered_rows(ROWS, 0), numbered_rows(ROWS, 0));
+        const DataFrame typed = test_types::frame({"k"}, numbered_rows(3, 0));
+        const double floats[] = {0, 1, -1};
+        const DataFrame reals =
+            test_types::frame({"k"}, Series::flat_f64(floats, 3));
+        for (const JoinHow how : {JoinHow::Lookup, JoinHow::Nest}) {
+            CAPTURE(static_cast<int>(how));
+            HashJoin join = make_join(right, how);
+            {
+                const cap_wait::CapRoom cap(1 << 20);
+                CHECK(!join.probe(reals).has_value());
+                const auto out = join.probe(typed);
+                REQUIRE(out.has_value());
+                CHECK(out->num_rows() == 3);
+            }
+            CHECK(dftu_utils_test::ok(join.probe(reals)).num_rows() == 3);
+        }
+    }
+
+    TEST_CASE("a join from disk that gave an error gives it again") {
+        using dataframe::op_inputs::RefuseNth;
+        constexpr std::int64_t ROWS = 3000;
+        dstd::Vector<std::int64_t> keys;
+        dstd::Vector<bool> valid;
+        for (std::int64_t i = 0; i < ROWS; ++i) {
+            keys.push_back(i % 7 == 0 ? 1 : i % 500);
+            valid.push_back(i % 5 != 3);
+        }
+        const Series k = Series::flat_i64(keys.data(), ROWS);
+        const DataFrame left = test_types::frame(
+            {"k", "l"}, k.share(),
+            test_types::i64s(keys, test_types::pack_bits(valid)));
+        const DataFrame right = test_types::frame(
+            {"k", "r"}, k.slice(0, ROWS / 4), numbered_rows(ROWS / 4, 0));
+        const auto next = [](GraceJoin& join) {
+            return default_runtime().submit(join.next(1000)).get();
+        };
+        // The threads start before a request is refused.
+        dftu_utils_test::ok(next(*spilled_nest(left, right, 4096, 700)));
+        for (const JoinHow how :
+             {JoinHow::Inner, JoinHow::Outer, JoinHow::Anti, JoinHow::Nest}) {
+            CAPTURE(static_cast<int>(how));
+            int refused = 0;
+            for (int nth = 0;; nth += 1 + nth / 16) {
+                CAPTURE(nth);
+                auto join = spilled_nest(left, right, 4096, 700, how);
+                bool was_refused = false;
+                dstd::Optional<dstd::Error> error;
+                {
+                    const RefuseNth hook(nth);
+                    for (;;) {
+                        const auto out = next(*join);
+                        if (!out) error = out.error();
+                        if (!out || !*out) break;
+                    }
+                    was_refused = hook.was_refused();
+                }
+                if (error) {
+                    ++refused;
+                    CHECK(error->is(dstd::Condition::OutOfMemory));
+                    for (int again = 0; again < 2; ++again) {
+                        const auto out = next(*join);
+                        REQUIRE(!out.has_value());
+                        CHECK(out.error().message() == error->message());
+                    }
+                }
+                if (!was_refused) break;
+            }
+            CHECK(refused > 0);
         }
     }
 
@@ -3930,7 +4090,7 @@ TEST_SUITE("join spill") {
         };
         const DataFrame right =
             test_types::frame({"k", "r"}, Series::flat_f64(keys.data(), RIGHTS),
-                              row_numbers(RIGHTS, 0));
+                              numbered_rows(RIGHTS, 0));
         // The table grows by a copy, and each key has a row list.
         const auto table = [](std::size_t entries) {
             return dstd::hash_map_bytes<dstd::String,
@@ -3938,8 +4098,7 @@ TEST_SUITE("join spill") {
         };
         const std::size_t index =
             table(1 << 17) + table(RIGHTS) + std::size_t{16} * RIGHTS;
-        const std::size_t typed =
-            dstd::hash_map_bytes<std::uint64_t, std::int64_t>(RIGHTS);
+        const std::size_t typed = FirstRows::bytes_for(RIGHTS);
         const auto check = [&](JoinHow how, std::int64_t rows,
                                std::size_t room) {
             CAPTURE(static_cast<int>(how));
@@ -4016,7 +4175,7 @@ TEST_SUITE("join spill") {
         chunks.push_back(adopt_series(same.release()));
         chunks.push_back(adopt_series(Series::flat_i64(&ROWS, 1).release()));
         const DataFrame right =
-            test_types::frame({"k", "r"}, row_numbers(ROWS, 0),
+            test_types::frame({"k", "r"}, numbered_rows(ROWS, 0),
                               Series{make_chunked(std::move(chunks))});
         const std::int64_t keys[] = {SAME, 0};
         const DataFrame left =
@@ -4070,7 +4229,7 @@ TEST_SUITE("join spill") {
             chunks.push_back(adopt_series(a.release()));
             chunks.push_back(adopt_series(b.release()));
             const DataFrame right =
-                test_types::frame({"k", "r"}, row_numbers(2 * PART, 0),
+                test_types::frame({"k", "r"}, numbered_rows(2 * PART, 0),
                                   Series{make_chunked(std::move(chunks))});
             HashJoin join = make_join(right, how);
             const cap_wait::CapRoom cap(room);
@@ -4121,7 +4280,7 @@ TEST_SUITE("join spill") {
         const dstd::Vector<std::int64_t> wide(128, 7);
         dstd::Vector<std::int32_t> ends{0, 512};
         while (ends.size() < 1025) ends.push_back(ends.back() + 1);
-        const Series uneven = Series::list(ends, row_numbers(ends.back(), 0));
+        const Series uneven = Series::list(ends, numbered_rows(ends.back(), 0));
         const dstd::Vector<std::int32_t> zeros(static_cast<std::size_t>(PART),
                                                0);
         const Series even = test_types::make_fixed_size_list_i64(
@@ -4146,8 +4305,8 @@ TEST_SUITE("join spill") {
     }
 
     TEST_CASE("a join whose dense index has no room uses the hash table") {
-        // The hash table holds as many entries as its buckets can, so the
-        // index by value, 8 bytes for each of 4 values a row, is larger.
+        // The index by value, 8 bytes for each of 4 values a row, is larger
+        // than the hash table.
         constexpr std::int64_t ROWS = 419'430;
         dstd::Vector<std::int64_t> keys(static_cast<std::size_t>(ROWS), 0);
         keys.back() = 4 * ROWS;
@@ -4158,8 +4317,7 @@ TEST_SUITE("join spill") {
         const DataFrame left =
             test_types::frame({"k"}, Series::flat_i64(probes, 3));
         const std::size_t table =
-            dstd::hash_map_bytes<std::uint64_t, std::int64_t>(
-                static_cast<std::size_t>(ROWS));
+            FirstRows::bytes_for(static_cast<std::size_t>(ROWS));
         const std::size_t dense = static_cast<std::size_t>(4 * ROWS + 1) * 8;
         REQUIRE(dense > table + (2 << 20));
         // A hash, a null flag and a link a row stay beside the index.
@@ -4190,7 +4348,7 @@ TEST_SUITE("join spill") {
         const dstd::Vector<std::int64_t> zeros(MATCHES, 0);
         const DataFrame right = test_types::frame(
             {"k", "r"}, Series::flat_i64(zeros.data(), MATCHES),
-            row_numbers(MATCHES, 0));
+            numbered_rows(MATCHES, 0));
         const std::uint64_t before = g_join_pairs_listed.load();
         for (const JoinHow how : {JoinHow::Inner, JoinHow::Outer}) {
             HashJoin join = make_join(right, how);

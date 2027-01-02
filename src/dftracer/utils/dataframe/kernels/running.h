@@ -14,10 +14,11 @@
 
 #include <dftracer/utils/common/export.h>
 #include <dftracer/utils/dataframe/field_stat.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/kernels/order.h>
 #include <dftracer/utils/dstd/bits.h>
-#include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/int128.h>
+#include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/vector.h>
 
 #include <algorithm>
@@ -26,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <utility>
 
 namespace dftracer::utils::dataframe::steps {
 
@@ -353,9 +355,11 @@ class FrameFold {
     }
 
     /// The state of [lo, hi], never empty. `read(state, pos)` adds row `pos` to
-    /// `state` if it has a value.
+    /// `state` if it has a value. With no room `refused` gets the error, and
+    /// the state says nothing.
     template <class Read>
-    State move(std::int64_t lo, std::int64_t hi, Read&& read) {
+    State move(std::int64_t lo, std::int64_t hi, TaskRefusals& refused,
+               Read&& read) {
         if (from_start_) {
             if (lo != first_) {
                 head_ = State{};
@@ -367,10 +371,12 @@ class FrameFold {
             return head_;
         }
         if (lo > end_) {
+            const auto rows = static_cast<std::size_t>(hi - lo + 1);
+            if (refused.is_set() || !refused.granted(tail_.try_resize(rows)))
+                return State{};
             first_ = lo;
             end_ = at_ = hi;
             head_ = State{};
-            tail_.resize(static_cast<std::size_t>(hi - lo + 1));
             State s{};
             for (std::int64_t pos = hi; pos >= lo; --pos) {
                 read(s, pos);
@@ -392,7 +398,7 @@ class FrameFold {
     std::int64_t end_ = -1;
     std::int64_t at_ = -1;
     State head_{};
-    dstd::Vector<State> tail_;
+    dstd::RawBuffer<State> tail_;
 };
 
 /// Whether `x` is a better smallest (or largest) value than `m`, by the rule
@@ -413,27 +419,72 @@ inline bool beats(const ColumnReader& x, std::int64_t i, const ColumnReader& m,
     return smallest ? c < 0 : c > 0;
 }
 
-/// FRAME_MIN and FRAME_MAX over a window that slides forward: a deque of the
-/// positions that can still be the extreme, best first. A row that enters pops
-/// the positions `beats` says it beats; whether that includes an equal value
-/// decides if the front is the first or the last of the equal extremes.
-struct SlidingExtreme {
-    dstd::Deque<std::int64_t> candidates;
+/// The rows of a window that slides forward: they enter at the back and leave
+/// at the front. The room of the rows that left is used again.
+template <class T>
+class SlidingRows {
+   public:
+    /// Adds @p row at the back. False with no room, with the error in
+    /// @p refused and the row left out.
+    bool push(const T& row, TaskRefusals& refused) {
+        if (end_ == rows_.size() && !make_room(refused)) return false;
+        rows_[end_++] = row;
+        return true;
+    }
+    void pop_front() { ++first_; }
+    void pop_back() { --end_; }
+    void clear() { first_ = end_ = 0; }
+    bool empty() const { return first_ == end_; }
+    const T& front() const { return rows_[first_]; }
+    const T& back() const { return rows_[end_ - 1]; }
+    /// The row @p i after the front.
+    T& operator[](std::size_t i) { return rows_[first_ + i]; }
+    /// The memory of the rows and of the room for more.
+    std::size_t bytes() const { return rows_.capacity() * sizeof(T); }
 
+   private:
+    // Apart from push(), so that one is short enough to inline.
+    DFTRACER_UTILS_NOINLINE bool make_room(TaskRefusals& refused) {
+        // The rows that left make room once they are half of the list.
+        if (first_ > 0 && first_ >= end_ - first_) {
+            std::copy(rows_.data() + first_, rows_.data() + end_, rows_.data());
+            end_ -= std::exchange(first_, 0);
+            return true;
+        }
+        if (!refused.granted(rows_.try_resize(end_ + 1))) return false;
+        rows_.resize(rows_.capacity());
+        return true;
+    }
+
+    // The rows are at [first_, end_), the rest is room.
+    dstd::RawBuffer<T> rows_;
+    std::size_t first_ = 0;
+    std::size_t end_ = 0;
+};
+
+/// FRAME_MIN and FRAME_MAX over a window that slides forward: the positions
+/// that can still be the extreme, best first. A row that enters pops the
+/// positions `beats` says it beats; whether that includes an equal value
+/// decides if the front is the first or the last of the equal extremes.
+class SlidingExtreme {
+   public:
     /// `beats(back)` is true when the entering row removes position `back`.
+    /// With no room `refused` gets the error, and the row is left out.
     template <class Beats>
-    void enter(std::int64_t pos, Beats&& beats) {
-        while (!candidates.empty() && beats(candidates.back()))
-            candidates.pop_back();
-        candidates.push_back(pos);
+    void enter(std::int64_t pos, TaskRefusals& refused, Beats&& beats) {
+        while (!rows_.empty() && beats(rows_.back())) rows_.pop_back();
+        rows_.push(pos, refused);
     }
     /// Drops the positions before `lo`, which left the window.
     void drop_before(std::int64_t lo) {
-        while (!candidates.empty() && candidates.front() < lo)
-            candidates.pop_front();
+        while (!empty() && best() < lo) rows_.pop_front();
     }
-    bool empty() const { return candidates.empty(); }
-    std::int64_t best() const { return candidates.front(); }
+    void clear() { rows_.clear(); }
+    bool empty() const { return rows_.empty(); }
+    std::int64_t best() const { return rows_.front(); }
+
+   private:
+    SlidingRows<std::int64_t> rows_;
 };
 
 /// DELTA of two 64-bit cells, exact: the difference of two cells of a 64-bit
@@ -452,7 +503,8 @@ inline double delta_f64(double cur, double prev) { return cur - prev; }
 /// caller carries (a row position, a value and its presence).
 template <class Cell>
 struct Lag {
-    dstd::Vector<Cell> ring;
+    /// Room for `n` cells, which the caller owns. None for an `n` of 0.
+    Cell* ring = nullptr;
     std::int64_t seen = 0;
 
     /// Feeds the next row's cell. True, with the cell `n` rows back in `out`,
@@ -462,7 +514,6 @@ struct Lag {
             out = in;
             return true;
         }
-        if (ring.empty()) ring.resize(static_cast<std::size_t>(n));
         Cell& slot = ring[static_cast<std::size_t>(seen % n)];
         const bool have = seen >= n;
         if (have) out = slot;

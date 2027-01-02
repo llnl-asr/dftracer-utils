@@ -168,7 +168,7 @@ TEST_SUITE("join contract") {
         fresh_process::announce_abort();
         HashJoin join = make_join(JoinHow::Lookup);
         dstd::Vector<std::uint8_t> matched(3, 0);
-        (void)join.probe(keyed_frame(), &matched, 0);
+        (void)join.probe(keyed_frame(), matched);
     }
 
     TEST_CASE("a lookup probed block by block is fatal") {
@@ -182,7 +182,8 @@ TEST_SUITE("join contract") {
               doctest::skip()) {
         fresh_process::announce_abort();
         HashJoin join = make_join(JoinHow::Lookup);
-        join.set_lookup_conflicts(dstd::Vector<std::int64_t>{-1});
+        const std::int64_t one[] = {-1};
+        (void)join.set_lookup_conflicts(one);
     }
 
     TEST_CASE("lookup conflicts for the wrong row count are fatal") {

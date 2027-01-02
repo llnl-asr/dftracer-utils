@@ -4,6 +4,7 @@
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/lost_digits.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/view_builder.h>
 #include <dftracer/utils/dataframe/kernels/dictionary.h>
 #include <dftracer/utils/dataframe/series.h>
@@ -44,6 +45,13 @@
 namespace dftracer::utils::trace::views::detail {
 
 namespace {
+
+// Nulls whose type no value of the batch says.
+dataframe::Series untyped_nulls(
+    std::int64_t n, dataframe::TypeId kept = dataframe::TypeId::Int64) {
+    return dataframe::or_end(
+        [&] { return dataframe::try_untyped_nulls(n, kept); });
+}
 
 bool is_top_level(dstd::StringView f) {
     return f == "name" || f == "cat" || f == "pid" || f == "tid" || f == "ts" ||
@@ -431,7 +439,7 @@ dataframe::Series list_column(EventRows evs,
     } else {
         values =
             elems.empty() && spec == "a"
-                ? dataframe::untyped_nulls(0, dataframe::TypeId::String)
+                ? untyped_nulls(0, dataframe::TypeId::String)
                 : column_of(elems, spec == "a" ? infer_kind(elems) : spec[0]);
     }
     dataframe::Series list =
@@ -838,8 +846,7 @@ dataframe::Series typed_arg_column(
     if (form == CatalogForm::Unsigned && kind == Kind::Int && !kinds.negative)
         kind = Kind::Uint;
     const auto n = static_cast<std::int64_t>(vals.size());
-    if (present_count == 0 && kinds.mask == 0)
-        return dataframe::untyped_nulls(n);
+    if (present_count == 0 && kinds.mask == 0) return untyped_nulls(n);
     dstd::Vector<std::uint8_t> vbits;
     if (present_count != vals.size()) {
         vbits.assign((vals.size() + 7) / 8, 0);

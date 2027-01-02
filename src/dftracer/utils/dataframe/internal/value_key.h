@@ -41,7 +41,9 @@ JsonCell read_json_cell(dstd::StringView cell, dstd::String& scratch);
 /// string of it. Every NaN is one key. A struct keys by its fields that are not
 /// null. A cell of any other type keys by its type and its bytes. No cell's key
 /// starts the key of another, so the keys of a row's cells join to one key.
-void append_value_key(dstd::String& key, const Series& c, std::int64_t i,
+/// `Key` is dstd::String or @ref PartKey.
+template <class Key>
+void append_value_key(Key& key, const Series& c, std::int64_t i,
                       KeyRefusal& refusal);
 
 }  // namespace dftracer::utils::dataframe

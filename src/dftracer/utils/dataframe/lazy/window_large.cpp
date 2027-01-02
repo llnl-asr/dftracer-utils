@@ -3,7 +3,9 @@
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/governor.h>
 #include <dftracer/utils/dataframe/internal/quantile_lerp.h>
+#include <dftracer/utils/dataframe/internal/value_ids.h>
 #include <dftracer/utils/dataframe/kernels/order.h>
+#include <dftracer/utils/dataframe/kernels/rows.h>
 #include <dftracer/utils/dataframe/kernels/running.h>
 #include <dftracer/utils/dataframe/lazy/numeric.h>
 #include <dftracer/utils/dataframe/lazy/window_large.h>
@@ -188,7 +190,7 @@ class NumberOut {
         add_column(cls, type);
     }
     void add_column(NumClass cls, TypeId type) {
-        cols_.push_back({{}, {}, cls, type});
+        cols_.push_back({{}, cls, type});
         rows_ = std::max<std::size_t>(
             1, static_cast<std::size_t>(block_ / (9 * cols_.size())));
     }
@@ -200,12 +202,14 @@ class NumberOut {
     // The rows come last first and are read back from the end.
     void backward() { backward_ = true; }
     void put(std::size_t k, std::uint64_t bits, bool ok = true) {
-        cols_[k].bits.push_back(bits);
-        cols_[k].ok.push_back(ok ? 1 : 0);
+        NumCells& cells = cols_[k].cells;
+        refused_.push(cells.bits, bits);
+        refused_.push(cells.ok, static_cast<std::uint8_t>(ok ? 1 : 0));
     }
     // Ends a row that has one put() in each column.
     dstd::Result<void> end_row() {
-        if (cols_.front().bits.size() < rows_) return {};
+        if (refused_.is_set()) return refused_.result();
+        if (cols_.front().cells.bits.size() < rows_) return {};
         return flush();
     }
     dstd::Result<void> row(std::uint64_t bits, bool ok = true) {
@@ -213,31 +217,33 @@ class NumberOut {
         return end_row();
     }
     dstd::Result<void> flush() {
-        const auto n = static_cast<std::int64_t>(cols_.front().bits.size());
+        const auto n =
+            static_cast<std::int64_t>(cols_.front().cells.bits.size());
         if (n == 0) return {};
         dstd::Vector<Series> out;
         for (Col& c : cols_) {
             if (backward_) {
-                std::reverse(c.bits.begin(), c.bits.end());
-                std::reverse(c.ok.begin(), c.ok.end());
+                std::reverse(c.cells.bits.begin(), c.cells.bits.end());
+                std::reverse(c.cells.ok.begin(), c.cells.ok.end());
             }
-            const bool ticks = c.type == TypeId::Duration;
-            out.push_back(make_numeric(c.bits, c.ok, c.cls,
-                                       ticks ? TypeId::Int64 : c.type));
-            if (ticks) {
-                out.back().handle()->type = c.type;
-                out.back().handle()->set_time_unit(unit_);
+            const bool is_ticks = c.type == TypeId::Duration;
+            DFTRACER_UTILS_TRY(Series made,
+                               make_numeric(c.cells, c.cls,
+                                            is_ticks ? TypeId::Int64 : c.type));
+            if (is_ticks) {
+                made.handle()->type = c.type;
+                made.handle()->set_time_unit(unit_);
             }
-            c.bits.clear();
-            c.ok.clear();
+            out.push_back(std::move(made));
+            c.cells.bits.clear();
+            c.cells.ok.clear();
         }
         return to_.add(std::move(out), n);
     }
 
    private:
     struct Col {
-        dstd::Vector<std::uint64_t> bits;
-        dstd::Vector<std::uint8_t> ok;
+        NumCells cells;
         NumClass cls;
         TypeId type;
     };
@@ -247,6 +253,7 @@ class NumberOut {
     TimeUnit unit_{};
     bool backward_ = false;
     dstd::Vector<Col> cols_;
+    TaskRefusals refused_;
 };
 
 // Builds a column from cells of blocks, in the order they are picked. It holds
@@ -259,21 +266,18 @@ class GatherOut {
         auto from = source_of(block, k);
         if (!from) return from.error();
         Source& s = sources_[*from];
-        from_.push_back(static_cast<std::uint32_t>(*from));
-        at_.push_back(static_cast<std::int64_t>(s.rows.size()));
-        s.rows.push_back(at);
+        const auto to = static_cast<std::int64_t>(s.rows.size());
+        DFTRACER_UTILS_TRY_VOID(s.rows.try_push_back(at));
         bytes_ += block->cell_bytes(k, at);
-        return {};
+        return add(*from, to);
     }
     // A null of the type of column `k` of `block`.
     dstd::Result<void> null(const dstd::SharedPtr<Lane::Block>& block,
                             std::size_t k) {
         auto from = source_of(block, k);
         if (!from) return from.error();
-        from_.push_back(static_cast<std::uint32_t>(*from));
-        at_.push_back(-1);
         bytes_ += sizeof(std::int64_t);
-        return {};
+        return add(*from, -1);
     }
 
     std::uint64_t bytes() const { return bytes_; }
@@ -291,23 +295,24 @@ class GatherOut {
         for (Source& s : sources_) {
             starts.push_back(total);
             total += static_cast<std::int64_t>(s.rows.size());
-            close(s);
+            DFTRACER_UTILS_TRY_VOID(close(s));
             pieces.push_back(std::move(s.piece));
         }
-        dstd::Vector<std::int64_t> order(at_.size());
+        RowVector order;
+        DFTRACER_UTILS_TRY_VOID(order.try_resize(at_.size()));
         for (std::size_t i = 0; i < at_.size(); ++i) {
             const std::size_t j = reversed ? at_.size() - 1 - i : i;
             order[i] = at_[j] < 0 ? -1 : starts[from_[j]] + at_[j];
         }
-        auto joined = concat_columns(column_ptrs(pieces));
-        if (!joined) return joined.error();
+        DFTRACER_UTILS_TRY(const Series joined,
+                           concat_columns(column_ptrs(pieces)));
         pieces.clear();
         sources_.clear();
         open_ = 0;
         from_.clear();
         at_.clear();
         bytes_ = 0;
-        return joined->take(order).materialize();
+        return try_take_flat(*joined.handle(), order);
     }
 
    private:
@@ -316,14 +321,23 @@ class GatherOut {
     struct Source {
         dstd::SharedPtr<Lane::Block> block;
         std::size_t k = 0;
-        dstd::Vector<std::int64_t> rows;
+        RowVector rows;
         Series piece;
     };
 
-    static void close(Source& s) {
-        if (!s.block) return;
-        s.piece = s.block->columns[s.k].take(s.rows).materialize();
+    static dstd::Result<void> close(Source& s) {
+        if (!s.block) return {};
+        DFTRACER_UTILS_TRY(
+            s.piece, try_take_flat(*s.block->columns[s.k].handle(), s.rows));
         s.block.reset();
+        return {};
+    }
+
+    // Adds a row at `at` of the source `from`.
+    dstd::Result<void> add(std::size_t from, std::int64_t at) {
+        DFTRACER_UTILS_TRY_VOID(
+            from_.try_push_back(static_cast<std::uint32_t>(from)));
+        return at_.try_push_back(at);
     }
 
     dstd::Result<std::size_t> source_of(
@@ -337,7 +351,7 @@ class GatherOut {
                 oldest.block->columns[oldest.k], oldest.rows.size(),
                 static_cast<std::size_t>(oldest.block->rows));
             if (!take_room(need, room)) return no_room(need);
-            close(oldest);
+            DFTRACER_UTILS_TRY_VOID(close(oldest));
             ++open_;
         }
         Source s;
@@ -349,8 +363,8 @@ class GatherOut {
 
     dstd::Vector<Source> sources_;
     std::size_t open_ = 0;  // the first source not gathered yet
-    dstd::Vector<std::uint32_t> from_;
-    dstd::Vector<std::int64_t> at_;
+    dstd::RawBuffer<std::uint32_t> from_;
+    RowVector at_;
     std::uint64_t bytes_ = 0;
 };
 
@@ -404,12 +418,13 @@ class RunOut {
 };
 
 // The rows of a RunOut spool, in morsels of about `block` bytes.
-class RunCursor : public Cursor {
+class RunCursor : public EndingCursor {
    public:
     RunCursor(dstd::UniquePtr<Cursor> in, std::uint64_t block)
         : in_(std::move(in)), block_(block) {}
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
         while (!cells_ || at_ == cells_->rows) {
             cells_.reset();
             auto task = in_->next(max_rows);
@@ -419,7 +434,7 @@ class RunCursor : public Cursor {
             at_ = 0;
             used_ = 0;
         }
-        dstd::Vector<std::int64_t> rows;
+        RowVector rows;
         std::uint64_t bytes = 0;
         const std::int64_t* times = cells_->columns[1].data<std::int64_t>();
         while (at_ < cells_->rows && bytes < block_ &&
@@ -429,7 +444,10 @@ class RunCursor : public Cursor {
                 times[at_] - used_,
                 rows_within(block_ - bytes, cell,
                             max_rows - static_cast<std::int64_t>(rows.size())));
-            rows.insert(rows.end(), static_cast<std::size_t>(n), at_);
+            const std::size_t had = rows.size();
+            auto grown = rows.try_resize(had + static_cast<std::size_t>(n));
+            if (!grown) co_return grown.error();
+            std::fill(rows.begin() + had, rows.end(), at_);
             bytes += static_cast<std::uint64_t>(n) * cell;
             used_ += n;
             if (used_ == times[at_]) {
@@ -441,7 +459,9 @@ class RunCursor : public Cursor {
         if (!take_room(bytes, room)) co_return no_room(bytes);
         Morsel out;
         out.rows = static_cast<std::int64_t>(rows.size());
-        out.columns.push_back(cells_->columns[0].take(rows).materialize());
+        auto taken = try_take_flat(*cells_->columns[0].handle(), rows);
+        if (!taken) co_return taken.error();
+        out.columns.push_back(std::move(*taken));
         co_return MorselResult(std::move(out));
     }
 
@@ -455,12 +475,13 @@ class RunCursor : public Cursor {
 
 // The rows of several cursors side by side, whatever morsels each cuts them
 // into.
-class ZipCursor : public Cursor {
+class ZipCursor : public EndingCursor {
    public:
     explicit ZipCursor(dstd::Vector<dstd::UniquePtr<Cursor>> in)
         : in_(std::move(in)), feeds_(in_.size()) {}
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
         std::int64_t n = max_rows;
         std::size_t ended = 0;
         for (std::size_t k = 0; k < in_.size(); ++k) {
@@ -496,9 +517,12 @@ class ZerosCursor : public Cursor {
         if (left_ == 0) co_return MorselResult(dstd::nullopt);
         Morsel out;
         out.rows = std::min(max_rows, left_);
-        const dstd::Vector<std::int64_t> zeros(
-            static_cast<std::size_t>(out.rows), 0);
-        out.columns.push_back(Series::flat_i64(zeros.data(), out.rows));
+        const auto n = static_cast<std::size_t>(out.rows);
+        auto zeros = try_make_buffer(n * sizeof(std::int64_t));
+        if (!zeros) co_return zeros.error();
+        std::memset(writable(*zeros), 0, zeros->size());
+        out.columns.push_back(
+            flat_over(TypeId::Int64, std::move(*zeros), out.rows));
         left_ -= out.rows;
         co_return MorselResult(std::move(out));
     }
@@ -508,24 +532,21 @@ class ZerosCursor : public Cursor {
 };
 
 // Appends the row number to a one-column cursor.
-class NumberedCursor : public Cursor {
-   public:
-    explicit NumberedCursor(dstd::UniquePtr<Cursor> in) : in_(std::move(in)) {}
+class NumberedCursor : public MapCursor<NumberedCursor> {
+    friend class MapCursor<NumberedCursor>;
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        auto task = in_->next(max_rows);
-        auto m = co_await std::move(task).or_fail();
-        if (m) {
-            dstd::Vector<std::int64_t> id(static_cast<std::size_t>(m->rows));
-            std::iota(id.begin(), id.end(), at_);
-            at_ += m->rows;
-            m->columns.push_back(Series::flat_i64(id.data(), m->rows));
-        }
-        co_return MorselResult(std::move(m));
-    }
+   public:
+    explicit NumberedCursor(dstd::UniquePtr<Cursor> in)
+        : MapCursor<NumberedCursor>(std::move(in)) {}
 
    private:
-    dstd::UniquePtr<Cursor> in_;
+    MorselResult apply(Morsel&& m) {
+        DFTRACER_UTILS_TRY(Series id, row_numbers(at_, m.rows));
+        at_ += m.rows;
+        m.columns.push_back(std::move(id));
+        return std::move(m);
+    }
+
     std::int64_t at_ = 0;
 };
 

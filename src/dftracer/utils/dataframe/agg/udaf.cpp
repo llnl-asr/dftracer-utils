@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -8,7 +9,6 @@
 #include <dftracer/utils/dstd/vector.h>
 
 #include <cstdint>
-#include <numeric>
 #include <utility>
 
 namespace dftracer::utils::dataframe {
@@ -128,7 +128,9 @@ dstd::Result<void> AggState::udaf_update(dstd::Span<const std::int64_t> gids,
             if (begin == 0 && end == col->length()) {
                 args.push_back(col);
             } else {
-                slices.push_back(col->slice(begin, end - begin));
+                DFTRACER_UTILS_TRY(
+                    Series part, try_slice(*col->handle(), begin, end - begin));
+                slices.push_back(std::move(part));
                 args.push_back(&slices.back());
             }
         }
@@ -160,14 +162,12 @@ void AggState::udaf_adopt(const AggState& other) {
     }
 }
 
-void AggState::udaf_combine(const AggState& other,
-                            dstd::Span<const std::int64_t> into,
-                            dstd::Span<const std::int64_t> from) {
-    if (!has_udaf) return;
-    if (dstd::Result<void> synced = other.udaf_sync(); !synced)
-        return udaf_note(std::move(synced.error()));
-    if (dstd::Result<void> synced = udaf_sync(); !synced)
-        return udaf_note(std::move(synced.error()));
+dstd::Result<void> AggState::udaf_combine(const AggState& other,
+                                          dstd::Span<const std::int64_t> into,
+                                          dstd::Span<const std::int64_t> from) {
+    if (!has_udaf) return {};
+    DFTRACER_UTILS_TRY_VOID(other.udaf_sync());
+    DFTRACER_UTILS_TRY_VOID(udaf_sync());
     for (std::size_t i = 0; i < udafs.size(); ++i) {
         const UdafSlot& src = other.udafs[i];
         if (!src.binding) continue;
@@ -176,48 +176,39 @@ void AggState::udaf_combine(const AggState& other,
             dst.arg_types = src.arg_types;
             dst.binding = src.binding;
         } else if (dst.arg_types != src.arg_types) {
-            return udaf_note(
-                dstd::Error::from_format<
-                    "group_by: udaf '{}' merged states of other argument "
-                    "types">(dstd::Condition::InvalidArgument,
-                             specs[dst.spec].fn));
+            return dstd::Error::from_format<
+                "group_by: udaf '{}' merged states of other argument types">(
+                dstd::Condition::InvalidArgument, specs[dst.spec].fn);
         }
-        dstd::Result<UdafStates*> table = udaf_table(i);
-        if (!table) return udaf_note(std::move(table.error()));
-        if (dstd::Result<void> grown = (*table)->grow(ngroups()); !grown)
-            return udaf_note(std::move(grown.error()));
-        dstd::Result<UdafStates*> from_table = other.udaf_table(i);
-        if (!from_table) return udaf_note(std::move(from_table.error()));
-        dstd::Result<void> merged = (*table)->combine_pairs(
-            **from_table,
-            dstd::Span<const std::int64_t>(into.data(), into.size()),
-            dstd::Span<const std::int64_t>(from.data(), from.size()));
-        if (!merged) return udaf_note(std::move(merged.error()));
+        DFTRACER_UTILS_TRY(UdafStates* const table, udaf_table(i));
+        DFTRACER_UTILS_TRY_VOID(table->grow(ngroups()));
+        DFTRACER_UTILS_TRY(const UdafStates* const from_table,
+                           other.udaf_table(i));
+        DFTRACER_UTILS_TRY_VOID(table->combine_pairs(*from_table, into, from));
     }
+    return {};
 }
 
-void AggState::udaf_permute(dstd::Span<const std::int64_t> perm) {
-    if (!has_udaf) return;
-    if (dstd::Result<void> synced = udaf_sync(); !synced)
-        return udaf_note(std::move(synced.error()));
-    dstd::Vector<std::int64_t> into(perm.size());
-    std::iota(into.begin(), into.end(), std::int64_t{0});
+dstd::Result<AggState::UdafTables> AggState::udaf_permuted(
+    dstd::Span<const std::int64_t> perm) const {
+    UdafTables out(udafs.size());
+    if (!has_udaf) return out;
+    DFTRACER_UTILS_TRY_VOID(udaf_sync());
+    DFTRACER_UTILS_TRY(const Scratch<std::int64_t> into, iota_to(perm.size()));
     for (std::size_t i = 0; i < udafs.size(); ++i) {
-        UdafSlot& slot = udafs[i];
-        if (!slot.binding) continue;
-        auto fresh = dstd::make_unique<UdafStates>(slot.binding);
-        if (dstd::Result<void> grown =
-                fresh->grow(static_cast<std::int64_t>(perm.size()));
-            !grown)
-            return udaf_note(std::move(grown.error()));
-        dstd::Result<UdafStates*> old = udaf_table(i);
-        if (!old) return udaf_note(std::move(old.error()));
-        dstd::Result<void> moved = fresh->combine_pairs(
-            **old, dstd::Span<const std::int64_t>(into.data(), into.size()),
-            dstd::Span<const std::int64_t>(perm.data(), perm.size()));
-        if (!moved) return udaf_note(std::move(moved.error()));
-        slot.states = std::move(fresh);
+        if (!udafs[i].binding) continue;
+        out[i] = dstd::make_unique<UdafStates>(udafs[i].binding);
+        DFTRACER_UTILS_TRY_VOID(
+            out[i]->grow(static_cast<std::int64_t>(perm.size())));
+        DFTRACER_UTILS_TRY(const UdafStates* const held, udaf_table(i));
+        DFTRACER_UTILS_TRY_VOID(out[i]->combine_pairs(*held, into, perm));
     }
+    return out;
+}
+
+void AggState::udaf_take(UdafTables tables) {
+    for (std::size_t i = 0; i < udafs.size(); ++i)
+        if (tables[i]) udafs[i].states = std::move(tables[i]);
 }
 
 std::size_t AggState::udaf_bytes() const {
@@ -227,29 +218,17 @@ std::size_t AggState::udaf_bytes() const {
     return bytes;
 }
 
-Series AggState::udaf_column(std::size_t spec) const {
+dstd::Result<Series> AggState::udaf_column(std::size_t spec) const {
     const auto n = static_cast<std::size_t>(ngroups());
     const std::size_t i = static_cast<std::size_t>(spec_udaf[spec]);
-    auto failed = [&](dstd::Error error) {
-        udaf_note(std::move(error));
-        const dstd::Vector<std::int64_t> zeros(n, 0);
-        const dstd::Vector<std::uint8_t> none((n + 7) / 8, 0);
-        return Series::flat_i64(zeros.data(), static_cast<std::int64_t>(n),
-                                none.data());
-    };
-    if (udaf_error) return failed(*udaf_error);
     if (!udafs[i].binding && n == 0) return Series::flat_i64(nullptr, 0);
     if (!udafs[i].binding)
-        return failed(dstd::Error::from_format<
-                      "group_by: udaf '{}' has groups but no bound "
-                      "arguments">(dstd::Condition::Internal, specs[spec].fn));
-    if (dstd::Result<void> synced = udaf_sync(); !synced)
-        return failed(std::move(synced.error()));
-    dstd::Result<UdafStates*> table = udaf_table(i);
-    if (!table) return failed(std::move(table.error()));
-    dstd::Result<Series> column = (*table)->finalize();
-    if (!column) return failed(std::move(column.error()));
-    return std::move(*column);
+        return dstd::Error::from_format<
+            "group_by: udaf '{}' has groups but no bound arguments">(
+            dstd::Condition::Internal, specs[spec].fn);
+    DFTRACER_UTILS_TRY_VOID(udaf_sync());
+    DFTRACER_UTILS_TRY(UdafStates* const table, udaf_table(i));
+    return table->finalize();
 }
 
 bool agg_specs_serial(dstd::Span<const AggSpec> specs) {
@@ -266,7 +245,7 @@ bool agg_specs_serial(dstd::Span<const AggSpec> specs) {
 bool agg_serial_only(const AggState& state) { return state.udaf_serial; }
 
 dstd::Result<void> agg_check(const AggState& state) {
-    if (state.udaf_error) return dstd::Unexpected(*state.udaf_error);
+    if (state.failed) return dstd::Unexpected(*state.failed);
     if (state.apos_unordered)
         return common::make_error<
             "agg_merge: an arg_max/arg_min position needs the states merged "

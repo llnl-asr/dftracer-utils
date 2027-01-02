@@ -8,7 +8,9 @@
 #include <dftracer/utils/dataframe/internal/decimal.h>
 #include <dftracer/utils/dataframe/internal/float16.h>
 #include <dftracer/utils/dataframe/internal/numpy_types.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/string_reader.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/string.h>
 
@@ -184,17 +186,17 @@ inline bool find_row(const dftu_series*& c, std::int64_t& i) {
     }
 }
 
-/// @ref find_row, with false also for a null of the column that holds the row,
-/// which has no value to read.
-inline bool find_leaf(const dftu_series*& c, std::int64_t& i) {
-    return find_row(c, i) &&
-           (!c->validity.block() || bit_at(c->validity.data(), i));
-}
-
 /// Whether `c` holds its own values, with no layer to walk down.
 inline bool is_leaf(const dftu_series& c) {
     return c.encoding == Encoding::Flat || c.encoding == Encoding::View ||
            c.encoding == Encoding::Constant;
+}
+
+/// @ref find_row, with false also for a null of the column that holds the row,
+/// which has no value to read.
+inline bool find_leaf(const dftu_series*& c, std::int64_t& i) {
+    return (is_leaf(*c) || find_row(c, i)) &&
+           (!c->validity.block() || bit_at(c->validity.data(), i));
 }
 
 /// Whether a CONSTANT layer sits at any depth of `c`.
@@ -253,7 +255,7 @@ class BaseRows {
 
 /// Whether row `i` of `c`, in any layout, is null (see @ref find_leaf).
 inline bool cell_is_null(const dftu_series* c, std::int64_t i) {
-    return !find_leaf(c, i);
+    return is_leaf(*c) ? !own_valid(*c, i) : !find_leaf(c, i);
 }
 
 /// The one byte of a bit-packed Bool value, as `value_ids` keys a Bool.
@@ -346,6 +348,11 @@ inline std::int64_t cell_i64(const dftu_series* c, std::int64_t i) {
 /// @ref read_u64 of row `i` of a column in any layout, under the rule of
 /// @ref at_cell.
 inline std::uint64_t cell_u64(const dftu_series* c, std::int64_t i) {
+    if (!is_leaf(*c) && !find_leaf(c, i)) return 0;
+    // The usual leaf, read with no borrowed handle.
+    if (c->encoding == Encoding::Flat &&
+        (c->type == TypeId::Int64 || c->type == TypeId::Uint64))
+        return reinterpret_cast<const std::uint64_t*>(c->data.data())[i];
     return at_cell(
         c, i, [](const Series& k, std::int64_t j) { return read_u64(k, j); });
 }
@@ -670,10 +677,11 @@ bool any_run(const dftu_series& c, const Test& test) {
                                     test_part, std::bit_or<>{}) != 0;
     }
     const RowBlock<T> rows(c);
-    if (!rows.usable()) {
-        const Series flat = Series{dftu_series_share(&c)}.materialize();
-        return any_run<T>(*flat.handle(), test);
-    }
+    if (!rows.usable())
+        return or_value(false, [&]() -> dstd::Result<bool> {
+            DFTRACER_UTILS_TRY(const Series flat, try_materialize(c));
+            return any_run<T>(*flat.handle(), test);
+        });
     T cells[RowBlock<T>::CAPACITY];
     for (std::int64_t at = 0; at < c.length; at += rows.CAPACITY) {
         const std::int64_t n = std::min(rows.CAPACITY, c.length - at);
@@ -693,7 +701,8 @@ inline constexpr std::int64_t BLOCK_GRAIN = 8 * RowBlock<T>::CAPACITY;
 /// whole-block ranges out over the parallel backend (the one a copy of the
 /// column gathers through) and combining the range partials with `merge` in
 /// range order, so a fold over the ranges or over the rows gives the same
-/// result. `identity` must be neutral for `merge`; `from` is relative to
+/// result. `identity` must be neutral for `merge` on both sides, as a range
+/// that ran as part of another one leaves it; `from` is relative to
 /// `offset`. The per-range buffer is the bounded copy @ref RowBlock makes.
 template <class T, class Partial, class Body, class Merge>
 Partial each_block(const RowBlock<T>& block, std::int64_t offset,

@@ -966,7 +966,7 @@ TEST_SUITE("dataframe_types_compute") {
             4);
         AggStatePtr st1 = merged_count_state(k1, k2, 3);
 
-        DataFrame out = dataframe::agg_finalize(*st1, "k");
+        DataFrame out = dftu_utils_test::ok(dataframe::agg_finalize(*st1, "k"));
         REQUIRE(out.num_rows() == 3);
         CHECK(out.column("k").type() == TypeId::FixedSizeBinary);
         CHECK(out.column("k").data_type().fixed_size() == 4);
@@ -988,12 +988,14 @@ TEST_SUITE("dataframe_types_compute") {
         dftu_utils_test::ok(
             dataframe::agg_accumulate(*st, dstd::Vector<const Series*>{&keys},
                                       dstd::Vector<const Series*>{&values}));
-        const dstd::String blob = dataframe::agg_serialize(*st);
+        const dstd::String blob =
+            dftu_utils_test::ok(dataframe::agg_serialize(*st));
         AggStatePtr back =
             dftu_utils_test::ok(dataframe::agg_deserialize(blob));
 
         REQUIRE(dataframe::agg_group_count(*back) == 3);
-        DataFrame out = dataframe::agg_finalize(*back, "k");
+        DataFrame out =
+            dftu_utils_test::ok(dataframe::agg_finalize(*back, "k"));
         REQUIRE(out.num_rows() == 3);
         CHECK(out.column("k").type() == TypeId::FixedSizeBinary);
         CHECK(out.column("k").data_type().fixed_size() == 4);

@@ -11,6 +11,11 @@
 // specific third-party source.
 namespace dftracer::utils::dataframe {
 
+/// The bits of a half past its sign, and those of an infinite one: a NaN has
+/// more.
+inline constexpr std::uint16_t HALF_MAGNITUDE = 0x7FFF;
+inline constexpr std::uint16_t HALF_INFINITY = 0x7C00;
+
 /// Every half value has an exact float32 representation, so this never loses
 /// precision.
 inline float half_to_float(std::uint16_t h) {

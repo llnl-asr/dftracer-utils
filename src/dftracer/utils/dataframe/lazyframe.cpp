@@ -42,6 +42,7 @@
 #include <dftracer/utils/dataframe/internal/run_counters.h>
 #include <dftracer/utils/dataframe/internal/schema_types.h>  // dftu_schema
 #include <dftracer/utils/dataframe/internal/spill.h>  // external-merge spill
+#include <dftracer/utils/dataframe/internal/text_writer.h>
 #include <dftracer/utils/dataframe/join.h>            // HashJoin (join cursor)
 #include <dftracer/utils/dataframe/kernels/field_stat.h>  // field_stat_reduce (SIMD)
 #include <dftracer/utils/dataframe/lazy/column_op_types.h>
@@ -209,7 +210,7 @@ coro::CoroTask<dstd::Result<DataFrame>> drain_stream(
         auto df = co_await gen.next();
         if (!df) break;
         if (!*df) co_return df->error();
-        auto added = holder.add(std::move(**df), place ? *place : -1);
+        auto added = holder.add(std::move(**df), {}, place ? *place : -1);
         if (!added) co_return added.error();
     }
     dstd::Vector<DataFrame> parts = holder.take();
@@ -285,7 +286,7 @@ dstd::Result<void> unpack_rest(DataFrame& f, NameCache& cache,
     const Series rest = std::move(f.columns[static_cast<std::size_t>(at)]);
     f.names.erase(f.names.begin() + at);
     f.columns.erase(f.columns.begin() + at);
-    DataFrame fields = rest_fields(rest, &cache);
+    DFTRACER_UTILS_TRY(DataFrame fields, rest_fields(rest, &cache));
     const int tail = before.empty() ? -1 : column_index_of(f.names, before);
     std::size_t put =
         tail < 0 ? f.names.size() : static_cast<std::size_t>(tail);
@@ -373,8 +374,11 @@ MorselResult keep_masked_rows(Morsel&& m, const Series& mask) {
     // heap counts it once it is made.
     memory::Reservation kept_room;
     if (memory::explicit_hard_cap() != 0 && m.rows > 0) {
-        dstd::Vector<std::uint8_t> bits(
-            static_cast<std::size_t>((m.rows + 7) / 8), 0);
+        DFTRACER_UTILS_TRY(
+            auto bits,
+            named("filter",
+                  Scratch<std::uint8_t>::try_make(
+                      (static_cast<std::size_t>(m.rows) + 7) / 8, 0)));
         mask_row_bits(*mask.handle(), 0, m.rows, bits.data());
         const std::size_t kept =
             dstd::bits::popcount_bytes(bits.data(), bits.size());
@@ -393,19 +397,20 @@ MorselResult keep_masked_rows(Morsel&& m, const Series& mask) {
                                          "kept rows">(
                     dstd::Condition::OutOfMemory, need));
     }
-    DataFrame tmp;
-    tmp.names.assign(m.columns.size(), dstd::SharedString());
-    for (Series& c : m.columns) tmp.columns.push_back(c.share());
-    DataFrame kept = tmp.filter(mask);
-    Morsel out;
-    out.columns.reserve(kept.columns.size());
-    for (const Series& c : kept.columns) out.columns.push_back(c.materialize());
-    out.rows = out.columns.empty() ? 0 : out.columns.front().length();
-    if (out.rows == 0) return dstd::Optional<Morsel>{};
-    out.take_ids(m);
-    out.ordering = m.ordering;
-    out.ordered_column = m.ordered_column;
-    out.ordered_descending = m.ordered_descending;
+    DataFrame all;
+    all.names.resize(m.columns.size());
+    for (const Series& c : m.columns) all.columns.push_back(c.share());
+    Series positions;
+    DFTRACER_UTILS_TRY(const DataFrame kept,
+                       try_filter("filter", all, mask, positions));
+    MorselResult out = morsel_of("filter", kept);
+    if (!out) return out;
+    Morsel& rows = **out;
+    if (rows.rows == 0) return dstd::Optional<Morsel>{};
+    rows.take_ids(m);
+    rows.ordering = m.ordering;
+    rows.ordered_column = m.ordered_column;
+    rows.ordered_descending = m.ordered_descending;
     return out;
 }
 
@@ -474,12 +479,11 @@ class FilterMaskCursor : public RowFilterCursor<FilterMaskCursor> {
         // instead (same bit math as IsDupCursor's mask build). A null mask row
         // selects nothing, as flat_mask_to_indices decides it.
         const dftu_series* mk = mask_.handle();
-        dstd::Vector<std::uint8_t> sub(static_cast<std::size_t>((n + 7) / 8),
-                                       0);
-        dftracer::utils::dataframe::mask_row_bits(*mk, off_, n, sub.data());
+        DFTRACER_UTILS_TRY(BufferView sub, named("filter", try_make_bitmap(n)));
+        dftracer::utils::dataframe::mask_row_bits(*mk, off_, n, writable(sub));
         off_ += n;
-        Series sub_mask = Series::flat(TypeId::Bool, sub.data(), n);
-        return keep_masked_rows(std::move(m), sub_mask);
+        return keep_masked_rows(std::move(m),
+                                flat_over(TypeId::Bool, std::move(sub), n));
     }
 
     // Once the input has ended, a mask with flags left over was for more rows.
@@ -515,7 +519,7 @@ class SelectCursor : public MapCursor<SelectCursor> {
     // Selection keeps rows and their order, but renumbers columns; a
     // ByColumn claim survives only if the ordered column is still present,
     // and must be remapped to its new position.
-    Morsel apply(Morsel&& m) {
+    MorselResult apply(Morsel&& m) {
         Morsel out;
         out.rows = m.rows;
         out.take_ids(m);
@@ -532,7 +536,9 @@ class SelectCursor : public MapCursor<SelectCursor> {
         out.columns.reserve(idx_.size());
         for (int i : idx_) out.columns.push_back(m.columns[i].share());
         if (rest_drop_) {
-            DataFrame fields = rest_fields(out.columns.back(), &names_);
+            DFTRACER_UTILS_TRY(
+                DataFrame fields,
+                named("drop", rest_fields(out.columns.back(), &names_)));
             dstd::Vector<dstd::SharedString> names;
             dstd::Vector<Series> kept;
             for (std::size_t i = 0; i < fields.names.size(); ++i) {
@@ -648,40 +654,26 @@ class RenamedNamesCursor : public OverCursor {
 
 // Renames the fields of the rest column, the last one; the plan columns are
 // renamed by the plan schema alone and pass through untouched.
-class RenameRestCursor : public Cursor {
+class RenameRestCursor : public MapCursor<RenameRestCursor> {
+    friend class MapCursor<RenameRestCursor>;
+
    public:
     RenameRestCursor(dstd::UniquePtr<Cursor> in,
                      dstd::HashMap<dstd::String, dstd::String> map,
                      dstd::HashSet<dstd::String> plan_out)
-        : in_(std::move(in)),
+        : MapCursor<RenameRestCursor>(std::move(in)),
           map_(std::move(map)),
           plan_out_(std::move(plan_out)) {}
-
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        auto task = in_->next(max_rows);
-        auto m = co_await std::move(task).or_fail();
-        if (!m) co_return dstd::nullopt;
-        auto applied = apply(*m);
-        if (!applied) co_return applied.error();
-        co_return std::move(m);
-    }
-
-    bool try_next(std::int64_t max_rows, MorselResult& out) override {
-        if (!in_->try_next(max_rows, out)) return false;
-        if (out && *out) {
-            auto applied = apply(**out);
-            if (!applied) out = applied.error();
-        }
-        return true;
-    }
 
     coro::CoroTask<bool> narrow(const Expr& predicate) override {
         co_return co_await in_->narrow(predicate);
     }
 
    private:
-    dstd::Result<void> apply(Morsel& m) const {
-        DataFrame fields = rest_fields(m.columns.back(), &names_);
+    MorselResult apply(Morsel&& m) const {
+        DFTRACER_UTILS_TRY(
+            DataFrame fields,
+            named("rename_columns", rest_fields(m.columns.back(), &names_)));
         dstd::HashSet<dstd::String> seen;
         dstd::Vector<dstd::String> names = dstd::to_strings(fields.names);
         for (dstd::String& n : names) {
@@ -694,10 +686,9 @@ class RenameRestCursor : public Cursor {
         }
         m.columns.back() = struct_of_length(names, std::move(fields.columns),
                                             m.columns.back().length());
-        return {};
+        return std::move(m);
     }
 
-    dstd::UniquePtr<Cursor> in_;
     mutable NameCache names_;
     dstd::HashMap<dstd::String, dstd::String> map_;
     dstd::HashSet<dstd::String> plan_out_;
@@ -774,7 +765,10 @@ class AlignCursor : public MapCursor<AlignCursor> {
             for (std::size_t c = 0; c < ids.size(); ++c) {
                 if (used[c]) continue;
                 names.emplace_back(m.dyn->intern->resolve(ids[c]));
-                extra.push_back(m.columns[c].materialize());
+                DFTRACER_UTILS_TRY(
+                    Series flat,
+                    named("scan", try_materialize(*m.columns[c].handle())));
+                extra.push_back(std::move(flat));
             }
             out.columns.push_back(
                 struct_of_length(std::move(names), std::move(extra), m.rows));
@@ -914,6 +908,7 @@ class SliceCursor : public EndingCursor {
         return true;
     }
 
+    dstd::StringView step_name() const override { return "slice"; }
     void close() override { in_.reset(); }
 
    private:
@@ -1003,6 +998,7 @@ class TailCursor : public EndingCursor {
         return true;
     }
 
+    dstd::StringView step_name() const override { return "tail"; }
     void close() override {
         in_.reset();
         buf_ = dstd::Deque<Morsel>();
@@ -1070,97 +1066,50 @@ class TailCursor : public EndingCursor {
     std::int64_t total_ = 0;
 };
 
-// Wrap a morsel's columns in a DataFrame (dummy names), apply `fn`, and return
-// the result materialized FLAT.
-template <class Fn>
-Morsel map_frame(Morsel&& m, Fn&& fn) {
-    DataFrame tmp;
-    tmp.names.assign(m.columns.size(), dstd::SharedString());
-    for (Series& c : m.columns) tmp.columns.push_back(std::move(c));
-    DataFrame r = fn(std::move(tmp));
-    Morsel out;
-    out.columns.reserve(r.columns.size());
-    for (const Series& c : r.columns) out.columns.push_back(c.materialize());
-    out.rows = out.columns.empty() ? 0 : out.columns.front().length();
-    return out;
-}
-
 // Drops rows null in any column, or with `nan` the rows holding a NaN in any
 // float column; skips fully-dropped morsels. With `rest`, the fields of the
 // last column count as columns.
-class DropNullsCursor : public Cursor {
+class DropNullsCursor : public RowFilterCursor<DropNullsCursor> {
+    friend class RowFilterCursor<DropNullsCursor>;
+
    public:
     DropNullsCursor(dstd::UniquePtr<Cursor> in, bool rest, bool nan)
-        : in_(std::move(in)), rest_(rest), nan_(nan) {}
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        for (;;) {
-            auto task = in_->next(max_rows);
-            auto m = co_await std::move(task).or_fail();
-            if (!m) break;
-            auto out = drop_morsel(std::move(*m));
-            if (!out) co_return out.error();
-            if (out->rows > 0) co_return std::move(*out);
-        }
-        co_return dstd::nullopt;
-    }
-
-    // A morsel dropped to zero rows contributes nothing, same argument as
-    // FilterCursor::try_next.
-    bool try_next(std::int64_t max_rows, MorselResult& out) override {
-        for (;;) {
-            MorselResult m;
-            if (!in_->try_next(max_rows, m)) return false;
-            if (!m || !*m) {
-                out = std::move(m);
-                return true;
-            }
-            auto filtered = drop_morsel(std::move(**m));
-            if (!filtered) {
-                out = filtered.error();
-                return true;
-            }
-            if (filtered->rows > 0) {
-                out = std::move(*filtered);
-                return true;
-            }
-        }
-    }
+        : RowFilterCursor<DropNullsCursor>(std::move(in)),
+          rest_(rest),
+          nan_(nan) {}
 
     coro::CoroTask<bool> narrow(const Expr& predicate) override {
         co_return co_await in_->narrow(predicate);
     }
 
    private:
-    dstd::Result<Morsel> drop_morsel(Morsel&& m) {
-        DataFrame tmp;
-        tmp.names.assign(m.columns.size(), dstd::SharedString());
-        for (Series& c : m.columns) tmp.columns.push_back(std::move(c));
+    MorselResult apply(Morsel&& m) {
+        const dstd::StringView op = nan_ ? "drop_nans" : "drop_nulls";
+        DataFrame tmp = frame_of(std::move(m.columns));
         const std::size_t declared = tmp.columns.size();
         if (rest_) {
-            DataFrame fields = rest_fields(tmp.columns.back(), &names_);
+            DFTRACER_UTILS_TRY(
+                DataFrame fields,
+                named(op, rest_fields(tmp.columns.back(), &names_)));
             for (std::size_t i = 0; i < fields.columns.size(); ++i) {
                 tmp.names.push_back(std::move(fields.names[i]));
                 tmp.columns.push_back(std::move(fields.columns[i]));
             }
         }
-        dstd::Result<DataFrame> r =
-            nan_ ? tmp.drop_nans() : dstd::Result<DataFrame>(tmp.drop_nulls());
-        if (!r) return r.error();
-        while (r->columns.size() > declared) {
-            r->columns.pop_back();
-            r->names.pop_back();
+        DFTRACER_UTILS_TRY(DataFrame kept,
+                           nan_ ? tmp.drop_nans() : try_drop_nulls(op, tmp));
+        while (kept.columns.size() > declared) {
+            kept.columns.pop_back();
+            kept.names.pop_back();
         }
-        Morsel out;
+        if (kept.num_rows() == 0) return dstd::Optional<Morsel>{};
+        MorselResult out = morsel_of(op, kept);
+        if (!out) return out;
         // Dropping rows keeps the ones that stay in their place.
-        out.take_ids(m);
-        out.columns.reserve(r->columns.size());
-        for (const Series& c : r->columns)
-            out.columns.push_back(c.materialize());
-        out.rows = out.columns.empty() ? 0 : out.columns.front().length();
+        (*out)->take_ids(m);
         return out;
     }
 
-    dstd::UniquePtr<Cursor> in_;
     mutable NameCache names_;
     bool rest_;
     bool nan_;
@@ -1185,16 +1134,13 @@ class FillNullCursor : public MapCursor<FillNullCursor> {
     // tail of the ordered column anywhere, so the claim only survives when
     // that column had no nulls to fill. A NaN is ordered among the numbers, so
     // filling a float ordered column never keeps the claim.
-    DataFrame fill(DataFrame f) const {
-        if (!nan_) return f.fill_null(value_);
-        auto filled = f.fill_nan(value_);
-        if (!filled)
-            dstd::fatal("fill_nan cursor got a fill the plan refuses",
-                        filled.error().message());
-        return std::move(*filled);
+    dstd::Result<DataFrame> fill(const DataFrame& f) const {
+        if (!nan_) return try_fill_null(op(), f, value_);
+        return f.fill_nan(value_);
     }
+    dstd::StringView op() const { return nan_ ? "fill_nan" : "fill_null"; }
 
-    Morsel apply(Morsel&& m) {
+    MorselResult apply(Morsel&& m) {
         const Ordering ord = m.ordering;
         const std::int32_t ordered_column = m.ordered_column;
         const bool ordered_descending = m.ordered_descending;
@@ -1206,11 +1152,17 @@ class FillNullCursor : public MapCursor<FillNullCursor> {
                                           oc.type() == TypeId::Float64)
                                        : oc.null_count() > 0;
         }
-        Morsel out = map_frame(std::move(m),
-                               [&](DataFrame f) { return fill(std::move(f)); });
+        DFTRACER_UTILS_TRY(const DataFrame filled,
+                           fill(frame_of(std::move(m.columns))));
+        MorselResult made = morsel_of(op(), filled);
+        if (!made) return made;
+        Morsel& out = **made;
         if (rest_) {
             const std::int64_t rows = out.columns.back().length();
-            DataFrame fields = fill(rest_fields(out.columns.back(), &names_));
+            DFTRACER_UTILS_TRY(
+                const DataFrame rest,
+                named(op(), rest_fields(out.columns.back(), &names_)));
+            DFTRACER_UTILS_TRY(DataFrame fields, fill(rest));
             out.columns.back() = struct_of_length(
                 std::move(fields.names), std::move(fields.columns), rows);
         }
@@ -1218,7 +1170,7 @@ class FillNullCursor : public MapCursor<FillNullCursor> {
         out.ordering = ordered_col_changes ? Ordering::Unordered : ord;
         out.ordered_column = ordered_column;
         out.ordered_descending = ordered_descending;
-        return out;
+        return made;
     }
 
     mutable NameCache names_;
@@ -1240,9 +1192,9 @@ class WithRowIndexCursor : public MapCursor<WithRowIndexCursor> {
     // time, no fan-out), so the counter it prepends is genuinely
     // monotonically increasing across the whole output regardless of what
     // upstream claimed - always the stronger, always-true claim.
-    Morsel apply(Morsel&& m) {
-        dstd::Vector<std::int64_t> idx(static_cast<std::size_t>(m.rows));
-        for (std::int64_t i = 0; i < m.rows; ++i) idx[i] = pos_ + i;
+    MorselResult apply(Morsel&& m) {
+        DFTRACER_UTILS_TRY(Series index,
+                           named("with_row_index", row_numbers(pos_, m.rows)));
         pos_ += m.rows;
         Morsel out;
         out.rows = m.rows;
@@ -1251,7 +1203,7 @@ class WithRowIndexCursor : public MapCursor<WithRowIndexCursor> {
         out.ordered_column = 0;
         out.ordered_descending = false;
         out.columns.reserve(m.columns.size() + 1);
-        out.columns.push_back(Series::flat_i64(idx.data(), m.rows));
+        out.columns.push_back(std::move(index));
         for (Series& c : m.columns) out.columns.push_back(std::move(c));
         return out;
     }
@@ -1296,8 +1248,11 @@ class NullCountCursor : public EndingCursor {
         Morsel out;
         out.rows = 1;
         out.columns.reserve(counts.size());
-        for (std::int64_t& c : counts)
-            out.columns.push_back(Series::flat_i64(&c, 1));
+        for (const std::int64_t count : counts) {
+            auto cell = named("null_count", row_numbers(count, 1));
+            if (!cell) co_return cell.error();
+            out.columns.push_back(std::move(*cell));
+        }
         co_return out;
     }
 
@@ -1307,21 +1262,15 @@ class NullCountCursor : public EndingCursor {
     dstd::UniquePtr<Cursor> in_;
 };
 
-// Wrap a morsel's columns in a DataFrame with real `names`, apply `fn`, return
-// the result materialized FLAT.
+// The frame that `fn` makes of the columns of `m`, named `names`, as a morsel
+// of the operation `op`.
 template <class Fn>
-MorselResult frame_op(Morsel&& m, dstd::Span<const dstd::SharedString> names,
-                      Fn&& fn) {
-    DataFrame tmp;
-    tmp.names.assign(names.begin(), names.end());
-    for (Series& c : m.columns) tmp.columns.push_back(std::move(c));
-    auto r = fn(std::move(tmp));
-    if (!r) return r.error();
-    Morsel out;
-    out.rows = r->num_rows();
-    out.columns.reserve(r->columns.size());
-    for (const Series& c : r->columns) out.columns.push_back(c.materialize());
-    return out;
+MorselResult frame_op(dstd::StringView op, Morsel&& m,
+                      dstd::Span<const dstd::SharedString> names, Fn&& fn) {
+    DFTRACER_UTILS_TRY(
+        const DataFrame made,
+        fn(frame_of(std::move(m.columns), {names.begin(), names.end()})));
+    return morsel_of(op, made);
 }
 
 // A streaming wide/long reshape that takes as many input rows at a time as
@@ -1337,9 +1286,11 @@ class ReshapeCursor : public EndingCursor {
         auto part =
             feed_.try_take(static_cast<Derived*>(this)->rows_to_take(max_rows));
         if (!part) co_return part.error();
-        co_return frame_op(std::move(*part), sch_names_, [&](DataFrame f) {
-            return static_cast<Derived*>(this)->reshape(std::move(f));
-        });
+        co_return frame_op(
+            static_cast<Derived*>(this)->op(), std::move(*part), sch_names_,
+            [&](DataFrame f) {
+                return static_cast<Derived*>(this)->reshape(std::move(f));
+            });
     }
 
     // Without a budget a morsel is reshaped whole.
@@ -1348,13 +1299,18 @@ class ReshapeCursor : public EndingCursor {
         MorselResult m;
         if (!in_->try_next(max_rows, m)) return false;
         out = map_morsel(std::move(m), [&](Morsel&& x) {
-            return frame_op(std::move(x), sch_names_, [&](DataFrame f) {
-                return static_cast<Derived*>(this)->reshape(std::move(f));
-            });
+            return frame_op(
+                static_cast<Derived*>(this)->op(), std::move(x), sch_names_,
+                [&](DataFrame f) {
+                    return static_cast<Derived*>(this)->reshape(std::move(f));
+                });
         });
         return true;
     }
 
+    dstd::StringView step_name() const override {
+        return static_cast<const Derived*>(this)->op();
+    }
     void close() override {
         in_.reset();
         feed_ = MorselFeed();
@@ -1418,6 +1374,10 @@ class ExplodeCursor : public ReshapeCursor<ExplodeCursor> {
     }
 
    private:
+    dstd::StringView op() const {
+        return kind_ == Kind::Explode ? "explode" : "unnest";
+    }
+
     dstd::Result<DataFrame> reshape(DataFrame f) {
         return reshape(std::move(f), {});
     }
@@ -1433,7 +1393,7 @@ class ExplodeCursor : public ReshapeCursor<ExplodeCursor> {
     }
 
     MorselResult expand(Morsel m, dstd::Optional<ListPart> part) {
-        return frame_op(std::move(m), sch_names_, [&](DataFrame f) {
+        return frame_op(op(), std::move(m), sch_names_, [&](DataFrame f) {
             return reshape(std::move(f), part);
         });
     }
@@ -1577,6 +1537,8 @@ class UnpivotCursor : public ReshapeCursor<UnpivotCursor> {
           val_(std::move(val)) {}
 
    private:
+    static dstd::StringView op() { return "unpivot"; }
+
     dstd::Result<DataFrame> reshape(DataFrame f) {
         return dataframe::unpivot(f, id_, val_, memory::NO_SPILL_BUDGET);
     }
@@ -1657,7 +1619,9 @@ class TopkCursor : public EndingCursor {
                     const DataFrame* const pair[] = {&best, &cur};
                     auto joined = concat(pair);
                     if (!joined) co_return joined.error();
-                    first = morsel_of(std::move(*joined));
+                    auto kept = morsel_of("topk", *joined);
+                    if (!kept) co_return kept;
+                    first = std::move(**kept);
                     best = DataFrame{};
                 }
                 gov_.spilled(0);
@@ -1690,21 +1654,19 @@ class TopkCursor : public EndingCursor {
                 if (!top) co_return top.error();
                 best = std::move(*top);
             }
-            drop_unread_text(best.columns);
+            if (auto cut = drop_unread_text(best.columns); !cut)
+                co_return cut.error();
         }
         gov_.settle();
         in_.reset();
         if (!has) co_return dstd::nullopt;
-        Morsel out;
-        out.rows = best.num_rows();
-        out.columns.reserve(best.columns.size());
-        for (const Series& c : best.columns)
-            out.columns.push_back(c.materialize());
+        MorselResult out = morsel_of("topk", best);
         best = DataFrame{};
         gov_.spilled(0);
         co_return out;
     }
 
+    dstd::StringView step_name() const override { return "topk"; }
     void close() override {
         in_.reset();
         sorted_.reset();
@@ -1713,11 +1675,13 @@ class TopkCursor : public EndingCursor {
 
    private:
     // Views keep all the text of the blocks that their rows came from.
-    static void drop_unread_text(dstd::Span<Series> columns) {
+    static dstd::Result<void> drop_unread_text(dstd::Span<Series> columns) {
         for (Series& c : columns)
             if (c.encoding() == Encoding::View &&
-                spill::columns_bytes({&c, 1}) / 2 > spill::flat_bytes(c))
-                c = c.materialize();
+                spill::columns_bytes({&c, 1}) / 2 > spill::flat_bytes(c)) {
+                DFTRACER_UTILS_TRY(c, try_materialize(*c.handle()));
+            }
+        return {};
     }
 
     // The row width is the first morsel's; a later morsel of much wider rows
@@ -1761,9 +1725,9 @@ class SampleCursor : public EndingCursor {
    protected:
     coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
         if (!in_) co_return dstd::nullopt;
-        DataFrame best;                    // <= n_ rows
-        dstd::Vector<std::uint64_t> keys;  // parallel to best's rows
-        dstd::Vector<std::int64_t> idx;    // original global row indices
+        DataFrame best;  // at most n_ rows, in the order of the input
+        // The place of each row of `best` in the input.
+        dstd::RawBuffer<std::int64_t> rows;
         std::int64_t off = 0;
         for (;;) {
             auto task = in_->next(max_rows);
@@ -1780,53 +1744,60 @@ class SampleCursor : public EndingCursor {
                 if (!joined) co_return joined.error();
                 combined = std::move(*joined);
             }
-            keys.reserve(keys.size() + static_cast<std::size_t>(mrows));
-            idx.reserve(idx.size() + static_cast<std::size_t>(mrows));
-            for (std::int64_t i = 0; i < mrows; ++i) {
-                keys.push_back(dstd::hash::splitmix64(
-                    static_cast<std::uint64_t>(off + i) + seed_));
-                idx.push_back(off + i);
-            }
+            const std::size_t held = rows.size();
+            auto grown =
+                rows.try_resize(held + static_cast<std::size_t>(mrows));
+            auto kept = grown ? least(rows, held, off)
+                              : dstd::Result<dstd::RawBuffer<std::int64_t>>(
+                                    grown.error());
+            kept = named("sample", std::move(kept));
+            if (!kept) co_return kept.error();
             off += mrows;
-            const std::int64_t total = combined.num_rows();
-            const std::int64_t keep = std::min(n_, total);
-            dstd::Vector<std::int64_t> sel(static_cast<std::size_t>(total));
-            std::iota(sel.begin(), sel.end(), std::int64_t{0});
-            if (keep < total)
-                std::nth_element(sel.begin(), sel.begin() + keep, sel.end(),
-                                 [&](std::int64_t a, std::int64_t b) {
-                                     return keys[static_cast<std::size_t>(a)] <
-                                            keys[static_cast<std::size_t>(b)];
-                                 });
-            sel.resize(static_cast<std::size_t>(keep));
-            best = take(combined, sel);
-            dstd::Vector<std::uint64_t> nk(static_cast<std::size_t>(keep));
-            dstd::Vector<std::int64_t> ni(static_cast<std::size_t>(keep));
-            for (std::int64_t j = 0; j < keep; ++j) {
-                nk[static_cast<std::size_t>(j)] = keys[static_cast<std::size_t>(
-                    sel[static_cast<std::size_t>(j)])];
-                ni[static_cast<std::size_t>(j)] = idx[static_cast<std::size_t>(
-                    sel[static_cast<std::size_t>(j)])];
-            }
-            keys = std::move(nk);
-            idx = std::move(ni);
+            auto taken = try_take("sample", combined, *kept);
+            if (!taken) co_return taken.error();
+            best = std::move(*taken);
+            for (std::size_t j = 0; j < kept->size(); ++j)
+                rows[j] = rows[static_cast<std::size_t>((*kept)[j])];
+            rows.resize(kept->size());
         }
         in_.reset();
         if (off == 0) co_return dstd::nullopt;
-        // DataFrame::sample returns survivors in original row order.
-        dstd::Vector<std::int64_t> ord(
-            static_cast<std::size_t>(best.num_rows()));
-        std::iota(ord.begin(), ord.end(), std::int64_t{0});
-        std::sort(ord.begin(), ord.end(), [&](std::int64_t a, std::int64_t b) {
-            return idx[static_cast<std::size_t>(a)] <
-                   idx[static_cast<std::size_t>(b)];
-        });
-        co_return morsel_of(take(best, ord));
+        co_return morsel_of("sample", best);
     }
 
+    dstd::StringView step_name() const override { return "sample"; }
     void close() override { in_.reset(); }
 
    private:
+    // Numbers `rows` from `held` on as the rows from `off` of the input, and
+    // gives the places in `rows`, ascending, of the n_ with the least keys.
+    dstd::Result<dstd::RawBuffer<std::int64_t>> least(
+        dstd::Span<std::int64_t> rows, std::size_t held,
+        std::int64_t off) const {
+        std::iota(rows.begin() + static_cast<std::ptrdiff_t>(held), rows.end(),
+                  off);
+        const auto key = [&](std::int64_t row) {
+            return dstd::hash::splitmix64(static_cast<std::uint64_t>(row) +
+                                          seed_);
+        };
+        const auto n = static_cast<std::size_t>(n_);
+        if (n >= rows.size())
+            return run_of_rows(0, static_cast<std::int64_t>(rows.size()));
+        dstd::RawBuffer<std::int64_t> kept;
+        if (n == 0) return kept;
+        DFTRACER_UTILS_TRY(auto keys,
+                           Scratch<std::uint64_t>::try_make(rows.size()));
+        std::transform(rows.begin(), rows.end(), keys.data(), key);
+        // No two rows have one key, so the n-th key tells the rows apart.
+        std::uint64_t* const last = keys.data() + (n - 1);
+        std::nth_element(keys.data(), last, keys.data() + keys.size());
+        DFTRACER_UTILS_TRY_VOID(kept.try_reserve(n));
+        for (std::size_t i = 0; i < rows.size(); ++i)
+            if (key(rows[i]) <= *last)
+                kept.push_back(static_cast<std::int64_t>(i));
+        return kept;
+    }
+
     dstd::UniquePtr<Cursor> in_;
     dstd::Vector<dstd::String> sch_;
     dstd::Vector<dstd::SharedString> sch_names_ =
@@ -1886,9 +1857,12 @@ class DescribeCursor : public EndingCursor {
         in_.reset();
         DataFrame out;
         out.names.push_back(dstd::SharedString{"statistic"});
-        const dstd::String stat_names[] = {"count", "null_count", "mean",
-                                           "std",   "min",        "max"};
-        out.columns.push_back(Series::strings(stat_names));
+        const dstd::StringView stat_names[] = {"count", "null_count", "mean",
+                                               "std",   "min",        "max"};
+        auto labels = named("describe", try_text_column<dstd::StringView>(
+                                            TypeId::String, stat_names));
+        if (!labels) co_return labels.error();
+        out.columns.push_back(std::move(*labels));
         for (std::size_t j = 0; j < num_idx.size(); ++j) {
             const FieldStat& fs = acc[j];
             const double vals[6] = {
@@ -1899,12 +1873,16 @@ class DescribeCursor : public EndingCursor {
                 fs.stddev(),
                 fs.n ? fs.min : 0.0,
                 fs.n ? fs.max : 0.0};
-            out.columns.push_back(Series::flat_f64(vals, 6));
+            auto cells = named(
+                "describe", try_entry(dftu_series_new_flat, DFTU_TYPE_FLOAT64,
+                                      vals, std::int64_t{6}, nullptr));
+            if (!cells) co_return cells.error();
+            out.columns.push_back(std::move(*cells));
             out.names.push_back(dstd::SharedString{
                 dstd::StringView{sch_[static_cast<std::size_t>(num_idx[j])]}});
         }
         produced_ = dstd::to_strings(out.names);
-        co_return morsel_of(std::move(out));
+        co_return morsel_of("describe", out);
     }
 
     void close() override { in_.reset(); }
@@ -1921,7 +1899,7 @@ class DescribeCursor : public EndingCursor {
 // column count against the node's own declared schema, so a node that lies
 // about what it produces is caught here rather than corrupting whatever the
 // optimizer built on the declaration.
-class NodeCursor final : public Cursor {
+class NodeCursor final : public EndingCursor {
    public:
     NodeCursor(dstd::String name, Schema declared_out,
                dstd::UniquePtr<Cursor> out)
@@ -1941,20 +1919,6 @@ class NodeCursor final : public Cursor {
             node.name, std::move(declared_out), std::move(*opened)));
     }
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        auto reading = out_->next(max_rows);
-        MorselResult read = co_await std::move(reading);
-        if (!read || !*read) co_return std::move(read);
-        if (!declared_.fields.empty() &&
-            (*read)->columns.size() != declared_.fields.size())
-            co_return common::make_error<
-                "lazy op '{}': produced {} columns but output_schema "
-                "declared {}">(common::ErrorCode::Internal, name_,
-                               (*read)->columns.size(),
-                               declared_.fields.size());
-        co_return std::move(read);
-    }
-
     coro::CoroTask<bool> narrow(const Expr& predicate) override {
         auto narrowing = out_->narrow(predicate);
         const bool narrowed = co_await std::move(narrowing);
@@ -1967,6 +1931,21 @@ class NodeCursor final : public Cursor {
         auto reclaiming = out_->reclaim(want);
         const std::uint64_t freed = co_await std::move(reclaiming);
         co_return freed;
+    }
+
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
+        auto reading = out_->next(max_rows);
+        MorselResult read = co_await std::move(reading);
+        if (!read || !*read) co_return std::move(read);
+        if (!declared_.fields.empty() &&
+            (*read)->columns.size() != declared_.fields.size())
+            co_return common::make_error<
+                "lazy op '{}': produced {} columns but output_schema "
+                "declared {}">(common::ErrorCode::Internal, name_,
+                               (*read)->columns.size(),
+                               declared_.fields.size());
+        co_return std::move(read);
     }
 
    private:
@@ -1999,6 +1978,40 @@ std::size_t row_key_bytes(const Morsel& m) {
     return text;
 }
 
+// The keys of the rows of `cols` from `first` as a text column: `n` rows, or
+// fewer once their text is longer than `most` bytes.
+dstd::Result<Series> row_key_column(
+    dstd::Span<const Series> cols, std::int64_t first, std::int64_t n,
+    std::size_t most = std::numeric_limits<std::size_t>::max()) {
+    dstd::RawBuffer<char> text;
+    DFTRACER_UTILS_TRY(
+        auto ends, Scratch<std::size_t>::try_make(static_cast<std::size_t>(n)));
+    std::size_t rows = 0;
+    dstd::String key;
+    KeyRefusal refusal;
+    while (rows < ends.size() && text.size() <= most) {
+        key.clear();
+        TypeId refused = TypeId::Unknown;
+        if (!try_row_key(cols, first + static_cast<std::int64_t>(rows), key,
+                         refused))
+            refusal.set(refused);
+        const std::size_t at = text.size();
+        DFTRACER_UTILS_TRY_VOID(text.try_resize(at + key.size()));
+        std::copy(key.begin(), key.end(), text.data() + at);
+        ends[rows++] = text.size();
+    }
+    if (refusal.refused()) return refusal.error();
+    DFTRACER_UTILS_TRY(TextWriter out,
+                       TextWriter::try_make(TypeId::String, rows, text.size()));
+    std::size_t from = 0;
+    for (std::size_t i = 0; i < rows; ++i) {
+        out.append({text.data() + from, ends[i] - from});
+        out.end_row();
+        from = ends[i];
+    }
+    return std::move(out).finish();
+}
+
 class RowKeyCursor : public Cursor {
    public:
     explicit RowKeyCursor(dstd::UniquePtr<Cursor> in) : in_(std::move(in)) {}
@@ -2010,18 +2023,19 @@ class RowKeyCursor : public Cursor {
             if (!m) co_return dstd::nullopt;
             if (m->rows == 0) {
                 Morsel out;
-                out.columns.push_back(
-                    Series::strings(dstd::Span<const dstd::String>{}));
+                auto none =
+                    named("is_duplicated", try_nulls(TypeId::String, 0));
+                if (!none) co_return none.error();
+                out.columns.push_back(std::move(*none));
                 co_return out;
             }
             held_ = std::move(*m);
             off_ = 0;
             key_bytes_ = UNKNOWN;
         }
-        // Under the hard cap the keys, as a list, then joined, then a
-        // column, are admitted first at the mean row size: a morsel the room
-        // cannot take goes out in parts, and a part whose keys pass that size
-        // ends early or asks for the rest.
+        // Under the hard cap the keys, joined, then a column, are admitted
+        // first at the mean row size: a morsel the room cannot take goes out in
+        // parts, and a part whose keys pass that size ends early.
         constexpr std::size_t KEY_COPIES = 3;
         const bool capped = memory::explicit_hard_cap() != 0;
         if (capped && key_bytes_ == UNKNOWN) key_bytes_ = row_key_bytes(held_);
@@ -2036,28 +2050,15 @@ class RowKeyCursor : public Cursor {
             if (n == 1) co_return keys_out_of_memory(need);
             n /= 2;
         }
-        dstd::Vector<dstd::String> keys;
-        keys.reserve(static_cast<std::size_t>(n));
-        KeyRefusal refusal;
-        std::size_t text = 0;
-        for (std::int64_t i = 0; i < n; ++i) {
-            keys.push_back(row_key(held_.columns, off_ + i, refusal));
-            text += keys.back().size();
-            if (capped && dstd::bits::mul_sat(text, KEY_COPIES) > room.bytes())
-                break;
-        }
-        if (refusal.refused()) co_return refusal.error();
-        memory::Reservation more;
-        if (capped && dstd::bits::mul_sat(text, KEY_COPIES) > room.bytes()) {
-            const std::size_t rest =
-                dstd::bits::mul_sat(text, KEY_COPIES) - room.bytes();
-            more = memory::detail::current_pool().try_reserve(rest);
-            if (!more) co_return keys_out_of_memory(rest);
-        }
-        n = static_cast<std::int64_t>(keys.size());
+        auto keys = named("is_duplicated",
+                          capped ? row_key_column(held_.columns, off_, n,
+                                                  room.bytes() / KEY_COPIES)
+                                 : row_key_column(held_.columns, off_, n));
+        if (!keys) co_return keys.error();
+        n = keys->length();
         Morsel out;
         out.rows = n;
-        out.columns.push_back(Series::strings(keys));
+        out.columns.push_back(std::move(*keys));
         off_ += n;
         if (off_ == held_.rows) {
             held_ = Morsel{};
@@ -2088,17 +2089,28 @@ class RowKeyCursor : public Cursor {
 // (row_index, flag) where the flag says whether the row's key occurs more than
 // once (or exactly once, with `unique`). One row of lookahead is the only
 // state, so a key repeated across the whole input costs nothing extra.
-class RunFlagCursor : public Cursor {
+class RunFlagCursor : public EndingCursor {
    public:
     RunFlagCursor(dstd::UniquePtr<Cursor> in, bool unique)
         : in_(std::move(in)), unique_(unique) {}
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        dstd::Vector<std::int64_t> idx;
-        dstd::Vector<bool> dup;
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
+        dstd::RawBuffer<std::int64_t> idx;
+        dstd::RawBuffer<bool> dup;
         while (!eof_ && static_cast<std::int64_t>(idx.size()) < max_rows) {
             auto task = in_->next(max_rows);
             auto m = co_await std::move(task).or_fail();
+            // Each row adds itself at most, and the first one the row before.
+            const std::size_t had = idx.size();
+            const std::size_t most =
+                had + (m ? static_cast<std::size_t>(m->rows) : 0) + 1;
+            auto roomy = idx.try_resize(most);
+            if (roomy) roomy = dup.try_resize(most);
+            roomy = named("is_duplicated", std::move(roomy));
+            if (!roomy) co_return roomy.error();
+            idx.resize(had);
+            dup.resize(had);
             if (!m) {
                 eof_ = true;
                 if (has_prev_ && !prev_emitted_) {
@@ -2132,16 +2144,20 @@ class RunFlagCursor : public Cursor {
         }
         if (idx.empty()) co_return dstd::nullopt;
         const auto n = static_cast<std::int64_t>(idx.size());
-        dstd::Vector<std::uint8_t> bits(static_cast<std::size_t>((n + 7) / 8),
-                                        0);
+        auto bits = named("is_duplicated", try_make_bitmap(n));
+        if (!bits) co_return bits.error();
+        std::uint8_t* const flags = writable(*bits);
         for (std::int64_t i = 0; i < n; ++i)
             if (dup[static_cast<std::size_t>(i)] != unique_)
-                bits[static_cast<std::size_t>(i / 8)] |=
-                    static_cast<std::uint8_t>(1u << (i % 8));
+                flags[i / 8] |= static_cast<std::uint8_t>(1u << (i % 8));
+        auto rows = named(
+            "is_duplicated",
+            try_copy_buffer(idx.data(), idx.size() * sizeof(std::int64_t)));
+        if (!rows) co_return rows.error();
         Morsel out;
         out.rows = n;
-        out.columns.push_back(Series::flat_i64(idx.data(), n));
-        out.columns.push_back(Series::flat(TypeId::Bool, bits.data(), n));
+        out.columns.push_back(flat_over(TypeId::Int64, std::move(*rows), n));
+        out.columns.push_back(flat_over(TypeId::Bool, std::move(*bits), n));
         co_return out;
     }
 
@@ -2195,9 +2211,12 @@ class IsDupCursor : public EndingCursor {
             if (!m) break;
             const std::int64_t n = m->rows;
             const std::int64_t nbytes = (n + 7) / 8;
-            dstd::Vector<std::uint8_t> bits(static_cast<std::size_t>(nbytes),
-                                            0);
-            const dstd::Vector<Series> cols = key_cells(m->columns, n);
+            auto flags = named("is_duplicated", try_make_bitmap(n));
+            if (!flags) co_return flags.error();
+            std::uint8_t* const bits = writable(*flags);
+            const auto cells = named("is_duplicated", key_cells(m->columns, n));
+            if (!cells) co_return cells.error();
+            const dstd::Vector<Series>& cols = *cells;
             KeyRefusal refusal;
             std::mutex refusal_mutex;
             parallel_for(
@@ -2236,7 +2255,7 @@ class IsDupCursor : public EndingCursor {
                         }
                         for (std::size_t r = 0; r < rows; ++r)
                             if (!(done >> r & 1u)) flag(r);
-                        bits[static_cast<std::size_t>(byte)] = v;
+                        bits[byte] = v;
                     }
                     if (local.refused()) {
                         std::lock_guard<std::mutex> lock(refusal_mutex);
@@ -2246,7 +2265,8 @@ class IsDupCursor : public EndingCursor {
             if (refusal.refused()) co_return refusal.error();
             Morsel out;
             out.rows = n;
-            out.columns.push_back(Series::flat(TypeId::Bool, bits.data(), n));
+            out.columns.push_back(
+                flat_over(TypeId::Bool, std::move(*flags), n));
             co_return out;
         }
         co_return dstd::nullopt;
@@ -2268,13 +2288,9 @@ class IsDupCursor : public EndingCursor {
         specs[0].out = "count";
         AggStatePtr state = agg_new(specs);
         auto key_series = [](const Morsel& m) -> dstd::Result<Series> {
-            dstd::Vector<dstd::String> keys(static_cast<std::size_t>(m.rows));
-            KeyRefusal refusal;
-            const dstd::Vector<Series> cols = key_cells(m.columns, m.rows);
-            for (std::int64_t i = 0; i < m.rows; ++i)
-                keys[static_cast<std::size_t>(i)] = row_key(cols, i, refusal);
-            if (refusal.refused()) return refusal.error();
-            return Series::strings(keys);
+            DFTRACER_UTILS_TRY(const dstd::Vector<Series> cols,
+                               key_cells(m.columns, m.rows));
+            return row_key_column(cols, 0, m.rows);
         };
         std::uint64_t state_bytes = 0;
         std::uint64_t batch_bytes = 0;
@@ -2283,7 +2299,7 @@ class IsDupCursor : public EndingCursor {
             *first_, max_rows, budget_, state, [&] { return agg_new(specs); },
             [&](AggState& st, const Morsel& m,
                 std::int64_t) -> dstd::Result<void> {
-                auto keys = key_series(m);
+                auto keys = named("is_duplicated", key_series(m));
                 if (!keys) return keys.error();
                 return agg_accumulate(st, *keys, {});
             },
@@ -2295,7 +2311,8 @@ class IsDupCursor : public EndingCursor {
                 }
                 release_hold();
                 for (auto& m : batch) {
-                    note_types(m.columns);
+                    DFTRACER_UTILS_TRY_VOID(
+                        named("is_duplicated", note_types(m.columns)));
                     auto added = spool_.add(std::move(m.columns), m.rows);
                     if (!added) return added;
                 }
@@ -2347,7 +2364,8 @@ class IsDupCursor : public EndingCursor {
             [](AggState&, const Morsel&, std::int64_t) -> dstd::Result<void> {
                 return {};
             });
-        auto accumulated = co_await std::move(accumulating);
+        const auto accumulated =
+            named("is_duplicated", co_await std::move(accumulating));
         if (!accumulated) co_return accumulated.error();
         gov_.settle();
         first_.reset();
@@ -2406,12 +2424,13 @@ class IsDupCursor : public EndingCursor {
         if (memory::explicit_hard_cap() != 0) gov_.spilled(0);
     }
 
-    void note_types(dstd::Span<const Series> columns) {
+    dstd::Result<void> note_types(dstd::Span<const Series> columns) {
         for (std::size_t c = joined_.size(); c < columns.size(); ++c)
             joined_.emplace_back(c < sch_.size() ? sch_[c]
                                                  : dstd::to_string(c));
         for (std::size_t c = 0; c < columns.size(); ++c)
-            joined_[c].add(columns[c]);
+            DFTRACER_UTILS_TRY_VOID(joined_[c].add(columns[c]));
+        return {};
     }
 
     // Moves the spooled rows to disk. The counts are gone by then.
@@ -2477,16 +2496,20 @@ class ToDummiesCursor : public EndingCursor {
         const std::int64_t n = m->rows;
         dstd::Vector<Series> one;
         one.push_back(col.share());
-        dstd::Vector<dstd::Vector<std::int8_t>> dummies(
-            uniq_idx_.size(),
-            dstd::Vector<std::int8_t>(static_cast<std::size_t>(n), 0));
+        dstd::Vector<BufferView> dummies;
+        while (dummies.size() < uniq_idx_.size()) {
+            auto cells = named("to_dummies",
+                               try_make_buffer(static_cast<std::size_t>(n)));
+            if (!cells) co_return cells.error();
+            std::fill_n(writable(*cells), n, 0);
+            dummies.push_back(std::move(*cells));
+        }
         KeyRefusal refusal;
         for (std::int64_t i = 0; i < n; ++i) {
             if (col.is_null(i)) continue;
             auto it = uniq_idx_.find(row_key(one, i, refusal));
             if (it != uniq_idx_.end())
-                dummies[static_cast<std::size_t>(it->second)]
-                       [static_cast<std::size_t>(i)] = 1;
+                writable(dummies[static_cast<std::size_t>(it->second)])[i] = 1;
         }
         if (refusal.refused()) co_return refusal.error();
         Morsel out;
@@ -2496,9 +2519,9 @@ class ToDummiesCursor : public EndingCursor {
                 out.columns.push_back(m->columns[k].share());
                 continue;
             }
-            for (auto& col_bits : dummies)
+            for (BufferView& cells : dummies)
                 out.columns.push_back(
-                    Series::flat(TypeId::Int8, col_bits.data(), n));
+                    flat_over(TypeId::Int8, std::move(cells), n));
         }
         co_return out;
     }
@@ -2533,7 +2556,7 @@ class ToDummiesCursor : public EndingCursor {
             auto keyed = require_keyed(col.type());
             if (!keyed && col.null_count() < col.length())
                 co_return keyed.error();
-            auto found = distinct.add(col);
+            auto found = named("to_dummies", distinct.add(col));
             if (!found) co_return found.error();
             auto added = spool_.add(std::move(m->columns), m->rows);
             if (!added) co_return added.error();
@@ -2543,7 +2566,7 @@ class ToDummiesCursor : public EndingCursor {
         const TypeId type = like.valid() ? like.type() : declared_;
         if (auto keyed = require_keyed(type); !keyed && type != TypeId::Unknown)
             co_return keyed.error();
-        auto sorted = distinct.sorted();
+        auto sorted = named("to_dummies", distinct.sorted());
         if (!sorted) co_return sorted.error();
         const Series uniq = std::move(*sorted);
         // No row gave a value: no column of dummies, as the eager frame.
@@ -2589,16 +2612,10 @@ class ToDummiesCursor : public EndingCursor {
 // memory is the result (the size of `indices`), not the input.
 class TakeCursor : public EndingCursor {
    public:
-    TakeCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<std::int64_t> indices,
+    TakeCursor(dstd::UniquePtr<Cursor> in,
+               dstd::SharedPtr<const dstd::RawBuffer<std::int64_t>> indices,
                std::uint64_t budget)
-        : in_(std::move(in)), indices_(std::move(indices)), budget_(budget) {
-        order_.resize(indices_.size());
-        std::iota(order_.begin(), order_.end(), std::int64_t{0});
-        dstd::stable_sort(order_.begin(), order_.end(),
-                          [&](std::int64_t a, std::int64_t b) {
-                              return indices_[a] < indices_[b];
-                          });
-    }
+        : in_(std::move(in)), indices_(std::move(indices)), budget_(budget) {}
 
    protected:
     coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
@@ -2612,34 +2629,59 @@ class TakeCursor : public EndingCursor {
         co_return chunks_.next(max_rows, output_share(budget_));
     }
 
+    dstd::StringView step_name() const override { return "take"; }
     void close() override {
         in_.reset();
-        indices_ = dstd::Vector<std::int64_t>();
-        order_ = dstd::Vector<std::int64_t>();
+        indices_.reset();
         chunks_ = ResultChunks();
     }
 
    private:
+    // The places of `indices`, by ascending index.
+    static dstd::Result<dstd::RawBuffer<std::int64_t>> order_of(
+        dstd::Span<const std::int64_t> indices) {
+        DFTRACER_UTILS_TRY(
+            auto order,
+            run_of_rows(0, static_cast<std::int64_t>(indices.size())));
+        DFTRACER_UTILS_TRY_VOID(dstd::try_stable_sort(
+            order.begin(), order.end(), [&](std::int64_t a, std::int64_t b) {
+                return indices[static_cast<std::size_t>(a)] <
+                       indices[static_cast<std::size_t>(b)];
+            }));
+        return order;
+    }
+
     // Every taken row, in the order of the indices, as one morsel.
     coro::CoroTask<MorselResult> gather(std::int64_t max_rows) {
+        const dstd::RawBuffer<std::int64_t>& indices = *indices_;
+        auto ordered = named("take", order_of(indices));
+        if (!ordered) co_return ordered.error();
+        const dstd::RawBuffer<std::int64_t>& order = *ordered;
+        const auto index = [&](std::size_t k) {
+            return indices[static_cast<std::size_t>(order[k])];
+        };
         dstd::Vector<dstd::Vector<Series>> pieces;
-        dstd::Vector<std::int64_t> where;
         std::size_t at = 0;
+        while (at < order.size() && index(at) < 0) ++at;
+        const bool has_negative = at != 0;
         std::int64_t base = 0;
         for (;;) {
             auto task = in_->next(max_rows);
             auto m = co_await std::move(task).or_fail();
             if (!m) break;
             const std::int64_t end = base + m->rows;
-            dstd::Vector<std::int64_t> local;
-            dstd::Vector<std::int64_t> slots;
-            for (; at < order_.size() && indices_[order_[at]] < end; ++at) {
-                if (indices_[order_[at]] < base) continue;
-                local.push_back(indices_[order_[at]] - base);
-                slots.push_back(order_[at]);
-            }
+            const std::size_t from = at;
+            while (at < order.size() && index(at) < end) ++at;
+            const std::int64_t first = base;
             base = end;
-            if (local.empty()) continue;
+            if (at == from) continue;
+            auto rows =
+                named("take", Scratch<std::int64_t>::try_make(at - from));
+            if (!rows) co_return rows.error();
+            for (std::size_t k = from; k < at; ++k)
+                (*rows)[k - from] = index(k) - first;
+            const dstd::Span<const std::int64_t> local(rows->data(),
+                                                       rows->size());
             // Under the hard cap each piece's gather is asked first.
             memory::Reservation room;
             if (memory::explicit_hard_cap() != 0) {
@@ -2659,17 +2701,23 @@ class TakeCursor : public EndingCursor {
             }
             dstd::Vector<Series> piece;
             piece.reserve(m->columns.size());
-            for (const Series& c : m->columns) piece.push_back(c.take(local));
+            for (const Series& c : m->columns) {
+                auto taken = named("take", try_take(c, local));
+                if (!taken) co_return taken.error();
+                piece.push_back(std::move(*taken));
+            }
             pieces.push_back(std::move(piece));
-            where.insert(where.end(), slots.begin(), slots.end());
         }
         in_.reset();
-        if (where.size() != indices_.size())
+        if (has_negative || at != order.size())
             co_return invalid_argument<"take: index out of range">();
         if (pieces.empty()) co_return dstd::nullopt;
-        dstd::Vector<std::int64_t> back(where.size());
-        for (std::size_t j = 0; j < where.size(); ++j)
-            back[static_cast<std::size_t>(where[j])] =
+        auto places =
+            named("take", Scratch<std::int64_t>::try_make(order.size()));
+        if (!places) co_return places.error();
+        const dstd::Span<std::int64_t> back(places->data(), places->size());
+        for (std::size_t j = 0; j < order.size(); ++j)
+            back[static_cast<std::size_t>(order[j])] =
                 static_cast<std::int64_t>(j);
         // Under the hard cap the gather into the indices' order is asked
         // first. It holds a piece not FLAT made FLAT, the join of the pieces,
@@ -2697,7 +2745,7 @@ class TakeCursor : public EndingCursor {
         Morsel out;
         out.rows = static_cast<std::int64_t>(back.size());
         for (std::size_t c = 0; c < pieces.front().size(); ++c) {
-            auto col = gather_column(pieces, c, back);
+            auto col = named("take", gather_column(pieces, c, back));
             if (!col) co_return col.error();
             out.columns.push_back(std::move(*col));
         }
@@ -2705,8 +2753,7 @@ class TakeCursor : public EndingCursor {
     }
 
     dstd::UniquePtr<Cursor> in_;
-    dstd::Vector<std::int64_t> indices_;
-    dstd::Vector<std::int64_t> order_;
+    dstd::SharedPtr<const dstd::RawBuffer<std::int64_t>> indices_;
     std::uint64_t budget_;
     ResultChunks chunks_;
 };
@@ -2847,7 +2894,7 @@ std::atomic<std::uint64_t> g_cross_spooled_rows{0};
 // The names and full types of frames.
 struct Shapes {
     // The index in `kinds` of the shape of `f`.
-    std::size_t add(const DataFrame& f);
+    dstd::Result<std::size_t> add(const DataFrame& f);
     // A frame of no rows with the columns and types that a concat of all the
     // frames has, or of no columns when they have one shape.
     dstd::Result<DataFrame> common() const;
@@ -2859,7 +2906,7 @@ struct Shapes {
     dstd::Vector<std::size_t> latest;
 };
 
-std::size_t Shapes::add(const DataFrame& f) {
+dstd::Result<std::size_t> Shapes::add(const DataFrame& f) {
     const auto has_values = [](const Series& c) {
         return c.length() == 0 || c.null_count() < c.length();
     };
@@ -2882,10 +2929,14 @@ std::size_t Shapes::add(const DataFrame& f) {
     DataFrame& s = kinds[at];
     for (std::size_t c = 0; c < f.columns.size(); ++c) {
         const bool valued = has_values(f.columns[c]);
-        if (c == s.columns.size())
-            s.columns.push_back(null_column_like(f.columns[c], valued ? 0 : 1));
-        else if (valued && !has_values(s.columns[c]))
-            s.columns[c] = null_column_like(f.columns[c], 0);
+        const bool is_new = c == s.columns.size();
+        if (!is_new && (!valued || has_values(s.columns[c]))) continue;
+        DFTRACER_UTILS_TRY(Series like,
+                           try_null_column_like(f.columns[c], valued ? 0 : 1));
+        if (is_new)
+            s.columns.push_back(std::move(like));
+        else
+            s.columns[c] = std::move(like);
     }
     return at;
 }
@@ -2898,7 +2949,9 @@ dstd::Result<DataFrame> Shapes::common() const {
     for (const std::size_t at : latest) all.push_back(&kinds[at]);
     auto out = concat(all, ConcatHow::Diagonal);
     if (!out) return out;
-    for (Series& c : out->columns) c = null_column_like(c, 0);
+    for (Series& c : out->columns) {
+        DFTRACER_UTILS_TRY(c, try_null_column_like(c, 0));
+    }
     return out;
 }
 
@@ -2913,7 +2966,8 @@ dstd::Result<DataFrame> aligned(DataFrame f, const DataFrame& shape) {
 struct SpooledFrames {
     dstd::Result<void> add(DataFrame f) {
         const std::int64_t rows = f.num_rows();
-        runs.emplace_back(shapes.add(f), rows);
+        DFTRACER_UTILS_TRY(const std::size_t shape, shapes.add(f));
+        runs.emplace_back(shape, rows);
         if (rows == 0) return {};
         // An add alone would keep the first frame in memory.
         auto opened = spool.spill();
@@ -3007,7 +3061,7 @@ class JoinCursor : public EndingCursor {
             const std::int64_t through = place_.left - from;
             if (place_.left >= part_->num_rows()) part_.reset();
             gov_.observe(std::max<std::int64_t>(through, 1), out.num_rows(),
-                         spill::columns_bytes(flat_columns(out)));
+                         flat_frame_bytes(out));
             if (out.num_rows() > 0) {
                 auto done = finish_morsel(std::move(out));
                 if (done && *done) place(**done, from);
@@ -3038,6 +3092,7 @@ class JoinCursor : public EndingCursor {
         co_return MorselResult(flush_.next(max_rows, output_share(budget_)));
     }
 
+    dstd::StringView step_name() const override { return "join"; }
     void close() override {
         in_.reset();
         other_.reset();
@@ -3104,20 +3159,23 @@ class JoinCursor : public EndingCursor {
         // joined, so every batch gets the types of the plan here.
         const auto typed = match_offsets(*done, out_fields_);
         if (!typed) return typed.error();
-        return MorselResult(morsel_of(std::move(*done)));
+        return morsel_of("join", *done);
     }
 
     dstd::Result<DataFrame> finish(DataFrame f) const {
         if (!right_rest_) return rest_to_back(std::move(f));
         const int r = column_index_of(f.names, dstd::String(RIGHT_REST_COLUMN));
         if (r < 0) return rest_to_back(std::move(f));
-        const DataFrame right =
-            rest_fields(f.columns[static_cast<std::size_t>(r)], &names_);
+        DFTRACER_UTILS_TRY(
+            const DataFrame right,
+            named("join", rest_fields(f.columns[static_cast<std::size_t>(r)],
+                                      &names_)));
         f.names.erase(f.names.begin() + r);
         f.columns.erase(f.columns.begin() + r);
         const auto l =
             static_cast<std::size_t>(column_index_of(f.names, REST_COLUMN));
-        DataFrame fields = rest_fields(f.columns[l], &names_);
+        DFTRACER_UTILS_TRY(DataFrame fields,
+                           named("join", rest_fields(f.columns[l], &names_)));
         const dstd::String sfx = suffix_.empty() ? "_right" : suffix_;
         // The fields that come from the right side take their names from the
         // left side only, so one right field never renames another.
@@ -3192,7 +3250,7 @@ class JoinCursor : public EndingCursor {
     // hold rows of one part only. The lists of a nest need one type too.
     dstd::Result<void> spill_right(dstd::Span<DataFrame> parts) {
         Shapes shapes;
-        for (const DataFrame& p : parts) shapes.add(p);
+        for (const DataFrame& p : parts) DFTRACER_UTILS_TRY_VOID(shapes.add(p));
         const auto shape = shapes.common();
         if (!shape) return shape.error();
         for (DataFrame& p : parts) {
@@ -3249,9 +3307,11 @@ class JoinCursor : public EndingCursor {
             }
         }
         // The join exists even when no frame has rows.
-        if (!grace_)
-            co_return add_aligned(frames.shapes.kinds.front().slice(0, 0),
-                                  *shape);
+        if (!grace_) {
+            auto none = try_slice({}, frames.shapes.kinds.front(), 0, 0);
+            if (!none) co_return none.error();
+            co_return add_aligned(std::move(*none), *shape);
+        }
         co_return dstd::Result<void>{};
     }
 
@@ -3360,13 +3420,19 @@ class JoinCursor : public EndingCursor {
         return f;
     }
 
-    static dstd::Vector<Series> flat_columns(const DataFrame& f) {
-        dstd::Vector<Series> out;
-        out.reserve(f.columns.size());
+    // The bytes of the columns of `f` once made FLAT.
+    static std::uint64_t flat_frame_bytes(const DataFrame& f) {
+        std::size_t total = 0;
         for (const Series& c : f.columns)
-            out.push_back(c.encoding() == Encoding::Flat ? c.share()
-                                                         : c.materialize());
-        return out;
+            total = dstd::bits::add_sat(total, spill::flat_bytes(c));
+        return total;
+    }
+
+    // Keeps the rows of `f` in the spool of the right side.
+    dstd::Result<void> spool_right(const DataFrame& f) {
+        MorselResult rows = morsel_of("join", f);
+        if (!rows) return rows.error();
+        return cross_right_->add(std::move((*rows)->columns), f.num_rows());
     }
 
     // A cross join under a budget holds the right side in memory while it fits
@@ -3390,7 +3456,7 @@ class JoinCursor : public EndingCursor {
             if (!next_df) break;
             if (!*next_df) co_return next_df->error();
             DataFrame* df = &**next_df;
-            bytes += spill::columns_bytes(flat_columns(*df));
+            bytes += flat_frame_bytes(*df);
             rows += df->num_rows();
             if (!cross_) {
                 parts.push_back(std::move(*df));
@@ -3404,8 +3470,7 @@ class JoinCursor : public EndingCursor {
                 for (DataFrame& p : parts) {
                     g_cross_spooled_rows.fetch_add(p.num_rows(),
                                                    std::memory_order_relaxed);
-                    auto added =
-                        cross_right_->add(flat_columns(p), p.num_rows());
+                    auto added = spool_right(p);
                     if (!added) co_return added;
                 }
                 parts.clear();
@@ -3413,7 +3478,7 @@ class JoinCursor : public EndingCursor {
             }
             g_cross_spooled_rows.fetch_add(df->num_rows(),
                                            std::memory_order_relaxed);
-            auto added = cross_right_->add(flat_columns(*df), df->num_rows());
+            auto added = spool_right(*df);
             if (!added) co_return added;
         }
         if (!cross_) {
@@ -3437,7 +3502,7 @@ class JoinCursor : public EndingCursor {
             auto m = co_await std::move(task).or_fail();
             if (!m) break;
             parts.push_back(frame_of(std::move(m->columns), cross_names_));
-            bytes += spill::columns_bytes(flat_columns(parts.back()));
+            bytes += flat_frame_bytes(parts.back());
         }
         if (parts.empty()) co_return dstd::nullopt;
         auto merged = merge_morsels(parts);
@@ -3460,7 +3525,7 @@ class JoinCursor : public EndingCursor {
             Morsel part = std::move(*taken);
             parts.push_back(frame_of(std::move(part.columns), sch_names_));
             if (one_row) break;
-            bytes += spill::columns_bytes(flat_columns(parts.back()));
+            bytes += flat_frame_bytes(parts.back());
         }
         if (parts.empty()) {
             in_.reset();
@@ -3477,9 +3542,12 @@ class JoinCursor : public EndingCursor {
         while (true) {
             if (pair_ && block_at_ < block_->num_rows()) {
                 if (!part_) {
-                    part_ = block_->slice(
-                        block_at_, std::min(gov_.rows(max_rows),
-                                            block_->num_rows() - block_at_));
+                    auto part =
+                        try_slice({}, *block_, block_at_,
+                                  std::min(gov_.rows(max_rows),
+                                           block_->num_rows() - block_at_));
+                    if (!part) co_return part.error();
+                    part_ = std::move(*part);
                     place_ = {};
                 }
                 const std::int64_t from = place_.left;
@@ -3487,8 +3555,7 @@ class JoinCursor : public EndingCursor {
                 if (!probed) co_return probed.error();
                 DataFrame out = std::move(*probed);
                 gov_.observe(std::max<std::int64_t>(place_.left - from, 1),
-                             out.num_rows(),
-                             spill::columns_bytes(flat_columns(out)));
+                             out.num_rows(), flat_frame_bytes(out));
                 if (place_.left >= part_->num_rows()) {
                     block_at_ += part_->num_rows();
                     part_.reset();
@@ -3534,7 +3601,7 @@ class JoinCursor : public EndingCursor {
         }
         if (how_ == JoinHow::Cross && has_cap(budget_) && right.num_rows() > 0)
             gov_.seed(static_cast<double>(right.num_rows()),
-                      2 * (spill::columns_bytes(flat_columns(right)) /
+                      2 * (flat_frame_bytes(right) /
                            static_cast<std::uint64_t>(right.num_rows())) +
                           64);
         auto made = HashJoin::make(std::move(right), left_on_, right_on_, how_,
@@ -3582,13 +3649,9 @@ class JoinCursor : public EndingCursor {
     static dstd::Result<void> append_row_numbers(DataFrame& f,
                                                  dstd::StringView name,
                                                  std::int64_t from) {
-        const auto n = static_cast<std::size_t>(f.num_rows());
-        // The numbers and the column that copies them.
-        const auto room = join_room(2 * n * sizeof(std::int64_t));
-        if (!room) return room.error();
-        dstd::Vector<std::int64_t> rows(n);
-        std::iota(rows.begin(), rows.end(), from);
-        f.columns.push_back(Series::flat_i64(rows.data(), f.num_rows()));
+        DFTRACER_UTILS_TRY(Series rows,
+                           named("join", row_numbers(from, f.num_rows())));
+        f.columns.push_back(std::move(rows));
         f.names.emplace_back(name);
         return {};
     }
@@ -3610,14 +3673,14 @@ class JoinCursor : public EndingCursor {
             : first_(std::move(first)), grace_(grace) {}
         coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
             if (first_) {
-                Morsel m = morsel_of(std::move(*first_));
-                first_.reset();
-                co_return MorselResult(std::move(m));
+                MorselResult rows = morsel_of("join", *first_);
+                if (rows) first_.reset();
+                co_return rows;
             }
             auto task = grace_.next(max_rows);
             auto out = co_await std::move(task).or_fail();
             if (!out) co_return MorselResult(dstd::nullopt);
-            co_return MorselResult(morsel_of(std::move(*out)));
+            co_return morsel_of("join", *out);
         }
 
        private:
@@ -3690,8 +3753,11 @@ class JoinCursor : public EndingCursor {
                 auto made = null_templates();
                 if (!made) co_return made.error();
                 templates_ = std::move(*made);
-                if (ordered_)
-                    templates_.push_back(Series::nulls(TypeId::Int64, 1));
+                if (ordered_) {
+                    auto id = named("join", try_nulls(TypeId::Int64, 1));
+                    if (!id) co_return id.error();
+                    templates_.push_back(std::move(*id));
+                }
             }
             dstd::Vector<Series> shared;
             for (const Series& t : templates_) shared.push_back(t.share());
@@ -3756,8 +3822,12 @@ class JoinCursor : public EndingCursor {
             }
             const Expr col =
                 expr_col(static_cast<std::int32_t>(l - sch_.begin()));
-            Series values = keys.drop_nulls().unique();
-            if (!values.valid()) continue;
+            // As it is optional, one with no memory for its keys is left out.
+            const auto present = try_drop_nulls(keys);
+            auto distinct = present ? try_unique(*present)
+                                    : dstd::Result<Series>(present.error());
+            if (!distinct || !distinct->valid()) continue;
+            Series values = std::move(*distinct);
             dstd::Optional<Expr> one;
             if (values.length() <= NARROW_MAX_KEYS) {
                 one = expr_is_in(col, std::move(values));
@@ -3943,6 +4013,7 @@ class ConcatCursor : public EndingCursor {
         }
     }
 
+    dstd::StringView step_name() const override { return "concat"; }
     void close() override {
         in_.reset();
         // The plan holds the source that its cursor reads.
@@ -4025,13 +4096,14 @@ class ConcatCursor : public EndingCursor {
 
 // Every morsel of `in`, unchanged, shown to a tap on the way; the tap's end
 // runs once the input is drained.
-class TapCursor : public Cursor {
+class TapCursor : public EndingCursor {
    public:
     TapCursor(dstd::UniquePtr<Cursor> in, dstd::Vector<dstd::String> sch,
               const dstd::SharedPtr<const detail::Tap>& tap)
         : in_(std::move(in)), sch_(std::move(sch)), run_(tap->open()) {}
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
         if (!in_) co_return MorselResult(dstd::nullopt);
         auto task = in_->next(max_rows);
         auto m = co_await std::move(task).or_fail();
@@ -4117,9 +4189,9 @@ class FrameOpCursor : public EndingCursor {
                                         std::move(names));
             DataFrame out = co_await std::move(running).or_fail();
             out_names_ = dstd::to_strings(out.names);
-            Morsel mapped = morsel_of(std::move(out));
-            mapped.take_ids(*m);
-            co_return MorselResult(std::move(mapped));
+            MorselResult mapped = morsel_of(name_, out);
+            if (mapped) (*mapped)->take_ids(*m);
+            co_return mapped;
         }
         if (!done_) {
             done_ = true;
@@ -4138,12 +4210,15 @@ class FrameOpCursor : public EndingCursor {
                                         name_, std::move(names));
             DataFrame out = co_await std::move(running).or_fail();
             out_names_ = dstd::to_strings(out.names);
-            chunks_.set(morsel_of(std::move(out)));
+            MorselResult whole = morsel_of(name_, out);
+            if (!whole) co_return whole;
+            chunks_.set(std::move(**whole));
         }
         if (chunks_.empty()) co_return MorselResult(dstd::nullopt);
         co_return MorselResult(chunks_.next(max_rows, memory::NO_SPILL_BUDGET));
     }
 
+    dstd::StringView step_name() const override { return name_; }
     void close() override {
         in_.reset();
         args_.reset();
@@ -4315,7 +4390,7 @@ struct ToDummiesOp {
 struct DescribeOp {};
 struct ReverseOp {};
 struct TakeOp {
-    dstd::Vector<std::int64_t> indices;
+    dstd::SharedPtr<const dstd::RawBuffer<std::int64_t>> indices;
 };
 struct FilterMaskOp {
     Series mask;
@@ -5199,13 +5274,9 @@ static dstd::Vector<DataType> appended_types(const FrameOp& o,
     dstd::Vector<DataType> out;
     if (!o.args || o.out_names.empty()) return out;
     if (o.name == WINDOW_OP) {
-        dstd::Vector<dstd::Vector<const char*>> cstrs;
-        dstd::Vector<dstd::Vector<dftu_window_spec>> wins;
-        dstd::Vector<dstd::Vector<dftu_group_agg>> aggs;
-        const dftu_op_arg bag = o.args->bind(cstrs, wins, aggs);
-        for (std::int32_t i = 0; i < bag.args[3].winlist.n; ++i)
-            out.push_back(
-                window_output_type(in.fields, bag.args[3].winlist.items[i]));
+        o.args->for_each_window(3, [&](const dftu_window_spec& w) {
+            out.push_back(window_output_type(in.fields, w));
+        });
     } else if (o.name == ASOF_OP || o.name == INTERVAL_OP) {
         const Schema right = o.args->frames().front().output_schema();
         for (std::size_t i = in.fields.size(); i < o.out_names.size(); ++i) {
@@ -5527,7 +5598,7 @@ dstd::String describe_op(const LazyOp& op) {
             described<DescribeOp>("describe"),
             described<ReverseOp>("reverse"),
             [](const TakeOp& o) {
-                return dstd::fmt<"take [{}]">(o.indices.size());
+                return dstd::fmt<"take [{}]">(o.indices->size());
             },
             described<FilterMaskOp>("filter_mask"),
             described("sort_by_multi", &SortByMultiOp::by),
@@ -7138,7 +7209,9 @@ Schema InMemorySource::schema() const { return frame_schema(*frame_); }
 
 coro::CoroTask<dstd::Result<dstd::Optional<DataFrame>>>
 InMemorySource::no_rows() const {
-    co_return dstd::Optional<DataFrame>(no_rows_of(*frame_));
+    auto none = no_rows_of(*frame_);
+    if (!none) co_return none.error();
+    co_return dstd::Optional<DataFrame>(std::move(*none));
 }
 
 dstd::Result<ScanResult> InMemorySource::scan(const ScanRequest& req) const {
@@ -7271,16 +7344,16 @@ coro::CoroTask<dstd::Result<DataFrame>> LazyFrame::run_ops_in_memory(
                     return df.rename(*names);
                 },
                 [&](const SliceOp& o) -> dstd::Result<DataFrame> {
-                    return df.slice(o.offset, o.len);
+                    return dataframe::try_slice("slice", df, o.offset, o.len);
                 },
                 [&](const TailOp& o) -> dstd::Result<DataFrame> {
-                    return df.tail(o.n);
+                    return dataframe::try_tail("tail", df, o.n);
                 },
                 [&](const DropNullsOp&) -> dstd::Result<DataFrame> {
-                    return df.drop_nulls();
+                    return dataframe::try_drop_nulls("drop_nulls", df);
                 },
                 [&](const FillNullOp& o) -> dstd::Result<DataFrame> {
-                    return df.fill_null(o.value);
+                    return dataframe::try_fill_null("fill_null", df, o.value);
                 },
                 [&](const DropNansOp&) -> dstd::Result<DataFrame> {
                     return df.drop_nans();
@@ -7298,17 +7371,19 @@ coro::CoroTask<dstd::Result<DataFrame>> LazyFrame::run_ops_in_memory(
                     return df.sort_by_multi(o.by, desc, last);
                 },
                 [&](const ReverseOp&) -> dstd::Result<DataFrame> {
-                    return df.reverse();
+                    return dataframe::try_reverse("reverse", df);
                 },
                 [&](const TakeOp& o) -> dstd::Result<DataFrame> {
-                    return df.take(o.indices);
+                    return dataframe::try_take("take", df, *o.indices);
                 },
                 [&](const FilterMaskOp& o) -> dstd::Result<DataFrame> {
                     if (o.mask.length() != df.num_rows())
                         return invalid_argument<
                             "Boolean index has wrong length: {} instead of "
                             "{}">(o.mask.length(), df.num_rows());
-                    return df.filter(o.mask);
+                    Series positions;
+                    return dataframe::try_filter("filter", df, o.mask,
+                                                 positions);
                 },
                 [&](const UniqueOp& o) {
                     return df.unique(
@@ -7323,13 +7398,14 @@ coro::CoroTask<dstd::Result<DataFrame>> LazyFrame::run_ops_in_memory(
                     return df.select(order);
                 },
                 [&](const SampleOp& o) -> dstd::Result<DataFrame> {
-                    return df.sample(o.n, o.seed);
+                    return dataframe::try_sample("sample", df, o.n, o.seed);
                 },
                 [&](const TopkOp& o) {
                     return df.topk(o.name, o.k, o.largest);
                 },
                 [&](const WithRowIndexOp& o) -> dstd::Result<DataFrame> {
-                    return df.with_row_index(o.name);
+                    return dataframe::try_with_row_index("with_row_index", df,
+                                                         o.name);
                 },
                 [&](const NullCountOp&) -> dstd::Result<DataFrame> {
                     return df.null_count();
@@ -7351,11 +7427,7 @@ coro::CoroTask<dstd::Result<DataFrame>> LazyFrame::run_ops_in_memory(
                     auto accumulated = agg_accumulate_chunk(
                         *state, df, o.keys, lowered.value_names, o.dyn_prefix);
                     if (!accumulated) return accumulated.error();
-                    DataFrame grouped = agg_finalize(*state, o.keys);
-                    if (dstd::Result<void> checked = agg_check(*state);
-                        !checked)
-                        return checked.error();
-                    return grouped;
+                    return agg_finalize(*state, o.keys);
                 },
                 [&](const auto&) -> dstd::Result<DataFrame> {
                     ok = false;
@@ -7580,8 +7652,15 @@ LazyFrame LazyFrame::fill_nan(Scalar value) const {
     return with_op(LazyOp{FillNanOp{value}});
 }
 
-LazyFrame LazyFrame::take(dstd::Vector<std::int64_t> indices) const {
-    return with_op(LazyOp{TakeOp{std::move(indices)}});
+LazyFrame LazyFrame::take(dstd::Span<const std::int64_t> indices) const {
+    dstd::RawBuffer<std::int64_t> kept;
+    if (const auto sized = named("take", kept.try_resize(indices.size()));
+        !sized)
+        return failed(sized.error());
+    std::copy(indices.begin(), indices.end(), kept.begin());
+    return with_op(
+        LazyOp{TakeOp{dstd::make_shared<const dstd::RawBuffer<std::int64_t>>(
+            std::move(kept))}});
 }
 
 LazyFrame LazyFrame::filter_mask(Series mask) const {
@@ -9066,28 +9145,39 @@ dstd::StringView rest_before(const CursorChain& chain) {
 // A cursor a source handed out, which may end with an error from next(),
 // narrow() or reclaim(): each task is awaited through coro::settle, so an
 // error becomes an error result (or nothing done, for the advisory calls) and a
-// stop ends the caller as stopped.
-class GuardCursor final : public PrefetchCursor {
+// stop ends the caller as stopped. A source may give rows, or its end, after an
+// error; the plan sees the error again.
+class GuardCursor final : public HeldEndCursor {
    public:
     explicit GuardCursor(dstd::UniquePtr<Cursor> in) : in_(std::move(in)) {}
 
     void prefetch() override { start_scan(*in_); }
 
     coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+        if (has_ended()) co_return last();
         if (query_ && query_->should_stop()) co_return query_->stop_error();
         auto task = in_->next(max_rows);
         auto settled = co_await coro::settle(std::move(task));
         if (settled.stopped) co_await coro::stop_here();
-        if (settled.error) co_return std::move(*settled.error);
-        co_return std::move(*settled.value);
+        MorselResult out = settled.error
+                               ? MorselResult(std::move(*settled.error))
+                               : std::move(*settled.value);
+        note(out);
+        co_return out;
     }
 
     bool try_next(std::int64_t max_rows, MorselResult& out) override {
+        if (has_ended()) {
+            out = last();
+            return true;
+        }
         if (query_ && query_->should_stop()) {
             out = query_->stop_error();
             return true;
         }
-        return in_->try_next(max_rows, out);
+        if (!in_->try_next(max_rows, out)) return false;
+        note(out);
+        return true;
     }
 
     dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
@@ -9119,6 +9209,8 @@ class GuardCursor final : public PrefetchCursor {
     }
 
    private:
+    dstd::StringView step_name() const override { return "scan"; }
+
     dstd::UniquePtr<Cursor> in_;
     // An operation above it can read all of its input in one pull of the chain,
     // so a query that must stop ends here too.
@@ -9277,8 +9369,12 @@ class ShapeCursor final : public OverCursor {
             return true;
         }
         if (*out) {
-            if (is_columns_only(**out)) return false;
-            keep(**out);
+            const auto held = is_columns_only(**out);
+            if (held.has_value() && *held) return false;
+            if (const dstd::Result<void> kept =
+                    held.has_value() ? keep(**out) : held.error();
+                !kept)
+                out = kept.error();
             return true;
         }
         ended_ = true;
@@ -9306,8 +9402,11 @@ class ShapeCursor final : public OverCursor {
             }
             if (!*m) {
                 ended_ = true;
-            } else if (!is_columns_only(**m)) {
-                keep(**m);
+            } else {
+                const auto held = is_columns_only(**m);
+                if (!held.has_value()) co_return held.error();
+                if (*held) continue;
+                if (auto kept = keep(**m); !kept) co_return kept.error();
                 co_return m;
             }
         }
@@ -9330,27 +9429,30 @@ class ShapeCursor final : public OverCursor {
         co_return MorselResult(std::move(out));
     }
 
-    void keep(const Morsel& m) {
+    dstd::Result<void> keep(const Morsel& m) {
         any_ = true;
-        if (is_last_) {
-            plan_.reset();
-            return shape_->close();
-        }
-        hold(m);
+        if (!is_last_) return hold(m);
+        plan_.reset();
+        shape_->close();
+        return {};
     }
 
     // Whether `m` is of the source and has no row, only columns to hold.
-    bool is_columns_only(const Morsel& m) {
+    dstd::Result<bool> is_columns_only(const Morsel& m) {
         if (at_ > 0 || m.rows > 0 ||
             (!m.columns.empty() && m.columns[0].length() > 0))
             return false;
-        hold(m);
+        DFTRACER_UTILS_TRY_VOID(hold(m));
         return true;
     }
 
     // Later morsels can have columns and types that the ones before lack.
-    void hold(const Morsel& m) {
-        if (is_whole_ || shape_->at > at_) return;
+    dstd::Result<void> hold(const Morsel& m) {
+        if (is_whole_ || shape_->at > at_) return {};
+        return named("collect", hold_types(m));
+    }
+
+    dstd::Result<void> hold_types(const Morsel& m) {
         auto produced = in_->out_names();
         const bool is_same =
             shape_->frame && shape_->at == at_ &&
@@ -9364,24 +9466,30 @@ class ShapeCursor final : public OverCursor {
             produced_ = std::move(produced);
             start_types(m);
         }
-        if (!held_.add(m.columns) && is_same) return;
+        DFTRACER_UTILS_TRY(const bool is_new, held_.add(m.columns));
+        if (!is_new && is_same) return {};
         Morsel few;
-        few.columns = held_.rows(m.columns);
+        DFTRACER_UTILS_TRY(few.columns, held_.rows(m.columns));
         if (m.dyn) few.dyn = dstd::make_unique<MorselDyn>(*m.dyn);
         auto made = frame_from_morsel(std::move(few), cache_, sch_, produced_,
                                       rest_before_, rest_named_);
         // A step that cannot name its columns leaves the shape before it.
-        if (!made) return;
+        const auto left = [](const dstd::Error& error) -> dstd::Result<void> {
+            if (dstd::is_out_of_resources(error)) return error;
+            return {};
+        };
+        if (!made) return left(made.error());
         if (shape_->frame && shape_->at == at_) {
             const DataFrame parts[] = {shape_->frame->share(),
                                        std::move(*made)};
             const DataFrame* const both[] = {&parts[0], &parts[1]};
             made = concat(both, concat_how_for(parts));
-            if (!made) return;
-            *made = type_rows(*made);
+            if (!made) return left(made.error());
+            DFTRACER_UTILS_TRY(*made, type_rows(*made));
         }
         shape_->frame = std::move(*made);
         shape_->at = at_;
+        return {};
     }
 
     // Starts held_ over for morsels like `m`. A column that has the type the
@@ -9715,15 +9823,16 @@ class BlockTypes {
     }
 
     // `in` with the numbers of each block as the floats of the whole column.
-    dstd::UniquePtr<Cursor> as_floats(dstd::UniquePtr<Cursor> in) const {
+    dstd::Result<dstd::UniquePtr<Cursor>> as_floats(
+        dstd::UniquePtr<Cursor> in) const {
         const std::int64_t whole = 0;
         const double real = 0;
         dstd::Vector<JoinedColumn> joined;
         for (const Field& f : known_.fields) {
             JoinedColumn& column = joined.emplace_back(f.name);
             if (!f.type.is_number()) continue;
-            column.add(Series::flat_i64(&whole, 1));
-            column.add(Series::flat_f64(&real, 1));
+            DFTRACER_UTILS_TRY_VOID(column.add(Series::flat_i64(&whole, 1)));
+            DFTRACER_UTILS_TRY_VOID(column.add(Series::flat_f64(&real, 1)));
         }
         return as_joined(std::move(in), std::move(joined));
     }
@@ -9876,15 +9985,20 @@ class JoinTypesCursor final : public EndingCursor {
             return {};
         }
         for (std::size_t c = 0; c < joined_.size(); ++c)
-            joined_[c].add(m.columns[c]);
+            DFTRACER_UTILS_TRY_VOID(joined_[c].add(m.columns[c]));
         if (m.ids != RowIds::None) {
-            dstd::Vector<std::int64_t> ids(static_cast<std::size_t>(m.rows),
-                                           ~m.place());
+            DFTRACER_UTILS_TRY(BufferView cells, try_make_buffer(buffer_bytes(
+                                                     TypeId::Int64, m.rows)));
+            auto* ids = reinterpret_cast<std::int64_t*>(writable(cells));
             if (m.ids == RowIds::Rows)
-                std::iota(ids.begin(), ids.end(), m.row_id());
-            m.columns.push_back(Series::flat_i64(ids.data(), m.rows));
+                std::iota(ids, ids + m.rows, m.row_id());
+            else
+                std::fill_n(ids, m.rows, ~m.place());
+            m.columns.push_back(
+                flat_over(TypeId::Int64, std::move(cells), m.rows));
         } else {
-            m.columns.push_back(Series::nulls(TypeId::Int64, m.rows));
+            DFTRACER_UTILS_TRY(Series none, try_nulls(TypeId::Int64, m.rows));
+            m.columns.push_back(std::move(none));
         }
         // Once a row went to disk each later one does too, and only the first
         // ones can still leave. Rows that find neither memory nor a disk stay,
@@ -10040,15 +10154,18 @@ dstd::Result<CursorChain> lower_cursor_chain(
     dstd::Optional<dstd::Vector<dstd::String>> held_now;
     if (listed) held_now = *listed;
     bool mask_below = false;
-    const auto join_types = [&](bool is_join) {
-        if (!types.are_numbers())
+    const auto join_types = [&](bool is_join) -> dstd::Result<void> {
+        if (!types.are_numbers()) {
             chain.cursor = dstd::make_unique<JoinTypesCursor>(
                 std::move(chain.cursor), chain.schema, budget,
                 is_join ? JoinedFor::Join : JoinedFor::Cells);
-        else if (!is_join)
-            chain.cursor = types.as_floats(std::move(chain.cursor));
+        } else if (!is_join) {
+            DFTRACER_UTILS_TRY(chain.cursor,
+                               types.as_floats(std::move(chain.cursor)));
+        }
         // The numbers that a join gives can still change their type.
         if (!is_join) types.close();
+        return {};
     };
     const dstd::Vector<RowPick> picks = output_picks(ops, after);
     for (std::size_t i = 0; i < ops.size(); ++i) {
@@ -10119,7 +10236,8 @@ dstd::Result<CursorChain> lower_cursor_chain(
                 std::move(chain.cursor), chain.shape, i,
                 binds_to_input(*ops[i]), chain);
         if (types.stops_at(*ops[i]))
-            join_types(std::holds_alternative<JoinOp>(ops[i]->node));
+            DFTRACER_UTILS_TRY_VOID(
+                join_types(std::holds_alternative<JoinOp>(ops[i]->node)));
         StageStats* stage =
             analyze ? analyze->add_stage(describe_op(*ops[i])) : nullptr;
         const bool is_concat = std::holds_alternative<ConcatOp>(ops[i]->node);
@@ -10154,7 +10272,8 @@ dstd::Result<CursorChain> lower_cursor_chain(
         chain.sure = sure_after(*ops[i], std::move(chain.sure));
         types.step(*ops[i]);
     }
-    if (one_type && types.is_varying()) join_types(false);
+    if (one_type && types.is_varying())
+        DFTRACER_UTILS_TRY_VOID(join_types(false));
     return chain;
 }
 
@@ -10345,7 +10464,11 @@ coro::CoroTask<NoRowsResult> ChainShape::run(std::size_t until) const {
     PlanOps steps(ops.begin(),
                   ops.begin() + static_cast<std::ptrdiff_t>(until));
     dstd::Optional<DataFrame> start;
-    if (frame) start = no_rows_of(*frame);
+    if (frame) {
+        auto none = no_rows_of(*frame);
+        if (!none) co_return none.error();
+        start = std::move(*none);
+    }
     auto running =
         run_without_rows(source, std::move(steps), std::move(start), at);
     co_return co_await std::move(running);
@@ -12095,7 +12218,7 @@ class OpenedSource final : public Source {
 
 // A join or concat can leave one branch untouched until another ends.
 // Drain both while the scan runs, then replay each in source order.
-class BatchReplay final : public Cursor {
+class BatchReplay final : public EndingCursor {
     struct Part {
         Morsel morsel;
         dstd::UniquePtr<spill::Spool> disk;
@@ -12133,7 +12256,8 @@ class BatchReplay final : public Cursor {
         co_return dstd::UniquePtr<Cursor>(std::move(out));
     }
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
         if (chunks_.empty()) {
             if (!reader_) {
                 if (at_ == parts_.size()) co_return dstd::nullopt;
@@ -12214,7 +12338,9 @@ class CollectedSource final : public Source {
     bool has_open_columns() const override { return false; }
     coro::CoroTask<dstd::Result<dstd::Optional<DataFrame>>> no_rows()
         const override {
-        co_return dstd::Optional<DataFrame>(no_rows_of(*frame_));
+        auto none = no_rows_of(*frame_);
+        if (!none) co_return none.error();
+        co_return dstd::Optional<DataFrame>(std::move(*none));
     }
 
     dstd::Result<ScanResult> scan(const ScanRequest& req) const override {
@@ -12988,9 +13114,9 @@ void fingerprint_op(Fingerprint& fp, const LazyOp& op) {
             [&](const DescribeOp&) {},
             [&](const ReverseOp&) {},
             [&](const TakeOp& o) {
-                fp.pod(static_cast<std::uint64_t>(o.indices.size()));
-                fp.bytes(o.indices.data(),
-                         o.indices.size() * sizeof(std::int64_t));
+                fp.pod(static_cast<std::uint64_t>(o.indices->size()));
+                fp.bytes(o.indices->data(),
+                         o.indices->size() * sizeof(std::int64_t));
             },
             [&](const FilterMaskOp& o) {
                 const dftu_series* m = o.mask.handle();

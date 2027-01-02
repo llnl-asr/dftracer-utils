@@ -4,6 +4,9 @@
 
 #include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/buffers.h>
+#include <dftracer/utils/dataframe/internal/key_table.h>
+#include <dftracer/utils/dataframe/internal/value_ids.h>
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/function.h>
@@ -27,10 +30,15 @@ namespace dftracer::utils::dataframe {
 inline bool keeps_unmatched_right(JoinHow how) {
     return how == JoinHow::Right || how == JoinHow::Outer;
 }
+struct KeyView;
 
 /// Whether `how` is one of the JoinHow enumerators (an int cast from C may
 /// not be).
 bool valid_join_how(JoinHow how) noexcept;
+
+/// A 64-bit key or key hash to the number of the first row that has it.
+using FirstRows =
+    KeyTable<std::uint64_t, dstd::Hash<std::uint64_t>, std::int64_t>;
 
 /// Which right columns a join emits, and under what names: every right column
 /// except a key sharing its left key's name, suffixed where it collides with a
@@ -130,7 +138,7 @@ std::size_t gathered_bytes(dstd::Span<const Series> columns,
 class RowBytes {
    public:
     /// The most rows it lists at a time.
-    static constexpr std::int64_t WINDOW = 1 << 15;
+    static constexpr std::int64_t WINDOW = 1 << 12;
 
     RowBytes() = default;
     /// All the columns but the one at `left_out`, if any.
@@ -231,15 +239,12 @@ class HashJoin {
     /// whose right rows differ or a filled left cell that holds a value.
     ///
     /// With `left_matched`, the probe of one block of a right side that is
-    /// joined block by block: it sets `(*left_matched)[left_base + i]` for each
-    /// left row i that matches, and leaves out the rows that depend on no block
-    /// matching (the unmatched left rows of Left, Outer, Anti and Nest, and
-    /// every Semi row), which the caller emits once all blocks are probed. Not
-    /// for Lookup.
-    dstd::Result<DataFrame> probe(
-        const DataFrame& left,
-        dstd::Vector<std::uint8_t>* left_matched = nullptr,
-        std::int64_t left_base = 0);
+    /// joined block by block: it sets `left_matched[i]` for each left row i
+    /// that matches, and leaves out the rows that depend on no block matching
+    /// (the unmatched left rows of Left, Outer, Anti and Nest, and every Semi
+    /// row), which the caller emits once all blocks are probed. Not for Lookup.
+    dstd::Result<DataFrame> probe(const DataFrame& left,
+                                  dstd::Span<std::uint8_t> left_matched = {});
 
     /// As @ref probe, from `at` on and for about `bytes` of gathered rows: the
     /// probe stops when they are full, and `at` moves past the pairs it gave.
@@ -247,17 +252,18 @@ class HashJoin {
     /// the other, are the rows of probe() in their order. One can hold no row.
     /// A pair, or the list of a Nest row, larger than `bytes` leaves alone.
     /// NO_SPILL_BUDGET sets no limit. An OutOfMemory error, with `at` not
-    /// moved, when a hard cap the caller set has no room for one row.
+    /// moved, when a hard cap the caller set has no room for one row. A Right
+    /// or Outer join keeps this error: each later probe and flush gives it.
     dstd::Result<DataFrame> probe_some(
         const DataFrame& left, ProbePlace& at, std::uint64_t bytes,
-        dstd::Vector<std::uint8_t>* left_matched = nullptr,
-        std::int64_t left_base = 0);
+        dstd::Span<std::uint8_t> left_matched = {});
 
     /// Lookup over a right side that holds one row per key (the first right
     /// row of each key): `per_row[i]` is -1, or the value column in which some
     /// right row of the key of row i differs from row i, as a search
     /// over all the right rows would find. Call before the first probe.
-    void set_lookup_conflicts(dstd::Vector<std::int64_t> per_row);
+    dstd::Result<void> set_lookup_conflicts(
+        dstd::Span<const std::int64_t> per_row);
 
     /// The unmatched right rows of a Right / Outer join: a left column is
     /// null, except a key sharing its right key's name, which carries the
@@ -289,6 +295,14 @@ class HashJoin {
     HashJoin(DataFrame right, dstd::Vector<dstd::String> left_on,
              dstd::Vector<dstd::String> right_on, JoinHow how,
              dstd::String suffix, bool nulls_equal);
+    /// @ref probe_some and @ref flush_some without the name in an error.
+    dstd::Result<DataFrame> probe_rows(const DataFrame& left, ProbePlace& at,
+                                       std::uint64_t bytes,
+                                       dstd::Span<std::uint8_t> left_matched);
+    dstd::Result<DataFrame> flush_rows(
+        dstd::Span<const dstd::SharedString> left_names,
+        dstd::Span<const Series> left_templates, FlushPlace& at,
+        std::uint64_t bytes);
     /// Copies the right keys flat where needed and indexes the right rows.
     /// An OutOfMemory error when a hard cap the caller set has no room.
     dstd::Result<void> build_index(JoinIndex index);
@@ -297,10 +311,10 @@ class HashJoin {
     dstd::Result<dstd::Vector<std::int64_t>> left_key_indices(
         dstd::Span<const Name> left_names) const;
     /// Lookup and Nest: the probe, rows matched by value.
-    dstd::Result<DataFrame> probe_values(
-        const DataFrame& whole, dstd::Span<const std::int64_t> key_idx,
-        ProbePlace& at, std::uint64_t bytes,
-        dstd::Vector<std::uint8_t>* left_matched, std::int64_t left_base);
+    dstd::Result<DataFrame> probe_values(const DataFrame& whole,
+                                         dstd::Span<const std::int64_t> key_idx,
+                                         ProbePlace& at, std::uint64_t bytes,
+                                         dstd::Span<std::uint8_t> left_matched);
     const RowSpread& right_spread(
         dstd::Span<const dstd::SharedString> left_names);
     /// The left key columns FLAT, read once a chunk.
@@ -337,24 +351,32 @@ class HashJoin {
                                   std::size_t limit, memory::Reservation& room);
     /// The first right row of each group of equal keys, per left row, -1
     /// when none; by the typed index when it is there and every key pair
-    /// shares an exact type, else by value keys.
-    dstd::Vector<std::int64_t> heads(dstd::Span<const Series> left_keys,
-                                     bool typed) const;
-    /// Adds the rows of the group whose first row is `head` to `out`, when it
-    /// is not null, and gives their count.
-    std::size_t members(std::int64_t head, bool typed,
-                        dstd::Vector<std::int64_t>* out) const;
+    /// shares an exact type, else by value keys. A Nest by value keys gives the
+    /// place of the group in `by_value` of the index in its stead.
+    dstd::Result<RowVector> heads(dstd::Span<const Series> left_keys,
+                                  bool typed) const;
+    /// How many rows the group has for which @ref heads gave `head`; `views`
+    /// read the right keys.
+    std::size_t member_count(dstd::Span<const KeyView> views, std::int64_t head,
+                             bool typed) const;
+    /// Adds them to `out`.
+    dstd::Result<void> add_members(dstd::Span<const KeyView> views,
+                                   std::int64_t head, bool typed,
+                                   RowVector& out) const;
     /// Frees the typed index first, unless left rows of the key types still
-    /// need it. An OutOfMemory error when a hard cap the caller set has no
-    /// room.
+    /// need it. An OutOfMemory error when there is no room, and then the typed
+    /// index is there again if it has the room it had.
     dstd::Result<void> build_value_index();
+    /// Fills `by_value` of the index and the conflicts of its groups.
+    dstd::Result<void> index_values();
     /// Lookup: sets `out`, per first row of a group of equal keys -1, or a
     /// value column in which some row of the group differs from the first.
-    void find_conflicts(bool typed, dstd::Vector<std::int64_t>& out);
+    dstd::Result<void> find_conflicts(bool typed, RowVector& out);
     // Gives the first right row of each key the conflict that `given` has for
     // any row of the key, where `out` has none.
-    void add_conflicts(bool typed, dstd::Span<const std::int64_t> given,
-                       dstd::Vector<std::int64_t>& out) const;
+    dstd::Result<void> add_conflicts(bool typed,
+                                     dstd::Span<const std::int64_t> given,
+                                     RowVector& out) const;
     /// The key position whose right key shares the name of left column `li`,
     /// or -1.
     template <class Name>
@@ -375,36 +397,36 @@ class HashJoin {
         // sharing a hash chain through `next` (ascending), and a probe compares
         // the key cells exactly along the chain, so a hash collision costs a
         // compare, never a wrong match.
-        dstd::HashMap<std::uint64_t, std::int64_t> first;
+        FirstRows first;
         // In place of `first` for a single integer key over a dense range: the
         // first row of each key value, indexed by value - direct_base.
-        dstd::Vector<std::int64_t> direct;
+        RowVector direct;
         std::uint64_t direct_base = 0;
-        dstd::Vector<std::int64_t> next;
+        RowVector next;
         // Whether the index above is there: the one by value takes its place
         // when it holds every right row with a key.
         bool is_typed = true;
         // Lookup and Nest by value: the rows of each value key, in order.
         dstd::StringViewMap<dstd::Vector<std::int64_t>> by_value;
         bool has_values = false;
-        dstd::Vector<std::int64_t> conflicts;
+        RowVector conflicts;
         // Those of the groups by value, while the typed index stays beside
         // them.
-        dstd::Vector<std::int64_t> value_conflicts;
+        RowVector value_conflicts;
     };
     KeyIndex index_;
     // Another one, or none. One of the two has the right keys in their own
     // types.
     KeyIndex spare_;
-    // The error that left neither of the two. Each later call gives it.
+    // The error that left neither of the two, or of a probe that set flags for
+    // rows it did not give. Each later call gives it.
     dstd::Optional<dstd::Error> failed_;
     // Per key: a word that no right key holds, once a left key needed it.
     dstd::Vector<dstd::Optional<std::uint64_t>> absent_;
     bool conflicts_given_ = false;
     // What set_lookup_conflicts() got, for a JSON key.
-    dstd::Vector<std::int64_t> given_conflicts_;
-    dstd::UniquePtr<std::atomic<std::uint8_t>[]> right_matched_;
-    std::size_t right_matched_n_ = 0;
+    RowVector given_conflicts_;
+    Scratch<std::atomic<std::uint8_t>> right_matched_;
     dstd::Optional<RowSpread> spread_;
     /// The bytes that joining the chunks of a right column takes, for a gather
     /// of `from_rows` rows or more. Read once a column.

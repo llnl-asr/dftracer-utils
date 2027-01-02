@@ -7,6 +7,7 @@
 #include <dftracer/utils/dataframe/scalar.h>
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/dstd/fatal.h>
+#include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/shared_string.h>
 #include <dftracer/utils/dstd/span.h>
@@ -34,10 +35,10 @@ struct Located {
     /// The row positions in key order: every row of the first key that has
     /// rows, then those of the next (a label held by several rows gives them
     /// all, in row order; a label repeated in the keys is repeated).
-    dstd::Vector<std::int64_t> positions;
+    dstd::RawBuffer<std::int64_t> positions;
     /// The key rows that no label matches, ascending; `positions` has nothing
     /// for them.
-    dstd::Vector<std::int64_t> missing;
+    dstd::RawBuffer<std::int64_t> missing;
 };
 
 /// A run of rows, `length` rows from `offset`.
@@ -106,10 +107,7 @@ class Series {
     /// `data`. `validity` is an Arrow-layout bitmap (1 = valid) or null for no
     /// nulls.
     static Series flat(TypeId type, const void* data, std::int64_t n,
-                       const std::uint8_t* validity = nullptr) {
-        return Series{dftu_series_new_flat(static_cast<dftu_dtype>(type), data,
-                                           n, validity)};
-    }
+                       const std::uint8_t* validity = nullptr);
     static Series flat_i64(const std::int64_t* data, std::int64_t n,
                            const std::uint8_t* validity = nullptr) {
         return flat(TypeId::Int64, data, n, validity);
@@ -485,9 +483,7 @@ class Series {
     /// The rows [offset, offset+len) as a view with a gather's values and
     /// nulls, keeping the layout and sharing the value buffers (see
     /// dftu_series_slice). Invalid for a list, map, struct or constant column.
-    Series slice(std::int64_t offset, std::int64_t len) const noexcept {
-        return Series{dftu_series_slice(handle_, offset, len)};
-    }
+    Series slice(std::int64_t offset, std::int64_t len) const noexcept;
 
     // Each returns a new owned Series (move-only) so calls chain; binary ops
     // need FLAT numeric columns of equal length and are invalid on a mismatch.
@@ -975,28 +971,7 @@ class Series {
     // column's own buffers.
     template <class Text>
     static Series fill_strings(dstd::Span<const Text> values,
-                               const std::uint8_t* validity) {
-        std::size_t total = 0;
-        for (const auto& v : values) total += v.size();
-        check_string_bytes(total);
-        std::int32_t* offsets = nullptr;
-        void* data = nullptr;
-        Series out{dftu_series_new_string_uninit(
-            static_cast<dftu_dtype>(TypeId::String),
-            static_cast<std::int64_t>(values.size()),
-            static_cast<std::int64_t>(total), validity, &offsets, &data)};
-        if (!out.valid()) dstd::fatal("String column could not be made");
-        auto* bytes = static_cast<char*>(data);
-        std::size_t at = 0;
-        offsets[0] = 0;
-        for (std::size_t i = 0; i < values.size(); ++i) {
-            if (!values[i].empty())
-                std::memcpy(bytes + at, values[i].data(), values[i].size());
-            at += values[i].size();
-            offsets[i + 1] = static_cast<std::int32_t>(at);
-        }
-        return out;
-    }
+                               const std::uint8_t* validity);
 
     static Series structs_from(dstd::Span<const char* const> names,
                                const std::size_t* lens,
@@ -1018,6 +993,9 @@ class Series {
     Series derived(dftu_series* result) const;
     /// Same for a binary op: the name is kept only when @p other has the same.
     Series derived(dftu_series* result, const Series& other) const;
+    /// The column that the C entry @p op gives for this one and @p args.
+    template <class Op, class... Args>
+    Series mapped(Op op, Args... args) const;
     /// A binary op over this column and @p other, aligned on their row labels
     /// first (see @ref align_labels); an invalid column when they cannot align.
     template <class Op>

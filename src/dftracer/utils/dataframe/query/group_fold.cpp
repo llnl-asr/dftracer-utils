@@ -3,19 +3,24 @@
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
+#include <dftracer/utils/dataframe/internal/byte_writer.h>
 #include <dftracer/utils/dataframe/internal/lost_digits.h>
 #include <dftracer/utils/dataframe/internal/quantile_lerp.h>
+#include <dftracer/utils/dataframe/internal/scalar.h>
 #include <dftracer/utils/dataframe/internal/text_writer.h>
+#include <dftracer/utils/dataframe/kernels/cast.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
+#include <dftracer/utils/dataframe/kernels/rows.h>
 #include <dftracer/utils/dataframe/op.h>
 #include <dftracer/utils/dataframe/query/group_fold.h>
 #include <dftracer/utils/dataframe/query/vectorize.h>
 #include <dftracer/utils/dstd/base64.h>
-#include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
+#include <dftracer/utils/dstd/try_reserve.h>
 #include <dftracer/utils/dstd/vector.h>
 
 #include <algorithm>
@@ -42,12 +47,19 @@ bool is_float(TypeId t) {
     return t == TypeId::Float16 || t == TypeId::Float32 || t == TypeId::Float64;
 }
 
-dataframe::Series as_type(const dataframe::Series& s,
-                          const dataframe::DataType& type) {
+dstd::Result<dataframe::Series> as_type(const dataframe::Series& s,
+                                        const dataframe::DataType& type) {
     if (type.id == TypeId::Unknown || type.id == TypeId::List ||
         type.id == TypeId::Struct || s.type() == type.id)
         return s.share();
-    return s.cast(type.id);
+    return dataframe::try_cast(s, type.id);
+}
+
+dstd::Result<dataframe::Series> rows_as_type(
+    const dataframe::Series& s, const dataframe::DataType& type,
+    dstd::Span<const std::int64_t> rows) {
+    DFTRACER_UTILS_TRY(const dataframe::Series cast, as_type(s, type));
+    return dataframe::try_take(cast, rows);
 }
 
 dataframe::Series empty(const dataframe::DataType& type) {
@@ -156,12 +168,16 @@ GroupFold::GroupFold(dstd::Vector<dataframe::DataType> key_types,
 GroupFold::~GroupFold() = default;
 
 dstd::Result<void> GroupFold::add(dataframe::DataFrame batch) {
-    batch = flat_frame(std::move(batch));
+    DFTRACER_UTILS_TRY(batch, flat_frame(std::move(batch)));
     const std::int64_t n = batch.num_rows();
     if (n == 0) {
         if (typed_.empty())
-            for (const auto& c : batch.columns)
-                typed_.push_back(c.take(dstd::Span<const std::int64_t>{}));
+            for (const auto& c : batch.columns) {
+                DFTRACER_UTILS_TRY(
+                    dataframe::Series none,
+                    dataframe::try_take(c, dstd::Span<const std::int64_t>{}));
+                typed_.push_back(std::move(none));
+            }
         return {};
     }
     const std::size_t n_keys = key_types_.size();
@@ -240,9 +256,12 @@ dstd::Result<void> GroupFold::add(dataframe::DataFrame batch) {
         }
         gid[static_cast<std::size_t>(r)] = it->second;
     }
-    for (std::size_t k = 0; k < n_keys && !fresh.empty(); ++k)
-        key_parts_[k].push_back(
-            as_type(batch.columns[k], key_types_[k]).take(fresh));
+    for (std::size_t k = 0; k < n_keys && !fresh.empty(); ++k) {
+        DFTRACER_UTILS_TRY(
+            dataframe::Series part,
+            rows_as_type(batch.columns[k], key_types_[k], fresh));
+        key_parts_[k].push_back(std::move(part));
+    }
     const auto groups = static_cast<std::size_t>(group_count_);
     if (auto ok = accumulate(batch.columns, gid); !ok) return ok.error();
     for (std::size_t a = 0; a < aggs_.size(); ++a) {
@@ -283,8 +302,10 @@ dstd::Result<void> GroupFold::add(dataframe::DataFrame batch) {
             case FoldOp::Collect: {
                 const auto rows = collect_members(a, in, gid, groups);
                 if (rows.empty()) break;
-                parts_[a].push_back(
-                    as_type(in, f.type.fields.front().type).take(rows));
+                DFTRACER_UTILS_TRY(
+                    dataframe::Series part,
+                    rows_as_type(in, f.type.fields.front().type, rows));
+                parts_[a].push_back(std::move(part));
                 part_rows_[a] += static_cast<std::int64_t>(rows.size());
                 break;
             }
@@ -293,22 +314,25 @@ dstd::Result<void> GroupFold::add(dataframe::DataFrame batch) {
                     parts_[a].empty() ? in.type() : parts_[a].front().type());
                 const auto rows = collect_members(a, in, gid, groups);
                 if (rows.empty()) break;
-                parts_[a].push_back(as_type(in, want).take(rows));
+                DFTRACER_UTILS_TRY(dataframe::Series part,
+                                   rows_as_type(in, want, rows));
+                parts_[a].push_back(std::move(part));
                 part_rows_[a] += static_cast<std::int64_t>(rows.size());
                 break;
             }
             case FoldOp::Argmax:
             case FoldOp::Argmin:
-                arg(a, in, batch.columns[static_cast<std::size_t>(f.by)],
-                    f.lost < 0
-                        ? nullptr
-                        : &batch.columns[static_cast<std::size_t>(f.lost)],
-                    gid);
+                DFTRACER_UTILS_TRY_VOID(
+                    arg(a, in, batch.columns[static_cast<std::size_t>(f.by)],
+                        f.lost < 0
+                            ? nullptr
+                            : &batch.columns[static_cast<std::size_t>(f.lost)],
+                        gid));
                 break;
             case FoldOp::Sketch:
             case FoldOp::Merge:
             case FoldOp::MergeQuantile:
-                sketches(a, in, gid);
+                DFTRACER_UTILS_TRY_VOID(sketches(a, in, gid));
                 break;
             case FoldOp::Engine:
                 break;
@@ -364,16 +388,21 @@ class OrderReader {
                     ? lost
                     : nullptr) {}
 
-    dstd::Optional<duql::Ordered> at(std::int64_t r,
-                                     dstd::Deque<dstd::String>& owned) const {
+    // `owned` holds the string of a JSON cell until the next one.
+    dstd::Result<MaybeOrdered> at(std::int64_t r, dstd::String& owned) const {
         if (lost_ && !lost_->is_null(r) && !by_.is_null(r)) {
             const RestoredInteger v(by_.data<double>()[r],
                                     lost_->data<std::int64_t>()[r]);
-            if (v.is_unsigned) return duql::Ordered{v.bits};
-            return duql::Ordered{static_cast<std::int64_t>(v.bits)};
+            if (v.is_unsigned) return MaybeOrdered{v.bits};
+            return MaybeOrdered{static_cast<std::int64_t>(v.bits)};
         }
-        if (!owned.empty()) owned.clear();
-        return ordered_of(by_, r, owned);
+        return ordered_of(
+            by_, r,
+            [&](dstd::StringView text) -> dstd::Result<dstd::StringView> {
+                DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(owned, text.size()));
+                owned.assign(text);
+                return dstd::StringView(owned);
+            });
     }
 
    private:
@@ -381,27 +410,29 @@ class OrderReader {
     const dataframe::Series* lost_;
 };
 
-void append_big_endian(dstd::String& out, std::uint64_t v, int bytes) {
-    for (int i = bytes - 1; i >= 0; --i)
-        out += static_cast<char>(static_cast<std::uint8_t>(v >> (8 * i)));
+void append_big_endian(ByteWriter& out, std::uint64_t v, std::size_t bytes) {
+    char* const at = out.extend(bytes);
+    for (std::size_t i = 0; at && i < bytes; ++i)
+        at[i] = static_cast<char>(
+            static_cast<std::uint8_t>(v >> (8 * (bytes - 1 - i))));
 }
 
 // A tag for the kind, then the value: false, true, numbers and texts, in the
 // order of their bytes.
-void append_order(dstd::String& out, const duql::Ordered& value) {
+void append_order(ByteWriter& out, const duql::Ordered& value) {
     std::visit(
         [&](auto v) {
             using T = decltype(v);
             if constexpr (std::is_same_v<T, bool>) {
-                out += v ? '\1' : '\0';
+                append_big_endian(out, v ? 1 : 0, 1);
             } else if constexpr (std::is_same_v<T, dstd::StringView>) {
-                out += '\3';
-                out.append(v);
+                append_big_endian(out, 3, 1);
+                out.append(v.data(), v.size());
             } else {
                 std::int64_t lost = 0;
                 if constexpr (!std::is_same_v<T, double>)
                     lost = lost_by_double(v);
-                out += '\2';
+                append_big_endian(out, 2, 1);
                 // Adding 0 makes -0 a 0.
                 append_big_endian(
                     out, sortable_key(static_cast<double>(v) + 0.0), 8);
@@ -415,41 +446,49 @@ void append_order(dstd::String& out, const duql::Ordered& value) {
 
 }  // namespace
 
-dataframe::Series order_column(const dataframe::Series& by,
-                               const dataframe::Series* lost) {
-    const dataframe::Series b = by.type() == TypeId::Float16
-                                    ? by.cast(TypeId::Float64)
-                                : by.is_flat() ? by.share()
-                                               : by.materialize();
+dstd::Result<dataframe::Series> order_column(const dataframe::Series& by,
+                                             const dataframe::Series* lost) {
+    DFTRACER_UTILS_TRY(const dataframe::Series b,
+                       by.type() == TypeId::Float16
+                           ? dataframe::try_cast(by, TypeId::Float64)
+                           : dataframe::try_materialize(*by.handle()));
     const OrderReader reader(b, lost);
     const auto n = static_cast<std::size_t>(b.length());
-    dstd::String bytes;
-    dstd::Vector<std::size_t> ends(n);
-    dstd::Vector<std::uint8_t> valid((n + 7) / 8, 0);
-    dstd::Deque<dstd::String> owned;
+    ByteWriter bytes;
+    DFTRACER_UTILS_TRY(auto ends, Scratch<std::size_t>::try_make(n));
+    DFTRACER_UTILS_TRY(auto valid,
+                       Scratch<std::uint8_t>::try_make((n + 7) / 8, 0));
+    dstd::String owned;
     for (std::size_t r = 0; r < n; ++r) {
-        if (const auto value = reader.at(static_cast<std::int64_t>(r), owned)) {
+        DFTRACER_UTILS_TRY(const MaybeOrdered value,
+                           reader.at(static_cast<std::int64_t>(r), owned));
+        if (value) {
             append_order(bytes, *value);
             valid[r >> 3] |= static_cast<std::uint8_t>(1u << (r & 7));
         }
         ends[r] = bytes.size();
     }
-    dstd::Vector<dstd::StringView> rows(n);
+    DFTRACER_UTILS_TRY_VOID(bytes.state());
+    DFTRACER_UTILS_TRY(auto rows, Scratch<dstd::StringView>::try_make(n));
     for (std::size_t r = 0, at = 0; r < n; at = ends[r++])
-        rows[r] = dstd::StringView(bytes).substr(at, ends[r] - at);
-    return dataframe::text_column<dstd::StringView>(TypeId::Binary, rows,
-                                                    valid.data());
+        rows[r] = dstd::StringView(bytes.data() + at, ends[r] - at);
+    return dataframe::try_text_column<dstd::StringView>(
+        TypeId::Binary, {rows.data(), n}, valid.data());
 }
 
-void GroupFold::arg(std::size_t a, const dataframe::Series& in,
-                    const dataframe::Series& by, const dataframe::Series* lost,
-                    dstd::Span<const std::int64_t> gid) {
+dstd::Result<void> GroupFold::arg(std::size_t a, const dataframe::Series& in,
+                                  const dataframe::Series& by,
+                                  const dataframe::Series* lost,
+                                  dstd::Span<const std::int64_t> gid) {
     auto& state = args_[a];
     state.resize(static_cast<std::size_t>(group_count_));
     // A batch with no winning row can still widen an untyped input.
-    if (aggs_[a].type.id == TypeId::Unknown) arg_types_[a].add(in);
-    const auto b =
-        by.type() == TypeId::Float16 ? by.cast(TypeId::Float64) : by.share();
+    if (aggs_[a].type.id == TypeId::Unknown)
+        DFTRACER_UTILS_TRY_VOID(arg_types_[a].add(in));
+    DFTRACER_UTILS_TRY(const dataframe::Series b,
+                       by.type() == TypeId::Float16
+                           ? dataframe::try_cast(by, TypeId::Float64)
+                           : by.share());
     const int want = aggs_[a].op == FoldOp::Argmax ? 1 : -1;
     dstd::Vector<std::int64_t> touched;
     dstd::Vector<std::int64_t> row_of(state.size(), -1);
@@ -466,31 +505,37 @@ void GroupFold::arg(std::size_t a, const dataframe::Series& in,
             if (!b.is_null(r)) consider(r, b.string_at(r));
     } else {
         const OrderReader reader(b, lost);
-        dstd::Deque<dstd::String> owned;
-        for (std::int64_t r = 0; r < n; ++r)
-            if (const auto value = reader.at(r, owned))
-                std::visit([&](auto v) { consider(r, v); }, *value);
+        dstd::String owned;
+        for (std::int64_t r = 0; r < n; ++r) {
+            DFTRACER_UTILS_TRY(const MaybeOrdered value, reader.at(r, owned));
+            if (value) std::visit([&](auto v) { consider(r, v); }, *value);
+        }
     }
-    if (touched.empty()) return;
+    if (touched.empty()) return {};
     dstd::Vector<std::int64_t> rows;
     for (const std::int64_t g : touched) {
         state[static_cast<std::size_t>(g)].at =
             part_rows_[a] + static_cast<std::int64_t>(rows.size());
         rows.push_back(row_of[static_cast<std::size_t>(g)]);
     }
-    parts_[a].push_back(as_type(in, aggs_[a].type).take(rows));
+    DFTRACER_UTILS_TRY(dataframe::Series part,
+                       rows_as_type(in, aggs_[a].type, rows));
+    parts_[a].push_back(std::move(part));
     part_rows_[a] += static_cast<std::int64_t>(rows.size());
+    return {};
 }
 
-void GroupFold::sketches(std::size_t a, const dataframe::Series& in,
-                         dstd::Span<const std::int64_t> gid) {
+dstd::Result<void> GroupFold::sketches(std::size_t a,
+                                       const dataframe::Series& in,
+                                       dstd::Span<const std::int64_t> gid) {
     auto& state = sketches_[a];
     state.resize(static_cast<std::size_t>(group_count_));
     const std::int64_t n = in.length();
     if (aggs_[a].op == FoldOp::Sketch) {
         const TypeId t = in.type();
-        if (!is_signed(t) && !is_float(t) && t != TypeId::Uint64) return;
-        const dataframe::Series d = in.cast(TypeId::Float64);
+        if (!is_signed(t) && !is_float(t) && t != TypeId::Uint64) return {};
+        DFTRACER_UTILS_TRY(const dataframe::Series d,
+                           dataframe::try_cast(in, TypeId::Float64));
         const double* v = d.data<double>();
         for (std::int64_t r = 0; r < n; ++r) {
             if (d.is_null(r)) continue;
@@ -499,9 +544,9 @@ void GroupFold::sketches(std::size_t a, const dataframe::Series& in,
             if (!s) s = dstd::make_unique<Sketch>(SKETCH_ACCURACY);
             s->add(v[r]);
         }
-        return;
+        return {};
     }
-    if (in.type() != TypeId::String) return;
+    if (in.type() != TypeId::String) return {};
     for (std::int64_t r = 0; r < n; ++r) {
         if (in.is_null(r)) continue;
         const auto bytes = dstd::base64_decode(in.string_at(r));
@@ -516,6 +561,7 @@ void GroupFold::sketches(std::size_t a, const dataframe::Series& in,
         dataframe::merge_default_accuracy(*s, one);
         if (s->empty()) s.reset();
     }
+    return {};
 }
 
 // The keys and aggregates of no group, typed by the input when it gave a batch.
@@ -527,15 +573,19 @@ GroupFold::columns_without_rows() {
         for (const auto& a : aggs_) out.push_back(empty(a.type));
         return out;
     }
+    const auto put =
+        [&](dstd::Result<dataframe::Series> column) -> dstd::Result<void> {
+        if (!column) return column.error();
+        out.push_back(std::move(*column));
+        return {};
+    };
     for (std::size_t k = 0; k < key_types_.size(); ++k)
-        out.push_back(as_type(typed_[k], key_types_[k]));
+        DFTRACER_UTILS_TRY_VOID(put(as_type(typed_[k], key_types_[k])));
     dataframe::DataFrame engine;
     if (engine_) {
         if (auto bound = accumulate(typed_, {}); !bound) return bound.error();
-        engine = dataframe::agg_finalize(
-            *engine_, dstd::Vector<dstd::String>{"__duql_gid"});
-        if (auto checked = dataframe::agg_check(*engine_); !checked)
-            return checked.error();
+        DFTRACER_UTILS_TRY(engine,
+                           dataframe::agg_finalize(*engine_, "__duql_gid"));
     }
     std::size_t next_engine = 1;
     for (const FoldAgg& f : aggs_) {
@@ -548,14 +598,16 @@ GroupFold::columns_without_rows() {
                 break;
             case FoldOp::Collect: {
                 const std::int32_t zero = 0;
+                DFTRACER_UTILS_TRY(dataframe::Series items,
+                                   as_type(in(), f.type.fields.front().type));
                 out.push_back(dataframe::Series::list(
                     dstd::Span<const std::int32_t>(&zero, 1),
-                    as_type(in(), f.type.fields.front().type)));
+                    std::move(items)));
                 break;
             }
             case FoldOp::Argmax:
             case FoldOp::Argmin:
-                out.push_back(as_type(in(), f.type));
+                DFTRACER_UTILS_TRY_VOID(put(as_type(in(), f.type)));
                 break;
             case FoldOp::CountDistinct:
             case FoldOp::Sketch:
@@ -590,22 +642,31 @@ dstd::Result<dataframe::DataFrame> GroupFold::finish(
     dstd::Optional<dataframe::DataFrame> engine;
     dstd::Vector<std::int64_t> order;
     if (engine_) {
-        engine = dataframe::agg_finalize(
-            *engine_, dstd::Vector<dstd::String>{"[duql]gid"});
-        if (auto checked = dataframe::agg_check(*engine_); !checked)
-            return checked.error();
+        DFTRACER_UTILS_TRY(engine,
+                           dataframe::agg_finalize(*engine_, "[duql]gid"));
         order.assign(count, -1);
-        const dataframe::Series g = engine->columns.front().cast(TypeId::Int64);
+        DFTRACER_UTILS_TRY(
+            const dataframe::Series g,
+            dataframe::try_cast(engine->columns.front(), TypeId::Int64));
         for (std::int64_t r = 0; r < g.length(); ++r)
             order[static_cast<std::size_t>(g.data<std::int64_t>()[r])] = r;
     }
+    // The rows `rows` of `all` as the next column.
+    const auto put_rows =
+        [&](const dataframe::Series& all,
+            dstd::Span<const std::int64_t> rows) -> dstd::Result<void> {
+        DFTRACER_UTILS_TRY(dataframe::Series column,
+                           dataframe::try_take(all, rows));
+        out.columns.push_back(std::move(column));
+        return {};
+    };
     std::size_t next_engine = 1;
     for (std::size_t a = 0; a < aggs_.size(); ++a) {
         const FoldAgg& f = aggs_[a];
         switch (f.op) {
             case FoldOp::Engine:
-                out.columns.push_back(
-                    engine->columns[next_engine++].take(order));
+                DFTRACER_UTILS_TRY_VOID(
+                    put_rows(engine->columns[next_engine++], order));
                 break;
             case FoldOp::CountDistinct: {
                 dstd::Vector<std::int64_t> v(count, 0);
@@ -629,8 +690,10 @@ dstd::Result<dataframe::DataFrame> GroupFold::finish(
                 dstd::Result<dataframe::Series> all =
                     joined(std::move(parts_[a]), f.type.fields.front().type);
                 if (!all) return all.error();
+                DFTRACER_UTILS_TRY(dataframe::Series items,
+                                   dataframe::try_take(*all, rows));
                 out.columns.push_back(
-                    dataframe::Series::list(offsets, all->take(rows)));
+                    dataframe::Series::list(offsets, std::move(items)));
                 break;
             }
             case FoldOp::Plugin: {
@@ -655,8 +718,9 @@ dstd::Result<dataframe::DataFrame> GroupFold::finish(
                     const dataframe::Series all = std::move(*joined_all);
                     for (std::size_t g = 0; g < count; ++g) {
                         if (members[g].empty()) continue;
-                        const dataframe::Series part =
-                            all.take(members[g]).materialize();
+                        DFTRACER_UTILS_TRY(const dataframe::Series part,
+                                           dataframe::try_take_flat(
+                                               *all.handle(), members[g]));
                         int ok = 0;
                         const dftu_scalar r =
                             dftu_op_run_aggregate(op, part.handle(), &arg, &ok);
@@ -667,11 +731,7 @@ dstd::Result<dataframe::DataFrame> GroupFold::finish(
                                           "group; it takes {}">(
                                     f.plugin, dftu_op_signature(op->sig)));
                         if (r.kind == DFTU_SCALAR_TAG_ERR)
-                            return common::make_error(
-                                common::ErrorCode::InvalidArgument,
-                                r.value.err && r.value.err->message
-                                    ? r.value.err->message
-                                    : "the function failed on a group");
+                            return dataframe::reduction_result(r).error();
                         valid[g] = true;
                         const bool from_f = r.kind == DFTU_SCALAR_TAG_F64;
                         const bool from_u = r.kind == DFTU_SCALAR_TAG_U64;
@@ -728,13 +788,13 @@ dstd::Result<dataframe::DataFrame> GroupFold::finish(
                         out.columns.push_back(
                             dataframe::Series::nulls(TypeId::Int64, groups));
                     else
-                        out.columns.push_back(like.take(rows));
+                        DFTRACER_UTILS_TRY_VOID(put_rows(like, rows));
                     break;
                 }
                 dstd::Result<dataframe::Series> all =
                     joined(std::move(parts_[a]), f.type);
                 if (!all) return all.error();
-                out.columns.push_back(all->take(rows));
+                DFTRACER_UTILS_TRY_VOID(put_rows(*all, rows));
                 break;
             }
             case FoldOp::Sketch:

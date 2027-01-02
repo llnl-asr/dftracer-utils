@@ -79,7 +79,7 @@ Series strings_of(const Rows& rows) {
 Series view_of(const Rows& rows) {
     Series flat = strings_of(rows);
     ViewBuilder b;
-    b.append_column(*flat.handle());
+    dftu_utils_test::ok(b.try_append_column(*flat.handle()));
     return b.finish(TypeId::String, false);
 }
 
@@ -319,15 +319,15 @@ TEST_SUITE("chunked columns") {
                     CHECK(reprs(c.str_eq("read")) == reprs(j.str_eq("read")));
                     CHECK(reprs(c.str_len_bytes()) == reprs(j.str_len_bytes()));
                     ViewBuilder b;
-                    b.append_column(*c.handle());
+                    dftu_utils_test::ok(b.try_append_column(*c.handle()));
                     CHECK(reprs(b.finish(TypeId::String, false)) == reprs(j));
                 }
 
                 if (kind != Kind::StringMixed) {
                     CHECK(reprs(argsort(c, false)) == reprs(argsort(j, false)));
                     CHECK(reprs(argsort(c, true)) == reprs(argsort(j, true)));
-                    CHECK(reprs(topk_indices(c, 5, true)) ==
-                          reprs(topk_indices(j, 5, true)));
+                    CHECK(reprs(*try_topk_indices(c, 5, true)) ==
+                          reprs(*try_topk_indices(j, 5, true)));
                 }
 
                 for (std::int64_t a = 0; a < N; ++a) {

@@ -1,19 +1,23 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
+#include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/float16.h>
+#include <dftracer/utils/dataframe/internal/value_ids.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
+#include <dftracer/utils/dataframe/query/keyed_rows.h>
 #include <dftracer/utils/dataframe/query/vectorize.h>
-#include <dftracer/utils/dstd/algorithm.h>
-#include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/fmt.h>
+#include <dftracer/utils/dstd/hash/xxh3.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
-#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
+#include <dftracer/utils/dstd/try_reserve.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/decorrelate.h>
 #include <dftracer/utils/json/record_parser.h>
+#include <dftracer/utils/memory/settings.h>
 
 #include <algorithm>
 #include <cmath>
@@ -57,8 +61,9 @@ bool int_key(dstd::String& out, const dataframe::Series& s, std::int64_t r) {
 }
 
 // Row `r` of a FLAT column as the row evaluator reads it.
-dstd::Optional<duql::Cell> cell_of(const dataframe::Series& s, std::int64_t r) {
-    if (s.is_null(r)) return duql::Cell::null();
+dstd::Optional<duql::LookupCell> cell_of(const dataframe::Series& s,
+                                         std::int64_t r) {
+    if (s.is_null(r)) return duql::LookupCell{};
     switch (s.type()) {
         case dataframe::TypeId::Int8:
         case dataframe::TypeId::Int16:
@@ -67,20 +72,18 @@ dstd::Optional<duql::Cell> cell_of(const dataframe::Series& s, std::int64_t r) {
         case dataframe::TypeId::Uint8:
         case dataframe::TypeId::Uint16:
         case dataframe::TypeId::Uint32:
-            return duql::Cell{s.slice(r, 1)
-                                  .cast(dataframe::TypeId::Int64)
-                                  .data<std::int64_t>()[0]};
+            return duql::LookupCell{static_cast<std::int64_t>(read_u64(s, r))};
         case dataframe::TypeId::Uint64:
-            return duql::Cell{s.data<std::uint64_t>()[r]};
+            return duql::LookupCell{s.data<std::uint64_t>()[r]};
         case dataframe::TypeId::Float32:
-            return duql::Cell{static_cast<double>(s.data<float>()[r])};
+            return duql::LookupCell{static_cast<double>(s.data<float>()[r])};
         case dataframe::TypeId::Float64:
-            return duql::Cell{s.data<double>()[r]};
+            return duql::LookupCell{s.data<double>()[r]};
         case dataframe::TypeId::Bool:
-            return duql::Cell{bit(s, r)};
+            return duql::LookupCell{bit(s, r)};
         case dataframe::TypeId::String:
         case dataframe::TypeId::LargeString:
-            return duql::Cell{dstd::String(s.string_at(r))};
+            return duql::LookupCell{s.string_at(r)};
         default:
             return dstd::nullopt;
     }
@@ -88,11 +91,32 @@ dstd::Optional<duql::Cell> cell_of(const dataframe::Series& s, std::int64_t r) {
 
 }  // namespace
 
-bool append_json_key(dstd::String& out, dstd::StringView text) {
+dstd::Result<void> reserve_key_part(dstd::String& out, std::size_t text_size) {
+    constexpr std::size_t MARGIN = 64;
+    const std::size_t need = out.size() + text_size + duql::MAX_KEY_PART_BYTES;
+    if (need <= out.capacity()) return {};
+    return dstd::try_reserve(out, need + MARGIN);
+}
+
+namespace {
+
+dstd::Result<bool> try_append_string_key(dstd::String& out,
+                                         dstd::StringView text) {
+    DFTRACER_UTILS_TRY_VOID(reserve_key_part(out, text.size()));
+    duql::append_string_key(out, text);
+    return true;
+}
+
+}  // namespace
+
+dstd::Result<bool> try_append_json_key(dstd::String& out,
+                                       dstd::StringView text) {
     thread_local dftracer::utils::json::RecordParser parser;
     simdjson::dom::element el;
-    if (parser.parse(text.data(), text.size()).get(el) != simdjson::SUCCESS)
-        return false;
+    const auto failure = parser.parse(text.data(), text.size()).get(el);
+    if (failure == simdjson::MEMALLOC) return dstd::no_memory(text.size());
+    if (failure != simdjson::SUCCESS) return false;
+    DFTRACER_UTILS_TRY_VOID(reserve_key_part(out, 0));
     switch (el.type()) {
         case simdjson::dom::element_type::INT64: {
             const std::int64_t v = el.get_int64().value_unsafe();
@@ -108,8 +132,7 @@ bool append_json_key(dstd::String& out, dstd::StringView text) {
         case simdjson::dom::element_type::DOUBLE:
             return duql::append_double_key(out, el.get_double().value_unsafe());
         case simdjson::dom::element_type::STRING:
-            duql::append_string_key(out, el.get_string().value_unsafe());
-            return true;
+            return try_append_string_key(out, el.get_string().value_unsafe());
         case simdjson::dom::element_type::BOOL:
             duql::append_bool_key(out, el.get_bool().value_unsafe());
             return true;
@@ -118,16 +141,26 @@ bool append_json_key(dstd::String& out, dstd::StringView text) {
     }
 }
 
-dstd::Optional<duql::Ordered> ordered_of(const dataframe::Series& s,
-                                         std::int64_t r,
-                                         dstd::Deque<dstd::String>& owned) {
-    if (s.is_null(r)) return dstd::nullopt;
-    auto real = [](double d) -> dstd::Optional<duql::Ordered> {
-        if (std::isnan(d)) return dstd::nullopt;
-        return duql::Ordered{d};
+namespace {
+
+bool append_json_key(dstd::String& out, dstd::StringView text) {
+    auto made = try_append_json_key(out, text);
+    if (!made.has_value())
+        memory::detail::out_of_memory(made.error().message());
+    return *made;
+}
+
+}  // namespace
+
+dstd::Result<MaybeOrdered> ordered_of(
+    const dataframe::Series& s, std::int64_t r,
+    dstd::FunctionRef<dstd::Result<dstd::StringView>(dstd::StringView)> keep) {
+    if (s.is_null(r)) return MaybeOrdered{};
+    auto real = [](double d) {
+        return std::isnan(d) ? MaybeOrdered{} : MaybeOrdered{d};
     };
     auto whole = [&](auto v) {
-        return duql::Ordered{static_cast<std::int64_t>(v)};
+        return MaybeOrdered{static_cast<std::int64_t>(v)};
     };
     switch (s.type()) {
         case dataframe::TypeId::Int8:
@@ -145,39 +178,42 @@ dstd::Optional<duql::Ordered> ordered_of(const dataframe::Series& s,
         case dataframe::TypeId::Uint32:
             return whole(s.data<std::uint32_t>()[r]);
         case dataframe::TypeId::Uint64:
-            return duql::Ordered{s.data<std::uint64_t>()[r]};
+            return MaybeOrdered{s.data<std::uint64_t>()[r]};
         case dataframe::TypeId::Float32:
             return real(static_cast<double>(s.data<float>()[r]));
         case dataframe::TypeId::Float64:
             return real(s.data<double>()[r]);
         case dataframe::TypeId::Bool:
-            return duql::Ordered{bit(s, r)};
+            return MaybeOrdered{bit(s, r)};
         case dataframe::TypeId::String:
         case dataframe::TypeId::LargeString:
             break;
         default:
-            return dstd::nullopt;
+            return MaybeOrdered{};
     }
-    if (!s.is_json()) return duql::Ordered{s.string_at(r)};
+    if (!s.is_json()) return MaybeOrdered{s.string_at(r)};
     thread_local dftracer::utils::json::RecordParser parser;
     const dstd::StringView text = s.string_at(r);
     simdjson::dom::element el;
-    if (parser.parse(text.data(), text.size()).get(el) != simdjson::SUCCESS)
-        return dstd::nullopt;
+    const auto failure = parser.parse(text.data(), text.size()).get(el);
+    if (failure == simdjson::MEMALLOC) return dstd::no_memory(text.size());
+    if (failure != simdjson::SUCCESS) return MaybeOrdered{};
     switch (el.type()) {
         case simdjson::dom::element_type::INT64:
-            return duql::Ordered{el.get_int64().value_unsafe()};
+            return MaybeOrdered{el.get_int64().value_unsafe()};
         case simdjson::dom::element_type::UINT64:
-            return duql::Ordered{el.get_uint64().value_unsafe()};
+            return MaybeOrdered{el.get_uint64().value_unsafe()};
         case simdjson::dom::element_type::DOUBLE:
             return real(el.get_double().value_unsafe());
-        case simdjson::dom::element_type::STRING:
-            owned.emplace_back(el.get_string().value_unsafe());
-            return duql::Ordered{dstd::StringView(owned.back())};
+        case simdjson::dom::element_type::STRING: {
+            DFTRACER_UTILS_TRY(const dstd::StringView kept,
+                               keep(el.get_string().value_unsafe()));
+            return MaybeOrdered{kept};
+        }
         case simdjson::dom::element_type::BOOL:
-            return duql::Ordered{el.get_bool().value_unsafe()};
+            return MaybeOrdered{el.get_bool().value_unsafe()};
         default:
-            return dstd::nullopt;
+            return MaybeOrdered{};
     }
 }
 
@@ -251,9 +287,25 @@ bool append_cell_key(dstd::String& out, const dataframe::Series& s,
     }
 }
 
-dataframe::DataFrame flat_frame(dataframe::DataFrame f) {
-    for (auto& c : f.columns)
-        if (!c.is_flat()) c = c.materialize();
+dstd::Result<bool> try_append_cell_key(dstd::String& out,
+                                       const dataframe::Series& s,
+                                       std::int64_t r) {
+    const bool is_text = s.type() == dataframe::TypeId::String ||
+                         s.type() == dataframe::TypeId::LargeString;
+    if (s.is_null(r)) return false;
+    if (!is_text) {
+        DFTRACER_UTILS_TRY_VOID(reserve_key_part(out, 0));
+        return append_cell_key(out, s, r);
+    }
+    return s.is_json() ? try_append_json_key(out, s.string_at(r))
+                       : try_append_string_key(out, s.string_at(r));
+}
+
+dstd::Result<dataframe::DataFrame> flat_frame(dataframe::DataFrame f) {
+    for (auto& c : f.columns) {
+        if (c.is_flat()) continue;
+        DFTRACER_UTILS_TRY(c, try_materialize(*c.handle()));
+    }
     return f;
 }
 
@@ -303,40 +355,65 @@ dstd::Optional<std::size_t> column_of(const dataframe::DataFrame& f,
     return dstd::nullopt;
 }
 
-dstd::SharedPtr<const duql::LookupTable> make_lookup_table(
-    dstd::String name, dstd::SharedPtr<const dataframe::DataFrame> frame,
-    dstd::Span<const std::size_t> columns) {
-    if (std::any_of(frame->columns.begin(), frame->columns.end(),
-                    [](const dataframe::Series& c) { return !c.is_flat(); })) {
-        dataframe::DataFrame flat;
-        flat.names = frame->names;
-        for (const dataframe::Series& c : frame->columns)
-            flat.columns.push_back(c.is_flat() ? c.share() : c.materialize());
-        frame = dstd::make_shared<const dataframe::DataFrame>(std::move(flat));
-    }
-    auto t = dstd::make_shared<duql::LookupTable>();
-    t->name = std::move(name);
-    const std::int64_t n = frame->num_rows();
-    dstd::String key;
-    for (std::int64_t r = 0; r < n; ++r) {
-        key.clear();
-        bool keyed = true;
-        for (const auto c : columns)
-            if (!append_cell_key(key, frame->columns[c], r)) {
-                keyed = false;
-                break;
-            }
-        if (keyed) t->rows[key].push_back(r);
-    }
-    t->frame = std::move(frame);
-    t->key_columns.assign(columns.begin(), columns.end());
-    return t;
-}
-
 namespace {
 
-// The range index of `t`, whose `rows` are its keys' rows, over the range
-// column `range` and the value column `value`; it takes over `t.rows`.
+// What the row `r` of the value column `arg`, whose place is `at`, adds to a
+// range lookup of `read`.
+template <class Keep>
+dstd::Result<duql::RangeIndex::Node> range_leaf(duql::RangeIndex& ix,
+                                                duql::RangeRead read,
+                                                const dataframe::Series& arg,
+                                                std::int64_t r, std::int64_t at,
+                                                Keep&& keep) {
+    duql::RangeIndex::Node leaf;
+    if (arg.is_null(r)) return leaf;
+    if (read == duql::RangeRead::CountValues) {
+        leaf.count = 1;
+        return leaf;
+    }
+    DFTRACER_UTILS_TRY(const MaybeOrdered value, ordered_of(arg, r, keep));
+    switch (read) {
+        case duql::RangeRead::CountIf: {
+            const auto* yes = value ? std::get_if<bool>(&*value) : nullptr;
+            leaf.count = yes && *yes ? 1 : 0;
+            break;
+        }
+        case duql::RangeRead::Sum:
+        case duql::RangeRead::Mean:
+            leaf.count = 1;
+            if (ix.integral)
+                leaf.isum = std::visit(
+                    [](const auto& x) -> duql::RangeWide {
+                        using T = std::decay_t<decltype(x)>;
+                        if constexpr (std::is_same_v<T, bool>)
+                            return x ? 1 : 0;
+                        else if constexpr (std::is_same_v<T, std::int64_t> ||
+                                           std::is_same_v<T, std::uint64_t>)
+                            return static_cast<duql::RangeWide>(x);
+                        else
+                            return 0;
+                    },
+                    *value);
+            else
+                leaf.fsum = value ? std::get<double>(*value) : std::nan("");
+            break;
+        case duql::RangeRead::Min:
+        case duql::RangeRead::Max:
+            ix.args[static_cast<std::size_t>(at)] = value;
+            if (value) leaf.best = at;
+            break;
+        case duql::RangeRead::CountValues:
+        case duql::RangeRead::None:
+        case duql::RangeRead::Rows:
+        case duql::RangeRead::Count:
+            break;
+    }
+    return leaf;
+}
+
+// Makes the range index of `t`, whose rows are by key, over the range column
+// `range` and the value column `value`, and orders the rows of each key by
+// their range value.
 dstd::Result<void> index_range(duql::LookupTable& t, duql::RangeRead read,
                                std::size_t range,
                                dstd::Optional<std::size_t> value) {
@@ -360,80 +437,51 @@ dstd::Result<void> index_range(duql::LookupTable& t, duql::RangeRead read,
                           "sub-query">(t.name));
         ix->integral = integral(type);
     }
-    dstd::Vector<dstd::Pair<duql::Ordered, std::int64_t>> sorted;
-    dstd::Vector<duql::RangeIndex::Node> leaves;
-    for (auto& [key, rows] : t.rows) {
+    const auto keep =
+        [&ix](dstd::StringView text) -> dstd::Result<dstd::StringView> {
+        if (!ix->texts)
+            ix->texts.emplace(memory::root_pool(), "range lookup texts");
+        auto* const at =
+            static_cast<char*>(ix->texts->try_allocate(text.size(), 1));
+        if (at == nullptr) return dstd::no_memory(text.size());
+        std::copy(text.begin(), text.end(), at);
+        return dstd::StringView(at, text.size());
+    };
+    DFTRACER_UTILS_TRY_VOID(ix->values.try_resize(t.rows.size()));
+    if (tree)
+        DFTRACER_UTILS_TRY_VOID(ix->tree.try_assign(2 * t.rows.size(), {}));
+    if (read == duql::RangeRead::Min || read == duql::RangeRead::Max)
+        DFTRACER_UTILS_TRY_VOID(ix->args.try_assign(t.rows.size(), {}));
+    struct Row {
+        duql::Ordered value;
+        std::int64_t row;
+    };
+    dstd::RawBuffer<Row> sorted;
+    for (std::size_t k = 0; k + 1 < t.starts.size(); ++k) {
+        const std::int64_t first = t.starts[k];
+        const std::int64_t count = t.starts[k + 1] - first;
         sorted.clear();
-        for (const std::int64_t r : rows)
-            if (auto v = ordered_of(by, r, ix->owned))
-                sorted.emplace_back(std::move(*v), r);
-        if (sorted.empty()) continue;
-        dstd::stable_sort(
-            sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
-                return duql::compare_ordered(a.first, b.first) < 0;
-            });
-        const auto first = static_cast<std::int64_t>(ix->rows.size());
-        for (auto& [v, r] : sorted) {
-            const auto at = static_cast<std::int64_t>(ix->rows.size());
-            ix->rows.push_back(r);
-            ix->values.push_back(v);
-            if (!tree) continue;
-            duql::RangeIndex::Node leaf;
-            if (arg && !arg->is_null(r)) {
-                switch (read) {
-                    case duql::RangeRead::CountValues:
-                        leaf.count = 1;
-                        break;
-                    case duql::RangeRead::CountIf: {
-                        const auto b = ordered_of(*arg, r, ix->owned);
-                        const auto* yes = b ? std::get_if<bool>(&*b) : nullptr;
-                        leaf.count = yes && *yes ? 1 : 0;
-                        break;
-                    }
-                    case duql::RangeRead::Sum:
-                    case duql::RangeRead::Mean:
-                        leaf.count = 1;
-                        if (ix->integral)
-                            leaf.isum = std::visit(
-                                [](const auto& x) -> duql::RangeWide {
-                                    using T = std::decay_t<decltype(x)>;
-                                    if constexpr (std::is_same_v<T, bool>)
-                                        return x ? 1 : 0;
-                                    else if constexpr (std::is_same_v<
-                                                           T, std::int64_t> ||
-                                                       std::is_same_v<
-                                                           T, std::uint64_t>)
-                                        return static_cast<duql::RangeWide>(x);
-                                    else
-                                        return 0;
-                                },
-                                *ordered_of(*arg, r, ix->owned));
-                        else if (auto d = ordered_of(*arg, r, ix->owned))
-                            leaf.fsum = std::get<double>(*d);
-                        else
-                            leaf.fsum = std::nan("");
-                        break;
-                    case duql::RangeRead::Min:
-                    case duql::RangeRead::Max:
-                        ix->args.resize(ix->rows.size());
-                        ix->args.back() = ordered_of(*arg, r, ix->owned);
-                        if (ix->args.back()) leaf.best = at;
-                        break;
-                    case duql::RangeRead::None:
-                    case duql::RangeRead::Rows:
-                    case duql::RangeRead::Count:
-                        break;
-                }
-            }
-            leaves.push_back(leaf);
+        for (std::int64_t i = first; i < first + count; ++i) {
+            const std::int64_t r = t.rows[static_cast<std::size_t>(i)];
+            DFTRACER_UTILS_TRY(const MaybeOrdered v, ordered_of(by, r, keep));
+            DFTRACER_UTILS_TRY_VOID(sorted.try_push_back(Row{*v, r}));
         }
-        ix->keys.emplace(
-            key, dstd::Pair<std::int64_t, std::int64_t>{
-                     first, static_cast<std::int64_t>(ix->rows.size())});
+        std::sort(sorted.begin(), sorted.end(), [](const Row& a, const Row& b) {
+            const int c = duql::compare_ordered(a.value, b.value);
+            return c != 0 ? c < 0 : a.row < b.row;
+        });
+        for (std::int64_t i = 0; i < count; ++i) {
+            const Row& s = sorted[static_cast<std::size_t>(i)];
+            const std::int64_t at = first + i;
+            t.rows[static_cast<std::size_t>(at)] = s.row;
+            ix->values[static_cast<std::size_t>(at)] = s.value;
+            if (!tree || arg == nullptr) continue;
+            DFTRACER_UTILS_TRY(
+                ix->tree[static_cast<std::size_t>(first + at + count)],
+                range_leaf(*ix, read, *arg, s.row, at, keep));
+        }
     }
-    ix->args.resize(ix->rows.size());
-    if (tree) duql::build_range_tree(*ix, read, leaves);
-    t.rows.clear();
+    if (tree) duql::build_range_tree(*ix, read, t.starts);
     t.range = std::move(ix);
     return {};
 }
@@ -491,8 +539,41 @@ dstd::Result<dstd::SharedPtr<const duql::LookupTable>> make_lookup_table(
                                                         f.columns.size()));
             break;
     }
-    auto t = std::const_pointer_cast<duql::LookupTable>(
-        make_lookup_table(l.name, std::move(frame), columns));
+    if (std::any_of(frame->columns.begin(), frame->columns.end(),
+                    [](const dataframe::Series& c) { return !c.is_flat(); })) {
+        dataframe::DataFrame shared;
+        shared.names = frame->names;
+        for (const dataframe::Series& c : frame->columns)
+            shared.columns.push_back(c.share());
+        DFTRACER_UTILS_TRY(auto flat, flat_frame(std::move(shared)));
+        frame = dstd::make_shared<const dataframe::DataFrame>(std::move(flat));
+    }
+    auto t = dstd::make_shared<duql::LookupTable>();
+    t->name = l.name;
+    t->frame = std::move(frame);
+    t->key_columns = std::move(columns);
+    dstd::Vector<const dataframe::Series*> keys;
+    for (const std::size_t c : t->key_columns)
+        keys.push_back(&t->frame->columns[c]);
+    DFTRACER_UTILS_TRY(
+        KeyedRows by_key,
+        keyed_rows(keys, static_cast<std::size_t>(t->frame->num_rows()),
+                   [&](std::int64_t r) -> dstd::Result<bool> {
+                       if (!range) return true;
+                       const auto keep = [](dstd::StringView text) {
+                           return dstd::Result<dstd::StringView>(text);
+                       };
+                       DFTRACER_UTILS_TRY(
+                           const MaybeOrdered v,
+                           ordered_of(t->frame->columns[*range], r, keep));
+                       return v.has_value();
+                   }));
+    t->starts = std::move(by_key.starts);
+    t->rows = std::move(by_key.rows);
+    t->id_of = [ids = std::move(by_key.ids)](dstd::StringView key) {
+        return static_cast<std::int64_t>(
+            ids->find(dstd::hash::xxh3_64(key), key));
+    };
     if (l.kind == duql::LookupKind::Arrow)
         t->value = column_of(*t->frame, l.column);
     if (l.kind == duql::LookupKind::Scalar && l.keys.empty() &&
@@ -506,9 +587,8 @@ dstd::Result<dstd::SharedPtr<const duql::LookupTable>> make_lookup_table(
     }
     if (t->value) {
         const dataframe::Series& v = t->frame->columns[*t->value];
-        t->cells.reserve(static_cast<std::size_t>(v.length()));
-        for (std::int64_t r = 0; r < v.length(); ++r)
-            t->cells.push_back(cell_of(v, r));
+        if (v.length() > 0)
+            t->cell = [&v](std::int64_t r) { return cell_of(v, r); };
     }
     return t;
 }
@@ -520,49 +600,62 @@ dstd::String row_key(dstd::Span<const dataframe::Series* const> keys,
     return key;
 }
 
-Matches match(const duql::LookupTable& table,
-              dstd::Span<const dataframe::Series* const> keys, std::int64_t n) {
+dstd::Result<Matches> match(const duql::LookupTable& table,
+                            dstd::Span<const dataframe::Series* const> keys,
+                            std::int64_t n) {
     Matches m;
-    m.offsets.reserve(static_cast<std::size_t>(n) + 1);
+    DFTRACER_UTILS_TRY_VOID(
+        m.offsets.try_reserve(static_cast<std::size_t>(n) + 1));
     m.offsets.push_back(0);
-    m.keyed.assign(static_cast<std::size_t>(n), 0);
     dstd::String key;
     for (std::int64_t r = 0; r < n; ++r) {
-        key.clear();
-        bool keyed = true;
-        for (const auto* k : keys)
-            if (!append_cell_key(key, *k, r)) {
-                keyed = false;
-                break;
-            }
-        if (keyed) {
-            m.keyed[static_cast<std::size_t>(r)] = 1;
-            if (const auto* hits = table.find(key))
-                m.rows.insert(m.rows.end(), hits->begin(), hits->end());
+        DFTRACER_UTILS_TRY(const bool has_key, set_row_key(key, keys, r));
+        if (has_key) {
+            const auto hits = table.find(key);
+            const std::size_t at = m.rows.size();
+            DFTRACER_UTILS_TRY_VOID(m.rows.try_resize(at + hits.size()));
+            std::copy(hits.begin(), hits.end(), m.rows.begin() + at);
         }
         m.offsets.push_back(static_cast<std::int64_t>(m.rows.size()));
     }
     return m;
 }
 
-bool same_cell(const dataframe::Series& x, std::int64_t a,
-               const dataframe::Series& y, std::int64_t b) {
-    // Text is read in any layout, other values only in a FLAT column.
-    const auto key_of = [](dstd::String& out, const dataframe::Series& s,
-                           std::int64_t r) {
-        if (s.encoding() == dataframe::Encoding::Flat ||
-            s.type() == dataframe::TypeId::String ||
-            s.type() == dataframe::TypeId::LargeString)
-            return append_cell_key(out, s, r);
-        const std::int64_t row[] = {r};
-        return append_cell_key(out, s.take(row).materialize(), 0);
-    };
+dstd::Result<bool> same_cell(const dataframe::Series& x, std::int64_t a,
+                             const dataframe::Series& y, std::int64_t b) {
     dstd::String ka;
     dstd::String kb;
-    const bool ha = key_of(ka, x, a);
-    const bool hb = key_of(kb, y, b);
-    if (!ha || !hb) return ha == hb && x.is_null(a) == y.is_null(b);
-    return ka == kb;
+    const auto is_same = [&](bool ha, bool hb) {
+        return ha && hb ? ka == kb : ha == hb && x.is_null(a) == y.is_null(b);
+    };
+    // Text is read in any layout, other values only in a FLAT column.
+    const auto is_text = [](const dataframe::Series& s) {
+        const dataframe::TypeId type = s.type();
+        return type == dataframe::TypeId::String ||
+               type == dataframe::TypeId::LargeString;
+    };
+    const bool is_x_text = is_text(x);
+    const bool is_y_text = is_text(y);
+    const auto is_flat = [](const dataframe::Series& s) {
+        return s.encoding() == dataframe::Encoding::Flat;
+    };
+    // The key of one number is so short that a text holds it with no block.
+    if (!is_x_text && !is_y_text && is_flat(x) && is_flat(y))
+        return is_same(append_cell_key(ka, x, a), append_cell_key(kb, y, b));
+    if (is_x_text && is_y_text && !x.is_json() && !y.is_json() &&
+        !x.is_null(a) && !y.is_null(b))
+        return x.string_at(a) == y.string_at(b);
+    const auto key_of = [&](dstd::String& out, const dataframe::Series& s,
+                            std::int64_t r) -> dstd::Result<bool> {
+        if (is_flat(s) || is_text(s)) return try_append_cell_key(out, s, r);
+        const std::int64_t row[] = {r};
+        DFTRACER_UTILS_TRY(const dataframe::Series one,
+                           try_take_flat(*s.handle(), row));
+        return try_append_cell_key(out, one, 0);
+    };
+    DFTRACER_UTILS_TRY(const bool ha, key_of(ka, x, a));
+    DFTRACER_UTILS_TRY(const bool hb, key_of(kb, y, b));
+    return is_same(ha, hb);
 }
 
 namespace {
@@ -580,26 +673,50 @@ dstd::Result<dataframe::Series> range_column(
     const bool reals =
         t.range == duql::RangeRead::Mean ||
         (t.range == duql::RangeRead::Sum && !table.range->integral);
-    const auto rows = static_cast<std::size_t>(n);
-    dstd::Vector<std::uint8_t> bits((rows + 7) / 8, 0);
-    dstd::Vector<std::uint8_t> valid(bits.size(), 0);
-    dstd::Vector<std::int64_t> pick(picks ? rows : 0, -1);
-    dstd::Vector<std::int64_t> ints(!in && !picks && !reals ? rows : 0, 0);
-    dstd::Vector<double> doubles(reals ? rows : 0, 0);
+    MarkedBits bits;
+    RowVector pick;
+    MarkedColumn<std::int64_t> ints;
+    MarkedColumn<double> doubles;
+    if (in) {
+        DFTRACER_UTILS_TRY(bits, MarkedBits::try_make(n));
+    } else if (picks) {
+        DFTRACER_UTILS_TRY_VOID(
+            pick.try_assign(static_cast<std::size_t>(n), -1));
+    } else if (reals) {
+        DFTRACER_UTILS_TRY(doubles, MarkedColumn<double>::try_make(n, 0));
+    } else {
+        DFTRACER_UTILS_TRY(ints, MarkedColumn<std::int64_t>::try_make(n, 0));
+    }
     dstd::String key;
-    dstd::Deque<dstd::String> owned;
+    dstd::String texts[2];
+    const auto bound_of =
+        [&](const dataframe::Series& s, std::int64_t r,
+            dstd::String& text) -> dstd::Result<MaybeOrdered> {
+        return ordered_of(
+            s, r, [&](dstd::StringView v) -> dstd::Result<dstd::StringView> {
+                DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(text, v.size()));
+                text.assign(v);
+                return dstd::StringView(text);
+            });
+    };
     for (std::int64_t r = 0; r < n; ++r) {
-        const auto i = static_cast<std::size_t>(r);
         key.clear();
-        owned.clear();
         std::size_t known = 0;
-        while (known < keyed && append_cell_key(key, *keys[known], r)) ++known;
+        for (; known < keyed; ++known) {
+            DFTRACER_UTILS_TRY(const bool has_key,
+                               try_append_cell_key(key, *keys[known], r));
+            if (!has_key) break;
+        }
         if (in && known < subject) continue;
-        dstd::Optional<duql::Ordered> low;
-        dstd::Optional<duql::Ordered> high;
+        MaybeOrdered low;
+        MaybeOrdered high;
         std::size_t b = keyed;
-        if (t.low) low = ordered_of(*keys[b++], r, owned);
-        if (t.high) high = ordered_of(*keys[b], r, owned);
+        if (t.low) {
+            DFTRACER_UTILS_TRY(low, bound_of(*keys[b++], r, texts[0]));
+        }
+        if (t.high) {
+            DFTRACER_UTILS_TRY(high, bound_of(*keys[b], r, texts[1]));
+        }
         duql::RangeAnswer a;
         if (known == keyed) {
             a = duql::range_answer(t, table, key, low, high);
@@ -608,32 +725,39 @@ dstd::Result<dataframe::Series> range_column(
                    t.range == duql::RangeRead::CountIf) {
             a.number = duql::Number{std::int64_t{0}};
         }
-        const auto bit = static_cast<std::uint8_t>(1u << (r & 7));
-        if (in) {
-            if ((a.rows > 0) != t.negated) bits[i >> 3] |= bit;
-            valid[i >> 3] |= bit;
-        } else if (picks) {
-            pick[i] = a.row;
-        } else if (a.number) {
-            if (reals)
-                doubles[i] = std::get<double>(*a.number);
-            else
-                ints[i] = std::get<std::int64_t>(*a.number);
-            valid[i >> 3] |= bit;
-        }
+        if (in)
+            bits.set(r, (a.rows > 0) != t.negated);
+        else if (picks)
+            pick[static_cast<std::size_t>(r)] = a.row;
+        else if (a.number && reals)
+            doubles.set(r, std::get<double>(*a.number));
+        else if (a.number)
+            ints.set(r, std::get<std::int64_t>(*a.number));
     }
     if (const auto failure = t.slot->failure.get()) return raise(*failure);
-    if (in)
-        return dataframe::Series::flat(dataframe::TypeId::Bool, bits.data(), n,
-                                       valid.data());
+    if (in) return bits.finish();
     if (picks) {
-        if (!table.value)
-            return dataframe::Series::nulls(dataframe::TypeId::Bool, n);
-        return table.frame->columns[*table.value].take(pick);
+        if (!table.value) return try_nulls(dataframe::TypeId::Bool, n);
+        return try_take(*table.frame->columns[*table.value].handle(), pick);
     }
-    if (reals)
-        return dataframe::Series::flat_f64(doubles.data(), n, valid.data());
-    return dataframe::Series::flat_i64(ints.data(), n, valid.data());
+    return reals ? std::move(doubles).finish(dataframe::TypeId::Float64)
+                 : std::move(ints).finish(dataframe::TypeId::Int64);
+}
+
+// The Bool column of an `in`: whether `is_hit(row)` is not `negated`, null for
+// a row with no value in one of the first `subject` columns of `keys`.
+template <class IsHit>
+dstd::Result<dataframe::Series> hits_column(
+    dstd::Span<const dataframe::Series* const> keys, std::size_t subject,
+    std::int64_t n, bool negated, IsHit&& is_hit) {
+    DFTRACER_UTILS_TRY(MarkedBits out, MarkedBits::try_make(n));
+    dstd::String key;
+    for (std::int64_t r = 0; r < n; ++r) {
+        DFTRACER_UTILS_TRY(const bool has_key,
+                           set_row_key(key, keys.first(subject), r));
+        if (has_key) out.set(r, is_hit(r) != negated);
+    }
+    return out.finish();
 }
 
 }  // namespace
@@ -650,74 +774,47 @@ dstd::Result<dataframe::Series> lookup_column(
     const dataframe::DataFrame& f = *table->frame;
     if (t.kind == duql::LookupKind::Scalar) {
         if (f.num_rows() == 0 || f.columns.empty())
-            return dataframe::Series::nulls(dataframe::TypeId::Bool, n);
-        return f.columns[0].take(
-            dstd::Vector<std::int64_t>(static_cast<std::size_t>(n), 0));
+            return try_nulls(dataframe::TypeId::Bool, n);
+        RowVector first;
+        DFTRACER_UTILS_TRY_VOID(
+            first.try_assign(static_cast<std::size_t>(n), 0));
+        return try_take(*f.columns[0].handle(), first);
     }
-    const Matches m = match(*table, keys, n);
-    if (t.kind == duql::LookupKind::In) {
-        dstd::Vector<std::uint8_t> out((static_cast<std::size_t>(n) + 7) / 8,
-                                       0);
-        dstd::Vector<std::uint8_t> valid(out.size(), 0);
-        const std::size_t subject = t.keys.size() - t.correlated;
-        dstd::String scratch;
-        for (std::int64_t r = 0; r < n; ++r) {
-            const auto i = static_cast<std::size_t>(r);
-            bool known = true;
-            for (std::size_t k = 0; k < subject && known; ++k) {
-                scratch.clear();
-                known = append_cell_key(scratch, *keys[k], r);
-            }
-            if (!known) continue;
-            const bool hit = m.offsets[i + 1] > m.offsets[i];
-            const auto b = static_cast<std::uint8_t>(1u << (r & 7));
-            if (hit != t.negated) out[i >> 3] |= b;
-            valid[i >> 3] |= b;
-        }
-        return dataframe::Series::flat(dataframe::TypeId::Bool, out.data(), n,
-                                       valid.data());
-    }
-    if (!table->value)
-        return dataframe::Series::nulls(dataframe::TypeId::Bool, n);
+    DFTRACER_UTILS_TRY(const Matches m, match(*table, keys, n));
+    if (t.kind == duql::LookupKind::In)
+        return hits_column(keys, t.keys.size() - t.correlated, n, t.negated,
+                           [&](std::int64_t r) {
+                               const auto i = static_cast<std::size_t>(r);
+                               return m.offsets[i + 1] > m.offsets[i];
+                           });
+    if (!table->value) return try_nulls(dataframe::TypeId::Bool, n);
     const dataframe::Series& value = f.columns[*table->value];
-    dstd::Vector<std::int64_t> pick(static_cast<std::size_t>(n), -1);
+    RowVector pick;
+    DFTRACER_UTILS_TRY_VOID(pick.try_assign(static_cast<std::size_t>(n), -1));
     for (std::int64_t r = 0; r < n; ++r) {
         const auto i = static_cast<std::size_t>(r);
         const std::int64_t lo = m.offsets[i];
         const std::int64_t hi = m.offsets[i + 1];
         if (lo == hi) continue;
         const std::int64_t first = m.rows[static_cast<std::size_t>(lo)];
-        for (std::int64_t h = lo + 1; h < hi; ++h)
-            if (!same_cell(value, first, value,
-                           m.rows[static_cast<std::size_t>(h)]))
+        for (std::int64_t h = lo + 1; h < hi; ++h) {
+            DFTRACER_UTILS_TRY(const bool is_same,
+                               same_cell(value, first, value,
+                                         m.rows[static_cast<std::size_t>(h)]));
+            if (!is_same)
                 return raise(
                     duql::conflict_error(*table, t.column, row_key(keys, r)));
+        }
         pick[i] = first;
     }
-    return value.take(pick);
+    return try_take(*value.handle(), pick);
 }
 
-dataframe::Series in_column(dstd::Span<const dataframe::Series* const> keys,
-                            std::size_t subject,
-                            const dataframe::Series& matched, bool negated) {
-    const std::int64_t n = matched.length();
-    dstd::Vector<std::uint8_t> out((static_cast<std::size_t>(n) + 7) / 8, 0);
-    dstd::Vector<std::uint8_t> valid(out.size(), 0);
-    dstd::String scratch;
-    for (std::int64_t r = 0; r < n; ++r) {
-        bool known = true;
-        for (std::size_t k = 0; k < subject && known; ++k) {
-            scratch.clear();
-            known = append_cell_key(scratch, *keys[k], r);
-        }
-        if (!known) continue;
-        const auto i = static_cast<std::size_t>(r);
-        const auto b = static_cast<std::uint8_t>(1u << (r & 7));
-        if (matched.is_null(r) == negated) out[i >> 3] |= b;
-        valid[i >> 3] |= b;
-    }
-    return dataframe::Series::flat(dataframe::TypeId::Bool, out.data(), n,
-                                   valid.data());
+dstd::Result<dataframe::Series> in_column(
+    dstd::Span<const dataframe::Series* const> keys, std::size_t subject,
+    const dataframe::Series& matched, bool negated) {
+    return hits_column(keys, subject, matched.length(), negated,
+                       [&](std::int64_t r) { return !matched.is_null(r); });
 }
 
 dstd::Result<dataframe::Series> scalar_column(
@@ -742,7 +839,8 @@ dstd::Result<dataframe::Series> scalar_column(
         if (!merged) return merged.error();
         values = std::move(*merged);
     }
-    dstd::Vector<std::int64_t> pick(static_cast<std::size_t>(n), none);
+    RowVector pick;
+    DFTRACER_UTILS_TRY_VOID(pick.try_assign(static_cast<std::size_t>(n), none));
     for (std::int64_t r = 0; r < n; ++r) {
         const std::int64_t rows = nest.is_null(r) ? 0 : off[r + 1] - off[r];
         if (rows > 1)
@@ -751,7 +849,7 @@ dstd::Result<dataframe::Series> scalar_column(
         if (rows == 1) pick[static_cast<std::size_t>(r)] = off[r];
     }
     const auto v = column_of(values, duql::CORRELATED_VALUE);
-    return values.columns[*v].take(pick);
+    return try_take(*values.columns[*v].handle(), pick);
 }
 
 }  // namespace dftracer::utils::dataframe::query

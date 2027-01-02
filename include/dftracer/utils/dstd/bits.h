@@ -33,6 +33,12 @@ inline int popcount_u64(std::uint64_t x) {
 #endif
 }
 
+/// Sets the bits `bits` of a byte whose other bits other threads can set at the
+/// same time. Apple's libc++ of the wheel toolchain has no std::atomic_ref.
+inline void set_shared_bits(std::uint8_t& byte, std::uint8_t bits) {
+    __atomic_fetch_or(&byte, bits, __ATOMIC_RELAXED);
+}
+
 /// Number of set bits in the `n` bytes at `data`.
 std::size_t popcount_bytes(const std::uint8_t* data, std::size_t n);
 

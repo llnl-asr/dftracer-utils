@@ -50,7 +50,7 @@ Cells cells_of(const Strings& rows) {
 Series view_of(const Strings& rows) {
     Series flat = make_string(cells_of(rows));
     ViewBuilder builder;
-    builder.append_column(*flat.handle());
+    dftu_utils_test::ok(builder.try_append_column(*flat.handle()));
     return builder.finish(TypeId::String, false);
 }
 

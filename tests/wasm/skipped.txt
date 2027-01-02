@@ -53,6 +53,7 @@ memory/test_cap_charge: a charge for a cached run that another took is given bac
 memory/test_cap_charge: a cold thread at a full cap waits for bytes on their way out
 memory/test_cap_charge: a cold thread takes the free heap that a trim held
 memory/test_cap_charge: a fallible request never waits for bytes on their way out
+memory/test_cap_charge: a fallible request takes the idle pages of its own thread
 memory/test_cap_charge: a fork at the first use leaves the child free to reserve
 memory/test_cap_charge: a fork during a pool update leaves the child free to reserve
 memory/test_cap_charge: a fork during a purge leaves a promise nothing to wait for

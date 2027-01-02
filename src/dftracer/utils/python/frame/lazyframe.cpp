@@ -255,11 +255,13 @@ PyObject* LazyFrame_slice(PyObject* self, PyObject* args) {
 PyObject* LazyFrame_take(PyObject* self, PyObject* seq) {
     LazyFrameObject* b = as_native<LazyFrameObject>(self);
     if (!b) return nullptr;
-    dftracer::utils::dstd::Vector<std::int64_t> idx;
-    if (!dftracer::utils::python::core::parse_int_seq(
-            seq, "take() expects a sequence of ints", idx))
+    dataframe::Series column;
+    dstd::RawBuffer<std::int64_t> parsed;
+    dstd::Span<const std::int64_t> idx;
+    if (!dftracer::utils::python::frame::row_indices_from_py(
+            seq, "take() expects a sequence of ints", column, parsed, idx))
         return nullptr;
-    return run_lazy_op([&] { return b->lf.take(std::move(idx)); });
+    return run_lazy_op([&] { return b->lf.take(idx); });
 }
 
 PyObject* LazyFrame_filter_mask(PyObject* self, PyObject* mask) {

@@ -54,11 +54,7 @@ def positions(n: int, start: int = 0) -> Series:
 
     if n <= _WINDOW:
         return Series.from_list(list(range(start, start + n)), DType.INT64)
-    from ._dataframe import DataFrame
-
-    nulls = _ext._series_nulls(int(DType.INT64), n)
-    column = DataFrame({"v": nulls}).with_row_index("i")["i"]
-    return (column + start if start else column).rename(None)
+    return _ext._series_positions(n, start)
 
 
 def names_of(s: Series) -> list[str]:

@@ -6,8 +6,12 @@
 
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/float16.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/scalar.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/kernels/nan_rows.h>
+#include <dftracer/utils/dataframe/kernels/rows.h>
 #include <dftracer/utils/dataframe/scalar.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/bits.h>
@@ -53,6 +57,30 @@ void pred_bits(const T* p, std::int64_t n, std::int32_t mode,
     }
 }
 
+// The class of a half is in its bits past the sign: an exponent of all ones is
+// infinite with no fraction and NaN with one.
+void PredF16(const void* p, std::int64_t n, std::int32_t mode,
+             std::uint8_t* out) {
+    const auto* cells = static_cast<const std::uint16_t*>(p);
+    const hwy::HWY_NAMESPACE::ScalableTag<std::uint16_t> d;
+    const auto magnitude = hwy::HWY_NAMESPACE::Set(d, HALF_MAGNITUDE);
+    const auto infinity = hwy::HWY_NAMESPACE::Set(d, HALF_INFINITY);
+    std::int64_t i =
+        pack_mask_blocks(d, n, out, [&](std::int64_t row) HWY_ATTR {
+            const auto v = hwy::HWY_NAMESPACE::And(
+                hwy::HWY_NAMESPACE::LoadU(d, cells + row), magnitude);
+            return mode == 0   ? hwy::HWY_NAMESPACE::Gt(v, infinity)
+                   : mode == 1 ? hwy::HWY_NAMESPACE::Lt(v, infinity)
+                               : hwy::HWY_NAMESPACE::Eq(v, infinity);
+        });
+    for (; i < n; ++i) {
+        const unsigned v = cells[i] & HALF_MAGNITUDE;
+        const bool r = mode == 0   ? v > HALF_INFINITY
+                       : mode == 1 ? v < HALF_INFINITY
+                                   : v == HALF_INFINITY;
+        if (r) out[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
+    }
+}
 void PredF32(const void* p, std::int64_t n, std::int32_t mode,
              std::uint8_t* out) {
     pred_bits<float>(static_cast<const float*>(p), n, mode, out);
@@ -69,6 +97,7 @@ HWY_AFTER_NAMESPACE();
 #if HWY_ONCE
 namespace dftracer::utils::dataframe {
 
+HWY_EXPORT(PredF16);
 HWY_EXPORT(PredF32);
 HWY_EXPORT(PredF64);
 
@@ -82,15 +111,21 @@ bool is_numeric(TypeId t) {
 }
 
 // mode: 0 = is_nan, 1 = is_finite, 2 = is_infinite.
-dftu_series* predicate_mask(const dftu_series* v, std::int32_t mode) {
-    if (v->encoding != Encoding::Flat || !is_numeric(v->type)) return nullptr;
-    dftu_series* out = new_bool_series(v->length);
-    if (v->type == TypeId::Float32) {
-        HWY_DYNAMIC_DISPATCH(PredF32)
-        (v->data.data(), v->length, mode, writable(out->data));
+dstd::Result<Series> try_predicate_mask(const dftu_series* v,
+                                        std::int32_t mode) {
+    if (v->encoding != Encoding::Flat || !is_numeric(v->type)) return Series{};
+    DFTRACER_UTILS_TRY(BufferView bits, try_make_bitmap(v->length));
+    Series made = flat_over(TypeId::Bool, std::move(bits), v->length);
+    dftu_series* const out = made.handle();
+    const auto run = [&](auto kernel) {
+        kernel(v->data.data(), v->length, mode, writable(out->data));
+    };
+    if (v->type == TypeId::Float16) {
+        run(HWY_DYNAMIC_DISPATCH(PredF16));
+    } else if (v->type == TypeId::Float32) {
+        run(HWY_DYNAMIC_DISPATCH(PredF32));
     } else if (v->type == TypeId::Float64) {
-        HWY_DYNAMIC_DISPATCH(PredF64)
-        (v->data.data(), v->length, mode, writable(out->data));
+        run(HWY_DYNAMIC_DISPATCH(PredF64));
     } else if (mode == 1) {
         // Integer/Bool columns are all-finite (never NaN/Inf); trailing bits of
         // the last byte are ignored by the length.
@@ -100,14 +135,40 @@ dftu_series* predicate_mask(const dftu_series* v, std::int32_t mode) {
     // A null value has a null answer, as every elementwise op.
     out->validity = v->validity;
     out->null_count = v->null_count;
-    return out;
+    return made;
 }
 
-bool is_float(TypeId t) { return t == TypeId::Float32 || t == TypeId::Float64; }
+dftu_series* predicate_mask(const dftu_series* v, std::int32_t mode) {
+    return or_null(try_predicate_mask(v, mode));
+}
 
-// A Bool column of the rows that are present and NaN, for a FLAT float column.
+bool is_float(TypeId t) {
+    return t == TypeId::Float16 || t == TypeId::Float32 || t == TypeId::Float64;
+}
+
+bool is_nan_cell(float x) { return x != x; }
+bool is_nan_cell(double x) { return x != x; }
+bool is_nan_cell(std::uint16_t half) {
+    return (half & HALF_MAGNITUDE) > HALF_INFINITY;
+}
+
+// `fn(cells)` with the cells of the FLAT float column `v`; those of a Float16
+// column are its half bits.
+template <class Fn>
+auto with_float_cells(const dftu_series& v, Fn&& fn) {
+    const std::uint8_t* const cells = v.data.data();
+    if (v.type == TypeId::Float16)
+        return fn(reinterpret_cast<const std::uint16_t*>(cells));
+    if (v.type == TypeId::Float32)
+        return fn(reinterpret_cast<const float*>(cells));
+    return fn(reinterpret_cast<const double*>(cells));
+}
+
+// A Bool column of the rows that are present and NaN, for a FLAT float column,
+// or null for a refusal.
 dftu_series* nan_rows(const dftu_series* v) {
     dftu_series* out = predicate_mask(v, 0);
+    if (!out) return nullptr;
     out->validity = BufferView{};
     out->null_count = 0;
     if (v->validity.block()) {
@@ -122,8 +183,10 @@ dftu_series* nan_rows(const dftu_series* v) {
 
 // The Bool mask of the rows that are not a present NaN of a FLAT float column,
 // in one pass over the packed bits; `*nan_count` counts the rows that are.
-dftu_series* keep_non_nan_flat(const dftu_series* v, std::int64_t* nan_count) {
-    dftu_series* out = predicate_mask(v, 0);
+dstd::Result<Series> keep_non_nan_flat(const dftu_series* v,
+                                       std::int64_t* nan_count) {
+    DFTRACER_UTILS_TRY(Series made, try_predicate_mask(v, 0));
+    dftu_series* const out = made.handle();
     out->validity = BufferView{};
     out->null_count = 0;
     std::uint8_t* bits = writable(out->data);
@@ -141,20 +204,21 @@ dftu_series* keep_non_nan_flat(const dftu_series* v, std::int64_t* nan_count) {
         bits[i] = static_cast<std::uint8_t>(~m);
     }
     *nan_count = nans;
-    return out;
+    return made;
 }
 
 // Whether a FLAT float column has a NaN in a row that is not null.
-template <class T>
 bool any_present_nan_flat(const dftu_series* v) {
-    const T* in = reinterpret_cast<const T*>(v->data.data());
     const auto n = static_cast<std::size_t>(v->length);
     const std::uint8_t* valid =
         v->validity.block() ? v->validity.data() : nullptr;
-    for (std::size_t i = 0; i < n; ++i)
-        if (in[i] != in[i] && (!valid || ((valid[i >> 3] >> (i & 7)) & 1)))
-            return true;
-    return false;
+    return with_float_cells(*v, [&](const auto* in) {
+        for (std::size_t i = 0; i < n; ++i)
+            if (is_nan_cell(in[i]) &&
+                (!valid || ((valid[i >> 3] >> (i & 7)) & 1)))
+                return true;
+        return false;
+    });
 }
 
 }  // namespace
@@ -163,9 +227,7 @@ bool any_present_nan_flat(const dftu_series* v) {
 // place. A layout other than FLAT, CHUNKED or a SELECTION over a FLAT base
 // answers yes without looking.
 bool may_have_present_nan(const dftu_series* v) {
-    if (v->encoding == Encoding::Flat)
-        return v->type == TypeId::Float32 ? any_present_nan_flat<float>(v)
-                                          : any_present_nan_flat<double>(v);
+    if (v->encoding == Encoding::Flat) return any_present_nan_flat(v);
     if (v->is_chunked()) {
         for (const auto& c : v->nested)
             if (may_have_present_nan(c.series.get())) return true;
@@ -176,18 +238,13 @@ bool may_have_present_nan(const dftu_series* v) {
         base->encoding != Encoding::Flat)
         return true;
     const auto* idx = reinterpret_cast<const std::int64_t*>(v->data.data());
-    for (std::int64_t i = 0; i < v->length; ++i) {
-        if (idx[i] < 0 || dftu_series_is_null(v, i)) continue;
-        const auto k = static_cast<std::size_t>(idx[i]);
-        const bool nan =
-            base->type == TypeId::Float32
-                ? reinterpret_cast<const float*>(base->data.data())[k] !=
-                      reinterpret_cast<const float*>(base->data.data())[k]
-                : reinterpret_cast<const double*>(base->data.data())[k] !=
-                      reinterpret_cast<const double*>(base->data.data())[k];
-        if (nan) return true;
-    }
-    return false;
+    return with_float_cells(*base, [&](const auto* cells) {
+        for (std::int64_t i = 0; i < v->length; ++i)
+            if (idx[i] >= 0 && is_nan_cell(cells[idx[i]]) &&
+                !dftu_series_is_null(v, i))
+                return true;
+        return false;
+    });
 }
 
 namespace {
@@ -198,36 +255,32 @@ template <class T>
 dftu_series* fill_nan_flat(const dftu_series* v, T fv, bool to_null) {
     const T* in = reinterpret_cast<const T*>(v->data.data());
     const auto n = static_cast<std::size_t>(v->length);
-    if (!any_present_nan_flat<T>(v)) return dftu_series_share(v);
-    auto* out = new dftu_series();
-    out->type = v->type;
-    out->encoding = Encoding::Flat;
-    out->length = v->length;
-    out->data = new_buffer(buffer_bytes(v->type, v->length));
+    if (!any_present_nan_flat(v)) return dftu_series_share(v);
+    Series made{new_flat_like(*v, v->type, buffer_bytes(v->type, v->length))};
+    if (!made.valid()) return nullptr;
+    dftu_series* const out = made.handle();
     T* dst = reinterpret_cast<T*>(writable(out->data));
     if (!to_null) {
         for (std::size_t i = 0; i < n; ++i)
-            dst[i] = in[i] == in[i] ? in[i] : fv;
-        out->validity = v->validity;
-        out->null_count = v->null_count;
-        return out;
+            dst[i] = is_nan_cell(in[i]) ? fv : in[i];
+        return made.release();
     }
     if (n) std::memcpy(dst, in, n * sizeof(T));
-    const std::size_t bytes = (n + 7) / 8;
-    BufferView bitmap = new_buffer(bytes == 0 ? 1 : bytes);
+    BufferView bitmap = or_empty(try_make_bitmap(v->length));
+    if (!bitmap.block()) return nullptr;
     std::uint8_t* bits = writable(bitmap);
-    std::memset(bits, 0, bitmap.size());
     const std::uint8_t* valid =
         v->validity.block() ? v->validity.data() : nullptr;
     for (std::size_t i = 0; i < n; ++i) {
         const bool present = !valid || ((valid[i >> 3] >> (i & 7)) & 1);
-        if (present && in[i] == in[i])
+        if (present && !is_nan_cell(in[i]))
             bits[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
     }
-    out->null_count = v->length - static_cast<std::int64_t>(
-                                      dstd::bits::popcount_bytes(bits, bytes));
+    out->null_count =
+        v->length - static_cast<std::int64_t>(
+                        dstd::bits::popcount_bytes(bits, bitmap.size()));
     out->validity = std::move(bitmap);
-    return out;
+    return made.release();
 }
 
 }  // namespace
@@ -242,7 +295,6 @@ dftu_series* float_class_mask(const dftu_series* v,
                               dftu_series* (*self)(const dftu_series*),
                               std::int32_t mode) {
     if (!v) return nullptr;
-    DFTU_HALF_OPERAND(v, wide, self(wide));
     DFTU_DICTIONARY_ELEMENTWISE(v, self);
     DFTU_FLAT_OPERAND(v, flat_v, self(flat_v));
     return predicate_mask(v, mode);
@@ -251,12 +303,15 @@ dftu_series* float_class_mask(const dftu_series* v,
 }  // namespace
 
 dftu_series* dftu_series_is_nan(const dftu_series* v) {
+    const dftracer::utils::dataframe::EntryName entry_name("is_nan");
     return float_class_mask(v, dftu_series_is_nan, 0);
 }
 dftu_series* dftu_series_is_finite(const dftu_series* v) {
+    const dftracer::utils::dataframe::EntryName entry_name("is_finite");
     return float_class_mask(v, dftu_series_is_finite, 1);
 }
 dftu_series* dftu_series_is_infinite(const dftu_series* v) {
+    const dftracer::utils::dataframe::EntryName entry_name("is_infinite");
     return float_class_mask(v, dftu_series_is_infinite, 2);
 }
 
@@ -272,6 +327,7 @@ dftu_series* validity_mask(const dftu_series* v,
     if (!v) return nullptr;
     DFTU_PER_CHUNK(v, self);
     dftu_series* out = new_bool_series(v->length);
+    if (!out) return nullptr;
     if (v->rowwise_nulls()) {
         std::uint8_t* dst = writable(out->data);
         for (std::int64_t i = 0; i < v->length; ++i)
@@ -299,10 +355,12 @@ dftu_series* validity_mask(const dftu_series* v,
 }  // namespace
 
 dftu_series* dftu_series_valid_mask(const dftu_series* v) {
+    const dftracer::utils::dataframe::EntryName entry_name("valid_mask");
     return validity_mask(v, dftu_series_valid_mask, true);
 }
 
 dftu_series* dftu_series_null_mask(const dftu_series* v) {
+    const dftracer::utils::dataframe::EntryName entry_name("null_mask");
     return validity_mask(v, dftu_series_null_mask, false);
 }
 
@@ -315,14 +373,15 @@ dftu_series* nan_aware_mask(const dftu_series* v,
                             dftu_series* (*self)(const dftu_series*),
                             dftu_series* (*mask)(const dftu_series*), bool na) {
     if (!v) return nullptr;
-    DFTU_HALF_OPERAND(v, wide, self(wide));
     if (!is_float(v->type)) return mask(v);
     DFTU_FLAT_OPERAND(v, flat_v, self(flat_v));
-    dftu_series* out = mask(v);
-    dftu_series* nan = nan_rows(v);
-    std::uint8_t* dst = writable(out->data);
-    const std::uint8_t* src = nan->data.data();
-    const std::size_t bytes = out->data.size();
+    Series out{mask(v)};
+    if (!out.valid()) return nullptr;
+    const Series nan{nan_rows(v)};
+    if (!nan.valid()) return nullptr;
+    std::uint8_t* dst = writable(out.handle()->data);
+    const std::uint8_t* src = nan.handle()->data.data();
+    const std::size_t bytes = out.handle()->data.size();
     if (na) {
         for (std::size_t i = 0; i < bytes; ++i)
             dst[i] = static_cast<std::uint8_t>(dst[i] | src[i]);
@@ -330,26 +389,25 @@ dftu_series* nan_aware_mask(const dftu_series* v,
         for (std::size_t i = 0; i < bytes; ++i)
             dst[i] = static_cast<std::uint8_t>(dst[i] & ~src[i]);
     }
-    dftu_series_free(nan);
-    return out;
+    return out.release();
 }
 
 }  // namespace
 
 dftu_series* dftu_series_na_mask(const dftu_series* v) {
+    const dftracer::utils::dataframe::EntryName entry_name("na_mask");
     return nan_aware_mask(v, dftu_series_na_mask, dftu_series_null_mask, true);
 }
 
 dftu_series* dftu_series_notna_mask(const dftu_series* v) {
+    const dftracer::utils::dataframe::EntryName entry_name("notna_mask");
     return nan_aware_mask(v, dftu_series_notna_mask, dftu_series_valid_mask,
                           false);
 }
 
 dftu_series* dftu_series_fill_nan(const dftu_series* v, dftu_scalar fill) {
+    const dftracer::utils::dataframe::EntryName entry_name("fill_nan");
     if (!v) return nullptr;
-    // The fill rounds to half once, not through Float32 first.
-    DFTU_HALF_OPERAND(
-        v, wide, as_half(dftu_series_fill_nan(wide, scalar_as_half(fill))));
     if (!is_float(v->type)) return dftu_series_share(v);
     if (fill.kind == DFTU_SCALAR_TAG_STR || fill.kind == DFTU_SCALAR_TAG_ERR)
         return nullptr;
@@ -357,46 +415,52 @@ dftu_series* dftu_series_fill_nan(const dftu_series* v, dftu_scalar fill) {
         return dftu_series_share(v);
     DFTU_FLAT_OPERAND(v, flat_v, dftu_series_fill_nan(flat_v, fill));
     const bool to_null = fill.kind == DFTU_SCALAR_TAG_NULL;
+    // The fill rounds to half once, not through Float32 first.
+    if (v->type == TypeId::Float16)
+        return fill_nan_flat<std::uint16_t>(
+            v, float_to_half(scalar_value<float>(scalar_as_half(fill))),
+            to_null);
     if (v->type == TypeId::Float32)
         return fill_nan_flat<float>(v, scalar_value<float>(fill), to_null);
     return fill_nan_flat<double>(v, scalar_value<double>(fill), to_null);
 }
 
-// A null is not a NaN, so the null rows stay.
 dftu_series* dftu_series_drop_nans(const dftu_series* v) {
+    const dftracer::utils::dataframe::EntryName entry_name("drop_nans");
     if (!v) return nullptr;
-    DFTU_HALF_OPERAND(v, wide, as_half(dftu_series_drop_nans(wide)));
-    if (!is_float(v->type)) return dftu_series_share(v);
-    if (v->encoding != Encoding::Flat && !may_have_present_nan(v))
-        return dftu_series_share(v);
-    DFTU_FLAT_OPERAND(v, flat_v, dftu_series_drop_nans(flat_v));
-    std::int64_t nans = 0;
-    dftu_series* keep = keep_non_nan_flat(v, &nans);
-    dftu_series* out =
-        nans == 0 ? dftu_series_share(v) : dftu_series_filter(v, keep);
-    dftu_series_free(keep);
-    return out;
+    return or_null(try_drop_nans(*v));
 }
 
 namespace dftracer::utils::dataframe {
 
-Series keep_non_nan(const Series& c, std::int64_t* nan_count) {
+// A null is not a NaN, so the null rows stay.
+dstd::Result<Series> try_drop_nans(const dftu_series& v) {
+    if (!is_float(v.type) ||
+        (v.encoding != Encoding::Flat && !may_have_present_nan(&v)))
+        return Series{dftu_series_share(&v)};
+    if (v.encoding != Encoding::Flat) {
+        DFTRACER_UTILS_TRY(const Series flat, try_materialize(v));
+        if (!flat.valid()) return Series{};
+        return try_drop_nans(*flat.handle());
+    }
+    std::int64_t nans = 0;
+    DFTRACER_UTILS_TRY(const Series keep, keep_non_nan_flat(&v, &nans));
+    if (nans == 0) return Series{dftu_series_share(&v)};
+    return try_filter(v, *keep.handle());
+}
+
+dstd::Result<Series> try_keep_non_nan(const Series& c,
+                                      std::int64_t* nan_count) {
     *nan_count = 0;
-    if (c.valid() && c.type() == TypeId::Float16)
-        return keep_non_nan(c.cast(TypeId::Float32), nan_count);
     if (!c.valid() || !is_float(c.type())) return Series{};
-    const dftu_series* h = c.handle();
-    if (h->encoding == Encoding::Flat)
-        return Series{keep_non_nan_flat(h, nan_count)};
-    if (!may_have_present_nan(h)) return Series{};
-    dftu_series* flat = dftu_series_materialize(h);
-    if (!flat) {
+    if (c.is_flat()) return keep_non_nan_flat(c.handle(), nan_count);
+    if (!may_have_present_nan(c.handle())) return Series{};
+    DFTRACER_UTILS_TRY(const Series flat, try_materialize(*c.handle()));
+    if (!flat.valid()) {
         *nan_count = -1;
         return Series{};
     }
-    Series out{keep_non_nan_flat(flat, nan_count)};
-    dftu_series_free(flat);
-    return out;
+    return keep_non_nan_flat(flat.handle(), nan_count);
 }
 
 }  // namespace dftracer::utils::dataframe

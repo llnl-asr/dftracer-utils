@@ -29,6 +29,7 @@
 #include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/try_reserve.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/evaluator.h>
 #include <dftracer/utils/fileio/file_helpers.h>
@@ -1233,18 +1234,10 @@ coro::CoroTask<dstd::Result<BootstrapFile>> bootstrap_file(
     }
     out.unfit = unfit.unfit;
     if (run->keep_state) {
-        if (rule_agg) {
-            CoverageSet none;
-            auto finished = co_await rule_agg->finalize(none);
-            if (!finished.has_value()) {
-                DFTRACER_UTILS_LOG_ERROR("bootstrap rule finalize failed: {}",
-                                         finished.error().format());
-                co_return out;
-            }
-            out.state = rule_agg->take_state();
-        } else {
-            out.state = frame_agg->take_state();
-        }
+        const CoverageSet none;
+        auto finished = co_await agg->finalize(none);
+        if (!finished.has_value()) co_return finished.error();
+        out.state = rule_agg ? rule_agg->take_state() : frame_agg->take_state();
     }
     out.ok = true;
     co_return out;
@@ -1288,7 +1281,11 @@ coro::CoroTask<dstd::Result<bool>> bootstrap_worker(BootstrapRun* run) {
             } else {
                 // Each file numbers its rows from 0.
                 dataframe::agg_rows_after(*file.state, *merged);
-                dataframe::agg_merge(*merged, *file.state);
+                auto joined = dataframe::agg_merge(*merged, *file.state);
+                if (!joined) {
+                    error = joined.error();
+                    break;
+                }
             }
         }
         const bool published = co_await commit_bootstrap(group);
@@ -1418,7 +1415,8 @@ coro::CoroTask<dstd::Result<bool>> try_collect_bootstrap(
                 merged = std::move(run.states[b]);
             } else {
                 dataframe::agg_rows_after(*run.states[b], *merged);
-                dataframe::agg_merge(*merged, *run.states[b]);
+                auto joined = dataframe::agg_merge(*merged, *run.states[b]);
+                if (!joined) co_return joined.error();
             }
         }
     }
@@ -2249,9 +2247,12 @@ namespace {
 // on the tag instead of misreading the blob.
 enum class AggWireTag : std::uint8_t { AggState = 3 };
 
-dstd::String encode_agg_partial(const dataframe::AggState& st) {
-    dstd::String out(1, static_cast<char>(AggWireTag::AggState));
-    out += dataframe::agg_serialize(st);
+dstd::Result<dstd::String> encode_agg_partial(const dataframe::AggState& st) {
+    DFTRACER_UTILS_TRY(const dstd::String blob, dataframe::agg_serialize(st));
+    dstd::String out;
+    DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(out, blob.size() + 1));
+    out.push_back(static_cast<char>(AggWireTag::AggState));
+    out += blob;
     return out;
 }
 
@@ -2269,21 +2270,16 @@ dstd::Result<dataframe::AggStatePtr> decode_partials(
             static_cast<std::uint8_t>(AggWireTag::AggState))
             return common::make_error(common::ErrorCode::Aggregation,
                                       "aggregate partial: unknown wire tag");
-        auto decoded = dataframe::agg_deserialize(dstd::String(p.substr(1)));
+        auto decoded = dataframe::agg_deserialize(p.substr(1));
         if (!decoded) return decoded.error();
         dataframe::AggStatePtr st = std::move(*decoded);
         if (!state || dataframe::agg_group_count(*state) == 0) {
             state = std::move(st);
-        } else if (dataframe::agg_group_count(*st) == 0) {
-            if (auto checked = dataframe::agg_check(*st); !checked)
-                return checked.error();
-        } else {
+        } else if (dataframe::agg_group_count(*st) != 0) {
             // Partials come in shard order and number their rows from 0.
             dataframe::agg_rows_after(*st, *state);
-            dataframe::agg_merge(*state, *st);
+            DFTRACER_UTILS_TRY_VOID(dataframe::agg_merge(*state, *st));
         }
-        if (dstd::Result<void> checked = dataframe::agg_check(*state); !checked)
-            return checked.error();
     }
     return state;
 }
@@ -2764,7 +2760,9 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
                 auto st = co_await build_engine_agg_state(*full);
                 if (!st) co_return st.error();
                 if (br.agg->partial_out) {
-                    *br.agg->partial_out = encode_agg_partial(**st);
+                    auto partial = encode_agg_partial(**st);
+                    if (!partial) co_return partial.error();
+                    *br.agg->partial_out = std::move(*partial);
                 } else {
                     auto finalizing = finalize_scan_result(**st, *full);
                     auto finalized = co_await std::move(finalizing);
@@ -3003,7 +3001,9 @@ coro::CoroTask<dstd::Result<ExportStats>> run_session(
         // A partial serializes the mergeable AggState for a distributed merge;
         // a collect finalizes it (rank/resolver relabel) into the DataFrame.
         if (agg_b[i]->br->agg->partial_out) {
-            *agg_b[i]->br->agg->partial_out = encode_agg_partial(branch_state);
+            auto partial = encode_agg_partial(branch_state);
+            if (!partial) co_return partial.error();
+            *agg_b[i]->br->agg->partial_out = std::move(*partial);
             continue;
         }
         auto finalizing =

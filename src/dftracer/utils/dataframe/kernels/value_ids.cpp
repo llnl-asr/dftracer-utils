@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/export.h>
+#include <dftracer/utils/dataframe/distinct_sketch.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
+#include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/float_key.h>
+#include <dftracer/utils/dataframe/internal/key_table.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/radix_dedup.h>
 #include <dftracer/utils/dataframe/internal/string_reader.h>
 #include <dftracer/utils/dataframe/internal/value_ids.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/hash/splitmix64.h>
-#include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -37,81 +40,8 @@ FlatRows flat_rows(const dftu_series& h) {
 
 namespace {
 
-struct U64Hash {
-    std::size_t operator()(std::uint64_t k) const noexcept {
-        return static_cast<std::size_t>(dstd::hash::splitmix64(k));
-    }
-};
-
-// Open-addressing table from a key to its id; an empty slot has id -1.
-// Doubles at half full.
-template <class K, class H>
-struct KeyTable {
-    struct Slot {
-        K key;
-        std::int32_t id;
-    };
-    dstd::Vector<Slot> slots = dstd::Vector<Slot>(1024, Slot{K{}, -1});
-    std::size_t mask = 1023;
-    std::size_t used = 0;
-
-    void grow() { rehash(slots.size() * 2); }
-
-    /// Makes room for `distinct` values without another rehash.
-    void reserve(std::size_t distinct) {
-        std::size_t cap = slots.size();
-        while (cap < distinct * 2) cap <<= 1;
-        if (cap > slots.size()) rehash(cap);
-    }
-
-    void rehash(std::size_t cap) {
-        dstd::Vector<Slot> old = std::move(slots);
-        slots = dstd::Vector<Slot>(cap, Slot{K{}, -1});
-        mask = slots.size() - 1;
-        for (const Slot& o : old) {
-            if (o.id < 0) continue;
-            std::size_t h = H{}(o.key) & mask;
-            while (slots[h].id >= 0) h = (h + 1) & mask;
-            slots[h] = o;
-        }
-    }
-
-    /// The id of `key`, or -1 when it is not in the table.
-    std::int32_t find(const K& key) const {
-        std::size_t h = H{}(key)&mask;
-        for (;;) {
-            const Slot& s = slots[h];
-            if (s.id < 0) return -1;
-            if (s.key == key) return s.id;
-            h = (h + 1) & mask;
-        }
-    }
-
-    /// The id of `key`, or -1 with the slot taken by `fresh_id`.
-    std::int32_t find_or_add(const K& key, std::int32_t fresh_id) {
-        return find_or_add(key, fresh_id, H{}(key));
-    }
-
-    /// find_or_add with the key's hash already taken.
-    std::int32_t find_or_add(const K& key, std::int32_t fresh_id,
-                             std::size_t hash) {
-        std::size_t h = hash & mask;
-        for (;;) {
-            Slot& s = slots[h];
-            if (s.id < 0) {
-                s.key = key;
-                s.id = fresh_id;
-                if (++used * 2 > slots.size()) grow();
-                return -1;
-            }
-            if (s.key == key) return s.id;
-            h = (h + 1) & mask;
-        }
-    }
-};
-
 // A value of at most 8 bytes.
-using FixedTable = KeyTable<std::uint64_t, U64Hash>;
+using FixedTable = KeyTable<std::uint64_t>;
 
 // Dense ids of n keys in first-seen order, written to `ids`, and each id's
 // first row to `first`. The rows are split by hash into a fixed set of
@@ -121,13 +51,14 @@ using FixedTable = KeyTable<std::uint64_t, U64Hash>;
 // rank of its first row (`ordered`) or its part's first id plus its local
 // id. Either way `first` gets the first rows in row order. Each pass reads
 // a part's keys and ids as a stream. `key_of(i, k)` reads row i's key,
-// false for a row it cannot key (then nothing is written and this returns
+// false for a row it cannot key (then nothing is written and this gives
 // false). Every key is read before any id is written, so `ids` may be the
 // keys' storage.
-template <class Table, class KeyOf, class Hash>
-bool partitioned_ids(std::int64_t n, KeyOf key_of, Hash hash, std::int32_t* ids,
-                     dstd::Vector<std::int64_t>& first, bool ordered) {
-    using Key = decltype(Table{}.slots[0].key);
+template <class Key, class Hash = dstd::Hash<Key>, class KeyOf>
+dstd::Result<bool> partitioned_ids(std::int64_t n, KeyOf key_of,
+                                   std::int32_t* ids, RowVector& first,
+                                   bool ordered) {
+    const Hash hash;
     constexpr unsigned PART_BITS = 8;
     constexpr std::size_t PARTS = std::size_t{1} << PART_BITS;
     constexpr std::uint32_t NEW = std::uint32_t{1} << 31;
@@ -140,8 +71,11 @@ bool partitioned_ids(std::int64_t n, KeyOf key_of, Hash hash, std::int32_t* ids,
                 body(c, c * chunk_rows, std::min(n, (c + 1) * chunk_rows));
         });
     };
-    Scratch<std::uint8_t> part_of(static_cast<std::size_t>(n));
-    dstd::Vector<std::size_t> base(static_cast<std::size_t>(chunks) * PARTS, 0);
+    DFTRACER_UTILS_TRY(auto part_of, Scratch<std::uint8_t>::try_make(
+                                         static_cast<std::size_t>(n)));
+    DFTRACER_UTILS_TRY(auto base,
+                       Scratch<std::size_t>::try_make(
+                           static_cast<std::size_t>(chunks) * PARTS, 0));
     std::atomic<bool> unkeyed{false};
     for_each_chunk([&](std::int64_t c, std::int64_t lo, std::int64_t hi) {
         std::size_t* hist = base.data() + static_cast<std::size_t>(c) * PARTS;
@@ -158,8 +92,8 @@ bool partitioned_ids(std::int64_t n, KeyOf key_of, Hash hash, std::int32_t* ids,
         }
     });
     if (unkeyed.load()) return false;
-    const dstd::Vector<std::size_t> start =
-        bucket_starts(base, static_cast<std::size_t>(chunks), PARTS);
+    const dstd::Vector<std::size_t> start = bucket_starts(
+        {base.data(), base.size()}, static_cast<std::size_t>(chunks), PARTS);
     // A chunk's walk of its rows in order, with each row's place in its
     // part.
     const auto replay = [&](auto body) {
@@ -170,7 +104,8 @@ bool partitioned_ids(std::int64_t n, KeyOf key_of, Hash hash, std::int32_t* ids,
             body(c, lo, hi, at);
         });
     };
-    Scratch<Key> keys(static_cast<std::size_t>(n));
+    DFTRACER_UTILS_TRY(auto keys,
+                       Scratch<Key>::try_make(static_cast<std::size_t>(n)));
     replay(
         [&](std::int64_t, std::int64_t lo, std::int64_t hi, std::size_t* at) {
             for (std::int64_t i = lo; i < hi; ++i)
@@ -180,17 +115,22 @@ bool partitioned_ids(std::int64_t n, KeyOf key_of, Hash hash, std::int32_t* ids,
     // many ids each chunk's stretch of each part opened.
     // A part's table is sized for its rows; the parts' rows add up to n, so
     // the tables held at once never pass one table for every row.
-    Scratch<std::uint32_t> local(static_cast<std::size_t>(n));
+    DFTRACER_UTILS_TRY(auto local, Scratch<std::uint32_t>::try_make(
+                                       static_cast<std::size_t>(n)));
     dstd::Vector<std::size_t> part_groups(PARTS, 0);
-    dstd::Vector<std::size_t> opens(PARTS * static_cast<std::size_t>(chunks),
-                                    0);
+    DFTRACER_UTILS_TRY(auto opens,
+                       Scratch<std::size_t>::try_make(
+                           PARTS * static_cast<std::size_t>(chunks), 0));
+    TaskRefusals refused;
     parallel_for(
         static_cast<std::int64_t>(PARTS), 1,
         [&](std::int64_t p0, std::int64_t p1) {
             for (std::int64_t p = p0; p < p1; ++p) {
                 const auto pu = static_cast<std::size_t>(p);
-                Table table;
-                table.reserve(start[pu + 1] - start[pu]);
+                KeyTable<Key, Hash> table;
+                if (refused.is_set() || !refused.granted(table.try_reserve(
+                                            start[pu + 1] - start[pu])))
+                    return;
                 std::int32_t used = 0;
                 for (std::int64_t c = 0; c < chunks; ++c) {
                     const auto cu = static_cast<std::size_t>(c);
@@ -202,7 +142,7 @@ bool partitioned_ids(std::int64_t n, KeyOf key_of, Hash hash, std::int32_t* ids,
                     for (std::size_t j = b; j < e; ++j) {
                         const Key& k = keys[j];
                         const std::int32_t id =
-                            table.find_or_add(k, used, hash(k));
+                            table.try_find_or_add(k, used, hash(k));
                         if (id < 0)
                             local[j] = static_cast<std::uint32_t>(used++) | NEW;
                         else
@@ -214,6 +154,7 @@ bool partitioned_ids(std::int64_t n, KeyOf key_of, Hash hash, std::int32_t* ids,
                 part_groups[pu] = static_cast<std::size_t>(used);
             }
         });
+    DFTRACER_UTILS_TRY_VOID(refused.result());
     keys.reset();
     dstd::Vector<std::size_t> opened(static_cast<std::size_t>(chunks) + 1, 0);
     for (std::int64_t c = 0; c < chunks; ++c) {
@@ -224,14 +165,15 @@ bool partitioned_ids(std::int64_t n, KeyOf key_of, Hash hash, std::int32_t* ids,
         opened[static_cast<std::size_t>(c) + 1] =
             opened[static_cast<std::size_t>(c)] + count;
     }
-    first.resize(opened[static_cast<std::size_t>(chunks)]);
+    const std::size_t groups = opened[static_cast<std::size_t>(chunks)];
+    DFTRACER_UTILS_TRY_VOID(first.try_resize(groups));
+    dstd::Vector<std::int32_t> part_base(PARTS + 1, 0);
+    for (std::size_t p = 0; p < PARTS; ++p)
+        part_base[p + 1] =
+            part_base[p] + static_cast<std::int32_t>(part_groups[p]);
     if (!ordered) {
         // An id is its part's first id plus its local id; the first rows
         // come out in row order all the same.
-        dstd::Vector<std::int32_t> part_base(PARTS + 1, 0);
-        for (std::size_t p = 0; p < PARTS; ++p)
-            part_base[p + 1] =
-                part_base[p] + static_cast<std::int32_t>(part_groups[p]);
         replay([&](std::int64_t c, std::int64_t lo, std::int64_t hi,
                    std::size_t* at) {
             std::size_t rank = opened[static_cast<std::size_t>(c)];
@@ -244,8 +186,8 @@ bool partitioned_ids(std::int64_t n, KeyOf key_of, Hash hash, std::int32_t* ids,
         });
         return true;
     }
-    dstd::Vector<dstd::Vector<std::int32_t>> global(PARTS);
-    for (std::size_t p = 0; p < PARTS; ++p) global[p].resize(part_groups[p]);
+    // Part by part, the rank of each local id.
+    DFTRACER_UTILS_TRY(auto global, Scratch<std::int32_t>::try_make(groups));
     replay(
         [&](std::int64_t c, std::int64_t lo, std::int64_t hi, std::size_t* at) {
             std::size_t rank = opened[static_cast<std::size_t>(c)];
@@ -253,7 +195,8 @@ bool partitioned_ids(std::int64_t n, KeyOf key_of, Hash hash, std::int32_t* ids,
                 const std::uint8_t p = part_of[static_cast<std::size_t>(i)];
                 const std::uint32_t l = local[at[p]++];
                 if (!(l & NEW)) continue;
-                global[p][l & ~NEW] = static_cast<std::int32_t>(rank);
+                global[static_cast<std::size_t>(part_base[p]) + (l & ~NEW)] =
+                    static_cast<std::int32_t>(rank);
                 first[rank++] = i;
             }
         });
@@ -261,14 +204,35 @@ bool partitioned_ids(std::int64_t n, KeyOf key_of, Hash hash, std::int32_t* ids,
         [&](std::int64_t, std::int64_t lo, std::int64_t hi, std::size_t* at) {
             for (std::int64_t i = lo; i < hi; ++i) {
                 const std::uint8_t p = part_of[static_cast<std::size_t>(i)];
-                ids[i] = global[p][local[at[p]++] & ~NEW];
+                ids[i] = global[static_cast<std::size_t>(part_base[p]) +
+                                (local[at[p]++] & ~NEW)];
             }
         });
     return true;
 }
 
+// Every id is below this, so their count fits in an id.
+constexpr auto MOST_IDS =
+    static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
+
+dstd::Unexpected<dstd::Error> too_many_values() {
+    return invalid_argument<
+        "a column with more than {} distinct values cannot be numbered">(
+        MOST_IDS);
+}
+
+// Opens the next id at its first row `row`. False, with the error kept, when
+// there is no id or no room left.
+DFTRACER_UTILS_ALWAYS_INLINE inline bool open_id(RowVector& first,
+                                                 std::int64_t row,
+                                                 TaskRefusals& refused) {
+    if (first.size() < MOST_IDS) return refused.push(first, row);
+    refused.keep(too_many_values().error());
+    return false;
+}
+
 struct Builder {
-    dstd::HashMap<dstd::StringView, std::int32_t> map;
+    KeyTable<dstd::StringView> texts;
     // A value of 1 to 8 bytes that is not text keys by its bytes as a number,
     // a float by its canonical bits (-0.0 is +0.0, every NaN is one value).
     FixedTable table;
@@ -277,15 +241,29 @@ struct Builder {
     bool is_bool;
     bool is_float;
     std::size_t width;
+    TaskRefusals refused{};
+
+    // What a row gets for its id when the memory is not available; `refused`
+    // holds the error.
+    static constexpr std::int32_t REFUSED = FixedTable::REFUSED;
 
     bool uses_table() const { return !is_string && width >= 1 && width <= 8; }
 
-    std::int32_t intern_key(std::uint64_t key, std::int64_t row) {
+    // Inlined for the reason that KeyTable gives.
+    template <class K>
+    DFTRACER_UTILS_ALWAYS_INLINE std::int32_t intern_in(KeyTable<K>& known,
+                                                        const K& key,
+                                                        std::int64_t row) {
         const auto fresh_id = static_cast<std::int32_t>(out.first.size());
-        const std::int32_t id = table.find_or_add(key, fresh_id);
+        const std::int32_t id = known.try_find_or_add(key, fresh_id);
         if (id >= 0) return id;
-        out.first.push_back(row);
+        if (id == REFUSED) refused.keep(known.refusal());
+        if (id == REFUSED || !open_id(out.first, row, refused)) return REFUSED;
         return fresh_id;
+    }
+    DFTRACER_UTILS_ALWAYS_INLINE std::int32_t intern_key(std::uint64_t key,
+                                                         std::int64_t row) {
+        return intern_in(table, key, row);
     }
 
     std::int32_t intern(dstd::StringView s, std::int64_t row) {
@@ -299,16 +277,14 @@ struct Builder {
             std::memcpy(&key, s.data(), s.size());
             return intern_key(key, row);
         }
-        auto [it, fresh] =
-            map.try_emplace(s, static_cast<std::int32_t>(out.first.size()));
-        if (fresh) out.first.push_back(row);
-        return it->second;
+        return intern_in(texts, s, row);
     }
 
     std::int32_t null(std::int64_t row) {
         if (out.null_id < 0) {
-            out.null_id = static_cast<std::int32_t>(out.first.size());
-            out.first.push_back(row);
+            const auto id = static_cast<std::int32_t>(out.first.size());
+            if (!open_id(out.first, row, refused)) return REFUSED;
+            out.null_id = id;
         }
         return out.null_id;
     }
@@ -316,26 +292,37 @@ struct Builder {
     // One run of a column: its own index of the values it met, those values
     // in first-seen order with the row of each, the local id of its null and,
     // after merging, the global id of each local id.
-    template <class Index, class Key>
+    template <class Key>
     struct ValueRun {
-        Index index;
-        dstd::Vector<Key> keys;
-        dstd::Vector<std::int64_t> first;
+        KeyTable<Key> index;
+        dstd::RawBuffer<Key> keys;
+        RowVector first;
         std::int32_t null_local = -1;
-        dstd::Vector<std::int32_t> global;
-    };
+        IdVector global;
 
-    // The local id of the null of `run`, added at row `row` when it is the
-    // first null.
-    template <class Run>
-    static std::int32_t run_null(Run& run, std::int64_t row) {
-        if (run.null_local < 0) {
-            run.null_local = static_cast<std::int32_t>(run.keys.size());
-            run.keys.push_back({});
-            run.first.push_back(row);
+        // The id `key`, first met at row `row`, gets.
+        std::int32_t add(const Key& key, std::int64_t row,
+                         TaskRefusals& refusals) {
+            const auto id = static_cast<std::int32_t>(keys.size());
+            return open_id(first, row, refusals) && refusals.push(keys, key)
+                       ? id
+                       : REFUSED;
         }
-        return run.null_local;
-    }
+        std::int32_t intern(const Key& key, std::int64_t row,
+                            TaskRefusals& refusals) {
+            const std::int32_t id = index.try_find_or_add(
+                key, static_cast<std::int32_t>(keys.size()));
+            if (id >= 0) return id;
+            if (id != REFUSED) return add(key, row, refusals);
+            refusals.keep(index.refusal());
+            return REFUSED;
+        }
+        // The local id of the null, added at row `row` when it is the first.
+        std::int32_t null(std::int64_t row, TaskRefusals& refusals) {
+            if (null_local < 0) null_local = add(Key{}, row, refusals);
+            return null_local;
+        }
+    };
 
     // The runs of a column cut after its first `serial` rows: `rows` rows per
     // run, `count` runs.
@@ -355,16 +342,20 @@ struct Builder {
     // Gives each run key its global id, in run order: the null id for the
     // run's null, else what `intern_at(key, row)` returns.
     template <class Runs, class InternAt>
-    void number_runs(Runs& state, std::int64_t base, InternAt intern_at) {
+    [[nodiscard]] bool number_runs(Runs& state, std::int64_t base,
+                                   InternAt intern_at) {
         for (auto& run : state) {
-            run.global.resize(run.keys.size());
+            if (!refused.granted(run.global.try_resize(run.keys.size())))
+                return false;
             for (std::size_t j = 0; j < run.keys.size(); ++j) {
                 const std::int64_t row = base + run.first[j];
                 run.global[j] = static_cast<std::int32_t>(j) == run.null_local
                                     ? null(row)
                                     : intern_at(run.keys[j], row);
+                if (run.global[j] < 0) return false;
             }
         }
+        return true;
     }
 
     // Calls `body(run, lo, hi)` for each run, in parallel, with the row range
@@ -410,8 +401,8 @@ struct Builder {
     // first-seen order by one scan over the rows that first hold a value that
     // rows before `from` did not. The shared table is not updated: nothing
     // reads it after this column.
-    void fill_partitioned(const std::uint8_t* d, std::int64_t from,
-                          std::int64_t n) {
+    dstd::Result<void> fill_partitioned(const std::uint8_t* d,
+                                        std::int64_t from, std::int64_t n) {
         constexpr unsigned PART_BITS = 6;
         constexpr std::size_t PARTS = std::size_t{1} << PART_BITS;
         std::int32_t* ids = out.ids.data();
@@ -433,7 +424,11 @@ struct Builder {
                 }
             });
         };
-        dstd::Vector<std::uint8_t> part_of(static_cast<std::size_t>(n));
+        // One thread touches the pages first: new pages that all threads touch
+        // at once, in random order, are slower than all the work below.
+        std::fill(ids + from, ids + n, 0);
+        DFTRACER_UTILS_TRY(auto part_of, Scratch<std::uint8_t>::try_make(
+                                             static_cast<std::size_t>(n), 0));
         dstd::Vector<std::size_t> cursor(
             static_cast<std::size_t>(chunks) * PARTS, 0);
         for_each_chunk([&](std::int64_t c, std::int64_t lo, std::int64_t hi) {
@@ -448,7 +443,8 @@ struct Builder {
         });
         const dstd::Vector<std::size_t> start =
             bucket_starts(cursor, static_cast<std::size_t>(chunks), PARTS);
-        dstd::Vector<std::uint32_t> rows(static_cast<std::size_t>(rest));
+        DFTRACER_UTILS_TRY(auto rows, Scratch<std::uint32_t>::try_make(
+                                          static_cast<std::size_t>(rest), 0));
         for_each_chunk([&](std::int64_t c, std::int64_t lo, std::int64_t hi) {
             std::size_t* at =
                 cursor.data() + static_cast<std::size_t>(c) * PARTS;
@@ -457,35 +453,42 @@ struct Builder {
                     static_cast<std::uint32_t>(i);
         });
         struct Part {
-            dstd::Vector<std::uint64_t> keys;
-            dstd::Vector<std::int64_t> first;
-            dstd::Vector<std::int32_t> global;
+            dstd::RawBuffer<std::uint64_t> keys;
+            RowVector first;
+            IdVector global;
         };
         dstd::Vector<Part> parts(PARTS);
-        dstd::Vector<std::uint8_t> opens(static_cast<std::size_t>(n), 0);
+        DFTRACER_UTILS_TRY(auto opens, Scratch<std::uint8_t>::try_make(
+                                           static_cast<std::size_t>(n), 0));
         parallel_for(
             static_cast<std::int64_t>(PARTS), 1,
             [&](std::int64_t p0, std::int64_t p1) {
                 for (std::int64_t p = p0; p < p1; ++p) {
                     Part& part = parts[static_cast<std::size_t>(p)];
                     FixedTable local;
-                    local.reserve(start[static_cast<std::size_t>(p) + 1] -
-                                  start[static_cast<std::size_t>(p)]);
+                    if (refused.is_set() ||
+                        !refused.granted(local.try_reserve(
+                            start[static_cast<std::size_t>(p) + 1] -
+                            start[static_cast<std::size_t>(p)])))
+                        return;
                     for (std::size_t k = start[static_cast<std::size_t>(p)];
                          k < start[static_cast<std::size_t>(p) + 1]; ++k) {
                         const std::int64_t i = rows[k];
                         const std::uint64_t key = key_of(d, i);
                         const auto fresh_id =
                             static_cast<std::int32_t>(part.keys.size());
-                        std::int32_t id = local.find_or_add(key, fresh_id);
+                        std::int32_t id = local.try_find_or_add(key, fresh_id);
                         if (id < 0) {
                             id = fresh_id;
-                            part.keys.push_back(key);
-                            part.first.push_back(i);
+                            if (!refused.push(part.keys, key) ||
+                                !refused.push(part.first, i))
+                                return;
                         }
                         ids[i] = id;
                     }
-                    part.global.resize(part.keys.size());
+                    if (!refused.granted(
+                            part.global.try_resize(part.keys.size())))
+                        return;
                     for (std::size_t j = 0; j < part.keys.size(); ++j) {
                         part.global[j] = table.find(part.keys[j]);
                         if (part.global[j] < 0)
@@ -493,12 +496,14 @@ struct Builder {
                     }
                 }
             });
-        dstd::Vector<std::int32_t> row_id(static_cast<std::size_t>(n), -1);
+        DFTRACER_UTILS_TRY_VOID(refused.result());
+        DFTRACER_UTILS_TRY(auto row_id, Scratch<std::int32_t>::try_make(
+                                            static_cast<std::size_t>(n), -1));
         for (std::int64_t i = from; i < n; ++i)
             if (opens[static_cast<std::size_t>(i)]) {
                 row_id[static_cast<std::size_t>(i)] =
                     static_cast<std::int32_t>(out.first.size());
-                out.first.push_back(i);
+                DFTRACER_UTILS_TRY_VOID(out.first.try_push_back(i));
             }
         parallel_for(
             static_cast<std::int64_t>(PARTS), 1,
@@ -516,6 +521,7 @@ struct Builder {
                 ids[i] = parts[part_of[static_cast<std::size_t>(i)]]
                              .global[static_cast<std::size_t>(ids[i])];
         });
+        return {};
     }
 
     // A FLAT column of values of 1 to 8 bytes. The first rows go one at a time
@@ -525,7 +531,7 @@ struct Builder {
     // whose first rows repeat a few values is split into runs, each numbered on
     // its own table, and the runs merged in row order, so the ids stay in
     // first-seen order.
-    void fill_fixed(const dftu_series* c, std::int64_t base) {
+    [[nodiscard]] bool fill_fixed(const dftu_series* c, std::int64_t base) {
         std::int32_t* ids = out.ids.data() + base;
         const std::uint8_t* d = c->data.data();
         const std::uint8_t* valid =
@@ -538,161 +544,160 @@ struct Builder {
                 ids[i] = null(base + i);
             else
                 ids[i] = intern_key(key_of(d, i), base + i);
+            if (ids[i] < 0) return false;
         }
-        if (serial == n) return;
+        if (serial == n) return true;
         const bool repeats =
-            table.used * 8 < static_cast<std::size_t>(serial) * 7;
+            table.size() * 8 < static_cast<std::size_t>(serial) * 7;
         constexpr std::int64_t PARTITION_ROWS = std::int64_t{1} << 18;
         if (!repeats && !valid && base == 0 &&
             static_cast<std::size_t>(n) == out.ids.size() &&
             n - serial >= PARTITION_ROWS && n < (std::int64_t{1} << 31) &&
             parallel_backend_installed()) {
-            fill_partitioned(d, serial, n);
-            return;
+            return refused.granted(fill_partitioned(d, serial, n));
         }
         if (!repeats || !parallel_backend_installed()) {
-            if (!repeats) table.reserve(static_cast<std::size_t>(n));
+            if (!repeats && !refused.granted(
+                                table.try_reserve(static_cast<std::size_t>(n))))
+                return false;
             for (std::int64_t i = serial; i < n; ++i) {
                 if (valid && !((valid[i >> 3] >> (i & 7)) & 1))
                     ids[i] = null(base + i);
                 else
                     ids[i] = intern_key(key_of(d, i), base + i);
+                if (ids[i] < 0) return false;
             }
-            return;
+            return true;
         }
-        using Run = ValueRun<FixedTable, std::uint64_t>;
+        using Run = ValueRun<std::uint64_t>;
         const RunSplit split = split_runs(n, serial, PROBE_ROWS);
         dstd::Vector<Run> state(static_cast<std::size_t>(split.count));
         for_each_run(state, serial, n, split,
                      [&](Run& run, std::int64_t lo, std::int64_t hi) {
+                         if (refused.is_set()) return;
                          for (std::int64_t i = lo; i < hi; ++i) {
-                             std::int32_t id;
-                             const auto fresh_id =
-                                 static_cast<std::int32_t>(run.keys.size());
-                             if (valid && !((valid[i >> 3] >> (i & 7)) & 1)) {
-                                 id = run_null(run, i);
-                             } else {
-                                 const std::uint64_t key = key_of(d, i);
-                                 id = run.index.find_or_add(key, fresh_id);
-                                 if (id < 0) {
-                                     run.keys.push_back(key);
-                                     run.first.push_back(i);
-                                     id = fresh_id;
-                                 }
-                             }
-                             ids[i] = id;
+                             ids[i] =
+                                 valid && !((valid[i >> 3] >> (i & 7)) & 1)
+                                     ? run.null(i, refused)
+                                     : run.intern(key_of(d, i), i, refused);
+                             if (ids[i] < 0) return;
                          }
                      });
-        number_runs(state, base, [&](std::uint64_t key, std::int64_t row) {
-            return intern_key(key, row);
-        });
+        if (refused.is_set() ||
+            !number_runs(state, base, [&](std::uint64_t key, std::int64_t row) {
+                return intern_key(key, row);
+            }))
+            return false;
         globalize_runs(state, ids, serial, n, split);
+        return true;
     }
 
     // A FLAT text column, as fill_fixed does for short values: the first
     // rows go one at a time into the map, and a column whose first rows
     // repeat a few values is split into runs, each numbered on its own map,
     // and the runs merged in row order, so the ids stay in first-seen order.
-    void fill_strings(const dftu_series* c, std::int64_t base) {
+    [[nodiscard]] bool fill_strings(const dftu_series* c, std::int64_t base) {
         std::int32_t* ids = out.ids.data() + base;
         constexpr std::int64_t PROBE_ROWS = 1 << 16;
         const std::int64_t n = c->length;
         const std::int64_t serial = std::min(n, PROBE_ROWS);
         const std::size_t before = out.first.size();
         auto one = [&](std::int64_t i, dstd::StringView& s) {
-            return key_bytes(*c, i, true, false, width, s) ? intern(s, base + i)
-                                                           : null(base + i);
+            return key_bytes(*c, i, true, false, width, s)
+                       ? intern_in(texts, s, base + i)
+                       : null(base + i);
         };
         dstd::StringView s;
-        for (std::int64_t i = 0; i < serial; ++i) ids[i] = one(i, s);
-        if (serial == n) return;
+        for (std::int64_t i = 0; i < serial; ++i)
+            if ((ids[i] = one(i, s)) < 0) return false;
+        if (serial == n) return true;
         const bool repeats = (out.first.size() - before) * 8 <
                              static_cast<std::size_t>(serial) * 7;
         if (!repeats || n - serial < PROBE_ROWS ||
             !parallel_backend_installed()) {
-            for (std::int64_t i = serial; i < n; ++i) ids[i] = one(i, s);
-            return;
+            for (std::int64_t i = serial; i < n; ++i)
+                if ((ids[i] = one(i, s)) < 0) return false;
+            return true;
         }
-        using Run = ValueRun<dstd::HashMap<dstd::StringView, std::int32_t>,
-                             dstd::StringView>;
+        using Run = ValueRun<dstd::StringView>;
         const RunSplit split = split_runs(n, serial, PROBE_ROWS);
         dstd::Vector<Run> state(static_cast<std::size_t>(split.count));
         for_each_run(state, serial, n, split,
                      [&](Run& run, std::int64_t lo, std::int64_t hi) {
-                         run.index.reserve(64);
+                         if (refused.is_set()) return;
                          dstd::StringView v;
                          for (std::int64_t i = lo; i < hi; ++i) {
-                             const auto fresh_id =
-                                 static_cast<std::int32_t>(run.keys.size());
-                             if (!key_bytes(*c, i, true, false, width, v)) {
-                                 ids[i] = run_null(run, i);
-                                 continue;
-                             }
-                             auto [it, fresh] =
-                                 run.index.try_emplace(v, fresh_id);
-                             if (fresh) {
-                                 run.keys.push_back(v);
-                                 run.first.push_back(i);
-                             }
-                             ids[i] = it->second;
+                             ids[i] = key_bytes(*c, i, true, false, width, v)
+                                          ? run.intern(v, i, refused)
+                                          : run.null(i, refused);
+                             if (ids[i] < 0) return;
                          }
                      });
-        number_runs(state, base, [&](dstd::StringView key, std::int64_t row) {
-            return intern(key, row);
-        });
+        if (refused.is_set() ||
+            !number_runs(state, base,
+                         [&](dstd::StringView key, std::int64_t row) {
+                             return intern_in(texts, key, row);
+                         }))
+            return false;
         globalize_runs(state, ids, serial, n, split);
+        return true;
     }
 
-    void fill(const dftu_series* c, std::int64_t base) {
+    // Whether every row has its id; `refused` has the error otherwise.
+    [[nodiscard]] bool fill(const dftu_series* c, std::int64_t base) {
         std::int32_t* ids = out.ids.data() + base;
         dstd::StringView s;
-        if (c->is_chunked()) {
-            const auto* starts =
-                reinterpret_cast<const std::int64_t*>(c->data.data());
-            for (std::size_t k = 0; k < c->nested.size(); ++k)
-                fill(c->nested[k].series.get(), base + starts[k]);
-            return;
-        }
+        if (c->is_chunked())
+            return c->every_chunk(
+                [&](const dftu_series* chunk, std::int64_t first) {
+                    return fill(chunk, base + first);
+                });
         if (c->encoding == Encoding::Dictionary && c->child()) {
             const dftu_series* dict = c->child().get();
             const auto k = static_cast<std::uint32_t>(dict->length);
             const auto* codes =
                 reinterpret_cast<const std::int32_t*>(c->data.data());
-            dstd::Vector<std::int32_t> entry(k, -2);
+            constexpr std::int32_t UNSET = -1;
+            auto made = Scratch<std::int32_t>::try_make(k, UNSET);
+            if (!made) {
+                refused.keep(made.error());
+                return false;
+            }
+            Scratch<std::int32_t>& entry = *made;
             for (std::int64_t i = 0; i < c->length; ++i) {
                 const std::int64_t row = base + i;
                 if (c->validity.block() &&
                     !((c->validity.data()[i >> 3] >> (i & 7)) & 1)) {
-                    ids[i] = null(row);
+                    if ((ids[i] = null(row)) < 0) return false;
                     continue;
                 }
                 const auto code = static_cast<std::uint32_t>(codes[i]);
                 if (code >= k) {
-                    ids[i] = null(row);
+                    if ((ids[i] = null(row)) < 0) return false;
                     continue;
                 }
                 std::int32_t& e = entry[code];
-                if (e == -2)
+                if (e == UNSET)
                     e = key_bytes(*dict, code, is_string, is_bool, width, s)
                             ? intern(s, row)
                             : null(row);
+                if (e < 0) return false;
                 ids[i] = e;
             }
-            return;
+            return true;
         }
-        if (c->encoding == Encoding::Flat && !is_bool && uses_table()) {
-            fill_fixed(c, base);
-            return;
-        }
+        if (c->encoding == Encoding::Flat && !is_bool && uses_table())
+            return fill_fixed(c, base);
         if ((c->encoding == Encoding::Flat || c->encoding == Encoding::View) &&
-            is_string) {
-            fill_strings(c, base);
-            return;
-        }
-        for (std::int64_t i = 0; i < c->length; ++i)
+            is_string)
+            return fill_strings(c, base);
+        for (std::int64_t i = 0; i < c->length; ++i) {
             ids[i] = key_bytes(*c, i, is_string, is_bool, width, s)
                          ? intern(s, base + i)
                          : null(base + i);
+            if (ids[i] < 0) return false;
+        }
+        return true;
     }
 };
 
@@ -794,12 +799,13 @@ bool range_span(const dftu_series& h, std::int64_t n, std::int64_t limit,
 // its value less the minimum, a null the id past the range. False for any
 // other column.
 template <class T>
-bool range_ids(const dftu_series& h, std::int64_t n, std::int64_t limit,
-               IdVector& gid, std::size_t& width) {
+dstd::Result<bool> range_ids(const dftu_series& h, std::int64_t n,
+                             std::int64_t limit, IdVector& gid,
+                             std::size_t& width) {
     KeyRange kr;
     if (!range_span<T>(h, n, limit, kr)) return false;
     width = kr.width;
-    gid.resize(static_cast<std::size_t>(n));
+    DFTRACER_UTILS_TRY_VOID(gid.try_resize(static_cast<std::size_t>(n)));
     const RangeIds<T> ids(kr);
     parallel_for(n, std::int64_t{1} << 16, [&](std::int64_t b, std::int64_t e) {
         std::int32_t* out = gid.data();
@@ -813,7 +819,6 @@ bool range_ids(const dftu_series& h, std::int64_t n, std::int64_t limit,
 }
 
 struct ShortTextHash {
-    using is_avalanching = void;
     std::size_t operator()(const ShortText& k) const noexcept {
         return static_cast<std::size_t>(dstd::hash::splitmix64(
             k.a ^ dstd::hash::splitmix64(k.b ^ (k.len << 56))));
@@ -825,9 +830,9 @@ struct ShortTextHash {
 // many values over all chunks. With IDS false only `width` (a null is one
 // value); with `rows`, the first row of each id, ascending.
 template <bool IDS>
-bool short_text_numbering(const dftu_series& h, std::int64_t n, IdVector& gid,
-                          std::size_t& width,
-                          dstd::Vector<std::int64_t>* rows = nullptr) {
+dstd::Result<bool> short_text_numbering(const dftu_series& h, std::int64_t n,
+                                        IdVector& gid, std::size_t& width,
+                                        RowVector* rows = nullptr) {
     switch (h.type) {
         case TypeId::String:
         case TypeId::Binary:
@@ -852,35 +857,46 @@ bool short_text_numbering(const dftu_series& h, std::int64_t n, IdVector& gid,
         std::max(3 * CHUNK / 16, std::max(CHUNK, n) / 16);
     std::atomic<std::int64_t> values_seen{0};
     struct Local {
-        dstd::Vector<ShortText> keys;
-        dstd::Vector<std::int64_t> rows;
+        dstd::RawBuffer<ShortText> keys;
+        RowVector rows;
         std::int32_t null_local = -1;
-        dstd::Vector<std::int32_t> global;
+        IdVector global;
     };
     dstd::Vector<Local> locals(static_cast<std::size_t>(chunks));
-    if constexpr (IDS) gid.resize(static_cast<std::size_t>(n));
+    if constexpr (IDS)
+        DFTRACER_UTILS_TRY_VOID(gid.try_resize(static_cast<std::size_t>(n)));
+    TaskRefusals refused;
+    const auto add = [&](Local& loc, const ShortText& key, std::int64_t row) {
+        return refused.push(loc.keys, key) &&
+               (!rows || refused.push(loc.rows, row));
+    };
     std::atomic<bool> long_value{false};
     std::atomic<bool> many{false};
     parallel_for(chunks, 1, [&](std::int64_t c0, std::int64_t c1) {
-        // A sparse table, and in front of it one slot per hash of the last
+        // A table, and in front of it one slot per hash of the last
         // value seen there: a few distinct values mostly hit their slot with
         // one compare.
-        dstd::HashMap<ShortText, std::int32_t, ShortTextHash> table;
-        table.max_load_factor(0.25F);
+        KeyTable<ShortText, ShortTextHash> table;
         struct Slot {
             ShortText key;
             std::int32_t id;
         };
         constexpr std::size_t SLOTS = 2048;
         static_assert(sizeof(std::size_t) == 8, "the slot is the top 11 bits");
-        dstd::Vector<Slot> cache(SLOTS);
+        auto made = Scratch<Slot>::try_make(SLOTS);
+        if (!made) {
+            refused.keep(made.error());
+            return;
+        }
+        Slot* const cache = made->data();
         for (std::int64_t c = c0; c < c1; ++c) {
-            if (long_value.load(std::memory_order_relaxed) ||
+            if (refused.is_set() ||
+                long_value.load(std::memory_order_relaxed) ||
                 many.load(std::memory_order_relaxed))
                 return;
             Local& loc = locals[static_cast<std::size_t>(c)];
             table.clear();
-            for (Slot& sl : cache) sl.id = -1;
+            for (std::size_t k = 0; k < SLOTS; ++k) cache[k].id = -1;
             const std::int64_t e = std::min(n, (c + 1) * CHUNK);
             for (std::int64_t r = c * CHUNK; r < e; ++r) {
                 std::int32_t id;
@@ -888,8 +904,8 @@ bool short_text_numbering(const dftu_series& h, std::int64_t n, IdVector& gid,
                     if (loc.null_local < 0) {
                         loc.null_local =
                             static_cast<std::int32_t>(loc.keys.size());
-                        loc.keys.push_back(ShortText{~std::uint64_t{0}, 0, 0});
-                        if (rows) loc.rows.push_back(r);
+                        if (!add(loc, ShortText{~std::uint64_t{0}, 0, 0}, r))
+                            return;
                     }
                     id = loc.null_local;
                 } else {
@@ -903,11 +919,16 @@ bool short_text_numbering(const dftu_series& h, std::int64_t n, IdVector& gid,
                     if (sl.id >= 0 && sl.key == k) {
                         id = sl.id;
                     } else {
-                        auto [it, fresh] = table.try_emplace(
-                            k, static_cast<std::int32_t>(loc.keys.size()));
-                        if (fresh) {
-                            loc.keys.push_back(k);
-                            if (rows) loc.rows.push_back(r);
+                        const auto fresh_id =
+                            static_cast<std::int32_t>(loc.keys.size());
+                        id = table.try_find_or_add(k, fresh_id, hk);
+                        if (id < 0) {
+                            if (id == table.REFUSED) {
+                                refused.keep(table.refusal());
+                                return;
+                            }
+                            id = fresh_id;
+                            if (!add(loc, k, r)) return;
                             if (loc.keys.size() % PUBLISH == 0 &&
                                 values_seen.fetch_add(
                                     static_cast<std::int64_t>(PUBLISH),
@@ -917,7 +938,6 @@ bool short_text_numbering(const dftu_series& h, std::int64_t n, IdVector& gid,
                                 return;
                             }
                         }
-                        id = it->second;
                         sl = Slot{k, id};
                     }
                 }
@@ -925,22 +945,23 @@ bool short_text_numbering(const dftu_series& h, std::int64_t n, IdVector& gid,
             }
         }
     });
+    DFTRACER_UTILS_TRY_VOID(refused.result());
     if (long_value.load() || (!IDS && many.load())) {
         gid.clear();
         return false;
     }
     if (IDS && many.load()) {
-        dstd::Vector<std::int64_t> first;
-        const bool keyed = partitioned_ids<KeyTable<ShortText, ShortTextHash>>(
-            n,
-            [&](std::int64_t r, ShortText& k) {
-                if (m && !((m[r >> 3] >> (r & 7)) & 1)) {
-                    k = ShortText{~std::uint64_t{0}, 0, 0};
-                    return true;
-                }
-                return short_text(h, views, r, k);
-            },
-            ShortTextHash{}, gid.data(), first, false);
+        RowVector first;
+        const auto key_at = [&](std::int64_t r, ShortText& k) {
+            if (m && !((m[r >> 3] >> (r & 7)) & 1)) {
+                k = ShortText{~std::uint64_t{0}, 0, 0};
+                return true;
+            }
+            return short_text(h, views, r, k);
+        };
+        DFTRACER_UTILS_TRY(const bool keyed,
+                           (partitioned_ids<ShortText, ShortTextHash>(
+                               n, key_at, gid.data(), first, false)));
         if (!keyed) {
             gid.clear();
             return false;
@@ -950,21 +971,25 @@ bool short_text_numbering(const dftu_series& h, std::int64_t n, IdVector& gid,
         return true;
     }
     // The null key is the length no value has, so it meets the table too.
-    dstd::HashMap<ShortText, std::int32_t, ShortTextHash> shared;
+    KeyTable<ShortText, ShortTextHash> shared;
     std::size_t most = 0, all_keys = 0;
     for (const Local& loc : locals) {
         most = std::max(most, loc.keys.size());
         all_keys += loc.keys.size();
     }
-    shared.reserve(std::min(all_keys, 2 * most));
+    DFTRACER_UTILS_TRY_VOID(shared.try_reserve(std::min(all_keys, 2 * most)));
     for (Local& loc : locals) {
-        if constexpr (IDS) loc.global.resize(loc.keys.size());
+        if constexpr (IDS)
+            DFTRACER_UTILS_TRY_VOID(loc.global.try_resize(loc.keys.size()));
         for (std::size_t j = 0; j < loc.keys.size(); ++j) {
-            const auto placed = shared.try_emplace(
-                loc.keys[j], static_cast<std::int32_t>(shared.size()));
+            const auto fresh_id = static_cast<std::int32_t>(shared.size());
+            const std::int32_t id =
+                shared.try_find_or_add(loc.keys[j], fresh_id);
+            if (id == shared.REFUSED) return shared.refusal();
             if constexpr (IDS) {
-                loc.global[j] = placed.first->second;
-                if (rows && placed.second) rows->push_back(loc.rows[j]);
+                loc.global[j] = id < 0 ? fresh_id : id;
+                if (rows && id < 0)
+                    DFTRACER_UTILS_TRY_VOID(rows->try_push_back(loc.rows[j]));
             }
         }
     }
@@ -983,12 +1008,6 @@ bool short_text_numbering(const dftu_series& h, std::int64_t n, IdVector& gid,
     return true;
 }
 
-bool short_text_ids(const dftu_series& h, std::int64_t n, IdVector& gid,
-                    std::size_t& width,
-                    dstd::Vector<std::int64_t>* rows = nullptr) {
-    return short_text_numbering<true>(h, n, gid, width, rows);
-}
-
 // The longest span a raw-id key column may have.
 std::int64_t raw_id_limit(std::int64_t n) {
     return std::max<std::int64_t>(std::int64_t{1} << 16, n / 8);
@@ -997,8 +1016,8 @@ std::int64_t raw_id_limit(std::int64_t n) {
 // Raw ids of a long FLAT integer column (or a SELECTION over one) of a short
 // range, or of a FLAT or VIEW string column of short values, below `width`;
 // equal values share an id. False for any other column.
-bool raw_ids(const dftu_series& c, std::int64_t n, IdVector& gid,
-             std::size_t& width, dstd::Vector<std::int64_t>* rows = nullptr) {
+dstd::Result<bool> raw_ids(const dftu_series& c, std::int64_t n, IdVector& gid,
+                           std::size_t& width, RowVector* rows = nullptr) {
     const std::int64_t limit = raw_id_limit(n);
     switch (c.type) {
         case TypeId::Int8:
@@ -1018,7 +1037,7 @@ bool raw_ids(const dftu_series& c, std::int64_t n, IdVector& gid,
         case TypeId::Uint64:
             return range_ids<std::uint64_t>(c, n, limit, gid, width);
         default:
-            return short_text_ids(c, n, gid, width, rows);
+            return short_text_numbering<true>(c, n, gid, width, rows);
     }
 }
 
@@ -1026,16 +1045,17 @@ bool raw_ids(const dftu_series& c, std::int64_t n, IdVector& gid,
 // first-seen order.
 constexpr std::int64_t FAST_ROWS = std::int64_t{1} << 17;
 
-bool fast_value_ids(const dftu_series& v, ValueIds& out) {
+dstd::Result<bool> fast_value_ids(const dftu_series& v, ValueIds& out) {
     const std::int64_t n = v.length;
     if (n < FAST_ROWS || n > std::numeric_limits<std::int32_t>::max() ||
         !parallel_backend_installed() || v.encoding == Encoding::Selection)
         return false;
     IdVector raw;
     std::size_t width = 0;
-    if (!raw_ids(v, n, raw, width)) return false;
-    dstd::Vector<std::int64_t> first = first_rows_of_ids(raw, width);
-    dstd::Vector<std::int32_t> dense(width, -1);
+    DFTRACER_UTILS_TRY(const bool is_raw, raw_ids(v, n, raw, width));
+    if (!is_raw) return false;
+    DFTRACER_UTILS_TRY(RowVector first, first_rows_of_ids(raw, width));
+    DFTRACER_UTILS_TRY(auto dense, Scratch<std::int32_t>::try_make(width, -1));
     const std::uint8_t* m = v.validity.block() ? v.validity.data() : nullptr;
     out.null_id = -1;
     for (std::size_t k = 0; k < first.size(); ++k) {
@@ -1057,11 +1077,12 @@ bool fast_value_ids(const dftu_series& v, ValueIds& out) {
 }
 
 // combine_value_ids over many rows, with the pair of ids as one key.
-void combine_partitioned(IdVector& comb, dstd::Span<const std::int32_t> next,
-                         dstd::Vector<std::int64_t>& first, bool ordered) {
+dstd::Result<void> combine_partitioned(IdVector& comb,
+                                       dstd::Span<const std::int32_t> next,
+                                       RowVector& first, bool ordered) {
     std::int32_t* ids = comb.data();
     const std::int32_t* nx = next.data();
-    partitioned_ids<FixedTable>(
+    DFTRACER_UTILS_TRY_VOID(partitioned_ids<std::uint64_t>(
         static_cast<std::int64_t>(comb.size()),
         [&](std::int64_t i, std::uint64_t& k) {
             k = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(ids[i]))
@@ -1069,7 +1090,8 @@ void combine_partitioned(IdVector& comb, dstd::Span<const std::int32_t> next,
                 static_cast<std::uint32_t>(nx[i]);
             return true;
         },
-        U64Hash{}, ids, first, ordered);
+        ids, first, ordered));
+    return {};
 }
 
 struct U128 {
@@ -1087,9 +1109,9 @@ struct U128Hash {
 // combine_value_ids of `comb` with two or three more columns of ids at
 // once, the ids of a row as one 128-bit key, dense but not in first-seen
 // order.
-void combine_partitioned_wide(IdVector& comb,
-                              dstd::Span<const std::int32_t* const> next,
-                              dstd::Vector<std::int64_t>& first) {
+dstd::Result<void> combine_partitioned_wide(
+    IdVector& comb, dstd::Span<const std::int32_t* const> next,
+    RowVector& first) {
     std::int32_t* ids = comb.data();
     const std::int32_t* n1 = next[0];
     const std::int32_t* n2 = next[1];
@@ -1099,13 +1121,13 @@ void combine_partitioned_wide(IdVector& comb,
                 << 32) |
                static_cast<std::uint32_t>(lo);
     };
-    partitioned_ids<KeyTable<U128, U128Hash>>(
-        static_cast<std::int64_t>(comb.size()),
-        [&](std::int64_t i, U128& k) {
-            k = U128{pack(ids[i], n1[i]), pack(n2[i], n3 ? n3[i] : 0)};
-            return true;
-        },
-        U128Hash{}, ids, first, false);
+    const auto key_at = [&](std::int64_t i, U128& k) {
+        k = U128{pack(ids[i], n1[i]), pack(n2[i], n3 ? n3[i] : 0)};
+        return true;
+    };
+    DFTRACER_UTILS_TRY_VOID((partitioned_ids<U128, U128Hash>(
+        static_cast<std::int64_t>(comb.size()), key_at, ids, first, false)));
+    return {};
 }
 
 }  // namespace
@@ -1164,7 +1186,8 @@ bool all_short_text(const dftu_series& h, std::int64_t n,
                      reinterpret_cast<const std::int32_t*>(h.offsets.data()));
 }
 
-bool short_text_distinct(const dftu_series& h, std::size_t& count) {
+dstd::Result<bool> short_text_distinct(const dftu_series& h,
+                                       std::size_t& count) {
     if (h.length < FAST_ROWS ||
         h.length > std::numeric_limits<std::int32_t>::max() ||
         !parallel_backend_installed())
@@ -1173,36 +1196,41 @@ bool short_text_distinct(const dftu_series& h, std::size_t& count) {
     return short_text_numbering<false>(h, h.length, none, count);
 }
 
-void combine_value_ids(IdVector& comb, dstd::Span<const std::int32_t> next,
-                       dstd::Vector<std::int64_t>& first, bool ordered) {
+dstd::Result<void> combine_value_ids(IdVector& comb,
+                                     dstd::Span<const std::int32_t> next,
+                                     RowVector& first, bool ordered) {
     constexpr std::size_t PARTITION_ROWS = std::size_t{1} << 18;
     if (comb.size() >= PARTITION_ROWS && comb.size() < (std::size_t{1} << 31) &&
-        parallel_backend_installed()) {
-        combine_partitioned(comb, next, first, ordered);
-        return;
-    }
+        parallel_backend_installed())
+        return combine_partitioned(comb, next, first, ordered);
     FixedTable table;
-    table.reserve(first.size());
+    DFTRACER_UTILS_TRY_VOID(table.try_reserve(first.size()));
     first.clear();
     const std::size_t n = comb.size();
     for (std::size_t i = 0; i < n; ++i) {
         const std::uint64_t key = (static_cast<std::uint64_t>(comb[i]) << 32) |
                                   static_cast<std::uint32_t>(next[i]);
         const auto fresh_id = static_cast<std::int32_t>(first.size());
-        const std::int32_t id = table.find_or_add(key, fresh_id);
+        const std::int32_t id = table.try_find_or_add(key, fresh_id);
         if (id < 0) {
-            first.push_back(static_cast<std::int64_t>(i));
+            if (id == table.REFUSED) return table.refusal();
+            if (first.size() == MOST_IDS) return too_many_values();
+            DFTRACER_UTILS_TRY_VOID(
+                first.try_push_back(static_cast<std::int64_t>(i)));
             comb[i] = fresh_id;
         } else {
             comb[i] = id;
         }
     }
+    return {};
 }
 
-bool value_ids(const dftu_series& v, ValueIds& out) {
+dstd::Result<bool> value_ids(const dftu_series& v, ValueIds& out) {
     if (value_domain(v.type) == ValueDomain::None) return false;
-    if (fast_value_ids(v, out)) return true;
-    out.ids.assign(static_cast<std::size_t>(v.length), 0);
+    DFTRACER_UTILS_TRY(const bool is_fast, fast_value_ids(v, out));
+    if (is_fast) return true;
+    DFTRACER_UTILS_TRY_VOID(
+        out.ids.try_resize(static_cast<std::size_t>(v.length)));
     out.first.clear();
     out.null_id = -1;
     const TypeId narrow = narrow_varwidth_type(v.type);
@@ -1218,27 +1246,34 @@ bool value_ids(const dftu_series& v, ValueIds& out) {
         b.width = static_cast<std::size_t>(v.fixed_size());
     else
         b.width = byte_width(v.type).value_or(0);
-    b.map.reserve(64);
-    b.fill(&v, 0);
+    if (!b.fill(&v, 0)) return b.refused.result().error();
     return true;
 }
 
-bool add_value_ids_column(const dftu_series& col, std::size_t c, std::int64_t n,
-                          IdVector& comb, dstd::Vector<std::int64_t>& first) {
+dstd::Result<void> need_value_ids(const dftu_series& v, ValueIds& out) {
+    DFTRACER_UTILS_TRY(const bool has_ids, value_ids(v, out));
+    if (has_ids) return {};
+    return invalid_argument<"type '{}' has no per-row value to key on">(
+        type_name(v.type));
+}
+
+dstd::Result<bool> add_value_ids_column(const dftu_series& col, std::size_t c,
+                                        std::int64_t n, IdVector& comb,
+                                        RowVector& first) {
     ValueIds ids;
-    value_ids(col, ids);
+    DFTRACER_UTILS_TRY_VOID(need_value_ids(col, ids));
     // A column of values that all differ leaves nothing to tell apart.
     if (c == 0 || static_cast<std::int64_t>(ids.first.size()) == n) {
         comb = std::move(ids.ids);
         first = std::move(ids.first);
         return static_cast<std::int64_t>(first.size()) == n;
     }
-    combine_value_ids(comb, ids.ids, first);
+    DFTRACER_UTILS_TRY_VOID(combine_value_ids(comb, ids.ids, first));
     return false;
 }
 
-dstd::Vector<std::int64_t> first_rows_of_ids(dstd::Span<const std::int32_t> gid,
-                                             std::size_t groups) {
+dstd::Result<RowVector> first_rows_of_ids(dstd::Span<const std::int32_t> gid,
+                                          std::size_t groups) {
     const auto n = static_cast<std::int64_t>(gid.size());
     const auto G = static_cast<std::int64_t>(groups);
     // One table of groups per chunk, at most n cells in all.
@@ -1248,7 +1283,8 @@ dstd::Vector<std::int64_t> first_rows_of_ids(dstd::Span<const std::int32_t> gid,
     if (!parallel_backend_installed()) chunks = 1;
     const std::int64_t step = (n + chunks - 1) / chunks;
     // Each chunk sets its own table, in parallel.
-    Scratch<std::int32_t> seen(static_cast<std::size_t>(chunks * G));
+    DFTRACER_UTILS_TRY(auto seen, Scratch<std::int32_t>::try_make(
+                                      static_cast<std::size_t>(chunks * G)));
     parallel_for(chunks, 1, [&](std::int64_t c0, std::int64_t c1) {
         for (std::int64_t c = c0; c < c1; ++c) {
             std::int32_t* f = seen.data() + c * G;
@@ -1262,12 +1298,12 @@ dstd::Vector<std::int64_t> first_rows_of_ids(dstd::Span<const std::int32_t> gid,
     });
     // Chunks run in row order, so the first chunk that saw an id holds its
     // first row.
-    dstd::Vector<std::int64_t> first;
+    RowVector first;
     for (std::int64_t g = 0; g < G; ++g)
         for (std::int64_t c = 0; c < chunks; ++c) {
             const std::int32_t x = seen[static_cast<std::size_t>(c * G + g)];
             if (x < 0) continue;
-            first.push_back(x);
+            DFTRACER_UTILS_TRY_VOID(first.try_push_back(x));
             break;
         }
     std::sort(first.begin(), first.end());
@@ -1305,22 +1341,24 @@ bool key_range(const dftu_series& h, std::int64_t n, std::size_t most_width,
     }
 }
 
-bool key_group_ids(dstd::Span<const dftu_series* const> keys, std::int64_t n,
-                   IdVector& gid, std::size_t& groups,
-                   dstd::Vector<std::int64_t>* first_seen,
-                   bool raw_only_selection) {
+dstd::Result<bool> key_group_ids(dstd::Span<const dftu_series* const> keys,
+                                 std::int64_t n, IdVector& gid,
+                                 std::size_t& groups, RowVector* first_seen,
+                                 bool raw_only_selection) {
     if (keys.empty()) return false;
     const bool fast = n >= FAST_ROWS &&
                       n <= std::numeric_limits<std::int32_t>::max() &&
                       parallel_backend_installed();
     // A column's ids: raw ones where raw_ids takes it (no first-seen order
     // is needed to pair them), else value_ids, whose ids are dense.
-    dstd::Vector<std::int64_t> first;
+    RowVector first;
     auto column = [&](const dftu_series& c, IdVector& ids, std::size_t& width,
-                      bool& dense) {
+                      bool& dense) -> dstd::Result<bool> {
         if (fast) {
-            dstd::Vector<std::int64_t> rows;
-            if (raw_ids(c, n, ids, width, &rows)) {
+            RowVector rows;
+            DFTRACER_UTILS_TRY(const bool is_raw,
+                               raw_ids(c, n, ids, width, &rows));
+            if (is_raw) {
                 dense = !rows.empty();
                 if (dense) first = std::move(rows);
                 return true;
@@ -1330,7 +1368,8 @@ bool key_group_ids(dstd::Span<const dftu_series* const> keys, std::int64_t n,
         if (raw_only_selection && c.encoding == Encoding::Selection)
             return false;
         ValueIds v;
-        if (!value_ids(c, v)) return false;
+        DFTRACER_UTILS_TRY(const bool has_ids, value_ids(c, v));
+        if (!has_ids) return false;
         ids = std::move(v.ids);
         width = v.first.size();
         first = std::move(v.first);
@@ -1338,7 +1377,8 @@ bool key_group_ids(dstd::Span<const dftu_series* const> keys, std::int64_t n,
         return true;
     };
     bool dense = false;
-    if (!column(*keys[0], gid, groups, dense)) return false;
+    DFTRACER_UTILS_TRY(bool is_numbered, column(*keys[0], gid, groups, dense));
+    if (!is_numbered) return false;
     for (std::size_t k = 1; k < keys.size(); ++k) {
         // Dense ids number distinct keys, so `groups == n` means every row is
         // its own group and later columns cannot split them.
@@ -1346,7 +1386,9 @@ bool key_group_ids(dstd::Span<const dftu_series* const> keys, std::int64_t n,
         IdVector next;
         std::size_t width = 0;
         bool next_dense = false;
-        if (!column(*keys[k], next, width, next_dense)) return false;
+        DFTRACER_UTILS_TRY(is_numbered,
+                           column(*keys[k], next, width, next_dense));
+        if (!is_numbered) return false;
         // Few pairs: the id of a pair is its place in the product.
         if (groups * width <= static_cast<std::size_t>(n) &&
             groups * width <= static_cast<std::size_t>(
@@ -1376,21 +1418,24 @@ bool key_group_ids(dstd::Span<const dftu_series* const> keys, std::int64_t n,
             while (joined < 2 && k + 1 < keys.size()) {
                 std::size_t w = 0;
                 bool d = false;
-                if (!column(*keys[k + 1], more[joined], w, d)) return false;
+                DFTRACER_UTILS_TRY(is_numbered,
+                                   column(*keys[k + 1], more[joined], w, d));
+                if (!is_numbered) return false;
                 ++joined;
                 ++k;
             }
         if (joined == 0 && split) {
-            combine_partitioned(gid, next, first, false);
+            DFTRACER_UTILS_TRY_VOID(
+                combine_partitioned(gid, next, first, false));
         } else if (joined == 0) {
-            combine_value_ids(gid, next, first);
+            DFTRACER_UTILS_TRY_VOID(combine_value_ids(gid, next, first));
         } else {
             const std::int32_t* cols[3] = {
                 next.data(), more[0].data(),
                 joined > 1 ? more[1].data() : nullptr};
-            combine_partitioned_wide(
+            DFTRACER_UTILS_TRY_VOID(combine_partitioned_wide(
                 gid, dstd::Span<const std::int32_t* const>(cols, joined + 1),
-                first);
+                first));
         }
         groups = first.size();
         dense = true;

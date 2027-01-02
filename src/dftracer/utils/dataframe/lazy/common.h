@@ -28,12 +28,16 @@
 #include <dftracer/utils/dataframe/internal/lazy_plan.h>
 #include <dftracer/utils/dataframe/internal/name_cache.h>
 #include <dftracer/utils/dataframe/internal/native_transform.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>    // named
 #include <dftracer/utils/dataframe/internal/rest_column.h>
 #include <dftracer/utils/dataframe/internal/schema_types.h>  // dftu_schema
 #include <dftracer/utils/dataframe/internal/spill.h>  // external-merge spill
 #include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
 #include <dftracer/utils/dataframe/join.h>            // HashJoin (join cursor)
 #include <dftracer/utils/dataframe/kernels/field_stat.h>  // field_stat_reduce (SIMD)
+#include <dftracer/utils/dataframe/kernels/filter.h>  // try_slice
+#include <dftracer/utils/dataframe/kernels/rows.h>    // try_drop_nulls
+#include <dftracer/utils/dataframe/kernels/stats.h>   // try_unique
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/parallel.h>  // parallel_for (parallel sinks)
 #include <dftracer/utils/dataframe/types.h>     // byte_width, buffer_bytes
@@ -57,7 +61,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -151,125 +154,52 @@ dstd::Result<Series> gather_column(const Frames& frames, std::size_t c,
     dstd::Vector<const Series*> parts;
     parts.reserve(frames.size());
     for (const auto& f : frames) parts.push_back(&f[c]);
-    auto joined = concat_columns(parts);
-    if (!joined) return joined.error();
-    return joined->take(order);
+    DFTRACER_UTILS_TRY(const Series joined, concat_columns(parts));
+    return try_take(*joined.handle(), order);
 }
 
-// An all-null column of `rows` rows of the type of `f`, with the type's
-// parameters. Refuses a type it cannot rebuild rather than emit a column that
-// has silently lost them; `why` says what has no rows to take the type from.
-// An empty column of the nested type `dt` (a LIST or a STRUCT, at any depth,
-// over leaves that `null_column_of` rebuilds), or nullopt for another type.
-inline dstd::Optional<Series> empty_nested_of(const DataType& dt) {
-    const auto leaf = [](const DataType& t) {
-        return t.fields.empty() &&
-               (byte_width(t.id).has_value() || t.id == TypeId::String ||
-                t.id == TypeId::Binary);
-    };
-    const auto empty_of = [&](const DataType& t) -> dstd::Optional<Series> {
-        if (leaf(t)) {
-            Series s = Series::nulls(t.id, 0);
-            s.handle()->params = t.params;
-            return s;
-        }
-        return empty_nested_of(t);
-    };
-    if (dt.id == TypeId::List && dt.fields.size() == 1) {
-        dstd::Optional<Series> child = empty_of(dt.fields.front().type);
-        if (!child) return dstd::nullopt;
-        const std::int32_t zero = 0;
-        return Series::list(dstd::Span<const std::int32_t>(&zero, 1),
-                            std::move(*child));
+// A column of no rows of the type of `f`, with the type's parameters at each
+// depth. Refuses a type it cannot rebuild rather than emit a column that has
+// silently lost them; `why` says what has no rows to take the type from.
+inline dstd::Result<Series> no_rows_of(const Field& f, dstd::StringView who,
+                                       dstd::StringView why) {
+    const DataType& dt = f.type;
+    const bool list_like = dt.id == TypeId::List ||
+                           dt.id == TypeId::LargeList || dt.id == TypeId::Map ||
+                           dt.id == TypeId::FixedSizeList;
+    const bool nested =
+        (list_like && dt.fields.size() == 1) || dt.id == TypeId::Struct;
+    const bool leaf =
+        dt.fields.empty() &&
+        (byte_width(dt.id).has_value() || dt.id == TypeId::String ||
+         dt.id == TypeId::Binary || dt.id == TypeId::LargeString ||
+         dt.id == TypeId::LargeBinary ||
+         (dt.id == TypeId::FixedSizeBinary && dt.fixed_size() > 0));
+    if (!nested && !leaf)
+        return common::make_error<
+            "{}: cannot build a null column of type {} for column '{}' when "
+            "{}">(common::ErrorCode::Internal, who, type_name(dt.id), f.name,
+                  why);
+    Series out{new dftu_series()};
+    dftu_series& col = *out.handle();
+    col.type = dt.id;
+    col.encoding = Encoding::Flat;
+    col.params = dt.params;
+    for (const Field& field : dt.fields) {
+        DFTRACER_UTILS_TRY(Series child, no_rows_of(field, who, why));
+        if (dt.id == TypeId::Struct)
+            col.nested.push_back({adopt_series(child.release()), field.name});
+        else
+            col.set_child(adopt_series(child.release()));
     }
-    if (dt.id == TypeId::Struct && !dt.fields.empty()) {
-        dstd::Vector<dstd::String> names;
-        dstd::Vector<Series> children;
-        for (const Field& c : dt.fields) {
-            dstd::Optional<Series> child = empty_of(c.type);
-            if (!child) return dstd::nullopt;
-            names.push_back(c.name);
-            children.push_back(std::move(*child));
-        }
-        return Series::structs(dstd::Span<const dstd::String>(names),
-                               std::move(children));
-    }
-    return dstd::nullopt;
+    return out;
 }
 
 inline dstd::Result<Series> null_column_of(const Field& f, std::int64_t rows,
                                            dstd::StringView who,
                                            dstd::StringView why) {
-    const DataType& dt = f.type;
-    if (dstd::Optional<Series> nested = empty_nested_of(dt)) {
-        if (rows == 0) return std::move(*nested);
-        return null_column_like(*nested, rows);
-    }
-    const bool list_like = dt.id == TypeId::List ||
-                           dt.id == TypeId::LargeList || dt.id == TypeId::Map ||
-                           dt.id == TypeId::FixedSizeList;
-    if ((list_like && dt.fields.size() == 1) || dt.id == TypeId::Struct) {
-        // Null rows hold no elements, but a fixed-size list row still spans
-        // its width in the child.
-        auto* col = new dftu_series();
-        Series out{col};
-        col->type = dt.id;
-        col->encoding = Encoding::Flat;
-        col->length = rows;
-        col->params = dt.params;
-        if (rows > 0) {
-            col->validity =
-                zero_buffer(static_cast<std::size_t>((rows + 7) / 8));
-            col->null_count = rows;
-        }
-        if (dt.id == TypeId::Struct) {
-            for (const Field& field : dt.fields) {
-                dstd::Result<Series> c = null_column_of(field, rows, who, why);
-                if (!c) return c.error();
-                col->nested.push_back({adopt_series(c->release()), field.name});
-            }
-            return out;
-        }
-        const std::int64_t elems =
-            dt.id == TypeId::FixedSizeList ? rows * dt.fixed_size() : 0;
-        dstd::Result<Series> c = null_column_of(dt.fields[0], elems, who, why);
-        if (!c) return c.error();
-        col->set_child(adopt_series(c->release()));
-        if (dt.id != TypeId::FixedSizeList)
-            col->offsets = zero_buffer(offsets_bytes(dt.id, rows));
-        return out;
-    }
-    const bool large =
-        dt.id == TypeId::LargeString || dt.id == TypeId::LargeBinary;
-    const bool fixed = dt.id == TypeId::FixedSizeBinary && dt.fixed_size() > 0;
-    const bool rebuildable =
-        dt.fields.empty() &&
-        (byte_width(dt.id).has_value() || dt.id == TypeId::String ||
-         dt.id == TypeId::Binary || large || fixed);
-    if (!rebuildable)
-        return common::make_error<
-            "{}: cannot build a null column of type {} for column '{}' when "
-            "{}">(common::ErrorCode::Internal, who, type_name(dt.id), f.name,
-                  why);
-    if (fixed) {
-        // byte_width has no width for FixedSizeBinary; the type carries it.
-        const std::size_t bytes = static_cast<std::size_t>(rows) *
-                                  static_cast<std::size_t>(dt.fixed_size());
-        auto* col = new dftu_series();
-        col->type = dt.id;
-        col->encoding = Encoding::Flat;
-        col->length = rows;
-        col->set_fixed_size(dt.fixed_size());
-        col->data = zero_buffer(bytes == 0 ? 1 : bytes);
-        if (rows > 0)
-            col->validity =
-                zero_buffer(static_cast<std::size_t>((rows + 7) / 8));
-        col->null_count = rows;
-        return Series{col};
-    }
-    Series s = Series::nulls(dt.id, rows);
-    s.handle()->params = dt.params;
-    return s;
+    DFTRACER_UTILS_TRY(const Series none, no_rows_of(f, who, why));
+    return try_null_column_like(none, rows);
 }
 
 /// null_column_of, with nulls of no type for a column that the plan cannot
@@ -277,7 +207,7 @@ inline dstd::Result<Series> null_column_of(const Field& f, std::int64_t rows,
 inline dstd::Result<Series> open_null_column(const Field& f, std::int64_t rows,
                                              dstd::StringView who,
                                              dstd::StringView why) {
-    if (f.type.id == TypeId::Unknown) return untyped_nulls(rows);
+    if (f.type.id == TypeId::Unknown) return try_untyped_nulls(rows);
     return null_column_of(f, rows, who, why);
 }
 
@@ -306,42 +236,14 @@ inline std::int64_t end_place(const Morsel& m) {
            (m.ids == RowIds::Rows ? std::max<std::int64_t>(m.rows, 1) : 1);
 }
 
-// The rows [off, off + len) of a morsel, also for list and struct columns.
-inline Morsel slice_morsel(const Morsel& m, std::int64_t off,
-                           std::int64_t len) {
-    DataFrame tmp;
-    tmp.names.assign(m.columns.size(), dstd::SharedString());
-    for (const Series& c : m.columns) tmp.columns.push_back(c.share());
-    DataFrame s = tmp.slice(off, len);
-    Morsel out;
-    out.rows = len;
-    out.take_ids(m, off);
-    out.columns.reserve(s.columns.size());
-    const bool capped = memory::explicit_hard_cap() != 0;
-    for (const Series& c : s.columns) {
-        // Under the hard cap a text or binary dictionary or view slice is made
-        // FLAT only when the room is there; else it stays a slice of the same
-        // buffers, and the op that reads it admits its own copy. Other types
-        // are read as FLAT, so they are always made FLAT.
-        if (capped && is_text_by_ref(c)) {
-            const memory::Reservation room =
-                memory::detail::current_pool().try_reserve(
-                    spill::flat_bytes(c));
-            out.columns.push_back(room ? c.materialize() : c.share());
-            continue;
-        }
-        out.columns.push_back(c.materialize());
-    }
-    return out;
-}
-
-// The bytes slice_morsel copies for `len` rows of `m` from `off`: a validity
-// bitmap, bool bits, and each column that is not FLAT made FLAT with an index
-// a row, but for a text dictionary or view, which stays shared with no room.
-// Only the rows asked for count, as a few can hold most of the text.
-inline std::size_t slice_copy_bytes(const Morsel& m, std::int64_t len,
-                                    std::int64_t off = 0) {
-    if (m.rows <= 0 || len <= 0) return 0;
+// The bytes try_slice_morsel copies for `len` rows of `m` from `off`: a
+// validity bitmap, bool bits, and each column that is not FLAT made FLAT with
+// an index a row, but for a text dictionary or view, which stays shared with no
+// room. Only the rows asked for count, as a few can hold most of the text.
+inline dstd::Result<std::size_t> slice_copy_bytes(const Morsel& m,
+                                                  std::int64_t len,
+                                                  std::int64_t off = 0) {
+    if (m.rows <= 0 || len <= 0) return std::size_t{0};
     const auto rows = static_cast<std::size_t>(m.rows);
     const auto n = static_cast<std::size_t>(len);
     const std::size_t bitmap = (n + 7) / 8;
@@ -359,7 +261,10 @@ inline std::size_t slice_copy_bytes(const Morsel& m, std::int64_t len,
             if (t == TypeId::Bool) need = dstd::bits::add_sat(need, bitmap);
             continue;
         }
-        const Series part = is_nested(t) ? Series{} : c.slice(off, len);
+        Series part;
+        if (!is_nested(t)) {
+            DFTRACER_UTILS_TRY(part, try_slice(*c.handle(), off, len));
+        }
         if (part.valid() && part.encoding() == Encoding::Flat) continue;
         need = dstd::bits::add_sat(
             need, dstd::bits::add_sat(
@@ -480,13 +385,14 @@ inline std::size_t slice_repack_bytes(const dftu_series& s, std::int64_t off,
     return slice_repack_bytes(s, off, len, ok);
 }
 
-// As slice_morsel, but under the hard cap its copies are asked first, and the
-// OutOfMemory error comes back when the room is not there.
+// The rows [off, off + len) of a morsel, also for list and struct columns.
+// Under the hard cap the room for its copies is asked first.
 inline dstd::Result<Morsel> try_slice_morsel(const Morsel& m, std::int64_t off,
                                              std::int64_t len) {
     memory::Reservation room;
     if (memory::explicit_hard_cap() != 0) {
-        const std::size_t need = slice_copy_bytes(m, len, off);
+        DFTRACER_UTILS_TRY(const std::size_t need,
+                           slice_copy_bytes(m, len, off));
         if (need != 0) {
             room = memory::detail::current_pool().try_reserve(need);
             if (!room)
@@ -496,7 +402,34 @@ inline dstd::Result<Morsel> try_slice_morsel(const Morsel& m, std::int64_t off,
                         dstd::Condition::OutOfMemory, need));
         }
     }
-    return slice_morsel(m, off, len);
+    DataFrame whole;
+    whole.names.assign(m.columns.size(), dstd::SharedString());
+    whole.columns.reserve(m.columns.size());
+    for (const Series& c : m.columns) whole.columns.push_back(c.share());
+    DFTRACER_UTILS_TRY(const DataFrame s, try_slice({}, whole, off, len));
+    Morsel out;
+    out.rows = len;
+    out.take_ids(m, off);
+    out.columns.reserve(s.columns.size());
+    const bool capped = memory::explicit_hard_cap() != 0;
+    for (const Series& c : s.columns) {
+        // Under the hard cap a text or binary dictionary or view slice is made
+        // FLAT only when the room is there; else it stays a slice of the same
+        // buffers, and the op that reads it admits its own copy. Other types
+        // are read as FLAT, so they are always made FLAT.
+        if (capped && is_text_by_ref(c)) {
+            const memory::Reservation flat_room =
+                memory::detail::current_pool().try_reserve(
+                    spill::flat_bytes(c));
+            if (!flat_room) {
+                out.columns.push_back(c.share());
+                continue;
+            }
+        }
+        DFTRACER_UTILS_TRY(Series flat, try_materialize(*c.handle()));
+        out.columns.push_back(std::move(flat));
+    }
+    return out;
 }
 
 // ---- output morsels within the budget ----
@@ -721,13 +654,14 @@ class ExpansionGovernor {
 };
 
 // The columns `idx` of `cols`, flat, for row keys and comparisons.
-inline dstd::Vector<Series> key_columns(dstd::Span<const Series> cols,
-                                        dstd::Span<const std::size_t> idx) {
+inline dstd::Result<dstd::Vector<Series>> key_columns(
+    dstd::Span<const Series> cols, dstd::Span<const std::size_t> idx) {
     dstd::Vector<Series> out;
     out.reserve(idx.size());
-    for (std::size_t c : idx)
-        out.push_back(cols[c].is_flat() ? cols[c].share()
-                                        : cols[c].materialize());
+    for (std::size_t c : idx) {
+        DFTRACER_UTILS_TRY(Series flat, try_materialize(*cols[c].handle()));
+        out.push_back(std::move(flat));
+    }
     return out;
 }
 
@@ -750,8 +684,9 @@ inline bool has_rest(dstd::Span<const dstd::SharedString> sch) {
 
 // The fields of a rest column as named columns, flat. With a `cache` the
 // names come from it.
-inline DataFrame rest_fields(const Series& rest, NameCache* cache = nullptr) {
-    const Series flat = rest.materialize();
+inline dstd::Result<DataFrame> rest_fields(const Series& rest,
+                                           NameCache* cache = nullptr) {
+    DFTRACER_UTILS_TRY(const Series flat, try_materialize(*rest.handle()));
     DataFrame out;
     for (std::int64_t f = 0; f < flat.num_children(); ++f) {
         const dstd::String name = flat.field_name(f);
@@ -775,11 +710,16 @@ inline DataFrame rest_to_back(DataFrame f) {
     return f;
 }
 
-inline Morsel morsel_of(DataFrame&& f) {
+// The columns of `f`, FLAT, as a morsel of the operation `op`.
+inline MorselResult morsel_of(dstd::StringView op, const DataFrame& f) {
     Morsel out;
     out.rows = f.num_rows();
     out.columns.reserve(f.columns.size());
-    for (const Series& c : f.columns) out.columns.push_back(c.materialize());
+    for (const Series& c : f.columns) {
+        DFTRACER_UTILS_TRY(Series flat,
+                           named(op, try_materialize(*c.handle())));
+        out.columns.push_back(std::move(flat));
+    }
     return out;
 }
 
@@ -804,91 +744,40 @@ class PrefetchCursor : public Cursor {
     }
 };
 
-// A cursor that passes each morsel of `in_` through `Derived::apply`, which
-// returns a MorselResult. Derived befriends the base to keep apply private.
-template <class Derived>
-class MapCursor : public PrefetchCursor {
+// A cursor that lets its state go at its end, as a caller can keep it long
+// after its last row. Its end or its error runs `close` once, and each later
+// call gives that end or error again, so a step that can fail after it took
+// rows of its input belongs in one.
+class HeldEndCursor : public PrefetchCursor {
    public:
-    void prefetch() override { start_scan(*in_); }
-
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        auto task = in_->next(max_rows);
-        auto m = co_await std::move(task).or_fail();
-        if (!m) co_return dstd::nullopt;
-        co_return static_cast<Derived*>(this)->apply(std::move(*m));
-    }
-
-    bool try_next(std::int64_t max_rows, MorselResult& out) override {
-        MorselResult m;
-        if (!in_->try_next(max_rows, m)) return false;
-        out = map_morsel(std::move(m), [&](Morsel&& x) {
-            return static_cast<Derived*>(this)->apply(std::move(x));
-        });
-        return true;
-    }
+    void prefetch() override {}
 
    protected:
-    explicit MapCursor(dstd::UniquePtr<Cursor> in) : in_(std::move(in)) {}
-    dstd::UniquePtr<Cursor> in_;
-};
+    // Frees the state first, then clears its charge.
+    virtual void close() {}
+    // The name in an OutOfMemory error of a step that does not name its own.
+    virtual dstd::StringView step_name() const { return {}; }
 
-// As MapCursor for a step that drops rows: a morsel that `Derived::apply`
-// reduces to no rows contributed nothing, so both next and try_next go on to
-// the following morsel. try_next returns false the moment upstream cannot
-// answer synchronously, leaving nothing consumed-but-unaccounted-for behind.
-//
-// A step with an `end_check()` runs it once the input has ended, and what it
-// returns (an error, or no morsel) is the end of the stream.
-template <class Derived>
-class RowFilterCursor : public Cursor {
-   public:
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        for (;;) {
-            auto task = in_->next(max_rows);
-            auto m = co_await std::move(task).or_fail();
-            if (!m) break;
-            MorselResult filtered =
-                static_cast<Derived*>(this)->apply(std::move(*m));
-            if (!filtered || *filtered) co_return filtered;
+    bool has_ended() const noexcept { return ended_; }
+    MorselResult last() const {
+        if (failed_) return *failed_;
+        return dstd::Optional<Morsel>{};
+    }
+    // Every answer goes through it.
+    void note(MorselResult& out) {
+        if (out && *out) return;
+        if (!out) {
+            // The error of an input has a name already.
+            out = named_bare(step_name(), std::move(out));
+            failed_ = out.error();
         }
-        co_return ended();
+        ended_ = true;
+        close();
     }
-
-    bool try_next(std::int64_t max_rows, MorselResult& out) override {
-        for (;;) {
-            MorselResult m;
-            if (!in_->try_next(max_rows, m)) return false;
-            if (!m) {
-                out = std::move(m);
-                return true;
-            }
-            if (!*m) {
-                out = ended();
-                return true;
-            }
-            MorselResult filtered =
-                static_cast<Derived*>(this)->apply(std::move(**m));
-            if (!filtered || *filtered) {
-                out = std::move(filtered);
-                return true;
-            }
-        }
-    }
-
-    dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
-        return in_->out_names();
-    }
-
-   protected:
-    explicit RowFilterCursor(dstd::UniquePtr<Cursor> in) : in_(std::move(in)) {}
-    dstd::UniquePtr<Cursor> in_;
 
    private:
-    MorselResult ended() const {
-        if constexpr (requires(const Derived& d) { d.end_check(); })
-            return static_cast<const Derived*>(this)->end_check();
-        return dstd::nullopt;
-    }
+    dstd::Optional<dstd::Error> failed_;
+    bool ended_ = false;
 };
 
 // A frame of no rows with the columns of `schema`, or none when one of them has
@@ -921,15 +810,11 @@ coro::AsyncGenerator<dstd::Result<DataFrame>> stream_typed(
 coro::AsyncGenerator<dstd::Result<DataFrame>> stream_unordered(
     const LazyFrame& plan, std::int64_t batch_size, bool typed);
 
-// A cursor that lets its state go at its end, as a caller can keep it long
-// after its last row. `pull` gives the rows. Its end or its error runs `close`
-// once, and each later call gives that end or error again.
-class EndingCursor : public PrefetchCursor {
+// A HeldEndCursor whose `pull` gives the rows.
+class EndingCursor : public HeldEndCursor {
    public:
-    void prefetch() override {}
-
     coro::CoroTask<MorselResult> next(std::int64_t max_rows) final {
-        if (ended_) co_return last();
+        if (has_ended()) co_return last();
         MorselResult out;
         // Never asks try_pull(): it can have left a read of the input that only
         // the input's next() ends. The frames go before the state they read.
@@ -948,7 +833,7 @@ class EndingCursor : public PrefetchCursor {
     }
 
     bool try_next(std::int64_t max_rows, MorselResult& out) final {
-        if (ended_) {
+        if (has_ended()) {
             out = last();
             return true;
         }
@@ -965,31 +850,113 @@ class EndingCursor : public PrefetchCursor {
     virtual coro::CoroTask<MorselResult> pull(std::int64_t max_rows) = 0;
     // The try_next() of a cursor that can answer from what it holds.
     virtual bool try_pull(std::int64_t, MorselResult&) { return false; }
-    // Frees the state first, then clears its charge.
-    virtual void close() = 0;
 
    private:
-    MorselResult last() const {
-        if (failed_) return *failed_;
-        return dstd::Optional<Morsel>{};
-    }
-
-    void note(const MorselResult& out) {
-        if (out && *out) return;
-        if (!out) failed_ = out.error();
-        ended_ = true;
-        close();
-    }
-
-    dstd::Optional<dstd::Error> failed_;
     bool built_ = false;
-    bool ended_ = false;
+};
+
+// A cursor that passes each morsel of `in_` through `Derived::apply`, which
+// returns a MorselResult. Derived befriends the base to keep apply private.
+template <class Derived>
+class MapCursor : public HeldEndCursor {
+   public:
+    void prefetch() override { start_scan(*in_); }
+
+    coro::CoroTask<MorselResult> next(std::int64_t max_rows) final {
+        if (has_ended()) co_return last();
+        auto task = in_->next(max_rows);
+        MorselResult read = co_await std::move(task);
+        MorselResult out = map(std::move(read));
+        note(out);
+        co_return out;
+    }
+
+    bool try_next(std::int64_t max_rows, MorselResult& out) final {
+        if (has_ended()) {
+            out = last();
+            return true;
+        }
+        MorselResult m;
+        if (!in_->try_next(max_rows, m)) return false;
+        out = map(std::move(m));
+        note(out);
+        return true;
+    }
+
+   protected:
+    explicit MapCursor(dstd::UniquePtr<Cursor> in) : in_(std::move(in)) {}
+
+    dstd::UniquePtr<Cursor> in_;
+
+   private:
+    MorselResult map(MorselResult m) {
+        return map_morsel(std::move(m), [&](Morsel&& x) {
+            return static_cast<Derived*>(this)->apply(std::move(x));
+        });
+    }
+};
+
+// As MapCursor for a step that drops rows: a morsel that `Derived::apply`
+// reduces to no rows is passed over. A step with an `end_check()` runs it once
+// the input has ended, and what it returns (an error, or no morsel) is the end
+// of the stream.
+template <class Derived>
+class RowFilterCursor : public HeldEndCursor {
+   public:
+    coro::CoroTask<MorselResult> next(std::int64_t max_rows) final {
+        if (has_ended()) co_return last();
+        MorselResult out;
+        for (bool is_done = false; !is_done;) {
+            auto task = in_->next(max_rows);
+            out = co_await std::move(task);
+            is_done = filter(out);
+        }
+        note(out);
+        co_return out;
+    }
+
+    bool try_next(std::int64_t max_rows, MorselResult& out) final {
+        if (has_ended()) {
+            out = last();
+            return true;
+        }
+        MorselResult m;
+        do {
+            if (!in_->try_next(max_rows, m)) return false;
+        } while (!filter(m));
+        out = std::move(m);
+        note(out);
+        return true;
+    }
+
+    dstd::Optional<dstd::Vector<dstd::String>> out_names() const override {
+        return in_->out_names();
+    }
+
+   protected:
+    explicit RowFilterCursor(dstd::UniquePtr<Cursor> in) : in_(std::move(in)) {}
+
+    dstd::UniquePtr<Cursor> in_;
+
+   private:
+    // Makes `m`, an answer of the input, the answer of this cursor. False when
+    // no row of it is left, so the next one is asked for.
+    bool filter(MorselResult& m) {
+        if (!m) return true;
+        if (!*m) {
+            if constexpr (requires(const Derived& d) { d.end_check(); })
+                m = static_cast<const Derived*>(this)->end_check();
+            return true;
+        }
+        m = static_cast<Derived*>(this)->apply(std::move(**m));
+        return !m || *m;
+    }
 };
 
 // ---- cursors ----------------------------------------------------------------
 
-// agg_merge grows the merged state's tables with no way to fail, so under a
-// hard cap their room is asked first: a table that doubles holds its old and
+// Under a hard cap the room for the tables that agg_merge grows is asked
+// first: a table that doubles holds its old and
 // new arrays at once, so four times the bytes of both states, and a growing
 // sketch can widen to its full size (`sketch_growth`). False when the cap has
 // no room.
@@ -1101,26 +1068,31 @@ inline bool pairs_pay(dstd::Span<const AggStatePtr> parts) {
 
 // Merges neighbouring partials in pairs on the pool, each left one taking its
 // right one, until one partial is left: the merges keep the partials' order,
-// so the result is the serial merge's, with a critical path of log2 merges.
-inline void merge_in_pairs(dstd::Vector<AggStatePtr>& parts) {
+// so the result is the serial merge's, with a critical path of log2 merges. The
+// partials are not for use after an error.
+inline dstd::Result<void> merge_in_pairs(dstd::Vector<AggStatePtr>& parts) {
+    TaskRefusals failed;
     std::size_t n = 0;
     for (AggStatePtr& p : parts)
         if (p) parts[n++] = std::move(p);
     parts.resize(n);
     for (std::size_t step = 1; step < n; step *= 2) {
         const std::size_t pairs = (n + 2 * step - 1) / (2 * step);
-        parallel_for(static_cast<std::int64_t>(pairs), 1,
-                     [&](std::int64_t bi, std::int64_t ei) {
-                         for (std::int64_t j = bi; j < ei; ++j) {
-                             const auto l =
-                                 static_cast<std::size_t>(j) * 2 * step;
-                             const std::size_t r = l + step;
-                             if (r >= n) continue;
-                             agg_merge(*parts[l], *parts[r]);
-                             parts[r].reset();
-                         }
-                     });
+        parallel_for(
+            static_cast<std::int64_t>(pairs), 1,
+            [&](std::int64_t bi, std::int64_t ei) {
+                for (std::int64_t j = bi; j < ei; ++j) {
+                    const auto l = static_cast<std::size_t>(j) * 2 * step;
+                    const std::size_t r = l + step;
+                    if (r >= n) continue;
+                    if (!failed.granted(agg_merge(*parts[l], *parts[r])))
+                        return;
+                    parts[r].reset();
+                }
+            });
+        DFTRACER_UTILS_TRY_VOID(failed.result());
     }
+    return {};
 }
 
 // Cuts batch[at] in two halves that share its buffers, so a morsel the
@@ -1249,7 +1221,8 @@ inline coro::CoroTask<dstd::Result<void>> accumulate_batches(
                             ? fold_wide(*part, batch[z], row_base[z])
                             : accumulate(*part, batch[z], row_base[z]);
                     if (!folded) co_return folded.error();
-                    agg_merge(*state, *part);
+                    auto merged = agg_merge(*state, *part);
+                    if (!merged) co_return merged.error();
                     sum_bound = SUM_LIMIT;
                 }
             } else {
@@ -1367,10 +1340,15 @@ inline coro::CoroTask<dstd::Result<void>> accumulate_batches(
                         }
                     }
                     if (!serial && !capped && partials.size() > 2 &&
-                        pairs_pay(partials))
-                        merge_in_pairs(partials);
-                    for (auto& p : partials)
-                        if (p) agg_merge(*state, *p);
+                        pairs_pay(partials)) {
+                        auto paired = merge_in_pairs(partials);
+                        if (!paired) co_return paired.error();
+                    }
+                    for (auto& p : partials) {
+                        if (!p) continue;
+                        auto merged = agg_merge(*state, *p);
+                        if (!merged) co_return merged.error();
+                    }
                     lo = hi;
                 }
             }
@@ -1381,21 +1359,18 @@ inline coro::CoroTask<dstd::Result<void>> accumulate_batches(
     co_return dstd::Result<void>{};
 }
 
-// A cursor that gives one error and then nothing, for a Source::scan that
-// cannot fail any other way.
+// A cursor that gives one error, for a Source::scan that cannot fail any other
+// way.
 class ErrorCursor final : public Cursor {
    public:
     explicit ErrorCursor(dstd::Error error) : error_(std::move(error)) {}
 
     coro::CoroTask<MorselResult> next(std::int64_t) override {
-        if (done_) co_return MorselResult(dstd::nullopt);
-        done_ = true;
         co_return error_;
     }
 
    private:
     dstd::Error error_;
-    bool done_ = false;
 };
 
 // One held morsel, then the rest of `in`, which is null when it has ended.
@@ -1443,17 +1418,22 @@ class ProjectCursor : public Cursor {
 
 /// `rows` nulls for a key column that has no value there. A null has one key
 /// text whatever the type, so they need not have the type of the column.
-inline Series null_keys(std::int64_t rows) {
-    return Series::nulls(TypeId::Int8, rows);
+inline dstd::Result<Series> null_keys(std::int64_t rows) {
+    return try_nulls(TypeId::Int8, rows);
 }
 
 /// `cols` with @ref null_keys for each that has no value in its `rows` rows.
-inline dstd::Vector<Series> key_cells(dstd::Span<const Series> cols,
-                                      std::int64_t rows) {
+inline dstd::Result<dstd::Vector<Series>> key_cells(
+    dstd::Span<const Series> cols, std::int64_t rows) {
     dstd::Vector<Series> out;
     out.reserve(cols.size());
-    for (const Series& c : cols)
-        out.push_back(c.null_count() < rows ? c.share() : null_keys(rows));
+    for (const Series& c : cols) {
+        Series cells = c.share();
+        if (c.null_count() == rows) {
+            DFTRACER_UTILS_TRY(cells, null_keys(rows));
+        }
+        out.push_back(std::move(cells));
+    }
     return out;
 }
 
@@ -1483,14 +1463,13 @@ class JoinedCursor : public MapCursor<JoinedCursor> {
    private:
     friend class MapCursor<JoinedCursor>;
 
-    MorselResult apply(Morsel m) const {
+    MorselResult apply(Morsel&& m) const {
         for (std::size_t c = 0; c < joined_.size(); ++c) {
             if (!joined_[c].varies()) continue;
-            auto cells = converted(joined_[c], m.columns[c]);
-            if (!cells) return cells.error();
-            m.columns[c] = std::move(*cells);
+            DFTRACER_UTILS_TRY(m.columns[c],
+                               converted(joined_[c], m.columns[c]));
         }
-        return m;
+        return std::move(m);
     }
 
     dstd::Result<Series> converted(const JoinedColumn& joined,
@@ -1558,7 +1537,7 @@ class DistinctCells {
     explicit DistinctCells(dstd::StringView name) : joined_(name) {}
 
     dstd::Result<void> add(const Series& part) {
-        joined_.add(part);
+        DFTRACER_UTILS_TRY_VOID(joined_.add(part));
         // Two types may hold one value in different bytes, so each has its own
         // set, and equal cells of two of them meet in the joined column.
         DataType type = part.data_type();
@@ -1575,7 +1554,9 @@ class DistinctCells {
                 keep.push_back(i);
         if (is_float_id(part.type())) keep_zeros(part, own->zeros, keep);
         if (refusal.refused()) return refusal.error();
-        if (!keep.empty()) cells_.push_back(part.take(keep));
+        if (keep.empty()) return {};
+        DFTRACER_UTILS_TRY(Series cells, try_take(*part.handle(), keep));
+        cells_.push_back(std::move(cells));
         return {};
     }
 
@@ -1595,9 +1576,11 @@ class DistinctCells {
             if (!part) return part.error();
             parts.push_back(std::move(*part));
         }
-        auto all = concat_columns(column_ptrs(parts));
-        if (!all) return all.error();
-        return all->drop_nulls().unique().materialize();
+        DFTRACER_UTILS_TRY(const Series all,
+                           concat_columns(column_ptrs(parts)));
+        DFTRACER_UTILS_TRY(const Series values, try_drop_nulls(*all.handle()));
+        DFTRACER_UTILS_TRY(const Series found, try_unique(values));
+        return try_materialize(*found.handle());
     }
 
    private:
@@ -1683,12 +1666,12 @@ class InMemoryCursor : public Cursor {
         bool has_copies = false;
         std::size_t need = 0;
         for (const Series& c : columns) {
-            dftu_series* view = dftu_series_slice(c.handle(), off_, len);
-            if (!view) {
+            DFTRACER_UTILS_TRY(Series view, try_slice(*c.handle(), off_, len));
+            if (!view.valid()) {
                 has_copies = true;
                 need = add_sat(need, spill::range_gather_bytes(c, off_, len));
             }
-            cols.push_back(view ? Series(view) : Series());
+            cols.push_back(std::move(view));
         }
         room.reset();
         if (!has_copies) return {};
@@ -1697,11 +1680,13 @@ class InMemoryCursor : public Cursor {
                                                  sizeof(std::int64_t)));
         room = room_beside(&none, need);
         if (!room) return no_slice_room(need);
-        dstd::Vector<std::int64_t> indices;
-        indices.reserve(static_cast<std::size_t>(len));
-        for (std::int64_t i = 0; i < len; ++i) indices.push_back(off_ + i);
+        DataFrame nested;
         for (std::size_t k = 0; k < columns.size(); ++k)
-            if (!cols[k].handle()) cols[k] = columns[k].take(indices);
+            if (!cols[k].handle()) nested.columns.push_back(columns[k].share());
+        DFTRACER_UTILS_TRY(nested, try_slice({}, nested, off_, len));
+        auto copied = nested.columns.begin();
+        for (Series& c : cols)
+            if (!c.handle()) c = std::move(*copied++);
         return {};
     }
 
@@ -1719,11 +1704,12 @@ class InMemoryCursor : public Cursor {
         m.rows = len;
         // The whole frame is shared, not sliced.
         if (memory::explicit_hard_cap() == 0 || (off_ == 0 && len == n_)) {
-            DataFrame chunk = frame_->slice(off_, len);
+            DFTRACER_UTILS_TRY(DataFrame chunk,
+                               try_slice("scan", *frame_, off_, len));
             m.columns.reserve(chunk.columns.size());
             for (Series& c : chunk.columns) m.columns.push_back(std::move(c));
         } else {
-            auto sliced = slice_capped(len, m.columns);
+            auto sliced = named("scan", slice_capped(len, m.columns));
             if (!sliced) return sliced.error();
         }
         off_ += len;

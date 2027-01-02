@@ -16,6 +16,7 @@
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
+#include <dftracer/utils/dataframe/internal/text_writer.h>
 #include <dftracer/utils/dataframe/udaf_adapter.h>
 #include <dftracer/utils/dstd/base64.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -90,13 +91,13 @@ dstd::Vector<AggSpec> mixed_specs() {
 }
 
 DataFrame sorted_frame(dataframe::AggState& state, dstd::StringView key) {
-    dataframe::agg_sort_groups(state);
-    return dataframe::agg_finalize(state, key);
+    dftu_utils_test::ok(dataframe::agg_sort_groups(state));
+    return dftu_utils_test::ok(dataframe::agg_finalize(state, key));
 }
 
 DataFrame coarsened_to_k1(const dataframe::AggState& fine) {
-    auto coarse = dataframe::agg_regroup(
-        fine, dftu_utils_test::span_of<std::int32_t>({0}));
+    auto coarse = dftu_utils_test::ok(dataframe::agg_regroup(
+        fine, dftu_utils_test::span_of<std::int32_t>({0})));
     return sorted_frame(*coarse, "k1");
 }
 
@@ -123,7 +124,7 @@ TEST_CASE("group_agg_state + agg_finalize matches group_agg") {
     Sample s(4096);
     auto st = dftu_utils_test::ok(
         dataframe::group_agg_state(s.keys1, s.values, mixed_specs()));
-    DataFrame a = dataframe::agg_finalize(*st, "k1");
+    DataFrame a = dftu_utils_test::ok(dataframe::agg_finalize(*st, "k1"));
     DataFrame b = dftu_utils_test::ok(dataframe::group_agg(
         s.keys1, s.values, mixed_specs(), dstd::Vector<dstd::String>{"k1"}));
     REQUIRE(a.num_rows() == b.num_rows());
@@ -261,12 +262,12 @@ TEST_CASE("agg_regroup with bucket_recut coarsens the time grain") {
 
     auto fine =
         dftu_utils_test::ok(dataframe::group_agg_state(keys, values, specs));
-    auto coarse = dataframe::agg_regroup(
-        *fine, dftu_utils_test::span_of<std::int32_t>({0, 1}),
-        /*bucket_recut=*/20);
-    dataframe::agg_sort_groups(*coarse);
-    DataFrame got = dataframe::agg_finalize(
-        *coarse, dstd::Vector<dstd::String>{"bucket", "grp"});
+    constexpr std::int64_t GRAIN = 20;
+    auto coarse = dftu_utils_test::ok(dataframe::agg_regroup(
+        *fine, dftu_utils_test::span_of<std::int32_t>({0, 1}), GRAIN));
+    dftu_utils_test::ok(dataframe::agg_sort_groups(*coarse));
+    DataFrame got = dftu_utils_test::ok(dataframe::agg_finalize(
+        *coarse, dstd::Vector<dstd::String>{"bucket", "grp"}));
 
     // Direct: floor each bucket to grain 20 up front, then group.
     dstd::Vector<std::int64_t> cb(n);
@@ -277,9 +278,9 @@ TEST_CASE("agg_regroup with bucket_recut coarsens the time grain") {
     dstd::Vector<const Series*> ckeys{&scb, &sg};
     auto direct =
         dftu_utils_test::ok(dataframe::group_agg_state(ckeys, values, specs));
-    dataframe::agg_sort_groups(*direct);
-    DataFrame want = dataframe::agg_finalize(
-        *direct, dstd::Vector<dstd::String>{"bucket", "grp"});
+    dftu_utils_test::ok(dataframe::agg_sort_groups(*direct));
+    DataFrame want = dftu_utils_test::ok(dataframe::agg_finalize(
+        *direct, dstd::Vector<dstd::String>{"bucket", "grp"}));
 
     REQUIRE(got.num_rows() == want.num_rows());
     check_columns_match(got, want,
@@ -398,7 +399,7 @@ TEST_CASE("AggState dyn: merge unions disjoint and overlapping names") {
     auto b = dataframe::agg_new({AggSpec{AggOp::Count, -1, "n"}}, dyn_specs());
     dftu_utils_test::ok(agg_accumulate(
         *b, s.keys, {}, dstd::Vector<AggDynInput>{{"y", &s.sy}, {"w", &sw}}));
-    dataframe::agg_merge(*a, *b);
+    dftu_utils_test::ok(dataframe::agg_merge(*a, *b));
     DataFrame r = sorted_frame(*a, "k");
 
     // Union of names: w, x, y (sorted). y was seen in both, so its count is the
@@ -422,9 +423,9 @@ TEST_CASE("AggState dyn: serialize/deserialize round-trips the side-table") {
                        dstd::Vector<AggDynInput>{{"x", &s.sx}, {"y", &s.sy}}));
     DataFrame want = sorted_frame(*st, "k");
 
-    dstd::String blob = dataframe::agg_serialize(*st);
+    dstd::String blob = dftu_utils_test::ok(dataframe::agg_serialize(*st));
     auto back = dftu_utils_test::ok(dataframe::agg_deserialize(blob));
-    DataFrame got = dataframe::agg_finalize(*back, "k");
+    DataFrame got = dftu_utils_test::ok(dataframe::agg_finalize(*back, "k"));
 
     REQUIRE(got.names == want.names);
     REQUIRE(got.num_rows() == want.num_rows());
@@ -442,7 +443,7 @@ TEST_CASE("agg_deserialize refuses a corrupt zero-only sketch") {
     const Series* col[] = {&k};
     auto st = dftu_utils_test::ok(
         group_agg_state(col, col, {AggSpec{AggOp::Pct, 0, "q", 0.5}}));
-    auto blob = agg_serialize(*st);
+    auto blob = dftu_utils_test::ok(agg_serialize(*st));
     REQUIRE(agg_deserialize(blob));
     DDSketch s;
     s.add(0);
@@ -471,7 +472,7 @@ TEST_CASE("group estimates cover signed sketch growth and spill bytes") {
     dftu_utils_test::ok(agg_accumulate(*state, key, value, dyn, 0, 4));
     const auto live = agg_approx_bytes(*state);
     const auto growth = agg_sketch_growth_bytes(*state);
-    const auto blob = agg_serialize(*state, true);
+    const auto blob = dftu_utils_test::ok(agg_serialize(*state, true));
     CHECK(blob.size() <= live + agg_sketch_spill_bytes(*state, 0));
     auto back = dftu_utils_test::ok(agg_deserialize(blob, true));
     dftu_utils_test::ok(agg_accumulate(*state, key, value, dyn, 4, 64));
@@ -479,8 +480,8 @@ TEST_CASE("group estimates cover signed sketch growth and spill bytes") {
     CHECK(grown > live);
     CHECK(grown <= live + growth);
     CHECK(agg_sketch_growth_bytes(*state) < growth);
-    const auto dense = agg_finalize(*state, "k");
-    const auto sparse = agg_finalize(*back, "k");
+    const auto dense = dftu_utils_test::ok(agg_finalize(*state, "k"));
+    const auto sparse = dftu_utils_test::ok(agg_finalize(*back, "k"));
     for (const auto name : {"q", "q_x"}) {
         CHECK(std::abs(dense.column(name).data<double>()[0] + 1) <= 0.01);
         CHECK(dense.column(name).data<double>()[0] ==
@@ -500,13 +501,13 @@ TEST_CASE("AggState dyn: a Pct reduction round-trips its per-name sketch") {
                                  {{AggOp::Pct, 0.9, "p90_"}});
     dftu_utils_test::ok(
         agg_accumulate(*st, keys, {}, dstd::Vector<AggDynInput>{{"x", &sx}}));
-    DataFrame direct = dataframe::agg_finalize(*st, "k");
+    DataFrame direct = dftu_utils_test::ok(dataframe::agg_finalize(*st, "k"));
     const double q = direct.column("p90_x").data<double>()[0];
     CHECK(q == doctest::Approx(900.0).epsilon(0.02));
 
-    auto back = dftu_utils_test::ok(
-        dataframe::agg_deserialize(dataframe::agg_serialize(*st)));
-    DataFrame r = dataframe::agg_finalize(*back, "k");
+    auto back = dftu_utils_test::ok(dataframe::agg_deserialize(
+        dftu_utils_test::ok(dataframe::agg_serialize(*st))));
+    DataFrame r = dftu_utils_test::ok(dataframe::agg_finalize(*back, "k"));
     CHECK(r.column("p90_x").data<double>()[0] == doctest::Approx(q));
 }
 
@@ -536,14 +537,14 @@ TEST_CASE("a blob read in the other format is an error, not misread bytes") {
     Sample s(64);
     auto st = dftu_utils_test::ok(
         dataframe::group_agg_state(s.keys1, s.values, mixed_specs()));
-    dataframe::agg_sort_groups(*st);
-    auto compact_as_full =
-        dataframe::agg_deserialize(dataframe::agg_serialize(*st, true), false);
+    dftu_utils_test::ok(dataframe::agg_sort_groups(*st));
+    auto compact_as_full = dataframe::agg_deserialize(
+        dftu_utils_test::ok(dataframe::agg_serialize(*st, true)), false);
     REQUIRE_FALSE(compact_as_full.has_value());
     CHECK(common::errorcode_of(compact_as_full.error()) ==
           common::ErrorCode::Parse);
-    auto full_as_compact =
-        dataframe::agg_deserialize(dataframe::agg_serialize(*st), true);
+    auto full_as_compact = dataframe::agg_deserialize(
+        dftu_utils_test::ok(dataframe::agg_serialize(*st)), true);
     REQUIRE_FALSE(full_as_compact.has_value());
     CHECK(common::errorcode_of(full_as_compact.error()) ==
           common::ErrorCode::Parse);
@@ -553,9 +554,10 @@ TEST_CASE("a truncated or corrupt blob is an invalid argument") {
     Sample s(64);
     auto st = dftu_utils_test::ok(
         dataframe::group_agg_state(s.keys1, s.values, mixed_specs()));
-    dataframe::agg_sort_groups(*st);
+    dftu_utils_test::ok(dataframe::agg_sort_groups(*st));
     for (const bool compact : {false, true}) {
-        const dstd::String blob = dataframe::agg_serialize(*st, compact);
+        const dstd::String blob =
+            dftu_utils_test::ok(dataframe::agg_serialize(*st, compact));
         for (const std::size_t keep : {std::size_t{4}, std::size_t{7},
                                        blob.size() / 2, blob.size() - 1}) {
             auto cut = dataframe::agg_deserialize(
@@ -573,11 +575,12 @@ TEST_CASE("a blob of count and sum holds no bytes for other ops' fields") {
     auto st = dftu_utils_test::ok(dataframe::group_agg_state(
         s.keys1, s.values,
         {AggSpec{AggOp::Sum, 0, "sum"}, AggSpec{AggOp::Count, -1, "cnt"}}));
-    dataframe::agg_sort_groups(*st);
+    dftu_utils_test::ok(dataframe::agg_sort_groups(*st));
     // The raw texts, first/last, arg and bitwise parts add none of their
     // fields here; a byte any of them adds shows as a larger blob.
-    CHECK(dataframe::agg_serialize(*st).size() == 365);
-    CHECK(dataframe::agg_serialize(*st, true).size() == 229);
+    CHECK(dftu_utils_test::ok(dataframe::agg_serialize(*st)).size() == 365);
+    CHECK(dftu_utils_test::ok(dataframe::agg_serialize(*st, true)).size() ==
+          229);
 }
 
 TEST_CASE(
@@ -585,15 +588,17 @@ TEST_CASE(
     Sample s(4096);
     auto st = dftu_utils_test::ok(
         dataframe::group_agg_state(s.keys1, s.values, mixed_specs()));
-    dataframe::agg_sort_groups(*st);
-    const dstd::String full = dataframe::agg_serialize(*st);
-    const dstd::String compact = dataframe::agg_serialize(*st, true);
+    dftu_utils_test::ok(dataframe::agg_sort_groups(*st));
+    const dstd::String full =
+        dftu_utils_test::ok(dataframe::agg_serialize(*st));
+    const dstd::String compact =
+        dftu_utils_test::ok(dataframe::agg_serialize(*st, true));
     CHECK(compact.size() < full.size());
 
-    DataFrame a = dataframe::agg_finalize(
-        *dftu_utils_test::ok(dataframe::agg_deserialize(full)), "k1");
-    DataFrame b = dataframe::agg_finalize(
-        *dftu_utils_test::ok(dataframe::agg_deserialize(compact, true)), "k1");
+    DataFrame a = dftu_utils_test::ok(dataframe::agg_finalize(
+        *dftu_utils_test::ok(dataframe::agg_deserialize(full)), "k1"));
+    DataFrame b = dftu_utils_test::ok(dataframe::agg_finalize(
+        *dftu_utils_test::ok(dataframe::agg_deserialize(compact, true)), "k1"));
     REQUIRE(a.names == b.names);
     REQUIRE(a.num_rows() == b.num_rows());
     check_mixed_match(a, b, Cmp::Real);
@@ -608,10 +613,10 @@ TEST_CASE("agg_regroup over serialize/deserialize round-trip is exact") {
     auto rebuilt = dataframe::agg_new(mixed_specs());
     const std::int64_t ng = dataframe::agg_group_count(*fine);
     for (std::int64_t g = 0; g < ng; ++g) {
-        dstd::String blob =
-            dataframe::agg_serialize(*dataframe::agg_extract_group(*fine, g));
+        dstd::String blob = dftu_utils_test::ok(dataframe::agg_serialize(
+            *dftu_utils_test::ok(dataframe::agg_extract_group(*fine, g))));
         auto one = dftu_utils_test::ok(dataframe::agg_deserialize(blob));
-        dataframe::agg_merge(*rebuilt, *one);
+        dftu_utils_test::ok(dataframe::agg_merge(*rebuilt, *one));
     }
     DataFrame got = coarsened_to_k1(*rebuilt);
     DataFrame want = direct_by_k1(s);
@@ -647,8 +652,8 @@ dataframe::AggStatePtr dyn_full_state(dstd::Vector<AggDynSpec> specs,
     // The same batches regrouped into a fresh state, whose cells are FieldStats
     // unpacked from the light ones.
     auto st = dyn_light_state(specs, keys, inputs);
-    return dataframe::agg_regroup(*st,
-                                  dftu_utils_test::span_of<std::int32_t>({0}));
+    return dftu_utils_test::ok(dataframe::agg_regroup(
+        *st, dftu_utils_test::span_of<std::int32_t>({0})));
 }
 
 // Every column, bit for bit. The two layouts must not differ in one bit.
@@ -681,10 +686,11 @@ void check_same_dyn(dstd::Vector<AggDynSpec> specs,
                     dstd::Vector<AggDynInput> inputs) {
     auto light = dyn_light_state(specs, keys, inputs);
     auto full = dyn_full_state(specs, keys, inputs);
-    dataframe::agg_sort_groups(*light);
-    dataframe::agg_sort_groups(*full);
-    check_same_columns(dataframe::agg_finalize(*light, "k"),
-                       dataframe::agg_finalize(*full, "k"));
+    dftu_utils_test::ok(dataframe::agg_sort_groups(*light));
+    dftu_utils_test::ok(dataframe::agg_sort_groups(*full));
+    check_same_columns(
+        dftu_utils_test::ok(dataframe::agg_finalize(*light, "k")),
+        dftu_utils_test::ok(dataframe::agg_finalize(*full, "k")));
 }
 
 // k = {0,0,0,0,1,1,2,2}, a: Int64 with rows 1 and 4 null, b: Float64 with row
@@ -782,12 +788,13 @@ TEST_CASE("AggState dyn: a name fed two domains keeps the full cells") {
     dftu_utils_test::ok(agg_accumulate(*full, keys, {}));
     accumulate_dyn(*full, keys, {{"a", &sa}});
     accumulate_dyn(*full, keys, {{"a", &sf}});
-    dataframe::agg_sort_groups(*light);
-    dataframe::agg_sort_groups(*full);
-    check_same_columns(dataframe::agg_finalize(*light, "k"),
-                       dataframe::agg_finalize(*full, "k"));
+    dftu_utils_test::ok(dataframe::agg_sort_groups(*light));
+    dftu_utils_test::ok(dataframe::agg_sort_groups(*full));
+    check_same_columns(
+        dftu_utils_test::ok(dataframe::agg_finalize(*light, "k")),
+        dftu_utils_test::ok(dataframe::agg_finalize(*full, "k")));
 
-    DataFrame r = dataframe::agg_finalize(*light, "k");
+    DataFrame r = dftu_utils_test::ok(dataframe::agg_finalize(*light, "k"));
     // Every row of both batches counts, and the exact sum is the Int64 batch's.
     CHECK(r.column("n_a").data<std::int64_t>()[0] == 4);
     CHECK(r.column("sum_a").data<std::int64_t>()[0] == 3);
@@ -810,34 +817,38 @@ TEST_CASE("AggState dyn: merge unions names through both layouts") {
     auto ref = dataframe::agg_new({}, specs);
     accumulate_dyn(*ref, keys, {{"a", &sa}});
     accumulate_dyn(*ref, keys, {{"a", &sa}, {"b", &sb}});
-    dataframe::agg_sort_groups(*ref);
-    const DataFrame w = dataframe::agg_finalize(*ref, "k");
+    dftu_utils_test::ok(dataframe::agg_sort_groups(*ref));
+    const DataFrame w = dftu_utils_test::ok(dataframe::agg_finalize(*ref, "k"));
     CHECK(w.column("n_a").data<std::int64_t>()[0] == 4);
     CHECK(w.column("sum_a").data<std::int64_t>()[0] == 6);
 
     auto merged_light = dyn_light_state(specs, keys, {{"a", &sa}});
     auto other = dyn_light_state(specs, keys, {{"a", &sa}, {"b", &sb}});
-    dataframe::agg_merge(*merged_light, *other);
-    dataframe::agg_sort_groups(*merged_light);
-    check_same_columns(dataframe::agg_finalize(*merged_light, "k"), w);
+    dftu_utils_test::ok(dataframe::agg_merge(*merged_light, *other));
+    dftu_utils_test::ok(dataframe::agg_sort_groups(*merged_light));
+    check_same_columns(
+        dftu_utils_test::ok(dataframe::agg_finalize(*merged_light, "k")), w);
 
     auto into_full = dyn_full_state(specs, keys, {{"a", &sa}});
-    dataframe::agg_merge(*into_full, *other);
-    dataframe::agg_sort_groups(*into_full);
-    check_same_columns(dataframe::agg_finalize(*into_full, "k"), w);
+    dftu_utils_test::ok(dataframe::agg_merge(*into_full, *other));
+    dftu_utils_test::ok(dataframe::agg_sort_groups(*into_full));
+    check_same_columns(
+        dftu_utils_test::ok(dataframe::agg_finalize(*into_full, "k")), w);
 
     // A full other, one pass of both names, into a fresh destination. The same
     // batches folded once into one state.
     auto one_pass = dataframe::agg_new({}, specs);
     accumulate_dyn(*one_pass, keys, {{"a", &sa}, {"b", &sb}});
-    dataframe::agg_sort_groups(*one_pass);
-    const DataFrame w1 = dataframe::agg_finalize(*one_pass, "k");
+    dftu_utils_test::ok(dataframe::agg_sort_groups(*one_pass));
+    const DataFrame w1 =
+        dftu_utils_test::ok(dataframe::agg_finalize(*one_pass, "k"));
 
     auto into_light = dataframe::agg_new({}, specs);
     auto full_other = dyn_full_state(specs, keys, {{"a", &sa}, {"b", &sb}});
-    dataframe::agg_merge(*into_light, *full_other);
-    dataframe::agg_sort_groups(*into_light);
-    check_same_columns(dataframe::agg_finalize(*into_light, "k"), w1);
+    dftu_utils_test::ok(dataframe::agg_merge(*into_light, *full_other));
+    dftu_utils_test::ok(dataframe::agg_sort_groups(*into_light));
+    check_same_columns(
+        dftu_utils_test::ok(dataframe::agg_finalize(*into_light, "k")), w1);
 }
 
 TEST_CASE("AggState dyn: the light cells round-trip a blob") {
@@ -848,27 +859,32 @@ TEST_CASE("AggState dyn: the light cells round-trip a blob") {
                                          {AggOp::Max, 0.0, "max_"},
                                          {AggOp::Std, 0.0, "std_"}};
     auto st = dyn_light_state(specs, d.keys, {{"a", &d.sa}, {"b", &d.sb}});
-    dataframe::agg_sort_groups(*st);
-    const DataFrame want = dataframe::agg_finalize(*st, "k");
-    const dstd::String blob = dataframe::agg_serialize(*st);
+    dftu_utils_test::ok(dataframe::agg_sort_groups(*st));
+    const DataFrame want =
+        dftu_utils_test::ok(dataframe::agg_finalize(*st, "k"));
+    const dstd::String blob =
+        dftu_utils_test::ok(dataframe::agg_serialize(*st));
     check_same_columns(
-        dataframe::agg_finalize(
-            *dftu_utils_test::ok(dataframe::agg_deserialize(blob)), "k"),
+        dftu_utils_test::ok(dataframe::agg_finalize(
+            *dftu_utils_test::ok(dataframe::agg_deserialize(blob)), "k")),
         want);
     check_same_columns(
-        dataframe::agg_finalize(*dftu_utils_test::ok(dataframe::agg_deserialize(
-                                    dataframe::agg_serialize(*st, true), true)),
-                                "k"),
+        dftu_utils_test::ok(dataframe::agg_finalize(
+            *dftu_utils_test::ok(dataframe::agg_deserialize(
+                dftu_utils_test::ok(dataframe::agg_serialize(*st, true)),
+                true)),
+            "k")),
         want);
 
     // A blob written while the cells were full reads back as full cells and
     // still agrees, and its tag is not the light one.
     auto full = dyn_full_state(specs, d.keys, {{"a", &d.sa}, {"b", &d.sb}});
-    dataframe::agg_sort_groups(*full);
-    const dstd::String fblob = dataframe::agg_serialize(*full);
+    dftu_utils_test::ok(dataframe::agg_sort_groups(*full));
+    const dstd::String fblob =
+        dftu_utils_test::ok(dataframe::agg_serialize(*full));
     check_same_columns(
-        dataframe::agg_finalize(
-            *dftu_utils_test::ok(dataframe::agg_deserialize(fblob)), "k"),
+        dftu_utils_test::ok(dataframe::agg_finalize(
+            *dftu_utils_test::ok(dataframe::agg_deserialize(fblob)), "k")),
         want);
 }
 
@@ -883,7 +899,7 @@ TEST_CASE("a dyn blob with a contradicting header or cell order is refused") {
     SUBCASE("a light stride that the mask does not give") {
         auto st = dyn_light_state({{AggOp::Sum, 0.0, "sum_"}}, d.keys,
                                   {{"a", &d.sa}, {"b", &d.sb}});
-        dstd::String blob = dataframe::agg_serialize(*st);
+        dstd::String blob = dftu_utils_test::ok(dataframe::agg_serialize(*st));
         const std::size_t tag = blob.find("DFTE");
         REQUIRE(tag != dstd::String::npos);
         // Tag, name count, two names of one letter, mask, stride.
@@ -894,7 +910,7 @@ TEST_CASE("a dyn blob with a contradicting header or cell order is refused") {
     SUBCASE("two sketch cells of one name") {
         auto st = dyn_light_state({{AggOp::Pct, 0.5, "p_"}}, d.keys,
                                   {{"a", &d.sa}, {"b", &d.sb}});
-        dstd::String blob = dataframe::agg_serialize(*st);
+        dstd::String blob = dftu_utils_test::ok(dataframe::agg_serialize(*st));
         // A group's sketch cells: a count of 2, then (id, length, bytes).
         const auto u32 = [&](std::size_t p) {
             std::uint32_t v = 0;
@@ -933,8 +949,8 @@ TEST_CASE("seeding an op with no seed form ends the process" *
           doctest::skip()) {
     fresh_process::announce_abort();
     auto st = dataframe::agg_new({AggSpec{AggOp::First, 0, "first"}});
-    dataframe::agg_seed_group(
-        *st, dftu_utils_test::span_of<dstd::String>({"k"}), {}, 1, {});
+    dftu_utils_test::ok(dataframe::agg_seed_group(
+        *st, dftu_utils_test::span_of<dstd::String>({"k"}), {}, 1, {}));
 }
 
 TEST_CASE("seeding an op with no seed form is fatal") {
@@ -954,13 +970,13 @@ void packed_sum_of_two(TypeId t, const T* v) {
     auto st = dataframe::agg_new({AggSpec{AggOp::Sum, 0, "sum"}});
     dataframe::AggPacked shape;
     dataframe::AggPages pages;
-    dataframe::agg_accumulate_packed(
+    dftu_utils_test::ok(dataframe::agg_accumulate_packed(
         *st,
         dftu_utils_test::span_of<const dftracer::utils::dataframe::Series*>(
             {&key}),
         dftu_utils_test::span_of<const dftracer::utils::dataframe::Series*>(
             {&val}),
-        shape, pages);
+        shape, pages));
 }
 
 TEST_CASE("packed accumulation of a shape that does not pack ends the process" *
@@ -1092,10 +1108,11 @@ TEST_CASE("a temporal aggregate holds the right values and survives the wire") {
     dstd::Vector<const Series*> values{&ts, &dur};
     auto st =
         dftu_utils_test::ok(dataframe::group_agg_state(keys, values, specs));
-    auto back = dftu_utils_test::ok(
-        dataframe::agg_deserialize(dataframe::agg_serialize(*st)));
+    auto back = dftu_utils_test::ok(dataframe::agg_deserialize(
+        dftu_utils_test::ok(dataframe::agg_serialize(*st))));
     for (const AggState* state : {st.get(), back.get()}) {
-        DataFrame out = dataframe::agg_finalize(*state, "k");
+        DataFrame out =
+            dftu_utils_test::ok(dataframe::agg_finalize(*state, "k"));
         REQUIRE(out.num_rows() == 2);
         CHECK(out.column("max_ts").data_type() == ts.data_type());
         CHECK(out.column("mean_ts").data_type() == ts.data_type());
@@ -1228,7 +1245,7 @@ TEST_CASE(
     dstd::Vector<const Series*> keys{&c.key};
     auto st = dftu_utils_test::ok(
         dataframe::group_agg_state(keys, c.values(), null_group_specs()));
-    check_null_group(dataframe::agg_finalize(*st, "k"));
+    check_null_group(dftu_utils_test::ok(dataframe::agg_finalize(*st, "k")));
 }
 
 TEST_CASE("a null group stays null across serialize, merge and the spill cut") {
@@ -1237,38 +1254,41 @@ TEST_CASE("a null group stays null across serialize, merge and the spill cut") {
     const dstd::Vector<AggSpec> specs = null_group_specs();
     auto st = dftu_utils_test::ok(
         dataframe::group_agg_state(keys, c.values(), specs));
-    auto back = dftu_utils_test::ok(
-        dataframe::agg_deserialize(dataframe::agg_serialize(*st)));
-    check_null_group(dataframe::agg_finalize(*back, "k"));
+    auto back = dftu_utils_test::ok(dataframe::agg_deserialize(
+        dftu_utils_test::ok(dataframe::agg_serialize(*st))));
+    check_null_group(dftu_utils_test::ok(dataframe::agg_finalize(*back, "k")));
 
     auto lo = dataframe::agg_new(specs);
     dftu_utils_test::ok(dataframe::agg_accumulate(*lo, keys, c.values(), 0, 2));
     auto hi = dataframe::agg_new(specs);
     dftu_utils_test::ok(dataframe::agg_accumulate(*hi, keys, c.values(), 2, 4));
-    dataframe::agg_merge(*lo, *hi);
-    check_null_group(dataframe::agg_finalize(*lo, "k"));
+    dftu_utils_test::ok(dataframe::agg_merge(*lo, *hi));
+    check_null_group(dftu_utils_test::ok(dataframe::agg_finalize(*lo, "k")));
 
     const auto cut = dataframe::agg_split_groups(*st, 2, 0);
     dstd::Vector<AggStatePtr> pieces;
     for (const auto& part : cut)
         if (!part.empty())
-            pieces.push_back(dataframe::agg_extract_groups(*st, part));
+            pieces.push_back(
+                dftu_utils_test::ok(dataframe::agg_extract_groups(*st, part)));
     AggStatePtr whole = dataframe::agg_new(specs);
     for (const AggStatePtr& piece : pieces) {
         auto wire = dftu_utils_test::ok(dataframe::agg_deserialize(
-            dataframe::agg_serialize(*piece, true), true, st.get()));
-        dataframe::agg_merge(*whole, *wire);
+            dftu_utils_test::ok(dataframe::agg_serialize(*piece, true)), true,
+            st.get()));
+        dftu_utils_test::ok(dataframe::agg_merge(*whole, *wire));
     }
-    check_null_group(dataframe::agg_finalize(*whole, "k"));
+    check_null_group(dftu_utils_test::ok(dataframe::agg_finalize(*whole, "k")));
 }
 
 TEST_CASE("the group of no key goes along when it is cut out") {
     const AggStatePtr global = agg_new({AggSpec{AggOp::Count, -1, "n"}});
-    agg_open_global_group(*global);
+    dftu_utils_test::ok(agg_open_global_group(*global));
     const AggStatePtr into = agg_new_like(*global);
-    agg_merge(*into, *agg_extract_group(*global, 0));
-    dftu_utils_test::ok(agg_check(*into));
-    const DataFrame got = agg_finalize(*into, dstd::Vector<dstd::String>{});
+    dftu_utils_test::ok(
+        agg_merge(*into, *dftu_utils_test::ok(agg_extract_group(*global, 0))));
+    const DataFrame got =
+        dftu_utils_test::ok(agg_finalize(*into, dstd::Vector<dstd::String>{}));
     REQUIRE(got.num_rows() == 1);
     CHECK(got.column("n").data<std::int64_t>()[0] == 0);
 }
@@ -1289,7 +1309,8 @@ TEST_CASE("a state read back before its first row has no group of its own") {
     full.push_back({AggOp::SetUnion, 0, "set"});
     full.push_back({AggOp::Pct, 0, "p", 0.5});
     const auto read_back = [](const AggState& st) {
-        return dftu_utils_test::ok(agg_deserialize(agg_serialize(st)));
+        return dftu_utils_test::ok(
+            agg_deserialize(dftu_utils_test::ok(agg_serialize(st))));
     };
     const auto fold = [](AggState& st, const Series* key, const Series& v) {
         dstd::Vector<const Series*> by;
@@ -1300,7 +1321,7 @@ TEST_CASE("a state read back before its first row has no group of its own") {
             agg_accumulate_exact(st, by, values, dyn, v.length()));
     };
     const auto check_rows = [](const AggState& st) {
-        const DataFrame got = agg_finalize(st, "k");
+        const DataFrame got = dftu_utils_test::ok(agg_finalize(st, "k"));
         REQUIRE(got.num_rows() == 2);
         CHECK(got.column("n").data<std::int64_t>()[0] == 2);
         CHECK(got.column("n").data<std::int64_t>()[1] == 1);
@@ -1319,7 +1340,8 @@ TEST_CASE("a state read back before its first row has no group of its own") {
             const AggStatePtr none = read_back(*read_back(*fresh));
             fold(*none, &no_key, no_value);
             CHECK(agg_group_count(*none) == 0);
-            CHECK(agg_finalize(*none, "k").num_rows() == 0);
+            CHECK(dftu_utils_test::ok(agg_finalize(*none, "k")).num_rows() ==
+                  0);
             fold(*none, &key, value);
             check_rows(*none);
 
@@ -1328,22 +1350,21 @@ TEST_CASE("a state read back before its first row has no group of its own") {
             check_rows(*first);
 
             const AggStatePtr into = read_back(*fresh);
-            agg_merge(*into, *first);
+            dftu_utils_test::ok(agg_merge(*into, *first));
             check_rows(*into);
-            agg_merge(*into, *read_back(*fresh));
-            dftu_utils_test::ok(agg_check(*into));
+            dftu_utils_test::ok(agg_merge(*into, *read_back(*fresh)));
             check_rows(*into);
 
             dstd::Vector<AggStatePtr> many;
             many.push_back(read_back(*fresh));
             many.push_back(read_back(*first));
             many.push_back(read_back(*fresh));
-            const AggStatePtr all = agg_merge_many(many);
-            dftu_utils_test::ok(agg_check(*all));
+            const AggStatePtr all =
+                dftu_utils_test::ok(agg_merge_many(std::move(many)));
             check_rows(*all);
 
-            const AggStatePtr cut = agg_extract_groups(
-                *read_back(*fresh), dstd::Span<const std::int64_t>{});
+            const AggStatePtr cut = dftu_utils_test::ok(agg_extract_groups(
+                *read_back(*fresh), dstd::Span<const std::int64_t>{}));
             fold(*cut, &no_key, no_value);
             CHECK(agg_group_count(*cut) == 0);
         }
@@ -1354,8 +1375,8 @@ TEST_CASE("a state read back before its first row has no group of its own") {
         const AggStatePtr again = read_back(*global);
         fold(*again, nullptr, no_value);
         for (const AggState* st : {global.get(), again.get()}) {
-            const DataFrame got =
-                agg_finalize(*st, dstd::Vector<dstd::String>{});
+            const DataFrame got = dftu_utils_test::ok(
+                agg_finalize(*st, dstd::Vector<dstd::String>{}));
             REQUIRE(got.num_rows() == 1);
             CHECK(got.column("n").data<std::int64_t>()[0] == 0);
         }
@@ -1392,17 +1413,20 @@ TEST_CASE("a cut copies the light cells of its groups and no others") {
     AggStatePtr whole = dataframe::agg_new(specs);
     for (const dstd::Vector<std::int64_t>& part :
          {dstd::Vector<std::int64_t>{3, 1}, dstd::Vector<std::int64_t>{2, 0}}) {
-        const AggStatePtr piece = dataframe::agg_extract_groups(*st, part);
+        const AggStatePtr piece =
+            dftu_utils_test::ok(dataframe::agg_extract_groups(*st, part));
         CHECK(piece->light_on);
         const auto wire = dftu_utils_test::ok(dataframe::agg_deserialize(
-            dataframe::agg_serialize(*piece, true), true, st.get()));
+            dftu_utils_test::ok(dataframe::agg_serialize(*piece, true)), true,
+            st.get()));
         CHECK(wire->light_on);
-        dataframe::agg_merge(*whole, *wire);
+        dftu_utils_test::ok(dataframe::agg_merge(*whole, *wire));
     }
     CHECK(st->light_on);
     const auto finalized = [](const AggState& state) {
         return dftu_utils_test::ok(
-            dataframe::agg_finalize(state, "k").sort_by("k", false));
+            dftu_utils_test::ok(dataframe::agg_finalize(state, "k"))
+                .sort_by("k", false));
     };
     const DataFrame got = finalized(*whole);
     const DataFrame want = finalized(*folded());
@@ -1442,11 +1466,14 @@ TEST_CASE("a state that is read back has the form that it had") {
     };
     const auto back = [](const AggState& st) {
         return dftu_utils_test::ok(dataframe::agg_deserialize(
-            dataframe::agg_serialize(st, true), true, &st));
+            dftu_utils_test::ok(dataframe::agg_serialize(st, true)), true,
+            &st));
     };
     const auto check_same = [](const AggState& got, const AggState& want) {
-        const DataFrame a = dataframe::agg_finalize(got, "k");
-        const DataFrame b = dataframe::agg_finalize(want, "k");
+        const DataFrame a =
+            dftu_utils_test::ok(dataframe::agg_finalize(got, "k"));
+        const DataFrame b =
+            dftu_utils_test::ok(dataframe::agg_finalize(want, "k"));
         REQUIRE(a.num_rows() == b.num_rows());
         for (std::size_t c = 0; c < b.columns.size(); ++c)
             check_same_cells(a.columns[c], b.columns[c]);
@@ -1463,7 +1490,7 @@ TEST_CASE("a state that is read back has the form that it had") {
         // The top bit decides the type that the two integer types meet in.
         const AggStatePtr other = folded(uints, ints, *z);
         const auto joined = [](AggStatePtr into, const AggState& from) {
-            dataframe::agg_merge(*into, from);
+            dftu_utils_test::ok(dataframe::agg_merge(*into, from));
             return into;
         };
         check_same(*joined(back(*st), *other),
@@ -1516,12 +1543,14 @@ TEST_CASE("aggregates that read only the count of a field have light cells") {
                     *st, keys, values, at, at + ROWS / 2));
                 AggStatePtr back =
                     dftu_utils_test::ok(dataframe::agg_deserialize(
-                        dataframe::agg_serialize(*st, true), true, st.get()));
+                        dftu_utils_test::ok(
+                            dataframe::agg_serialize(*st, true)),
+                        true, st.get()));
                 CHECK(back->light_on == st->light_on);
                 if (!whole)
                     whole = std::move(back);
                 else
-                    dataframe::agg_merge(*whole, *back);
+                    dftu_utils_test::ok(dataframe::agg_merge(*whole, *back));
             }
             return whole;
         };
@@ -1532,8 +1561,10 @@ TEST_CASE("aggregates that read only the count of a field have light cells") {
         more.push_back({AggOp::Skew, 0, "skew"});
         const AggStatePtr full = folded(more);
         REQUIRE_FALSE(full->light_on);
-        const DataFrame got = dataframe::agg_finalize(*light, "k");
-        const DataFrame want = dataframe::agg_finalize(*full, "k");
+        const DataFrame got =
+            dftu_utils_test::ok(dataframe::agg_finalize(*light, "k"));
+        const DataFrame want =
+            dftu_utils_test::ok(dataframe::agg_finalize(*full, "k"));
         REQUIRE(got.num_rows() == 7);
         for (std::size_t s = 0; s < got.columns.size(); ++s) {
             INFO("column " << got.names[s].view().data());
@@ -1557,12 +1588,14 @@ TEST_CASE("the spill cut keeps a temporal group key's unit and zone") {
     AggStatePtr whole = dataframe::agg_new(specs);
     for (const auto& part : cut) {
         if (part.empty()) continue;
-        AggStatePtr piece = dataframe::agg_extract_groups(*st, part);
+        AggStatePtr piece =
+            dftu_utils_test::ok(dataframe::agg_extract_groups(*st, part));
         auto wire = dftu_utils_test::ok(dataframe::agg_deserialize(
-            dataframe::agg_serialize(*piece, true), true, st.get()));
-        dataframe::agg_merge(*whole, *wire);
+            dftu_utils_test::ok(dataframe::agg_serialize(*piece, true)), true,
+            st.get()));
+        dftu_utils_test::ok(dataframe::agg_merge(*whole, *wire));
     }
-    DataFrame out = dataframe::agg_finalize(*whole, "k");
+    DataFrame out = dftu_utils_test::ok(dataframe::agg_finalize(*whole, "k"));
     CHECK(out.num_rows() == 3);
     CHECK(out.column("k").data_type() ==
           timestamp(TimeUnit::Nano, "America/Chicago"));
@@ -1614,11 +1647,13 @@ TEST_CASE("the mean of nanosecond timestamps is exact, not a rounded sum") {
         const std::int64_t want = NS_BASE + (arange ? (n - 1) / 2 : 0);
         auto st = dftu_utils_test::ok(
             dataframe::group_agg_state(c.keys, c.values, mean_specs()));
-        check_ns_mean(dataframe::agg_finalize(*st, "k"), want);
+        check_ns_mean(dftu_utils_test::ok(dataframe::agg_finalize(*st, "k")),
+                      want);
 
-        auto back = dftu_utils_test::ok(
-            dataframe::agg_deserialize(dataframe::agg_serialize(*st)));
-        check_ns_mean(dataframe::agg_finalize(*back, "k"), want);
+        auto back = dftu_utils_test::ok(dataframe::agg_deserialize(
+            dftu_utils_test::ok(dataframe::agg_serialize(*st))));
+        check_ns_mean(dftu_utils_test::ok(dataframe::agg_finalize(*back, "k")),
+                      want);
 
         auto whole = dataframe::agg_new(mean_specs());
         for (std::int64_t lo = 0; lo < n; lo += n / 7 + 1) {
@@ -1626,10 +1661,12 @@ TEST_CASE("the mean of nanosecond timestamps is exact, not a rounded sum") {
             dftu_utils_test::ok(dataframe::agg_accumulate(
                 *part, c.keys, c.values, lo, std::min(n, lo + n / 7 + 1)));
             auto wire = dftu_utils_test::ok(dataframe::agg_deserialize(
-                dataframe::agg_serialize(*part, true), true, part.get()));
-            dataframe::agg_merge(*whole, *wire);
+                dftu_utils_test::ok(dataframe::agg_serialize(*part, true)),
+                true, part.get()));
+            dftu_utils_test::ok(dataframe::agg_merge(*whole, *wire));
         }
-        check_ns_mean(dataframe::agg_finalize(*whole, "k"), want);
+        check_ns_mean(dftu_utils_test::ok(dataframe::agg_finalize(*whole, "k")),
+                      want);
     }
 }
 
@@ -1645,7 +1682,8 @@ TEST_CASE(
     dstd::Vector<AggSpec> specs{AggSpec{AggOp::Max, 0, "s"}};
     auto st =
         dftu_utils_test::ok(dataframe::group_agg_state(keys, values, specs));
-    const dstd::String blob = dataframe::agg_serialize(*st);
+    const dstd::String blob =
+        dftu_utils_test::ok(dataframe::agg_serialize(*st));
     REQUIRE(dataframe::agg_deserialize(blob));
 
     // Header 8, one key (4 flag bytes, 4-byte unit, 8-byte empty zone, 3
@@ -1690,32 +1728,31 @@ TEST_CASE("agg_merge refuses partials of another temporal type, unit or zone") {
     for (const Series* other : {&ms, &zoned, &dur}) {
         auto into = build(ns);
         auto b = build(*other);
-        dataframe::agg_merge(*into, *b);
-        CHECK_FALSE(dataframe::agg_check(*into));
+        CHECK_FALSE(dataframe::agg_merge(*into, *b).has_value());
         CHECK(dataframe::agg_group_count(*into) == 2);
     }
     auto into = build(ns);
     auto same = build(ns);
-    dataframe::agg_merge(*into, *same);
-    CHECK(dataframe::agg_check(*into));
+    CHECK(dataframe::agg_merge(*into, *same).has_value());
 }
 
 TEST_CASE("every row of agg_ops.def survives a serialize and deserialize") {
     std::int32_t rows = 0;
-#define DFTU_AGG_OP(id, code, name)                          \
-    {                                                        \
-        ++rows;                                              \
-        AggSpec sp{AggOp::id, 0, name};                      \
-        sp.param = 0.5;                                      \
-        if (agg_uses_by_col(AggOp::id)) sp.by_col = 1;       \
-        auto st = agg_new({sp});                             \
-        INFO("row " name);                                   \
-        if (AggOp::id != AggOp::Udaf) {                      \
-            auto back = agg_deserialize(agg_serialize(*st)); \
-            REQUIRE(back.has_value());                       \
-            CHECK((*back)->specs.size() == 1);               \
-            CHECK((*back)->specs[0].op == AggOp::id);        \
-        }                                                    \
+#define DFTU_AGG_OP(id, code, name)                                       \
+    {                                                                     \
+        ++rows;                                                           \
+        AggSpec sp{AggOp::id, 0, name};                                   \
+        sp.param = 0.5;                                                   \
+        if (agg_uses_by_col(AggOp::id)) sp.by_col = 1;                    \
+        auto st = agg_new({sp});                                          \
+        INFO("row " name);                                                \
+        if (AggOp::id != AggOp::Udaf) {                                   \
+            auto back =                                                   \
+                agg_deserialize(dftu_utils_test::ok(agg_serialize(*st))); \
+            REQUIRE(back.has_value());                                    \
+            CHECK((*back)->specs.size() == 1);                            \
+            CHECK((*back)->specs[0].op == AggOp::id);                     \
+        }                                                                 \
     }
 #include <dftracer/utils/dataframe/agg_ops.def>
 #undef DFTU_AGG_OP
@@ -1737,8 +1774,8 @@ TEST_CASE(
                                   AggSpec{AggOp::SetUnion, 1, "dec", 1.0}},
                                  {});
     dftu_utils_test::ok(agg_accumulate(*st, keys, values, {}));
-    auto back = dftu_utils_test::ok(
-        dataframe::agg_deserialize(dataframe::agg_serialize(*st)));
+    auto back = dftu_utils_test::ok(dataframe::agg_deserialize(
+        dftu_utils_test::ok(dataframe::agg_serialize(*st))));
     DataFrame got = sorted_frame(*back, "k");
     const DataType ts_items = got.column("ts").data_type().fields[0].type;
     CHECK(ts_items.id == TypeId::Timestamp);
@@ -1782,8 +1819,8 @@ TEST_CASE(
                                   AggSpec{AggOp::SetUnion, 1, "neg", 1.0}},
                                  {});
     dftu_utils_test::ok(agg_accumulate(*st, keys, values, {}));
-    auto back = dftu_utils_test::ok(
-        dataframe::agg_deserialize(dataframe::agg_serialize(*st)));
+    auto back = dftu_utils_test::ok(dataframe::agg_deserialize(
+        dftu_utils_test::ok(dataframe::agg_serialize(*st))));
     DataFrame got = sorted_frame(*back, "k");
     CHECK(got.column("big").data_type().fields[0].type.decimal_scale() == 6);
     CHECK(got.column("neg").data_type().fields[0].type.decimal_scale() == -3);
@@ -1830,7 +1867,8 @@ TEST_CASE("agg_deserialize refuses a SetUnion param that names no type") {
     auto st = dataframe::agg_new(
         {AggSpec{AggOp::SetUnion, 0, dstd::String(name), 1.0}}, {});
     dftu_utils_test::ok(agg_accumulate(*st, keys, values, {}));
-    const dstd::String blob = dataframe::agg_serialize(*st);
+    const dstd::String blob =
+        dftu_utils_test::ok(dataframe::agg_serialize(*st));
     const std::size_t at = blob.find(name);
     REQUIRE(at != dstd::String::npos);
     for (const double bad :
@@ -1846,8 +1884,8 @@ TEST_CASE(
     "element type") {
     const dstd::Vector<AggSpec> specs{AggSpec{AggOp::SetUnion, 0, "ts", 1.0}};
     auto empty = dataframe::agg_new(specs, {});
-    auto into = dftu_utils_test::ok(
-        dataframe::agg_deserialize(dataframe::agg_serialize(*empty)));
+    auto into = dftu_utils_test::ok(dataframe::agg_deserialize(
+        dftu_utils_test::ok(dataframe::agg_serialize(*empty))));
     const dstd::Vector<std::int64_t> k{0, 0};
     const dstd::Vector<std::int64_t> ts{7, 2};
     const Series sk = Series::flat_i64(k.data(), 2);
@@ -1856,7 +1894,7 @@ TEST_CASE(
     const dstd::Vector<const Series*> values{&sts};
     auto real = dataframe::agg_new(specs, {});
     dftu_utils_test::ok(agg_accumulate(*real, keys, values, {}));
-    dataframe::agg_merge(*into, *real);
+    dftu_utils_test::ok(dataframe::agg_merge(*into, *real));
     DataFrame got = sorted_frame(*into, "k");
     const DataType items = got.column("ts").data_type().fields[0].type;
     CHECK(items.id == TypeId::Timestamp);
@@ -1881,8 +1919,7 @@ TEST_CASE("typed SetUnion partials of another unit are not merged") {
     const dstd::Vector<const Series*> nano_v{&nano};
     dftu_utils_test::ok(agg_accumulate(*a, keys, sec_v, {}));
     dftu_utils_test::ok(agg_accumulate(*b, keys, nano_v, {}));
-    dataframe::agg_merge(*a, *b);
-    const dstd::Result<void> err = dataframe::agg_check(*a);
+    const dstd::Result<void> err = dataframe::agg_merge(*a, *b);
     REQUIRE(!err.has_value());
     CHECK(dstd::String(err.error().message()).find("set_union 'ts'") !=
           dstd::String::npos);
@@ -1914,7 +1951,8 @@ dstd::Vector<DataFrame> both_ways(dstd::Vector<AggSpec> specs,
                                   dstd::Pair<const Series*, const Series*> b) {
     dstd::Vector<DataFrame> out;
     const dstd::Pair<const Series*, const Series*> ab[] = {a, b};
-    out.push_back(dataframe::agg_finalize(*fed(specs, ab), "k"));
+    out.push_back(
+        dftu_utils_test::ok(dataframe::agg_finalize(*fed(specs, ab), "k")));
     auto first =
         fed(specs,
             dstd::Span<const dstd::Pair<const Series*, const Series*>>(ab, 1));
@@ -1923,19 +1961,19 @@ dstd::Vector<DataFrame> both_ways(dstd::Vector<AggSpec> specs,
     const dstd::Vector<const Series*> keys{b.first};
     const dstd::Vector<const Series*> values{b.second};
     dftu_utils_test::ok(dataframe::agg_accumulate(*second, keys, values));
-    auto copy = dataframe::agg_deserialize(dataframe::agg_serialize(*second));
+    auto copy = dataframe::agg_deserialize(
+        dftu_utils_test::ok(dataframe::agg_serialize(*second)));
     REQUIRE(copy.has_value());
-    dataframe::agg_merge(*first, *second);
-    dftu_utils_test::ok(dataframe::agg_check(*first));
-    out.push_back(dataframe::agg_finalize(*first, "k"));
+    dftu_utils_test::ok(dataframe::agg_merge(*first, *second));
+    out.push_back(dftu_utils_test::ok(dataframe::agg_finalize(*first, "k")));
     dstd::Vector<dataframe::AggStatePtr> parts;
     parts.push_back(
         fed(specs,
             dstd::Span<const dstd::Pair<const Series*, const Series*>>(ab, 1)));
     parts.push_back(std::move(*copy));
-    auto many = dataframe::agg_merge_many(parts);
-    dftu_utils_test::ok(dataframe::agg_check(*many));
-    out.push_back(dataframe::agg_finalize(*many, "k"));
+    auto many =
+        dftu_utils_test::ok(dataframe::agg_merge_many(std::move(parts)));
+    out.push_back(dftu_utils_test::ok(dataframe::agg_finalize(*many, "k")));
     return out;
 }
 
@@ -2055,8 +2093,7 @@ TEST_CASE("a key column of times that meets JSON is an error, not a null key") {
         const auto two = agg_new(specs, {});
         REQUIRE(agg_accumulate(*one, first, values));
         REQUIRE(agg_accumulate(*two, second, values));
-        agg_merge(*one, *two);
-        CHECK_FALSE(agg_check(*one));
+        CHECK_FALSE(agg_merge(*one, *two).has_value());
     }
 }
 
@@ -2083,8 +2120,7 @@ TEST_CASE("the first and last of times that meet JSON are an error") {
             const auto two = agg_new(specs, {});
             REQUIRE(agg_accumulate(*one, keys, first));
             REQUIRE(agg_accumulate(*two, keys, second));
-            agg_merge(*one, *two);
-            CHECK_FALSE(agg_check(*one));
+            CHECK_FALSE(agg_merge(*one, *two).has_value());
         }
 }
 
@@ -2103,9 +2139,11 @@ TEST_CASE(
         dstd::String first;
         dstd::String last;
     };
-    const Case cases[] = {{dataframe::large_strings(words), "\"a\"", "\"b\""},
-                          {test_types::make_float16(halves),
-                           dstd::double_text(1.5), dstd::double_text(2.5)}};
+    const Case cases[] = {
+        {dataframe::text_column<dstd::StringView>(TypeId::LargeString, words),
+         "\"a\"", "\"b\""},
+        {test_types::make_float16(halves), dstd::double_text(1.5),
+         dstd::double_text(2.5)}};
     for (const Case& c : cases)
         for (const bool json_first : {true, false}) {
             CAPTURE(json_first);
@@ -2135,7 +2173,8 @@ TEST_CASE("a key column of wide text or halves then JSON keys by its JSON") {
         dstd::String shared;
     };
     const Case cases[] = {
-        {dataframe::large_strings(words), "\"b\""},
+        {dataframe::text_column<dstd::StringView>(TypeId::LargeString, words),
+         "\"b\""},
         {test_types::make_float16(halves), dstd::double_text(2.5)}};
     for (const Case& c : cases) {
         const dstd::Vector<dstd::String> text{c.shared, "[2]"};
@@ -2194,22 +2233,24 @@ dstd::Vector<dataframe::AggStatePtr> part_ways(dstd::Span<const AggSpec> specs,
 
     auto first = fed_part(specs, a, 0);
     const auto second = fed_part(specs, b, base);
-    dataframe::agg_merge(*first, *second);
+    dftu_utils_test::ok(dataframe::agg_merge(*first, *second));
     out.push_back(std::move(first));
 
     auto into = fed_part(specs, a, 0);
-    auto back = dataframe::agg_deserialize(dataframe::agg_serialize(*second));
+    auto back = dataframe::agg_deserialize(
+        dftu_utils_test::ok(dataframe::agg_serialize(*second)));
     REQUIRE(back.has_value());
     dstd::Vector<std::int64_t> perm(
         static_cast<std::size_t>(dataframe::agg_group_count(**back)));
     std::iota(perm.rbegin(), perm.rend(), std::int64_t{0});
-    dataframe::agg_merge(*into, **back, perm);
+    dftu_utils_test::ok(dataframe::agg_merge(*into, **back, perm));
     out.push_back(std::move(into));
 
     dstd::Vector<dataframe::AggStatePtr> parts;
     parts.push_back(fed_part(specs, a, 0));
     parts.push_back(fed_part(specs, b, base));
-    out.push_back(dataframe::agg_merge_many(parts));
+    out.push_back(
+        dftu_utils_test::ok(dataframe::agg_merge_many(std::move(parts))));
     return out;
 }
 
@@ -2278,16 +2319,19 @@ TEST_CASE(
                         part_ways(*specs, json_first ? texts : real_json,
                                   json_first ? real_json : texts);
                     auto got = part_ways(*specs, a, b);
-                    dataframe::agg_sort_groups(*want[0]);
-                    const DataFrame w = dataframe::agg_finalize(
-                        *want[0], dstd::Vector<dstd::String>{"k", "k2"});
+                    dftu_utils_test::ok(dataframe::agg_sort_groups(*want[0]));
+                    const DataFrame w =
+                        dftu_utils_test::ok(dataframe::agg_finalize(
+                            *want[0], dstd::Vector<dstd::String>{"k", "k2"}));
                     REQUIRE(w.num_rows() == (other == &split ? 6 : 5));
                     for (std::size_t way = 0; way < got.size(); ++way) {
                         CAPTURE(way);
-                        dftu_utils_test::ok(dataframe::agg_check(*got[way]));
-                        dataframe::agg_sort_groups(*got[way]);
-                        const DataFrame g = dataframe::agg_finalize(
-                            *got[way], dstd::Vector<dstd::String>{"k", "k2"});
+                        dftu_utils_test::ok(
+                            dataframe::agg_sort_groups(*got[way]));
+                        const DataFrame g =
+                            dftu_utils_test::ok(dataframe::agg_finalize(
+                                *got[way],
+                                dstd::Vector<dstd::String>{"k", "k2"}));
                         CHECK(g.num_rows() == w.num_rows());
                         if (g.num_rows() != w.num_rows()) continue;
                         REQUIRE(g.names == w.names);
@@ -2328,10 +2372,9 @@ TEST_CASE("groups joined by JSON keep first-seen order and take more rows") {
     const dstd::Pair<const Series*, const Series*> parts[] = {
         {&reals, &four}, {&json, &one}, {&later, &two}};
     const auto st = fed(specs, parts);
-    dftu_utils_test::ok(dataframe::agg_check(*st));
     REQUIRE(dataframe::agg_first_rows_known(*st));
     CHECK(st->group_first_row == dstd::Vector<std::int64_t>{0, 1, 2, 4});
-    const DataFrame r = dataframe::agg_finalize(*st, "k");
+    const DataFrame r = dftu_utils_test::ok(dataframe::agg_finalize(*st, "k"));
     REQUIRE(r.num_rows() == 4);
     CHECK(r.column("k").string_at(0) == "3.5");
     CHECK(r.column("k").is_null(1));
@@ -2369,8 +2412,7 @@ TEST_CASE("a position in a group is refused when JSON joins two groups") {
         const auto into = fed(specs, floats);
         const dstd::Pair<const Series*, const Series*> texts[] = {
             {&json, &one}};
-        dataframe::agg_merge(*into, *fed(specs, texts, 3));
-        const auto merged = dataframe::agg_check(*into);
+        const auto merged = dataframe::agg_merge(*into, *fed(specs, texts, 3));
         CHECK(folded.has_value() == !joins);
         CHECK(merged.has_value() == !joins);
         if (!joins) continue;
@@ -2378,7 +2420,8 @@ TEST_CASE("a position in a group is refused when JSON joins two groups") {
             CHECK(dstd::String(r->error().message()).find("key column 0") !=
                   dstd::String::npos);
         // The refusal leaves the state as it was.
-        const DataFrame same = dataframe::agg_finalize(*st, "k");
+        const DataFrame same =
+            dftu_utils_test::ok(dataframe::agg_finalize(*st, "k"));
         CHECK(same.num_rows() == 3);
         CHECK(same.column("k").type() == TypeId::Float64);
         CHECK(std::isnan(same.column("k").data<double>()[0]));
@@ -2460,20 +2503,21 @@ dstd::Vector<dataframe::AggStatePtr> fold_ways(
             each.push_back(fed(own, parts.subspan(i, 1), base));
             base += parts[i].first->length();
             if (wire)
-                each.back() = dftu_utils_test::ok(dataframe::agg_deserialize(
-                    dataframe::agg_serialize(*each.back())));
+                each.back() = dftu_utils_test::ok(
+                    dataframe::agg_deserialize(dftu_utils_test::ok(
+                        dataframe::agg_serialize(*each.back()))));
         }
         return each;
     };
     for (const bool wire : {false, true}) {
         auto each = states(wire);
         for (std::size_t i = 1; i < each.size(); ++i)
-            dataframe::agg_merge(*each[0], *each[i]);
+            dftu_utils_test::ok(dataframe::agg_merge(*each[0], *each[i]));
         out.push_back(std::move(each[0]));
         auto many = states(wire);
-        out.push_back(dataframe::agg_merge_many(many));
+        out.push_back(
+            dftu_utils_test::ok(dataframe::agg_merge_many(std::move(many))));
     }
-    for (const auto& st : out) dftu_utils_test::ok(dataframe::agg_check(*st));
     return out;
 }
 
@@ -2529,7 +2573,8 @@ TEST_CASE("keys and values of two float widths meet as Float64") {
             const dstd::Pair<const Series*, const Series*> keyed[] = {
                 {a, &one}, {b, &one}};
             in_every_order(sum, keyed, [&](auto, dataframe::AggState& st) {
-                const DataFrame r = dataframe::agg_finalize(st, "k");
+                const DataFrame r =
+                    dftu_utils_test::ok(dataframe::agg_finalize(st, "k"));
                 REQUIRE(r.column("k").type() == TypeId::Float64);
                 CHECK(r.num_rows() == 3);
                 REQUIRE(row_of_f64(r, 1.0) >= 0);
@@ -2541,7 +2586,8 @@ TEST_CASE("keys and values of two float widths meet as Float64") {
                 {&one, a}, {&one, b}};
             in_every_order(
                 ends, valued, [&](auto order, dataframe::AggState& st) {
-                    const DataFrame r = dataframe::agg_finalize(st, "k");
+                    const DataFrame r =
+                        dftu_utils_test::ok(dataframe::agg_finalize(st, "k"));
                     REQUIRE(r.num_rows() == 1);
                     for (std::size_t c = 1; c < 4; ++c)
                         REQUIRE(r.columns[c].type() == TypeId::Float64);
@@ -2573,7 +2619,8 @@ TEST_CASE("a Float32, a Float64 and a JSON part keep each value") {
         const dstd::Pair<const Series*, const Series*> keyed[] = {
             {a, &one}, {&f64, &one}, {&json, &one}};
         in_every_order(sum, keyed, [&](auto, dataframe::AggState& st) {
-            const DataFrame r = dataframe::agg_finalize(st, "k");
+            const DataFrame r =
+                dftu_utils_test::ok(dataframe::agg_finalize(st, "k"));
             REQUIRE(r.column("k").is_json());
             CHECK(r.num_rows() == 4);
             const auto sum_at = [&](dstd::StringView key) {
@@ -2592,7 +2639,8 @@ TEST_CASE("a Float32, a Float64 and a JSON part keep each value") {
         const dstd::String lasts[] = {dstd::double_text(2.5),
                                       dstd::double_text(close), text[1]};
         in_every_order(ends, valued, [&](auto order, dataframe::AggState& st) {
-            const DataFrame r = dataframe::agg_finalize(st, "k");
+            const DataFrame r =
+                dftu_utils_test::ok(dataframe::agg_finalize(st, "k"));
             REQUIRE(r.num_rows() == 1);
             CHECK(r.column("f").string_at(0) == firsts[order.front()]);
             CHECK(r.column("l").string_at(0) == lasts[order.back()]);
@@ -2612,7 +2660,8 @@ TEST_CASE("a value set of two float widths holds each value as a double") {
     const dstd::Pair<const Series*, const Series*> parts[] = {{&one, &f32},
                                                               {&one, &f64}};
     in_every_order(specs, parts, [&](auto, dataframe::AggState& st) {
-        const DataFrame r = dataframe::agg_finalize(st, "k");
+        const DataFrame r =
+            dftu_utils_test::ok(dataframe::agg_finalize(st, "k"));
         REQUIRE(r.num_rows() == 1);
         CHECK(r.column("u").string_at(0) ==
               dstd::fmt<"{}\x1e{}\x1e{}">(
@@ -2641,7 +2690,8 @@ TEST_CASE("a Float32 has one text beside Float64 and JSON") {
         {&f32, &one}, {&f64, &one}, {&json, &one}, {&f32, &one}};
     const dstd::Vector<AggSpec> sum{AggSpec{AggOp::Sum, 0, "s"}};
     in_every_order(sum, keyed, [&](auto, dataframe::AggState& st) {
-        const DataFrame r = dataframe::agg_finalize(st, "k");
+        const DataFrame r =
+            dftu_utils_test::ok(dataframe::agg_finalize(st, "k"));
         CHECK(r.num_rows() == 3);
         const std::int64_t at = row_of_text(r, tenth);
         REQUIRE(at >= 0);
@@ -2656,7 +2706,8 @@ TEST_CASE("a Float32 has one text beside Float64 and JSON") {
                                       AggSpec{AggOp::SetUnion, 0, "u"},
                                       AggSpec{AggOp::SetUnion, 0, "t", 1.0}};
     in_every_order(specs, valued, [&](auto order, dataframe::AggState& st) {
-        const DataFrame r = dataframe::agg_finalize(st, "k");
+        const DataFrame r =
+            dftu_utils_test::ok(dataframe::agg_finalize(st, "k"));
         REQUIRE(r.num_rows() == 1);
         CHECK(r.column("f").string_at(0) == texts[order.front()]);
         CHECK(r.column("l").string_at(0) == texts[order.back()]);
@@ -2710,16 +2761,17 @@ TEST_CASE("a merge of many keeps one group a key when JSON comes") {
                 valued.push_back(fed(count, v, base));
                 ++base;
             }
-            auto by_key = dataframe::agg_merge_many(keyed);
-            dftu_utils_test::ok(dataframe::agg_check(*by_key));
-            const DataFrame r = dataframe::agg_finalize(*by_key, "k");
+            auto by_key = dftu_utils_test::ok(
+                dataframe::agg_merge_many(std::move(keyed)));
+            const DataFrame r =
+                dftu_utils_test::ok(dataframe::agg_finalize(*by_key, "k"));
             CHECK(r.num_rows() == 3);
             const std::int64_t at = row_of_text(r, same);
             REQUIRE(at >= 0);
             CHECK(r.column("s").data<std::int64_t>()[at] == 2);
-            auto distinct = dataframe::agg_merge_many(valued);
-            dftu_utils_test::ok(dataframe::agg_check(*distinct));
-            CHECK(dataframe::agg_finalize(*distinct, "k")
+            auto distinct = dftu_utils_test::ok(
+                dataframe::agg_merge_many(std::move(valued)));
+            CHECK(dftu_utils_test::ok(dataframe::agg_finalize(*distinct, "k"))
                       .column("n")
                       .data<std::int64_t>()[0] == 3);
         } while (std::next_permutation(order.begin(), order.end()));
@@ -2753,8 +2805,7 @@ TEST_CASE("a merge of many refuses a key type with no JSON text") {
                     {cells[i], &i64}};
                 parts.push_back(fed(sum, k, base++));
             }
-            const auto merged = dataframe::agg_merge_many(parts);
-            CHECK(!dataframe::agg_check(*merged).has_value());
+            CHECK(!dataframe::agg_merge_many(std::move(parts)).has_value());
         } while (std::next_permutation(order.begin(), order.end()));
     }
 }
@@ -2787,9 +2838,10 @@ TEST_CASE("a merge of many counts a value once beside a part of nulls") {
                 {&one, cells[i]}};
             parts.push_back(fed(specs, v, base++));
         }
-        auto merged = dataframe::agg_merge_many(parts);
-        dftu_utils_test::ok(dataframe::agg_check(*merged));
-        const DataFrame r = dataframe::agg_finalize(*merged, "k");
+        auto merged =
+            dftu_utils_test::ok(dataframe::agg_merge_many(std::move(parts)));
+        const DataFrame r =
+            dftu_utils_test::ok(dataframe::agg_finalize(*merged, "k"));
         CHECK(r.column("n").data<std::int64_t>()[0] == 3);
         CHECK(r.column("c").data<std::int64_t>()[0] == 4);
     } while (std::next_permutation(order.begin(), order.end()));
@@ -2853,15 +2905,14 @@ TEST_CASE("a numeric aggregate over numbers then text is refused") {
     auto b = dataframe::agg_new({AggSpec{AggOp::CountValid, 0, "n"}}, {});
     dftu_utils_test::ok(dataframe::agg_accumulate(*a, keys, iv));
     dftu_utils_test::ok(dataframe::agg_accumulate(*b, keys, sv));
-    dataframe::agg_merge(*a, *b);
-    dftu_utils_test::ok(dataframe::agg_check(*a));
-    CHECK(
-        dataframe::agg_finalize(*a, "k").column("n").data<std::int64_t>()[0] ==
-        4);
+    dftu_utils_test::ok(dataframe::agg_merge(*a, *b));
+    CHECK(dftu_utils_test::ok(dataframe::agg_finalize(*a, "k"))
+              .column("n")
+              .data<std::int64_t>()[0] == 4);
     dftu_utils_test::ok(dataframe::agg_accumulate(*b, keys, iv));
-    CHECK(
-        dataframe::agg_finalize(*b, "k").column("n").data<std::int64_t>()[0] ==
-        4);
+    CHECK(dftu_utils_test::ok(dataframe::agg_finalize(*b, "k"))
+              .column("n")
+              .data<std::int64_t>()[0] == 4);
     // A sum beside the count still refuses the text.
     auto c = dataframe::agg_new(
         {AggSpec{AggOp::CountValid, 0, "n"}, AggSpec{AggOp::Sum, 0, "s"}}, {});
@@ -3121,9 +3172,9 @@ TEST_CASE("a seeded text key meets an integer key as text") {
         const dstd::Vector<dataframe::AggSeedValue> values{
             dataframe::AggSeedValue{0, f, nullptr}};
         for (const char* key : {"7", "8"})
-            dataframe::agg_seed_group(
+            dftu_utils_test::ok(dataframe::agg_seed_group(
                 *st, dftu_utils_test::span_of<dstd::String>({key}), {}, 1,
-                values);
+                values));
         dataframe::agg_seed_finalize(*st);
         return st;
     };
@@ -3150,12 +3201,13 @@ TEST_CASE("a seeded text key meets an integer key as text") {
                     dstd::Vector<dataframe::AggStatePtr> parts;
                     parts.push_back(std::move(a));
                     parts.push_back(std::move(b));
-                    a = dataframe::agg_merge_many(parts);
+                    a = dftu_utils_test::ok(
+                        dataframe::agg_merge_many(std::move(parts)));
                 } else {
-                    dataframe::agg_merge(*a, *b);
+                    dftu_utils_test::ok(dataframe::agg_merge(*a, *b));
                 }
-                dftu_utils_test::ok(dataframe::agg_check(*a));
-                const DataFrame r = dataframe::agg_finalize(*a, "k");
+                const DataFrame r =
+                    dftu_utils_test::ok(dataframe::agg_finalize(*a, "k"));
                 REQUIRE(r.num_rows() == 4);
                 dstd::Map<dstd::String, double> sums;
                 const Series total = r.columns[1].cast(TypeId::Float64);
@@ -3178,8 +3230,8 @@ TEST_CASE("three partials with seeded and integer keys merge in any order") {
         f.add(std::uint64_t{10});
         const dstd::Vector<dataframe::AggSeedValue> values{
             dataframe::AggSeedValue{0, f, nullptr}};
-        dataframe::agg_seed_group(
-            *st, dftu_utils_test::span_of<dstd::String>({"7"}), {}, 1, values);
+        dftu_utils_test::ok(dataframe::agg_seed_group(
+            *st, dftu_utils_test::span_of<dstd::String>({"7"}), {}, 1, values));
         dataframe::agg_seed_finalize(*st);
         return st;
     };
@@ -3210,17 +3262,19 @@ TEST_CASE("three partials with seeded and integer keys merge in any order") {
                 }
                 dataframe::AggStatePtr all;
                 if (many) {
-                    all = dataframe::agg_merge_many(parts);
+                    all = dftu_utils_test::ok(
+                        dataframe::agg_merge_many(std::move(parts)));
                 } else {
                     all = std::move(parts[0]);
-                    dataframe::agg_merge(*all, *parts[1]);
+                    dftu_utils_test::ok(dataframe::agg_merge(*all, *parts[1]));
                     if (wire)
-                        all = dftu_utils_test::ok(dataframe::agg_deserialize(
-                            dataframe::agg_serialize(*all)));
-                    dataframe::agg_merge(*all, *parts[2]);
+                        all = dftu_utils_test::ok(
+                            dataframe::agg_deserialize(dftu_utils_test::ok(
+                                dataframe::agg_serialize(*all))));
+                    dftu_utils_test::ok(dataframe::agg_merge(*all, *parts[2]));
                 }
-                dftu_utils_test::ok(dataframe::agg_check(*all));
-                const DataFrame r = dataframe::agg_finalize(*all, "k");
+                const DataFrame r =
+                    dftu_utils_test::ok(dataframe::agg_finalize(*all, "k"));
                 REQUIRE(r.num_rows() == 1);
                 CHECK(r.columns[0].string_at(0) == "7");
                 CHECK(r.columns[1].cast(TypeId::Float64).data<double>()[0] ==
@@ -3238,13 +3292,14 @@ TEST_CASE("agg_regroup cuts a seeded bucket past int64") {
         dataframe::AggSeedValue{0, f, nullptr}};
     for (const char* key : {"9223372036854776500", "9223372036854776900",
                             "18446744073709551000", "1500", "-1500"})
-        dataframe::agg_seed_group(
-            *st, dftu_utils_test::span_of<dstd::String>({key}), {}, 1, values);
+        dftu_utils_test::ok(dataframe::agg_seed_group(
+            *st, dftu_utils_test::span_of<dstd::String>({key}), {}, 1, values));
     dataframe::agg_seed_finalize(*st);
     const std::int32_t keep = 0;
-    const auto coarse = dataframe::agg_regroup(
-        *st, dstd::Span<const std::int32_t>(&keep, 1), 1000);
-    const DataFrame r = dataframe::agg_finalize(*coarse, "k");
+    const auto coarse = dftu_utils_test::ok(dataframe::agg_regroup(
+        *st, dstd::Span<const std::int32_t>(&keep, 1), 1000));
+    const DataFrame r =
+        dftu_utils_test::ok(dataframe::agg_finalize(*coarse, "k"));
     dstd::Map<dstd::String, double> sums;
     const Series total = r.columns[1].cast(TypeId::Float64);
     for (std::int64_t i = 0; i < r.num_rows(); ++i)
@@ -3274,12 +3329,13 @@ TEST_CASE("a lost spread stays lost when the values turn into floats") {
         dataframe::agg_seed_begin(*st, 1);
         const dstd::Vector<dataframe::AggSeedValue> values{
             dataframe::AggSeedValue{0, s, nullptr}};
-        dataframe::agg_seed_group(
-            *st, dftu_utils_test::span_of<dstd::String>({"k"}), {}, 3, values);
+        dftu_utils_test::ok(dataframe::agg_seed_group(
+            *st, dftu_utils_test::span_of<dstd::String>({"k"}), {}, 3, values));
         dataframe::agg_seed_finalize(*st);
-        const auto read = dftu_utils_test::ok(
-            dataframe::agg_deserialize(dataframe::agg_serialize(*st)));
-        const DataFrame r = dataframe::agg_finalize(*read, "k");
+        const auto read = dftu_utils_test::ok(dataframe::agg_deserialize(
+            dftu_utils_test::ok(dataframe::agg_serialize(*st))));
+        const DataFrame r =
+            dftu_utils_test::ok(dataframe::agg_finalize(*read, "k"));
         CHECK(r.column("sd").is_null(0));
         CHECK(r.column("m").data<double>()[0] == 22.0 / 3);
     }
@@ -3299,8 +3355,8 @@ TEST_CASE("seeded Int64 and UInt64 partials meet as integers") {
         dataframe::agg_seed_begin(*st, 1);
         const dstd::Vector<dataframe::AggSeedValue> values{
             dataframe::AggSeedValue{0, f, nullptr}};
-        dataframe::agg_seed_group(
-            *st, dftu_utils_test::span_of<dstd::String>({"k"}), {}, 2, values);
+        dftu_utils_test::ok(dataframe::agg_seed_group(
+            *st, dftu_utils_test::span_of<dstd::String>({"k"}), {}, 2, values));
         dataframe::agg_seed_finalize(*st);
         return st;
     };
@@ -3317,13 +3373,12 @@ TEST_CASE("seeded Int64 and UInt64 partials meet as integers") {
                     dstd::Vector<dataframe::AggStatePtr> parts;
                     parts.push_back(std::move(a));
                     parts.push_back(std::move(b));
-                    auto m = dataframe::agg_merge_many(parts);
-                    dftu_utils_test::ok(dataframe::agg_check(*m));
-                    r = dataframe::agg_finalize(*m, "k");
+                    auto m = dftu_utils_test::ok(
+                        dataframe::agg_merge_many(std::move(parts)));
+                    r = dftu_utils_test::ok(dataframe::agg_finalize(*m, "k"));
                 } else {
-                    dataframe::agg_merge(*a, *b);
-                    dftu_utils_test::ok(dataframe::agg_check(*a));
-                    r = dataframe::agg_finalize(*a, "k");
+                    dftu_utils_test::ok(dataframe::agg_merge(*a, *b));
+                    r = dftu_utils_test::ok(dataframe::agg_finalize(*a, "k"));
                 }
                 REQUIRE(r.num_rows() == 1);
                 if (negative) {
@@ -3361,10 +3416,11 @@ TEST_CASE("agg_merge leaves the partial it reads as it was") {
         const dstd::Pair<const Series*, const Series*> reals[] = {{&kf, &vf}};
         auto a = fed(*specs, ints);
         auto b = fed(*specs, reals);
-        const DataFrame before = dataframe::agg_finalize(*a, "k");
-        dataframe::agg_merge(*b, *a);
-        dftu_utils_test::ok(dataframe::agg_check(*b));
-        const DataFrame after = dataframe::agg_finalize(*a, "k");
+        const DataFrame before =
+            dftu_utils_test::ok(dataframe::agg_finalize(*a, "k"));
+        dftu_utils_test::ok(dataframe::agg_merge(*b, *a));
+        const DataFrame after =
+            dftu_utils_test::ok(dataframe::agg_finalize(*a, "k"));
         REQUIRE(after.num_rows() == before.num_rows());
         REQUIRE(after.num_columns() == before.num_columns());
         for (std::size_t c = 0; c < before.num_columns(); ++c) {
@@ -3376,7 +3432,8 @@ TEST_CASE("agg_merge leaves the partial it reads as it was") {
             for (std::int64_t i = 0; i < x.length(); ++i)
                 CHECK(y.data<std::int64_t>()[i] == x.data<std::int64_t>()[i]);
         }
-        const DataFrame merged = dataframe::agg_finalize(*b, "k");
+        const DataFrame merged =
+            dftu_utils_test::ok(dataframe::agg_finalize(*b, "k"));
         REQUIRE(merged.num_rows() == 3);
         REQUIRE(merged.column("s").type() == TypeId::Float64);
         CHECK(merged.column("s").data<double>()[row_of_f64(merged, 1.0)] ==
@@ -3448,14 +3505,15 @@ TEST_CASE("a text count meets numbers as JSON text through serialize") {
         auto st = dataframe::agg_new({AggSpec{AggOp::CountValid, 0, "n"}}, {});
         dftu_utils_test::ok(dataframe::agg_accumulate(*st, keys, sv));
         auto back = dftu_utils_test::ok(dataframe::agg_deserialize(
-            dataframe::agg_serialize(*st, compact), compact));
+            dftu_utils_test::ok(dataframe::agg_serialize(*st, compact)),
+            compact));
         dftu_utils_test::ok(dataframe::agg_accumulate(*st, keys, iv));
         dftu_utils_test::ok(dataframe::agg_accumulate(*back, keys, iv));
         dftu_utils_test::ok(dataframe::agg_accumulate(*back, keys, sv));
-        CHECK(dataframe::agg_finalize(*st, "k")
+        CHECK(dftu_utils_test::ok(dataframe::agg_finalize(*st, "k"))
                   .column("n")
                   .data<std::int64_t>()[0] == 4);
-        CHECK(dataframe::agg_finalize(*back, "k")
+        CHECK(dftu_utils_test::ok(dataframe::agg_finalize(*back, "k"))
                   .column("n")
                   .data<std::int64_t>()[0] == 6);
     }
@@ -3497,7 +3555,8 @@ TEST_CASE("floats that six decimals round to one stay apart") {
         AggSpec{AggOp::ApproxTopK, 0, "top", 10.0}};
     const dstd::Pair<const Series*, const Series*> part[] = {{&k, &x}};
     for (const auto& st : fold_ways(specs, part)) {
-        const DataFrame r = dataframe::agg_finalize(*st, "k");
+        const DataFrame r =
+            dftu_utils_test::ok(dataframe::agg_finalize(*st, "k"));
         REQUIRE(r.num_rows() == 1);
         CHECK(r.column("n").data<std::int64_t>()[0] == 6);
         CHECK(r.column("low").string_at(0) == dstd::double_text(1e-7));
@@ -3526,7 +3585,8 @@ TEST_CASE("approx_top_k counts a float once in parts of every type") {
     const dstd::Pair<const Series*, const Series*> parts[] = {
         {&one, &f32}, {&one, &f32}, {&two, &f64}, {&two, &json}};
     in_every_order(specs, parts, [&](auto, dataframe::AggState& st) {
-        const DataFrame r = dataframe::agg_finalize(st, "k");
+        const DataFrame r =
+            dftu_utils_test::ok(dataframe::agg_finalize(st, "k"));
         REQUIRE(r.num_rows() == 1);
         CHECK(item_lines(r.column("top")) ==
               "0.10000000149011612 3\n1e-07 1\n2e-07 1\n[1] 1\n");
@@ -3589,15 +3649,13 @@ TEST_CASE("a merge refuses a text field from either side") {
         // A blob from outside can say text for a field of any type.
         b->field_is_str[0] = 1;
         if (!many) {
-            dataframe::agg_merge(*a, *b);
-            CHECK_FALSE(dataframe::agg_check(*a).has_value());
+            CHECK_FALSE(dataframe::agg_merge(*a, *b).has_value());
             continue;
         }
         dstd::Vector<dataframe::AggStatePtr> parts;
         parts.push_back(std::move(a));
         parts.push_back(std::move(b));
-        auto merged = dataframe::agg_merge_many(parts);
-        CHECK_FALSE(dataframe::agg_check(*merged).has_value());
+        CHECK_FALSE(dataframe::agg_merge_many(std::move(parts)).has_value());
     }
 }
 
@@ -3661,20 +3719,21 @@ TEST_CASE("a widened state merges the same after serialize") {
                         auto b =
                             fed(*specs, dstd::Span<const Part>(cases[n] + 1, 1),
                                 base + 2);
-                        dataframe::agg_merge(*w, *b);
-                        dftu_utils_test::ok(dataframe::agg_check(*w));
+                        dftu_utils_test::ok(dataframe::agg_merge(*w, *b));
                         return w;
                     };
                     const auto wired = [&](std::int64_t base) {
                         return dftu_utils_test::ok(dataframe::agg_deserialize(
-                            dataframe::agg_serialize(*widened(base), compact),
+                            dftu_utils_test::ok(dataframe::agg_serialize(
+                                *widened(base), compact)),
                             compact));
                     };
                     const auto merged = [](dataframe::AggStatePtr into,
                                            dataframe::AggStatePtr other) {
-                        dataframe::agg_merge(*into, *other);
-                        dftu_utils_test::ok(dataframe::agg_check(*into));
-                        return dataframe::agg_finalize(*into, "k");
+                        dftu_utils_test::ok(
+                            dataframe::agg_merge(*into, *other));
+                        return dftu_utils_test::ok(
+                            dataframe::agg_finalize(*into, "k"));
                     };
                     same(merged(wired(0), fed(*specs, tail, 4)),
                          merged(widened(0), fed(*specs, tail, 4)));
@@ -3740,29 +3799,37 @@ TEST_CASE("a part of a type a bitwise op refuses fails every merge") {
         const Series* other = bad ? &f : &none;
         for (const bool other_first : {false, true}) {
             CAPTURE(other_first);
-            const dstd::Pair<const Series*, const Series*> one[] = {{&k, &i}};
-            const dstd::Pair<const Series*, const Series*> two[] = {
-                {&k, other}};
-            const auto first = [&] {
-                return fed(specs, other_first ? two : one);
+            const Series* const keys[] = {&k};
+            // Folds `c`; the real column is refused.
+            const auto add = [&](dataframe::AggState& st, const Series* c) {
+                const Series* const values[] = {c};
+                CHECK(dataframe::agg_accumulate(st, keys, values).has_value() ==
+                      (c != &f));
             };
-            const auto second = [&] {
-                return fed(specs, other_first ? one : two);
+            const auto part = [&](bool is_other) {
+                auto st = dataframe::agg_new(specs);
+                add(*st, is_other ? other : &i);
+                return st;
             };
-            const dstd::Pair<const Series*, const Series*> both[] = {
-                other_first ? two[0] : one[0], other_first ? one[0] : two[0]};
-            auto serial = fed(specs, both);
-            auto merged = first();
-            dataframe::agg_merge(*merged, *second());
+            auto serial = part(other_first);
+            if (!bad || !other_first) add(*serial, other_first ? &i : other);
+            auto merged = part(other_first);
+            CHECK(dataframe::agg_merge(*merged, *part(!other_first))
+                      .has_value() == !bad);
             dstd::Vector<dataframe::AggStatePtr> parts;
-            parts.push_back(first());
-            parts.push_back(second());
-            auto many = dataframe::agg_merge_many(parts);
-            for (dataframe::AggState* st :
-                 {serial.get(), merged.get(), many.get()}) {
-                CHECK(dataframe::agg_check(*st).has_value() == !bad);
-                if (bad) continue;
-                const DataFrame r = dataframe::agg_finalize(*st, "k");
+            parts.push_back(part(other_first));
+            parts.push_back(part(!other_first));
+            auto many = dataframe::agg_merge_many(std::move(parts));
+            CHECK(many.has_value() == !bad);
+            CHECK(dataframe::agg_finalize(*serial, "k").has_value() == !bad);
+            // A failed partial leaves the one it would join as it was.
+            CHECK(dataframe::agg_finalize(*merged, "k").has_value() ==
+                  (!bad || !other_first));
+            if (bad) continue;
+            for (const dataframe::AggState* st :
+                 {serial.get(), merged.get(), many->get()}) {
+                const DataFrame r =
+                    dftu_utils_test::ok(dataframe::agg_finalize(*st, "k"));
                 CHECK(r.column("o").data<std::int64_t>()[0] == 3);
             }
         }
@@ -3796,9 +3863,10 @@ TEST_CASE("partials of Int64 and UInt64 keys meet in one domain in any order") {
                 {AggSpec{AggOp::Max, 0, "hi"}, AggSpec{AggOp::Min, 0, "lo"}},
                 fp));
         }
-        auto keys = dataframe::agg_merge_many(keyed);
-        dftu_utils_test::ok(dataframe::agg_check(*keys));
-        const DataFrame r = dataframe::agg_finalize(*keys, "k");
+        auto keys =
+            dftu_utils_test::ok(dataframe::agg_merge_many(std::move(keyed)));
+        const DataFrame r =
+            dftu_utils_test::ok(dataframe::agg_finalize(*keys, "k"));
         REQUIRE(r.num_rows() == 3);
         REQUIRE(r.column("k").type() == TypeId::Float64);
         dstd::Vector<double> got(r.column("k").data<double>(),
@@ -3807,9 +3875,10 @@ TEST_CASE("partials of Int64 and UInt64 keys meet in one domain in any order") {
         CHECK(got[0] == -1.0);
         CHECK(got[1] == 7.0);
         CHECK(got[2] == static_cast<double>(past));
-        auto one = dataframe::agg_merge_many(field);
-        dftu_utils_test::ok(dataframe::agg_check(*one));
-        const DataFrame f = dataframe::agg_finalize(*one, "k");
+        auto one =
+            dftu_utils_test::ok(dataframe::agg_merge_many(std::move(field)));
+        const DataFrame f =
+            dftu_utils_test::ok(dataframe::agg_finalize(*one, "k"));
         REQUIRE(f.column("hi").type() == TypeId::Float64);
         CHECK(f.column("hi").data<double>()[0] == static_cast<double>(past));
         CHECK(f.column("lo").data<double>()[0] == -1.0);
@@ -3829,13 +3898,15 @@ TEST_CASE("a merge that widens leaves its source as it was") {
     const dstd::Pair<const Series*, const Series*> fp[] = {{&k, &f}};
     auto source = fed(specs, ip);
     REQUIRE(source->light_on);
-    const dstd::String before = dataframe::agg_serialize(*source);
+    const dstd::String before =
+        dftu_utils_test::ok(dataframe::agg_serialize(*source));
     REQUIRE(source->light_on);
     auto into = fed(specs, fp);
-    dataframe::agg_merge(*into, *source);
+    dftu_utils_test::ok(dataframe::agg_merge(*into, *source));
     CHECK(source->light_on);
-    CHECK(dataframe::agg_serialize(*source) == before);
-    const DataFrame r = dataframe::agg_finalize(*into, "k");
+    CHECK(dftu_utils_test::ok(dataframe::agg_serialize(*source)) == before);
+    const DataFrame r =
+        dftu_utils_test::ok(dataframe::agg_finalize(*into, "k"));
     CHECK(r.column("hi").data<double>()[0] == 3.5);
     CHECK(r.column("lo").data<double>()[0] == 0.5);
 }
@@ -3903,8 +3974,8 @@ TEST_CASE("arg_max, first and last pick by row id in any merge order") {
         return st;
     };
     auto expect = [](const dataframe::AggState& st) {
-        dftu_utils_test::ok(dataframe::agg_check(st));
-        const DataFrame r = dataframe::agg_finalize(st, "k");
+        const DataFrame r =
+            dftu_utils_test::ok(dataframe::agg_finalize(st, "k"));
         REQUIRE(r.num_rows() == 1);
         CHECK(r.column("hi").string_at(0) == "10");
         CHECK(r.column("lo").string_at(0) == "10");
@@ -3921,10 +3992,10 @@ TEST_CASE("arg_max, first and last pick by row id in any merge order") {
             CAPTURE(late_first);
             auto x = part(late_first ? b : a, late_first ? later : 0);
             auto y = part(late_first ? a : b, late_first ? 0 : later);
-            auto copy =
-                dataframe::agg_deserialize(dataframe::agg_serialize(*y));
+            auto copy = dataframe::agg_deserialize(
+                dftu_utils_test::ok(dataframe::agg_serialize(*y)));
             REQUIRE(copy.has_value());
-            dataframe::agg_merge(*x, **copy);
+            dftu_utils_test::ok(dataframe::agg_merge(*x, **copy));
             expect(*x);
         }
     }
@@ -3932,7 +4003,8 @@ TEST_CASE("arg_max, first and last pick by row id in any merge order") {
         dstd::Vector<dataframe::AggStatePtr> parts;
         parts.push_back(part(b, later));
         parts.push_back(part(a, 0));
-        auto many = dataframe::agg_merge_many(parts);
+        auto many =
+            dftu_utils_test::ok(dataframe::agg_merge_many(std::move(parts)));
         expect(*many);
     }
     SUBCASE("NaN keys tie on the row, not on the merge order") {
@@ -3951,7 +4023,7 @@ TEST_CASE("arg_max, first and last pick by row id in any merge order") {
             };
             feed(*x, late_first);
             feed(*y, !late_first);
-            dataframe::agg_merge(*x, *y);
+            dftu_utils_test::ok(dataframe::agg_merge(*x, *y));
             expect(*x);
             auto one = dataframe::agg_new(specs, {});
             feed(*one, late_first);
@@ -3995,7 +4067,8 @@ TEST_CASE("arg_max and arg_min order integers that no double equals") {
     };
     auto expect = [](const dataframe::AggState& st, std::size_t hi,
                      std::size_t lo) {
-        const DataFrame r = dataframe::agg_finalize(st, "k");
+        const DataFrame r =
+            dftu_utils_test::ok(dataframe::agg_finalize(st, "k"));
         CHECK(r.column("hi").string_at(0) == dstd::fmt<"{}">(hi));
         CHECK(r.column("lo").string_at(0) == dstd::fmt<"{}">(lo));
     };
@@ -4011,8 +4084,8 @@ TEST_CASE("arg_max and arg_min order integers that no double equals") {
             expect(*rows, hi, lo);
             auto merged = part(x, 0);
             const auto wire = dftu_utils_test::ok(dataframe::agg_deserialize(
-                dataframe::agg_serialize(*part(y, 1))));
-            dataframe::agg_merge(*merged, *wire);
+                dftu_utils_test::ok(dataframe::agg_serialize(*part(y, 1)))));
+            dftu_utils_test::ok(dataframe::agg_merge(*merged, *wire));
             expect(*merged, hi, lo);
         }
 }
@@ -4036,14 +4109,16 @@ TEST_CASE("ordered lists keep large integers through a blob and a merge") {
         dftu_utils_test::ok(dataframe::agg_accumulate(*st, keys, values));
         return st;
     };
-    const auto plain = dataframe::agg_serialize(*part({I, I + 2}));
-    const auto wide = dataframe::agg_serialize(*part({I + 1, I + 3}));
+    const auto plain =
+        dftu_utils_test::ok(dataframe::agg_serialize(*part({I, I + 2})));
+    const auto wide =
+        dftu_utils_test::ok(dataframe::agg_serialize(*part({I + 1, I + 3})));
     // Only a list with a key that no double holds stores the kinds.
     CHECK(wide.size() == plain.size() + 6);
     auto st = dftu_utils_test::ok(dataframe::agg_deserialize(wide));
     const auto other = dftu_utils_test::ok(dataframe::agg_deserialize(plain));
-    dataframe::agg_merge(*st, *other);
-    const DataFrame r = dataframe::agg_finalize(*st, "k");
+    dftu_utils_test::ok(dataframe::agg_merge(*st, *other));
+    const DataFrame r = dftu_utils_test::ok(dataframe::agg_finalize(*st, "k"));
     const auto texts = [&](dstd::StringView name) {
         const Series items = r.column(name).child(0);
         dstd::String out;
@@ -4094,11 +4169,15 @@ dataframe::AggStatePtr one_float_state(double x) {
 }
 
 double sum_of(const dataframe::AggState& st) {
-    return dataframe::agg_finalize(st, "k").column("s").data<double>()[0];
+    return dftu_utils_test::ok(dataframe::agg_finalize(st, "k"))
+        .column("s")
+        .data<double>()[0];
 }
 
 double mean_of(const dataframe::AggState& st) {
-    return dataframe::agg_finalize(st, "k").column("m").data<double>()[0];
+    return dftu_utils_test::ok(dataframe::agg_finalize(st, "k"))
+        .column("m")
+        .data<double>()[0];
 }
 
 }  // namespace
@@ -4106,27 +4185,29 @@ double mean_of(const dataframe::AggState& st) {
 TEST_CASE("merged float partials that pass the largest double keep the sum") {
     constexpr double M = 1e308;
     auto st = one_float_state(M);
-    dataframe::agg_merge(*st, *one_float_state(M));
+    dftu_utils_test::ok(dataframe::agg_merge(*st, *one_float_state(M)));
     CHECK(std::isinf(sum_of(*st)));
     CHECK(mean_of(*st) == M);
 
     // The wide sum survives the wire, in both formats.
     for (const bool compact : {false, true}) {
         auto back = dftu_utils_test::ok(dataframe::agg_deserialize(
-            dataframe::agg_serialize(*st, compact), compact));
+            dftu_utils_test::ok(dataframe::agg_serialize(*st, compact)),
+            compact));
         CHECK(std::isinf(sum_of(*back)));
         CHECK(mean_of(*back) == M);
-        dataframe::agg_merge(*back, *one_float_state(-M));
+        dftu_utils_test::ok(dataframe::agg_merge(*back, *one_float_state(-M)));
         CHECK(sum_of(*back) == M);
-        dataframe::agg_merge(*back, *one_float_state(-M));
+        dftu_utils_test::ok(dataframe::agg_merge(*back, *one_float_state(-M)));
         CHECK(sum_of(*back) == 0.0);
-        dataframe::agg_merge(*back, *one_float_state(5e-324));
+        dftu_utils_test::ok(
+            dataframe::agg_merge(*back, *one_float_state(5e-324)));
         CHECK(sum_of(*back) == 5e-324);
     }
 
-    dataframe::agg_merge(*st, *one_float_state(-M));
+    dftu_utils_test::ok(dataframe::agg_merge(*st, *one_float_state(-M)));
     CHECK(sum_of(*st) == M);
-    dataframe::agg_merge(*st, *one_float_state(-M));
+    dftu_utils_test::ok(dataframe::agg_merge(*st, *one_float_state(-M)));
     CHECK(sum_of(*st) == 0.0);
     CHECK(mean_of(*st) == 0.0);
 }
@@ -4172,11 +4253,13 @@ TEST_CASE(
             dataframe::group_agg_state(keys, values, specs));
         REQUIRE(st->light_on);
         CHECK(st->light_carry.empty() == !wrap);
-        dataframe::agg_sort_groups(*st);
-        const DataFrame light = dataframe::agg_finalize(*st, "k");
-        st->settle_light();
+        dftu_utils_test::ok(dataframe::agg_sort_groups(*st));
+        const DataFrame light =
+            dftu_utils_test::ok(dataframe::agg_finalize(*st, "k"));
+        dftu_utils_test::ok(st->settle_light());
         REQUIRE_FALSE(st->light_on);
-        const DataFrame settled = dataframe::agg_finalize(*st, "k");
+        const DataFrame settled =
+            dftu_utils_test::ok(dataframe::agg_finalize(*st, "k"));
         REQUIRE(light.names == settled.names);
         REQUIRE(light.num_rows() == (wrap ? 5 : 4));
         const auto bits_at = [](const Series& c, std::int64_t r) {
@@ -4359,7 +4442,8 @@ TEST_CASE(
         partials.push_back(one_float_state(x));
         CHECK(partials.back()->light_on);
     }
-    const auto merged = dataframe::agg_merge_many(partials);
+    const auto merged =
+        dftu_utils_test::ok(dataframe::agg_merge_many(std::move(partials)));
     REQUIRE(merged);
     const double sum = sum_of(*merged);
     CHECK((sum == 0.0 || !std::isfinite(sum)));
@@ -4387,7 +4471,7 @@ dataframe::AggStatePtr cells_state(dstd::Span<const double> cells,
     auto st =
         dftu_utils_test::ok(dataframe::group_agg_state(keys, values, specs));
     REQUIRE(st->light_on);
-    if (settled) st->settle_light();
+    if (settled) dftu_utils_test::ok(st->settle_light());
     return st;
 }
 
@@ -4422,18 +4506,19 @@ TEST_CASE(
                 cells_state(parts[into].cells, parts[into].valid, false);
             auto settled =
                 cells_state(parts[into].cells, parts[into].valid, true);
-            dataframe::agg_merge(
+            dftu_utils_test::ok(dataframe::agg_merge(
                 *light,
-                *cells_state(parts[from].cells, parts[from].valid, false));
-            dataframe::agg_merge(
+                *cells_state(parts[from].cells, parts[from].valid, false)));
+            dftu_utils_test::ok(dataframe::agg_merge(
                 *settled,
-                *cells_state(parts[from].cells, parts[from].valid, true));
+                *cells_state(parts[from].cells, parts[from].valid, true)));
             CHECK(light->light_on);
-            dftu_utils_test::ok(dataframe::agg_check(*light));
-            dataframe::agg_sort_groups(*light);
-            dataframe::agg_sort_groups(*settled);
-            const DataFrame a = dataframe::agg_finalize(*light, "k");
-            const DataFrame b = dataframe::agg_finalize(*settled, "k");
+            dftu_utils_test::ok(dataframe::agg_sort_groups(*light));
+            dftu_utils_test::ok(dataframe::agg_sort_groups(*settled));
+            const DataFrame a =
+                dftu_utils_test::ok(dataframe::agg_finalize(*light, "k"));
+            const DataFrame b =
+                dftu_utils_test::ok(dataframe::agg_finalize(*settled, "k"));
             REQUIRE(a.names == b.names);
             REQUIRE(a.num_rows() == 3);
             for (const dstd::SharedString& name : a.names) {
@@ -4477,8 +4562,9 @@ TEST_CASE(
             dataframe::group_agg_state(keys, values, specs));
     };
     const auto read = [&](dataframe::AggState& st) {
-        dataframe::agg_sort_groups(st);
-        const DataFrame f = dataframe::agg_finalize(st, "k");
+        dftu_utils_test::ok(dataframe::agg_sort_groups(st));
+        const DataFrame f =
+            dftu_utils_test::ok(dataframe::agg_finalize(st, "k"));
         REQUIRE(f.num_rows() == N);
         dstd::Vector<double> out;
         for (std::int64_t r = 0; r < N; ++r) {
@@ -4491,11 +4577,9 @@ TEST_CASE(
     };
     // The same rows folded one way: `a` and `b` merged in either order.
     auto ab = build(2, 0, 0);
-    dataframe::agg_merge(*ab, *build(1, 0, 1000));
+    dftu_utils_test::ok(dataframe::agg_merge(*ab, *build(1, 0, 1000)));
     auto ba = build(1, 0, 1000);
-    dataframe::agg_merge(*ba, *build(2, 0, 0));
-    dftu_utils_test::ok(dataframe::agg_check(*ab));
-    dftu_utils_test::ok(dataframe::agg_check(*ba));
+    dftu_utils_test::ok(dataframe::agg_merge(*ba, *build(2, 0, 0)));
     const dstd::Vector<double> x = read(*ab);
     const dstd::Vector<double> y = read(*ba);
     REQUIRE(x.size() == y.size());
@@ -4527,7 +4611,7 @@ TEST_CASE("a group min keeps -0.0 and its max +0.0 in any fold order") {
         const dstd::Vector<const Series*> values{&sv};
         AggStatePtr one = agg_new(specs);
         dftu_utils_test::ok(agg_accumulate(*one, keys, values));
-        check_zeros(agg_finalize(*one, "k"));
+        check_zeros(dftu_utils_test::ok(agg_finalize(*one, "k")));
         // In two states, merged in either order.
         const Series a = Series::flat_f64(&v[0], 1);
         const Series b = Series::flat_f64(&v[1], 1);
@@ -4537,8 +4621,8 @@ TEST_CASE("a group min keeps -0.0 and its max +0.0 in any fold order") {
         AggStatePtr sa = agg_new(specs), sb = agg_new(specs);
         dftu_utils_test::ok(agg_accumulate(*sa, kk, va));
         dftu_utils_test::ok(agg_accumulate(*sb, kk, vb));
-        agg_merge(*sa, *sb);
-        check_zeros(agg_finalize(*sa, "k"));
+        dftu_utils_test::ok(agg_merge(*sa, *sb));
+        check_zeros(dftu_utils_test::ok(agg_finalize(*sa, "k")));
     }
 }
 
@@ -4562,7 +4646,7 @@ TEST_CASE("agg_accumulate reads its columns in each layout") {
         AggStatePtr keyed = agg_new(specs);
         dftu_utils_test::ok(agg_accumulate(
             *keyed, dstd::Span<const Series* const>(&key, 1), s.values));
-        agg_merge(*st, *keyed);
+        dftu_utils_test::ok(agg_merge(*st, *keyed));
         return sorted_frame(*st, "k1");
     };
     const auto flat = [](const Series& c) { return c.share(); };
@@ -4612,7 +4696,9 @@ TEST_CASE("argmax reads a fixed-width value in a later chunk") {
         most.by_col = 1;
         AggStatePtr st = agg_new({most});
         dftu_utils_test::ok(agg_accumulate(*st, keys, values));
-        return dstd::String(agg_finalize(*st, "k").columns[1].string_at(0));
+        return dstd::String(dftu_utils_test::ok(agg_finalize(*st, "k"))
+                                .columns[1]
+                                .string_at(0));
     };
     CHECK(text_of(make_decimal128(head, 10, 2), make_decimal128(tail, 10, 2)) ==
           "3.45");
@@ -4729,7 +4815,9 @@ TEST_CASE("Count reads no value column, whatever its spec names") {
     const Series* const keys[] = {&key};
     AggStatePtr st = agg_new({AggSpec{AggOp::Count, 0, "n"}});
     dftu_utils_test::ok(agg_accumulate(*st, keys, {}));
-    CHECK(agg_finalize(*st, "k").columns[1].data<std::int64_t>()[0] == 2);
+    CHECK(dftu_utils_test::ok(agg_finalize(*st, "k"))
+              .columns[1]
+              .data<std::int64_t>()[0] == 2);
 }
 
 namespace {
@@ -4757,8 +4845,7 @@ struct Parts {
         const Series* const second[] = {&later, &key};
         dftu_utils_test::ok(agg_accumulate(*a, keys, first));
         dftu_utils_test::ok(agg_accumulate(*b, keys, second));
-        agg_merge(*a, *b);
-        return agg_check(*a).has_value();
+        return agg_merge(*a, *b).has_value();
     }
 };
 
@@ -4816,8 +4903,7 @@ TEST_CASE("key parts in two units are refused, not grouped as one") {
         AggStatePtr a = agg_new({count}), b = agg_new({count});
         dftu_utils_test::ok(agg_accumulate(*a, first, {}));
         dftu_utils_test::ok(agg_accumulate(*b, second, {}));
-        agg_merge(*a, *b);
-        CHECK(agg_check(*a).has_value() == fed);
+        CHECK(agg_merge(*a, *b).has_value() == fed);
         return fed;
     };
     CHECK_FALSE(meets(milli, micro));
@@ -4884,7 +4970,7 @@ TEST_CASE("a typed SetUnion takes its type from the first part with a value") {
         const Series* const values[] = {part};
         dftu_utils_test::ok(agg_accumulate(*st, keys, values));
     }
-    const auto out = agg_finalize(*st, "k");
+    const auto out = dftu_utils_test::ok(agg_finalize(*st, "k"));
     const DataType item = out.columns[1].data_type().fields[0].type;
     CHECK(item.id == TypeId::Timestamp);
     CHECK(item.time_unit() == TimeUnit::Nano);
@@ -4899,7 +4985,7 @@ TEST_CASE("a part of nulls only leaves the unit to the first value") {
     const Series blank = with_nulls(make_timestamp(tick, TimeUnit::Milli), 0);
     const Series micro = make_timestamp(tick, TimeUnit::Micro);
     const auto check = [&](const AggState& st) {
-        const auto out = agg_finalize(st, "k");
+        const auto out = dftu_utils_test::ok(agg_finalize(st, "k"));
         CHECK(out.columns[0].data_type().time_unit() == TimeUnit::Micro);
         CHECK(out.columns[1].data_type().time_unit() == TimeUnit::Micro);
     };
@@ -4913,8 +4999,7 @@ TEST_CASE("a part of nulls only leaves the unit to the first value") {
     AggStatePtr a = agg_new(specs), b = agg_new(specs);
     dftu_utils_test::ok(agg_accumulate(*a, none, none));
     dftu_utils_test::ok(agg_accumulate(*b, some, some));
-    agg_merge(*a, *b);
-    dftu_utils_test::ok(agg_check(*a));
+    dftu_utils_test::ok(agg_merge(*a, *b));
     check(*a);
 }
 
@@ -4940,10 +5025,8 @@ TEST_CASE("an argument in two units is refused, not added up") {
     CHECK(fold(*a, milli));
     CHECK(fold(*b, milli));
     CHECK(fold(*c, micro));
-    agg_merge(*a, *b);
-    CHECK(agg_check(*a).has_value());
-    agg_merge(*a, *c);
-    CHECK_FALSE(agg_check(*a).has_value());
+    CHECK(agg_merge(*a, *b).has_value());
+    CHECK_FALSE(agg_merge(*a, *c).has_value());
 }
 
 TEST_CASE("a typed SetUnion takes the integer type that holds both parts") {
@@ -4971,10 +5054,11 @@ TEST_CASE("a typed SetUnion takes the integer type that holds both parts") {
         dftu_utils_test::ok(agg_accumulate(*one, keys, second));
         dftu_utils_test::ok(agg_accumulate(*a, keys, first));
         dftu_utils_test::ok(agg_accumulate(*b, keys, second));
-        agg_merge(*a, *b);
-        dftu_utils_test::ok(agg_check(*a));
-        Series fed = agg_finalize(*one, "k").columns[1].child(0);
-        const Series merged = agg_finalize(*a, "k").columns[1].child(0);
+        dftu_utils_test::ok(agg_merge(*a, *b));
+        Series fed =
+            dftu_utils_test::ok(agg_finalize(*one, "k")).columns[1].child(0);
+        const Series merged =
+            dftu_utils_test::ok(agg_finalize(*a, "k")).columns[1].child(0);
         CHECK(fed.type() == merged.type());
         REQUIRE(fed.length() == merged.length());
         for (std::int64_t i = 0; i < fed.length(); ++i)
@@ -5035,9 +5119,9 @@ TEST_CASE("a typed SetUnion with no value takes the type of the merged one") {
         AggStatePtr a = agg_new({typed}), b = agg_new({typed});
         dftu_utils_test::ok(agg_accumulate(*a, keys, first));
         dftu_utils_test::ok(agg_accumulate(*b, keys, second));
-        agg_merge(*a, *b);
-        dftu_utils_test::ok(agg_check(*a));
-        const Series got = agg_finalize(*a, "k").columns[1].child(0);
+        dftu_utils_test::ok(agg_merge(*a, *b));
+        const Series got =
+            dftu_utils_test::ok(agg_finalize(*a, "k")).columns[1].child(0);
         const bool timed = &parts == &pairs[4];
         CHECK(got.type() == (timed ? TypeId::Timestamp : TypeId::Int64));
         if (timed) CHECK(got.data_type().time_unit() == TimeUnit::Micro);
@@ -5063,14 +5147,14 @@ TEST_CASE("agg_merge_many reads each typed set under one element type") {
             states.push_back(agg_new({AggSpec{AggOp::SetUnion, 0, "u", 1.0}}));
             dftu_utils_test::ok(agg_accumulate(*states.back(), keys, values));
         }
-        return agg_merge_many(states);
+        return agg_merge_many(std::move(states));
     };
     const Series* const apart[] = {&small, &big, &below};
-    CHECK_FALSE(agg_check(*merged(apart)).has_value());
+    CHECK_FALSE(merged(apart).has_value());
     const Series* const meet[] = {&small, &big, &small};
-    const AggStatePtr st = merged(meet);
-    dftu_utils_test::ok(agg_check(*st));
-    const Series got = agg_finalize(*st, "k").columns[1].child(0);
+    const AggStatePtr st = dftu_utils_test::ok(merged(meet));
+    const Series got =
+        dftu_utils_test::ok(agg_finalize(*st, "k")).columns[1].child(0);
     CHECK(got.type() == TypeId::Uint64);
     REQUIRE(got.length() == 2);
     CHECK(got.data<std::uint64_t>()[1] == past[0]);
@@ -5148,13 +5232,12 @@ TEST_CASE("a blob takes its bytes and never more than its price") {
     const Series t = Series::strings(texts);
     const auto check = [](const AggState& st, dstd::CStringView what) {
         INFO(doctest::String(what.c_str()));
-        const dstd::String blob = agg_serialize(st, true);
-        REQUIRE(agg_check(st).has_value());
+        const dstd::String blob = dftu_utils_test::ok(agg_serialize(st, true));
         // The heap can round a block up.
         CHECK(blob.capacity() <= blob.size() + 64);
         CHECK(blob.capacity() <= blob_price(st));
         CHECK(agg_deserialize(blob, true).has_value());
-        const dstd::String full = agg_serialize(st, false);
+        const dstd::String full = dftu_utils_test::ok(agg_serialize(st, false));
         CHECK(full.capacity() <= full.size() + 64);
         CHECK(agg_deserialize(full, false).has_value());
     };
@@ -5225,11 +5308,9 @@ TEST_CASE("a UDAF that reports a huge state under a hard cap is an error") {
     const std::size_t cap = cap_with(std::size_t{64} << 20);
     const CapGuard guard(cap);
     if (memory::config().backend == memory::Backend::System) return;
-    const dstd::String blob = agg_serialize(*st, true);
-    const auto refused = agg_check(*st);
+    const auto refused = agg_serialize(*st, true);
     REQUIRE_FALSE(refused.has_value());
     CHECK(refused.error().condition() == dstd::Condition::OutOfMemory);
-    CHECK(blob.capacity() < (std::size_t{1} << 20));
 }
 
 TEST_CASE("UDAF states too large to add up are a size error") {
@@ -5242,8 +5323,7 @@ TEST_CASE("UDAF states too large to add up are a size error") {
         with_serialize(2, two_sizes<HALF, HALF>)};
     for (const AggStatePtr& st : states) {
         CAPTURE(agg_group_count(*st));
-        CHECK(agg_serialize(*st, true).empty());
-        const auto failed = agg_check(*st);
+        const auto failed = agg_serialize(*st, true);
         REQUIRE_FALSE(failed.has_value());
         CHECK(failed.error().condition() == dstd::Condition::InvalidArgument);
         CHECK(failed.error().format().find("take more than") !=
@@ -5254,10 +5334,8 @@ TEST_CASE("UDAF states too large to add up are a size error") {
 TEST_CASE("a UDAF that writes another size than it said gives no blob") {
     const AggStatePtr states[] = {with_serialize(3, two_sizes<8, 4>),
                                   with_serialize(3, two_sizes<8, 16>)};
-    for (const AggStatePtr& st : states) {
-        CHECK(agg_serialize(*st, true).empty());
-        CHECK_FALSE(agg_check(*st).has_value());
-    }
+    for (const AggStatePtr& st : states)
+        CHECK_FALSE(agg_serialize(*st, true).has_value());
 }
 
 TEST_CASE("the room of UDAF bytes is held until the last state is written") {
@@ -5276,7 +5354,7 @@ TEST_CASE("the room of UDAF bytes is held until the last state is written") {
     const CapGuard guard(cap_with(std::size_t{64} << 20));
     if (memory::config().backend == memory::Backend::System) return;
     taken = true;
-    CHECK(agg_serialize(*st, true).size() > SIZE);
+    CHECK(dftu_utils_test::ok(agg_serialize(*st, true)).size() > SIZE);
     CHECK_FALSE(taken);
 }
 
@@ -5292,7 +5370,7 @@ TEST_CASE("the blob of a UDAF piece takes the room that its writer holds") {
     const AggStatePtr st = dftu_utils_test::ok(
         group_agg_state(dstd::Vector<const Series*>{&c},
                         dstd::Vector<const Series*>{&c}, {spec}));
-    const dstd::String want = agg_serialize(*st, true);
+    const dstd::String want = dftu_utils_test::ok(agg_serialize(*st, true));
     const CapGuard guard(cap_with(std::size_t{64} << 20));
     if (memory::config().backend == memory::Backend::System) return;
     memory::Pool& pool = memory::detail::current_pool();
@@ -5304,11 +5382,10 @@ TEST_CASE("the blob of a UDAF piece takes the room that its writer holds") {
     for (std::size_t bytes = std::size_t{64} << 20; bytes >= 4096; bytes /= 2)
         while (memory::Reservation some = pool.try_reserve(bytes))
             taken.push_back(std::move(some));
-    CHECK(agg_serialize_piece(*st, held.bytes(), 0) == want);
-    CHECK(agg_check(*st).has_value());
-    // With no room of its own the writer gets an error and a short blob.
-    CHECK(agg_serialize(*st, true).size() < want.size());
-    CHECK_FALSE(agg_check(*st).has_value());
+    CHECK(dftu_utils_test::ok(agg_serialize_piece(*st, held.bytes(), 0)) ==
+          want);
+    // With no room of its own the writer gets an error.
+    CHECK_FALSE(agg_serialize(*st, true).has_value());
 }
 
 namespace {
@@ -5362,7 +5439,7 @@ struct Pooled {
             agg_approx_bytes(*states[1]) - agg_cell_bytes(*states[1]);
         {
             const memory::detail::Scope scope(*pool);
-            agg_merge(*states[0], *states[1]);
+            dftu_utils_test::ok(agg_merge(*states[0], *states[1]));
         }
         states[1].reset();
         bytes.merged(inner);
@@ -5438,9 +5515,9 @@ TEST_CASE("a float sum does not depend on where its rows are parted") {
                 dftu_utils_test::ok(
                     agg_accumulate_exact(*part, keys, values, {}, 1));
                 if (r + 1 < ROWS && (cuts >> r & 1) == 0) continue;
-                const AggStatePtr back =
-                    dftu_utils_test::ok(agg_deserialize(agg_serialize(*part)));
-                agg_merge(*all, *back);
+                const AggStatePtr back = dftu_utils_test::ok(
+                    agg_deserialize(dftu_utils_test::ok(agg_serialize(*part))));
+                dftu_utils_test::ok(agg_merge(*all, *back));
                 part = agg_new({spec});
             }
             const DataFrame got = sorted_frame(*all, "k");
@@ -5481,7 +5558,7 @@ TEST_CASE("a long text that comes as others go keeps the bound true") {
             gain =
                 agg_approx_bytes(*at.states[1]) - agg_cell_bytes(*at.states[1]);
             const memory::detail::Scope scope(*at.pool);
-            agg_merge(*at.states[0], *at.states[1]);
+            dftu_utils_test::ok(agg_merge(*at.states[0], *at.states[1]));
             at.states[1].reset();
         }
         at.read(std::uint64_t{1} << 40, gain);
@@ -5761,7 +5838,7 @@ TEST_CASE("the price of sketches covers what they gain") {
                     const std::size_t merge = agg_sketch_bytes(
                         agg_sketches(*states[0]), agg_sketches(*states[1]));
                     const std::size_t apart = held(states[0]);
-                    agg_merge(*states[0], *states[1]);
+                    dftu_utils_test::ok(agg_merge(*states[0], *states[1]));
                     CHECK(held(states[0]) <= apart + merge);
                     states[1].reset();
                 }
@@ -5779,7 +5856,8 @@ TEST_CASE("a piece has room for the bins between two far keys") {
     Pooled at;
     at.fold(0, spec, key, value, key);
     at.read(1 << 20);
-    const std::size_t blob = agg_serialize(*at.states[0], true).size();
+    const std::size_t blob =
+        dftu_utils_test::ok(agg_serialize(*at.states[0], true)).size();
     CHECK(blob > 2 * 4096);
     CHECK(blob <= agg_empty_bytes({&spec, 1}) +
                       2 * (agg_group_bytes({&spec, 1}) + GROUP_KEY_BYTES +
@@ -5845,7 +5923,7 @@ TEST_CASE("the price of an output covers the columns and what makes them") {
                 price.add_all();
                 DataFrame out;
                 const std::size_t peak = dftu_utils_test::peak_of([&] {
-                    out = agg_finalize(*st, "k");
+                    out = dftu_utils_test::ok(agg_finalize(*st, "k"));
                     for (Series& column : out.columns)
                         column = column.materialize();
                 });
@@ -5866,8 +5944,9 @@ TEST_CASE("the price of an output of one row has its many columns") {
     AggOutputBytes price(*st);
     price.add_all();
     DataFrame out;
-    CHECK(dftu_utils_test::peak_of([&] { out = agg_finalize(*st, "k"); }) <=
-          price.bytes());
+    CHECK(dftu_utils_test::peak_of([&] {
+              out = dftu_utils_test::ok(agg_finalize(*st, "k"));
+          }) <= price.bytes());
 }
 
 TEST_CASE("the price of an output has the names of its columns") {
@@ -5909,7 +5988,8 @@ TEST_CASE("the price of an output has the names of its columns") {
     };
     AggOutputBytes price(*st, keys, &layout);
     price.add_all();
-    check(price, [&] { return agg_finalize(*st, keys, layout); });
+    check(price,
+          [&] { return dftu_utils_test::ok(agg_finalize(*st, keys, layout)); });
 }
 
 TEST_CASE("the price of an output has the zeros of null keys") {
@@ -5938,8 +6018,8 @@ TEST_CASE("the price of an output has the zeros of null keys") {
     DataFrame out;
     // An idle run of the heap can be larger than the block that takes it.
     heap_base();
-    const std::size_t peak =
-        dftu_utils_test::peak_of([&] { out = agg_finalize(*st, names); });
+    const std::size_t peak = dftu_utils_test::peak_of(
+        [&] { out = dftu_utils_test::ok(agg_finalize(*st, names)); });
     CHECK(out.num_rows() == ROWS);
     CHECK(peak >= static_cast<std::size_t>(ROWS) * WIDTH);
     CHECK(peak <= price.bytes());
@@ -5971,9 +6051,8 @@ TEST_CASE("the cells of one key have one width") {
         AggState& next = merges ? *states[1] : st;
         if (auto done = agg_accumulate(next, b, values); !done)
             return done.error();
-        if (merges) agg_merge(st, next);
-        if (auto checked = agg_check(st); !checked) return checked.error();
-        return agg_finalize(st, "k");
+        if (merges) DFTRACER_UTILS_TRY_VOID(agg_merge(st, next));
+        return dftu_utils_test::ok(agg_finalize(st, "k"));
     };
     for (const bool merges : {false, true}) {
         CAPTURE(merges);
@@ -6247,7 +6326,7 @@ TEST_CASE("a state grows no more than the groups that can still come") {
                 if (most == FULL + FRESH) CHECK(growth() < twice * 3 / 4);
                 const std::size_t peak = dftu_utils_test::peak_of([&] {
                     const memory::detail::Scope scope(*at.pool);
-                    agg_merge(into, *at.states[1]);
+                    dftu_utils_test::ok(agg_merge(into, *at.states[1]));
                 });
                 CHECK(agg_group_count(into) == FULL + FRESH);
                 CHECK(into.counts.capacity() <=
@@ -6391,9 +6470,8 @@ TEST_CASE("the price of a merge covers parts of any forms") {
         const std::size_t peak = dftu_utils_test::peak_of([&] {
             const memory::detail::Scope scope(*pool);
             for (std::size_t p = 1; p < states.size(); ++p)
-                agg_merge(*states.front(), *states[p]);
+                dftu_utils_test::ok(agg_merge(*states.front(), *states[p]));
         });
-        CHECK(agg_check(*states.front()).has_value());
         CHECK(peak <= price);
     }
 }
@@ -6485,10 +6563,9 @@ TEST_CASE("lists of more values than a count can hold are an error") {
     for (const std::uint64_t limit : {49, 50}) {
         const AggStatePtr st = fold(list);
         agg_size_probe().list = limit;
-        const dstd::String blob = agg_serialize(*st, true);
+        const auto blob = agg_serialize(*st, true);
         agg_size_probe().list = 0;
-        CHECK(agg_check(*st).has_value() == (limit == 50));
-        CHECK(blob.empty() == (limit == 49));
+        CHECK(blob.has_value() == (limit == 50));
     }
     for (const AggSpec& spec :
          {list, AggSpec{AggOp::Hist, 0, "l"},
@@ -6500,10 +6577,10 @@ TEST_CASE("lists of more values than a count can hold are an error") {
         for (const std::uint64_t limit : {60, 100}) {
             const AggStatePtr st = fold(spec);
             agg_size_probe().list_column = limit;
-            const DataFrame out = agg_finalize(*st, "k");
+            const auto out = agg_finalize(*st, "k");
             agg_size_probe().list_column = 0;
-            CHECK(agg_check(*st).has_value() == (limit == 100));
-            CHECK(out.num_rows() == 2);
+            CHECK(out.has_value() == (limit == 100));
+            if (out) CHECK(out->num_rows() == 2);
         }
     }
 }

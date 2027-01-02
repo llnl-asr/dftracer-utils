@@ -30,14 +30,18 @@ namespace dftracer::utils::dataframe {
 
 std::int64_t agg_group_count(const AggState& st) { return st.ngroups(); }
 
-void agg_patch_wide(AggState& into, const AggState& low, const AggState& high,
-                    dstd::Span<const std::int32_t> columns,
-                    dstd::Span<const dstd::StringView> dyn_names) {
-    if (!into.inited || !low.inited || !high.inited) return;
-    into.settle_light();
+dstd::Result<void> agg_patch_wide(
+    AggState& into, const AggState& low, const AggState& high,
+    dstd::Span<const std::int32_t> columns,
+    dstd::Span<const dstd::StringView> dyn_names) {
+    DFTRACER_UTILS_TRY_VOID(agg_check(into));
+    DFTRACER_UTILS_TRY_VOID(agg_check(low));
+    DFTRACER_UTILS_TRY_VOID(agg_check(high));
+    if (!into.inited || !low.inited || !high.inited) return {};
+    DFTRACER_UTILS_TRY_VOID(into.settle_light());
     const bool dyn =
         into.has_dyn && low.has_dyn && high.has_dyn && !dyn_names.empty();
-    if (dyn) into.dyn_settle();
+    if (dyn) DFTRACER_UTILS_TRY_VOID(into.dyn_settle());
     // The ids, in `low`, of the names whose input the parts replaced.
     dstd::Vector<std::uint8_t> patched;
     if (dyn) {
@@ -100,6 +104,7 @@ void agg_patch_wide(AggState& into, const AggState& low, const AggState& high,
             at->stat.set_hi(top->stat.sum);
         });
     }
+    return {};
 }
 
 double agg_overlap(const AggState& into, const AggState& other) {
@@ -1112,13 +1117,13 @@ std::size_t udaf_table_bytes(const AggState::UdafSlot& slot,
            groups * (UdafStates::group_bytes(*slot.record) + sizeof(void*));
 }
 
-// What AggState::udaf_permute takes, which makes one table after another.
+// What AggState::udaf_permuted takes, which makes a second table of each slot.
 std::size_t udaf_permute_bytes(const AggState& st, std::size_t groups,
                                std::size_t loose) {
-    std::size_t largest = 0;
+    std::size_t tables = 0;
     for (const AggState::UdafSlot& slot : st.udafs)
-        largest = std::max(largest, udaf_table_bytes(slot, groups));
-    return largest == 0 ? 0 : largest + loose + groups * sizeof(std::int64_t);
+        tables += udaf_table_bytes(slot, groups);
+    return tables == 0 ? 0 : tables + loose + groups * sizeof(std::int64_t);
 }
 
 // The two maps that take the entries of light_carry, which grow.
@@ -1133,11 +1138,11 @@ std::size_t carry_bytes(const AggState& st) {
 std::size_t agg_permute_bytes(const AggState& st, std::size_t loose) {
     const auto groups = static_cast<std::size_t>(st.ngroups());
     constexpr std::size_t INDEX = sizeof(std::int64_t);
-    // The order and one group of each of its cycles stay to the end. The new
-    // numbers and chains come when the UDAF states are done.
-    return groups * INDEX + groups / 2 * INDEX + groups / 8 +
-           std::max(udaf_permute_bytes(st, groups, loose),
-                    2 * groups * INDEX + carry_bytes(st));
+    // The order, one group of each of its cycles, a mark for each group, the
+    // new numbers and the new chains.
+    return groups * INDEX + groups / 2 * INDEX + groups * sizeof(bool) +
+           2 * groups * INDEX +
+           std::max(udaf_permute_bytes(st, groups, loose), carry_bytes(st));
 }
 
 FrontBytes agg_front_bytes(const AggState& st, std::size_t n,

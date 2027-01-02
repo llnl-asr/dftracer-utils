@@ -7,6 +7,7 @@
 #include <dftracer/utils/memory/heap_page.h>
 #include <doctest/doctest.h>
 #include <memory/child.h>
+#include <memory/fallible_full.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -328,6 +329,55 @@ TEST_CASE("reallocate of null allocates") {
     CHECK(pool->blocks() == 1);
     deallocate(p, 1000);
     CHECK(pool->blocks() == 0);
+}
+
+TEST_CASE("a refused try_reallocate leaves the block as it was") {
+    PoolHandle pool = root().child("refused");
+    Scope s{*pool};
+    for (const std::size_t from : {std::size_t{100}, MIB, 3 * MIB, 70 * MIB}) {
+        CAPTURE(from);
+        const std::size_t to = 2 * from + 32 * MIB;
+        void* p = try_reallocate(nullptr, 0, from, 64);
+        REQUIRE(p != nullptr);
+        fill(p, from);
+        const std::size_t live = pool->live();
+        // Idle pages of the tests before could hold the new block.
+        trim(Mode::All);
+        {
+            const FallibleFull full;
+            CHECK(try_reallocate(p, from, to, 64) == nullptr);
+        }
+        CHECK(pool->live() == live);
+        CHECK(pool->blocks() == 1);
+        CHECK(holds(p, from));
+        p = try_reallocate(p, from, to, 64);
+        REQUIRE(p != nullptr);
+        CHECK(aligned(p, 64));
+        CHECK(holds(p, from));
+        deallocate(p, to);
+    }
+    CHECK(pool->live() == 0);
+}
+
+TEST_CASE("a plain reallocate takes the room that is kept for it") {
+    // The kept room is at most an eighth of the cap, and it has to hold a
+    // block that is mapped alone.
+    const std::size_t alone = LARGE_MAX + MIB;
+    void* const beside = allocate(9 * alone, 64);
+    for (const std::size_t from : {std::size_t{100}, 3 * MIB, alone}) {
+        CAPTURE(from);
+        const std::size_t to = from + MIB;
+        void* p = allocate(from, 64);
+        fill(p, from);
+        trim(Mode::All);
+        {
+            const FallibleFull full(alone + 8 * MIB);
+            p = reallocate(p, from, to, 64);
+        }
+        CHECK(holds(p, from));
+        deallocate(p, to);
+    }
+    deallocate(beside, 9 * alone);
 }
 
 TEST_CASE("reallocate with the wrong old size aborts in a checked build") {

@@ -13,6 +13,7 @@
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/internal/expr_handle.h>  // expr_fingerprint
 #include <dftracer/utils/dataframe/internal/numpy_types.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/lazy/common.h>
 #include <dftracer/utils/dataframe/scalar.h>
 #include <dftracer/utils/dstd/ascii.h>
@@ -1908,8 +1909,9 @@ dstd::Result<dataframe::DataFrame> ViewSource::frame_without_rows() const {
     for (const dataframe::Field& f : known->fields) {
         auto made = dataframe::lazy_internal::null_column_of(
             f, 0, "collect", "no event has the field");
-        dataframe::Series column =
-            made ? std::move(*made) : dataframe::untyped_nulls(0);
+        if (!made) made = dataframe::try_untyped_nulls(0);
+        if (!made) return made.error();
+        dataframe::Series column = std::move(*made);
         if (f.type.id == dataframe::TypeId::List && f.type.is_untyped())
             column = dataframe::weak_lists(std::move(column));
         frame.names.emplace_back(f.name);
@@ -1922,8 +1924,11 @@ dstd::Result<dataframe::DataFrame> ViewSource::frame_without_rows() const {
 coro::CoroTask<dstd::Result<dstd::Optional<dataframe::DataFrame>>>
 ViewSource::no_rows() const {
     using NoRows = dstd::Optional<dataframe::DataFrame>;
-    if (const auto held = buf_.get(); held && !held->names.empty())
-        co_return NoRows(dataframe::no_rows_of(*held));
+    if (const auto held = buf_.get(); held && !held->names.empty()) {
+        auto none = dataframe::no_rows_of(*held);
+        if (!none) co_return none.error();
+        co_return NoRows(std::move(*none));
+    }
     if (has_typed_empty()) {
         auto frame = frame_without_rows();
         if (!frame) co_return frame.error();
@@ -2182,9 +2187,12 @@ dataframe::DataFrame partial_frame(dstd::StringView partial) {
                                      static_cast<std::int32_t>(partial.size())};
     dataframe::DataFrame f;
     f.names.push_back(dstd::SharedString{"partial"});
-    f.columns.push_back(dataframe::Series{dftu_series_new_string(
-        static_cast<dftu_dtype>(dataframe::TypeId::Binary), offsets,
-        partial.data(), 1, nullptr)});
+    f.columns.push_back(dataframe::or_end([&] {
+        return dataframe::try_entry(
+            dftu_series_new_string,
+            static_cast<dftu_dtype>(dataframe::TypeId::Binary), offsets,
+            partial.data(), 1, nullptr);
+    }));
     return f;
 }
 

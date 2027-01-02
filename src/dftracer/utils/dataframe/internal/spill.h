@@ -5,6 +5,7 @@
 #include <dftracer/utils/common/spill_file.h>
 #include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/dataframe/agg.h>        // AggState, AggStatePtr
+#include <dftracer/utils/dataframe/internal/byte_writer.h>
 #include <dftracer/utils/dataframe/lazyframe.h>  // Cursor, Morsel
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -40,11 +41,15 @@ namespace dftracer::utils::dataframe::spill {
 /// String and Binary columns and list, large list, fixed-size list, map and
 /// struct columns of those, and keeps a column's JSON flag, time unit, time
 /// zone and name. An InvalidArgument error for a list child that cannot be
-/// gathered.
-dstd::Result<void> put_series(dstd::String& out, const Series& s);
+/// gathered, and an OutOfMemory one when there is no room.
+dstd::Result<void> put_series(ByteWriter& out, const Series& s);
+
+/// At most what put_series of `s` appends.
+std::size_t encoded_bytes(const Series& s);
 
 /// Read one Series written by put_series, advancing `p` toward `end`. A Parse
-/// error when the bytes end before the column does.
+/// error when the bytes end before the column does, and an OutOfMemory one when
+/// there is no room for it.
 dstd::Result<Series> get_series(const std::uint8_t*& p,
                                 const std::uint8_t* end);
 
@@ -73,6 +78,10 @@ std::size_t max_row_bytes(const Series& c);
 /// these rows hold, in any layout.
 std::size_t range_gather_bytes(const Series& c, std::int64_t first,
                                std::int64_t count);
+/// The text of the rows [first, first + count) of the text column `h` made
+/// FLAT.
+std::size_t text_bytes(const dftu_series& h, std::int64_t first,
+                       std::int64_t count);
 /// What making the rows [first, first + count) of the nested column `c` FLAT
 /// allocates. A selection counts the rows that it picks, in any order and as
 /// often as it picks them. Chunks are gathered one by one, and then joined when
@@ -244,7 +253,7 @@ class Writer {
     std::size_t max_raw_ = 0;
     std::size_t max_compressed_ = 0;
     std::uint64_t morsel_count_ = 0;
-    dstd::String blob_;
+    ByteWriter blob_;
     dstd::Path folder_;  // that is_compressed_ is for
     bool is_compressed_ = false;
 };
@@ -302,8 +311,7 @@ class Reader : public Cursor {
     common::SpillFile::Reader in_;
     const memory::Reservation* promise_ = nullptr;
     std::uint64_t pos_ = 0;
-    dstd::UniquePtr<char[]> raw_;
-    std::size_t raw_cap_ = 0;
+    dstd::RawBuffer<char> raw_;
 };
 
 /// The bytes from `first` to `end` of an aggregation run file: one run, the
@@ -344,7 +352,8 @@ class AggRunReader {
     AggRunReader& operator=(const AggRunReader&) = delete;
     bool valid() const { return valid_; }
     const AggState& state() const { return *cur_; }
-    /// Reads the next group; the errors of @ref open.
+    /// Reads the next group; the errors of @ref open. After one each later
+    /// call gives it again.
     dstd::Result<void> advance();
 
     /// The read buffer each open reader holds, about one stdio buffer, since
@@ -352,6 +361,7 @@ class AggRunReader {
     static constexpr std::size_t READ_BUFFER_BYTES = 4096;
 
    private:
+    dstd::Result<void> read_group();
     // Fills `out` from pos_, which the run must hold.
     dstd::Result<void> read(dstd::Span<std::uint8_t> out);
 
@@ -364,6 +374,7 @@ class AggRunReader {
     std::size_t held_ = 0;
     std::uint8_t buffer_[READ_BUFFER_BYTES];
     AggStatePtr cur_;
+    dstd::Optional<dstd::Error> failed_;
     bool valid_ = false;
 };
 
@@ -456,12 +467,12 @@ class Spool {
     Spool(const Spool&) = delete;
     Spool& operator=(const Spool&) = delete;
     /// Take ownership of one morsel (it may go to memory or disk). An error
-    /// when the run file cannot be made or written. Adding after a reader is
-    /// fatal.
+    /// when the run file cannot be made or written, which each later call but
+    /// @ref drop gives again. Adding after a reader is fatal.
     dstd::Result<void> add(dstd::Vector<Series> columns, std::int64_t rows);
     /// Replay the rows in order. A morsel can arrive in several pieces.
     /// Call after all adds, as often as needed. Returns an Io error if the
-    /// run cannot be closed or opened.
+    /// run cannot be closed or opened. A read that failed can be called again.
     dstd::Result<dstd::UniquePtr<Cursor>> reader();
     enum class Reverse { Blocks, Pieces };
     /// Replay the last block first. By default the rows of each block stay
@@ -493,6 +504,9 @@ class Spool {
 
    private:
     friend class RunFiles;
+    // The work of add(). `bytes` are those of the columns.
+    dstd::Result<void> keep(dstd::Vector<Series> columns, std::int64_t rows,
+                            std::size_t bytes);
     dstd::Result<void> write(Writer& writer, dstd::Span<const Series> columns,
                              std::int64_t rows);
     // Keeps a small morsel until there is enough for one write.
@@ -528,6 +542,7 @@ class Spool {
     std::size_t file_ = 0;                 // its place in `files_`
     dstd::Vector<Morsel> waiting_;         // on their way to the file
     std::size_t waiting_bytes_ = 0;
+    dstd::Optional<dstd::Error> failed_;   // of the first add() that failed
 };
 
 /// `count` spools for the parts of a hash split, which hold no row in memory.

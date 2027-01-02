@@ -9,6 +9,7 @@
 #include <dataframe/selection_over.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/value_ids.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/hash/splitmix64.h>
@@ -181,4 +182,17 @@ TEST_CASE("value_counts puts the largest counts first and ties as first seen") {
         check(column_of(counts), false);
         check(column_of(counts), true);
     }
+}
+
+TEST_CASE("a column with no per-row value has an error and no ids") {
+    const std::int32_t offsets[] = {0, 1, 1};
+    const std::int64_t item = 4;
+    const Series list = Series::list(offsets, Series::flat_i64(&item, 1));
+    ValueIds ids;
+    CHECK_FALSE(dftu_utils_test::ok(value_ids(*list.handle(), ids)));
+    const auto needed = need_value_ids(*list.handle(), ids);
+    REQUIRE_FALSE(needed.has_value());
+    CHECK(needed.error().message().find("type 'list' has no per-row value") !=
+          dstd::StringView::npos);
+    CHECK(ids.ids.empty());
 }

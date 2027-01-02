@@ -8,6 +8,7 @@
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/kernels/prims.h>
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/dstd/bits.h>
@@ -151,6 +152,7 @@ dftu_series* prim_col(const dftu_series* a, std::int32_t op) {
     auto* out = new_flat_like(
         *a, TypeId::Int64,
         static_cast<std::size_t>(a->length) * sizeof(std::int64_t));
+    if (!out) return nullptr;
 
     const auto* in = reinterpret_cast<const std::uint64_t*>(a->data.data());
     auto* o = reinterpret_cast<std::int64_t*>(writable(out->data));
@@ -162,12 +164,14 @@ dftu_series* prim_col(const dftu_series* a, std::int32_t op) {
 }  // namespace
 
 Series prim(const Series& a, Prim op) {
-    return Series{dftu_series_prim(a.handle(), static_cast<dftu_prim_op>(op))};
+    return Series{
+        entry(dftu_series_prim, a.handle(), static_cast<dftu_prim_op>(op))};
 }
 
 }  // namespace dftracer::utils::dataframe
 
 dftu_series* dftu_series_prim(const dftu_series* a, dftu_prim_op op) {
+    const dftracer::utils::dataframe::EntryName entry_name("prim");
     DFTU_FLAT_OPERAND(a, flat_a, dftu_series_prim(flat_a, op));
 
     return dftracer::utils::dataframe::prim_col(a, op);

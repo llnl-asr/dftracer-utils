@@ -86,11 +86,12 @@ class GroupFold {
     dstd::Result<void> accumulate(dstd::Span<const dataframe::Series> columns,
                                   dstd::Span<const std::int64_t> gid);
     dstd::Result<dstd::Vector<dataframe::Series>> columns_without_rows();
-    void arg(std::size_t a, const dataframe::Series& in,
-             const dataframe::Series& by, const dataframe::Series* lost,
-             dstd::Span<const std::int64_t> gid);
-    void sketches(std::size_t a, const dataframe::Series& in,
-                  dstd::Span<const std::int64_t> gid);
+    dstd::Result<void> arg(std::size_t a, const dataframe::Series& in,
+                           const dataframe::Series& by,
+                           const dataframe::Series* lost,
+                           dstd::Span<const std::int64_t> gid);
+    dstd::Result<void> sketches(std::size_t a, const dataframe::Series& in,
+                                dstd::Span<const std::int64_t> gid);
     dstd::Vector<std::int64_t> collect_members(
         std::size_t a, const dataframe::Series& in,
         dstd::Span<const std::int64_t> gid, std::size_t groups);
@@ -122,9 +123,9 @@ class GroupFold {
 
 /// A Binary column that sorts by its bytes as `arg_max` and `arg_min` of a
 /// GroupFold order `by`, with `lost` as in @ref FoldAgg or null. A null, NaN,
-/// list or object is null.
-dataframe::Series order_column(const dataframe::Series& by,
-                               const dataframe::Series* lost);
+/// list or object is null. Errors: OutOfMemory.
+dstd::Result<dataframe::Series> order_column(const dataframe::Series& by,
+                                             const dataframe::Series* lost);
 
 }  // namespace dftracer::utils::dataframe::query
 

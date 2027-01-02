@@ -911,7 +911,8 @@ dstd::String replace_with(dstd::StringView re, dstd::StringView to,
     REQUIRE_MESSAGE(sub.has_value(),
                     (sub ? dstd::String() : sub.error().message));
     dstd::String out;
-    const MatchResult r = regex_replace(**p, *sub, s, out);
+    const MatchResult r = regex_replace(
+        **p, *sub, s, [&](dstd::StringView piece) { out += piece; });
     if (res) *res = r;
     return out;
 }

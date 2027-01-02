@@ -5,6 +5,7 @@
 #include <dataframe/builders_types.h>
 #include <dataframe/frame_values.h>
 #include <dataframe/heap_room.h>
+#include <dftracer/utils/dataframe/internal/byte_writer.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/lazy/common.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
@@ -22,6 +23,7 @@
 #include <dftracer/utils/memory/detail/manager.h>
 #include <doctest/doctest.h>
 #include <scoped_env.h>
+#include <span_list.h>
 #include <task_result.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
@@ -35,6 +37,12 @@
 // Runs of the group-by operator on a chosen number of threads, with what the
 // operator counted. For builds with DFTRACER_UTILS_TEST_PROBES.
 namespace dftracer::utils::dataframe::group_runs {
+
+/// The columns of `f`, FLAT, as a morsel.
+inline Morsel flat_morsel(const DataFrame& f) {
+    auto made = dftu_utils_test::ok(lazy_internal::morsel_of({}, f));
+    return std::move(*made);
+}
 
 inline constexpr std::size_t MIB = std::size_t{1} << 20;
 
@@ -245,12 +253,12 @@ inline void check_same(const DataFrame& got, const DataFrame& want) {
     REQUIRE(got.columns.size() == want.columns.size());
     REQUIRE(got.num_rows() == want.num_rows());
     for (std::size_t c = 0; c < want.columns.size(); ++c) {
-        dstd::String a, b;
+        ByteWriter a, b;
         REQUIRE(spill::put_series(a, got.columns[c].materialize()).has_value());
         REQUIRE(
             spill::put_series(b, want.columns[c].materialize()).has_value());
         INFO("column " << want.names[c].view().data());
-        CHECK(a == b);
+        CHECK(dftu_utils_test::text_of(a) == dftu_utils_test::text_of(b));
     }
 }
 

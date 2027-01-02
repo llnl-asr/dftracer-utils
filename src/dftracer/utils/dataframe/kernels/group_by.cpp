@@ -6,586 +6,317 @@
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/float_key.h>
 #include <dftracer/utils/dataframe/internal/numeric_dispatch.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/string_reader.h>
-#include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
+#include <dftracer/utils/dataframe/internal/text_writer.h>
+#include <dftracer/utils/dataframe/internal/value_ids.h>
 #include <dftracer/utils/dataframe/kernels/group_by.h>
+#include <dftracer/utils/dataframe/plugin_frame.h>
 #include <dftracer/utils/dstd/bits.h>
-#include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/int128.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
-#include <cmath>
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <type_traits>
+#include <utility>
+
+namespace dftracer::utils::dataframe {
 
 namespace {
 
-using dftracer::utils::dataframe::byte_width;
-using dftracer::utils::dataframe::Encoding;
-using dftracer::utils::dataframe::is_wide_offset_type;
-using dftracer::utils::dataframe::narrow_varwidth_type;
-using dftracer::utils::dataframe::offsets_of;
-using dftracer::utils::dataframe::TypeId;
-using dftracer::utils::dataframe::writable;
+constexpr std::int32_t MOST_VALUES = 5;
 
-using dftracer::utils::dataframe::own_valid;
-
-template <class X>
-constexpr TypeId typeid_of() {
-    if constexpr (std::is_same_v<X, std::int8_t>)
-        return TypeId::Int8;
-    else if constexpr (std::is_same_v<X, std::int16_t>)
-        return TypeId::Int16;
-    else if constexpr (std::is_same_v<X, std::int32_t>)
-        return TypeId::Int32;
-    else if constexpr (std::is_same_v<X, std::int64_t>)
-        return TypeId::Int64;
-    else if constexpr (std::is_same_v<X, std::uint8_t>)
-        return TypeId::Uint8;
-    else if constexpr (std::is_same_v<X, std::uint16_t>)
-        return TypeId::Uint16;
-    else if constexpr (std::is_same_v<X, std::uint32_t>)
-        return TypeId::Uint32;
-    else if constexpr (std::is_same_v<X, std::uint64_t>)
-        return TypeId::Uint64;
-    else if constexpr (std::is_same_v<X, float>)
-        return TypeId::Float32;
-    else
-        return TypeId::Float64;
-}
-
-template <class X>
-dftu_series* flat_from(dftracer::utils::dstd::Span<const X> vals) {
-    return dftu_series_new_flat(
-        static_cast<dftu_dtype>(typeid_of<X>()), vals.data(),
-        static_cast<std::int64_t>(vals.size()), nullptr);
-}
-
-struct Groups {
-    dftracer::utils::dstd::Vector<std::int32_t> group_of;
-    std::int32_t group_count = 0;
-    dftu_series* keys = nullptr;
-};
-
-// Every null key is one group, first seen where its first row is; its key
-// bytes are zeros under a null bit, whatever bytes the rows hold.
-std::int32_t null_group_of(
-    std::int32_t& null_group,
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String>& distinct,
-    std::size_t width) {
-    if (null_group < 0) {
-        null_group = static_cast<std::int32_t>(distinct.size());
-        distinct.push_back(dftracer::utils::dstd::String(width, '\0'));
-    }
-    return null_group;
-}
-
-// String/Binary(/Large) key hashing at offset width `Off`: assigns each row
-// its first-seen distinct-value group index.
-template <class Off>
-std::int32_t hash_string_keys(
-    const dftu_series& k, dftracer::utils::dstd::Vector<std::int32_t>& group_of,
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String>& distinct) {
-    const Off* offsets =
-        reinterpret_cast<const Off*>(offsets_of<Off>(k).data());
-    const char* data = reinterpret_cast<const char*>(k.data.data());
-    dftracer::utils::dstd::HashMap<dftracer::utils::dstd::String, std::int32_t>
-        idx;
-    std::int32_t null_group = -1;
-    for (std::int64_t i = 0; i < k.length; ++i) {
-        if (!own_valid(k, i)) {
-            group_of[static_cast<std::size_t>(i)] =
-                null_group_of(null_group, distinct, 0);
-            continue;
-        }
-        dftracer::utils::dstd::String key(
-            data + offsets[i],
-            static_cast<std::size_t>(offsets[i + 1] - offsets[i]));
-        auto [it, ins] = idx.try_emplace(
-            std::move(key), static_cast<std::int32_t>(distinct.size()));
-        if (ins) distinct.push_back(it->first);
-        group_of[static_cast<std::size_t>(i)] = it->second;
-    }
-    return null_group;
-}
-
-// One range of key rows hashed on its own: the range's distinct keys in
-// first-seen order, the order they were created in (-1 standing for the null
-// group) and the range's own group id per row (-1 for a null row).
-struct KeyRange {
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> distinct;
-    dftracer::utils::dstd::Vector<std::int32_t> order;
-    dftracer::utils::dstd::Vector<std::int32_t> group_of;
-};
-
-KeyRange scan_key_range(const dftu_series& k, std::int64_t from,
-                        std::int64_t to, bool str, bool is_float, bool is_bool,
-                        std::size_t width) {
-    using dftracer::utils::dataframe::ReadPath;
-    using dftracer::utils::dstd::HashMap;
-    using dftracer::utils::dstd::String;
-    using dftracer::utils::dstd::StringView;
-    KeyRange r;
-    r.group_of.resize(static_cast<std::size_t>(to - from), -1);
-    HashMap<String, std::int32_t> idx;
-    bool seen_null = false;
-    auto add_null = [&](std::int64_t i) {
-        if (!seen_null) {
-            seen_null = true;
-            r.order.push_back(-1);
-        }
-        r.group_of[static_cast<std::size_t>(i - from)] = -1;
-    };
-    auto add = [&](StringView s, std::int64_t i) {
-        String key(s.data(), s.size());
-        if (is_float) {
-            dftracer::utils::dataframe::canonicalize_float(
-                key.data(), static_cast<unsigned>(width));
-        }
-        auto [it, ins] = idx.try_emplace(
-            std::move(key), static_cast<std::int32_t>(r.distinct.size()));
-        if (ins) {
-            r.distinct.push_back(it->first);
-            r.order.push_back(it->second);
-        }
-        r.group_of[static_cast<std::size_t>(i - from)] = it->second;
-    };
-    StringView s;
-    // The layer chain is resolved once here, so a row is one indexed load in
-    // place of a find_leaf walk and a str_at walk over the same layers.
-    const ReadPath path(&k);
-    const dftu_series* leaf = path.leaf();
-    if (!path.ok() || leaf == nullptr) {
-        for (std::int64_t i = from; i < to; ++i) {
-            if (!dftracer::utils::dataframe::key_bytes(k, i, str, is_bool,
-                                                       width, s)) {
-                add_null(i);
-                continue;
-            }
-            add(s, i);
-        }
-        return r;
-    }
-    const std::uint8_t* leaf_data =
-        leaf->data.block() ? leaf->data.data() : nullptr;
-    const bool leaf_const = leaf->encoding == Encoding::Constant;
-    for (std::int64_t i = from; i < to; ++i) {
-        std::int64_t j = 0;
-        const bool ok = path.locate(i, j);
-        if (leaf_const) j = 0;
-        bool have = ok && (str || leaf_data != nullptr);
-        if (have) {
-            if (str && leaf_const)
-                have = dftracer::utils::dataframe::str_flat_at(leaf, 0, s);
-            else if (str)
-                have = dftracer::utils::dataframe::str_at(leaf, j, s);
-            else
-                s = dftracer::utils::dataframe::leaf_key(leaf_data, j, width,
-                                                         is_bool);
-        }
-        if (!have) {
-            add_null(i);
-            continue;
-        }
-        add(s, i);
-    }
-    return r;
-}
-
-// Group each row of a key column in any layout by its key bytes, one range of
-// rows per task and the ranges merged in row order, so the distinct values and
-// the group ids match the row-by-row fold. The distinct values are copied once
-// per range (bounded by the range's distinct keys): the group key set owns its
-// bytes.
-std::int32_t hash_key_cells(
-    const dftu_series& k, bool str, bool is_float, bool is_bool,
-    std::size_t width, dftracer::utils::dstd::Vector<std::int32_t>& group_of,
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String>& distinct) {
-    using dftracer::utils::dstd::HashMap;
-    using dftracer::utils::dstd::String;
-    constexpr std::int64_t GRAIN = 32768;
-    const std::int64_t n = k.length;
-    if (n <= 0) return -1;
-    const std::int64_t ranges = (n + GRAIN - 1) / GRAIN;
-    dftracer::utils::dstd::Vector<KeyRange> parts(
-        static_cast<std::size_t>(ranges));
-    dftracer::utils::dataframe::parallel_for(
-        n, GRAIN, [&](std::int64_t b, std::int64_t e) {
-            parts[static_cast<std::size_t>(b / GRAIN)] =
-                scan_key_range(k, b, e, str, is_float, is_bool, width);
-        });
-    HashMap<String, std::int32_t> idx;
-    std::int32_t null_group = -1;
-    for (std::int64_t p = 0; p < ranges; ++p) {
-        const KeyRange& r = parts[static_cast<std::size_t>(p)];
-        dftracer::utils::dstd::Vector<std::int32_t> remap(r.distinct.size());
-        for (const std::int32_t local : r.order) {
-            if (local < 0) {
-                null_group = null_group_of(null_group, distinct, width);
-                continue;
-            }
-            auto [it, ins] = idx.try_emplace(
-                String(r.distinct[static_cast<std::size_t>(local)]),
-                static_cast<std::int32_t>(distinct.size()));
-            if (ins) distinct.push_back(it->first);
-            remap[static_cast<std::size_t>(local)] = it->second;
-        }
-        const std::int64_t from = p * GRAIN;
-        for (std::size_t i = 0; i < r.group_of.size(); ++i) {
-            const std::int32_t local = r.group_of[i];
-            group_of[static_cast<std::size_t>(from) + i] =
-                local < 0 ? null_group : remap[static_cast<std::size_t>(local)];
-        }
-    }
-    return null_group;
-}
-
-// Assign each row to a group by hashing the key's raw bytes (numeric value or
-// string). Returns the assignment and a distinct-key column in first-seen
-// order. A String/Binary key column's distinct-value output is always
-// narrow: the group key set is bounded by the row count, a fresh sizing
-// question independent of the source column's own offset width. Keys past
-// INT32_MAX bytes return a Groups with null keys.
-Groups build_groups(const dftu_series* k) {
-    const TypeId key_kind = narrow_varwidth_type(k->type);
-    const bool str = (key_kind == TypeId::String || key_kind == TypeId::Binary);
-    const std::size_t width =
-        str ? 0 : byte_width(k->type, k->fixed_size()).value_or(0);
-    // A float keys as pandas and Polars key it: -0.0 is 0.0 and every NaN
-    // is one value, so the key bytes are the canonical bits.
-    const bool is_float = k->type == TypeId::Float16 ||
-                          k->type == TypeId::Float32 ||
-                          k->type == TypeId::Float64;
-    const bool is_bool = k->type == TypeId::Bool;
-
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> distinct;
-    Groups g;
-    g.group_of.resize(static_cast<std::size_t>(k->length));
-    std::int32_t null_group = -1;
-    if (k->encoding != Encoding::Flat) {
-        null_group = hash_key_cells(*k, str, is_float, is_bool, width,
-                                    g.group_of, distinct);
-    } else if (str) {
-        if (is_wide_offset_type(k->type))
-            null_group =
-                hash_string_keys<std::int64_t>(*k, g.group_of, distinct);
-        else
-            null_group =
-                hash_string_keys<std::int32_t>(*k, g.group_of, distinct);
+// The distinct keys of `k` as a FLAT column, row `first[g]` for group g. Text
+// has 32-bit offsets, and the column is invalid for more bytes than those hold.
+dstd::Result<Series> key_column(const dftu_series& k, const ValueIds& groups) {
+    const std::size_t count = groups.first.size();
+    const auto rows = static_cast<std::int64_t>(count);
+    Series keys;
+    if (is_string_column(k)) {
+        DFTRACER_UTILS_TRY(auto texts,
+                           Scratch<dstd::StringView>::try_make(count, {}));
+        std::size_t bytes = 0;
+        for (std::size_t g = 0; g < count; ++g)
+            if (str_at(&k, groups.first[g], texts[g])) bytes += texts[g].size();
+        if (needs_wide_offsets(bytes)) return Series{};
+        DFTRACER_UTILS_TRY(
+            keys, try_text_column<dstd::StringView>(
+                      narrow_varwidth_type(k.type), {texts.data(), count}));
     } else {
-        dftracer::utils::dstd::HashMap<dftracer::utils::dstd::String,
-                                       std::int32_t>
-            idx;
-        const std::uint8_t* data = k->data.data();
-        for (std::int64_t i = 0; i < k->length; ++i) {
-            if (!own_valid(*k, i)) {
-                g.group_of[static_cast<std::size_t>(i)] =
-                    null_group_of(null_group, distinct, width);
-                continue;
+        const std::size_t width =
+            byte_width(k.type, k.fixed_size()).value_or(0);
+        const bool is_bool = k.type == TypeId::Bool;
+        const bool is_float = k.type == TypeId::Float16 ||
+                              k.type == TypeId::Float32 ||
+                              k.type == TypeId::Float64;
+        DFTRACER_UTILS_TRY(
+            BufferView cells,
+            is_bool ? try_make_bitmap(rows) : try_make_buffer(count * width));
+        std::uint8_t* const data = writable(cells);
+        for (std::size_t g = 0; g < count; ++g) {
+            std::uint8_t* const at = data + g * width;
+            dstd::StringView cell;
+            const bool has_value =
+                key_at(&k, groups.first[g], width, is_bool, cell);
+            if (is_bool) {
+                if (has_value && cell[0] != '\0')
+                    data[g >> 3] |= static_cast<std::uint8_t>(1u << (g & 7));
+            } else if (has_value) {
+                std::memcpy(at, cell.data(), width);
+                if (is_float)
+                    canonicalize_float(at, static_cast<unsigned>(width));
+            } else {
+                std::memset(at, 0, width);
             }
-            const auto kv =
-                dftracer::utils::dataframe::leaf_key(data, i, width, is_bool);
-            dftracer::utils::dstd::String key(kv.data(), kv.size());
-            if (is_float)
-                dftracer::utils::dataframe::canonicalize_float(
-                    key.data(), static_cast<unsigned>(width));
-            auto [it, ins] = idx.try_emplace(
-                std::move(key), static_cast<std::int32_t>(distinct.size()));
-            if (ins) distinct.push_back(it->first);
-            g.group_of[static_cast<std::size_t>(i)] = it->second;
         }
+        keys = flat_over(k.type, std::move(cells), rows);
+        adopt_type_from(*keys.handle(), k);
     }
-    g.group_count = static_cast<std::int32_t>(distinct.size());
-
-    if (str) {
-        dftracer::utils::dstd::Vector<std::int32_t> off{0};
-        dftracer::utils::dstd::String bytes;
-        for (const dftracer::utils::dstd::String& s : distinct) {
-            bytes += s;
-            if (!fits_int32_offsets(bytes.size())) return Groups{};
-            off.push_back(static_cast<std::int32_t>(bytes.size()));
-        }
-        g.keys = dftu_series_new_string(static_cast<dftu_dtype>(key_kind),
-                                        off.data(), bytes.data(), g.group_count,
-                                        nullptr);
-    } else if (k->type == TypeId::FixedSizeBinary) {
-        // dftu_series_new_flat validates via byte_width(type), which is 0 for
-        // FixedSizeBinary (its width is a DataType parameter, not a per-TypeId
-        // constant); build the column directly instead.
-        auto* out = new dftu_series();
-        out->type = TypeId::FixedSizeBinary;
-        out->encoding = Encoding::Flat;
-        out->length = g.group_count;
-        out->set_fixed_size(k->fixed_size());
-        dftracer::utils::dstd::String bytes;
-        for (const dftracer::utils::dstd::String& s : distinct) bytes += s;
-        out->data = dftracer::utils::dataframe::new_buffer(bytes.size());
-        std::memcpy(writable(out->data), bytes.data(), bytes.size());
-        g.keys = out;
-    } else {
-        dftracer::utils::dstd::String bytes;
-        if (is_bool) {
-            // A Bool column is bit-packed; the keys here are one byte each.
-            bytes.assign(static_cast<std::size_t>(g.group_count + 7) / 8, '\0');
-            for (std::size_t j = 0; j < distinct.size(); ++j)
-                if (distinct[j][0] != '\0')
-                    bytes[j >> 3] =
-                        static_cast<char>(bytes[j >> 3] | (1u << (j & 7)));
-        } else {
-            for (const dftracer::utils::dstd::String& s : distinct) bytes += s;
-        }
-        auto* out = new dftu_series();
-        dftracer::utils::dataframe::adopt_type_from(*out, *k);
-        out->encoding = Encoding::Flat;
-        out->length = g.group_count;
-        out->data = dftracer::utils::dataframe::new_buffer(bytes.size());
-        if (!bytes.empty())
-            std::memcpy(writable(out->data), bytes.data(), bytes.size());
-        g.keys = out;
+    if (groups.null_id >= 0) {
+        DFTRACER_UTILS_TRY(BufferView valid,
+                           try_make_buffer(buffer_bytes(TypeId::Bool, rows)));
+        std::uint8_t* const bits = writable(valid);
+        std::memset(bits, 0xff, valid.size());
+        bits[groups.null_id >> 3] &=
+            static_cast<std::uint8_t>(~(1u << (groups.null_id & 7)));
+        keys.handle()->validity = std::move(valid);
+        keys.handle()->null_count = 1;
     }
-    if (null_group >= 0 && g.keys) {
-        g.keys->validity = dftracer::utils::dataframe::new_buffer(
-            static_cast<std::size_t>(g.group_count + 7) / 8);
-        std::uint8_t* bits = writable(g.keys->validity);
-        std::memset(bits, 0xff, g.keys->validity.size());
-        bits[null_group >> 3] &=
-            static_cast<std::uint8_t>(~(1u << (null_group & 7)));
-        g.keys->null_count = 1;
-    }
-    return g;
+    return keys;
 }
 
-// Folds `x` into the running min (or max) `best`. A float folds as Series.min
-// and max do (fold_min, fold_max), so the bits do not depend on the row order.
+// A sum is in the 64-bit type of the sign of the values, or a double.
 template <class T>
-void fold_into(T& best, T x, bool smaller) {
-    if constexpr (std::is_floating_point_v<T>) {
-        if (smaller)
-            dftracer::utils::dataframe::fold_min(best, x);
+using SumOf = std::conditional_t<
+    std::is_floating_point_v<T>, double,
+    std::conditional_t<std::is_unsigned_v<T>, std::uint64_t, std::int64_t>>;
+
+// The fold of the values of one group.
+template <class T>
+struct GroupCell {
+    using Sum = SumOf<T>;
+
+    Sum sum;
+    std::int64_t count;
+    // The times an integer sum left its type, up less down, for the mean.
+    std::int64_t wraps;
+    T min;
+    T max;
+
+    void add(T x) {
+        if (count == 0)
+            min = max = x;
         else
-            dftracer::utils::dataframe::fold_max(best, x);
-    } else if (smaller ? x < best : x > best) {
-        best = x;
+            widen(x, x);
+        add_sum(static_cast<Sum>(x));
+        ++count;
     }
-}
 
-// One group's running aggregate: sum/count and the first-seen min and max.
-template <class T, class W>
-struct GroupAgg {
-    dftracer::utils::dstd::Vector<W> sums;
-    dftracer::utils::dstd::Vector<std::int64_t> cnts;
-    dftracer::utils::dstd::Vector<T> mins;
-    dftracer::utils::dstd::Vector<T> maxs;
-    // Net wraps of each integer sum. Empty until a sum wraps, and without
-    // `for_mean`, as only the mean needs them.
-    dftracer::utils::dstd::Vector<std::int64_t> wraps;
-    bool for_mean = false;
-
-    void add_sum(std::size_t g, W x) {
-        if constexpr (std::is_floating_point_v<W>) {
-            sums[g] += x;
-        } else if (dftracer::utils::dstd::bits::add_overflow(
-                       sums[g], x, &sums[g])) [[unlikely]] {
-            if (for_mean) add_wraps(g, x > W{0} ? 1 : -1);
+    void merge(const GroupCell& other) {
+        if (other.count == 0) return;
+        if (count == 0) {
+            *this = other;
+            return;
         }
+        widen(other.min, other.max);
+        add_sum(other.sum);
+        wraps += other.wraps;
+        count += other.count;
     }
 
-    void add_wraps(std::size_t g, std::int64_t n) {
-        if (wraps.empty()) wraps.assign(sums.size(), 0);
-        wraps[g] += n;
+    double mean() const {
+        if (count == 0) return 0.0;
+        // An integer sum divides as it is, so the mean is rounded once.
+        if constexpr (std::is_integral_v<T>)
+            return rounded_mean(static_cast<dstd::int128_t>(sum) +
+                                    static_cast<dstd::int128_t>(wraps) *
+                                        (dstd::int128_t{1} << 64),
+                                static_cast<std::uint64_t>(count));
+        else
+            return sum / static_cast<double>(count);
     }
 
-    dftracer::utils::dstd::int128_t exact_sum(std::size_t g) const {
-        using dftracer::utils::dstd::int128_t;
-        const int128_t past = wraps.empty() ? 0 : wraps[g];
-        return static_cast<int128_t>(sums[g]) + past * (int128_t{1} << 64);
-    }
-
-    void reset(std::size_t ng) {
-        sums.assign(ng, W{});
-        cnts.assign(ng, 0);
-        mins.assign(ng, T{});
-        maxs.assign(ng, T{});
-        wraps.clear();
-    }
-
-    void add(std::size_t g, T x) {
-        if (cnts[g] == 0) {
-            mins[g] = maxs[g] = x;
+   private:
+    // A float folds as Series.min and max do, so the bits do not depend on the
+    // row order.
+    void widen(T low, T high) {
+        if constexpr (std::is_floating_point_v<T>) {
+            fold_min(min, low);
+            fold_max(max, high);
         } else {
-            fold_into(mins[g], x, true);
-            fold_into(maxs[g], x, false);
+            min = std::min(min, low);
+            max = std::max(max, high);
         }
-        add_sum(g, static_cast<W>(x));
-        cnts[g]++;
+    }
+
+    void add_sum(Sum x) {
+        if constexpr (std::is_floating_point_v<T>)
+            sum += x;
+        else if (dstd::bits::add_overflow(sum, x, &sum)) [[unlikely]]
+            wraps += x > Sum{0} ? 1 : -1;
     }
 };
 
-// Fold rows [from, to) of `cells` into `acc`, one group per row.
-template <class T, class W>
-void fold_rows(const dftracer::utils::dataframe::ColumnCells<T>& cells,
-               dftracer::utils::dstd::Span<const std::int32_t> group_of,
-               std::int64_t from, std::int64_t to, GroupAgg<T, W>& acc) {
-    const bool has_null = cells.maybe_null();
-    cells.read([&](auto at) {
-        for (std::int64_t i = from; i < to; ++i) {
-            if (has_null && !cells.valid(i)) continue;
-            const std::size_t g =
-                static_cast<std::size_t>(group_of[static_cast<std::size_t>(i)]);
-            acc.add(g, at(i));
-        }
+// One fold for each range of rows of an integer column that is not FLAT. False,
+// with nothing in `out`, for one that has to fold row by row.
+template <class T>
+bool fold_ranges(const dftu_series& v, dstd::Span<const std::int32_t> ids,
+                 Scratch<GroupCell<T>>& out) {
+    if constexpr (std::is_integral_v<T>) {
+        constexpr std::int64_t GRAIN = BLOCK_GRAIN<T>;
+        constexpr std::int64_t MOST_CELLS = std::int64_t{1} << 20;
+        const RowBlock<T> block(v);
+        const auto groups = static_cast<std::int64_t>(out.size());
+        const std::int64_t ranges = (v.length + GRAIN - 1) / GRAIN;
+        if (!block.usable() || groups == 0 || ranges <= 1 ||
+            groups * ranges > MOST_CELLS)
+            return false;
+        auto made = Scratch<GroupCell<T>>::try_make(
+            static_cast<std::size_t>(groups * ranges), {});
+        if (!made) return false;
+        GroupCell<T>* const cells = made->data();
+        const GroupCell<T>* const all = each_block<T>(
+            block, 0, v.length, static_cast<GroupCell<T>*>(nullptr),
+            [&](GroupCell<T>*& part, std::int64_t from, std::int64_t count,
+                const T* values, const std::uint8_t* valid, std::int64_t) {
+                if (!part) part = cells + from / GRAIN * groups;
+                for (std::int64_t i = 0; i < count; ++i)
+                    if (bit_at(valid, i))
+                        part[ids[static_cast<std::size_t>(from + i)]].add(
+                            values[i]);
+            },
+            [groups](GroupCell<T>* a, GroupCell<T>* b) {
+                if (!a || !b) return a ? a : b;
+                for (std::int64_t g = 0; g < groups; ++g) a[g].merge(b[g]);
+                return a;
+            });
+        std::copy_n(all, groups, out.data());
+        return true;
+    } else {
+        return false;
+    }
+}
+
+template <class C, class T, class Value>
+dstd::Result<Series> value_column(const Scratch<GroupCell<T>>& groups,
+                                  Value value) {
+    DFTRACER_UTILS_TRY(BufferView data,
+                       try_make_buffer(groups.size() * sizeof(C)));
+    C* const out = reinterpret_cast<C*>(writable(data));
+    for (std::size_t g = 0; g < groups.size(); ++g) out[g] = value(groups[g]);
+    return flat_over(detail::type_id_of<C>(), std::move(data),
+                     static_cast<std::int64_t>(groups.size()));
+}
+
+struct GroupColumns {
+    Series keys;
+    Series values[MOST_VALUES];
+    std::int32_t value_count = 0;
+};
+
+// Folds the rows of each group and adds the column of each flag, in the order
+// of the flags.
+template <class T>
+void aggregate(const dftu_series& v, IdVector& group_of, std::int32_t op_mask,
+               std::int32_t max_values, dstd::Result<GroupColumns>& out) {
+    using Cell = GroupCell<T>;
+    auto made = Scratch<Cell>::try_make(
+        static_cast<std::size_t>(out->keys.length()), {});
+    if (!made) {
+        out = made.error();
+        return;
+    }
+    Scratch<Cell>& groups = *made;
+    const dstd::Span<const std::int32_t> ids(group_of.data(), group_of.size());
+    if (v.encoding == Encoding::Flat || !fold_ranges<T>(v, ids, groups)) {
+        const ColumnCells<T> cells(v);
+        const bool has_null = cells.maybe_null();
+        cells.read([&](auto at) {
+            for (std::int64_t i = 0; i < v.length; ++i)
+                if (!has_null || cells.valid(i))
+                    groups[static_cast<std::size_t>(
+                               ids[static_cast<std::size_t>(i)])]
+                        .add(at(i));
+        });
+    }
+    group_of.release();
+    const auto add = [&](std::int32_t flag, auto column) {
+        if (!out || (op_mask & flag) == 0 || out->value_count >= max_values)
+            return;
+        dstd::Result<Series> values = column();
+        if (values)
+            out->values[out->value_count++] = std::move(*values);
+        else
+            out = values.error();
+    };
+    add(DFTU_REDUCE_SUM, [&] {
+        return value_column<SumOf<T>>(groups,
+                                      [](const Cell& c) { return c.sum; });
+    });
+    add(DFTU_REDUCE_MIN, [&] {
+        return value_column<T>(groups, [](const Cell& c) { return c.min; });
+    });
+    add(DFTU_REDUCE_MAX, [&] {
+        return value_column<T>(groups, [](const Cell& c) { return c.max; });
+    });
+    add(DFTU_REDUCE_COUNT, [&] {
+        return value_column<std::int64_t>(
+            groups, [](const Cell& c) { return c.count; });
+    });
+    add(DFTU_REDUCE_MEAN, [&] {
+        return value_column<double>(groups,
+                                    [](const Cell& c) { return c.mean(); });
     });
 }
 
-// Per-range folds over gathered blocks, merged group by group: exact for an
-// integer column, whose addition is associative, so it keeps the widths and the
-// values of the row-by-row fold. A float column keeps the serial fold, whose
-// rounding order the merge would change; false leaves the caller to run it.
-template <class T, class W>
-bool fold_rows_blocks(const dftu_series& v,
-                      dftracer::utils::dstd::Span<const std::int32_t> group_of,
-                      std::size_t g_count, GroupAgg<T, W>& acc) {
-    using dftracer::utils::dataframe::each_block;
-    using dftracer::utils::dataframe::RowBlock;
-    if constexpr (std::is_floating_point_v<T>) {
-        return false;
-    } else {
-        if (g_count == 0 || v.length <= 0) return false;
-        const RowBlock<T> block(v);
-        if (!block.usable()) return false;
-        // Each range keeps a group-sized fold, so the fan-out is capped by the
-        // group count the merge has to touch.
-        const std::int64_t ranges =
-            (v.length + dftracer::utils::dataframe::BLOCK_GRAIN<T> - 1) /
-            dftracer::utils::dataframe::BLOCK_GRAIN<T>;
-        if (ranges <= 1 ||
-            static_cast<std::int64_t>(g_count) * ranges > (1 << 20))
-            return false;
-        GroupAgg<T, W> identity;
-        identity.reset(g_count);
-        identity.for_mean = acc.for_mean;
-        acc = each_block<T>(
-            block, 0, v.length, std::move(identity),
-            [&](GroupAgg<T, W>& part, std::int64_t from, std::int64_t count,
-                const T* buf, const std::uint8_t* valid, std::int64_t) {
-                for (std::int64_t k = 0; k < count; ++k) {
-                    if (((valid[k >> 3] >> (k & 7)) & 1) == 0) continue;
-                    const T x = buf[k];
-                    const std::size_t g = static_cast<std::size_t>(
-                        group_of[static_cast<std::size_t>(from + k)]);
-                    part.add(g, x);
-                }
-            },
-            [g_count](GroupAgg<T, W> a, const GroupAgg<T, W>& b) {
-                for (std::size_t g = 0; g < g_count; ++g) {
-                    if (b.cnts[g] == 0) continue;
-                    if (a.cnts[g] == 0) {
-                        a.mins[g] = b.mins[g];
-                        a.maxs[g] = b.maxs[g];
-                    } else {
-                        fold_into(a.mins[g], b.mins[g], true);
-                        fold_into(a.maxs[g], b.maxs[g], false);
-                    }
-                    a.add_sum(g, b.sums[g]);
-                    if (!b.wraps.empty()) a.add_wraps(g, b.wraps[g]);
-                    a.cnts[g] += b.cnts[g];
-                }
-                return a;
-            });
-        return true;
+// The keys are invalid when the two columns cannot be grouped.
+dstd::Result<GroupColumns> group_columns(const dftu_series& keys,
+                                         const dftu_series& values,
+                                         std::int32_t op_mask,
+                                         std::int32_t max_values) {
+    dstd::Result<GroupColumns> out = GroupColumns{};
+    if (keys.length != values.length || values.type == TypeId::Bool ||
+        values.type == TypeId::String || values.type == TypeId::Binary)
+        return out;
+    if (!is_orderable_type(keys.type)) {
+        DFTRACER_UTILS_LOG_ERROR(
+            "group_by: key type '{}' has no per-row value to group on",
+            type_name(keys.type));
+        return out;
     }
-}
-
-// Accumulate sum/count/min/max per group in one scan, then emit one column per
-// set flag in flag order (sum, min, max, count, mean).
-template <class T>
-void aggregate(const dftu_series& v,
-               dftracer::utils::dstd::Span<const std::int32_t> group_of,
-               std::int32_t ng, std::int32_t op_mask, dftu_series** out,
-               std::int32_t max_values, std::int32_t& out_n) {
-    using W = std::conditional_t<
-        std::is_floating_point_v<T>, double,
-        std::conditional_t<std::is_unsigned_v<T>, std::uint64_t, std::int64_t>>;
-    std::size_t g_count = static_cast<std::size_t>(ng);
-    GroupAgg<T, W> agg;
-    agg.reset(g_count);
-    agg.for_mean = (op_mask & DFTU_REDUCE_MEAN) != 0;
-    const dftracer::utils::dataframe::ColumnCells<T> cells(v);
-    // A non-FLAT values column reads through the layers, so its ranges are
-    // folded in parallel; a FLAT one keeps the serial scan it always had.
-    if (v.encoding == dftracer::utils::dataframe::Encoding::Flat ||
-        !fold_rows_blocks<T, W>(v, group_of, g_count, agg))
-        fold_rows<T, W>(cells, group_of, 0, v.length, agg);
-    dftracer::utils::dstd::Vector<W>& sums = agg.sums;
-    dftracer::utils::dstd::Vector<std::int64_t>& cnts = agg.cnts;
-    dftracer::utils::dstd::Vector<T>& mins = agg.mins;
-    dftracer::utils::dstd::Vector<T>& maxs = agg.maxs;
-
-    out_n = 0;
-    auto emit = [&](dftu_series* c) {
-        if (out_n < max_values) out[out_n++] = c;
-    };
-    if (op_mask & DFTU_REDUCE_SUM) emit(flat_from<W>(sums));
-    if (op_mask & DFTU_REDUCE_MIN) emit(flat_from<T>(mins));
-    if (op_mask & DFTU_REDUCE_MAX) emit(flat_from<T>(maxs));
-    if (op_mask & DFTU_REDUCE_COUNT) emit(flat_from<std::int64_t>(cnts));
-    if (op_mask & DFTU_REDUCE_MEAN) {
-        dftracer::utils::dstd::Vector<double> means(g_count, 0.0);
-        for (std::size_t g = 0; g < g_count; ++g) {
-            if (cnts[g] == 0) continue;
-            // An integer sum divides as it is, so the mean is rounded once.
-            if constexpr (std::is_integral_v<W>)
-                means[g] = dftracer::utils::dataframe::rounded_mean(
-                    agg.exact_sum(g), static_cast<std::uint64_t>(cnts[g]));
-            else
-                means[g] =
-                    static_cast<double>(sums[g]) / static_cast<double>(cnts[g]);
-        }
-        emit(flat_from<double>(means));
+    Series flat;
+    // value_ids numbers only a FLAT column of numbers in parallel.
+    if (!is_string_column(keys) && (keys.encoding == Encoding::Selection ||
+                                    keys.encoding == Encoding::Chunked)) {
+        DFTRACER_UTILS_TRY(flat, try_materialize(keys));
     }
+    const dftu_series& k = flat.valid() ? *flat.handle() : keys;
+    ValueIds rows;
+    DFTRACER_UTILS_TRY_VOID(need_value_ids(k, rows));
+    DFTRACER_UTILS_TRY(out->keys, key_column(k, rows));
+    if (!out->keys.valid()) return out;
+    rows.first.release();
+    flat = {};
+    DFTRACER_UTILS_NUMERIC_DISPATCH(values.type, aggregate, values, rows.ids,
+                                    op_mask, max_values, out)
+    return out;
 }
 
 }  // namespace
 
-std::int32_t dftu_series_group_by(const dftu_series* keys,
-                                  const dftu_series* values,
-                                  std::int32_t op_mask, dftu_series** out_keys,
-                                  dftu_series** out_values,
-                                  std::int32_t max_values) {
-    *out_keys = nullptr;
-    if (keys->length != values->length) return 0;
-    if (values->type == TypeId::Bool || values->type == TypeId::String ||
-        values->type == TypeId::Binary)
-        return 0;
-    if (!dftracer::utils::dataframe::is_orderable_type(keys->type)) {
-        DFTRACER_UTILS_LOG_ERROR(
-            "group_by: key type '{}' has no per-row value to group on",
-            dftracer::utils::dataframe::type_name(keys->type));
-        return 0;
-    }
-
-    Groups g = build_groups(keys);
-    if (!g.keys) return 0;
-    *out_keys = g.keys;
-    std::int32_t n = 0;
-    DFTRACER_UTILS_NUMERIC_DISPATCH(values->type, aggregate, *values,
-                                    g.group_of, g.group_count, op_mask,
-                                    out_values, max_values, n)
-    return n;
-}
-
-namespace dftracer::utils::dataframe {
-
-DataFrame group_by(const Series& keys, const Series& values, std::int32_t ops) {
-    dftu_series* k = nullptr;
-    dftu_series* vals[5] = {};
-    std::int32_t n =
-        dftu_series_group_by(keys.handle(), values.handle(), ops, &k, vals, 5);
-
+dstd::Result<DataFrame> group_by(const Series& keys, const Series& values,
+                                 std::int32_t ops) {
+    DFTRACER_UTILS_TRY(
+        GroupColumns made,
+        named("group_by", group_columns(*keys.handle(), *values.handle(), ops,
+                                        MOST_VALUES)));
     DataFrame b;
     b.names.push_back(dstd::SharedString{"key"});
-    b.columns.push_back(Series{k});
+    b.columns.push_back(std::move(made.keys));
     struct Named {
         std::int32_t flag;
         const char* name;
@@ -597,11 +328,26 @@ DataFrame group_by(const Series& keys, const Series& values, std::int32_t ops) {
                                   {DFTU_REDUCE_MEAN, "mean"}};
     std::int32_t idx = 0;
     for (const Named& o : order)
-        if ((ops & o.flag) && idx < n) {
+        if ((ops & o.flag) && idx < made.value_count) {
             b.names.push_back(dstd::SharedString{o.name});
-            b.columns.push_back(Series{vals[idx++]});
+            b.columns.push_back(std::move(made.values[idx++]));
         }
     return b;
 }
 
 }  // namespace dftracer::utils::dataframe
+
+std::int32_t dftu_series_group_by(const dftu_series* keys,
+                                  const dftu_series* values,
+                                  std::int32_t op_mask, dftu_series** out_keys,
+                                  dftu_series** out_values,
+                                  std::int32_t max_values) {
+    using namespace dftracer::utils::dataframe;
+    const EntryName name("dftu_series_group_by");
+    GroupColumns made =
+        or_empty(group_columns(*keys, *values, op_mask, max_values));
+    *out_keys = made.keys.release();
+    for (std::int32_t i = 0; i < made.value_count; ++i)
+        out_values[i] = made.values[i].release();
+    return made.value_count;
+}

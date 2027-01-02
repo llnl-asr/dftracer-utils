@@ -501,7 +501,7 @@ TEST_SUITE("string view writers") {
     TEST_CASE("spill writes a view column as values") {
         int released = 0;
         const Series s = make_view(SAMPLE, &released);
-        dstd::String bytes;
+        ByteWriter bytes;
         dftu_utils_test::ok(spill::put_series(bytes, s));
         const auto* p = reinterpret_cast<const std::uint8_t*>(bytes.data());
         const Series back =
@@ -517,8 +517,8 @@ TEST_SUITE("string view writers") {
     TEST_CASE("a native frame writes a view column as values") {
         int released = 0;
         DataFrame f = test_types::frame({"s"}, make_view(SAMPLE, &released));
-        const auto back =
-            frame_from_native(dftu_utils_test::ok(frame_to_native(f)));
+        const auto back = frame_from_native(
+            dftu_utils_test::text_of(dftu_utils_test::ok(frame_to_native(f))));
         REQUIRE(back);
         CHECK(back->columns[0].encoding() == Encoding::Flat);
         CHECK(back->columns[0].type() == TypeId::String);

@@ -61,7 +61,7 @@ struct ScanRules {
 dstd::Result<ScanRules> scan_rules(const ViewPlan& plan);
 
 /// The engine state of `rows`. `texts` holds the key texts the rows name by id.
-dftracer::utils::dataframe::AggStatePtr seed_rows(
+dstd::Result<dftracer::utils::dataframe::AggStatePtr> seed_rows(
     const ViewPlan& plan, AggInputSpec spec, const AggQuery& query,
     const dftracer::utils::dstd::StringIntern& texts,
     const AggQueryResult::Rows& rows);

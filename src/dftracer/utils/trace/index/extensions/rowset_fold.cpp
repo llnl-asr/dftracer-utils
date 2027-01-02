@@ -331,7 +331,8 @@ dstd::Result<void> RowSetFold::write(trace::index::FileBuild& build) const {
         }
         auto native = dataframe::frame_to_native(f);
         if (!native) return native.error();
-        trace::index::put_rowset(build, rowsets_[r].name, std::move(*native));
+        trace::index::put_rowset(build, rowsets_[r].name,
+                                 {native->data(), native->size()});
     }
     build.finish(trace::index::store::IndexExtension::Rowset, 0);
     return {};

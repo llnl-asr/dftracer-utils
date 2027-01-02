@@ -755,9 +755,10 @@ class Seeder {
                 field_stat(col.field, p, domain_));
     }
 
-    void seed(dataframe::AggState& state, dstd::Span<const dstd::String> keys,
-              dstd::Span<const std::uint8_t> nulls,
-              const trace::index::schemas::dft::agg::AggPartial& p) {
+    dstd::Result<void> seed(
+        dataframe::AggState& state, dstd::Span<const dstd::String> keys,
+        dstd::Span<const std::uint8_t> nulls,
+        const trace::index::schemas::dft::agg::AggPartial& p) {
         values_.clear();
         for (std::size_t i = 0; i < cols_.size(); ++i) {
             auto& v = values_.emplace_back();
@@ -776,7 +777,7 @@ class Seeder {
                 v.sketch = &sketches_[i];
             }
         }
-        dataframe::agg_seed_group(state, keys, nulls, p.count, values_);
+        return dataframe::agg_seed_group(state, keys, nulls, p.count, values_);
     }
 
    private:
@@ -889,12 +890,10 @@ void log_answer(const AggQueryStats& st) {
         static_cast<unsigned long long>(st.events_read), st.unanswered);
 }
 
-dataframe::AggStatePtr seed_rows_of(const ViewPlan& plan, AggInputSpec spec,
-                                    dstd::Span<const GroupKey> keys,
-                                    dstd::Span<const dstd::String> extra,
-                                    bool quantiles,
-                                    const dstd::StringIntern& texts,
-                                    const AggQueryResult::Rows& rows) {
+dstd::Result<dataframe::AggStatePtr> seed_rows_of(
+    const ViewPlan& plan, AggInputSpec spec, dstd::Span<const GroupKey> keys,
+    dstd::Span<const dstd::String> extra, bool quantiles,
+    const dstd::StringIntern& texts, const AggQueryResult::Rows& rows) {
     Seeder seeder(plan, std::move(spec), keys, extra, quantiles, texts);
     auto state = seeder.new_state();
     dstd::Vector<dstd::String> texts_of_row;
@@ -905,15 +904,17 @@ dataframe::AggStatePtr seed_rows_of(const ViewPlan& plan, AggInputSpec spec,
             (key.kind != AggKind::Event || key.is_null(AggNull::Phase)))
             continue;
         seeder.keys_of(key, texts_of_row, nulls);
-        seeder.seed(*state, texts_of_row, nulls, partial);
+        DFTRACER_UTILS_TRY_VOID(
+            seeder.seed(*state, texts_of_row, nulls, partial));
     }
     dataframe::agg_seed_finalize(*state);
     return state;
 }
 
-dataframe::AggStatePtr seed_all(const ViewPlan& plan, AggInputSpec spec,
-                                const Prepared& prep,
-                                const AggQueryResult& result) {
+dstd::Result<dataframe::AggStatePtr> seed_all(const ViewPlan& plan,
+                                              AggInputSpec spec,
+                                              const Prepared& prep,
+                                              const AggQueryResult& result) {
     return seed_rows_of(plan, std::move(spec), prep.keys, prep.extra,
                         prep.query.quantiles, result.strings(), result.rows);
 }
@@ -1005,10 +1006,9 @@ dstd::Result<dstd::Optional<AggQuery>> trace_fold_query(const ViewPlan& plan) {
     return fold_query(plan, PrepSource::Trace);
 }
 
-dataframe::AggStatePtr seed_rows(const ViewPlan& plan, AggInputSpec spec,
-                                 const AggQuery& query,
-                                 const dstd::StringIntern& texts,
-                                 const AggQueryResult::Rows& rows) {
+dstd::Result<dataframe::AggStatePtr> seed_rows(
+    const ViewPlan& plan, AggInputSpec spec, const AggQuery& query,
+    const dstd::StringIntern& texts, const AggQueryResult::Rows& rows) {
     auto keys = partial_keys(plan);
     dstd::Vector<dstd::String> extra;
     for (const auto& k : query.config.extra_group_keys) extra.emplace_back(k);
@@ -1036,7 +1036,9 @@ coro::CoroTask<dstd::Result<bool>> partials_collect(
             "query may not do");
         co_return false;
     }
-    out = seed_all(plan, std::move(*spec), prep, result);
+    auto seeded = seed_all(plan, std::move(*spec), prep, result);
+    if (!seeded) co_return seeded.error();
+    out = std::move(*seeded);
     co_return true;
 }
 
@@ -1057,7 +1059,9 @@ coro::CoroTask<dstd::Result<bool>> partials_scan_collect(
         result.stats.files,
         static_cast<unsigned long long>(result.stats.events_read),
         result.stats.chunks_reread);
-    out = seed_all(plan, std::move(*spec), prep, result);
+    auto seeded = seed_all(plan, std::move(*spec), prep, result);
+    if (!seeded) co_return seeded.error();
+    out = std::move(*seeded);
     co_return true;
 }
 
@@ -1129,7 +1133,8 @@ coro::CoroTask<dstd::Result<bool>> partials_collect_index_records(
             has_producer_aggregates = true;
             if (producers) state = producers.get();
         }
-        seeder.seed(*state, keys, nulls, partial);
+        if (auto seeded = seeder.seed(*state, keys, nulls, partial); !seeded)
+            co_return seeded.error();
     }
     // A split must not change the type of a column, so its two states share it.
     dataframe::AggState* const shared[] = {events.get(), producers.get()};

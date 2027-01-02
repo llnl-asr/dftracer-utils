@@ -63,14 +63,15 @@ AggStatePtr folded(dstd::Vector<AggSpec> specs, const Series& key,
 }
 
 AggStatePtr over_the_wire(const AggState& st) {
-    return ok(agg_deserialize(agg_serialize(st, true), true));
+    return ok(
+        agg_deserialize(dftu_utils_test::ok(agg_serialize(st, true)), true));
 }
 
 // The content of `st` with the kept values in one order.
 dstd::String content(AggState& st) {
     for (auto& values : st.qv)
         std::sort(values.begin(), values.end(), ranks_before);
-    return agg_serialize(st);
+    return dftu_utils_test::ok(agg_serialize(st));
 }
 
 struct TotalCell {
@@ -151,31 +152,35 @@ TEST_CASE("the slices of a group merge in any order to the whole group") {
     REQUIRE(n0 > 3);
     REQUIRE(n1 == 20);
     dstd::Vector<AggStatePtr> slices;
-    slices.push_back(agg_extract_slice(*st, G, 0, 0, 3, false));
-    slices.push_back(agg_extract_slice(*st, G, 0, 3, n0, false));
-    slices.push_back(agg_extract_slice(*st, G, 1, 0, 5, true));
-    slices.push_back(agg_extract_slice(*st, G, 1, 5, n1, false));
+    slices.push_back(
+        dftu_utils_test::ok(agg_extract_slice(*st, G, 0, 0, 3, false)));
+    slices.push_back(
+        dftu_utils_test::ok(agg_extract_slice(*st, G, 0, 3, n0, false)));
+    slices.push_back(
+        dftu_utils_test::ok(agg_extract_slice(*st, G, 1, 0, 5, true)));
+    slices.push_back(
+        dftu_utils_test::ok(agg_extract_slice(*st, G, 1, 5, n1, false)));
     CHECK(slices[1]->qv[0].size() == n0 - 3);
     CHECK(slices[2]->qv[0].empty());
 
     // A piece with no list leaves the list as it is, and does not sort it.
     const AggStatePtr held = folded(specs, key, values);
     const auto lists = held->lst;
-    agg_merge(*held, *slices[0]);
+    dftu_utils_test::ok(agg_merge(*held, *slices[0]));
     CHECK(held->lst == lists);
 
     AggStatePtr want = agg_new(specs);
-    agg_merge(*want, *over_the_wire(*agg_extract_group(*st, G)));
+    dftu_utils_test::ok(agg_merge(*want, *over_the_wire(*dftu_utils_test::ok(
+                                             agg_extract_group(*st, G)))));
     const dstd::String wanted = content(*want);
     std::array<std::size_t, 4> order{0, 1, 2, 3};
     do {
         CAPTURE(order[0] * 1000 + order[1] * 100 + order[2] * 10 + order[3]);
         AggStatePtr got = agg_new(specs);
         for (const std::size_t i : order)
-            agg_merge(*got, *over_the_wire(*slices[i]));
+            dftu_utils_test::ok(agg_merge(*got, *over_the_wire(*slices[i])));
         REQUIRE(agg_group_count(*got) == 1);
         CHECK(content(*got) == wanted);
-        ok(agg_check(*got));
     } while (std::next_permutation(order.begin(), order.end()));
 }
 
@@ -197,8 +202,7 @@ TEST_CASE("a UDAF is refused only when JSON joins two of its groups") {
                    values);
         const auto done = agg_accumulate(*st, json, values);
         CHECK(done.has_value() == !joins);
-        ok(agg_check(*st));
-        const DataFrame out = agg_finalize(*st, "k");
+        const DataFrame out = dftu_utils_test::ok(agg_finalize(*st, "k"));
         const std::int64_t want[] = {1, joins ? 2 : 4, 4, 5};
         REQUIRE(out.num_rows() == (joins ? 3 : 4));
         for (std::int64_t i = 0; i < out.num_rows(); ++i)
@@ -261,7 +265,7 @@ TEST_CASE("quantiles of a sorted stream have the bits of the in-memory ones") {
     const AggStatePtr st = folded(specs, key, values);
     for (AggSpec& s : st->specs)
         if (s.param == NO_LEVEL) s.param = NANF;
-    const DataFrame want = agg_finalize_values(*st);
+    const DataFrame want = ok(agg_finalize_values(*st));
     REQUIRE(st->ngroups() == static_cast<std::int64_t>(groups.size()));
 
     for (std::size_t g = 0; g < groups.size(); ++g)
@@ -340,12 +344,13 @@ TEST_CASE("one group of 10 times the limit finishes under the limit") {
                      a = test_types::f64s(std::move(num));
         const dstd::Vector<const Series*> values{&a};
         const AggStatePtr st = folded(specs, key, values);
-        want = agg_finalize_values(*st);
+        want = ok(agg_finalize_values(*st));
         Held held;
         for (std::size_t at = 0; at < VALUES; at += CUT) {
-            const AggStatePtr piece = agg_extract_slice(
-                *st, 0, 0, at, std::min(at + CUT, VALUES), at == 0);
-            const dstd::String blob = agg_serialize(*piece, true);
+            const AggStatePtr piece = dftu_utils_test::ok(agg_extract_slice(
+                *st, 0, 0, at, std::min(at + CUT, VALUES), at == 0));
+            const dstd::String blob =
+                dftu_utils_test::ok(agg_serialize(*piece, true));
             held.note();
             pieces.emplace_back(ok(blobs->append(blob.data(), blob.size())),
                                 blob.size());
@@ -366,7 +371,7 @@ TEST_CASE("one group of 10 times the limit finishes under the limit") {
         count += piece->qv[0].size();
         held.note();
         piece->qv[0].clear();
-        agg_merge(*rest, *piece);
+        dftu_utils_test::ok(agg_merge(*rest, *piece));
     }
     REQUIRE(count == VALUES);
     CHECK(sorter.runs() > 0);
@@ -388,6 +393,6 @@ TEST_CASE("one group of 10 times the limit finishes under the limit") {
         REQUIRE(row[s].has_value());
         CHECK(bits(*row[s]) == bits(want.columns[s].data<double>()[0]));
     }
-    CHECK(agg_finalize_values(*rest).columns[2].data<double>()[0] ==
+    CHECK(ok(agg_finalize_values(*rest)).columns[2].data<double>()[0] ==
           want.columns[2].data<double>()[0]);
 }

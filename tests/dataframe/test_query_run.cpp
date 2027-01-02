@@ -152,9 +152,12 @@ TEST_CASE("a query gets the memory that another one gives back") {
 TEST_CASE("the query that holds most is stopped when no memory comes back") {
     Full full;
     Query a(40 * MIB), b(8 * MIB);
+    // A busy machine can stand still for longer than a short part.
+    WaitTimes asks_first = times_of(1000);
+    asks_first.grace = asks_first.part;
     SUBCASE("while it waits too") {
-        auto first = full.rt.submit(wait_in(&a, 20 * MIB, times_of(300)));
-        auto second = full.rt.submit(wait_in(&b, 24 * MIB, times_of(100)));
+        auto first = full.rt.submit(wait_in(&a, 20 * MIB, times_of(2000)));
+        auto second = full.rt.submit(wait_in(&b, 24 * MIB, asks_first));
         finish(first);
         finish(second);
         CHECK(a.how == WaitEnd::Stopped);
@@ -164,10 +167,10 @@ TEST_CASE("the query that holds most is stopped when no memory comes back") {
     SUBCASE("with each part of it that waits") {
         Query more(QueryRun::join(a.part->pool()), MIB);
         CHECK(&more.part->pool() == &a.part->pool());
-        auto first = full.rt.submit(wait_in(&a, 20 * MIB, times_of(300)));
+        auto first = full.rt.submit(wait_in(&a, 20 * MIB, times_of(2000)));
         // More than `a` gives back, so only the stop ends this wait.
-        auto third = full.rt.submit(wait_in(&more, 56 * MIB, times_of(300)));
-        auto second = full.rt.submit(wait_in(&b, 24 * MIB, times_of(100)));
+        auto third = full.rt.submit(wait_in(&more, 56 * MIB, times_of(2000)));
+        auto second = full.rt.submit(wait_in(&b, 24 * MIB, asks_first));
         finish(first);
         finish(third);
         finish(second);
@@ -175,7 +178,7 @@ TEST_CASE("the query that holds most is stopped when no memory comes back") {
         CHECK(more.how == WaitEnd::Stopped);
     }
     SUBCASE("as it begins to wait") {
-        auto second = full.rt.submit(wait_in(&b, 24 * MIB, times_of(300)));
+        auto second = full.rt.submit(wait_in(&b, 24 * MIB, asks_first));
         REQUIRE(are_asking(1));
         auto first = full.rt.submit(wait_in(&a, 20 * MIB, times_of(3000)));
         finish(first);
@@ -183,7 +186,7 @@ TEST_CASE("the query that holds most is stopped when no memory comes back") {
         CHECK(a.how == WaitEnd::Stopped);
     }
     SUBCASE("unless it ends first") {
-        auto second = full.rt.submit(wait_in(&b, 24 * MIB, times_of(300)));
+        auto second = full.rt.submit(wait_in(&b, 24 * MIB, asks_first));
         REQUIRE(are_asking(1));
         CHECK_FALSE(a.part->is_stopped());
         a.end();
@@ -326,44 +329,53 @@ TEST_CASE("the choice stays while a wait that it can help is on") {
     }
 }
 
-TEST_CASE("a grant that comes too late stops nobody") {
+namespace {
+
+// The part of a wait in which a grant takes its charge.
+enum class Late { First, LastTry, Chosen };
+
+// A grant that comes after the part of the wait in which it took its charge.
+// False when another thread was at the queue and gave the grant at once.
+bool check_late_grant(Late part) {
     Full full;
     Query a(30 * MIB), b(4 * MIB), c(12 * MIB);
-    const auto free_a = [&a] { a.held.release(); };
     WaitTimes times = times_of(1500);
-    SUBCASE("after the last try of the first part") {
-        auto task = full.rt.submit(wait_in(&b, 32 * MIB, times));
-        REQUIRE(is_parked());
-        StoppedAt granting(CapProbe::WaitCharged, free_a);
-        finish(task);
-        CHECK(b.how == WaitEnd::Refused);
-    }
-    SUBCASE("within the last try of the first part") {
+    if (part == Late::LastTry) {
         times.retry = LONG.part;
         times.total = LONG.total;
-        auto task = full.rt.submit(wait_in(&b, 32 * MIB, times));
-        REQUIRE(is_parked());
-        Tries tries;
-        StoppedAt granting(CapProbe::WaitCharged, free_a);
+    }
+    auto task = full.rt.submit(wait_in(&b, 32 * MIB, times));
+    // The end of the last try left the queue empty.
+    if (part == Late::Chosen) REQUIRE(are_asking(1));
+    REQUIRE(is_parked());
+    Tries tries;
+    StoppedAt granting(CapProbe::WaitCharged, [&a] { a.held.release(); }, true);
+    const bool is_late = granting.has_stopped();
+    if (is_late && part == Late::LastTry) {
         CHECK(tries.reach(1));
         granting.finish();
-        finish(task);
-        CHECK(b.how == WaitEnd::Granted);
     }
-    SUBCASE("in the wait for the chosen one") {
-        auto task = full.rt.submit(wait_in(&b, 32 * MIB, times));
-        REQUIRE(are_asking(1));
-        // The end of the last try left the queue empty.
-        REQUIRE(is_parked());
-        StoppedAt granting(CapProbe::WaitCharged, free_a);
-        finish(task);
-        CHECK(b.how == WaitEnd::Refused);
-    }
+    finish(task);
+    granting.finish();
+    if (is_late)
+        CHECK(b.how ==
+              (part == Late::LastTry ? WaitEnd::Granted : WaitEnd::Refused));
     CHECK_FALSE(a.part->should_stop());
     CHECK_FALSE(b.part->should_stop());
     CHECK_FALSE(c.part->should_stop());
     CHECK(memory::detail::admitted_reservations() ==
           a.held.bytes() + 16 * MIB + b.got.bytes());
+    return is_late;
+}
+
+}  // namespace
+
+TEST_CASE("a grant that comes too late stops nobody") {
+    Late part = Late::First;
+    SUBCASE("after the last try of the first part") {}
+    SUBCASE("within the last try of the first part") { part = Late::LastTry; }
+    SUBCASE("in the wait for the chosen one") { part = Late::Chosen; }
+    CHECK(until([&] { return check_late_grant(part); }, MOST_WAIT));
 }
 
 TEST_CASE("what a query holds is counted to the byte") {

@@ -13,15 +13,18 @@
 #include <dftracer/utils/dataframe/internal/compare_simd.h>  // pack_flags
 #include <dftracer/utils/dataframe/internal/exact_cells.h>
 #include <dftracer/utils/dataframe/internal/float_key.h>
+#include <dftracer/utils/dataframe/internal/key_table.h>
 #include <dftracer/utils/dataframe/internal/one_tick.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/radix_dedup.h>  // parallel dedup
 #include <dftracer/utils/dataframe/internal/string_reader.h>
 #include <dftracer/utils/dataframe/internal/value_ids.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
+#include <dftracer/utils/dataframe/kernels/rows.h>
 #include <dftracer/utils/dataframe/kernels/sort.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/hash/splitmix64.h>
-#include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
@@ -29,26 +32,30 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <numeric>
 
 namespace dftracer::utils::dataframe {
 
 namespace {
 
 // A bit-packed Bool column from per-row flags (no validity).
-Series bool_from_flags(dstd::Span<const char> flags) {
-    const std::int64_t n = static_cast<std::int64_t>(flags.size());
-    dstd::Vector<std::uint8_t> packed(static_cast<std::size_t>((n + 7) / 8), 0);
-    pack_flags(flags, packed.data());
-    return Series::flat(TypeId::Bool, packed.data(), n);
+dstd::Result<Series> bool_from_flags(const Scratch<char>& flags) {
+    const auto n = static_cast<std::int64_t>(flags.size());
+    DFTRACER_UTILS_TRY(BufferView packed, try_make_bitmap(n));
+    pack_flags({flags.data(), flags.size()}, writable(packed));
+    return flat_over(TypeId::Bool, std::move(packed), n);
 }
 
 // radix_counts_by over the keys of `m` rows. A view walks its layers on every
 // read and the count reads each key three times, so a view's keys are first
 // read, in parallel, into one array.
 template <class Key, class KeyOf>
-dstd::Vector<std::int64_t> key_counts(std::int64_t m, bool view, KeyOf key) {
+dstd::Result<Scratch<std::int64_t>> key_counts(std::int64_t m, bool view,
+                                               KeyOf key) {
     if (!view) return radix_counts_by<Key>(m, key);
-    dstd::Vector<Key> keys(static_cast<std::size_t>(m));
+    DFTRACER_UTILS_TRY(auto keys,
+                       Scratch<Key>::try_make(static_cast<std::size_t>(m)));
     parallel_for(m, std::int64_t{1} << 16, [&](std::int64_t b, std::int64_t e) {
         for (std::int64_t j = b; j < e; ++j)
             keys[static_cast<std::size_t>(j)] = key(j);
@@ -60,16 +67,17 @@ dstd::Vector<std::int64_t> key_counts(std::int64_t m, bool view, KeyOf key) {
 // Per-row occurrence count of each row's own value, keyed in the column's
 // domain (nulls all share one group, counted separately). Radix-partitioned
 // over the non-null rows, mirroring the eager DataFrame dedup helpers.
-dstd::Vector<std::int64_t> count_values(const Series& v) {
+dstd::Result<Scratch<std::int64_t>> count_values(const Series& v) {
     const std::int64_t n = v.length();
     const dftu_series* h = v.handle();
     const bool is_bytes = value_domain(v.type()) == ValueDomain::Bytes;
     const std::int64_t nullc = cell_null_count(*h);
     const bool has_nulls = nullc > 0;
 
-    dstd::Vector<std::int64_t> nonnull_idx;
+    dstd::RawBuffer<std::int64_t> nonnull_idx;
     if (has_nulls) {
-        nonnull_idx.reserve(static_cast<std::size_t>(n - nullc));
+        DFTRACER_UTILS_TRY_VOID(
+            nonnull_idx.try_reserve(static_cast<std::size_t>(n - nullc)));
         for (std::int64_t i = 0; i < n; ++i)
             if (!cell_is_null(h, i)) nonnull_idx.push_back(i);
     }
@@ -80,7 +88,8 @@ dstd::Vector<std::int64_t> count_values(const Series& v) {
     };
 
     const bool view = v.encoding() != Encoding::Flat;
-    dstd::Vector<std::int64_t> sub_counts =
+    DFTRACER_UTILS_TRY(
+        auto sub_counts,
         is_bytes ? key_counts<dstd::StringView>(
                        m, view,
                        [&](std::int64_t j) { return cell_bytes(h, idx_at(j)); })
@@ -93,26 +102,27 @@ dstd::Vector<std::int64_t> count_values(const Series& v) {
                   const double d = cell_f64(h, idx_at(j));
                   if (d != d) return std::uint64_t{0x7ff8000000000000ULL};
                   return std::bit_cast<std::uint64_t>(d == 0.0 ? 0.0 : d);
-              });
+              }));
+    if (!has_nulls) return sub_counts;
 
-    dstd::Vector<std::int64_t> counts(static_cast<std::size_t>(n), 0);
-    for (std::int64_t j = 0; j < m; ++j)
-        counts[static_cast<std::size_t>(idx_at(j))] =
-            sub_counts[static_cast<std::size_t>(j)];
-    if (has_nulls)
-        for (std::int64_t i = 0; i < n; ++i)
-            if (cell_is_null(h, i)) counts[static_cast<std::size_t>(i)] = nullc;
+    DFTRACER_UTILS_TRY(auto counts, Scratch<std::int64_t>::try_make(
+                                        static_cast<std::size_t>(n)));
+    const std::int64_t* present = sub_counts.data();
+    for (std::int64_t i = 0; i < n; ++i)
+        counts[static_cast<std::size_t>(i)] =
+            cell_is_null(h, i) ? nullc : *present++;
     return counts;
 }
 
 // keep_when_unique: true builds is_unique, false builds is_duplicated.
-Series occurrence_mask(const Series& v, bool keep_when_unique) {
+dstd::Result<Series> occurrence_mask(const Series& v, bool keep_when_unique) {
     if (refuse_nested_value(keep_when_unique ? "is_unique" : "is_duplicated",
                             v.type()))
         return Series{};
-    const dstd::Vector<std::int64_t> counts = count_values(v);
+    DFTRACER_UTILS_TRY(const auto counts, count_values(v));
     const std::int64_t n = v.length();
-    dstd::Vector<char> flags(static_cast<std::size_t>(n), 0);
+    DFTRACER_UTILS_TRY(auto flags,
+                       Scratch<char>::try_make(static_cast<std::size_t>(n)));
     parallel_for(n, std::int64_t{1} << 15, [&](std::int64_t b, std::int64_t e) {
         for (std::int64_t i = b; i < e; ++i) {
             const bool unique = counts[static_cast<std::size_t>(i)] == 1;
@@ -125,32 +135,35 @@ Series occurrence_mask(const Series& v, bool keep_when_unique) {
 
 // keep 0: mark every repeat of a value but its first row; 1: but its last row;
 // otherwise every row of a repeated value (is_duplicated). A null is one value.
-Series duplicated_keep(const Series& v, std::int32_t keep) {
+dstd::Result<Series> duplicated_keep(const Series& v, std::int32_t keep) {
     if (keep != 0 && keep != 1) return occurrence_mask(v, false);
     if (refuse_nested_value("duplicated", v.type())) return Series{};
     ValueIds ids;
     const Encoding encoding = v.encoding();
     const dftu_series& h = *v.handle();
+    Series flat;
     if (has_constant_layer(h) ||
         ((encoding == Encoding::Selection || encoding == Encoding::Chunked) &&
          !is_string_column(h))) {
         // One copy: value_ids reads no CONSTANT layer and numbers only a FLAT
         // column of numbers in parallel.
-        const Series flat = v.materialize();
-        if (!flat.valid() || !value_ids(*flat.handle(), ids)) return Series{};
-    } else if (!value_ids(*v.handle(), ids)) {
-        return Series{};
+        DFTRACER_UTILS_TRY(flat, try_materialize(h));
+        if (!flat.valid()) return Series{};
     }
+    DFTRACER_UTILS_TRY(const bool has_ids,
+                       value_ids(flat.valid() ? *flat.handle() : h, ids));
+    if (!has_ids) return Series{};
     const std::int64_t n = v.length();
-    dstd::Vector<std::int64_t> last;
+    RowVector last;
     if (keep == 1) {
-        last.assign(ids.first.size(), 0);
+        DFTRACER_UTILS_TRY_VOID(last.try_resize(ids.first.size()));
         for (std::int64_t i = 0; i < n; ++i)
             last[static_cast<std::size_t>(
                 ids.ids[static_cast<std::size_t>(i)])] = i;
     }
-    const dstd::Vector<std::int64_t>& kept = keep == 0 ? ids.first : last;
-    dstd::Vector<char> flags(static_cast<std::size_t>(n), 0);
+    const RowVector& kept = keep == 0 ? ids.first : last;
+    DFTRACER_UTILS_TRY(auto flags,
+                       Scratch<char>::try_make(static_cast<std::size_t>(n)));
     for (std::int64_t i = 0; i < n; ++i)
         flags[static_cast<std::size_t>(i)] =
             kept[static_cast<std::size_t>(
@@ -158,13 +171,15 @@ Series duplicated_keep(const Series& v, std::int32_t keep) {
     return bool_from_flags(flags);
 }
 
-bool is_sorted_impl(const Series& v, bool descending) {
+dstd::Result<bool> is_sorted_impl(const Series& v, bool descending) {
     const std::int64_t n = v.length();
     if (n < 2) return true;
     if (refuse_nested_value("is_sorted", v.type())) return false;
     bool simd = false;
-    if (v.encoding() == Encoding::Chunked)
-        return is_sorted_impl(v.materialize(), descending);
+    if (v.encoding() == Encoding::Chunked) {
+        DFTRACER_UTILS_TRY(const Series flat, try_materialize(*v.handle()));
+        return is_sorted_impl(flat, descending);
+    }
     if (is_sorted_numeric(*v.handle(), descending, &simd)) return simd;
     // Nulls come last, as argsort puts them; the value under a null is never
     // compared.
@@ -181,29 +196,41 @@ bool is_sorted_impl(const Series& v, bool descending) {
     }
     return true;
 }
-Series is_in_strings(const dftu_series& v, const dftu_series& values) {
-    dstd::HashSet<dstd::StringView> set;
+
+// Puts `key` into `set`, whose ids do not count.
+template <class Key>
+dstd::Result<void> add_needle(KeyTable<Key>& set, const Key& key) {
+    if (set.try_find_or_add(key, 0) == set.REFUSED) return set.refusal();
+    return {};
+}
+
+dstd::Result<Series> is_in_strings(const dftu_series& v,
+                                   const dftu_series& values) {
+    KeyTable<dstd::StringView> set;
     dstd::StringView s;
     for (std::int64_t j = 0; j < values.length; ++j)
-        if (str_at(&values, j, s)) set.insert(s);
+        if (str_at(&values, j, s)) DFTRACER_UTILS_TRY_VOID(add_needle(set, s));
     const std::int64_t n = v.length;
-    dstd::Vector<char> flags(static_cast<std::size_t>(n), 0);
-    dstd::Vector<char> entry_hit;
+    DFTRACER_UTILS_TRY(auto flags,
+                       Scratch<char>::try_make(static_cast<std::size_t>(n)));
+    Scratch<char> entry_hit;
     DictionaryEntries entries;
     const bool dict = v.encoding == Encoding::Dictionary && v.child();
     if (dict) {
-        entries = dictionary_entries(v);
-        entry_hit.assign(static_cast<std::size_t>(entries.size), 0);
+        DFTRACER_UTILS_TRY(entries, dictionary_entries(v));
+        DFTRACER_UTILS_TRY(
+            entry_hit,
+            Scratch<char>::try_make(static_cast<std::size_t>(entries.size), 0));
         entries.for_each_text(*v.child(), 0, entries.size,
                               [&](std::size_t j, dstd::StringView text) {
-                                  entry_hit[j] = set.count(text) > 0;
+                                  entry_hit[j] = set.contains(text);
                               });
     }
     constexpr std::int64_t GRAIN = 1 << 15;
     auto probe = [&](std::int64_t b, std::int64_t e) {
         dstd::StringView t;
         const std::int32_t* const codes = entries.codes;
-        const dstd::Span<const char> hits(entry_hit);
+        const dstd::Span<const char> hits(entry_hit.data(), entry_hit.size());
         for (std::int64_t i = b; i < e; ++i) {
             bool hit;
             if (dict) {
@@ -212,7 +239,7 @@ Series is_in_strings(const dftu_series& v, const dftu_series& values) {
                       (!v.validity.block() ||
                        ((v.validity.data()[i >> 3] >> (i & 7)) & 1));
             } else {
-                hit = str_at(&v, i, t) && set.count(t) > 0;
+                hit = str_at(&v, i, t) && set.contains(t);
             }
             flags[static_cast<std::size_t>(i)] = hit ? 1 : 0;
         }
@@ -226,15 +253,17 @@ Series is_in_strings(const dftu_series& v, const dftu_series& values) {
 
 // One flag per row of `vh`, set where `hit` holds for the row's leaf cell.
 template <class Hit>
-Series leaf_flags(const dftu_series* vh, std::int64_t n, Hit hit) {
-    dstd::Vector<char> flags(static_cast<std::size_t>(n), 0);
+dstd::Result<Series> leaf_flags(const dftu_series* vh, std::int64_t n,
+                                Hit hit) {
+    DFTRACER_UTILS_TRY(auto flags,
+                       Scratch<char>::try_make(static_cast<std::size_t>(n)));
+    char* const out = flags.data();
     constexpr std::int64_t GRAIN = 1 << 15;
-    auto probe = [&](std::int64_t b, std::int64_t e) {
+    auto probe = [out, vh, &hit](std::int64_t b, std::int64_t e) {
         for (std::int64_t i = b; i < e; ++i) {
             const dftu_series* leaf = vh;
             std::int64_t j = i;
-            if (!find_leaf(leaf, j)) continue;
-            flags[static_cast<std::size_t>(i)] = hit(leaf, j) ? 1 : 0;
+            out[i] = find_leaf(leaf, j) && hit(leaf, j) ? 1 : 0;
         }
     };
     if (parallel_backend_installed() && n > GRAIN)
@@ -260,9 +289,9 @@ constexpr double TWO_POW_64 = 18446744073709551616.0;
 // Integers on both sides compare exactly: a double key would merge values
 // above 2^53, such as 2^63 and 2^63 + 1 in a Uint64 column. A float needle
 // against an integer column matches only the integer it equals exactly.
-Series is_in_integers(const Series& v, const Series& values) {
-    dstd::HashSet<std::uint64_t> non_negative;
-    dstd::HashSet<std::int64_t> negative;
+dstd::Result<Series> is_in_integers(const Series& v, const Series& values) {
+    KeyTable<std::uint64_t> non_negative;
+    KeyTable<std::int64_t> negative;
     const bool v_unsigned = int_kind(v.type()) == IntKind::Unsigned;
     const bool vals_unsigned = int_kind(values.type()) == IntKind::Unsigned;
     const bool vals_float = is_float_type(values.type());
@@ -274,41 +303,38 @@ Series is_in_integers(const Series& v, const Series& values) {
             const double d = cell_f64(mh, j);
             if (!(d >= -TWO_POW_63 && d < TWO_POW_64) || std::floor(d) != d)
                 continue;
-            if (d < 0)
-                negative.insert(static_cast<std::int64_t>(d));
-            else
-                non_negative.insert(static_cast<std::uint64_t>(d));
+            DFTRACER_UTILS_TRY_VOID(
+                d < 0
+                    ? add_needle(negative, static_cast<std::int64_t>(d))
+                    : add_needle(non_negative, static_cast<std::uint64_t>(d)));
             continue;
         }
         if (vals_unsigned) {
-            non_negative.insert(cell_u64(mh, j));
+            DFTRACER_UTILS_TRY_VOID(add_needle(non_negative, cell_u64(mh, j)));
             continue;
         }
         const std::int64_t x = cell_i64(mh, j);
-        if (x < 0)
-            negative.insert(x);
-        else
-            non_negative.insert(static_cast<std::uint64_t>(x));
+        DFTRACER_UTILS_TRY_VOID(
+            x < 0 ? add_needle(negative, x)
+                  : add_needle(non_negative, static_cast<std::uint64_t>(x)));
     }
     return leaf_flags(
         vh, v.length(), [&](const dftu_series* leaf, std::int64_t j) {
-            if (v_unsigned) return non_negative.count(cell_u64(leaf, j)) > 0;
+            if (v_unsigned) return non_negative.contains(cell_u64(leaf, j));
             const std::int64_t x = cell_i64(leaf, j);
-            return x < 0
-                       ? negative.count(x) > 0
-                       : non_negative.count(static_cast<std::uint64_t>(x)) > 0;
+            return x < 0 ? negative.contains(x)
+                         : non_negative.contains(static_cast<std::uint64_t>(x));
         });
 }
 
-Series is_in_impl(const Series& v, const Series& values) {
+dstd::Result<Series> is_in_impl(const Series& v, const Series& values) {
     if (refuse_nested_value("is_in", v.type())) return Series{};
     // FLAT Float64 with a small needle set: SIMD broadcast-compare.
     {
         const std::int64_t n = v.length();
-        dstd::Vector<std::uint8_t> packed(static_cast<std::size_t>((n + 7) / 8),
-                                          0);
-        if (is_in_f64_simd(*v.handle(), *values.handle(), packed.data()))
-            return Series::flat(TypeId::Bool, packed.data(), n);
+        DFTRACER_UTILS_TRY(BufferView packed, try_make_bitmap(n));
+        if (is_in_f64_simd(*v.handle(), *values.handle(), writable(packed)))
+            return flat_over(TypeId::Bool, std::move(packed), n);
     }
     // is_in_strings reads through str_at, which reads no CONSTANT layer; the
     // byte path below does.
@@ -325,8 +351,8 @@ Series is_in_impl(const Series& v, const Series& values) {
     const bool v_float = is_float_type(v.type());
     const dftu_series* vh = v.handle();
     const dftu_series* mh = values.handle();
-    dstd::HashSet<std::uint64_t> num_set;
-    dstd::HashSet<dstd::StringView> str_set;  // views into `values`
+    KeyTable<std::uint64_t> num_set;
+    KeyTable<dstd::StringView> str_set;  // views into `values`
     const std::int64_t m = values.length();
     const ValueDomain vals_domain = value_domain(values.type());
     // A fixed-width byte row only means the same value in a needle column of
@@ -338,27 +364,29 @@ Series is_in_impl(const Series& v, const Series& values) {
     for (std::int64_t j = 0; j < m; ++j) {
         if (cell_is_null(mh, j)) continue;
         if (is_bytes) {
-            if (vals_bytes) str_set.insert(cell_bytes(mh, j));
+            if (vals_bytes)
+                DFTRACER_UTILS_TRY_VOID(add_needle(str_set, cell_bytes(mh, j)));
         } else if (v_float && vals_int == IntKind::Unsigned) {
             // An integer needle matches a float row only when the double
             // holds it exactly.
             const std::uint64_t x = cell_u64(mh, j);
             const double d = static_cast<double>(x);
             if (d < TWO_POW_64 && static_cast<std::uint64_t>(d) == x)
-                num_set.insert(number_key(d));
+                DFTRACER_UTILS_TRY_VOID(add_needle(num_set, number_key(d)));
         } else if (v_float && vals_int == IntKind::Signed) {
             const std::int64_t x = cell_i64(mh, j);
             const double d = static_cast<double>(x);
             if (d < TWO_POW_63 && static_cast<std::int64_t>(d) == x)
-                num_set.insert(number_key(d));
+                DFTRACER_UTILS_TRY_VOID(add_needle(num_set, number_key(d)));
         } else if (vals_domain == ValueDomain::Numeric) {
-            num_set.insert(number_key(cell_f64(mh, j)));
+            DFTRACER_UTILS_TRY_VOID(
+                add_needle(num_set, number_key(cell_f64(mh, j))));
         }
     }
     return leaf_flags(
         vh, v.length(), [&](const dftu_series* leaf, std::int64_t j) {
-            return is_bytes ? str_set.count(cell_bytes(leaf, j)) > 0
-                            : num_set.count(number_key(cell_f64(leaf, j))) > 0;
+            return is_bytes ? str_set.contains(cell_bytes(leaf, j))
+                            : num_set.contains(number_key(cell_f64(leaf, j)));
         });
 }
 
@@ -366,33 +394,9 @@ std::int64_t clamp_n(std::int64_t n, std::int64_t len) {
     return n < 0 ? 0 : (n > len ? len : n);
 }
 
-Series head_impl(const Series& v, std::int64_t n) {
-    n = clamp_n(n, v.length());
-    dstd::Vector<std::int64_t> idx(static_cast<std::size_t>(n));
-    for (std::int64_t i = 0; i < n; ++i) idx[static_cast<std::size_t>(i)] = i;
-    return v.take(idx);
-}
-
-Series tail_impl(const Series& v, std::int64_t n) {
-    const std::int64_t len = v.length();
-    n = clamp_n(n, len);
-    dstd::Vector<std::int64_t> idx(static_cast<std::size_t>(n));
-    for (std::int64_t i = 0; i < n; ++i)
-        idx[static_cast<std::size_t>(i)] = len - n + i;
-    return v.take(idx);
-}
-
-Series reverse_impl(const Series& v) {
-    const std::int64_t n = v.length();
-    dstd::Vector<std::int64_t> idx(static_cast<std::size_t>(n));
-    for (std::int64_t i = 0; i < n; ++i)
-        idx[static_cast<std::size_t>(i)] = n - 1 - i;
-    return v.take(idx);
-}
-
 // A negative source index gathers a null (take's OUTER-fill), so vacated rows
 // become null for any column type.
-Series shift_impl(const Series& v, std::int64_t n) {
+dstd::Result<Series> shift_impl(const Series& v, std::int64_t n) {
     const std::int64_t len = v.length();
     // A fixed-width column shifts as a run of nulls and a slice, joined once:
     // one copy of the values and no list of row numbers.
@@ -401,187 +405,243 @@ Series shift_impl(const Series& v, std::int64_t n) {
         // Past either end every row is null; this also keeps -n defined.
         const bool far = n >= len || n <= -len;
         const std::int64_t k = far ? len : (n < 0 ? -n : n);
-        const Series nulls = null_column_like(v, k);
-        const Series kept = v.slice(n > 0 ? 0 : k, len - k);
+        DFTRACER_UTILS_TRY(const Series nulls, try_null_column_like(v, k));
+        DFTRACER_UTILS_TRY(const Series kept,
+                           try_slice(*v.handle(), n > 0 ? 0 : k, len - k));
         if (nulls.valid() && kept.valid()) {
             const Series* parts[2] = {n > 0 ? &nulls : &kept,
                                       n > 0 ? &kept : &nulls};
             dstd::Result<Series> joined = concat_columns(parts);
-            if (joined && joined->encoding() == Encoding::Flat)
-                return std::move(*joined);
+            if (joined ? joined->encoding() == Encoding::Flat
+                       : joined.error().is(dstd::Condition::OutOfMemory))
+                return joined;
         }
     }
     const bool far = n >= len || n <= -len;
-    dstd::Vector<std::int64_t> idx(static_cast<std::size_t>(len));
+    dstd::RawBuffer<std::int64_t> idx;
+    DFTRACER_UTILS_TRY_VOID(idx.try_resize(static_cast<std::size_t>(len)));
     for (std::int64_t i = 0; i < len; ++i) {
         const std::int64_t s = far ? -1 : i - n;
         idx[static_cast<std::size_t>(i)] = (s >= 0 && s < len) ? s : -1;
     }
-    return v.take(idx);
+    return try_take(*v.handle(), idx);
 }
 
-Series sample_impl(const Series& v, std::int64_t n, std::uint64_t seed) {
-    const std::int64_t len = v.length();
-    n = clamp_n(n, len);
-    dstd::Vector<std::int64_t> order(static_cast<std::size_t>(len));
-    for (std::int64_t i = 0; i < len; ++i)
-        order[static_cast<std::size_t>(i)] = i;
+}  // namespace
+
+dstd::Result<dstd::RawBuffer<std::int64_t>> run_of_rows(std::int64_t first,
+                                                        std::int64_t n) {
+    dstd::RawBuffer<std::int64_t> rows;
+    DFTRACER_UTILS_TRY_VOID(rows.try_resize(static_cast<std::size_t>(n)));
+    std::iota(rows.begin(), rows.end(), first);
+    return rows;
+}
+
+dstd::Result<Series> row_numbers(std::int64_t first, std::int64_t n) {
+    return try_entry([&] {
+        return dftu_int64_column(n, [&](std::int64_t i) { return first + i; });
+    });
+}
+
+dstd::Result<dstd::RawBuffer<std::int64_t>> reversed_rows(std::int64_t n) {
+    dstd::RawBuffer<std::int64_t> rows;
+    DFTRACER_UTILS_TRY_VOID(rows.try_resize(static_cast<std::size_t>(n)));
+    for (std::int64_t i = 0; i < n; ++i)
+        rows[static_cast<std::size_t>(i)] = n - 1 - i;
+    return rows;
+}
+
+dstd::Result<dstd::RawBuffer<std::int64_t>> sampled_rows(std::int64_t rows,
+                                                         std::int64_t n,
+                                                         std::uint64_t seed) {
+    n = clamp_n(n, rows);
+    DFTRACER_UTILS_TRY(auto order, run_of_rows(0, rows));
     auto key = [seed](std::int64_t i) {
-        return dftracer::utils::dstd::hash::splitmix64(
-            static_cast<std::uint64_t>(i) + seed);
+        return dstd::hash::splitmix64(static_cast<std::uint64_t>(i) + seed);
     };
     // The n smallest-hash rows are the sample; nth_element partitions in
-    // O(len).
-    if (n < len)
+    // O(rows).
+    if (n < rows)
         std::nth_element(
             order.begin(), order.begin() + n, order.end(),
             [&](std::int64_t a, std::int64_t b) { return key(a) < key(b); });
     order.resize(static_cast<std::size_t>(n));
-    std::sort(order.begin(), order.end());  // stable ascending row order
-    return v.take(order);
+    std::sort(order.begin(), order.end());
+    return order;
 }
 
-}  // namespace
+dstd::Result<Series> try_run(const dftu_series& v, std::int64_t first,
+                             std::int64_t n,
+                             dstd::RawBuffer<std::int64_t>& rows) {
+    DFTRACER_UTILS_TRY(Series run, try_slice(v, first, n));
+    if (run.valid()) return run;
+    if (rows.empty()) {
+        DFTRACER_UTILS_TRY(rows, run_of_rows(first, n));
+    }
+    return try_take(v, rows);
+}
 
-dstd::Vector<std::int64_t> to_index_vector(const Series& idx) {
-    if (!idx.is_flat()) return to_index_vector(idx.materialize());
-    const std::int64_t* p = idx.data<std::int64_t>();
-    return dstd::Vector<std::int64_t>(p, p + idx.length());
+// As try_run, with the rows of a SELECTION in the layout of its base.
+static dstd::Result<Series> gathered_run(const dftu_series& v,
+                                         std::int64_t first, std::int64_t n) {
+    dstd::RawBuffer<std::int64_t> rows;
+    if (v.encoding != Encoding::Selection) return try_run(v, first, n, rows);
+    DFTRACER_UTILS_TRY(rows, run_of_rows(first, n));
+    return try_take(v, rows);
+}
+
+dstd::Result<Series> try_head(const dftu_series& v, std::int64_t n) {
+    return gathered_run(v, 0, clamp_n(n, v.length));
+}
+
+dstd::Result<Series> try_tail(const dftu_series& v, std::int64_t n) {
+    n = clamp_n(n, v.length);
+    return gathered_run(v, v.length - n, n);
+}
+
+dstd::Result<Series> try_reverse(const dftu_series& v) {
+    DFTRACER_UTILS_TRY(const auto rows, reversed_rows(v.length));
+    return try_take(v, rows);
+}
+
+dstd::Result<Series> try_sample(const dftu_series& v, std::int64_t n,
+                                std::uint64_t seed) {
+    if (v.encoding != Encoding::Flat) {
+        DFTRACER_UTILS_TRY(const Series flat, try_materialize(v));
+        if (!flat.valid()) return Series{};
+        return try_sample(*flat.handle(), n, seed);
+    }
+    DFTRACER_UTILS_TRY(const auto rows, sampled_rows(v.length, n, seed));
+    return try_take(v, rows);
+}
+
+dstd::Result<Series> try_has_value(const dftu_series& v) {
+    const bool by_row = v.rowwise_nulls();
+    if (v.validity.block() && !by_row)
+        return flat_over(TypeId::Bool, v.validity, v.length);
+    DFTRACER_UTILS_TRY(BufferView bits, try_make_bitmap(v.length));
+    std::uint8_t* const out = writable(bits);
+    if (!by_row) {
+        std::memset(out, 0xFF, bits.size());
+    } else {
+        for (std::int64_t i = 0; i < v.length; ++i)
+            if (!dftu_series_is_null(&v, i))
+                out[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
+    }
+    return flat_over(TypeId::Bool, std::move(bits), v.length);
+}
+
+dstd::Result<Series> try_drop_nulls(const dftu_series& v) {
+    DFTRACER_UTILS_TRY(const Series keep, try_has_value(v));
+    return try_filter(v, *keep.handle());
+}
+
+static dstd::Result<Series> try_extremes(const Series& v, std::int64_t k,
+                                         bool largest) {
+    DFTRACER_UTILS_TRY(const Series order, try_topk_indices(v, k, largest));
+    if (!order.valid()) return Series{};
+    DFTRACER_UTILS_TRY(const Series rows, try_materialize(*order.handle()));
+    return try_take(*v.handle(), dstd::Span<const std::int64_t>(
+                                     rows.data<std::int64_t>(),
+                                     static_cast<std::size_t>(rows.length())));
+}
+
+static dstd::Result<Series> try_sort(const Series& v, bool descending,
+                                     bool nulls_last) {
+    DFTRACER_UTILS_TRY(const Series order,
+                       try_argsort(v, descending, nulls_last));
+    if (!order.valid()) return Series{};
+    return try_take(*v.handle(), dstd::Span<const std::int64_t>(
+                                     order.data<std::int64_t>(),
+                                     static_cast<std::size_t>(order.length())));
 }
 }  // namespace dftracer::utils::dataframe
 
-using dftracer::utils::dataframe::Series;
-using dftracer::utils::dataframe::with_borrowed;
-
-namespace {
-
-// The two shapes the selection kernels come in: none takes the count and one
-// takes it.
-using UnaryFn = Series (*)(const Series&);
-using LengthFn = Series (*)(const Series&, std::int64_t);
-
-dftu_series* borrow_and_call(const dftu_series* v, UnaryFn fn) {
-    if (!v) return nullptr;
-    return with_borrowed(v, [fn](Series& c) { return fn(c).release(); });
-}
-dftu_series* borrow_and_call(const dftu_series* v, LengthFn fn,
-                             std::int64_t n) {
-    if (!v) return nullptr;
-    return with_borrowed(v, [fn, n](Series& c) { return fn(c, n).release(); });
-}
-
-}  // namespace
+using namespace dftracer::utils::dataframe;
 
 dftu_series* dftu_series_is_unique(const dftu_series* v) {
-    if (!v) return nullptr;
-    return with_borrowed(v, [](Series& c) {
-        return dftracer::utils::dataframe::occurrence_mask(c, true).release();
-    });
+    return series_entry("is_unique", v, occurrence_mask, true);
 }
 dftu_series* dftu_series_is_duplicated(const dftu_series* v) {
-    if (!v) return nullptr;
-    return with_borrowed(v, [](Series& c) {
-        return dftracer::utils::dataframe::occurrence_mask(c, false).release();
-    });
+    return series_entry("is_duplicated", v, occurrence_mask, false);
 }
 dftu_series* dftu_series_duplicated(const dftu_series* v, std::int32_t keep) {
-    if (!v) return nullptr;
-    return with_borrowed(v, [&](Series& c) {
-        return dftracer::utils::dataframe::duplicated_keep(c, keep).release();
-    });
+    return series_entry("duplicated", v, duplicated_keep, keep);
 }
 std::int32_t dftu_series_is_sorted(const dftu_series* v,
                                    std::int32_t descending) {
+    const EntryName entry_name("is_sorted");
     if (!v) return 0;
     DFTU_FLAT_INPUT(v, dftu_series_is_sorted, descending);
     return with_borrowed(v, [&](Series& c) {
-        return dftracer::utils::dataframe::is_sorted_impl(c, descending != 0)
-                   ? 1
-                   : 0;
+        const bool is_sorted =
+            or_value(false, [&] { return is_sorted_impl(c, descending != 0); });
+        return is_sorted ? 1 : 0;
     });
 }
 dftu_series* dftu_series_drop_nulls(const dftu_series* v) {
+    const EntryName entry_name("drop_nulls");
     if (!v) return nullptr;
-    return with_borrowed(v, [&](Series& c) {
-        const std::int64_t n = c.length();
-        dftracer::utils::dstd::Vector<char> flags(static_cast<std::size_t>(n),
-                                                  0);
-        const bool has_nulls = c.null_count() > 0 || v->rowwise_nulls();
-        for (std::int64_t i = 0; i < n; ++i)
-            flags[static_cast<std::size_t>(i)] =
-                (!has_nulls || !c.is_null(i)) ? 1 : 0;
-        Series mask = dftracer::utils::dataframe::bool_from_flags(flags);
-        return c.filter(mask).release();
-    });
+    return or_null(try_drop_nulls(*v));
 }
 dftu_series* dftu_series_is_in(const dftu_series* v,
                                const dftu_series* values) {
-    if (!v || !values ||
-        dftracer::utils::dataframe::two_kinds_of_time(v->type, values->type))
+    const EntryName entry_name("is_in");
+    if (!v || !values || two_kinds_of_time(v->type, values->type))
         return nullptr;
-    if (dftracer::utils::dataframe::ticks_differ(*v, *values))
-        return dftracer::utils::dataframe::in_one_tick(*v, *values,
-                                                       dftu_series_is_in);
+    if (ticks_differ(*v, *values))
+        return in_one_tick(*v, *values, dftu_series_is_in);
     DFTU_PER_CHUNK(v, dftu_series_is_in, values);
     return with_borrowed(v, [&](Series& c) {
-        return with_borrowed(values, [&](Series& cv) {
-            return dftracer::utils::dataframe::is_in_impl(c, cv).release();
-        });
+        return with_borrowed(
+            values, [&](Series& cv) { return or_null(is_in_impl(c, cv)); });
     });
 }
 dftu_series* dftu_series_sort(const dftu_series* v, std::int32_t descending) {
+    const EntryName entry_name("sort");
     return dftu_series_sort_nulls(v, descending, 1);
 }
 dftu_series* dftu_series_sort_nulls(const dftu_series* v,
                                     std::int32_t descending,
                                     std::int32_t nulls_last) {
+    const EntryName entry_name("sort");
     if (!v) return nullptr;
     DFTU_FLAT_INPUT(v, dftu_series_sort_nulls, descending, nulls_last);
-    return with_borrowed(v, [&](Series& c) -> dftu_series* {
-        Series order = dftracer::utils::dataframe::argsort(c, descending != 0,
-                                                           nulls_last != 0);
-        if (!order.valid()) return nullptr;
-        return c.take(dftracer::utils::dataframe::to_index_vector(order))
-            .release();
-    });
+    return on_borrowed(v, try_sort, descending != 0, nulls_last != 0);
 }
 dftu_series* dftu_series_head(const dftu_series* v, std::int64_t n) {
-    return borrow_and_call(v, &dftracer::utils::dataframe::head_impl, n);
+    const EntryName entry_name("head");
+    if (!v) return nullptr;
+    return or_null(try_head(*v, n));
 }
 dftu_series* dftu_series_tail(const dftu_series* v, std::int64_t n) {
-    return borrow_and_call(v, &dftracer::utils::dataframe::tail_impl, n);
+    const EntryName entry_name("tail");
+    if (!v) return nullptr;
+    return or_null(try_tail(*v, n));
 }
 dftu_series* dftu_series_reverse(const dftu_series* v) {
-    return borrow_and_call(v, &dftracer::utils::dataframe::reverse_impl);
+    const EntryName entry_name("reverse");
+    if (!v) return nullptr;
+    return or_null(try_reverse(*v));
 }
 dftu_series* dftu_series_shift(const dftu_series* v, std::int64_t n) {
-    return borrow_and_call(v, &dftracer::utils::dataframe::shift_impl, n);
+    return series_entry("shift", v, shift_impl, n);
 }
 dftu_series* dftu_series_top_k(const dftu_series* v, std::int64_t k) {
+    const EntryName entry_name("top_k");
     if (!v) return nullptr;
     DFTU_FLAT_INPUT(v, dftu_series_top_k, k);
-    return with_borrowed(v, [&](Series& c) -> dftu_series* {
-        Series idx = dftracer::utils::dataframe::topk_indices(c, k, true);
-        if (!idx.valid()) return nullptr;
-        return c.take(dftracer::utils::dataframe::to_index_vector(idx))
-            .release();
-    });
+    return on_borrowed(v, try_extremes, k, true);
 }
 dftu_series* dftu_series_bottom_k(const dftu_series* v, std::int64_t k) {
+    const EntryName entry_name("bottom_k");
     if (!v) return nullptr;
     DFTU_FLAT_INPUT(v, dftu_series_bottom_k, k);
-    return with_borrowed(v, [&](Series& c) -> dftu_series* {
-        Series idx = dftracer::utils::dataframe::topk_indices(c, k, false);
-        if (!idx.valid()) return nullptr;
-        return c.take(dftracer::utils::dataframe::to_index_vector(idx))
-            .release();
-    });
+    return on_borrowed(v, try_extremes, k, false);
 }
 dftu_series* dftu_series_sample(const dftu_series* v, std::int64_t n,
                                 std::uint64_t seed) {
+    const EntryName entry_name("sample");
     if (!v) return nullptr;
-    DFTU_FLAT_OPERAND(v, flat_v, dftu_series_sample(flat_v, n, seed));
-    return with_borrowed(v, [&](Series& c) {
-        return dftracer::utils::dataframe::sample_impl(c, n, seed).release();
-    });
+    return or_null(try_sample(*v, n, seed));
 }

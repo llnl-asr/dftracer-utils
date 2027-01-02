@@ -71,8 +71,10 @@ dstd::Result<void> IndexRuleFold::merge(Fold& other) {
 }
 
 coro::CoroTask<dstd::Result<bool>> IndexRuleFold::finalize(const CoverageSet&) {
-    state_ = seed_rows(*rules_->plan, rules_->spec, rules_->query,
-                       rules_->texts, rows_);
+    auto seeded = seed_rows(*rules_->plan, rules_->spec, rules_->query,
+                            rules_->texts, rows_);
+    if (!seeded) co_return seeded.error();
+    state_ = std::move(*seeded);
     rows_ = AggQueryResult::Rows();
     co_return true;
 }

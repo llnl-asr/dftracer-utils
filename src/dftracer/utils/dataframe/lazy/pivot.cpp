@@ -234,8 +234,10 @@ class PivotCursor : public EndingCursor {
                            Field{dstd::String(values_), vc.data_type(), true}};
                 continue;
             }
-            index_parts.add(ic);
-            value_parts.add(vc);
+            if (auto added = index_parts.add(ic); !added.has_value())
+                co_return added.error();
+            if (auto added = value_parts.add(vc); !added.has_value())
+                co_return added.error();
             // A new pivot value keeps its key and a copy of its cell.
             auto distinct_room = admit([&] {
                 constexpr std::size_t KEY_COPIES = 2;
@@ -581,7 +583,7 @@ class PivotCursor : public EndingCursor {
                     "'{}' their eager type">(values_);
             out.columns.push_back(std::move(cells));
         }
-        return MorselResult(morsel_of(std::move(out)));
+        return morsel_of("pivot", out);
     }
 
     // The rows `at` of `src`, cast to the type of `like` when it is known. A
@@ -624,7 +626,7 @@ class PivotCursor : public EndingCursor {
             out.columns.push_back(c == 0 ? index_out_.share()
                                          : value_out_.share());
         }
-        return MorselResult(morsel_of(std::move(out)));
+        return morsel_of("pivot", out);
     }
 
     Governor gov_{"pivot"};

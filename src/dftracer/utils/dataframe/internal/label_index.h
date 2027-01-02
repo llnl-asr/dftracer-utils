@@ -3,9 +3,12 @@
 #define DFTRACER_UTILS_DATAFRAME_INTERNAL_LABEL_INDEX_H
 
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/label_cache.h>
+#include <dftracer/utils/dataframe/internal/value_ids.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -64,7 +67,7 @@ class CellColumn {
     bool has_unit() const noexcept { return has_unit_; }
     TimeUnit unit() const noexcept { return unit_; }
     /// The same cells (sharing the column's buffers).
-    CellColumn copy() const;
+    dstd::Result<CellColumn> copy() const;
     /// The cells of a column with a unit, counted in the finer unit `to`
     /// (exact: every tick is multiplied up). An InvalidArgument error when a
     /// value does not fit 64 bits in that unit.
@@ -86,8 +89,8 @@ class CellColumn {
     bool is_bytes(CellKind k) const noexcept;
 
     Series column_;  // flat
-    dstd::Vector<std::uint64_t> bits_;
-    dstd::Vector<std::uint8_t> kind_;
+    Scratch<std::uint64_t> bits_;
+    Scratch<std::uint8_t> kind_;
     TypeId type_ = TypeId::Unknown;
     bool has_unit_ = false;
     TimeUnit unit_ = TimeUnit::Nano;
@@ -97,8 +100,7 @@ class CellColumn {
 /// levels (the full key, or the first level alone for a partial MultiIndex
 /// key) a hash from the label tuple to its rows, built on the first lookup of
 /// that prefix, and whether the labels are sorted. Immutable once built; the
-/// lazy parts are built under a once_flag, so any number of threads may look
-/// up at once.
+/// lazy parts are built once, so any number of threads may look up at once.
 class LabelIndex {
    public:
     LabelIndex() = default;
@@ -120,19 +122,19 @@ class LabelIndex {
                                          dstd::Span<const Series> stop) const;
     /// @ref Series::reindex over the labels: for each key row, the row of the
     /// label it finds (through `options`), or -1.
-    dstd::Result<dstd::Vector<std::int64_t>> reindex(
-        dstd::Span<const Series> keys, const ReindexOptions& options) const;
+    dstd::Result<RowVector> reindex(dstd::Span<const Series> keys,
+                                    const ReindexOptions& options) const;
 
    private:
     struct Table {
-        dstd::Vector<std::uint32_t> slots;   // group + 1, 0 = empty
-        dstd::Vector<std::uint64_t> hashes;  // per group
-        dstd::Vector<std::int64_t> first;    // per group: its first row
-        dstd::Vector<std::int64_t> start;    // groups + 1 offsets into rows
-        dstd::Vector<std::int64_t> rows;     // row numbers by group, in order
+        Scratch<std::uint32_t> slots;           // group + 1, 0 = empty
+        dstd::RawBuffer<std::uint64_t> hashes;  // per group
+        RowVector first;                        // per group: its first row
+        Scratch<std::int64_t> start;            // groups + 1 offsets into rows
+        Scratch<std::int64_t> rows;  // row numbers by group, in order
     };
     struct Slot {
-        std::once_flag once;
+        BuildOnce once;
         Table table;
     };
 
@@ -144,33 +146,34 @@ class LabelIndex {
     };
     enum class IntState : std::uint8_t { Unusable, Duplicate, Usable };
     struct IntTable {
-        dstd::Vector<IntSlot> slots;
+        Scratch<IntSlot> slots;
         IntState state = IntState::Unusable;
         std::uint8_t kind = 0;
     };
 
-    const Table& table(std::size_t prefix) const;
-    const IntTable& int_table() const;
+    dstd::Result<Table> make_table(std::size_t prefix) const;
+    dstd::Result<IntTable> make_int_table() const;
+    dstd::Result<const Table*> table(std::size_t prefix) const;
     // The label hash of the typed table when `keys` are one level of cells of
     // its kind, else null.
-    const IntTable* int_table_for(dstd::Span<const CellColumn> keys) const;
-    dstd::Vector<std::int64_t> int_rows(const IntTable& t,
-                                        const CellColumn& key,
-                                        std::int64_t count) const;
-    dstd::Vector<std::int64_t> int_fill_rows(const CellColumn& key,
-                                             std::int64_t count,
-                                             FillMethod method) const;
+    dstd::Result<const IntTable*> int_table_for(
+        dstd::Span<const CellColumn> keys) const;
+    dstd::Result<RowVector> int_rows(const IntTable& t, const CellColumn& key,
+                                     std::int64_t count) const;
+    dstd::Result<RowVector> int_fill_rows(const CellColumn& key,
+                                          std::int64_t count,
+                                          FillMethod method) const;
     dstd::Result<dstd::SharedPtr<const LabelIndex>> in_units(
         dstd::Span<dstd::Vector<CellColumn>* const> sets) const;
     /// Calls `fn(index, cells, count)` with the cells of `keys` on this index,
     /// or on its copy in the finest unit of the keys when a level needs one.
     template <class Fn>
     auto with_key_cells(dstd::Span<const Series> keys, Fn&& fn) const;
-    Located locate_cells(dstd::Span<const CellColumn> keys,
-                         std::int64_t count) const;
-    dstd::Result<dstd::Vector<std::int64_t>> reindex_cells(
-        dstd::Span<const CellColumn> keys, std::int64_t count,
-        const ReindexOptions& options) const;
+    dstd::Result<Located> locate_cells(dstd::Span<const CellColumn> keys,
+                                       std::int64_t count) const;
+    dstd::Result<RowVector> reindex_cells(dstd::Span<const CellColumn> keys,
+                                          std::int64_t count,
+                                          const ReindexOptions& options) const;
     dstd::Result<std::int64_t> bound_cells(dstd::Span<const CellColumn> keys,
                                            std::int64_t count,
                                            dstd::StringView which) const;
@@ -181,16 +184,16 @@ class LabelIndex {
                       dstd::Span<const CellColumn> key, std::int64_t key_row,
                       std::size_t prefix) const noexcept;
     void order() const;
-    dstd::Result<dstd::Vector<std::int64_t>> reindex_fill(
-        dstd::Span<const CellColumn> keys, std::int64_t count,
-        const ReindexOptions& options) const;
+    dstd::Result<RowVector> reindex_fill(dstd::Span<const CellColumn> keys,
+                                         std::int64_t count,
+                                         const ReindexOptions& options) const;
 
     std::int64_t rows_ = 0;
     dstd::Vector<CellColumn> levels_;
     dstd::Vector<Series> sources_;
     mutable dstd::Vector<dstd::UniquePtr<Slot>> tables_;
     mutable std::once_flag order_once_;
-    mutable std::once_flag int_once_;
+    mutable BuildOnce int_once_;
     mutable IntTable int_;
     mutable bool increasing_ = false;
     mutable bool decreasing_ = false;
@@ -209,9 +212,11 @@ dstd::Result<Located> locate_labels(LabelCache* cache,
                                     dstd::Span<const Series> keys);
 /// The lookup of @ref Series::reindex and @ref DataFrame::reindex, through
 /// `cache` as @ref locate_labels: the row of `levels` for each key row, or -1.
-dstd::Result<dstd::Vector<std::int64_t>> reindex_labels(
-    LabelCache* cache, dstd::Span<const Series> levels, std::int64_t rows,
-    dstd::Span<const Series> keys, const ReindexOptions& options);
+dstd::Result<RowVector> reindex_labels(LabelCache* cache,
+                                       dstd::Span<const Series> levels,
+                                       std::int64_t rows,
+                                       dstd::Span<const Series> keys,
+                                       const ReindexOptions& options);
 dstd::Result<LabelSpan> locate_label_range(LabelCache* cache,
                                            dstd::Span<const Series> levels,
                                            std::int64_t rows,

@@ -3,6 +3,8 @@
 #include <dftracer/utils/dataframe/internal/cell_ops.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/frame_index.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
+#include <dftracer/utils/dataframe/kernels/cast.h>
 #include <dftracer/utils/dataframe/kernels/order.h>
 #include <dftracer/utils/dataframe/ops/ops_common.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -54,7 +56,9 @@ static dstd::Result<DataFrame> asof_raw(
         return invalid_argument<"asof: ts column must be numeric">();
     const std::int64_t L = left.num_rows();
 
-    dstd::Vector<std::int64_t> match(static_cast<std::size_t>(L), -1);
+    RowVector match;
+    DFTRACER_UTILS_TRY_VOID(
+        named("asof", match.try_assign(static_cast<std::size_t>(L), -1)));
     const bool has_tol = tolerance.has_value();
     ops::for_each_left_group(
         *plan, [&](std::int64_t li, std::int64_t lj, bool matched,
@@ -102,9 +106,12 @@ static dstd::Result<DataFrame> asof_raw(
             }
         });
 
-    dstd::Vector<std::int64_t> right_rows(static_cast<std::size_t>(L));
+    RowVector right_rows;
+    DFTRACER_UTILS_TRY_VOID(
+        named("asof", right_rows.try_resize(static_cast<std::size_t>(L))));
     for (std::size_t i = 0; i < right_rows.size(); ++i)
         right_rows[i] = match[static_cast<std::size_t>(lorder[i])];
+    match.release();
     return ops::join_columns(left_in, right_in, skip, lorder, right_rows,
                              "asof");
 }
@@ -124,8 +131,8 @@ dstd::Result<DataFrame> asof(const DataFrame& left, const DataFrame& right,
         Series& a = l.columns[*lc];
         Series& b = r.columns[*rc];
         if (!ops::asof_as_doubles(a.data_type(), b.data_type())) return {};
-        a = a.cast(TypeId::Float64);
-        b = b.cast(TypeId::Float64);
+        DFTRACER_UTILS_TRY(a, named("asof", try_cast(a, TypeId::Float64)));
+        DFTRACER_UTILS_TRY(b, named("asof", try_cast(b, TypeId::Float64)));
         return {};
     };
     if (auto met = meet(on); !met) return met.error();

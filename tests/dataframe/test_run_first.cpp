@@ -23,6 +23,7 @@
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
+#include <span_list.h>
 #include <task_result.h>
 
 #include <algorithm>
@@ -742,7 +743,10 @@ TEST_SUITE("run_first") {
             {"slice", [](auto& in, auto&) { return in.slice(1, 1); }},
             {"tail", [](auto& in, auto&) { return in.tail(1); }},
             {"drop_nulls", [](auto& in, auto&) { return in.drop_nulls(); }},
-            {"take", [](auto& in, auto&) { return in.take({2, 0}); }},
+            {"take",
+             [](auto& in, auto&) {
+                 return in.take(dftu_utils_test::span_of<std::int64_t>({2, 0}));
+             }},
             {"reverse", [](auto& in, auto&) { return in.reverse(); }},
             {"with_row_index",
              [](auto& in, auto&) { return in.with_row_index("m"); }},

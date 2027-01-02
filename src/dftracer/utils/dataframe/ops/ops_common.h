@@ -5,6 +5,8 @@
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/numpy_types.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/kernels/order.h>
 #include <dftracer/utils/dstd/int128.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -45,16 +47,6 @@ inline dstd::Result<dstd::Vector<ColumnReader>> views_of(
         out.emplace_back(c);
     }
     return out;
-}
-
-/// A validity bitmap (Arrow layout, 1 = valid) with room for `n` rows, all
-/// valid.
-inline dstd::Vector<std::uint8_t> valid_bits(std::size_t n) {
-    return dstd::Vector<std::uint8_t>((n + 7) / 8, 0xFF);
-}
-
-inline void set_null(dstd::Vector<std::uint8_t>& bits, std::size_t i) {
-    bits[i >> 3] &= static_cast<std::uint8_t>(~(1U << (i & 7)));
 }
 
 /// The value of row `i` of an integer column.
@@ -249,10 +241,10 @@ struct RightPartition {
     std::int64_t end;
 };
 
-inline dstd::Vector<RightPartition> right_partitions(
+inline dstd::Result<dstd::RawBuffer<RightPartition>> right_partitions(
     dstd::Span<const ColumnReader> requi, dstd::Span<const std::int64_t> rorder,
     const ColumnReader& ordering) {
-    dstd::Vector<RightPartition> parts;
+    dstd::RawBuffer<RightPartition> parts;
     const auto count = static_cast<std::int64_t>(rorder.size());
     for (std::int64_t i = 0; i < count;) {
         const std::int64_t j = run_end(requi, rorder, i);
@@ -260,7 +252,8 @@ inline dstd::Vector<RightPartition> right_partitions(
         while (end < j &&
                !ordering.is_missing(rorder[static_cast<std::size_t>(end)]))
             ++end;
-        parts.push_back({rorder[static_cast<std::size_t>(i)], i, end});
+        DFTRACER_UTILS_TRY_VOID(
+            parts.try_push_back({rorder[static_cast<std::size_t>(i)], i, end}));
         i = j;
     }
     return parts;
@@ -287,9 +280,9 @@ struct EquiPlan {
     dstd::Vector<ColumnReader> requi;
     dstd::Vector<ColumnReader> lkeys;
     dstd::Vector<ColumnReader> rkeys;
-    dstd::Vector<std::int64_t> lorder;
-    dstd::Vector<std::int64_t> rorder;
-    dstd::Vector<RightPartition> rparts;
+    RowVector lorder;
+    RowVector rorder;
+    dstd::RawBuffer<RightPartition> rparts;
 };
 
 inline dstd::Result<EquiPlan> equi_plan(const DataFrame& left,
@@ -302,10 +295,13 @@ inline dstd::Result<EquiPlan> equi_plan(const DataFrame& left,
         equi_keys(left, right, by, left_at, right_at, who);
     if (!keys) return keys.error();
     EquiPlan plan;
-    plan.lorder = order_rows(keys->lkeys, left.num_rows());
-    plan.rorder = order_rows(keys->rkeys, right.num_rows());
-    plan.rparts =
-        right_partitions(keys->requi, plan.rorder, keys->rkeys.back());
+    DFTRACER_UTILS_TRY(plan.lorder,
+                       named(who, order_rows(keys->lkeys, left.num_rows())));
+    DFTRACER_UTILS_TRY(plan.rorder,
+                       named(who, order_rows(keys->rkeys, right.num_rows())));
+    DFTRACER_UTILS_TRY(plan.rparts,
+                       named(who, right_partitions(keys->requi, plan.rorder,
+                                                   keys->rkeys.back())));
     plan.lequi = std::move(keys->lequi);
     plan.requi = std::move(keys->requi);
     plan.lkeys = std::move(keys->lkeys);
@@ -341,10 +337,11 @@ inline dstd::Result<DataFrame> join_columns(
     dstd::Span<const std::int64_t> left_rows,
     dstd::Span<const std::int64_t> right_rows, dstd::StringView who) {
     DataFrame out;
-    for (std::size_t c = 0; c < left.columns.size(); ++c) {
-        out.names.push_back(left.names[c]);
-        out.columns.push_back(left.columns[c].take(left_rows));
-    }
+    out.names = left.names;
+    DFTRACER_UTILS_TRY(
+        out.columns,
+        named(who, try_take_all(left.columns, left_rows.data(),
+                                static_cast<std::int64_t>(left_rows.size()))));
     for (std::size_t c = 0; c < right.columns.size(); ++c) {
         if (std::find(skip.begin(), skip.end(), c) != skip.end()) continue;
         dstd::SharedString name = right.names[c];
@@ -361,7 +358,10 @@ inline dstd::Result<DataFrame> join_columns(
             name = dstd::SharedString{suffixed};
         }
         out.names.push_back(std::move(name));
-        out.columns.push_back(right.columns[c].take(right_rows));
+        DFTRACER_UTILS_TRY(
+            Series column,
+            named(who, try_take(*right.columns[c].handle(), right_rows)));
+        out.columns.push_back(std::move(column));
     }
     return out;
 }

@@ -188,17 +188,27 @@ inline dftu_scalar scalar_as_half(dftu_scalar s) {
     return s;
 }
 
+/// Whether `s` is the ERR scalar of a refused allocation.
+inline bool is_memory_refusal(const dftu_scalar& s) noexcept {
+    return s.kind == DFTU_SCALAR_TAG_ERR && s.value.err != nullptr &&
+           s.value.err->status == DFTU_E_NO_MEMORY;
+}
+
 /// A reducer that refuses its input returns an ERR scalar (see
-/// dftu_series_reduce). This returns `s` when it is a value and an
-/// InvalidArgument error with the refusal's message when it is an ERR scalar,
-/// so a C++ caller never reads a refusal as a number. It lives here, not in the
-/// public scalar.h, because error.h pulls in a dependency (tl/expected) the
-/// plugin SDK include directory does not ship.
+/// dftu_series_reduce). This returns `s` when it is a value and the refusal's
+/// message when it is an ERR scalar, as OutOfMemory for a refused allocation
+/// and InvalidArgument for any other, so a C++ caller never reads a refusal as
+/// a number. It lives here, not in the public scalar.h, because error.h pulls
+/// in a dependency (tl/expected) the plugin SDK include directory does not
+/// ship.
 inline dstd::Result<dftu_scalar> reduction_result(dftu_scalar s) {
     if (s.kind == DFTU_SCALAR_TAG_ERR) {
         const char* msg = s.value.err != nullptr && s.value.err->message
                               ? s.value.err->message
                               : "reduction failed";
+        if (is_memory_refusal(s))
+            return dstd::Unexpected(dstd::Error::from_format<"{}">(
+                dstd::Condition::OutOfMemory, msg));
         return common::make_error(common::ErrorCode::InvalidArgument, msg);
     }
     return s;

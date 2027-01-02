@@ -54,6 +54,8 @@ dftu_lazyframe* lazyframe_handle_wrap(LazyFrame&& lf) {
     return new dftu_lazyframe{{}, std::move(lf)};
 }
 dftu_dataframe* dataframe_handle_wrap(DataFrame&& df) {
+    for (const Series& c : df.columns)
+        if (!c.valid()) return nullptr;
     return new dftu_dataframe(std::move(df));
 }
 DataFrame dataframe_handle_take(dftu_dataframe* h) {
@@ -73,6 +75,7 @@ namespace {
 using dftracer::utils::dataframe::DataFrame;
 using dftracer::utils::dataframe::GroupAgg;
 using dftracer::utils::dataframe::LazyFrame;
+using dftracer::utils::dataframe::or_null;
 using dftracer::utils::dataframe::Series;
 using dftracer::utils::dataframe::with_borrowed;
 
@@ -85,10 +88,6 @@ dftracer::utils::dstd::Vector<dftracer::utils::dstd::String> key_names(
 template <class Frame>
 dftu_dataframe* wrap(Frame&& df) {
     return dftracer::utils::dataframe::dataframe_handle_wrap(std::move(df));
-}
-
-dftu_series* release_or_null(dftracer::utils::dstd::Result<Series>&& s) {
-    return s ? s->release() : nullptr;
 }
 
 dftu_lazyframe* wrap_lazy(LazyFrame&& lf) {
@@ -248,9 +247,9 @@ std::int32_t dftu_frame_with_index(const dftu_dataframe* frame,
 
 dftu_dataframe* dftu_dataframe_take(const dftu_dataframe* df,
                                     const std::int64_t* idx, std::int64_t n) {
-    if (!df) return nullptr;
-    dftracer::utils::dstd::Vector<std::int64_t> v(idx, idx + n);
-    return wrap(df->df.take(v));
+    if (!df || n < 0 || (n > 0 && !idx)) return nullptr;
+    return wrap(dftracer::utils::dataframe::try_take(
+        "take", df->df, {idx, static_cast<std::size_t>(n)}));
 }
 dftu_dataframe* dftu_dataframe_filter(const dftu_dataframe* df,
                                       const dftu_series* mask) {
@@ -268,15 +267,20 @@ dftu_dataframe* dftu_dataframe_filter(const dftu_dataframe* df,
                 m.length(), df->df.num_rows());
             return nullptr;
         }
-        return wrap(df->df.filter(m));
+        Series positions;
+        return wrap(dftracer::utils::dataframe::try_filter("filter", df->df, m,
+                                                           positions));
     });
 }
 dftu_dataframe* dftu_dataframe_slice(const dftu_dataframe* df,
                                      std::int64_t offset, std::int64_t len) {
-    return df ? wrap(df->df.slice(offset, len)) : nullptr;
+    if (!df) return nullptr;
+    return wrap(
+        dftracer::utils::dataframe::try_slice("slice", df->df, offset, len));
 }
 dftu_dataframe* dftu_dataframe_head(const dftu_dataframe* df, std::int64_t n) {
-    return df ? wrap(df->df.head(n)) : nullptr;
+    if (!df) return nullptr;
+    return wrap(dftracer::utils::dataframe::try_slice("head", df->df, 0, n));
 }
 dftu_dataframe* dftu_dataframe_sort_by(const dftu_dataframe* df,
                                        const char* name,
@@ -318,11 +322,15 @@ dftu_dataframe* dftu_dataframe_with_column(const dftu_dataframe* df,
 }
 
 dftu_dataframe* dftu_dataframe_drop_nulls(const dftu_dataframe* df) {
-    return df ? wrap(df->df.drop_nulls()) : nullptr;
+    if (!df) return nullptr;
+    return wrap(
+        dftracer::utils::dataframe::try_drop_nulls("drop_nulls", df->df));
 }
 dftu_dataframe* dftu_dataframe_fill_null(const dftu_dataframe* df,
                                          dftu_scalar value) {
-    return df ? wrap(df->df.fill_null(value)) : nullptr;
+    if (!df) return nullptr;
+    return wrap(
+        dftracer::utils::dataframe::try_fill_null("fill_null", df->df, value));
 }
 dftu_dataframe* dftu_dataframe_drop_nans(const dftu_dataframe* df) {
     return df ? wrap(df->df.drop_nans()) : nullptr;
@@ -356,8 +364,8 @@ dftu_dataframe* dftu_dataframe_concat(const dftu_dataframe* const* parts,
         if (!parts[i]) return nullptr;
         frames.push_back(&parts[i]->df);
     }
-    return wrap(dftracer::utils::dataframe::concat(
-        frames, static_cast<ConcatHow>(how)));
+    return wrap(dftracer::utils::dataframe::try_concat(
+        "concat", frames, static_cast<ConcatHow>(how)));
 }
 dftu_dataframe* dftu_dataframe_concat2(const dftu_dataframe* a,
                                        const dftu_dataframe* b,
@@ -421,18 +429,24 @@ dftu_dataframe* dftu_dataframe_sort_by_multi_per_col_nulls(
     return wrap(df->df.sort_by_multi(cols, desc, last));
 }
 dftu_dataframe* dftu_dataframe_tail(const dftu_dataframe* df, std::int64_t n) {
-    return df ? wrap(df->df.tail(n)) : nullptr;
+    if (!df) return nullptr;
+    return wrap(dftracer::utils::dataframe::try_tail("tail", df->df, n));
 }
 dftu_dataframe* dftu_dataframe_reverse(const dftu_dataframe* df) {
-    return df ? wrap(df->df.reverse()) : nullptr;
+    if (!df) return nullptr;
+    return wrap(dftracer::utils::dataframe::try_reverse("reverse", df->df));
 }
 dftu_dataframe* dftu_dataframe_sample(const dftu_dataframe* df, std::int64_t n,
                                       std::uint64_t seed) {
-    return df ? wrap(df->df.sample(n, seed)) : nullptr;
+    if (!df) return nullptr;
+    return wrap(
+        dftracer::utils::dataframe::try_sample("sample", df->df, n, seed));
 }
 dftu_dataframe* dftu_dataframe_with_row_index(const dftu_dataframe* df,
                                               const char* name) {
-    return df ? wrap(df->df.with_row_index(name)) : nullptr;
+    if (!df) return nullptr;
+    return wrap(dftracer::utils::dataframe::try_with_row_index("with_row_index",
+                                                               df->df, name));
 }
 dftu_dataframe* dftu_dataframe_describe(const dftu_dataframe* df) {
     return df ? wrap(df->df.describe()) : nullptr;
@@ -454,35 +468,32 @@ dftu_dataframe* dftu_dataframe_group_transform(
     if (!df || (n_keys > 0 && !keys) ||
         !group_transform_args_ok(kind, rank_method))
         return nullptr;
-    auto out =
+    return wrap(
         dftracer::utils::dataframe::GroupBy(df->df, key_names(keys, n_keys))
             .transform(
                 static_cast<dftracer::utils::dataframe::GroupwiseOp>(kind), n,
                 static_cast<dftracer::utils::dataframe::RankMethod>(
                     rank_method),
-                ascending != 0);
-    if (!out) return nullptr;
-    return wrap(std::move(*out));
+                ascending != 0));
 }
 dftu_series* dftu_dataframe_partition_id(const dftu_dataframe* df,
                                          const char* const* keys,
                                          std::int32_t n, std::int64_t n_parts) {
     if (!df || !keys || n <= 0) return nullptr;
     auto k = key_names(keys, n);
-    return release_or_null(df->df.partition_id(k, n_parts));
+    return or_null(df->df.partition_id(k, n_parts));
 }
 dftu_series* dftu_dataframe_is_duplicated(const dftu_dataframe* df) {
-    return df ? release_or_null(df->df.is_duplicated()) : nullptr;
+    return df ? or_null(df->df.is_duplicated()) : nullptr;
 }
 dftu_series* dftu_dataframe_is_unique(const dftu_dataframe* df) {
-    return df ? release_or_null(df->df.is_unique()) : nullptr;
+    return df ? or_null(df->df.is_unique()) : nullptr;
 }
 
 dftu_series* dftu_dataframe_mask_frame(const dftu_dataframe* df,
                                        const dftu_duql* q) {
     if (!df || !q) return nullptr;
-    return release_or_null(
-        df->df.mask(dftracer::utils::duql::duql_handle_unwrap(q)));
+    return or_null(df->df.mask(dftracer::utils::duql::duql_handle_unwrap(q)));
 }
 
 dftu_dataframe* dftu_series_value_counts(const dftu_series* v) {
@@ -914,8 +925,7 @@ dftu_lazyframe* dftu_lazyframe_reverse(const dftu_lazyframe* lf) {
 dftu_lazyframe* dftu_lazyframe_take(const dftu_lazyframe* lf,
                                     const std::int64_t* idx, std::int32_t n) {
     if (!lf || n < 0 || (n > 0 && !idx)) return nullptr;
-    dftracer::utils::dstd::Vector<std::int64_t> v(idx, idx + n);
-    return wrap_lazy(lf->lf.take(std::move(v)));
+    return wrap_lazy(lf->lf.take({idx, static_cast<std::size_t>(n)}));
 }
 
 dftu_lazyframe* dftu_lazyframe_sort_by_multi(const dftu_lazyframe* lf,

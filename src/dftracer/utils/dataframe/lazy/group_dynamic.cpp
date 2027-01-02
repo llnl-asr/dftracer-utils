@@ -197,7 +197,9 @@ class GroupByDynamicCursor : public EndingCursor {
                 memory_->hold();
             }
         }
-        chunks_.set(morsel_of(std::move(windows)));
+        auto made = morsel_of("group_by_dynamic", windows);
+        if (!made) co_return made.error();
+        chunks_.set(std::move(**made));
         co_return dstd::Result<void>{};
     }
 
@@ -287,8 +289,12 @@ class GroupByDynamicCursor : public EndingCursor {
         }
         auto listed = list(*got >= want ? all : cut_slice(*got - join_bytes_));
         if (!listed) co_return listed;
-        for (Stage& stage : stages_)
-            if (!stage.starts.empty()) stage.op->take(gather(stage));
+        for (Stage& stage : stages_) {
+            if (stage.starts.empty()) continue;
+            auto pairs = named("group_by_dynamic", gather(stage));
+            if (!pairs) co_return pairs.error();
+            stage.op->take(std::move(*pairs));
+        }
         if (listed_ >= std::numeric_limits<std::int64_t>::min() + period_)
             stages_.front().op->close_through(listed_ - period_);
         for (std::size_t s = 0; s < stages_.size(); ++s) {
@@ -564,8 +570,9 @@ class GroupByDynamicCursor : public EndingCursor {
     }
 
     // The listed pairs of a stage as a morsel: the values of each row, then its
-    // window start.
-    Morsel gather(Stage& stage) {
+    // window start. Their bytes were asked for with the pairs.
+    dstd::Result<Morsel> gather(Stage& stage) {
+        const memory::detail::GrantedScope granted;
         Morsel out;
         out.rows = static_cast<std::int64_t>(stage.starts.size());
         out.set_row_id(rows_seen_);
@@ -578,11 +585,18 @@ class GroupByDynamicCursor : public EndingCursor {
             period_ <= every_ && rows.back() - rows.front() + 1 == out.rows;
         for (int i : value_idx_) {
             const Series& c = morsel_->columns[static_cast<std::size_t>(i)];
-            Series part = run ? c.slice(rows.front(), out.rows) : Series{};
+            Series part;
+            if (run) {
+                DFTRACER_UTILS_TRY(
+                    part, try_slice(*c.handle(), rows.front(), out.rows));
+            }
             // Not every layout and nested type has a slice.
-            if (!part.valid()) part = c.take(rows);
-            if (part.encoding() != Encoding::Flat && !is_text_by_ref(part))
-                part = part.materialize();
+            if (!part.valid()) {
+                DFTRACER_UTILS_TRY(part, try_take(*c.handle(), rows));
+            }
+            if (part.encoding() != Encoding::Flat && !is_text_by_ref(part)) {
+                DFTRACER_UTILS_TRY(part, try_materialize(*part.handle()));
+            }
             out.columns.push_back(std::move(part));
         }
         const std::int64_t* starts = stage.starts.data();

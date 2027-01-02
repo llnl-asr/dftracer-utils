@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/ascii.h>
 #include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/function.h>
+#include <dftracer/utils/dstd/function_ref.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
@@ -321,11 +322,12 @@ struct Substitution {
 dftracer::utils::dstd::Expected<Substitution, PatternError>
 compile_substitution(const CompiledPattern& p, dstd::StringView to);
 
-/// Replace every non-overlapping match of a regex in `s` into `out`, left to
-/// right; a group that took no part inserts nothing. NO leaves `out` equal to
-/// `s`; LIMIT leaves `out` unspecified.
+/// Gives `add` the text of `s` with every non-overlapping match of a regex
+/// replaced, a piece at a time from left to right; a group that took no part
+/// inserts nothing. After NO the text is `s`; after LIMIT it is not complete.
 MatchResult regex_replace(const CompiledPattern& p, const Substitution& sub,
-                          dstd::StringView s, dstd::String& out);
+                          dstd::StringView s,
+                          dstd::FunctionRef<void(dstd::StringView)> add);
 
 /// Case-sensitive literals every match contains (empty when none is known).
 const dstd::Vector<dstd::String>& required_literals(const CompiledPattern& p);

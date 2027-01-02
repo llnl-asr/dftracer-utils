@@ -97,8 +97,8 @@ class LazyOps {
     LazyFrame fill_nan(T value) const {
         return lf().fill_nan(value);
     }
-    LazyFrame take(dstd::Vector<std::int64_t> indices) const {
-        return lf().take(std::move(indices));
+    LazyFrame take(dstd::Span<const std::int64_t> indices) const {
+        return lf().take(indices);
     }
     LazyFrame filter_mask(Series mask) const {
         return lf().filter_mask(std::move(mask));

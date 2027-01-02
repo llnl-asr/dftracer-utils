@@ -2038,6 +2038,10 @@ def _series_nulls(type_id: int, n: int) -> PublicSeries:
     """A native column of ``n`` nulls of ``type_id``."""
     ...
 
+def _series_positions(n: int, start: int) -> PublicSeries:
+    """The Int64 column ``start .. start + n - 1``."""
+    ...
+
 def _group_distinct(
     keys: Sequence[PublicSeries], value: PublicSeries
 ) -> tuple[list[PublicSeries], PublicSeries] | None:

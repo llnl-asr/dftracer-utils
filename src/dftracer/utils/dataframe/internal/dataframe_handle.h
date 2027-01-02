@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -17,11 +18,14 @@ namespace dftracer::utils::dataframe {
 // Wrap a DataFrame as a new owned dftu_dataframe handle. Internal bridge so a
 // producer in another translation unit (the trace View C ABI) can hand out a
 // handle without re-declaring the opaque struct. Caller owns the result; free
-// with dftu_dataframe_free.
+// with dftu_dataframe_free. Null for a frame with an invalid column, which an
+// operation leaves when it cannot make that column.
 dftu_dataframe* dataframe_handle_wrap(DataFrame&& df);
-// As above; null for an error.
+// As above; null for an error, which keep_refusal gets.
 inline dftu_dataframe* dataframe_handle_wrap(dstd::Result<DataFrame>&& df) {
-    return df ? dataframe_handle_wrap(std::move(*df)) : nullptr;
+    if (df) return dataframe_handle_wrap(std::move(*df));
+    keep_refusal(df.error());
+    return nullptr;
 }
 
 // The names a C caller passed.

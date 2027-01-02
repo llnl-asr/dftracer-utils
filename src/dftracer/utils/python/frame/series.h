@@ -5,6 +5,7 @@
 #include <Python.h>
 #include <dftracer/utils/common/config.h>
 #include <dftracer/utils/dataframe/series.h>
+#include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -45,10 +46,10 @@ bool series_list_from_py(
 // The row indices a take reads from `obj`: an Int64 Series without nulls is
 // read in place (`holder` keeps its flat column alive), any other sequence of
 // ints is parsed into `parsed`. `out` views whichever holds them. False with a
-// Python error set.
+// Python error set, a MemoryError when the hard limit refuses either.
 bool row_indices_from_py(PyObject* obj, const char* what,
                          dftracer::utils::dataframe::Series& holder,
-                         dftracer::utils::dstd::Vector<std::int64_t>& parsed,
+                         dftracer::utils::dstd::RawBuffer<std::int64_t>& parsed,
                          dftracer::utils::dstd::Span<const std::int64_t>& out);
 
 // The label lookup results as Python values: `(positions, missing)`, two lists

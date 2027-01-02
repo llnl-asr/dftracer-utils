@@ -2,9 +2,9 @@
 #ifndef DFTRACER_UTILS_DATAFRAME_LAZY_HASH_ARENA_H
 #define DFTRACER_UTILS_DATAFRAME_LAZY_HASH_ARENA_H
 
-#include <dftracer/utils/dstd/hash_map.h>
+#include <dftracer/utils/common/export.h>
+#include <dftracer/utils/dataframe/internal/key_table.h>
 #include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/memory/allocator.h>
 #include <dftracer/utils/memory/arena.h>
 #include <dftracer/utils/memory/detail/manager.h>
 
@@ -12,61 +12,63 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 namespace dftracer::utils::dataframe::lazy_internal {
 
-/// Exact first-seen state over keys the caller hashes, with no per-key heap
-/// allocation. Each distinct key is one record in a memory::Arena and never
-/// moves. Not thread-safe, and `hash` must be a pure function of the key bytes.
-/// The pool given at construction must stay open until the arena is destroyed.
+/// The distinct keys so far, each with an id from 0 on, over keys the caller
+/// hashes, with no per-key heap allocation. Each distinct key is one record in
+/// a memory::Arena and never moves. Not thread-safe, and `hash` must be a pure
+/// function of the key bytes. The pool given at construction must stay open
+/// until the arena is destroyed.
 class HashArena {
    public:
-    /// Below this many buckets the table doubles, as dstd::HashMap grows
-    /// it. From it on, it grows four times at a time.
-    static constexpr std::size_t GROWTH_FROM = std::size_t{1} << 18;
+    /// Below this many slots, half of them for keys, the table doubles. From it
+    /// on, it grows four times at a time.
+    static constexpr std::size_t GROWTH_FROM = std::size_t{1} << 19;
+    /// What insert() gives for a key it added, with the id size() - 1.
+    static constexpr std::int32_t NEW = -1;
+    /// What insert() gives when the memory is not available, or for a key
+    /// longer than MAX_KEY_SIZE. Nothing changed.
+    static constexpr std::int32_t REFUSED = -2;
+    /// The longest key that a record holds.
+    static constexpr std::size_t MAX_KEY_SIZE =
+        std::numeric_limits<std::uint32_t>::max();
 
     explicit HashArena(memory::Pool& pool)
-        : keys_(pool, "hash arena keys"), head_(Head::allocator_type(pool)) {}
+        : pool_(&pool), keys_(pool, "hash arena keys") {}
     HashArena() : HashArena(memory::detail::current_pool()) {}
 
-    /// True when `key` was not present (and is now); false on a duplicate.
-    bool insert(std::uint64_t hash, dstd::StringView key) {
-        const auto it = head_.find(hash);
-        const std::byte* next = nullptr;
-        if (it != head_.end()) {
-            next = it->second;
-            if (find_in_chain(next, key)) return false;
-        }
-        const auto len = static_cast<std::uint32_t>(key.size());
-        auto* record =
-            static_cast<std::byte*>(keys_.allocate(RECORD_HEADER + len, 1));
-        std::memcpy(record, &next, NEXT_BYTES);
-        std::memcpy(record + NEXT_BYTES, &len, sizeof(len));
-        if (len != 0) std::memcpy(record + RECORD_HEADER, key.data(), len);
-        if (it != head_.end()) {
-            it->second = record;
-            return true;
-        }
-        if (head_.bucket_count() >= GROWTH_FROM &&
-            head_.size() >= table_capacity(head_.bucket_count()))
-            head_.reserve(table_capacity(GROWTH * head_.bucket_count()));
-        head_.emplace(hash, record);
-        return true;
+    /// The id of `key`, or @ref NEW or @ref REFUSED.
+    [[nodiscard]] std::int32_t insert(std::uint64_t hash,
+                                      dstd::StringView key) {
+        const std::int32_t known = head_.find(key, hash);
+        return known >= 0 ? known : add(hash, key);
     }
 
+    /// The id of `key`, below 0 when it is not there.
+    std::int32_t find(std::uint64_t hash, dstd::StringView key) const {
+        return head_.find(key, hash);
+    }
     bool contains(std::uint64_t hash, dstd::StringView key) const {
-        const auto it = head_.find(hash);
-        return it != head_.end() && find_in_chain(it->second, key);
+        return find(hash, key) >= 0;
     }
 
-    std::size_t table_buckets() const noexcept { return head_.bucket_count(); }
+    /// Calls `f(key, id)` for each key, in no order. The bytes of a key stay
+    /// in place as long as the arena.
+    template <class F>
+    void for_each(F f) const {
+        head_.for_each(
+            [&](const Record& r, std::int32_t id) { f(r.key(), id); });
+    }
+
+    std::size_t size() const noexcept { return head_.size(); }
+    std::size_t table_buckets() const noexcept { return head_.slots(); }
 
     /// The bytes the arena holds from its pools.
     std::uint64_t bytes() const noexcept {
-        return keys_.chunk_bytes() +
-               head_.values().capacity() * sizeof(Head::value_type) +
-               head_.bucket_count() * sizeof(Head::bucket_type);
+        return keys_.chunk_bytes() + Head::bytes_of_slots(head_.slots());
     }
 
     /// At most what bytes() reads after `keys` more inserts of `key_bytes` in
@@ -74,28 +76,11 @@ class HashArena {
     /// container that would grow, so a caller can reserve first.
     std::uint64_t bytes_after(std::size_t keys, std::size_t key_bytes,
                               std::size_t max_size) const noexcept {
-        std::size_t buckets = std::max<std::size_t>(head_.bucket_count(), 4);
-        std::size_t cap = table_capacity(buckets);
         const std::size_t entries = head_.size() + keys;
-        // The values vector grows by itself. A small table doubles once the
-        // entry past its capacity is in. From GROWTH_FROM on, insert() reserves
-        // first.
-        std::size_t values = head_.values().capacity();
-        while (entries > cap) {
-            if (buckets < GROWTH_FROM) {
-                values = doubled(values, cap + 1);
-                buckets *= 2;
-            } else {
-                values = doubled(values, cap);
-                buckets *= GROWTH;
-                values = std::max(values, table_capacity(buckets));
-            }
-            cap = table_capacity(buckets);
-        }
-        values = doubled(values, entries);
+        std::size_t slots = head_.slots();
+        while (entries > Head::most_keys(slots)) slots = slots_after(slots);
         return records_after(keys, key_bytes, max_size) +
-               values * sizeof(Head::value_type) +
-               buckets * sizeof(Head::bucket_type);
+               Head::bytes_of_slots(slots);
     }
 
     /// bytes_after() with no key known to be shorter than all of them.
@@ -105,33 +90,57 @@ class HashArena {
     }
 
    private:
-    // A record is the newest-first chain pointer, the length and the key
-    // bytes, packed with no padding and read with memcpy. Most keys are a few
-    // bytes, so padding to the pointer would cost a third of the arena.
-    static constexpr std::size_t NEXT_BYTES = sizeof(const std::byte*);
-    static constexpr std::size_t RECORD_HEADER =
-        NEXT_BYTES + sizeof(std::uint32_t);
-    using Head = dstd::PoolHashMap<std::uint64_t, const std::byte*>;
-    // The table grows four times at a time, as Arrow's BinaryMemoTable and
-    // ClickHouse's HashTable do, so the tables a rehash frees add up to a third
-    // of the new one. Below GROWTH_FROM the reserve ahead costs more than that.
-    static constexpr std::size_t GROWTH = 4;
+    // A record is the length and the key bytes, packed with no padding, as most
+    // keys are a few bytes.
+    static constexpr std::size_t RECORD_HEADER = sizeof(std::uint32_t);
+    struct Record {
+        const char* at;
 
-    // The entries a table of `buckets` holds before it rehashes, as in
-    // dstd::HashMap.
-    std::size_t table_capacity(std::size_t buckets) const noexcept {
-        return static_cast<std::size_t>(static_cast<float>(buckets) *
-                                        head_.max_load_factor());
+        dstd::StringView key() const {
+            std::uint32_t len = 0;
+            std::memcpy(&len, at, sizeof(len));
+            return {at + RECORD_HEADER, len};
+        }
+        bool operator==(dstd::StringView other) const { return key() == other; }
+        bool operator==(const Record& other) const {
+            return key() == other.key();
+        }
+    };
+    using Head = KeyTable<Record>;
+    static_assert(Head::NEW == NEW);
+
+    // From GROWTH_FROM on the table grows four times at a time, as Arrow's
+    // BinaryMemoTable and ClickHouse's HashTable do, so the tables a growth
+    // frees add up to a third of the new one.
+    static constexpr std::size_t GROWTH = 4;
+    static std::size_t slots_after(std::size_t slots) noexcept {
+        return slots < GROWTH_FROM ? std::max(Head::MIN_SLOTS, 2 * slots)
+                                   : GROWTH * slots;
     }
 
-    // A vector grown one element at a time doubles its capacity, in libc++
-    // and libstdc++ alike.
-    static std::size_t doubled(std::size_t capacity,
-                               std::size_t need) noexcept {
-        if (need <= capacity) return capacity;
-        std::size_t c = capacity == 0 ? 1 : capacity;
-        while (c < need) c *= 2;
-        return c;
+    // insert() of a new key, apart from it so that a lookup is inlined.
+    DFTRACER_UTILS_NOINLINE std::int32_t add(std::uint64_t hash,
+                                             dstd::StringView key) {
+        if (key.size() > MAX_KEY_SIZE || !has_free_slot()) return REFUSED;
+        const auto len = static_cast<std::uint32_t>(key.size());
+        auto* record =
+            static_cast<char*>(keys_.try_allocate(RECORD_HEADER + len, 1));
+        if (record == nullptr) return REFUSED;
+        std::memcpy(record, &len, sizeof(len));
+        if (len != 0) std::memcpy(record + RECORD_HEADER, key.data(), len);
+        return head_.try_find_or_add(
+            Record{record}, static_cast<std::int32_t>(head_.size()), hash);
+    }
+
+    // Whether the table takes one more key, after a growth when it is full.
+    bool has_free_slot() {
+        if (head_.size() >=
+            static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
+            return false;
+        if (head_.size() < Head::most_keys(head_.slots())) return true;
+        const memory::detail::Scope scope(*pool_);
+        return head_.try_reserve(Head::most_keys(slots_after(head_.slots())))
+            .has_value();
     }
 
     // A chunk switch leaves less than one record unused, so a chunk holds at
@@ -164,22 +173,7 @@ class HashArena {
         return total;
     }
 
-    static bool find_in_chain(const std::byte* record,
-                              dstd::StringView key) noexcept {
-        const auto len = static_cast<std::uint32_t>(key.size());
-        while (record != nullptr) {
-            std::uint32_t have = 0;
-            std::memcpy(&have, record + NEXT_BYTES, sizeof(have));
-            if (have == len && (len == 0 || std::memcmp(record + RECORD_HEADER,
-                                                        key.data(), len) == 0))
-                return true;
-            const std::byte* next = nullptr;
-            std::memcpy(&next, record, NEXT_BYTES);
-            record = next;
-        }
-        return false;
-    }
-
+    memory::Pool* pool_;
     // Declared first, as the table points into it.
     memory::Arena keys_;
     Head head_;

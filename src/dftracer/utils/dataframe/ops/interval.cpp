@@ -49,22 +49,27 @@ static dstd::Result<DataFrame> interval_raw(
     const ColumnReader& los = rkeys.back();
     const ColumnReader his(right.columns[hi_at]);
 
-    dstd::Vector<std::int64_t> left_rows;
-    dstd::Vector<std::int64_t> right_rows;
+    RowVector left_rows;
+    RowVector right_rows;
+    TaskRefusals refused;
+    const auto add_pair = [&](std::int64_t left_row, std::int64_t right_row) {
+        if (refused.push(left_rows, left_row))
+            refused.push(right_rows, right_row);
+    };
     // A min-heap on hi holds the intervals that started at or before the
     // point; those that ended before it are dropped, so the rest contain it.
     const auto hi_greater = [&](std::int64_t x, std::int64_t y) {
         return his.compare(x, y) > 0;
     };
-    dstd::Vector<std::int64_t> active;
-    dstd::Vector<std::int64_t> ordered;
+    RowVector active;
+    RowVector ordered;
     ops::for_each_left_group(
         *plan, [&](std::int64_t li, std::int64_t lj, bool matched,
                    std::int64_t rstart, std::int64_t rloend) {
             active.clear();
             bool dirty = true;
             std::int64_t add = rstart;
-            for (std::int64_t a = li; a < lj; ++a) {
+            for (std::int64_t a = li; a < lj && !refused.is_set(); ++a) {
                 const std::int64_t lr = lorder[static_cast<std::size_t>(a)];
                 const bool has_point = matched && !points.is_missing(lr);
                 if (has_point) {
@@ -74,7 +79,7 @@ static dstd::Result<DataFrame> interval_raw(
                         const std::int64_t rr =
                             rorder[static_cast<std::size_t>(add)];
                         if (!his.is_missing(rr)) {
-                            active.push_back(rr);
+                            if (!refused.push(active, rr)) return;
                             std::push_heap(active.begin(), active.end(),
                                            hi_greater);
                             dirty = true;
@@ -82,21 +87,20 @@ static dstd::Result<DataFrame> interval_raw(
                         ++add;
                     }
                     while (!active.empty() &&
-                           his.compare(active.front(), points, lr) < 0) {
+                           his.compare(active[0], points, lr) < 0) {
                         std::pop_heap(active.begin(), active.end(), hi_greater);
-                        active.pop_back();
+                        active.resize(active.size() - 1);
                         dirty = true;
                     }
                 }
                 if (!has_point || active.empty()) {
-                    if (outer) {
-                        left_rows.push_back(lr);
-                        right_rows.push_back(-1);
-                    }
+                    if (outer) add_pair(lr, -1);
                     continue;
                 }
                 if (dirty) {
-                    ordered.assign(active.begin(), active.end());
+                    if (!refused.granted(ordered.try_resize(active.size())))
+                        return;
+                    std::copy(active.begin(), active.end(), ordered.begin());
                     std::sort(ordered.begin(), ordered.end(),
                               [&](std::int64_t x, std::int64_t y) {
                                   int c = los.compare(x, y);
@@ -107,12 +111,10 @@ static dstd::Result<DataFrame> interval_raw(
                               });
                     dirty = false;
                 }
-                for (const std::int64_t rr : ordered) {
-                    left_rows.push_back(lr);
-                    right_rows.push_back(rr);
-                }
+                for (const std::int64_t rr : ordered) add_pair(lr, rr);
             }
         });
+    DFTRACER_UTILS_TRY_VOID(named("interval", refused.result()));
     return ops::join_columns(left, right, skip, left_rows, right_rows,
                              "interval");
 }

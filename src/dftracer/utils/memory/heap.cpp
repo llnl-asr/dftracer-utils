@@ -20,6 +20,7 @@
 #include <limits>
 #include <new>
 #include <string_view>
+#include <utility>
 
 namespace dftracer::utils::memory::detail {
 
@@ -241,11 +242,30 @@ thread_local const CapSnapshot* t_snapshot = nullptr;
 // abort message and a typed refusal.
 thread_local Refused t_refused = Refused::No;
 thread_local std::size_t t_refused_cap = 0;
+thread_local bool t_is_ending = false;
+thread_local bool t_is_granted = false;
+// The innermost one of the thread.
+thread_local BlockAhead* t_ahead = nullptr;
 
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
 std::atomic<CapProbeHook> g_cap_probe{nullptr};
 std::atomic<bool> g_fail_map{false};
+std::atomic<RequestHook> g_request_probe{nullptr};
+std::atomic<EndingHook> g_ending_probe{nullptr};
 #endif
+
+// False when a test refuses the request.
+template <bool Fatal>
+bool is_admitted([[maybe_unused]] std::size_t bytes) noexcept {
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+    const RequestHook hook = g_request_probe.load(std::memory_order_acquire);
+    if (hook != nullptr && !hook(bytes, !Fatal) && !Fatal) {
+        note_refused(Refused::Map);
+        return false;
+    }
+#endif
+    return true;
+}
 
 // One compare-and-swap, so two threads never pass @p cap with the same bytes.
 // A release, as is each add to g_backed: who reads the bytes with acquire reads
@@ -430,6 +450,19 @@ void set_cap_probe(CapProbeHook hook) noexcept {
     g_cap_probe.store(hook, std::memory_order_release);
 }
 
+void set_request_probe(RequestHook hook) noexcept {
+    g_request_probe.store(hook, std::memory_order_release);
+}
+
+void set_ending_probe(EndingHook hook) noexcept {
+    g_ending_probe.store(hook, std::memory_order_release);
+}
+
+void note_ending() noexcept {
+    const EndingHook hook = g_ending_probe.load(std::memory_order_acquire);
+    if (hook != nullptr && !EndingScope::is_open()) hook();
+}
+
 void unresolve_hard_cap() noexcept {
     g_hard_cap_set.store(0, std::memory_order_release);
     g_hard_cap.store(CAP_UNRESOLVED, std::memory_order_relaxed);
@@ -487,25 +520,43 @@ AttribCache* try_attrib_local() noexcept {
     abort_with("dftracer-utils memory: unknown backend\n");
 }
 
-// The cap is the one the refused backing read, not a new read, and only when
-// the cap was the cause.
-void out_of_memory(std::size_t size) noexcept {
+namespace {
+
+// `what` goes right after "out of memory". The cap is the one the refused
+// backing read, not a new read, and only when the cap was the cause.
+[[noreturn]] void end_out_of_memory(std::string_view what) noexcept {
     char message[320];
+    const int what_size = static_cast<int>(what.size());
     const std::size_t cap = last_refused_cap();
     if (cap != 0) {
-        std::snprintf(message, sizeof(message),
-                      "dftracer-utils memory: out of memory allocating %zu "
-                      "bytes; the hard limit %s is %zu bytes, with %zu bytes "
-                      "backed\n",
-                      size, constants::HARD_LIMIT_ENV, cap,
-                      g_backed.load(std::memory_order_relaxed));
+        std::snprintf(
+            message, sizeof(message),
+            "dftracer-utils memory: out of memory%.*s; the hard limit "
+            "%s is %zu bytes, with %zu bytes backed\n",
+            what_size, what.data(), constants::HARD_LIMIT_ENV, cap,
+            g_backed.load(std::memory_order_relaxed));
     } else {
         std::snprintf(message, sizeof(message),
-                      "dftracer-utils memory: out of memory allocating %zu "
-                      "bytes\n",
-                      size);
+                      "dftracer-utils memory: out of memory%.*s\n", what_size,
+                      what.data());
     }
     abort_with(message);
+}
+
+}  // namespace
+
+void out_of_memory(std::size_t size) noexcept {
+    char what[64];
+    std::snprintf(what, sizeof(what), " allocating %zu bytes", size);
+    end_out_of_memory(what);
+}
+
+void out_of_memory(std::string_view why) noexcept {
+    char what[160];
+    const std::size_t size = std::min(why.size(), sizeof(what) - 3);
+    std::snprintf(what, sizeof(what), ": %.*s", static_cast<int>(size),
+                  why.data());
+    end_out_of_memory(what);
 }
 
 bool try_charge_mapped(std::size_t bytes) noexcept {
@@ -520,6 +571,9 @@ void size_overflow() noexcept {
 }
 
 void* allocate(std::size_t size, std::size_t align) {
+    if (size >= BlockAhead::LEAST)
+        if (void* const block = BlockAhead::take(size, align)) return block;
+    is_admitted<true>(size);
     switch (static_cast<Dispatch>(g_dispatch.load(std::memory_order_acquire))) {
         case Dispatch::PageHeap:
             return page_allocate(size, align);
@@ -536,6 +590,7 @@ namespace {
 template <bool Fatal>
 void* allocate_at_in(std::size_t size, std::size_t align, Pool& pool,
                      void* site) {
+    if (!is_admitted<Fatal>(size)) return nullptr;
     switch (static_cast<Dispatch>(g_dispatch.load(std::memory_order_acquire))) {
         case Dispatch::PageHeap:
             if constexpr (Fatal) {
@@ -570,8 +625,49 @@ void* allocate(std::size_t size, std::size_t align, Pool& pool) {
     return allocate_at(size, align, pool, __builtin_return_address(0));
 }
 
+EndingScope::EndingScope(bool is_ending) noexcept
+    : is_open_(t_is_ending), outer_(std::exchange(is_open_, is_ending)) {}
+
+EndingScope::~EndingScope() { is_open_ = outer_; }
+
+bool EndingScope::is_open() noexcept { return t_is_ending; }
+
+GrantedScope::GrantedScope(bool is_granted) noexcept
+    : outer_(std::exchange(t_is_granted, t_is_granted || is_granted)) {}
+
+GrantedScope::~GrantedScope() { t_is_granted = outer_; }
+
+bool GrantedScope::is_open() noexcept { return t_is_granted; }
+
+Limit block_limit(bool fallible) noexcept {
+    return limit_for(fallible && !t_is_granted);
+}
+
 void* try_allocate(std::size_t size, std::size_t align) noexcept {
+    if (t_is_ending) return allocate(size, align);
+    if (!is_admitted<false>(size)) return nullptr;
     return allocate_other<false>(size, align, __builtin_return_address(0));
+}
+
+BlockAhead::BlockAhead(std::size_t size, std::size_t align) noexcept
+    : size_(size),
+      align_(align),
+      block_(size == 0 ? nullptr : try_allocate(size, align)),
+      has_room_(size == 0 || block_ != nullptr),
+      outer_(std::exchange(t_ahead, this)) {
+    if (size < LEAST) deallocate(std::exchange(block_, nullptr), size);
+}
+
+BlockAhead::~BlockAhead() {
+    t_ahead = outer_;
+    deallocate(block_, size_);
+}
+
+void* BlockAhead::take(std::size_t size, std::size_t align) noexcept {
+    for (BlockAhead* a = t_ahead; a != nullptr; a = a->outer_)
+        if (a->block_ != nullptr && a->size_ == size && a->align_ == align)
+            return std::exchange(a->block_, nullptr);
+    return nullptr;
 }
 
 void* try_allocate_kept(std::size_t size, std::size_t align) noexcept {
@@ -581,12 +677,13 @@ void* try_allocate_kept(std::size_t size, std::size_t align) noexcept {
 
 void* try_allocate_at(std::size_t size, std::size_t align, Pool& pool,
                       void* site) noexcept {
+    if (t_is_ending) return allocate_at_in<true>(size, align, pool, site);
     return allocate_at_in<false>(size, align, pool, site);
 }
 
 void* try_allocate_at(std::size_t size, std::size_t align, Pool& pool,
                       void* site, Status& refusal) noexcept {
-    void* p = allocate_at_in<false>(size, align, pool, site);
+    void* p = try_allocate_at(size, align, pool, site);
     if (p == nullptr)
         refusal = last_refused() == Refused::Cap ? Status::OverCap
                                                  : Status::OverBudget;
@@ -639,24 +736,49 @@ void deallocate_retained(void* p, std::size_t size) noexcept {
     }
 }
 
-void* reallocate(void* p, std::size_t old_size, std::size_t new_size,
-                 std::size_t align) {
+namespace {
+
+template <bool Fatal>
+void* reallocate_in(void* p, std::size_t old_size, std::size_t new_size,
+                    std::size_t align, void* site) {
+    if (!is_admitted<Fatal>(new_size)) return nullptr;
     switch (dispatch()) {
         case Dispatch::PageHeap:
-            return page_reallocate(p, old_size, new_size, align);
+            if constexpr (Fatal)
+                return page_reallocate(p, old_size, new_size, align);
+            return page_try_reallocate(p, old_size, new_size, align);
         case Dispatch::System:
-            return system_reallocate(p, old_size, new_size, align);
+            if constexpr (Fatal)
+                return system_reallocate(p, old_size, new_size, align);
+            return system_try_reallocate(p, old_size, new_size, align);
         case Dispatch::DebugPageHeap:
         case Dispatch::DebugSystem: {
-            void* moved = debug_reallocate(p, old_size, new_size, align,
-                                           __builtin_return_address(0));
-            if (moved == nullptr) out_of_memory(new_size);
+            void* moved =
+                debug_reallocate(p, old_size, new_size, align, site, Fatal);
+            if constexpr (Fatal) {
+                if (moved == nullptr) out_of_memory(new_size);
+            }
             return moved;
         }
         case Dispatch::Unresolved:
             break;
     }
     abort_with("dftracer-utils memory: unknown backend\n");
+}
+
+}  // namespace
+
+void* reallocate(void* p, std::size_t old_size, std::size_t new_size,
+                 std::size_t align) {
+    return reallocate_in<true>(p, old_size, new_size, align,
+                               __builtin_return_address(0));
+}
+
+void* try_reallocate(void* p, std::size_t old_size, std::size_t new_size,
+                     std::size_t align) noexcept {
+    if (t_is_ending) return reallocate(p, old_size, new_size, align);
+    return reallocate_in<false>(p, old_size, new_size, align,
+                                __builtin_return_address(0));
 }
 
 void trim(Mode mode) noexcept {

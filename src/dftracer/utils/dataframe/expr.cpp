@@ -13,11 +13,15 @@
 #include <dftracer/utils/dataframe/internal/float_divmod.h>
 #include <dftracer/utils/dataframe/internal/numpy_types.h>
 #include <dftracer/utils/dataframe/internal/one_tick.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/scalar.h>  // scalar_as
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/internal/temporal_arith.h>
+#include <dftracer/utils/dataframe/internal/text_writer.h>
 #include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
 #include <dftracer/utils/dataframe/internal/wrapping.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
+#include <dftracer/utils/dataframe/kernels/rows.h>
 #include <dftracer/utils/dataframe/kernels/string_ops.h>  // str_pattern
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/udf_registry.h>
@@ -938,11 +942,10 @@ bool decode_translate_table(dftracer::utils::dstd::StringView text,
     }
     if (vpos != text2.size()) return false;
     const auto rows = static_cast<std::int64_t>(koff.size() - 1);
-    from = Series{dftu_series_new_string(DFTU_TYPE_STRING, koff.data(),
-                                         text.data(), rows, nullptr)};
-    to = Series{dftu_series_new_string(DFTU_TYPE_STRING, voff.data(),
-                                       vdata.data(), rows,
-                                       any_null ? valid.data() : nullptr)};
+    from = Series{entry(dftu_series_new_string, DFTU_TYPE_STRING, koff.data(),
+                        text.data(), rows, nullptr)};
+    to = Series{entry(dftu_series_new_string, DFTU_TYPE_STRING, voff.data(),
+                      vdata.data(), rows, any_null ? valid.data() : nullptr)};
     return from.handle() != nullptr && to.handle() != nullptr;
 }
 
@@ -2058,8 +2061,8 @@ class Compiler {
                 Series from, to;
                 const Series probe = Series::nulls(TypeId::String, 1);
                 if (!decode_translate_table(n->text, n->text2, from, to) ||
-                    !Series{dftu_series_str_translate(
-                                probe.handle(), from.handle(), to.handle())}
+                    !Series{entry(dftu_series_str_translate, probe.handle(),
+                                  from.handle(), to.handle())}
                          .handle())
                     return fail(
                         "expr: translate table is not one distinct codepoint "
@@ -2645,21 +2648,14 @@ class Compiler {
         memo_;
 };
 
-// dftu_series_slice returns null for List and Struct; take()'s gather_column
-// handles those instead.
-Series load_slice(const Series& in, std::int64_t offset, std::int64_t len) {
-    if (dftu_series* v = dftu_series_slice(in.handle(), offset, len)) {
-        Series s{v};
-        if (s.encoding() != Encoding::Chunked) return s;
-        // An invalid column is the kernel refusing its input, which
-        // require_evaluated reports.
-        dstd::Result<Series> joined = join_chunks(s);
-        return joined ? std::move(*joined) : Series{};
-    }
-    dstd::Vector<std::int64_t> idx(static_cast<std::size_t>(len));
-    for (std::int64_t i = 0; i < len; ++i)
-        idx[static_cast<std::size_t>(i)] = offset + i;
-    return in.take(idx);
+// A slice is invalid for List and Struct; a gather handles those instead.
+dstd::Result<Series> load_slice(const Series& in, std::int64_t offset,
+                                std::int64_t len) {
+    DFTRACER_UTILS_TRY(Series s, try_slice(*in.handle(), offset, len));
+    if (s.valid() && s.encoding() == Encoding::Chunked) return join_chunks(s);
+    if (s.valid()) return s;
+    DFTRACER_UTILS_TRY(const auto rows, run_of_rows(offset, len));
+    return try_take(*in.handle(), rows);
 }
 
 // The bytes of rows [b, b + len) of `c` alone: a slice shares its parent's
@@ -2803,8 +2799,11 @@ struct EvalError {
 
 template <class T>
 Series const_fixed(TypeId t, const dftu_scalar& s, std::int64_t len) {
-    dstd::Vector<T> v(static_cast<std::size_t>(len), scalar_as<T>(s));
-    return Series::flat(t, v.data(), len);
+    Series made{new_flat(t, len, buffer_bytes(t, len))};
+    if (made.handle())
+        std::fill_n(reinterpret_cast<T*>(writable(made.handle()->data)), len,
+                    scalar_as<T>(s));
+    return made;
 }
 
 // A column of `len` rows of type `t`, every row holding `s` (a select arm
@@ -2815,10 +2814,13 @@ Series const_column(TypeId t, const dftu_scalar& s, std::int64_t len,
                     EvalError& error) {
     switch (t) {
         case TypeId::Bool: {
-            const bool on = scalar_as<std::int64_t>(s) != 0;
-            dstd::Vector<std::uint8_t> bits(buffer_bytes(TypeId::Bool, len),
-                                            on ? 0xFF : 0x00);
-            return Series::flat(t, bits.data(), len);
+            const int bits = scalar_as<std::int64_t>(s) != 0 ? 0xFF : 0x00;
+            Series made{new_flat(t, len, buffer_bytes(t, len))};
+            if (made.handle()) {
+                BufferView& data = made.handle()->data;
+                std::memset(writable(data), bits, data.size());
+            }
+            return made;
         }
         case TypeId::Int8:
             return const_fixed<std::int8_t>(t, s, len);
@@ -2841,13 +2843,19 @@ Series const_column(TypeId t, const dftu_scalar& s, std::int64_t len,
         case TypeId::Float64:
             return const_fixed<double>(t, s, len);
         case TypeId::String: {
-            const dftracer::utils::dstd::StringView v(
-                s.value.s ? s.value.s : "", s.len);
-            const dstd::Vector<dftracer::utils::dstd::StringView> rows(
-                static_cast<std::size_t>(len), v);
-            return Series::strings(
-                dftracer::utils::dstd::Span<
-                    const dftracer::utils::dstd::StringView>(rows));
+            const dstd::StringView v(s.value.s ? s.value.s : "", s.len);
+            const auto rows = static_cast<std::size_t>(len);
+            auto text = TextWriter::try_make(
+                t, rows, dstd::bits::mul_sat(rows, v.size()));
+            if (!text) {
+                keep_refusal(text.error());
+                return Series{};
+            }
+            for (std::size_t i = 0; i < rows; ++i) {
+                text->append(v);
+                text->end_row();
+            }
+            return std::move(*text).finish();
         }
         case TypeId::Unknown:
         case TypeId::Float16:
@@ -2881,7 +2889,7 @@ Series const_column(TypeId t, const dftu_scalar& s, std::int64_t len,
 
 Series flat_view(const Series& s) {
     if (!s.valid() || s.encoding() == Encoding::Flat) return s.share();
-    return s.materialize();
+    return or_empty(try_materialize(*s.handle()));
 }
 
 // Forced inline, with TextCol::at: the per-row loops of the kernels below call
@@ -2926,96 +2934,33 @@ struct TextCol {
     }
 };
 
-dstd::Vector<std::uint8_t> bitmap(std::int64_t n) {
-    return dstd::Vector<std::uint8_t>(static_cast<std::size_t>((n + 7) / 8), 0);
-}
-
-void set_bit(dstd::Vector<std::uint8_t>& bits, std::int64_t i) {
-    bits[static_cast<std::size_t>(i >> 3)] |=
-        static_cast<std::uint8_t>(1u << (i & 7));
-}
-
 // Fixed-width output cells; a row never set is null.
 template <class T>
 class Cells {
    public:
     explicit Cells(std::int64_t n)
-        : vals_(static_cast<std::size_t>(n)), valid_(bitmap(n)) {}
+        : cells_(or_empty(MarkedColumn<T>::try_make(n, T{}))) {}
+    // Whether there was memory for the rows; no cell can be set without.
+    bool is_made() { return cells_.bits() != nullptr; }
     void set(std::int64_t i, T v) {
-        vals_[static_cast<std::size_t>(i)] = v;
-        set_bit(valid_, i);
-        ++set_;
+        cells_[i] = v;
+        cells_.mark(i);
     }
-    void set(std::int64_t i, dftracer::utils::dstd::Optional<T> v) {
+    void set(std::int64_t i, dstd::Optional<T> v) {
         if (v) set(i, *v);
     }
-    Series finish(TypeId t) {
-        const auto n = static_cast<std::int64_t>(vals_.size());
-        const std::uint8_t* validity = set_ == n ? nullptr : valid_.data();
-        const T* data = vals_.data();
-        return Series::from_borrowed(t, data, n, std::move(vals_), validity);
-    }
+    Series finish(TypeId t) { return std::move(cells_).finish(t); }
 
    private:
-    dstd::Vector<T> vals_;
-    dstd::Vector<std::uint8_t> valid_;
-    std::int64_t set_ = 0;
+    MarkedColumn<T> cells_;
 };
 
-class BoolCells {
-   public:
-    explicit BoolCells(std::int64_t n)
-        : n_(n), bits_(bitmap(n)), valid_(bitmap(n)) {}
-    void set(std::int64_t i, bool v) {
-        if (v) set_bit(bits_, i);
-        set_bit(valid_, i);
-        ++set_;
-    }
-    Series finish() {
-        return Series::flat(TypeId::Bool, bits_.data(), n_,
-                            set_ == n_ ? nullptr : valid_.data());
-    }
-
-   private:
-    std::int64_t n_;
-    dstd::Vector<std::uint8_t> bits_;
-    dstd::Vector<std::uint8_t> valid_;
-    std::int64_t set_ = 0;
-};
-
-// String output rows, appended in row order.
-class TextCells {
-   public:
-    explicit TextCells(std::int64_t n) : n_(n), valid_(bitmap(n)) {
-        off_.reserve(static_cast<std::size_t>(n) + 1);
-        off_.push_back(0);
-    }
-    dftracer::utils::dstd::String& buf() { return data_; }
-    void end_row(bool valid) {
-        if (valid) {
-            set_bit(valid_, static_cast<std::int64_t>(off_.size()) - 1);
-            ++set_;
-        }
-        Series::check_string_bytes(data_.size());
-        off_.push_back(static_cast<std::int32_t>(data_.size()));
-    }
-    void add(dftracer::utils::dstd::StringView s) {
-        data_.append(s);
-        end_row(true);
-    }
-    Series finish() {
-        return Series{
-            dftu_series_new_string(DFTU_TYPE_STRING, off_.data(), data_.data(),
-                                   n_, set_ == n_ ? nullptr : valid_.data())};
-    }
-
-   private:
-    std::int64_t n_;
-    dstd::Vector<std::int32_t> off_;
-    dftracer::utils::dstd::String data_;
-    dstd::Vector<std::uint8_t> valid_;
-    std::int64_t set_ = 0;
-};
+// String output rows, added in row order. One that has no memory takes none,
+// and its column is invalid.
+GrowingText text_cells(std::int64_t n) {
+    const auto rows = static_cast<std::size_t>(n);
+    return GrowingText(rows, rows * sizeof(std::int64_t));
+}
 
 // Calls fn with a value of the C++ type behind Int64, Uint64 or Float64.
 template <class Fn>
@@ -3026,6 +2971,13 @@ void with_num(TypeId t, Fn&& fn) {
         fn(std::uint64_t{});
     else
         fn(double{});
+}
+
+// Calls fn(x, values) with the typed value array of a numeric column and a
+// value of its C++ type.
+template <class Fn>
+void with_num_col(const dftu_series* v, Fn&& fn) {
+    with_num(v->type, [&](auto x) { fn(x, values_of<decltype(x)>(v)); });
 }
 
 // Calls fn(pa, pb) with the typed value arrays of two numeric columns.
@@ -3281,6 +3233,7 @@ Series arith_kernel(const Series& sa, const Series& sb, std::int32_t code) {
                 if constexpr (!IS_DOUBLE<B>) {
                     if (t == TypeId::Int64) {
                         Cells<std::int64_t> c(n);
+                        if (!c.is_made()) return;
                         for (std::int64_t i = 0; i < n; ++i)
                             if (valid_at(a, i) && valid_at(b, i))
                                 c.set(i, int_arith(op, int_of(pa[i]),
@@ -3291,6 +3244,7 @@ Series arith_kernel(const Series& sa, const Series& sb, std::int32_t code) {
                 }
             }
             Cells<double> c(n);
+            if (!c.is_made()) return;
             for (std::int64_t i = 0; i < n; ++i)
                 if (valid_at(a, i) && valid_at(b, i))
                     c.set(i, dbl_arith(op, static_cast<double>(pa[i]),
@@ -3307,16 +3261,17 @@ Series neg_kernel(const Series& sa) {
     if (!a) return {};
     const std::int64_t n = a->length;
     Series out;
-    with_num(a->type, [&](auto xa) {
+    with_num_col(a, [&](auto xa, const auto* pa) {
         using A = decltype(xa);
-        const A* pa = values_of<A>(a);
         if constexpr (IS_DOUBLE<A>) {
             Cells<double> c(n);
+            if (!c.is_made()) return;
             for (std::int64_t i = 0; i < n; ++i)
                 if (valid_at(a, i)) c.set(i, of_double(-pa[i]));
             out = c.finish(TypeId::Float64);
         } else {
             Cells<std::int64_t> c(n);
+            if (!c.is_made()) return;
             for (std::int64_t i = 0; i < n; ++i) {
                 if (!valid_at(a, i)) continue;
                 const Int x = int_of(pa[i]);
@@ -3375,15 +3330,16 @@ Series cmp_expr_kernel(const Series& sa, const Series& sb, std::int32_t code,
     const dftu_series* b = fb.handle();
     if (!same_rows(a, b)) return {};
     if (same_kind_of_time(a->type, b->type)) {
-        Series out{dftu_series_compare_series(a, b, code)};
-        if (!out.valid())
+        auto out = try_entry(dftu_series_compare_series, a, b, code);
+        if (out && !out->valid())
             error.set(dstd::fmt<"expr: a {} or {} value does not fit 64 bits "
                                 "in the finer unit of the two">(
                 type_name(a->type), type_name(b->type)));
-        return out;
+        return or_empty(std::move(out));
     }
     const auto op = static_cast<CmpOp>(code);
-    BoolCells c(a->length);
+    MarkedBits c = or_empty(MarkedBits::try_make(a->length));
+    if (!c.is_made()) return {};
     if (!order_rows(
             a, b, [&](std::int64_t i, dftracer::utils::dstd::Optional<int> o) {
                 // A NaN has no order: only `!=` is true, as IEEE.
@@ -3402,18 +3358,21 @@ Series extreme_kernel(const Series& sa, const Series& sb, bool least,
     const dftu_series* b = fb.handle();
     if (!same_rows(a, b)) return {};
     if (same_kind_of_time(a->type, b->type)) {
-        const Series take_b{dftu_series_compare_series(
-            b, a, least ? DFTU_CMP_LT : DFTU_CMP_GT)};
-        Series out{dftu_series_where(take_b.handle(), b, a)};
-        if (out.valid()) and_validity(a, b, out.handle());
+        const Series take_b{entry(dftu_series_compare_series, b, a,
+                                  least ? DFTU_CMP_LT : DFTU_CMP_GT)};
+        if (!take_b.valid()) return {};
+        Series out{entry(dftu_series_where, take_b.handle(), b, a)};
+        if (out.valid() && !and_validity(a, b, out.handle())) return {};
         return out;
     }
     const std::int64_t n = a->length;
     const int want = least ? -1 : 1;
     // Row i takes b only when b is strictly beyond a, as duql keeps the
     // first of equal operands.
-    dstd::Vector<char> take_b(static_cast<std::size_t>(n), 0);
-    dstd::Vector<char> known(static_cast<std::size_t>(n), 0);
+    const auto rows = static_cast<std::size_t>(n);
+    auto take_b = or_empty(Scratch<char>::try_make(rows, 0));
+    auto known = or_empty(Scratch<char>::try_make(rows, 0));
+    if (!take_b.data() || !known.data()) return {};
     if (!order_rows(
             b, a, [&](std::int64_t i, dftracer::utils::dstd::Optional<int> o) {
                 if (!o) return;
@@ -3438,6 +3397,7 @@ Series extreme_kernel(const Series& sa, const Series& sb, bool least,
                     const A* pa = values_of<A>(a);
                     const B* pb = values_of<B>(b);
                     Cells<R> c(n);
+                    if (!c.is_made()) return;
                     for (std::int64_t i = 0; i < n; ++i)
                         if (have(i))
                             c.set(i, pick(i) ? num_as<R>(pb[i])
@@ -3449,20 +3409,21 @@ Series extreme_kernel(const Series& sa, const Series& sb, bool least,
         return out;
     }
     if (a->type == TypeId::Bool) {
-        BoolCells c(n);
+        MarkedBits c = or_empty(MarkedBits::try_make(n));
+        if (!c.is_made()) return {};
         for (std::int64_t i = 0; i < n; ++i)
             if (have(i)) c.set(i, pick(i) ? bit_at(b, i) : bit_at(a, i));
         return c.finish();
     }
     const TextCol ta(a), tb(b);
-    TextCells c(n);
+    GrowingText c = text_cells(n);
     for (std::int64_t i = 0; i < n; ++i) {
         if (have(i))
             c.add(pick(i) ? tb.at(i) : ta.at(i));
         else
-            c.end_row(false);
+            c.add_null();
     }
-    return c.finish();
+    return std::move(c).finish();
 }
 
 Series to_i64_kernel(const Series& sa) {
@@ -3471,6 +3432,7 @@ Series to_i64_kernel(const Series& sa) {
     if (!a || a->type != TypeId::Uint64) return {};
     const auto* p = values_of<std::uint64_t>(a);
     Cells<std::int64_t> c(a->length);
+    if (!c.is_made()) return {};
     for (std::int64_t i = 0; i < a->length; ++i)
         if (valid_at(a, i)) c.set(i, i64_of(Int{false, p[i]}));
     return c.finish(TypeId::Int64);
@@ -3487,19 +3449,19 @@ Series round_kernel(const Series& sa, std::int64_t digits) {
     const bool in_range = digits >= -308 && digits <= 308;
     const double scale = std::pow(10.0, static_cast<double>(digits));
     Series out;
-    with_num(a->type, [&](auto xa) {
-        using A = decltype(xa);
-        const A* pa = values_of<A>(a);
+    with_num_col(a, [&](auto, const auto* pa) {
         auto rounded = [&](std::int64_t i) {
             return duql::round_scaled(static_cast<double>(pa[i]), scale);
         };
         if (integer) {
             Cells<std::int64_t> c(n);
+            if (!c.is_made()) return;
             for (std::int64_t i = 0; i < n; ++i)
                 if (in_range && valid_at(a, i)) c.set(i, trunc_i64(rounded(i)));
             out = c.finish(TypeId::Int64);
         } else {
             Cells<double> c(n);
+            if (!c.is_made()) return;
             for (std::int64_t i = 0; i < n; ++i)
                 if (in_range && valid_at(a, i)) c.set(i, of_double(rounded(i)));
             out = c.finish(TypeId::Float64);
@@ -3513,9 +3475,8 @@ Series log_kernel(const Series& sa) {
     const dftu_series* a = fa.handle();
     if (!a) return {};
     Cells<double> c(a->length);
-    with_num(a->type, [&](auto xa) {
-        using A = decltype(xa);
-        const A* pa = values_of<A>(a);
+    if (!c.is_made()) return {};
+    with_num_col(a, [&](auto, const auto* pa) {
         for (std::int64_t i = 0; i < a->length; ++i) {
             const auto d = static_cast<double>(pa[i]);
             if (valid_at(a, i) && d > 0) c.set(i, std::log(d));
@@ -3531,6 +3492,7 @@ Series pow_kernel(const Series& sa, const Series& sb) {
     const dftu_series* b = fb.handle();
     if (!same_rows(a, b)) return {};
     Cells<double> c(a->length);
+    if (!c.is_made()) return {};
     with_num_cols(a, b, [&](const auto* pa, const auto* pb) {
         for (std::int64_t i = 0; i < a->length; ++i)
             if (valid_at(a, i) && valid_at(b, i))
@@ -3557,10 +3519,10 @@ std::size_t utf8_offset(dftracer::utils::dstd::StringView s, std::uint64_t n) {
 
 Series substr_kernel(const Series& sa, std::int64_t start, std::int64_t len) {
     return with_text_col(sa, [&](const dftu_series* a, const TextCol& ta) {
-        TextCells c(a->length);
+        GrowingText c = text_cells(a->length);
         for (std::int64_t i = 0; i < a->length; ++i) {
             if (start < 0 || !valid_at(a, i)) {
-                c.end_row(false);
+                c.add_null();
                 continue;
             }
             const dftracer::utils::dstd::StringView s = ta.at(i);
@@ -3571,7 +3533,7 @@ Series substr_kernel(const Series& sa, std::int64_t start, std::int64_t len) {
                                 0, utf8_offset(
                                        rest, static_cast<std::uint64_t>(len))));
         }
-        return c.finish();
+        return std::move(c).finish();
     });
 }
 
@@ -3597,9 +3559,9 @@ Series date_part_kernel(const Series& sa, std::int32_t part,
     const dftu_series* a = fa.handle();
     if (!a) return {};
     Cells<std::int64_t> c(a->length);
-    with_num(a->type, [&](auto xa) {
+    if (!c.is_made()) return {};
+    with_num_col(a, [&](auto xa, const auto* pa) {
         using A = decltype(xa);
-        const A* pa = values_of<A>(a);
         const auto p = static_cast<common::DatePart>(part);
         for (std::int64_t i = 0; i < a->length; ++i) {
             if (!valid_at(a, i)) continue;
@@ -3617,35 +3579,36 @@ Series format_time_kernel(const Series& sa,
     const Series fa = flat_view(sa);
     const dftu_series* a = fa.handle();
     if (!a) return {};
-    TextCells c(a->length);
-    with_num(a->type, [&](auto xa) {
+    GrowingText c = text_cells(a->length);
+    with_num_col(a, [&](auto xa, const auto* pa) {
         using A = decltype(xa);
-        const A* pa = values_of<A>(a);
         for (std::int64_t i = 0; i < a->length; ++i) {
             const auto t = valid_at(a, i) ? time_units<A>(pa[i])
                                           : dftracer::utils::dstd::nullopt;
-            if (t)
-                common::format_time(c.buf(),
-                                    common::civil_time(*t, ns_per_unit), fmt);
-            c.end_row(t.has_value());
+            if (!t) {
+                c.add_null();
+                continue;
+            }
+            common::format_time(c, common::civil_time(*t, ns_per_unit), fmt);
+            c.end_row();
         }
     });
-    return c.finish();
+    return std::move(c).finish();
 }
 
 Series extract_kernel(const Series& sa, const duql::CompiledPattern& p,
                       std::size_t group) {
     return with_text_col(sa, [&](const dftu_series* a, const TextCol& ta) {
-        TextCells c(a->length);
+        GrowingText c = text_cells(a->length);
         for (std::int64_t i = 0; i < a->length; ++i) {
             dftracer::utils::dstd::StringView m;
             if (valid_at(a, i) &&
                 duql::extract(p, ta.at(i), group, m) == duql::MatchResult::Yes)
                 c.add(m);
             else
-                c.end_row(false);
+                c.add_null();
         }
-        return c.finish();
+        return std::move(c).finish();
     });
 }
 
@@ -3677,7 +3640,8 @@ Series str_pred_col_kernel(const Series& sa, const Series& sb,
     const TextCol tb(b);
     if (!ta.ok() || !tb.ok()) return {};
     const auto op = static_cast<StrPredOp>(code);
-    BoolCells c(a->length);
+    MarkedBits c = or_empty(MarkedBits::try_make(a->length));
+    if (!c.is_made()) return {};
     for (std::int64_t i = 0; i < a->length; ++i) {
         if (!valid_at(a, i) || !valid_at(b, i)) continue;
         const dftracer::utils::dstd::StringView s = ta.at(i);
@@ -3707,30 +3671,28 @@ Series str_replace_col_kernel(const Series& sa, const Series& sb,
     const TextCol tb(b);
     const TextCol td(d);
     if (!ta.ok() || !tb.ok() || !td.ok()) return {};
-    TextCells c(a->length);
+    GrowingText c = text_cells(a->length);
     for (std::int64_t i = 0; i < a->length; ++i) {
         if (!valid_at(a, i) || !valid_at(b, i) || !valid_at(d, i)) {
-            c.end_row(false);
+            c.add_null();
             continue;
         }
         const dftracer::utils::dstd::StringView s = ta.at(i);
         const dftracer::utils::dstd::StringView from = tb.at(i);
         const dftracer::utils::dstd::StringView to = td.at(i);
-        dftracer::utils::dstd::String& out = c.buf();
         std::size_t pos = 0;
         if (!from.empty()) {
             for (std::size_t hit = s.find(from);
                  hit != dftracer::utils::dstd::StringView::npos;
                  hit = s.find(from, pos)) {
-                out.append(s.substr(pos, hit - pos));
-                out.append(to);
+                c.append(s.substr(pos, hit - pos));
+                c.append(to);
                 pos = hit + from.size();
             }
         }
-        out.append(s.substr(pos));
-        c.end_row(true);
+        c.add(s.substr(pos));
     }
-    return c.finish();
+    return std::move(c).finish();
 }
 
 Series substr_col_kernel(const Series& sa, const Series& sb, const Series* sc) {
@@ -3745,12 +3707,12 @@ Series substr_col_kernel(const Series& sa, const Series& sb, const Series* sc) {
     if (!ta.ok()) return {};
     const IntCol starts(b);
     const IntCol lens(sc ? d : b);
-    TextCells c(a->length);
+    GrowingText c = text_cells(a->length);
     for (std::int64_t i = 0; i < a->length; ++i) {
         const auto start =
             valid_at(a, i) ? starts.at(i) : dftracer::utils::dstd::nullopt;
         if (!start || start->neg) {
-            c.end_row(false);
+            c.add_null();
             continue;
         }
         const dftracer::utils::dstd::StringView s = ta.at(i);
@@ -3762,11 +3724,11 @@ Series substr_col_kernel(const Series& sa, const Series& sb, const Series* sc) {
         }
         const auto len = lens.at(i);
         if (!len || len->neg)
-            c.end_row(false);
+            c.add_null();
         else
             c.add(rest.substr(0, utf8_offset(rest, len->mag)));
     }
-    return c.finish();
+    return std::move(c).finish();
 }
 
 Series round_col_kernel(const Series& sa, const Series& sb) {
@@ -3784,11 +3746,11 @@ Series round_col_kernel(const Series& sa, const Series& sb) {
         return duql::round_scaled(x, scale);
     };
     Series out;
-    with_num(a->type, [&](auto xa) {
+    with_num_col(a, [&](auto xa, const auto* pa) {
         using A = decltype(xa);
-        const A* pa = values_of<A>(a);
         if constexpr (IS_DOUBLE<A>) {
             Cells<double> c(n);
+            if (!c.is_made()) return;
             for (std::int64_t i = 0; i < n; ++i) {
                 const auto d = valid_at(a, i) ? digits.at(i)
                                               : dftracer::utils::dstd::nullopt;
@@ -3797,6 +3759,7 @@ Series round_col_kernel(const Series& sa, const Series& sb) {
             out = c.finish(TypeId::Float64);
         } else if constexpr (std::is_same_v<A, std::uint64_t>) {
             Cells<std::uint64_t> c(n);
+            if (!c.is_made()) return;
             for (std::int64_t i = 0; i < n; ++i) {
                 const auto d = valid_at(a, i) ? digits.at(i)
                                               : dftracer::utils::dstd::nullopt;
@@ -3812,6 +3775,7 @@ Series round_col_kernel(const Series& sa, const Series& sb) {
             out = c.finish(TypeId::Uint64);
         } else {
             Cells<std::int64_t> c(n);
+            if (!c.is_made()) return;
             for (std::int64_t i = 0; i < n; ++i) {
                 const auto d = valid_at(a, i) ? digits.at(i)
                                               : dftracer::utils::dstd::nullopt;
@@ -3839,7 +3803,7 @@ Series extract_col_kernel(const Series& sa, const Series& sb,
     if (!ta.ok()) return {};
     const IntCol groups(b);
     const std::uint64_t max_group = duql::capture_count(p);
-    TextCells c(a->length);
+    GrowingText c = text_cells(a->length);
     for (std::int64_t i = 0; i < a->length; ++i) {
         const auto g =
             valid_at(a, i) ? groups.at(i) : dftracer::utils::dstd::nullopt;
@@ -3849,24 +3813,22 @@ Series extract_col_kernel(const Series& sa, const Series& sb,
                 duql::MatchResult::Yes)
             c.add(m);
         else
-            c.end_row(false);
+            c.add_null();
     }
-    return c.finish();
+    return std::move(c).finish();
 }
 
 template <class T>
-void append_number(dftracer::utils::dstd::String& out, T v) {
+void add_number(GrowingText& out, T v) {
+    char buf[32];
+    const char* end = buf;
     if constexpr (std::is_floating_point_v<T>) {
-        char buf[32];
-        if (char* end = dftracer::utils::dstd::to_chars_double(
-                buf, buf + sizeof(buf), v))
-            out.append(buf, end);
+        if (const char* at = dstd::to_chars_double(buf, buf + sizeof(buf), v))
+            end = at;
     } else {
-        char buf[24];
-        const auto res =
-            dftracer::utils::dstd::to_chars(buf, buf + sizeof(buf), v);
-        out.append(buf, res.ptr);
+        end = dstd::to_chars(buf, buf + sizeof(buf), v).ptr;
     }
+    out.add({buf, static_cast<std::size_t>(end - buf)});
 }
 
 template <class V>
@@ -3898,6 +3860,7 @@ template <class R>
 Series to_number_kernel(const dftu_series* a, TypeId t) {
     const std::int64_t n = a->length;
     Cells<R> c(n);
+    if (!c.is_made()) return {};
     auto convert = [](auto v) -> dftracer::utils::dstd::Optional<R> {
         if constexpr (IS_DOUBLE<R>) {
             return of_double(static_cast<double>(v));
@@ -3922,9 +3885,7 @@ Series to_number_kernel(const dftu_series* a, TypeId t) {
             }
         }
     } else {
-        with_num(a->type, [&](auto xa) {
-            using A = decltype(xa);
-            const A* pa = values_of<A>(a);
+        with_num_col(a, [&](auto, const auto* pa) {
             for (std::int64_t i = 0; i < n; ++i)
                 if (valid_at(a, i)) c.set(i, convert(pa[i]));
         });
@@ -3937,12 +3898,12 @@ Series to_number_kernel(const dftu_series* a, TypeId t) {
 // null, string leaves them null.
 Series to_text_kernel(const dftu_series* a, bool json) {
     const std::int64_t n = a->length;
-    TextCells c(n);
+    GrowingText c = text_cells(n);
     auto missing = [&]() {
         if (json)
             c.add("null");
         else
-            c.end_row(false);
+            c.add_null();
     };
     if (a->type == TypeId::Bool) {
         for (std::int64_t i = 0; i < n; ++i) {
@@ -3960,38 +3921,39 @@ Series to_text_kernel(const dftu_series* a, bool json) {
             for (std::int64_t i = 0; i < n; ++i)
                 size += valid_at(a, i) ? json::escaped_json_size(ta.at(i)) + 2
                                        : dstd::StringView("null").size();
-            Series::check_string_bytes(size);
-            c.buf().reserve(size);
+            c = GrowingText(static_cast<std::size_t>(n), size);
         }
         for (std::int64_t i = 0; i < n; ++i) {
             if (!valid_at(a, i)) {
                 missing();
             } else if (json) {
-                c.buf() += '"';
-                json::append_json_escaped(c.buf(), ta.at(i));
-                c.buf() += '"';
-                c.end_row(true);
+                const dstd::StringView s = ta.at(i);
+                const std::size_t size = json::escaped_json_size(s);
+                auto* const at = reinterpret_cast<char*>(c.extend(size + 2));
+                if (!at) return Series{};
+                *at = '"';
+                json::escape_json_to(at + 1, s);
+                at[size + 1] = '"';
+                c.end_row();
             } else {
                 c.add(ta.at(i));
             }
         }
     } else {
-        with_num(a->type, [&](auto xa) {
+        with_num_col(a, [&](auto xa, const auto* pa) {
             using A = decltype(xa);
-            const A* pa = values_of<A>(a);
             for (std::int64_t i = 0; i < n; ++i) {
                 bool nan = false;
                 if constexpr (IS_DOUBLE<A>) nan = std::isnan(pa[i]);
                 if (!valid_at(a, i) || nan) {
                     missing();
                 } else {
-                    append_number(c.buf(), pa[i]);
-                    c.end_row(true);
+                    add_number(c, pa[i]);
                 }
             }
         });
     }
-    return c.finish();
+    return std::move(c).finish();
 }
 
 Series convert_kernel(const Series& sa, std::int32_t code) {
@@ -4022,20 +3984,22 @@ struct ListParts {
 dftracer::utils::dstd::Optional<ListParts> list_parts(const Series& s) {
     ListParts p;
     p.list = flat_view(s);
+    if (!p.list.valid()) return dftracer::utils::dstd::nullopt;
     if (p.list.type() == TypeId::LargeList)
-        p.list = Series{narrow_large_list(p.list.handle())};
+        p.list = Series{entry(narrow_large_list, p.list.handle())};
     const dftu_series* h = p.list.handle();
     if (!h || h->type != TypeId::List || !h->offsets.block() || !h->child())
         return dftracer::utils::dstd::nullopt;
     p.off = reinterpret_cast<const std::int32_t*>(h->offsets.data());
     Series child = flat_view(Series{dftu_series_share(h->child().get())});
+    if (!child.valid()) return dftracer::utils::dstd::nullopt;
     const TypeId t = child.type();
     if (is_num_type(t) && t != TypeId::Int64 && t != TypeId::Uint64 &&
         t != TypeId::Float64)
-        child = Series{dftu_series_cast(
-            child.handle(),
-            static_cast<dftu_dtype>(is_int_type(t) ? TypeId::Int64
-                                                   : TypeId::Float64))};
+        child = Series{
+            entry(dftu_series_cast, child.handle(),
+                  static_cast<dftu_dtype>(is_int_type(t) ? TypeId::Int64
+                                                         : TypeId::Float64))};
     if (!child.valid()) return dftracer::utils::dstd::nullopt;
     p.elems = std::move(child);
     return p;
@@ -4052,16 +4016,17 @@ Series list_sum_kernel(const Series& s) {
     const std::int64_t n = h->length;
     if (!is_num_col(e)) {
         Cells<std::int64_t> c(n);
+        if (!c.is_made()) return {};
         for (std::int64_t i = 0; i < n; ++i)
             if (valid_at(h, i) && off[i] == off[i + 1]) c.set(i, 0);
         return c.finish(TypeId::Int64);
     }
     Series out;
-    with_num(e->type, [&](auto xe) {
+    with_num_col(e, [&](auto xe, const auto* pe) {
         using E = decltype(xe);
-        const E* pe = values_of<E>(e);
         if constexpr (IS_DOUBLE<E>) {
             Cells<double> c(n);
+            if (!c.is_made()) return;
             for (std::int64_t i = 0; i < n; ++i) {
                 if (!valid_at(h, i)) continue;
                 double total = 0;
@@ -4075,6 +4040,7 @@ Series list_sum_kernel(const Series& s) {
             out = c.finish(TypeId::Float64);
         } else {
             Cells<std::int64_t> c(n);
+            if (!c.is_made()) return;
             for (std::int64_t i = 0; i < n; ++i) {
                 if (!valid_at(h, i)) continue;
                 dftracer::utils::dstd::Optional<Int> total = Int{};
@@ -4102,7 +4068,8 @@ Series list_contains_kernel(const Series& s, const dftu_scalar& v) {
     const dftu_series* e = parts->elems.handle();
     const std::int32_t* off = parts->off;
     const std::int64_t n = h->length;
-    BoolCells c(n);
+    MarkedBits c = or_empty(MarkedBits::try_make(n));
+    if (!c.is_made()) return {};
     auto each_row = [&](auto&& equal) {
         for (std::int64_t i = 0; i < n; ++i) {
             if (!valid_at(h, i)) continue;
@@ -4150,7 +4117,8 @@ Series list_contains_col_kernel(const Series& s, const Series& sv) {
     const dftu_series* v = fv.handle();
     if (!same_rows(h, v)) return {};
     const std::int32_t* off = parts->off;
-    BoolCells c(h->length);
+    MarkedBits c = or_empty(MarkedBits::try_make(h->length));
+    if (!c.is_made()) return {};
     const auto each_row = [&](auto&& is_equal) {
         for (std::int64_t i = 0; i < h->length; ++i) {
             if (!valid_at(h, i) || !valid_at(v, i)) continue;
@@ -4201,8 +4169,8 @@ Series str_fn_eval(const SlotOp& op, const Series& a, const Series* b,
     const char* t = op.text.data();
     const auto tn = static_cast<std::int32_t>(op.text.size());
     const auto pad = [&](std::int32_t side) {
-        return Series{tn == 0 ? dftu_series_str_pad(h, i0, side, " ", 1)
-                              : dftu_series_str_pad(h, i0, side, t, tn)};
+        return Series{tn == 0 ? entry(dftu_series_str_pad, h, i0, side, " ", 1)
+                              : entry(dftu_series_str_pad, h, i0, side, t, tn)};
     };
     const auto fn = static_cast<StrFn>(op.param);
     switch (fn) {
@@ -4215,7 +4183,7 @@ Series str_fn_eval(const SlotOp& op, const Series& a, const Series* b,
         case StrFn::IsLower:
         case StrFn::IsUpper:
         case StrFn::IsTitle:
-            return Series{dftu_series_str_is(h, op.param)};
+            return Series{entry(dftu_series_str_is, h, op.param)};
         case StrFn::PadStart:
             return pad(DFTU_STR_SIDE_START);
         case StrFn::PadEnd:
@@ -4223,82 +4191,86 @@ Series str_fn_eval(const SlotOp& op, const Series& a, const Series* b,
         case StrFn::Center:
             return pad(DFTU_STR_SIDE_BOTH);
         case StrFn::Zfill:
-            return Series{dftu_series_str_zfill(h, i0)};
+            return Series{entry(dftu_series_str_zfill, h, i0)};
         case StrFn::RemovePrefix:
-            return Series{dftu_series_str_remove_prefix(h, t, tn)};
+            return Series{entry(dftu_series_str_remove_prefix, h, t, tn)};
         case StrFn::RemoveSuffix:
-            return Series{dftu_series_str_remove_suffix(h, t, tn)};
+            return Series{entry(dftu_series_str_remove_suffix, h, t, tn)};
         case StrFn::Repeat:
-            return Series{dftu_series_str_repeat(h, i0)};
+            return Series{entry(dftu_series_str_repeat, h, i0)};
         case StrFn::SliceReplace: {
             constexpr std::int64_t END =
                 std::numeric_limits<std::int64_t>::max();
-            Series head{dftu_series_str_slice_stop(h, 0, i0)};
-            Series tail{dftu_series_str_slice(h, 0, 0)};
+            Series head{entry(dftu_series_str_slice_stop, h, 0, i0)};
+            Series tail{entry(dftu_series_str_slice, h, 0, 0)};
             if (i1 != std::numeric_limits<std::int64_t>::min()) {
                 // As pandas: an empty [start, stop) keeps the row from start.
-                Series picked{dftu_series_str_slice_stop(h, i0, i1)};
-                Series after{dftu_series_str_slice_stop(h, i1, END)};
-                Series from{dftu_series_str_slice_stop(h, i0, END)};
+                Series picked{entry(dftu_series_str_slice_stop, h, i0, i1)};
+                Series after{entry(dftu_series_str_slice_stop, h, i1, END)};
+                Series from{entry(dftu_series_str_slice_stop, h, i0, END)};
                 if (!picked.handle() || !after.handle() || !from.handle())
                     return Series{};
-                Series lens{dftu_series_str_len_bytes(picked.handle())};
+                Series lens{entry(dftu_series_str_len_bytes, picked.handle())};
                 if (!lens.handle()) return Series{};
                 dftu_scalar zero{};
                 zero.kind = DFTU_SCALAR_TAG_I64;
-                Series empty{
-                    dftu_series_compare(lens.handle(), DFTU_CMP_EQ, zero)};
+                Series empty{entry(dftu_series_compare, lens.handle(),
+                                   DFTU_CMP_EQ, zero)};
                 if (!empty.handle()) return Series{};
-                tail = Series{dftu_series_where(empty.handle(), from.handle(),
-                                                after.handle())};
+                tail = Series{entry(dftu_series_where, empty.handle(),
+                                    from.handle(), after.handle())};
             }
             if (!head.handle() || !tail.handle()) return Series{};
             const Series mid = str_const(op.text, len, error);
-            Series hm{dftu_series_str_cat(head.handle(), mid.handle())};
+            if (!mid.handle()) return Series{};
+            Series hm{entry(dftu_series_str_cat, head.handle(), mid.handle())};
             if (!hm.handle()) return Series{};
-            return Series{dftu_series_str_cat(hm.handle(), tail.handle())};
+            return Series{
+                entry(dftu_series_str_cat, hm.handle(), tail.handle())};
         }
         case StrFn::Split:
-            return Series{dftu_series_str_split_n(
-                h, t, tn, i0, static_cast<std::int32_t>(i1))};
+            return Series{entry(dftu_series_str_split_n, h, t, tn, i0,
+                                static_cast<std::int32_t>(i1))};
         case StrFn::Partition:
-            return Series{dftu_series_str_partition(h, t, tn, 0)};
+            return Series{entry(dftu_series_str_partition, h, t, tn, 0)};
         case StrFn::RPartition:
-            return Series{dftu_series_str_partition(h, t, tn, 1)};
+            return Series{entry(dftu_series_str_partition, h, t, tn, 1)};
         case StrFn::Findall:
-            return Series{dftu_series_str_findall(h, t, tn)};
+            return Series{entry(dftu_series_str_findall, h, t, tn)};
         case StrFn::Extract:
-            return Series{dftu_series_str_extract(h, t, tn, i0)};
+            return Series{entry(dftu_series_str_extract, h, t, tn, i0)};
         case StrFn::RegexReplace:
-            return Series{dftu_series_str_regex_replace(
-                h, t, tn, op.text2.data(),
-                static_cast<std::int32_t>(op.text2.size()))};
+            return Series{entry(dftu_series_str_regex_replace, h, t, tn,
+                                op.text2.data(),
+                                static_cast<std::int32_t>(op.text2.size()))};
         case StrFn::Normalize:
-            return Series{
-                dftu_series_str_normalize(h, static_cast<std::int32_t>(i0))};
+            return Series{entry(dftu_series_str_normalize, h,
+                                static_cast<std::int32_t>(i0))};
         case StrFn::Translate: {
             Series from, to;
             if (!decode_translate_table(op.text, op.text2, from, to))
                 return Series{};
-            return Series{
-                dftu_series_str_translate(h, from.handle(), to.handle())};
+            return Series{entry(dftu_series_str_translate, h, from.handle(),
+                                to.handle())};
         }
         case StrFn::Wrap:
-            return Series{
-                dftu_series_str_wrap(h, i0, static_cast<std::int32_t>(i1))};
+            return Series{entry(dftu_series_str_wrap, h, i0,
+                                static_cast<std::int32_t>(i1))};
         case StrFn::Rfind:
-            return Series{dftu_series_str_rfind(h, t, tn)};
+            return Series{entry(dftu_series_str_rfind, h, t, tn)};
         case StrFn::Index:
         case StrFn::Rindex: {
-            Series r{fn == StrFn::Index ? dftu_series_str_find(h, t, tn)
-                                        : dftu_series_str_rfind(h, t, tn)};
+            Series r{fn == StrFn::Index
+                         ? entry(dftu_series_str_find, h, t, tn)
+                         : entry(dftu_series_str_rfind, h, t, tn)};
             if (!r.handle()) return Series{};
             dftu_scalar minus_one{};
             minus_one.kind = DFTU_SCALAR_TAG_I64;
             minus_one.value.i = -1;
             Series miss{
-                dftu_series_compare(r.handle(), DFTU_CMP_EQ, minus_one)};
-            if (miss.handle() && dftu_series_any(miss.handle()) != 0) {
+                entry(dftu_series_compare, r.handle(), DFTU_CMP_EQ, minus_one)};
+            if (!miss.handle()) return Series{};
+            if (dftu_series_any(miss.handle()) != 0) {
                 error.set(
                     dstd::fmt<"{}: substring '{}' not found in every row">(
                         fn == StrFn::Index ? "index" : "rindex", op.text));
@@ -4307,32 +4279,34 @@ Series str_fn_eval(const SlotOp& op, const Series& a, const Series* b,
             return r;
         }
         case StrFn::Join:
-            return Series{dftu_series_list_join(h, t, tn)};
+            return Series{entry(dftu_series_list_join, h, t, tn)};
         case StrFn::Get: {
             // Character i0, from the end when negative; null past either end.
             constexpr std::int64_t END =
                 std::numeric_limits<std::int64_t>::max();
             const std::int64_t stop = i0 == -1 || i0 == END ? END : i0 + 1;
-            Series piece{dftu_series_str_slice_stop(h, i0, stop)};
-            Series lens{dftu_series_str_len_chars(h)};
+            Series piece{entry(dftu_series_str_slice_stop, h, i0, stop)};
+            Series lens{entry(dftu_series_str_len_chars, h)};
             if (!piece.handle() || !lens.handle()) return Series{};
             dftu_scalar bound{};
             bound.kind = DFTU_SCALAR_TAG_I64;
             bound.value.i = i0 < 0 ? -(i0 + 1) : i0;
-            Series cond{dftu_series_compare(lens.handle(), DFTU_CMP_GT, bound)};
-            const Series nulls = Series::nulls(piece.type(), len);
-            if (!cond.handle()) return Series{};
-            return Series{dftu_series_where(cond.handle(), piece.handle(),
-                                            nulls.handle())};
+            Series cond{
+                entry(dftu_series_compare, lens.handle(), DFTU_CMP_GT, bound)};
+            const Series nulls = or_empty(try_nulls(piece.type(), len));
+            if (!cond.handle() || !nulls.handle()) return Series{};
+            return Series{entry(dftu_series_where, cond.handle(),
+                                piece.handle(), nulls.handle())};
         }
         case StrFn::Cat: {
             if (b == nullptr) return Series{};
             if (op.text.empty())
-                return Series{dftu_series_str_cat(h, b->handle())};
+                return Series{entry(dftu_series_str_cat, h, b->handle())};
             const Series sep = str_const(op.text, len, error);
-            Series ab{dftu_series_str_cat(h, sep.handle())};
+            if (!sep.handle()) return Series{};
+            Series ab{entry(dftu_series_str_cat, h, sep.handle())};
             if (!ab.handle()) return Series{};
-            return Series{dftu_series_str_cat(ab.handle(), b->handle())};
+            return Series{entry(dftu_series_str_cat, ab.handle(), b->handle())};
         }
     }
     return Series{};
@@ -4680,8 +4654,8 @@ std::size_t op_room(const SlotOp& op, dstd::Span<const Series> s,
                                      mul_bytes(rows, 3 * SPLIT_PART));
                 case StrFn::Findall: {
                     // A pattern can match nothing before each byte and then the
-                    // byte, and once more at a row's end. A short match is a
-                    // string object in a growing vector, and its offset.
+                    // byte, and once more at a row's end. A growing vector has
+                    // the text and the end of each match.
                     const std::size_t parts = add_bytes(mul_bytes(ta, 2), rows);
                     return made(add_bytes(
                         ta, mul_bytes(parts, sizeof(dstd::String) +
@@ -4741,6 +4715,50 @@ std::size_t op_room(const SlotOp& op, dstd::Span<const Series> s,
     }
 }
 
+// The C entries of the ops that are one call, each list in the order of the op
+// codes or of the enum that it is read by.
+constexpr dftu_series* (*COLUMN_ARITH[])(const dftu_series*,
+                                         const dftu_series*) = {
+    dftu_series_add, dftu_series_sub, dftu_series_mul, dftu_series_div};
+constexpr dftu_series* (*SCALAR_ARITH[])(const dftu_series*, dftu_scalar) = {
+    dftu_series_add_scalar, dftu_series_sub_scalar, dftu_series_mul_scalar,
+    dftu_series_div_scalar};
+constexpr dftu_series* (*UNARY[])(const dftu_series*) = {
+    dftu_series_abs,         dftu_series_round,  dftu_series_floor,
+    dftu_series_ceil,        dftu_series_log,    dftu_series_sqrt,
+    dftu_series_exp,         dftu_series_sign,   dftu_series_negate,
+    dftu_series_trunc,       dftu_series_is_nan, dftu_series_is_finite,
+    dftu_series_is_infinite, dftu_series_log1p,  dftu_series_expm1};
+constexpr dftu_series* (*STR_PRED[])(const dftu_series*, const char*,
+                                     std::int32_t) = {
+    dftu_series_str_contains,  dftu_series_str_starts_with,
+    dftu_series_str_ends_with, dftu_series_str_like,
+    dftu_series_str_matches,   dftu_series_str_search};
+constexpr dftu_series* (*STR_MAP[])(const dftu_series*) = {
+    dftu_series_to_lowercase, dftu_series_to_uppercase, dftu_series_str_strip,
+    dftu_series_str_lstrip, dftu_series_str_rstrip};
+constexpr dftu_series* (*NULL_MASK[])(const dftu_series*) = {
+    dftu_series_valid_mask, dftu_series_null_mask, dftu_series_na_mask,
+    dftu_series_notna_mask};
+// The first of the StrMapOp codes that follow dftu_str_case.
+constexpr auto FIRST_STR_CASE = static_cast<std::int32_t>(StrMapOp::Capitalize);
+
+static_assert(OpDiv - OpAdd + 1 == std::size(COLUMN_ARITH));
+static_assert(OpDivs - OpAdds + 1 == std::size(SCALAR_ARITH));
+static_assert(static_cast<std::size_t>(UnaryOp::Expm1) + 1 == std::size(UNARY));
+static_assert(static_cast<std::size_t>(StrPredOp::Search) + 1 ==
+              std::size(STR_PRED));
+static_assert(FIRST_STR_CASE == std::size(STR_MAP));
+static_assert(static_cast<std::int32_t>(StrMapOp::Casefold) - FIRST_STR_CASE ==
+              DFTU_STR_CASEFOLD);
+
+// The entry of `list` for `code`, null for a code that it does not hold.
+template <class Fn, std::size_t N>
+Fn listed(const Fn (&list)[N], std::int32_t code) {
+    const auto at = static_cast<std::size_t>(code);
+    return at < N ? list[at] : nullptr;
+}
+
 // Evaluate the slot program over rows [offset, offset+len) and extract one
 // column per requested final slot (shared, so distinct outputs that resolved to
 // the same slot alias the one buffer).
@@ -4749,6 +4767,8 @@ dstd::Vector<Series> eval_chunk(dstd::Span<const SlotOp> prog,
                                 dstd::Span<const int> finals,
                                 std::int64_t offset, std::int64_t len,
                                 EvalError& error, bool admit = false) {
+    // A kernel with no room leaves its reason here and an empty slot.
+    RefusalScope refusals;
     dstd::Vector<Series> s(prog.size());
     // A UDF asks for no room, so a window that calls one keeps the rooms of its
     // other ops to the end, which holds back the windows beside it.
@@ -4801,246 +4821,145 @@ dstd::Vector<Series> eval_chunk(dstd::Span<const SlotOp> prog,
                 if (!ran)
                     error.set(
                         dstd::String(ran.error().message()),
-                        ran.error().condition() == dstd::Condition::Cancelled
-                            ? dstd::Condition::Cancelled
+                        ran.error().is(dstd::Condition::Cancelled) ||
+                                ran.error().is(dstd::Condition::OutOfMemory)
+                            ? ran.error().condition()
                             : dstd::Condition::InvalidArgument);
                 else
                     s[k] = std::move(*ran);
                 break;
             }
             case OpLoad:
-                s[k] = load_slice(inputs[static_cast<std::size_t>(op.param)],
-                                  offset, len);
+                // Invalid for an error of another kind, which
+                // require_evaluated reports.
+                s[k] = or_empty(load_slice(
+                    inputs[static_cast<std::size_t>(op.param)], offset, len));
                 break;
             case OpAdd:
-                s[k] = Series{dftu_series_add(A(), B())};
-                break;
             case OpSub:
-                s[k] = Series{dftu_series_sub(A(), B())};
-                break;
             case OpMul:
-                s[k] = Series{dftu_series_mul(A(), B())};
-                break;
             case OpDiv:
-                s[k] = Series{dftu_series_div(A(), B())};
+                s[k] = Series{entry(COLUMN_ARITH[op.opcode - OpAdd], A(), B())};
                 break;
             case OpAdds:
-                s[k] = Series{dftu_series_add_scalar(A(), op.scalar)};
-                break;
             case OpSubs:
-                s[k] = Series{dftu_series_sub_scalar(A(), op.scalar)};
-                break;
             case OpMuls:
-                s[k] = Series{dftu_series_mul_scalar(A(), op.scalar)};
-                break;
             case OpDivs:
-                s[k] = Series{dftu_series_div_scalar(A(), op.scalar)};
+                s[k] = Series{
+                    entry(SCALAR_ARITH[op.opcode - OpAdds], A(), op.scalar)};
                 break;
             case OpPrim:
-                s[k] = Series{
-                    dftu_series_prim(A(), static_cast<dftu_prim_op>(op.param))};
+                s[k] = Series{entry(dftu_series_prim, A(),
+                                    static_cast<dftu_prim_op>(op.param))};
                 break;
             case OpUnary: {
-                dftu_series* r = nullptr;
-                switch (static_cast<UnaryOp>(op.param)) {
-                    case UnaryOp::Abs:
-                        r = dftu_series_abs(A());
-                        break;
-                    case UnaryOp::Round:
-                        r = dftu_series_round(A());
-                        break;
-                    case UnaryOp::Floor:
-                        r = dftu_series_floor(A());
-                        break;
-                    case UnaryOp::Ceil:
-                        r = dftu_series_ceil(A());
-                        break;
-                    case UnaryOp::Log:
-                        r = dftu_series_log(A());
-                        break;
-                    case UnaryOp::Sqrt:
-                        r = dftu_series_sqrt(A());
-                        break;
-                    case UnaryOp::Exp:
-                        r = dftu_series_exp(A());
-                        break;
-                    case UnaryOp::Log1p:
-                        r = dftu_series_log1p(A());
-                        break;
-                    case UnaryOp::Expm1:
-                        r = dftu_series_expm1(A());
-                        break;
-                    case UnaryOp::Sign:
-                        r = dftu_series_sign(A());
-                        break;
-                    case UnaryOp::Negate:
-                        r = dftu_series_negate(A());
-                        break;
-                    case UnaryOp::Trunc:
-                        r = dftu_series_trunc(A());
-                        break;
-                    case UnaryOp::IsNan:
-                        r = dftu_series_is_nan(A());
-                        break;
-                    case UnaryOp::IsFinite:
-                        r = dftu_series_is_finite(A());
-                        break;
-                    case UnaryOp::IsInfinite:
-                        r = dftu_series_is_infinite(A());
-                        break;
-                }
-                s[k] = Series{r};
+                const auto fn = listed(UNARY, op.param);
+                s[k] = Series{fn ? entry(fn, A()) : nullptr};
                 break;
             }
             case OpClip:
-                s[k] = Series{dftu_series_clip(A(), op.scalar, op.scalar2)};
+                s[k] =
+                    Series{entry(dftu_series_clip, A(), op.scalar, op.scalar2)};
                 break;
             case OpFillna:
                 if (op.param) {
-                    const Series nan_free{dftu_series_fill_nan(A(), op.scalar)};
+                    const Series nan_free{
+                        entry(dftu_series_fill_nan, A(), op.scalar)};
                     s[k] = nan_free.handle()
-                               ? Series{dftu_series_fillna(nan_free.handle(),
-                                                           op.scalar)}
+                               ? Series{entry(dftu_series_fillna,
+                                              nan_free.handle(), op.scalar)}
                                : Series{};
                 } else {
-                    s[k] = Series{dftu_series_fillna(A(), op.scalar)};
+                    s[k] = Series{entry(dftu_series_fillna, A(), op.scalar)};
                 }
                 break;
             case OpCmp:
-                s[k] = Series{dftu_series_compare(
-                    A(), static_cast<dftu_cmp_op>(op.param), op.scalar)};
+                s[k] = Series{entry(dftu_series_compare, A(),
+                                    static_cast<dftu_cmp_op>(op.param),
+                                    op.scalar)};
                 break;
             case OpLogical:
-                s[k] = Series{dftu_series_logical(
-                    A(), B(), static_cast<dftu_logical_op>(op.param))};
+                s[k] = Series{entry(dftu_series_logical, A(), B(),
+                                    static_cast<dftu_logical_op>(op.param))};
                 break;
             case OpNot:
-                s[k] = Series{dftu_series_logical_not(A())};
+                s[k] = Series{entry(dftu_series_logical_not, A())};
                 break;
             case OpCast:
-                s[k] = Series{
-                    dftu_series_cast(A(), static_cast<dftu_dtype>(op.param))};
+                s[k] = Series{entry(dftu_series_cast, A(),
+                                    static_cast<dftu_dtype>(op.param))};
                 break;
             case OpStrPred: {
-                const char* p = op.text.data();
-                const auto n = static_cast<std::int32_t>(op.text.size());
-                dftu_series* r = nullptr;
-                switch (static_cast<StrPredOp>(op.param)) {
-                    case StrPredOp::Contains:
-                        r = dftu_series_str_contains(A(), p, n);
-                        break;
-                    case StrPredOp::StartsWith:
-                        r = dftu_series_str_starts_with(A(), p, n);
-                        break;
-                    case StrPredOp::EndsWith:
-                        r = dftu_series_str_ends_with(A(), p, n);
-                        break;
-                    case StrPredOp::Like:
-                        r = dftu_series_str_like(A(), p, n);
-                        break;
-                    case StrPredOp::Matches:
-                        r = dftu_series_str_matches(A(), p, n);
-                        break;
-                    case StrPredOp::Search:
-                        r = dftu_series_str_search(A(), p, n);
-                        break;
-                }
-                s[k] = Series{r};
+                const auto fn = listed(STR_PRED, op.param);
+                s[k] = Series{fn ? text_entry(fn, A(), op.text) : nullptr};
                 break;
             }
             case OpStrMap: {
                 dftu_series* r = nullptr;
                 switch (static_cast<StrMapOp>(op.param)) {
                     case StrMapOp::Lower:
-                        r = dftu_series_to_lowercase(A());
-                        break;
                     case StrMapOp::Upper:
-                        r = dftu_series_to_uppercase(A());
-                        break;
                     case StrMapOp::Strip:
-                        r = dftu_series_str_strip(A());
-                        break;
                     case StrMapOp::Lstrip:
-                        r = dftu_series_str_lstrip(A());
-                        break;
                     case StrMapOp::Rstrip:
-                        r = dftu_series_str_rstrip(A());
+                        r = entry(STR_MAP[op.param], A());
                         break;
                     case StrMapOp::Capitalize:
-                        r = dftu_series_str_case(A(), DFTU_STR_CAPITALIZE);
-                        break;
                     case StrMapOp::Title:
-                        r = dftu_series_str_case(A(), DFTU_STR_TITLE_CASE);
-                        break;
                     case StrMapOp::Swapcase:
-                        r = dftu_series_str_case(A(), DFTU_STR_SWAPCASE);
-                        break;
                     case StrMapOp::Casefold:
-                        r = dftu_series_str_case(A(), DFTU_STR_CASEFOLD);
+                        r = entry(dftu_series_str_case, A(),
+                                  op.param - FIRST_STR_CASE);
                         break;
                     case StrMapOp::AsciiLower:
                     case StrMapOp::AsciiUpper:
                     case StrMapOp::AsciiStrip:
-                        r = str_ascii_map(A(), static_cast<StrMapOp>(op.param));
+                        r = entry(str_ascii_map, A(),
+                                  static_cast<StrMapOp>(op.param));
                         break;
                 }
                 s[k] = Series{r};
                 break;
             }
             case OpStrLen:
-                s[k] = Series{op.param ? dftu_series_str_len_chars(A())
-                                       : dftu_series_str_len_bytes(A())};
+                s[k] = Series{op.param ? entry(dftu_series_str_len_chars, A())
+                                       : entry(dftu_series_str_len_bytes, A())};
                 break;
             case OpStrFind:
-                s[k] = Series{dftu_series_str_find(
-                    A(), op.text.data(),
-                    static_cast<std::int32_t>(op.text.size()))};
+                s[k] = Series{text_entry(dftu_series_str_find, A(), op.text)};
                 break;
-            case OpStrReplace: {
-                const char* f = op.text.data();
-                const auto fn = static_cast<std::int32_t>(op.text.size());
-                const char* t = op.text2.data();
-                const auto tn = static_cast<std::int32_t>(op.text2.size());
-                s[k] = Series{
-                    op.param ? dftu_series_str_replace_all(A(), f, fn, t, tn)
-                             : dftu_series_str_replace(A(), f, fn, t, tn)};
+            case OpStrReplace:
+                s[k] = Series{text_entry(op.param ? dftu_series_str_replace_all
+                                                  : dftu_series_str_replace,
+                                         A(), op.text,
+                                         dstd::StringView(op.text2))};
                 break;
-            }
             case OpStrSlice:
-                s[k] = Series{dftu_series_str_slice(A(), op.scalar.value.i,
-                                                    op.scalar2.value.i)};
+                s[k] = Series{entry(dftu_series_str_slice, A(),
+                                    op.scalar.value.i, op.scalar2.value.i)};
                 break;
             case OpIsIn:
-                s[k] = Series{dftu_series_is_in(A(), op.values)};
+                s[k] = Series{entry(dftu_series_is_in, A(), op.values)};
                 break;
             case OpIsNull:
-                switch (op.param) {
-                    case 0:
-                        s[k] = Series{dftu_series_valid_mask(A())};
-                        break;
-                    case 1:
-                        s[k] = Series{dftu_series_null_mask(A())};
-                        break;
-                    case 2:
-                        s[k] = Series{dftu_series_na_mask(A())};
-                        break;
-                    default:
-                        s[k] = Series{dftu_series_notna_mask(A())};
-                        break;
-                }
+                s[k] = Series{entry(
+                    NULL_MASK[std::min(static_cast<std::uint32_t>(op.param),
+                                       std::uint32_t{3})],
+                    A())};
                 break;
             case OpConst:
                 s[k] = const_column(static_cast<TypeId>(op.param), op.scalar,
                                     len, error);
                 break;
             case OpSelect:
-                s[k] = Series{dftu_series_where(
-                    s[static_cast<std::size_t>(op.c)].handle(), A(), B())};
+                s[k] = Series{entry(dftu_series_where,
+                                    s[static_cast<std::size_t>(op.c)].handle(),
+                                    A(), B())};
                 break;
             case OpConstNull:
-                s[k] = op.a >= 0
-                           ? null_column_like(SA(), len)
-                           : Series::nulls(static_cast<TypeId>(op.param), len);
+                s[k] = or_empty(
+                    op.a >= 0 ? try_null_column_like(SA(), len)
+                              : try_nulls(static_cast<TypeId>(op.param), len));
                 break;
             case OpToI64:
                 s[k] = to_i64_kernel(SA());
@@ -5059,7 +4978,7 @@ dstd::Vector<Series> eval_chunk(dstd::Span<const SlotOp> prog,
                                       static_cast<TypeId>(op.param));
                 break;
             case OpConcat:
-                s[k] = Series{dftu_series_str_cat(A(), B())};
+                s[k] = Series{entry(dftu_series_str_cat, A(), B())};
                 break;
             case OpRound:
                 s[k] = round_kernel(SA(), op.scalar.value.i);
@@ -5107,16 +5026,18 @@ dstd::Vector<Series> eval_chunk(dstd::Span<const SlotOp> prog,
                                    static_cast<std::size_t>(op.scalar.value.i));
                 break;
             case OpStrRegexReplace:
-                s[k] = str_regex_replace(SA(), *op.pattern, *op.subst);
+                s[k] =
+                    or_empty(str_regex_replace(SA(), *op.pattern, *op.subst));
                 break;
             case OpConvert:
                 s[k] = convert_kernel(SA(), op.param);
                 break;
             case OpListLen:
-                s[k] = Series{dftu_series_list_len(A())};
+                s[k] = Series{entry(dftu_series_list_len, A())};
                 break;
             case OpListGet:
-                s[k] = Series{dftu_series_list_get(A(), op.scalar.value.i)};
+                s[k] =
+                    Series{entry(dftu_series_list_get, A(), op.scalar.value.i)};
                 break;
             case OpListSum:
                 s[k] = list_sum_kernel(SA());
@@ -5134,7 +5055,10 @@ dstd::Vector<Series> eval_chunk(dstd::Span<const SlotOp> prog,
             default:
                 return {};
         }
-        if (!s[k].handle()) return {};
+        if (s[k].handle()) continue;
+        if (const auto refused = refusals.take())
+            error.set(dstd::String(refused->message()), refused->condition());
+        return {};
     }
     dstd::Vector<Series> outs;
     outs.reserve(finals.size());
@@ -5321,11 +5245,14 @@ dstd::Result<dstd::Vector<Series>> eval_many(
             const TypeId known = root.node()->known;
             if (known != TypeId::Unknown && known != in.type() &&
                 !has_value(in)) {
-                outs.push_back(Series::nulls(known, in.length()));
+                DFTRACER_UTILS_TRY(
+                    Series out, named("expr", try_nulls(known, in.length())));
+                outs.push_back(std::move(out));
                 continue;
             }
-            outs.push_back(in.encoding() == Encoding::Flat ? in.share()
-                                                           : in.materialize());
+            DFTRACER_UTILS_TRY(Series out,
+                               named("expr", try_materialize(*in.handle())));
+            outs.push_back(std::move(out));
         }
         return outs;
     }
@@ -5431,15 +5358,20 @@ dstd::Result<dstd::Vector<Series>> eval_many(
                 p.encoding() != Encoding::Flat || !p.handle()->nested.empty() ||
                 p.length() != bounds[1])
                 continue;
-            const auto room = column_room(static_cast<std::size_t>(n) * *w +
-                                          static_cast<std::size_t>(n + 7) / 8);
+            const std::size_t bits = static_cast<std::size_t>(n + 7) / 8;
+            const auto room =
+                column_room(static_cast<std::size_t>(n) * *w + bits);
             if (!room) return room.error();
+            DFTRACER_UTILS_TRY(
+                BufferView data,
+                try_make_buffer(static_cast<std::size_t>(n) * *w));
+            DFTRACER_UTILS_TRY(BufferView valid, try_make_buffer(bits));
             auto* h = new dftu_series();
             h->type = p.type();
             h->params = p.handle()->params;
             h->length = n;
-            h->data = new_buffer(static_cast<std::size_t>(n) * *w);
-            h->validity = new_buffer(static_cast<std::size_t>((n + 7) / 8));
+            h->data = std::move(data);
+            h->validity = std::move(valid);
             whole[j] = Series{h};
             width[j] = *w;
         }
@@ -5531,8 +5463,10 @@ dstd::Result<dstd::Vector<Series>> eval_many(
                 Series& p = parts[static_cast<std::size_t>(k)][j];
                 if (!p.valid()) {
                     const std::int64_t lo = bounds[static_cast<std::size_t>(k)];
-                    p = whole[j].slice(
-                        lo, bounds[static_cast<std::size_t>(k) + 1] - lo);
+                    DFTRACER_UTILS_TRY(
+                        p, try_slice(
+                               *whole[j].handle(), lo,
+                               bounds[static_cast<std::size_t>(k) + 1] - lo));
                 }
             }
         }
@@ -5641,7 +5575,7 @@ dstd::Result<dstd::Vector<Series>> ExprWindows::eval_room(
                 dstd::Error::from_format<"expr: no memory for {} bytes of a "
                                          "row window">(
                     dstd::Condition::OutOfMemory, need));
-        out = out.materialize();
+        DFTRACER_UTILS_TRY(out, named("expr", try_materialize(*out.handle())));
     }
     return outs;
 }

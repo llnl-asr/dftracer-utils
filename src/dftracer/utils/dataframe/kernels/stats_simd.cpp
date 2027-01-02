@@ -7,7 +7,10 @@
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/scalar.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
+#include <dftracer/utils/dataframe/kernels/reduce.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -152,11 +155,13 @@ using namespace dftracer::utils::dataframe;
 
 dftu_series* dftu_series_is_between(const dftu_series* v, dftu_scalar lo,
                                     dftu_scalar hi) {
+    const dftracer::utils::dataframe::EntryName entry_name("is_between");
     DFTU_FLAT_OPERAND(v, flat_v, dftu_series_is_between(flat_v, lo, hi));
 
     if (!v || v->encoding != Encoding::Flat || !between_numeric(v->type))
         return nullptr;
     auto* out = new_bool_series(v->length);
+    if (!out) return nullptr;
     out->null_count = v->null_count;
     out->validity = v->validity;  // shared: nulls propagate
     const void* p = v->data.data();
@@ -217,18 +222,14 @@ dftu_scalar dftu_series_dot(const dftu_series* v, const dftu_series* other) {
     out.value.d = 0.0;
     if (!v || !other || v->length != other->length) return out;
     if (v->encoding != Encoding::Flat) {
-        dftu_series* flat = dftu_series_materialize(v);
-        if (!flat) return out;
-        out = dftu_series_dot(flat, other);
-        dftu_series_free(flat);
-        return out;
+        const auto flat = try_materialize(*v);
+        if (!flat) return refused_memory("dot", flat.error());
+        return flat->valid() ? dftu_series_dot(flat->handle(), other) : out;
     }
     if (other->encoding != Encoding::Flat) {
-        dftu_series* flat = dftu_series_materialize(other);
-        if (!flat) return out;
-        out = dftu_series_dot(v, flat);
-        dftu_series_free(flat);
-        return out;
+        const auto flat = try_materialize(*other);
+        if (!flat) return refused_memory("dot", flat.error());
+        return flat->valid() ? dftu_series_dot(v, flat->handle()) : out;
     }
     if (v->encoding == Encoding::Flat && other->encoding == Encoding::Flat &&
         v->type == TypeId::Float64 && other->type == TypeId::Float64 &&

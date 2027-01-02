@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/common/export.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/internal/decimal_arith.h>
 #include <dftracer/utils/dataframe/internal/holder.h>
+#include <dftracer/utils/dataframe/internal/small_blocks.h>
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/dstd/try_reserve.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/detail/heap.h>
 
 #include <algorithm>
 #include <cmath>
@@ -30,7 +34,17 @@ constexpr std::uint8_t NO_SPREAD = 0x20;
 // Takes the place of the blob in a first pass that only adds up its bytes.
 struct ByteCount {
     std::size_t bytes = 0;
+    // The size of the largest set.
+    std::size_t members = 0;
     void append(dstd::StringView b) { bytes += b.size(); }
+};
+
+// The blob, and the members of one set in order. Both get their room from a
+// ByteCount first.
+struct Blob {
+    dstd::String text;
+    dstd::Vector<dstd::StringView> sorted;
+    void append(dstd::StringView b) { text.append(b); }
 };
 
 template <class T, class Out>
@@ -159,10 +173,10 @@ void put_padded(Out& s, std::size_t n, const V& v, D fallback) {
 }
 // Makes room for `n` more bytes and gives it to `write`.
 template <class F>
-void put_raw(dstd::String& s, std::size_t n, F&& write) {
-    const std::size_t at = s.size();
-    s.resize(at + n);
-    write(reinterpret_cast<std::uint8_t*>(s.data() + at));
+void put_raw(Blob& s, std::size_t n, F&& write) {
+    const std::size_t at = s.text.size();
+    s.text.resize(at + n);
+    write(reinterpret_cast<std::uint8_t*>(s.text.data() + at));
 }
 template <class F>
 void put_raw(ByteCount& s, std::size_t n, F&&) {
@@ -174,12 +188,13 @@ void put_sketch(Out& s, const DDSketch& sk) {
     put(s, static_cast<std::uint32_t>(n));
     put_raw(s, n, [&](std::uint8_t* to) { sk.write_to(to); });
 }
-void put_members(dstd::String& s, const AggState::StringSet& set) {
-    dstd::Vector<dstd::StringView> sorted(set.begin(), set.end());
-    std::sort(sorted.begin(), sorted.end());
-    put_all_bytes(s, sorted);
+void put_members(Blob& s, const AggState::StringSet& set) {
+    s.sorted.assign(set.begin(), set.end());
+    std::sort(s.sorted.begin(), s.sorted.end());
+    put_all_bytes(s, s.sorted);
 }
 void put_members(ByteCount& s, const AggState::StringSet& set) {
+    s.members = std::max(s.members, set.size());
     put_all_bytes(s, set);
 }
 template <class Out>
@@ -193,16 +208,74 @@ void put_dyn_names(Out& s, const AggState& st) {
 // A bounded reader: a blob from another process is untrusted bytes, so every
 // read checks the end and every count is checked against the bytes left
 // (each counted element costs at least one byte to read) before a container
-// is sized by it. A short or corrupt blob sets `bad`, reads as zeros from then
-// on, and agg_deserialize returns an InvalidArgument error.
+// is sized by it. A short or corrupt blob, and a refusal of memory, set `bad`.
+// The blob reads as zeros from then on, and agg_deserialize returns failure().
 struct Reader {
     const char* p;
     const char* end;
     bool bad = false;
+    SmallBlocks blocks{};
+    dstd::Optional<dstd::Error> refused{};
     std::size_t left() const { return static_cast<std::size_t>(end - p); }
     void fail() {
         bad = true;
         p = end;
+    }
+    // The first refusal, or that the blob is corrupt.
+    dstd::Unexpected<dstd::Error> failure() const {
+        if (refused) return dstd::Unexpected(*refused);
+        return common::make_error(
+            common::ErrorCode::InvalidArgument,
+            "agg_deserialize: the blob is truncated or corrupt");
+    }
+    // Keeps the first refusal, which fails the blob.
+    DFTRACER_UTILS_NOINLINE bool refuse(const dstd::Error& error) {
+        if (!refused) refused = error;
+        fail();
+        return false;
+    }
+    // Room for a small block of `bytes`, which the caller makes.
+    bool block(std::size_t bytes) {
+        return blocks.take(bytes + SmallBlocks::BLOCK) ||
+               refuse(blocks.refusal());
+    }
+    // The same for a text of `size` characters.
+    bool text(std::size_t size) {
+        return blocks.take_text(size) || refuse(blocks.refusal());
+    }
+    // Asks for the room of `n` items in the empty `v`. A small `v` takes it by
+    // itself.
+    template <class V>
+    bool asked(V& v, std::size_t n) {
+        std::size_t bytes =
+            dstd::bits::mul_sat(n, sizeof(typename V::value_type));
+        // A table has less than three buckets for an entry, and four at least.
+        if constexpr (dstd::detail::PlainTable<V>)
+            bytes = dstd::bits::add_sat(
+                bytes, dstd::bits::mul_sat(3 * sizeof(typename V::bucket_type),
+                                           n + 4));
+        if (bytes < memory::detail::BlockAhead::LEAST)
+            return n == 0 || block(bytes);
+        const dstd::Result<void> made = dstd::try_reserve(v, n);
+        return made || refuse(made.error());
+    }
+    template <class V>
+    bool room(V& v, std::size_t n) {
+        if (n == 0) return true;
+        if (!asked(v, n)) return false;
+        v.reserve(n);
+        return true;
+    }
+    // Room for `n` values in the empty list of a group.
+    template <class T>
+    bool list_of(dstd::Vector<T>& v, std::size_t n) {
+        return n == 0 || room(v, list_room<T>(0, n));
+    }
+    // Room for a map entry of `V` but its texts: the links and the color of a
+    // tree node lie beside it.
+    template <class V>
+    bool node() {
+        return block(sizeof(typename V::value_type) + 4 * sizeof(void*));
     }
     bool count(std::uint64_t n) {
         if (n <= left()) return true;
@@ -252,24 +325,42 @@ struct Reader {
     // Reads `n` length-prefixed sketches into `out`; false on a corrupt blob.
     template <class Sketch, class V>
     bool get_sketches(V& out, std::size_t n) {
-        if (!count(n)) return false;
-        out.reserve(n);
+        if (!count(n) || !room(out, n)) return false;
         for (std::size_t i = 0; i < n; ++i) {
-            const std::uint32_t blen = get<std::uint32_t>();
-            if (!count(blen)) return false;
-            auto sketch = Sketch::try_deserialize(
-                reinterpret_cast<const std::uint8_t*>(p), blen);
+            auto sketch = get_sketch<Sketch>();
             if (!sketch) return false;
             out.push_back(std::move(*sketch));
-            p += blen;
         }
         return true;
+    }
+    template <class Sketch>
+    dstd::Optional<Sketch> get_sketch() {
+        const std::uint32_t blen = get<std::uint32_t>();
+        // Its bins take no more than their bytes in the blob.
+        if (!count(blen) || !block(blen + Sketch::NEGATIVE_STORE_BYTES +
+                                   2 * SmallBlocks::BLOCK))
+            return dstd::nullopt;
+        auto sketch = Sketch::try_deserialize(
+            reinterpret_cast<const std::uint8_t*>(p), blen);
+        if (sketch) p += blen;
+        return sketch;
     }
     // Counts `n` against the bytes left, then sizes `v` to it.
     template <class V>
     bool resized(V& v, std::size_t n) {
-        if (!count(n)) return false;
-        v.resize(n);
+        if (!count(n) || !asked(v, n)) return false;
+        if constexpr (dstd::detail::PlainTable<typename V::value_type>) {
+            // An empty table has the buckets of its first entries.
+            constexpr std::size_t FIRST =
+                4 * sizeof(typename V::value_type::bucket_type);
+            v.reserve(n);
+            for (std::size_t i = 0; i < n; ++i) {
+                if (!block(FIRST)) return false;
+                v.emplace_back();
+            }
+        } else {
+            v.resize(n);
+        }
         return true;
     }
     // As resized, for each of `vs` in turn.
@@ -282,13 +373,20 @@ struct Reader {
     void get_all(V& v) {
         for (auto& x : v) x = static_cast<typename V::value_type>(get<W>());
     }
-    template <class V>
-    void get_all_bytes(V& v) {
-        for (auto& x : v) x = get_bytes();
+    // Reads `n` texts into the empty `v`.
+    bool get_texts(dstd::Vector<dstd::String>& v, std::size_t n) {
+        if (!count(n) || !room(v, n)) return false;
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::uint64_t size = get<std::uint64_t>();
+            if (!count(size) || !text(size)) return false;
+            v.emplace_back(p, size);
+            p += size;
+        }
+        return true;
     }
     dstd::String get_bytes() {
-        std::uint64_t n = get<std::uint64_t>();
-        if (!count(n)) return {};
+        const std::uint64_t n = get<std::uint64_t>();
+        if (!count(n) || !text(n)) return {};
         dstd::String r(p, n);
         p += n;
         return r;
@@ -313,12 +411,6 @@ struct Reader {
         return true;
     }
 };
-
-dstd::Unexpected<dstd::Error> corrupt_blob() {
-    return common::make_error(
-        common::ErrorCode::InvalidArgument,
-        "agg_deserialize: the blob is truncated or corrupt");
-}
 
 }  // namespace
 
@@ -370,6 +462,9 @@ dstd::Result<UdafSizes> udaf_sizes(const AggState& st) {
         dstd::Result<UdafStates*> table = st.udaf_table(i);
         if (!table) return dstd::Unexpected(std::move(table.error()));
         const bool is_copied = !st.udafs[i].record->is_pod();
+        DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(
+            sizes.each,
+            sizes.each.size() + static_cast<std::size_t>(st.ngroups())));
         for (std::int64_t g = 0; g < st.ngroups(); ++g) {
             const auto size = (*table)->serialized_bytes(g);
             if (!size) return dstd::Unexpected(size.error());
@@ -658,30 +753,20 @@ void put_state(Out& s, const AggState& st, bool compact) {
 
 // The blob of `st`. `held` is the room that the caller has for the state and
 // its blob together, or 0, and `in_use` bytes of it are taken.
-dstd::String serialize_state(const AggState& st, bool compact, std::size_t held,
-                             std::size_t in_use) {
-    dstd::String s;
-    // An error stays in the state for agg_check, and the blob is empty.
-    if (dstd::Result<void> fits = check_lists(st); !fits) {
-        st.udaf_note(std::move(fits.error()));
-        return s;
-    }
+dstd::Result<dstd::String> serialize_state(const AggState& st, bool compact,
+                                           std::size_t held,
+                                           std::size_t in_use) {
+    const memory::detail::GrantedScope granted;
+    DFTRACER_UTILS_TRY_VOID(agg_check(st));
+    DFTRACER_UTILS_TRY_VOID(check_lists(st));
     ByteCount count;
     put_state(count, st, compact);
     UdafSizes sizes;
     dstd::Optional<memory::Reservation> room;
     if (st.has_udaf) {
-        auto each = udaf_sizes(st);
-        if (!each) {
-            st.udaf_note(std::move(each.error()));
-            return s;
-        }
-        sizes = std::move(*each);
+        DFTRACER_UTILS_TRY(sizes, udaf_sizes(st));
         const std::size_t others = count.bytes;
-        if (auto counted = put_udafs(count, st, sizes.each); !counted) {
-            st.udaf_note(std::move(counted.error()));
-            return s;
-        }
+        DFTRACER_UTILS_TRY_VOID(put_udafs(count, st, sizes.each));
         // A UDAF can write far more than the state holds.
         const std::size_t before =
             held == 0
@@ -690,21 +775,17 @@ dstd::String serialize_state(const AggState& st, bool compact, std::size_t held,
         const std::size_t made = dstd::bits::add_sat<std::size_t>(
             count.bytes - others, sizes.scratch);
         room = room_past(held, dstd::bits::add_sat(before, made));
-        if (!room) {
-            st.udaf_note(dstd::Error::from_format<
-                         "group_by: no memory for {} bytes of stored udaf "
-                         "states">(dstd::Condition::OutOfMemory, made));
-            return s;
-        }
+        if (!room)
+            return dstd::Error::from_format<
+                "group_by: no memory for {} bytes of stored udaf states">(
+                dstd::Condition::OutOfMemory, made);
     }
-    s.reserve(count.bytes);
+    Blob s;
+    DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(s.text, count.bytes));
+    DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(s.sorted, count.members));
     put_state(s, st, compact);
-    if (st.has_udaf)
-        if (auto wrote = put_udafs(s, st, sizes.each); !wrote) {
-            st.udaf_note(std::move(wrote.error()));
-            return dstd::String();
-        }
-    return s;
+    if (st.has_udaf) DFTRACER_UTILS_TRY_VOID(put_udafs(s, st, sizes.each));
+    return std::move(s.text);
 }
 
 }  // namespace
@@ -715,12 +796,13 @@ std::size_t agg_blob_bytes(const AggState& st, bool compact) {
     return count.bytes;
 }
 
-dstd::String agg_serialize(const AggState& st, bool compact) {
+dstd::Result<dstd::String> agg_serialize(const AggState& st, bool compact) {
     return serialize_state(st, compact, 0, 0);
 }
 
-dstd::String agg_serialize_piece(const AggState& piece, std::size_t held,
-                                 std::size_t in_use) {
+dstd::Result<dstd::String> agg_serialize_piece(const AggState& piece,
+                                               std::size_t held,
+                                               std::size_t in_use) {
     return serialize_state(piece, true, held, in_use);
 }
 
@@ -767,6 +849,7 @@ static bool read_op(Reader& r, AggOp& out) {
 
 dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
                                           const AggState* like) {
+    const memory::detail::GrantedScope granted;
     Reader r{blob.data(), blob.data() + blob.size()};
     const bool marked =
         blob.size() >= sizeof(COMPACT_MAGIC) &&
@@ -781,29 +864,28 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
     const std::uint32_t ns = r.get<std::uint32_t>();
     const std::uint32_t nkeys = r.get<std::uint32_t>();
     st->nkeys = nkeys;
-    if (!r.resized(st->key_is_bytes, nkeys)) return corrupt_blob();
+    if (!r.resized(st->key_is_bytes, nkeys)) return r.failure();
     r.get_all<std::uint8_t>(st->key_is_bytes);
     if (!read_enum_column(r, st->key_domain, nkeys, FieldStatDomain::F64))
-        return corrupt_blob();
+        return r.failure();
     if (!read_enum_column(r, st->key_type, nkeys, TypeId::Map))
-        return corrupt_blob();
-    if (!r.resized(st->key_json, nkeys)) return corrupt_blob();
+        return r.failure();
+    if (!r.resized(st->key_json, nkeys)) return r.failure();
     for (std::uint32_t k = 0; k < nkeys; ++k)
         st->key_json[k] = r.get<std::uint8_t>() != 0;
-    if (!r.resized(st->key_time_unit, nkeys)) return corrupt_blob();
+    if (!r.resized(st->key_time_unit, nkeys)) return r.failure();
     for (std::uint32_t k = 0; k < nkeys; ++k)
         st->key_time_unit[k] = read_time_unit(r);
-    if (!r.resized(st->key_timezone, nkeys)) return corrupt_blob();
+    if (!r.resized(st->key_timezone, nkeys)) return r.failure();
     for (std::uint32_t k = 0; k < nkeys; ++k)
         st->key_timezone[k] = r.get_bytes();
-    if (!read_i32_column(r, st->key_byte_width, nkeys)) return corrupt_blob();
+    if (!read_i32_column(r, st->key_byte_width, nkeys)) return r.failure();
     if (!read_i32_column(r, st->key_decimal_precision, nkeys))
-        return corrupt_blob();
-    if (!read_i32_column(r, st->key_decimal_scale, nkeys))
-        return corrupt_blob();
-    if (!r.resized(st->specs, ns)) return corrupt_blob();
+        return r.failure();
+    if (!read_i32_column(r, st->key_decimal_scale, nkeys)) return r.failure();
+    if (!r.resized(st->specs, ns)) return r.failure();
     for (std::uint32_t i = 0; i < ns; ++i) {
-        if (!read_op(r, st->specs[i].op)) return corrupt_blob();
+        if (!read_op(r, st->specs[i].op)) return r.failure();
         st->specs[i].value_col = r.get<std::int32_t>();
         st->specs[i].out = r.get_bytes();
         st->specs[i].param = r.get<double>();
@@ -814,7 +896,7 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
             const double p = st->specs[i].param;
             if (!(p >= 0.0 && p <= static_cast<double>(TypeId::Map) + 1.0) ||
                 (p >= 2.0 && p != static_cast<double>(static_cast<int>(p))))
-                return corrupt_blob();
+                return r.failure();
         }
         if (st->specs[i].op == AggOp::Quantile) {
             const std::int32_t word = r.get<std::int32_t>();
@@ -824,7 +906,7 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
                 interp > static_cast<std::int32_t>(Interpolation::Midpoint) ||
                 form < static_cast<std::int32_t>(QuantileForm::PandasGroup) ||
                 form > static_cast<std::int32_t>(QuantileForm::Numpy))
-                return corrupt_blob();
+                return r.failure();
             st->specs[i].interp = static_cast<Interpolation>(interp);
             st->specs[i].form = static_cast<QuantileForm>(form);
         }
@@ -832,34 +914,35 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
         st->specs[i].fn = r.get_bytes();
         const std::uint32_t nargs = r.get<std::uint32_t>();
         if (!r.count(std::uint64_t{nargs} * sizeof(std::int32_t)))
-            return corrupt_blob();
-        st->specs[i].args.resize(nargs);
+            return r.failure();
+        if (!r.resized(st->specs[i].args, nargs)) return r.failure();
         for (std::uint32_t a = 0; a < nargs; ++a)
             st->specs[i].args[a] = r.get<std::int32_t>();
     }
+    if (r.bad) return r.failure();
     st->init_layout();
     if (!st->init_error.empty())
         return common::make_error(common::ErrorCode::InvalidArgument,
                                   st->init_error);
     const std::uint32_t nf = r.get<std::uint32_t>();
-    if (nf != st->nf) return corrupt_blob();
-    if (!r.resized(st->field_domain, nf)) return corrupt_blob();
+    if (nf != st->nf) return r.failure();
+    if (!r.resized(st->field_domain, nf)) return r.failure();
     for (std::uint32_t i = 0; i < nf; ++i)
         st->field_domain[i] =
             static_cast<FieldStatDomain>(r.get<std::uint8_t>());
-    if (!r.resized(st->field_type, nf)) return corrupt_blob();
-    st->field_time_unit.resize(nf);
-    st->field_timezone.resize(nf);
+    if (!r.resized(st->field_type, nf)) return r.failure();
+    if (!r.all_resized(nf, st->field_time_unit, st->field_timezone))
+        return r.failure();
     for (std::uint32_t i = 0; i < nf; ++i) {
         const std::uint8_t t = r.get<std::uint8_t>();
-        if (t > static_cast<std::uint8_t>(TypeId::Map)) return corrupt_blob();
+        if (t > static_cast<std::uint8_t>(TypeId::Map)) return r.failure();
         st->field_type[i] = static_cast<TypeId>(t);
         st->field_time_unit[i] = read_time_unit(r);
         st->field_timezone[i] = r.get_bytes();
     }
-    if (st->has_fl != r.flag()) return corrupt_blob();
+    if (st->has_fl != r.flag()) return r.failure();
     if (st->has_fl) {
-        if (!r.resized(st->field_is_str, nf)) return corrupt_blob();
+        if (!r.resized(st->field_is_str, nf)) return r.failure();
         r.get_all<std::uint8_t>(st->field_is_str);
     } else {
         // The flag follows the type, so a blob with no first or last keeps
@@ -867,43 +950,43 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
         for (std::uint32_t i = 0; i < nf; ++i)
             st->field_is_str[i] = is_text_field_type(st->field_type[i]) ? 1 : 0;
     }
-    if (!r.resized(st->field_json, nf)) return corrupt_blob();
+    if (!r.resized(st->field_json, nf)) return r.failure();
     r.get_all<std::uint8_t>(st->field_json);
-    if (!r.count(st->raw_form.size())) return corrupt_blob();
+    if (!r.count(st->raw_form.size())) return r.failure();
     for (RawForm& f : st->raw_form) {
         const std::uint8_t v = r.get<std::uint8_t>();
         if (v > static_cast<std::uint8_t>(RawForm::Float32) ||
             (f == RawForm::None) != (v == 0))
-            return corrupt_blob();
+            return r.failure();
         f = static_cast<RawForm>(v);
     }
     const std::int64_t ng = r.get<std::int64_t>();
-    if (ng < 0) return corrupt_blob();
+    if (ng < 0) return r.failure();
     if (!r.all_resized(nkeys, st->ikey_cols, st->skey_cols, st->nkey_cols))
-        return corrupt_blob();
+        return r.failure();
     const auto groups = static_cast<std::size_t>(ng);
     for (std::uint32_t k = 0; k < nkeys; ++k) {
         if (st->key_is_bytes[k]) {
-            if (!r.resized(st->skey_cols[k], groups)) return corrupt_blob();
-            r.get_all_bytes(st->skey_cols[k]);
+            if (!r.get_texts(st->skey_cols[k], groups)) return r.failure();
         } else {
-            if (!r.resized(st->ikey_cols[k], groups)) return corrupt_blob();
+            if (!r.resized(st->ikey_cols[k], groups)) return r.failure();
             r.get_all<std::int64_t>(st->ikey_cols[k]);
         }
-        if (!r.resized(st->nkey_cols[k], groups)) return corrupt_blob();
+        if (!r.resized(st->nkey_cols[k], groups)) return r.failure();
         r.get_all<std::uint8_t>(st->nkey_cols[k]);
     }
-    st->rebuild_key_buckets(ng);
-    if (!r.resized(st->counts, static_cast<std::size_t>(ng)))
-        return corrupt_blob();
+    if (!r.resized(st->counts, groups)) return r.failure();
     r.get_all<std::uint64_t>(st->counts);
-    if (!r.count(groups * nf)) return corrupt_blob();
+    DFTRACER_UTILS_TRY_VOID(st->reserve_index(groups));
+    st->rebuild_key_buckets();
+    if (!r.count(groups * nf)) return r.failure();
     if (st->has_light_form()) {
         st->light_on = true;
         st->init_light();
+        if (!r.asked(st->light, groups * st->light_stride)) return r.failure();
         st->light.resize(groups * st->light_stride);
-    } else {
-        st->fstats.resize(groups * nf);
+    } else if (!r.resized(st->fstats, groups * nf)) {
+        return r.failure();
     }
     constexpr double MOST = std::numeric_limits<double>::max();
     for (std::size_t g = 0; g < groups; ++g)
@@ -914,10 +997,14 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
                 st->float_bound = std::max(st->float_bound,
                                            is_known ? std::fabs(f.sum) : MOST);
             }
-            if (st->light_on && !st->light_holds(fj, f)) st->settle_light();
+            if (st->light_on && !st->light_holds(fj, f))
+                DFTRACER_UTILS_TRY_VOID(st->settle_light());
             if (!st->light_on) {
                 st->fstats[g * nf + fj] = f;
             } else if (f.n != 0) {
+                if (f.ecarry != 0)
+                    DFTRACER_UTILS_TRY_VOID(
+                        dstd::try_reserve_next(st->light_carry));
                 st->light_store(g, fj, f, 0, nullptr);
                 const std::int64_t top =
                     f.domain == FieldStatDomain::I64 ? f.emin : f.emax;
@@ -927,43 +1014,41 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
     if (st->has_fl) {
         const std::size_t sz = static_cast<std::size_t>(ng) * nf;
         if (!r.all_resized(sz, st->fl_first, st->fl_last, st->fl_first_idx,
-                           st->fl_last_idx, st->fl_first_s, st->fl_last_s))
-            return corrupt_blob();
+                           st->fl_last_idx))
+            return r.failure();
         r.get_all<std::uint64_t>(st->fl_first);
         r.get_all<std::uint64_t>(st->fl_last);
         r.get_all<std::int64_t>(st->fl_first_idx);
         r.get_all<std::int64_t>(st->fl_last_idx);
-        r.get_all_bytes(st->fl_first_s);
-        r.get_all_bytes(st->fl_last_s);
+        if (!r.get_texts(st->fl_first_s, sz) || !r.get_texts(st->fl_last_s, sz))
+            return r.failure();
     }
     if (st->has_sketch) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_sketch;
-        if (!r.get_sketches<DDSketch>(st->sketches, sz)) return corrupt_blob();
+        if (!r.get_sketches<DDSketch>(st->sketches, sz)) return r.failure();
     }
     if (st->has_msk) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_msk;
-        if (!r.get_sketches<MergeSketch>(st->msk, sz)) return corrupt_blob();
+        if (!r.get_sketches<MergeSketch>(st->msk, sz)) return r.failure();
     }
-    if (st->has_arg != r.flag()) return corrupt_blob();
+    if (st->has_arg != r.flag()) return r.failure();
     if (st->has_arg) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_arg;
         const std::size_t rz = static_cast<std::size_t>(ng) * st->n_arg_repr;
-        if (!r.all_resized(sz, st->arg_by, st->arg_has, st->arg_row) ||
-            !r.resized(st->arg_repr, rz))
-            return corrupt_blob();
+        if (!r.all_resized(sz, st->arg_by, st->arg_has, st->arg_row))
+            return r.failure();
         r.get_all<std::uint64_t>(st->arg_by);
         r.get_all<std::uint8_t>(st->arg_has);
         for (const std::uint8_t kind : st->arg_has)
-            if (kind > 3) return corrupt_blob();
+            if (kind > 3) return r.failure();
         r.get_all<std::int64_t>(st->arg_row);
-        r.get_all_bytes(st->arg_repr);
+        if (!r.get_texts(st->arg_repr, rz)) return r.failure();
     }
-    if (st->has_set != r.flag()) return corrupt_blob();
+    if (st->has_set != r.flag()) return r.failure();
     if (st->has_set) {
         for (std::size_t slot = 0; slot < st->n_set; ++slot) {
             const std::uint8_t t = r.get<std::uint8_t>();
-            if (t > static_cast<std::uint8_t>(TypeId::Map))
-                return corrupt_blob();
+            if (t > static_cast<std::uint8_t>(TypeId::Map)) return r.failure();
             DataType& et = st->set_elem_type[slot];
             et.id = static_cast<TypeId>(t);
             et.set_time_unit(read_time_unit(r));
@@ -974,7 +1059,7 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
                 (precision < 1 || precision > DECIMAL128_MAX_PRECISION ||
                  scale < -DECIMAL128_MAX_PRECISION ||
                  scale > DECIMAL128_MAX_PRECISION))
-                return corrupt_blob();
+                return r.failure();
             et.set_decimal(precision, scale);
         }
         // A typed Decimal128 set holds 16 raw bytes per value.
@@ -985,31 +1070,32 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
                     TypeId::Decimal128)
                 raw16[static_cast<std::size_t>(st->spec_set[s])] = 1;
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_set;
-        if (!r.resized(st->sets, sz)) return corrupt_blob();
+        if (!r.resized(st->sets, sz)) return r.failure();
         for (std::size_t i = 0; i < sz; ++i) {
             const std::uint32_t cnt = r.get<std::uint32_t>();
-            if (!r.count(cnt)) return corrupt_blob();
+            if (!r.count(cnt) || !r.room(st->sets[i], cnt)) return r.failure();
             const bool fixed16 = raw16[i % st->n_set] != 0;
             for (std::uint32_t j = 0; j < cnt; ++j) {
                 dstd::String v = r.get_bytes();
-                if (fixed16 && v.size() != 16) return corrupt_blob();
+                if (fixed16 && v.size() != 16) return r.failure();
                 st->sets[i].insert(std::move(v));
             }
         }
     }
-    if (st->has_occ != r.flag()) return corrupt_blob();
+    if (st->has_occ != r.flag()) return r.failure();
     if (st->has_occ) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_occ;
         if (!r.all_resized(sz, st->occ_total, st->occ_ts, st->occ_te,
                            st->occ_deltas))
-            return corrupt_blob();
+            return r.failure();
         r.get_all<std::uint64_t>(st->occ_total);
         r.get_all<std::uint64_t>(st->occ_ts);
         r.get_all<std::uint64_t>(st->occ_te);
         for (std::size_t i = 0; i < sz; ++i) {
             const std::uint64_t cnt = r.get<std::uint64_t>();
-            if (!r.count(static_cast<std::size_t>(cnt))) return corrupt_blob();
-            st->occ_deltas[i].reserve(static_cast<std::size_t>(cnt));
+            if (!r.count(cnt) ||
+                !r.room(st->occ_deltas[i], static_cast<std::size_t>(cnt)))
+                return r.failure();
             for (std::uint64_t j = 0; j < cnt; ++j) {
                 const std::uint64_t t = r.get<std::uint64_t>();
                 const std::int64_t dlt = r.get<std::int64_t>();
@@ -1023,54 +1109,58 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
     if (st->has_dyn) {
         st->float_bound = MOST;
         const std::uint32_t nd = r.get<std::uint32_t>();
-        if (nd == 0) return corrupt_blob();
-        if (!r.resized(st->dyn_specs, nd)) return corrupt_blob();
+        if (nd == 0) return r.failure();
+        if (!r.resized(st->dyn_specs, nd)) return r.failure();
         for (std::uint32_t i = 0; i < nd; ++i) {
-            if (!read_op(r, st->dyn_specs[i].op)) return corrupt_blob();
+            if (!read_op(r, st->dyn_specs[i].op)) return r.failure();
             st->dyn_specs[i].param = r.get<double>();
             st->dyn_specs[i].out_prefix = r.get_bytes();
         }
         bool sketch = false;
         for (const AggDynSpec& d : st->dyn_specs)
             if (d.op == AggOp::Pct) sketch = true;
-        if ((r.get<std::uint8_t>() != 0) != sketch) return corrupt_blob();
+        if ((r.get<std::uint8_t>() != 0) != sketch) return r.failure();
         st->dyn_has_sketch = sketch;
         // The light record the specs need is derived after them, as init_layout
         // saw none.
         st->dyn_light_layout();
-        if (r.left() < sizeof(DYN_FULL_MAGIC)) return corrupt_blob();
+        if (r.left() < sizeof(DYN_FULL_MAGIC)) return r.failure();
         const bool light_cells =
             std::memcmp(r.p, DYN_LIGHT_MAGIC, sizeof(DYN_LIGHT_MAGIC)) == 0;
         if (!r.expect(light_cells ? DYN_LIGHT_MAGIC : DYN_FULL_MAGIC))
-            return corrupt_blob();
-        if (light_cells && !st->dyn_light_ok) return corrupt_blob();
+            return r.failure();
+        if (light_cells && !st->dyn_light_ok) return r.failure();
         const std::uint32_t nnames = r.get<std::uint32_t>();
-        if (!r.count(nnames)) return corrupt_blob();
-        st->dyn_names.reserve(nnames);
-        st->dyn_domain.reserve(nnames);
+        if (!r.count(nnames) || !r.room(st->dyn_names, nnames) ||
+            !r.room(st->dyn_domain, nnames) || !r.room(st->dyn_ids, nnames))
+            return r.failure();
         for (std::uint32_t i = 0; i < nnames; ++i) {
             const dstd::String name = r.get_bytes();
             const auto dom =
                 static_cast<FieldStatDomain>(r.get<std::uint8_t>());
-            if (dom > FieldStatDomain::F64) return corrupt_blob();
+            if (dom > FieldStatDomain::F64) return r.failure();
+            // The state keeps the name two times.
+            if (!r.block(2 * (name.size() + SmallBlocks::BLOCK)))
+                return r.failure();
             // A repeated name would break the id -> name mapping.
-            if (st->dyn_intern(name, dom) != i) return corrupt_blob();
+            if (st->dyn_intern(name, dom) != i) return r.failure();
         }
-        if (!r.count(static_cast<std::size_t>(ng))) return corrupt_blob();
+        if (!r.count(static_cast<std::size_t>(ng))) return r.failure();
         if (light_cells) {
             const std::uint8_t mask = r.get<std::uint8_t>();
             const std::uint8_t stride = r.get<std::uint8_t>();
             if (mask != st->dyn_light_mask || stride != st->dyn_light_stride)
-                return corrupt_blob();
+                return r.failure();
             st->dyn_light_on = true;
-            st->dyn_light.resize(static_cast<std::size_t>(ng));
+            if (!r.resized(st->dyn_light, groups)) return r.failure();
             for (std::int64_t g = 0; g < ng; ++g) {
                 DynLightCells& cells =
                     st->dyn_light[static_cast<std::size_t>(g)];
                 const std::uint64_t nw = r.get<std::uint64_t>();
-                if (!r.count_cells(nw)) return corrupt_blob();
-                if (nw % st->dyn_light_stride != 0) return corrupt_blob();
-                cells.words.resize(static_cast<std::size_t>(nw));
+                if (!r.count_cells(nw)) return r.failure();
+                if (nw % st->dyn_light_stride != 0) return r.failure();
+                if (!r.resized(cells.words, static_cast<std::size_t>(nw)))
+                    return r.failure();
                 std::uint32_t prev = 0;
                 for (std::uint64_t j = 0; j < nw; ++j) {
                     cells.words[static_cast<std::size_t>(j)] =
@@ -1081,61 +1171,60 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
                         cells.words[static_cast<std::size_t>(j)] &
                         DYN_LIGHT_ID);
                     if (id >= nnames || (j != 0 && id <= prev))
-                        return corrupt_blob();
+                        return r.failure();
                     prev = id;
                 }
                 const std::uint64_t nc = r.get<std::uint64_t>();
-                if (!r.count_cells(nc)) return corrupt_blob();
-                cells.carry.reserve(static_cast<std::size_t>(nc));
+                if (!r.count_cells(nc) ||
+                    !r.room(cells.carry, static_cast<std::size_t>(nc)))
+                    return r.failure();
                 for (std::uint64_t j = 0; j < nc; ++j) {
                     const std::uint32_t id = r.get<std::uint32_t>();
                     const std::int64_t wrap = r.get<std::int64_t>();
                     if (id >= nnames || wrap == 0 ||
                         (!cells.carry.empty() &&
                          cells.carry.back().first >= id))
-                        return corrupt_blob();
+                        return r.failure();
                     cells.carry.emplace_back(id, wrap);
                 }
             }
         } else {
-            st->dyn_fs.resize(static_cast<std::size_t>(ng));
+            if (!r.resized(st->dyn_fs, groups)) return r.failure();
             for (std::int64_t g = 0; g < ng; ++g) {
                 const std::uint64_t cnt = r.get<std::uint64_t>();
-                if (!r.count_cells(cnt)) return corrupt_blob();
                 dstd::Vector<DynCell>& cells =
                     st->dyn_fs[static_cast<std::size_t>(g)];
-                cells.reserve(static_cast<std::size_t>(cnt));
+                if (!r.count_cells(cnt) ||
+                    !r.room(cells, static_cast<std::size_t>(cnt)))
+                    return r.failure();
                 for (std::uint64_t j = 0; j < cnt; ++j) {
                     const std::uint32_t id = r.get<std::uint32_t>();
                     FieldStat fs = r.get_stat(compact);
                     // The cells are written in id order and must stay in it.
                     if (id >= nnames ||
                         (!cells.empty() && cells.back().id >= id))
-                        return corrupt_blob();
+                        return r.failure();
                     cells.push_back(DynCell{std::move(fs), id});
                 }
             }
         }
         if (st->dyn_has_sketch) {
             if (!r.resized(st->dyn_sketch, static_cast<std::size_t>(ng)))
-                return corrupt_blob();
+                return r.failure();
             for (std::int64_t g = 0; g < ng; ++g) {
                 const std::uint64_t cnt = r.get<std::uint64_t>();
-                if (!r.count_cells(cnt)) return corrupt_blob();
                 dstd::Vector<DynSketchCell>& cells =
                     st->dyn_sketch[static_cast<std::size_t>(g)];
-                cells.reserve(static_cast<std::size_t>(cnt));
+                if (!r.count_cells(cnt) ||
+                    !r.room(cells, static_cast<std::size_t>(cnt)))
+                    return r.failure();
                 for (std::uint64_t j = 0; j < cnt; ++j) {
                     const std::uint32_t id = r.get<std::uint32_t>();
-                    const std::uint32_t blen = r.get<std::uint32_t>();
-                    if (!r.count(blen)) return corrupt_blob();
-                    auto sk = DDSketch::try_deserialize(
-                        reinterpret_cast<const std::uint8_t*>(r.p), blen);
-                    if (!sk) return corrupt_blob();
-                    r.p += blen;
+                    auto sk = r.get_sketch<DDSketch>();
+                    if (!sk) return r.failure();
                     if (id >= nnames ||
                         (!cells.empty() && cells.back().id >= id))
-                        return corrupt_blob();
+                        return r.failure();
                     cells.push_back(DynSketchCell{std::move(*sk), id});
                 }
             }
@@ -1143,113 +1232,112 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
     }
     if (st->has_apos) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_apos;
-        if (!r.count(sz * 17)) return corrupt_blob();
-        st->apos_bits.resize(sz);
-        st->apos_rank.resize(sz);
-        st->apos_dom.resize(sz);
+        if (!r.count(sz * 17) ||
+            !r.all_resized(sz, st->apos_bits, st->apos_rank, st->apos_dom))
+            return r.failure();
         r.get_all<std::uint64_t>(st->apos_bits);
         r.get_all<std::int64_t>(st->apos_rank);
         for (std::size_t i = 0; i < sz; ++i) {
             st->apos_dom[i] = r.get<std::uint8_t>();
-            if (st->apos_dom[i] > 3) return corrupt_blob();
+            if (st->apos_dom[i] > 3) return r.failure();
         }
     }
     if (st->has_bw) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_bw;
-        if (!r.count(st->n_bw * 2 + sz * 9)) return corrupt_blob();
+        if (!r.count(st->n_bw * 2 + sz * 9)) return r.failure();
         for (std::size_t i = 0; i < st->n_bw; ++i) {
             const std::uint8_t t = r.get<std::uint8_t>();
-            if (t > static_cast<std::uint8_t>(TypeId::Map))
-                return corrupt_blob();
+            if (t > static_cast<std::uint8_t>(TypeId::Map)) return r.failure();
             st->bw_type[i] = static_cast<TypeId>(t);
         }
         for (std::size_t i = 0; i < st->n_bw; ++i) {
             st->bw_sign[i] = r.get<std::uint8_t>();
             if (st->bw_sign[i] > (BW_NEG | BW_BIG | BW_MIXED))
-                return corrupt_blob();
+                return r.failure();
         }
-        st->bw_acc.resize(sz);
-        st->bw_seen.resize(sz);
+        if (!r.all_resized(sz, st->bw_acc, st->bw_seen)) return r.failure();
         r.get_all<std::uint64_t>(st->bw_acc);
         for (std::size_t i = 0; i < sz; ++i) {
             st->bw_seen[i] = r.get<std::uint8_t>();
-            if (st->bw_seen[i] > 1) return corrupt_blob();
+            if (st->bw_seen[i] > 1) return r.failure();
         }
     }
-    if (st->has_bitor != r.flag()) return corrupt_blob();
+    if (st->has_bitor != r.flag()) return r.failure();
     if (st->has_bitor) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_bitor;
-        if (!r.resized(st->bitor_acc, sz)) return corrupt_blob();
+        if (!r.resized(st->bitor_acc, sz)) return r.failure();
         r.get_all<std::uint64_t>(st->bitor_acc);
     }
-    if (st->has_prod != r.flag()) return corrupt_blob();
+    if (st->has_prod != r.flag()) return r.failure();
     if (st->has_prod) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_prod;
-        if (!r.resized(st->prod_acc, sz)) return corrupt_blob();
+        if (!r.resized(st->prod_acc, sz)) return r.failure();
         r.get_all<double>(st->prod_acc);
     }
-    if (st->has_qv != r.flag()) return corrupt_blob();
+    if (st->has_qv != r.flag()) return r.failure();
     if (st->has_qv) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_qv;
-        if (!r.resized(st->qv, sz)) return corrupt_blob();
+        if (!r.resized(st->qv, sz)) return r.failure();
         for (std::size_t i = 0; i < sz; ++i) {
             const std::uint64_t cnt = r.get<std::uint64_t>();
-            if (cnt > r.left() / sizeof(double)) return corrupt_blob();
-            grow_list(st->qv[i], static_cast<std::size_t>(cnt));
+            if (cnt > r.left() / sizeof(double) ||
+                !r.list_of(st->qv[i], static_cast<std::size_t>(cnt)))
+                return r.failure();
             st->qv[i].resize(static_cast<std::size_t>(cnt));
             for (double& v : st->qv[i]) v = r.get<double>();
         }
     }
-    if (st->has_kmv != r.flag()) return corrupt_blob();
+    if (st->has_kmv != r.flag()) return r.failure();
     if (st->has_kmv) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_kmv;
-        if (!r.resized(st->kmv, sz)) return corrupt_blob();
+        if (!r.resized(st->kmv, sz)) return r.failure();
         for (std::size_t i = 0; i < sz; ++i) {
             const std::uint32_t cnt = r.get<std::uint32_t>();
-            if (!r.count(cnt)) return corrupt_blob();
+            if (!r.count(cnt)) return r.failure();
             for (std::uint32_t j = 0; j < cnt; ++j) {
                 const std::uint64_t h = r.get<std::uint64_t>();
+                if (!r.node<KmvMap>()) return r.failure();
                 st->kmv[i].emplace(h, r.get_bytes());
             }
         }
     }
-    if (st->has_lst != r.flag()) return corrupt_blob();
+    if (st->has_lst != r.flag()) return r.failure();
     if (st->has_lst) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_lst;
-        if (!r.resized(st->lst, sz)) return corrupt_blob();
+        if (!r.resized(st->lst, sz)) return r.failure();
         for (std::size_t i = 0; i < sz; ++i) {
             const std::uint32_t head = r.get<std::uint32_t>();
             const bool has_kinds = (head & LIST_HAS_KINDS) != 0;
             const std::uint32_t cnt = head & ~LIST_HAS_KINDS;
-            if (!r.count(cnt)) return corrupt_blob();
-            grow_list(st->lst[i], cnt);
+            if (!r.count(cnt) || !r.list_of(st->lst[i], cnt))
+                return r.failure();
             for (std::uint32_t j = 0; j < cnt; ++j) {
                 OrderKey by{r.get<std::uint64_t>(), 1};
                 if (has_kinds) by.kind = r.get<std::uint8_t>();
-                if (by.kind < 1 || by.kind > 3) return corrupt_blob();
+                if (by.kind < 1 || by.kind > 3) return r.failure();
                 st->lst[i].emplace_back(by, r.get_bytes());
             }
         }
     }
-    if (st->has_ss != r.flag()) return corrupt_blob();
+    if (st->has_ss != r.flag()) return r.failure();
     if (st->has_ss) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_ss;
-        if (!r.resized(st->ss_counters, sz)) return corrupt_blob();
+        if (!r.resized(st->ss_counters, sz)) return r.failure();
         for (std::size_t i = 0; i < sz; ++i) {
             const std::uint32_t cnt = r.get<std::uint32_t>();
-            if (!r.count(cnt)) return corrupt_blob();
+            if (!r.count(cnt)) return r.failure();
             for (std::uint32_t j = 0; j < cnt; ++j) {
                 dstd::String v = r.get_bytes();
+                if (!r.node<SpaceSavingMap>()) return r.failure();
                 st->ss_counters[i].emplace(std::move(v),
                                            r.get<std::uint64_t>());
             }
         }
     }
-    if (st->has_co != r.flag()) return corrupt_blob();
+    if (st->has_co != r.flag()) return r.failure();
     if (st->has_co) {
         const std::size_t sz = static_cast<std::size_t>(ng) * st->n_co;
-        if (!r.count(sz * 64)) return corrupt_blob();
-        st->co.resize(sz);
+        if (!r.count(sz * 64) || !r.resized(st->co, sz)) return r.failure();
         for (std::size_t i = 0; i < sz; ++i) {
             CoStat& c = st->co[i];
             c.n = r.get<std::uint64_t>();
@@ -1266,16 +1354,15 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
         AggState::UdafSlot& slot = st->udafs[i];
         if (r.get<std::uint8_t>() == 0) continue;
         const std::uint32_t nargs = r.get<std::uint32_t>();
-        if (!r.count(nargs)) return corrupt_blob();
+        if (!r.count(nargs)) return r.failure();
         dstd::Vector<DataType> types;
         for (std::uint32_t a = 0; a < nargs; ++a) {
             const std::uint8_t t = r.get<std::uint8_t>();
-            if (t > static_cast<std::uint8_t>(TypeId::Map))
-                return corrupt_blob();
+            if (t > static_cast<std::uint8_t>(TypeId::Map)) return r.failure();
             slot.arg_types.push_back(static_cast<TypeId>(t));
             types.push_back(scalar(static_cast<TypeId>(t)));
         }
-        if (r.bad) return corrupt_blob();
+        if (r.bad) return r.failure();
         const AggState::UdafSlot* seen =
             like != nullptr && like->has_udaf && i < like->udafs.size()
                 ? &like->udafs[i]
@@ -1297,13 +1384,13 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
             return grown.error();
         for (std::int64_t g = 0; g < ng; ++g) {
             const dstd::String bytes = r.get_bytes();
-            if (r.bad) return corrupt_blob();
+            if (r.bad) return r.failure();
             if (dstd::Result<void> done = (*table)->deserialize(g, bytes);
                 !done)
                 return done.error();
         }
     }
-    if (r.bad || r.p != r.end) return corrupt_blob();
+    if (r.bad || r.p != r.end) return r.failure();
     // With no key column and no group the state saw no batch, and the first one
     // gives it its keys.
     st->inited = nkeys != 0 || ng != 0;

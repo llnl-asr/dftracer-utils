@@ -20,7 +20,9 @@
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/pool.h>
+#include <dftracer/utils/memory/settings.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -33,6 +35,13 @@
 #endif
 
 namespace dftracer::utils::dataframe::ops {
+
+/// For work on the states of `pool`, whose room the group-by has asked for.
+struct StateScope {
+    explicit StateScope(memory::Pool& pool) : in_pool(pool) {}
+    const memory::detail::Scope in_pool;
+    const memory::detail::GrantedScope granted;
+};
 
 /// The values of the one Int64 key of a group-by that wants its groups in key
 /// order. They are `step` apart.
@@ -441,7 +450,7 @@ class GroupByOp final {
     // selections of a filter: the bytes of their flat copies, and the copies.
     // The price of a column that is there whole has its copy.
     std::size_t flat_need(const Morsel& m) const;
-    void make_flat(Morsel& m) const;
+    dstd::Result<void> make_flat(Morsel& m) const;
     template <class F>
     void each_input(F&& fn) const;
     dstd::Vector<const Series*> pick(const Morsel& m,
@@ -505,15 +514,15 @@ class GroupByOp final {
     bool can_pair() const {
         return !serial_ && pass_.part.depth < 0 && partials_.size() > 2;
     }
-    void merge_partials();
-    void merge_first();
+    dstd::Result<void> merge_partials();
+    dstd::Result<void> merge_first();
     void take_first();
     dstd::Result<void> count_merge();
 
-    dstd::Optional<GroupWork> next_work();
+    dstd::Result<dstd::Optional<GroupWork>> next_work();
     dstd::Result<void> do_work(const GroupWork& work, std::uint64_t bytes);
     GroupWork merge_work() const;
-    GroupWork fold_work();
+    dstd::Result<GroupWork> fold_work();
     // None when no group closes.
     dstd::Optional<GroupWork> close_work();
     dstd::Result<void> close_groups();
@@ -528,8 +537,8 @@ class GroupByOp final {
     Added worst(dstd::Span<const Morsel> batch,
                 std::uint64_t most_gain = UINT64_MAX,
                 std::int64_t first = 0) const;
-    Added worst_front(std::int64_t rows,
-                      std::uint64_t most_gain = UINT64_MAX) const;
+    dstd::Result<Added> worst_front(std::int64_t rows,
+                                    std::uint64_t most_gain = UINT64_MAX) const;
     dstd::Result<void> fold_front(std::int64_t rows);
     void drop_front(std::size_t count);
     // What `m` brings in a state of its own that takes `made` and the bins for
@@ -542,13 +551,13 @@ class GroupByOp final {
     // bring.
     dstd::Pair<std::size_t, Added> side_by_side(std::uint64_t bytes) const;
     std::size_t in_look() const;
-    std::int64_t rows_that_fit(std::uint64_t bytes) const;
+    dstd::Result<std::int64_t> rows_that_fit(std::uint64_t bytes) const;
     std::uint64_t merge_need(std::size_t states) const;
     // Notes what the states of `rows` rows took, and what the base did.
     void measure(const Added& of, std::int64_t rows);
     void measure_base();
-    void cut(std::size_t at, std::int64_t rows);
-    void cut_for_partials();
+    dstd::Result<void> cut(std::size_t at, std::int64_t rows);
+    dstd::Result<void> cut_for_partials();
     bool empty_input(Morsel& out) const;
     dstd::Result<void> bind_no_rows();
     // What the UDAF states of the base allocated.
@@ -575,7 +584,7 @@ class GroupByOp final {
     GroupWork output_work() const;
     dstd::Result<void> give_groups(const GroupWork& work, std::uint64_t bytes);
     dstd::Result<DataFrame> finalize(const AggState& st) const;
-    static void flatten(DataFrame& f);
+    static dstd::Result<void> flatten(DataFrame& f);
 
     dstd::Result<void> spill_base();
     dstd::Result<void> open_split();

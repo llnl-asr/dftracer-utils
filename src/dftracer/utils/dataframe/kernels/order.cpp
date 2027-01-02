@@ -180,9 +180,10 @@ int ColumnReader::compare(std::int64_t a, const ColumnReader& other,
     }
 }
 
-dstd::Vector<std::int64_t> order_rows(dstd::Span<const ColumnReader> keys,
-                                      std::int64_t n) {
-    dstd::Vector<std::int64_t> order(static_cast<std::size_t>(n));
+dstd::Result<RowVector> order_rows(dstd::Span<const ColumnReader> keys,
+                                   std::int64_t n) {
+    RowVector order;
+    DFTRACER_UTILS_TRY_VOID(order.try_resize(static_cast<std::size_t>(n)));
     std::iota(order.begin(), order.end(), 0);
     if (keys.empty()) return order;
     std::sort(order.begin(), order.end(), [&](std::int64_t a, std::int64_t b) {

@@ -321,7 +321,9 @@ dstd::Result<dataframe::Series> list_json(const dataframe::Series& list,
         if (auto admitted = dstd::admit(room, offset_bytes, COLUMN_STEP);
             !admitted)
             return admitted.error();
-        flat = dataframe::Series{dataframe::narrow_large_list(flat.handle())};
+        DFTRACER_UTILS_TRY(
+            flat,
+            dataframe::try_entry(dataframe::narrow_large_list, flat.handle()));
     }
     if (!flat.valid())
         return common::make_error<"list column {} has more than 2^31 items">(
@@ -383,9 +385,10 @@ dstd::Result<dataframe::Series> list_json(const dataframe::Series& list,
             room, data.size() + offset_bytes + validity.size(), COLUMN_STEP);
         !admitted)
         return admitted.error();
-    return dataframe::Series{dftu_series_new_string(
-        static_cast<dftu_dtype>(TypeId::String), offsets.data(), data.data(), n,
-        flat.null_count() > 0 ? validity.data() : nullptr)};
+    return dataframe::try_entry(
+        dftu_series_new_string, static_cast<dftu_dtype>(TypeId::String),
+        offsets.data(), data.data(), n,
+        flat.null_count() > 0 ? validity.data() : nullptr);
 }
 
 dstd::Result<OutColumn> prepare_column(const dataframe::DataFrame& frame,

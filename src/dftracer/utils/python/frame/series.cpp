@@ -13,6 +13,8 @@
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/python/core/api_methods.h>
 #include <dftracer/utils/python/core/errors.h>
 #include <dftracer/utils/python/core/list_helpers.h>
@@ -39,7 +41,7 @@ PyTypeObject* g_series_type = &SeriesType;
 void Series_dealloc(SeriesObject* self) {
     if (self->weaklist)
         PyObject_ClearWeakRefs(reinterpret_cast<PyObject*>(self));
-    self->col.~Series();
+    self->col.~HeldSeries();
     Py_TYPE(self)->tp_free(reinterpret_cast<PyObject*>(self));
 }
 
@@ -65,15 +67,14 @@ Series named_like(Series out, const Series& a, const Series& b) {
 }
 
 PyObject* make_series(Series&& col) {
-    if (!col.valid()) {
-        PyErr_SetString(core::g_dft_value_error,
-                        "dataframe kernel produced a null column");
-        return nullptr;
-    }
+    if (!col.valid())
+        return invalid_result(core::g_dft_value_error,
+                              "dataframe kernel produced a null column");
     auto* self = reinterpret_cast<SeriesObject*>(
         g_series_type->tp_alloc(g_series_type, 0));
     if (!self) return nullptr;
-    new (&self->col) Series(std::move(col));
+    new (&self->col) HeldSeries;
+    static_cast<Series&>(self->col) = std::move(col);
     return reinterpret_cast<PyObject*>(self);
 }
 
@@ -282,7 +283,7 @@ PyObject* Series_replace(PyObject* self, PyObject* other) {
         return nullptr;
     }
     return guard([&]() -> PyObject* {
-        a->col = o->share();
+        static_cast<Series&>(a->col) = o->share();
         Py_RETURN_NONE;
     });
 }
@@ -454,27 +455,26 @@ PyObject* Series_with_index(PyObject* self, PyObject* args) {
 // columns, one per level (see Series::locate).
 PyObject* Series_locate(PyObject* self, PyObject* keys_obj) {
     Held held_a(self);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
     dstd::Vector<Series> keys;
     if (!frame::series_list_from_py(keys_obj, "_locate: keys must be Series",
                                     keys))
         return nullptr;
     return frame::located_to_py(
-        core::without_gil(a->length(), [&] { return a->locate(keys); }));
+        without_gil(*a, [&] { return a->locate(keys); }));
 }
 
 // _locate_range(start, stop) -> (offset, length): the rows between two label
 // bounds, each a list of one-row Series per level, empty for an open end.
 PyObject* Series_locate_range(PyObject* self, PyObject* args) {
     Held held_a(self);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
     frame::LocateRangeArgs bounds;
     if (!bounds.parse(args)) return nullptr;
-    return frame::label_span_to_py(core::without_gil(a->length(), [&] {
-        return a->locate_range(bounds.start, bounds.stop);
-    }));
+    return frame::label_span_to_py(without_gil(
+        *a, [&] { return a->locate_range(bounds.start, bounds.stop); }));
 }
 
 // _reindex(keys, method, limit, tolerance, fill) -> Series: the column on the
@@ -482,11 +482,11 @@ PyObject* Series_locate_range(PyObject* self, PyObject* args) {
 // one-row Series or None.
 PyObject* Series_reindex(PyObject* self, PyObject* args) {
     Held held_a(self);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
     frame::ReindexArgs parsed;
     if (!parsed.parse(args)) return nullptr;
-    auto r = core::without_gil(a->length(), [&] {
+    auto r = without_gil(*a, [&] {
         return a->reindex(parsed.keys, parsed.options, parsed.fill);
     });
     if (!r) {
@@ -501,17 +501,18 @@ PyObject* Series_reindex(PyObject* self, PyObject* args) {
 // 3 outer).
 PyObject* Series_align(PyObject* self, PyObject* args) {
     Held held_a(self, Held::Required, true);
-    Series* a = held_a.get();
+    HeldSeries* a = held_a.get();
     if (!a) return nullptr;
     PyObject* other_obj = nullptr;
     int how = 0;
     if (!PyArg_ParseTuple(args, "Oi", &other_obj, &how)) return nullptr;
     Held held_b(other_obj, Held::Required, true);
-    Series* b = held_b.get();
+    HeldSeries* b = held_b.get();
     if (!b) return nullptr;
-    auto r = core::without_gil(a->length() + b->length(), [&] {
-        return dataframe::align_labels(*a, *b,
-                                       static_cast<dataframe::JoinHow>(how));
+    auto r = without_gil({*a, *b}, [&] {
+        return dataframe::named(
+            "align", dataframe::align_labels(
+                         *a, *b, static_cast<dataframe::JoinHow>(how)));
     });
     if (!r) {
         core::set_py_error(r.error());
@@ -1215,18 +1216,29 @@ bool series_list_from_py(PyObject* seq, const char* what,
 
 bool row_indices_from_py(PyObject* obj, const char* what,
                          dataframe::Series& holder,
-                         dstd::Vector<std::int64_t>& parsed,
+                         dstd::RawBuffer<std::int64_t>& parsed,
                          dstd::Span<const std::int64_t>& out) {
     const dataframe::Series* column = unwrap_vec_column(obj);
     if (column && column->type() == dataframe::TypeId::Int64 &&
         column->null_count() == 0) {
-        holder = column->materialize();
+        auto flat = dataframe::try_materialize(*column->handle());
+        if (series_detail::refused("take", flat)) return false;
+        holder = std::move(*flat);
         out = dstd::Span<const std::int64_t>(
             holder.data<std::int64_t>(),
             static_cast<std::size_t>(holder.length()));
         return true;
     }
-    if (!core::parse_int_seq(obj, what, parsed)) return false;
+    core::FastSeq items;
+    if (!items.open(obj, what)) return false;
+    const auto count = static_cast<std::size_t>(items.size());
+    if (series_detail::refused("take", parsed.try_resize(count))) return false;
+    for (std::size_t i = 0; i < count; ++i) {
+        const long long row =
+            PyLong_AsLongLong(items.item(static_cast<Py_ssize_t>(i)));
+        if (row == -1 && PyErr_Occurred()) return false;
+        parsed[i] = row;
+    }
     out = dstd::Span<const std::int64_t>(parsed.data(), parsed.size());
     return true;
 }
@@ -1318,6 +1330,9 @@ int init_series(PyObject* m) {
          "of bool, int, float, str, bytes, datetime, date, time, timedelta or "
          "Decimal (None is null), typed `type_id` when given; TypeError "
          "otherwise."},
+        {"_series_positions", series_positions, METH_VARARGS,
+         "_series_positions(n, start) -> Series: the Int64 column start .. "
+         "start + n - 1."},
         {"_series_nulls", series_nulls, METH_VARARGS,
          "_series_nulls(type_id, n) -> Series: a column of `n` nulls of that "
          "type."},

@@ -258,7 +258,7 @@ TEST_CASE("concat keeps the value in the finer unit or scale") {
         };
         verify(dftu_utils_test::ok(joined(first, second)));
         dstd::Vector<Series> chunks;
-        dstd::String bytes;
+        ByteWriter bytes;
         for (const Series* col : {&first, &second})
             dftu_utils_test::ok(spill::put_series(bytes, *col));
         const auto* p = reinterpret_cast<const std::uint8_t*>(bytes.data());

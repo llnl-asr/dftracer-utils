@@ -5,9 +5,12 @@
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/label_cache.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/parallel.h>
+#include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/types.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/shared_string.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -140,6 +143,15 @@ struct dftu_series : dftracer::utils::dstd::HeapObject {
         local = i - starts[k];
         return *nested[k].series;
     }
+    /// CHUNKED: `fn(chunk, first)` for each chunk and the row it starts at,
+    /// up to one that gives false. Whether none did.
+    template <class Fn>
+    bool every_chunk(Fn&& fn) const {
+        const auto* starts = reinterpret_cast<const std::int64_t*>(data.data());
+        for (std::size_t k = 0; k < nested.size(); ++k)
+            if (!fn(nested[k].series.get(), starts[k])) return false;
+        return true;
+    }
     void set_child(dftracer::utils::dstd::SharedPtr<dftu_series> c) {
         nested.clear();
         if (c) nested.push_back({std::move(c), {}});
@@ -211,60 +223,167 @@ inline void adopt_type_from(dftu_series& out, const dftu_series& src) {
     out.params = src.params;
 }
 
-/// Same as adopt_type_from, but sets out.type to an explicit TypeId while
-/// still copying src's type parameters. Use for an op that changes the type
-/// tag within the same parameterized family (e.g. casting Timestamp[us] to
-/// Timestamp[ns] keeps the timezone; the caller sets time_unit separately).
-inline void adopt_type_params_as(dftu_series& out, const dftu_series& src,
-                                 TypeId type) {
-    adopt_type_from(out, src);
-    out.type = type;
-}
-
-/// A FLAT column of `type` as long as `src`, with its null count and validity
-/// and a buffer of `data_bytes` for the values.
-inline dftu_series* new_flat_like(const dftu_series& src, TypeId type,
-                                  std::size_t data_bytes) {
-    auto* out = new dftu_series();
+/// A FLAT column of `type` with no nulls over the `n` cells in `data`.
+inline dftracer::utils::dataframe::Series flat_over(TypeId type,
+                                                    BufferView data,
+                                                    std::int64_t n) {
+    dftracer::utils::dataframe::Series made{new dftu_series()};
+    dftu_series* const out = made.handle();
     out->type = type;
     out->encoding = Encoding::Flat;
-    out->length = src.length;
+    out->length = n;
+    out->data = std::move(data);
+    return made;
+}
+
+/// A List column of `n` rows with no nulls, whose row i holds the rows
+/// [offsets[i], offsets[i + 1]) of `child`.
+inline dftracer::utils::dataframe::Series list_over(
+    BufferView offsets, dftracer::utils::dataframe::Series child,
+    std::int64_t n) {
+    auto made = flat_over(TypeId::List, {}, n);
+    made.handle()->offsets = std::move(offsets);
+    made.handle()->set_child(adopt_series(child.release()));
+    return made;
+}
+
+/// A FLAT column of `type` with `n` rows, no nulls and a buffer of `bytes`
+/// unwritten bytes. NULL when the memory is not available, with the error left
+/// by @ref keep_refusal; so give all the makers below.
+inline dftu_series* new_flat(TypeId type, std::int64_t n, std::size_t bytes) {
+    BufferView cells = try_new_buffer(bytes);
+    if (!cells.block()) {
+        keep_refusal(dstd::no_memory(bytes));
+        return nullptr;
+    }
+    return flat_over(type, std::move(cells), n).release();
+}
+
+/// The same as long as `src`, with its null count and validity.
+inline dftu_series* new_flat_like(const dftu_series& src, TypeId type,
+                                  std::size_t bytes) {
+    dftu_series* const out = new_flat(type, src.length, bytes);
+    if (!out) return nullptr;
     out->null_count = src.null_count;
     out->validity = src.validity;
-    out->data = new_buffer(data_bytes);
     return out;
+}
+
+/// A buffer for a bitmap of `n` rows, every bit 0.
+inline dstd::Result<BufferView> try_make_bitmap(std::int64_t n) {
+    DFTRACER_UTILS_TRY(BufferView bits,
+                       try_make_buffer(buffer_bytes(TypeId::Bool, n)));
+    std::memset(writable(bits), 0, bits.size());
+    return bits;
 }
 
 /// A zeroed bit-packed Bool column of `n` rows with no nulls.
 inline dftu_series* new_bool_series(std::int64_t n) {
-    auto* out = new dftu_series();
-    out->type = TypeId::Bool;
-    out->encoding = Encoding::Flat;
-    out->length = n;
-    const std::size_t bytes = buffer_bytes(TypeId::Bool, n);
-    out->data = new_buffer(bytes == 0 ? 1 : bytes);
-    std::memset(writable(out->data), 0, out->data.size());
-    return out;
+    BufferView bits = or_empty(try_make_bitmap(n));
+    if (!bits.block()) return nullptr;
+    return flat_over(TypeId::Bool, std::move(bits), n).release();
 }
 
-/// A FLAT Int64 column of `n` rows with no nulls and an unwritten buffer.
-inline dftu_series* new_int64_series(std::int64_t n) {
-    auto* out = new dftu_series();
-    out->type = TypeId::Int64;
-    out->encoding = Encoding::Flat;
-    out->length = n;
-    out->data = new_buffer(static_cast<std::size_t>(n) * sizeof(std::int64_t));
-    return out;
-}
+/// A FLAT column in the making, whose rows are null until they are marked.
+template <class T>
+class MarkedColumn {
+   public:
+    /// `n` null rows, whose cells are not written.
+    static dstd::Result<MarkedColumn> try_make(std::int64_t n) {
+        MarkedColumn out;
+        out.rows_ = n;
+        DFTRACER_UTILS_TRY(
+            out.data_,
+            try_make_buffer(static_cast<std::size_t>(n) * sizeof(T)));
+        DFTRACER_UTILS_TRY(out.valid_, try_make_bitmap(n));
+        out.cells_ = reinterpret_cast<T*>(writable(out.data_));
+        out.bits_ = writable(out.valid_);
+        return out;
+    }
+    /// The same with each cell `fill`.
+    static dstd::Result<MarkedColumn> try_make(std::int64_t n, T fill) {
+        dstd::Result<MarkedColumn> out = try_make(n);
+        if (out) std::fill_n(out->cells_, n, fill);
+        return out;
+    }
+
+    T* cells() { return cells_; }
+    T& operator[](std::int64_t i) { return cells_[i]; }
+    std::uint8_t* bits() { return bits_; }
+    void mark(std::int64_t i) {
+        bits_[i >> 3] |= static_cast<std::uint8_t>(1u << (i & 7));
+    }
+    void set(std::int64_t i, T value) {
+        cells_[i] = value;
+        mark(i);
+    }
+
+    /// The column, with no bitmap when every row is marked.
+    dftracer::utils::dataframe::Series finish(TypeId type) && {
+        dftracer::utils::dataframe::Series made =
+            flat_over(type, std::move(data_), rows_);
+        made.handle()->null_count =
+            rows_ - static_cast<std::int64_t>(
+                        dstd::bits::popcount_bytes(bits_, valid_.size()));
+        if (made.handle()->null_count != 0)
+            made.handle()->validity = std::move(valid_);
+        return made;
+    }
+
+   private:
+    BufferView data_;
+    BufferView valid_;
+    T* cells_ = nullptr;
+    std::uint8_t* bits_ = nullptr;
+    std::int64_t rows_ = 0;
+};
+
+/// The same for a Bool column, whose cells are bits.
+class MarkedBits {
+   public:
+    /// `n` null rows.
+    static dstd::Result<MarkedBits> try_make(std::int64_t n) {
+        MarkedBits out;
+        out.rows_ = n;
+        DFTRACER_UTILS_TRY(out.bits_, try_make_bitmap(n));
+        DFTRACER_UTILS_TRY(out.valid_, try_make_bitmap(n));
+        return out;
+    }
+    /// Whether there was memory for the rows, for one made by @ref or_empty.
+    bool is_made() const { return static_cast<bool>(valid_.block()); }
+    /// Once for a row.
+    void set(std::int64_t i, bool v) {
+        const auto bit = static_cast<std::uint8_t>(1u << (i & 7));
+        if (v) writable(bits_)[i >> 3] |= bit;
+        writable(valid_)[i >> 3] |= bit;
+        ++set_;
+    }
+    /// The column, with no bitmap when every row is set.
+    dftracer::utils::dataframe::Series finish() {
+        dftracer::utils::dataframe::Series made =
+            flat_over(TypeId::Bool, std::move(bits_), rows_);
+        made.handle()->null_count = rows_ - set_;
+        if (set_ != rows_) made.handle()->validity = std::move(valid_);
+        return made;
+    }
+
+   private:
+    BufferView bits_;
+    BufferView valid_;
+    std::int64_t rows_ = 0;
+    std::int64_t set_ = 0;
+};
 
 /// Makes the validity of `out` the AND of the two bitmaps (a missing bitmap
 /// means all valid) and recounts null_count, so a result is null where either
-/// input is.
-inline void and_validity(const dftu_series* a, const dftu_series* b,
-                         dftu_series* out) {
-    if (!a->validity.block() && !b->validity.block()) return;
+/// input is. False when the memory is not available, with the error left by
+/// @ref keep_refusal.
+[[nodiscard]] inline bool and_validity(const dftu_series* a,
+                                       const dftu_series* b, dftu_series* out) {
+    if (!a->validity.block() && !b->validity.block()) return true;
     const std::size_t bytes = buffer_bytes(TypeId::Bool, out->length);
-    auto v = new_buffer(bytes);
+    BufferView v = or_empty(try_make_buffer(bytes));
+    if (!v.block()) return false;
     std::uint8_t* dst = writable(v);
     const std::uint8_t* va = a->validity.block() ? a->validity.data() : nullptr;
     const std::uint8_t* vb = b->validity.block() ? b->validity.data() : nullptr;
@@ -276,6 +395,7 @@ inline void and_validity(const dftu_series* a, const dftu_series* b,
         if (!((dst[i >> 3] >> (i & 7)) & 1)) ++nulls;
     if (nulls != 0) out->validity = std::move(v);
     out->null_count = nulls;
+    return true;
 }
 
 /// A CHUNKED column over `chunks` (at least two, same type, none CHUNKED).
@@ -301,8 +421,9 @@ inline dftu_series* make_chunked(
 
 /// A flat LargeList as a List over the same child and validity, its offsets
 /// narrowed to 32 bits, so the List kernels serve both. Null when `v` is not
-/// a flat LargeList or its offsets pass INT32_MAX. The offsets are a copy of
-/// n + 1 integers; the child is shared.
+/// a flat LargeList, its offsets pass INT32_MAX or the memory is not available,
+/// with that error left by @ref keep_refusal. The offsets are a copy of n + 1
+/// integers; the child is shared.
 inline dftu_series* narrow_large_list(const dftu_series* v) {
     if (!v || v->type != TypeId::LargeList || v->encoding != Encoding::Flat ||
         !v->child())
@@ -311,14 +432,16 @@ inline dftu_series* narrow_large_list(const dftu_series* v) {
     if (!wide) return nullptr;
     const std::int64_t n = v->length;
     if (wide[0] < 0 || wide[n] > INT32_MAX) return nullptr;
+    BufferView offsets = or_empty(try_make_buffer(
+        static_cast<std::size_t>(n + 1) * sizeof(std::int32_t)));
+    if (!offsets.block()) return nullptr;
     auto* out = new dftu_series();
     out->type = TypeId::List;
     out->encoding = Encoding::Flat;
     out->length = n;
     out->null_count = v->null_count;
     out->validity = v->validity;
-    out->offsets =
-        new_buffer(static_cast<std::size_t>(n + 1) * sizeof(std::int32_t));
+    out->offsets = std::move(offsets);
     auto* narrow = reinterpret_cast<std::int32_t*>(writable(out->offsets));
     for (std::int64_t i = 0; i <= n; ++i)
         narrow[i] = static_cast<std::int32_t>(wide[i]);
@@ -360,8 +483,8 @@ inline const dftu_series* type_source(const dftu_series* col) {
             (v)->type == ::dftracer::utils::dataframe::TypeId::LargeList) { \
             dftu_series* narrow =                                           \
                 ::dftracer::utils::dataframe::narrow_large_list(v);         \
-            if (!narrow) return {};                                         \
-            auto result_ = call;                                            \
+            if (!narrow) return nullptr;                                    \
+            dftu_series* const result_ = call;                              \
             dftu_series_free(narrow);                                       \
             return result_;                                                 \
         }                                                                   \
@@ -371,16 +494,14 @@ inline const dftu_series* type_source(const dftu_series* col) {
 inline constexpr std::int64_t FILL_GRAIN = std::int64_t{1} << 16;
 
 /// A new flat column of `n` values of T (of type `type`) filled from `at(i)`
-/// in parallel, straight into its buffer.
+/// in parallel, straight into its buffer. NULL when the memory is not
+/// available, with the error left by keep_refusal.
 template <class T, class At>
 dftu_series* dftu_fixed_column(dftracer::utils::dataframe::TypeId type,
                                std::int64_t n, At at) {
-    auto* out = new dftu_series();
-    out->type = type;
-    out->encoding = dftracer::utils::dataframe::Encoding::Flat;
-    out->length = n;
-    out->data = dftracer::utils::dataframe::new_buffer(
-        static_cast<std::size_t>(n) * sizeof(T));
+    dftu_series* const out = dftracer::utils::dataframe::new_flat(
+        type, n, static_cast<std::size_t>(n) * sizeof(T));
+    if (!out) return nullptr;
     auto* d =
         reinterpret_cast<T*>(dftracer::utils::dataframe::writable(out->data));
     dftracer::utils::dataframe::parallel_for(
@@ -397,15 +518,9 @@ dftu_series* dftu_int64_column(std::int64_t n, At at) {
         dftracer::utils::dataframe::TypeId::Int64, n, at);
 }
 
-/// A new flat Float64 column of `n` rows filled from `at(i)` in parallel.
-template <class At>
-dftu_series* dftu_float64_column(std::int64_t n, At at) {
-    return dftu_fixed_column<double>(
-        dftracer::utils::dataframe::TypeId::Float64, n, at);
-}
-
 /// The per-chunk results of a row-wise kernel as one CHUNKED column (joined
-/// when their types differ). Takes ownership of `parts`.
+/// when their types differ), or null when one of them is. Takes ownership of
+/// `parts`.
 dftu_series* dftu_chunk_results(
     dftracer::utils::dstd::Vector<dftu_series*>& parts);
 
@@ -422,23 +537,22 @@ inline std::int64_t chunk_task_grain(const dftu_series& v) {
 }
 
 /// `fn(chunk)` on each chunk of the CHUNKED `v`, the results kept as chunks
-/// (see @ref chunk_task_grain). Null when any chunk's result is null.
+/// (see @ref chunk_task_grain). Null when any chunk's result is null; a refusal
+/// of one is in the scope of the caller then.
 template <class F>
 dftu_series* dftu_map_chunks(const dftu_series& v, F&& fn) {
     dftracer::utils::dstd::Vector<dftu_series*> parts(v.nested.size(), nullptr);
+    dftracer::utils::dataframe::TaskRefusals refusals;
     dftracer::utils::dataframe::parallel_for(
         static_cast<std::int64_t>(parts.size()), chunk_task_grain(v),
         [&](std::int64_t b, std::int64_t e) {
             for (std::int64_t k = b; k < e; ++k)
-                parts[static_cast<std::size_t>(k)] =
-                    fn(v.nested[static_cast<std::size_t>(k)].series.get());
+                refusals.run([&] {
+                    parts[static_cast<std::size_t>(k)] =
+                        fn(v.nested[static_cast<std::size_t>(k)].series.get());
+                });
         });
-    for (dftu_series* p : parts)
-        if (!p) {
-            for (dftu_series* q : parts)
-                if (q) dftu_series_free(q);
-            return nullptr;
-        }
+    refusals.settle();
     return dftu_chunk_results(parts);
 }
 
@@ -458,7 +572,8 @@ dftu_series* dftu_map_chunks(const dftu_series& v, F&& fn) {
 /// `fn(x, y)` on the matching rows of two operands of one length, at least
 /// one CHUNKED, run per chunk and kept as chunks: a CHUNKED
 /// operand gives its chunk (both on the same bounds), a FLAT one a slice.
-/// `done` is false when the operands do not line up that way.
+/// `done` is false when the operands do not line up that way, or when a chunk
+/// gives null for another reason than a refusal.
 template <class F>
 dftu_series* dftu_map_chunk_pairs(const dftu_series& a, const dftu_series& b,
                                   F&& fn, bool& done) {
@@ -474,8 +589,8 @@ dftu_series* dftu_map_chunk_pairs(const dftu_series& a, const dftu_series& b,
                std::equal(starts, starts + chunks + 1, own);
     };
     if (a.length != b.length || !lines_up(a) || !lines_up(b)) return nullptr;
-    done = true;
     dftracer::utils::dstd::Vector<dftu_series*> parts(chunks, nullptr);
+    dftracer::utils::dataframe::TaskRefusals refusals;
     dftracer::utils::dataframe::parallel_for(
         static_cast<std::int64_t>(chunks), chunk_task_grain(c),
         [&](std::int64_t lo, std::int64_t hi) {
@@ -490,27 +605,26 @@ dftu_series* dftu_map_chunk_pairs(const dftu_series& a, const dftu_series& b,
                     cut = dftu_series_slice(&s, at, len);
                     return static_cast<const dftu_series*>(cut);
                 };
-                dftu_series* cut_a = nullptr;
-                dftu_series* cut_b = nullptr;
-                const dftu_series* x = side(a, cut_a);
-                const dftu_series* y = side(b, cut_b);
-                if (x && y) parts[i] = fn(x, y);
-                if (cut_a) dftu_series_free(cut_a);
-                if (cut_b) dftu_series_free(cut_b);
+                refusals.run([&] {
+                    dftu_series* cut_a = nullptr;
+                    dftu_series* cut_b = nullptr;
+                    const dftu_series* x = side(a, cut_a);
+                    const dftu_series* y = side(b, cut_b);
+                    if (x && y) parts[i] = fn(x, y);
+                    if (cut_a) dftu_series_free(cut_a);
+                    if (cut_b) dftu_series_free(cut_b);
+                });
             }
         });
-    for (dftu_series* p : parts)
-        if (!p) {
-            for (dftu_series* q : parts)
-                if (q) dftu_series_free(q);
-            return nullptr;
-        }
-    return dftu_chunk_results(parts);
+    const bool refused = !refusals.settle();
+    dftu_series* const joined = dftu_chunk_results(parts);
+    done = refused || joined != nullptr;
+    return joined;
 }
 
 /// The two-operand form of DFTU_PER_CHUNK, placed before DFTU_FLAT_OPERAND:
 /// `call` is the entry call spelled with `x_` and `y_` for the operands. A
-/// null per-chunk result falls through to the flat path.
+/// null per-chunk result that is no refusal falls through to the flat path.
 #define DFTU_PER_CHUNK_PAIR(a, b, call)                               \
     do {                                                              \
         if ((a) && (b) && ((a)->is_chunked() || (b)->is_chunked())) { \
@@ -521,7 +635,7 @@ dftu_series* dftu_map_chunk_pairs(const dftu_series& a, const dftu_series& b,
                     return call;                                      \
                 },                                                    \
                 done_);                                               \
-            if (done_ && r_) return r_;                               \
+            if (done_) return r_;                                     \
         }                                                             \
     } while (0)
 
@@ -564,22 +678,26 @@ bool dftu_dictionary_codes_in_range(const dftu_series& v);
 #define DFTU_FLAT_INPUT(v, fn, ...)                                          \
     do {                                                                     \
         if ((v)->encoding != ::dftracer::utils::dataframe::Encoding::Flat) { \
-            dftu_series* flat_ = dftu_series_materialize(v);                 \
-            if (!flat_) return {};                                           \
-            auto result_ = fn(flat_, ##__VA_ARGS__);                         \
+            using Result_ = decltype(fn(v, ##__VA_ARGS__));                  \
+            dftu_series* flat_ =                                             \
+                ::dftracer::utils::dataframe::operand_of<Result_>(           \
+                    dftu_series_materialize, v);                             \
+            if (!flat_) return Result_{};                                    \
+            const Result_ result_ = fn(flat_, ##__VA_ARGS__);                \
             dftu_series_free(flat_);                                         \
             return result_;                                                  \
         }                                                                    \
     } while (0)
 
-/// The same seam for a column operand in any position: `call` is the full
-/// entry call spelled with `flat` where the operand `v` goes.
+/// The same seam for a column operand in any position of an entry that gives a
+/// handle: `call` is the full entry call spelled with `flat` where the operand
+/// `v` goes.
 #define DFTU_FLAT_OPERAND(v, flat, call)                                     \
     do {                                                                     \
         if ((v)->encoding != ::dftracer::utils::dataframe::Encoding::Flat) { \
             dftu_series* flat = dftu_series_materialize(v);                  \
-            if (!flat) return {};                                            \
-            auto result_ = call;                                             \
+            if (!flat) return nullptr;                                       \
+            dftu_series* const result_ = call;                               \
             dftu_series_free(flat);                                          \
             return result_;                                                  \
         }                                                                    \
@@ -593,8 +711,8 @@ bool dftu_dictionary_codes_in_range(const dftu_series& v);
     do {                                                                  \
         if ((v)->type == ::dftracer::utils::dataframe::TypeId::Float16) { \
             dftu_series* wide = dftu_series_cast(v, DFTU_TYPE_FLOAT32);   \
-            if (!wide) return {};                                         \
-            auto result_ = call;                                          \
+            if (!wide) return nullptr;                                    \
+            dftu_series* const result_ = call;                            \
             dftu_series_free(wide);                                       \
             return result_;                                               \
         }                                                                 \

@@ -217,9 +217,9 @@ dstd::Result<void> persist_rollup(
     const std::int64_t ng = dataframe::agg_group_count(state);
     // agg_group_key renders a null key as "", so the finalized key columns
     // tell a null key apart from an empty one.
-    const dataframe::DataFrame finalized =
-        dataframe::agg_finalize(state, dstd::Vector<dstd::String>{});
-    if (auto checked = dataframe::agg_check(state); !checked) return checked;
+    DFTRACER_UTILS_TRY(
+        const dataframe::DataFrame finalized,
+        dataframe::agg_finalize(state, dstd::Span<const dstd::String>{}));
     dstd::Vector<dstd::Pair<dstd::String, dstd::String>> entries;
     entries.reserve(static_cast<std::size_t>(ng) + 1);
     std::uint64_t bytes = 0;
@@ -239,9 +239,9 @@ dstd::Result<void> persist_rollup(
             }
             row_key += trace::views::detail::GROUP_SEP;
         }
-        const auto serialized =
-            dataframe::agg_serialize(*dataframe::agg_extract_group(state, g));
-        dstd::String blob{dstd::StringView(serialized)};
+        DFTRACER_UTILS_TRY(const dataframe::AggStatePtr one,
+                           dataframe::agg_extract_group(state, g));
+        DFTRACER_UTILS_TRY(dstd::String blob, dataframe::agg_serialize(*one));
         bytes += SIG_BYTES + row_key.size() + blob.size();
         entries.emplace_back(row_key, std::move(blob));
     }
@@ -274,22 +274,19 @@ dstd::Result<dataframe::AggStatePtr> read_rollup(const CacheStore& db,
     auto scanned =
         db.scan(sig, ROW_TAG, [&](dstd::StringView, dstd::StringView blob) {
             if (failed) return;
-            auto one = dataframe::agg_deserialize(dstd::String(blob));
+            auto one = dataframe::agg_deserialize(blob);
             if (!one) {
                 failed = one.error();
                 return;
             }
             if (!merged)
                 merged = std::move(*one);
-            else
-                dataframe::agg_merge(*merged, **one);
+            else if (auto joined = dataframe::agg_merge(*merged, **one);
+                     !joined)
+                failed = joined.error();
         });
     if (!scanned) return scanned.error();
     if (failed) return *failed;
-    if (merged)
-        if (dstd::Result<void> checked = dataframe::agg_check(*merged);
-            !checked)
-            return checked.error();
     return merged;
 }
 
@@ -428,7 +425,8 @@ dstd::Result<dstd::Optional<dataframe::DataFrame>> find_subsuming_rollup(
         keep.push_back(static_cast<std::int32_t>(src_off + at));
     }
 
-    auto coarse = dataframe::agg_regroup(**fine, keep, bucket_recut);
+    DFTRACER_UTILS_TRY(const dataframe::AggStatePtr coarse,
+                       dataframe::agg_regroup(**fine, keep, bucket_recut));
     auto finalized =
         trace::views::detail::finalize_engine_result(*coarse, plan);
     if (!finalized) return finalized.error();

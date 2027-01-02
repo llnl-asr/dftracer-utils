@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
+#include <span_list.h>
 
 #include <cstdint>
 #include <utility>
@@ -455,8 +456,8 @@ TEST_CASE("timestamps of different units meet in the finer unit") {
     Series keys[] = {key_ns.share()};
     auto found = us.locate(keys);
     REQUIRE(found.has_value());
-    CHECK(found->positions == Ints{1, 0});
-    CHECK(found->missing == Ints{1});
+    CHECK(dftu_utils_test::listed(found->positions) == Ints{1, 0});
+    CHECK(dftu_utils_test::listed(found->missing) == Ints{1});
 }
 
 TEST_CASE("a text key against number labels with a method is an error") {

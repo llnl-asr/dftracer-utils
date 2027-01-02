@@ -37,6 +37,7 @@
 #include <instrumentation.h>
 #include <poll.h>
 #include <signal.h>
+#include <span_list.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <task_result.h>
@@ -306,7 +307,10 @@ const dstd::Map<dstd::String, Recipe>& recipes() {
         {"sort_by_multi",
          [](const LazyFrame& b) { return b.sort_by_multi({"k", "v"}); }},
         {"reverse", [](const LazyFrame& b) { return b.reverse(); }},
-        {"take", [](const LazyFrame& b) { return b.take({0, 5, 100}); }},
+        {"take",
+         [](const LazyFrame& b) {
+             return b.take(dftu_utils_test::span_of<std::int64_t>({0, 5, 100}));
+         }},
         {"unique", [](const LazyFrame& b) { return b.unique({"k", "v"}); }},
         {"drop_duplicates",
          [](const LazyFrame& b) { return b.drop_duplicates({"k", "v"}); }},

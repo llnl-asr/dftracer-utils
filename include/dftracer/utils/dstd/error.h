@@ -234,6 +234,10 @@ class [[nodiscard]] Error {
 
 static_assert(sizeof(Error) == 16);
 
+/// The @ref Condition::OutOfMemory error of a request for `bytes` bytes that
+/// the heap refused.
+Error no_memory(std::size_t bytes) noexcept;
+
 }  // namespace dftracer::utils::dstd
 
 #endif  // DFTRACER_UTILS_DSTD_ERROR_H

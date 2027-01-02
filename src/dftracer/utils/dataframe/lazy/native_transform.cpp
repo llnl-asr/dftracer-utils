@@ -2,20 +2,25 @@
 #include <dftracer/utils/common/export.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/internal/cell_ops.h>
+#include <dftracer/utils/dataframe/internal/key_table.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
+#include <dftracer/utils/dataframe/internal/text_writer.h>
 #include <dftracer/utils/dataframe/internal/value_ids.h>
 #include <dftracer/utils/dataframe/internal/value_key.h>
 #include <dftracer/utils/dataframe/kernels/running.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
+#include <dftracer/utils/dataframe/lazy/hash_arena.h>
 #include <dftracer/utils/dataframe/lazy/numeric.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/hash/splitmix64.h>
-#include <dftracer/utils/dstd/hash_map.h>
+#include <dftracer/utils/dstd/hash/xxh3.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/json/fmt.h>
+#include <dftracer/utils/memory/arena.h>
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/memory/detail/manager.h>
 
@@ -77,7 +82,10 @@ class GroupTransformCore {
           shift_(shift),
           skips_nan_(nan == NanRule::Missing),
           in_(std::move(in)),
-          declared_(std::move(declared)) {}
+          declared_(std::move(declared)),
+          ring_room_(shift > 0 ? dstd::make_unique<memory::Arena>(
+                                     "group transform rings")
+                               : nullptr) {}
 
     // `gid[r]` is the group of row r; `starts[r]`, when given, restarts that
     // group's state before the row (a sorted stream reuses one group id).
@@ -88,14 +96,16 @@ class GroupTransformCore {
         dstd::Vector<Series> out;
         const auto n = static_cast<std::size_t>(rows);
         if (kind_ == GroupwiseOp::CumCount) {
-            dstd::Vector<std::int64_t> v(n);
+            DFTRACER_UTILS_TRY(BufferView data,
+                               try_make_buffer(n * sizeof(std::int64_t)));
+            auto* const v = reinterpret_cast<std::int64_t*>(writable(data));
+            DFTRACER_UTILS_TRY_VOID(ensure(gid, rows));
             for (std::size_t r = 0; r < n; ++r) {
                 const auto g = static_cast<std::size_t>(gid[r]);
-                ensure(g);
                 if (starts && starts[r]) counts_[g] = 0;
                 v[r] = counts_[g]++;
             }
-            out.push_back(Series::flat_i64(v.data(), rows));
+            out.push_back(flat_over(TypeId::Int64, std::move(data), rows));
             return out;
         }
         classes_.resize(in_.size());
@@ -105,43 +115,39 @@ class GroupTransformCore {
                 dstd::fatal("group transform: a non-numeric column");
             is_f32_[c] = cols[in_[c]].type() == TypeId::Float32;
         }
-        // Every group of the batch gets its cells before a parallel pass.
-        if (!starts && n > 0) {
-            const std::int32_t top = parallel_reduce<std::int32_t>(
-                rows, std::int64_t{1} << 16, 0,
-                [&](std::int64_t b, std::int64_t e) {
-                    std::int32_t m = 0;
-                    for (std::int64_t r = b; r < e; ++r)
-                        m = std::max(m, gid[r]);
-                    return m;
-                },
-                [](std::int32_t a, std::int32_t b) { return std::max(a, b); });
-            ensure(static_cast<std::size_t>(top));
-        }
+        DFTRACER_UTILS_TRY_VOID(ensure(gid, rows));
         for (std::size_t c = 0; c < in_.size(); ++c) {
             const NumClass cls = classes_[c];
-            const NumCells cells = read_cells(cols[in_[c]]);
-            dstd::Vector<std::uint64_t> ob(n);
-            dstd::Vector<std::uint8_t> ook(n, 1);
+            DFTRACER_UTILS_TRY(const NumCells cells, read_cells(cols[in_[c]]));
+            DFTRACER_UTILS_TRY(NumCells made, NumCells::try_make(n));
             NumClass produced = cls;
-            if (!starts && run_chunked(c, cls, cells, gid, rows, ob.data(),
-                                       ook.data(), produced)) {
-                out.push_back(make_numeric(ob, ook, produced, declared_[c]));
+            bool is_done = false;
+            if (!starts) {
+                DFTRACER_UTILS_TRY(
+                    is_done,
+                    run_chunked(c, cls, cells, gid, rows, made.bits.data(),
+                                made.ok.data(), produced));
+            }
+            if (is_done) {
+                DFTRACER_UTILS_TRY(Series column,
+                                   make_numeric(made, produced, declared_[c]));
+                out.push_back(std::move(column));
                 continue;
             }
             for (std::size_t r = 0; r < n; ++r) {
                 const auto g = static_cast<std::size_t>(gid[r]);
-                ensure(g);
                 TransformCell& st = cell(g, c);
                 if (starts && starts[r]) {
                     st = TransformCell{};
                     start(st, c);
-                    if (shift_ > 0) ring_of(g, c) = steps::Lag<RingCell>{};
+                    if (shift_ > 0) ring_of(g, c).seen = 0;
                 }
                 produced = step(st, g, c, cls, cells.bits[r], cells.ok[r] != 0,
-                                ob[r], ook[r]);
+                                made.bits[r], made.ok[r]);
             }
-            out.push_back(make_numeric(ob, ook, produced, declared_[c]));
+            DFTRACER_UTILS_TRY(Series column,
+                               make_numeric(made, produced, declared_[c]));
+            out.push_back(std::move(column));
         }
         return out;
     }
@@ -149,6 +155,13 @@ class GroupTransformCore {
    private:
     // Rows of a chunk of the parallel pass.
     static constexpr std::int64_t CHUNK_ROWS = std::int64_t{1} << 16;
+
+    // The groups of a chunk of the parallel pass, each with its state.
+    struct Part {
+        dstd::RawBuffer<std::int32_t> group;
+        dstd::RawBuffer<TransformCell> state;
+        NumClass produced = NumClass::Signed;
+    };
 
     // The kinds whose state a chunk can start fresh and then combine with
     // the state its groups enter with.
@@ -172,9 +185,11 @@ class GroupTransformCore {
     // chunk runs its rows again from those. The rows get what one pass in row
     // order gives. False, with no state changed, for a small batch, more
     // groups than per-chunk tables can hold, or a float sum or product.
-    bool run_chunked(std::size_t c, NumClass cls, const NumCells& cells,
-                     const std::int32_t* gid, std::int64_t n, std::uint64_t* ob,
-                     std::uint8_t* ook, NumClass& produced) {
+    dstd::Result<bool> run_chunked(std::size_t c, NumClass cls,
+                                   const NumCells& cells,
+                                   const std::int32_t* gid, std::int64_t n,
+                                   std::uint64_t* ob, std::uint8_t* ook,
+                                   NumClass& produced) {
         // A float product of a chunk can overflow or vanish where the row
         // order does not (0 * inf), and a float running sum adds in row order
         // (a Float32 one with Kahan compensation, as pandas does), so both
@@ -189,18 +204,15 @@ class GroupTransformCore {
         if (static_cast<std::uint64_t>(chunks) * groups >
             static_cast<std::uint64_t>(n))
             return false;
-        struct Part {
-            dstd::Vector<std::int32_t> group;
-            dstd::Vector<TransformCell> state;
-            NumClass produced = NumClass::Signed;
-        };
         dstd::Vector<Part> parts(static_cast<std::size_t>(chunks));
         // Per chunk, the slot of each group in its Part, -1 before its row.
-        dstd::Vector<std::int32_t> slot(static_cast<std::size_t>(chunks) *
-                                        groups);
+        DFTRACER_UTILS_TRY(auto slot,
+                           Scratch<std::int32_t>::try_make(
+                               static_cast<std::size_t>(chunks) * groups));
+        TaskRefusals refused;
         auto pass = [&](bool first) {
             parallel_for(chunks, 1, [&](std::int64_t kb, std::int64_t ke) {
-                for (std::int64_t k = kb; k < ke; ++k) {
+                for (std::int64_t k = kb; k < ke && !refused.is_set(); ++k) {
                     Part& p = parts[static_cast<std::size_t>(k)];
                     std::int32_t* sk =
                         slot.data() + static_cast<std::size_t>(k) * groups;
@@ -210,22 +222,25 @@ class GroupTransformCore {
                     std::uint64_t scratch = 0;
                     std::uint8_t scratch_ok = 1;
                     if (first && light_first_pass()) {
-                        end_states(p, sk, c, cls, cells, gid, lo, hi);
+                        end_states(p, sk, c, cls, cells, gid, lo, hi, refused);
                         continue;
                     }
                     for (std::int64_t r = lo; r < hi; ++r) {
                         const auto g = static_cast<std::size_t>(gid[r]);
-                        TransformCell& st = chunk_state(p, sk, c, gid[r]);
+                        TransformCell* const st =
+                            chunk_state(p, sk, c, gid[r], refused);
+                        if (!st) return;
                         const auto i = static_cast<std::size_t>(r);
                         p.produced =
-                            step(st, g, c, cls, cells.bits[i], cells.ok[i] != 0,
-                                 first ? scratch : ob[r],
+                            step(*st, g, c, cls, cells.bits[i],
+                                 cells.ok[i] != 0, first ? scratch : ob[r],
                                  first ? scratch_ok : ook[r]);
                     }
                 }
             });
         };
         pass(true);
+        DFTRACER_UTILS_TRY_VOID(refused.result());
         for (Part& p : parts) {
             for (std::size_t j = 0; j < p.group.size(); ++j) {
                 TransformCell& entering =
@@ -246,37 +261,40 @@ class GroupTransformCore {
         return kind_ == GroupwiseOp::Diff || kind_ == GroupwiseOp::CumSum;
     }
 
-    // Starts group `id` in a chunk's Part at its first row; returns its slot.
-    template <class Part>
+    // Starts group `id` in a chunk's Part at its first row. Its slot, or -1
+    // when there is no room for it.
     DFTRACER_UTILS_NOINLINE std::int32_t add_chunk_group(
-        Part& p, std::size_t c, std::int32_t id) const {
+        Part& p, std::size_t c, std::int32_t id, TaskRefusals& refused) const {
         const auto at = static_cast<std::int32_t>(p.group.size());
-        p.group.push_back(id);
         TransformCell fresh{};
         start(fresh, c);
-        p.state.push_back(fresh);
-        return at;
+        return refused.push(p.group, id) && refused.push(p.state, fresh) ? at
+                                                                         : -1;
     }
 
-    // The state of group `id` in a chunk's Part: one load and compare per row,
-    // the first row of a group goes to the cold start above.
-    template <class Part>
-    DFTRACER_UTILS_ALWAYS_INLINE TransformCell& chunk_state(
-        Part& p, std::int32_t* sk, std::size_t c, std::int32_t id) const {
+    // The state of group `id` in a chunk's Part, null when there is no room for
+    // it. Only the first row of a group goes to the cold start above.
+    DFTRACER_UTILS_ALWAYS_INLINE TransformCell* chunk_state(
+        Part& p, std::int32_t* sk, std::size_t c, std::int32_t id,
+        TaskRefusals& refused) const {
         std::int32_t& at = sk[static_cast<std::size_t>(id)];
-        if (at < 0) [[unlikely]]
-            at = add_chunk_group(p, c, id);
-        return p.state[static_cast<std::size_t>(at)];
+        if (at < 0) [[unlikely]] {
+            at = add_chunk_group(p, c, id, refused);
+            if (at < 0) return nullptr;
+        }
+        return &p.state[static_cast<std::size_t>(at)];
     }
 
     // The end states of the rows [lo, hi) of a chunk for a kind that
     // light_first_pass names, as the full step would leave them.
-    template <class Part>
     void end_states(Part& p, std::int32_t* sk, std::size_t c, NumClass cls,
                     const NumCells& cells, const std::int32_t* gid,
-                    std::int64_t lo, std::int64_t hi) const {
+                    std::int64_t lo, std::int64_t hi,
+                    TaskRefusals& refused) const {
         for (std::int64_t r = lo; r < hi; ++r) {
-            TransformCell& st = chunk_state(p, sk, c, gid[r]);
+            TransformCell* const found = chunk_state(p, sk, c, gid[r], refused);
+            if (!found) return;
+            TransformCell& st = *found;
             const auto i = static_cast<std::size_t>(r);
             if (kind_ == GroupwiseOp::Diff) {
                 st.last = cells.bits[i];
@@ -342,21 +360,44 @@ class GroupTransformCore {
         into.seen += end.seen;
     }
 
-    void ensure(std::size_t g) {
-        if (g < counts_.size()) return;
-        grow(g);
+    // Gives each group of the `rows` ids at `gid` its state.
+    dstd::Result<void> ensure(const std::int32_t* gid, std::int64_t rows) {
+        const std::int32_t top = parallel_reduce<std::int32_t>(
+            rows, std::int64_t{1} << 16, -1,
+            [&](std::int64_t b, std::int64_t e) {
+                std::int32_t m = -1;
+                for (std::int64_t r = b; r < e; ++r) m = std::max(m, gid[r]);
+                return m;
+            },
+            [](std::int32_t a, std::int32_t b) { return std::max(a, b); });
+        const auto groups = static_cast<std::size_t>(top + 1);
+        return groups > counts_.size() ? grow(groups) : dstd::Result<void>{};
     }
 
-    // The slow path of ensure, kept out of line so the per-row check stays
-    // small: a new group gets every cell's step member constructed once, so a
-    // row never checks.
-    [[gnu::noinline]] void grow(std::size_t g) {
-        const std::size_t before = cells_.size();
-        counts_.resize(g + 1, 0);
-        cells_.resize((g + 1) * in_.size());
-        for (std::size_t i = before; i < cells_.size(); ++i)
+    // A new group gets every cell's step member constructed once, so a row
+    // never checks. A refusal ends the transform, so no state is put back.
+    dstd::Result<void> grow(std::size_t groups) {
+        const std::size_t known = counts_.size();
+        DFTRACER_UTILS_TRY_VOID(counts_.try_resize(groups));
+        std::fill(counts_.begin() + known, counts_.end(), 0);
+        const std::size_t before = known * in_.size();
+        const std::size_t cells = groups * in_.size();
+        DFTRACER_UTILS_TRY_VOID(cells_.try_resize(cells));
+        for (std::size_t i = before; i < cells; ++i) {
+            cells_[i] = TransformCell{};
             start(cells_[i], i % in_.size());
-        if (shift_ > 0) rings_.resize((g + 1) * in_.size());
+        }
+        if (shift_ <= 0 || cells == before) return {};
+        const auto length = static_cast<std::size_t>(shift_);
+        DFTRACER_UTILS_TRY_VOID(rings_.try_resize(cells));
+        const std::size_t bytes = dstd::bits::mul_sat(
+            dstd::bits::mul_sat(cells - before, length), sizeof(RingCell));
+        auto* const room = static_cast<RingCell*>(
+            ring_room_->try_allocate(bytes, alignof(RingCell)));
+        if (room == nullptr) return dstd::no_memory(bytes);
+        for (std::size_t i = before; i < cells; ++i)
+            rings_[i] = {room + (i - before) * length};
+        return {};
     }
     TransformCell& cell(std::size_t g, std::size_t c) {
         return cells_[g * in_.size() + c];
@@ -539,11 +580,13 @@ class GroupTransformCore {
     bool skips_nan_;
     dstd::Vector<std::size_t> in_;
     dstd::Vector<TypeId> declared_;
-    dstd::Vector<std::int64_t> counts_;
     dstd::Vector<NumClass> classes_;
     dstd::Vector<std::uint8_t> is_f32_;
-    dstd::Vector<TransformCell> cells_;
-    dstd::Vector<steps::Lag<RingCell>> rings_;
+    dstd::RawBuffer<std::int64_t> counts_;
+    dstd::RawBuffer<TransformCell> cells_;
+    dstd::RawBuffer<steps::Lag<RingCell>> rings_;
+    // The cells of the rings of a shift.
+    dstd::UniquePtr<memory::Arena> ring_room_;
 };
 
 // A float key groups by value: negative zero is zero and every NaN is one
@@ -577,8 +620,10 @@ class GroupKeys {
     /// types. An error that names the column when a group cannot be told.
     dstd::Result<void> meet(dstd::Vector<Series>& cols, std::int64_t rows) {
         if (columns_.empty())
-            for (const dstd::String& name : names_)
-                columns_.push_back({JoinedColumn(name), null_keys(0)});
+            for (const dstd::String& name : names_) {
+                DFTRACER_UTILS_TRY(Series none, null_keys(0));
+                columns_.push_back({JoinedColumn(name), std::move(none)});
+            }
         dstd::Vector<Series> before, now;
         dstd::Vector<std::size_t> moved;
         for (std::size_t c = 0; c < cols.size(); ++c) {
@@ -589,18 +634,18 @@ class GroupKeys {
             if (*is_moved) moved.push_back(c);
             now.push_back(column.keyed.share());
         }
-        cols = key_cells(cols, rows);
+        DFTRACER_UTILS_TRY(cols, key_cells(cols, rows));
         const Path last = path_;
         path_ = path_of(now);
         if (groups_ == 0) return {};
         // The null of one column is its own group on each path but for Text.
-        const bool has_only_null = word_ids_.empty() && wide_ids_.empty() &&
-                                   byte_ids_.empty() && text_ids_.empty();
+        const bool has_only_null = groups_ == 1 && null_id_ == 0;
         if (last != Path::Text && moved.empty() &&
             (path_ == last || (has_only_null && path_ != Path::Text)))
             return {};
-        if (last != Path::Text) keys_to_text(before);
         path_ = Path::Text;
+        if (last != Path::Text)
+            DFTRACER_UTILS_TRY_VOID(keys_to_text(before, last));
         if (moved.empty()) return {};
         return move_groups(before, moved);
     }
@@ -623,14 +668,11 @@ class GroupKeys {
         const auto n = static_cast<std::size_t>(rows);
         switch (columns_.empty() ? path_of(cols) : path_) {
             case Path::Word:
-                add_numeric1(cols[0], n, gid, starts);
-                return {};
+                return add_numeric1(cols[0], n, gid, starts);
             case Path::Wide:
-                add_numeric(cols, n, gid, starts);
-                return {};
+                return add_numeric(cols, n, gid, starts);
             case Path::Bytes:
-                add_bytes(cols[0], n, gid, starts);
-                return {};
+                return add_bytes(cols[0], n, gid, starts);
             case Path::Text:
                 break;
         }
@@ -640,16 +682,19 @@ class GroupKeys {
    private:
     static constexpr std::size_t MAX_NUMERIC = 4;
 
+    // Word 0 has a bit for each null, and the others the values.
     struct Wide {
         std::array<std::uint64_t, MAX_NUMERIC + 1> w{};
         bool operator==(const Wide& o) const { return w == o.w; }
-    };
-    struct WideHash {
-        using is_avalanching = void;
-        std::size_t operator()(const Wide& k) const noexcept {
+        dstd::StringView bytes(std::size_t columns) const {
+            return {reinterpret_cast<const char*>(w.data()),
+                    (columns + 1) * sizeof(w[0])};
+        }
+        std::uint64_t hash(std::size_t columns) const {
             std::uint64_t h = 0;
-            for (std::uint64_t x : k.w) h = dstd::hash::splitmix64(h ^ x);
-            return static_cast<std::size_t>(h);
+            for (std::size_t i = 0; i <= columns; ++i)
+                h = dstd::hash::splitmix64(h ^ w[i]);
+            return h;
         }
     };
 
@@ -687,14 +732,17 @@ class GroupKeys {
         // Takes the next part and gives it the type of the keys. Whether the
         // keys of the values so far have another type now. Nulls change none.
         dstd::Result<bool> take(Series& part) {
-            has_moved_field |= joined.add(part) && has_values;
+            DFTRACER_UTILS_TRY(const bool is_moved, joined.add(part));
+            has_moved_field |= is_moved && has_values;
             if (auto one = joined.check(false); !one) return one.error();
             if (part.null_count() == part.length()) return false;
             const bool is_first = !std::exchange(has_values, true);
             is_text = is_text && !part.is_json() &&
                       narrow_varwidth_type(part.type()) == TypeId::String;
             if (is_text) {
-                if (is_first) keyed = null_column_like(part, 0);
+                if (is_first) {
+                    DFTRACER_UTILS_TRY(keyed, try_null_column_like(part, 0));
+                }
                 return false;
             }
             note(part);
@@ -794,9 +842,43 @@ class GroupKeys {
         return type == TypeId::Bool ? 1 : byte_width(type).value_or(0);
     }
 
-    // Gives the groups so far their key strings. `like` has the key columns of
-    // the batches so far.
-    void keys_to_text(dstd::Span<const Series> like) {
+    // The group of `key` in texts_, a new one for a key that is not there.
+    // Negative when there is no room for it.
+    std::int32_t text_group(std::uint64_t hash, dstd::StringView key) {
+        const std::int32_t known = texts_->insert(hash, key);
+        if (known == HashArena::NEW) return groups_++;
+        // The null of the Bytes path is a group with no key.
+        return known + (null_id_ >= 0 && known >= null_id_ ? 1 : 0);
+    }
+    std::int32_t text_group(dstd::StringView key) {
+        return text_group(dstd::hash::xxh3_64(key), key);
+    }
+    std::int32_t word_group(std::uint64_t bits) {
+        const std::int32_t known = words_.try_find_or_add(bits, groups_);
+        return known == words_.NEW ? groups_++ : known;
+    }
+    std::int32_t null_group() {
+        if (null_id_ < 0) null_id_ = groups_++;
+        return null_id_;
+    }
+    dstd::Error no_room_for_texts() const {
+        return dstd::no_memory(texts_->bytes());
+    }
+
+    // The key of each group in texts_.
+    dstd::Result<Scratch<dstd::StringView>> texts_by_group() const {
+        DFTRACER_UTILS_TRY(auto keys,
+                           Scratch<dstd::StringView>::try_make(groups(), {}));
+        texts_->for_each([&](dstd::StringView key, std::int32_t id) {
+            const bool is_past_null = null_id_ >= 0 && id >= null_id_;
+            keys[static_cast<std::size_t>(id) + (is_past_null ? 1 : 0)] = key;
+        });
+        return keys;
+    }
+
+    // Gives the groups so far, which came by `last`, their key strings. `like`
+    // has the key columns of the batches so far.
+    dstd::Result<void> keys_to_text(dstd::Span<const Series> like, Path last) {
         const auto append_word = [](dstd::String& key, TypeId type,
                                     std::uint64_t bits) {
             const std::size_t width = cell_width(type);
@@ -806,46 +888,59 @@ class GroupKeys {
             key.push_back('\1');
             key.append(reinterpret_cast<const char*>(&bits), width);
         };
-        for (const auto& [bits, id] : word_ids_) {
-            dstd::String key;
-            append_word(key, like[0].type(), bits);
-            text_ids_.emplace(std::move(key), id);
+        DFTRACER_UTILS_TRY(auto words,
+                           Scratch<std::uint64_t>::try_make(groups(), 0));
+        words_.for_each([&](std::uint64_t bits, std::int32_t id) {
+            words[static_cast<std::size_t>(id)] = bits;
+        });
+        DFTRACER_UTILS_TRY(const auto texts, texts_by_group());
+        auto keyed = dstd::make_unique<HashArena>(pool_);
+        dstd::String key;
+        for (std::size_t g = 0; g < groups(); ++g) {
+            key.clear();
+            if (static_cast<std::int32_t>(g) == null_id_) {
+                key.push_back('\0');
+            } else if (last == Path::Word) {
+                append_word(key, like[0].type(), words[g]);
+            } else if (last == Path::Wide) {
+                Wide wide;
+                std::memcpy(wide.w.data(), texts[g].data(), texts[g].size());
+                for (std::size_t c = 0; c < like.size(); ++c)
+                    if ((wide.w[0] >> c & 1) != 0)
+                        key.push_back('\0');
+                    else
+                        append_word(key, like[c].type(), wide.w[c + 1]);
+            } else {
+                const auto size = static_cast<KeyLength>(texts[g].size());
+                key.push_back('\1');
+                key.append(reinterpret_cast<const char*>(&size), sizeof(size));
+                key.append(texts[g]);
+            }
+            if (keyed->insert(dstd::hash::xxh3_64(key), key) ==
+                HashArena::REFUSED)
+                return dstd::no_memory(keyed->bytes());
         }
-        for (const auto& [wide, id] : wide_ids_) {
-            dstd::String key;
-            for (std::size_t c = 0; c < like.size(); ++c)
-                if ((wide.w[MAX_NUMERIC] >> c & 1) != 0)
-                    key.push_back('\0');
-                else
-                    append_word(key, like[c].type(), wide.w[c]);
-            text_ids_.emplace(std::move(key), id);
-        }
-        for (const auto& [cell, id] : byte_ids_) {
-            const auto size = static_cast<KeyLength>(cell.size());
-            dstd::String key(1, '\1');
-            key.append(reinterpret_cast<const char*>(&size), sizeof(size));
-            key.append(cell);
-            text_ids_.emplace(std::move(key), id);
-        }
-        if (null_id_ >= 0) text_ids_.emplace(dstd::String(1, '\0'), null_id_);
-        word_ids_.clear();
-        wide_ids_.clear();
-        byte_ids_.clear();
+        texts_ = std::move(keyed);
+        words_ = {};
+        null_id_ = -1;
+        return {};
     }
 
     // The column like `like`, with no nested values, that gave the `keys`.
-    static Series cells_of(dstd::Span<const dstd::StringView> keys,
-                           const Series& like) {
+    static dstd::Result<Series> cells_of(
+        dstd::Span<const dstd::StringView> keys, const Series& like) {
         constexpr std::size_t HEAD = 1 + sizeof(KeyLength);
         const TypeId type = like.type();
         const bool is_bytes = value_domain(type) == ValueDomain::Bytes;
         const TypeId family = narrow_varwidth_type(type);
         const bool has_offsets =
             family == TypeId::String || family == TypeId::Binary;
-        Series out =
-            null_column_like(like, static_cast<std::int64_t>(keys.size()));
+        DFTRACER_UTILS_TRY(
+            Series out,
+            try_null_column_like(like, static_cast<std::int64_t>(keys.size())));
         dftu_series& h = *out.handle();
-        dstd::Vector<dstd::StringView> texts(has_offsets ? keys.size() : 0);
+        DFTRACER_UTILS_TRY(auto texts, Scratch<dstd::StringView>::try_make(
+                                           has_offsets ? keys.size() : 0, {}));
         std::uint8_t* data = has_offsets ? nullptr : writable(h.data);
         for (std::size_t i = 0; i < keys.size(); ++i) {
             if (keys[i].front() == '\0') continue;
@@ -862,9 +957,12 @@ class GroupKeys {
         }
         if (!has_offsets) return out;
         // The keys of all groups can be more than 32-bit offsets hold.
-        Series wide = large_strings(texts);
-        wide.handle()->type = family == TypeId::String ? TypeId::LargeString
-                                                       : TypeId::LargeBinary;
+        DFTRACER_UTILS_TRY(
+            Series wide, try_text_column<dstd::StringView>(
+                             family == TypeId::String ? TypeId::LargeString
+                                                      : TypeId::LargeBinary,
+                             dstd::Span<const dstd::StringView>(texts.data(),
+                                                                texts.size())));
         wide.handle()->validity = h.validity;
         wide.handle()->null_count = h.null_count;
         return wide;
@@ -883,19 +981,24 @@ class GroupKeys {
                 names_[c], type_name(before[c].type()),
                 type_name(columns_[c].joined.like().type()));
         };
-        const auto count = static_cast<std::size_t>(groups_);
-        dstd::Vector<dstd::Vector<dstd::StringView>> cells(
-            before.size(), dstd::Vector<dstd::StringView>(count));
-        for (const auto& [key, id] : text_ids_) {
+        const std::size_t count = groups();
+        DFTRACER_UTILS_TRY(const auto texts, texts_by_group());
+        dstd::Vector<Scratch<dstd::StringView>> cells;
+        for (std::size_t c = 0; c < before.size(); ++c) {
+            DFTRACER_UTILS_TRY(auto column,
+                               Scratch<dstd::StringView>::try_make(count));
+            cells.push_back(std::move(column));
+        }
+        for (std::size_t g = 0; g < count; ++g) {
             // A longer cell has no length that a key holds.
-            if (key.size() > static_cast<std::size_t>(
-                                 std::numeric_limits<std::int32_t>::max()))
+            if (texts[g].size() > static_cast<std::size_t>(
+                                      std::numeric_limits<std::int32_t>::max()))
                 return refuse(moved.front());
-            dstd::StringView rest = key;
+            dstd::StringView rest = texts[g];
             for (std::size_t c = 0; c < before.size(); ++c) {
                 const dstd::StringView cell = split_cell(rest, before[c]);
                 if (cell.empty()) return refuse(c);
-                cells[c][static_cast<std::size_t>(id)] = cell;
+                cells[c][g] = cell;
             }
             if (!rest.empty()) return refuse(moved.front());
         }
@@ -903,7 +1006,8 @@ class GroupKeys {
         for (const std::size_t c : moved) {
             Column& column = columns_[c];
             if (before[c].type() == TypeId::Struct) return refuse(c);
-            const Series keys = cells_of(cells[c], before[c]);
+            DFTRACER_UTILS_TRY(const Series keys,
+                               cells_of({cells[c].data(), count}, before[c]));
             if (column.joined.like().is_json() && is_float_id(keys.type()) &&
                 column.is_ambiguous(keys))
                 return refuse(c);
@@ -912,22 +1016,25 @@ class GroupKeys {
             if (!joined) return joined.error();
             now[c] = joined->materialize();
         }
-        dstd::HashMap<dstd::String, std::int32_t> ids;
+        auto keyed = dstd::make_unique<HashArena>(pool_);
         KeyRefusal refusal;
+        dstd::String key;
         for (std::size_t g = 0; g < count; ++g) {
-            dstd::String key;
+            key.clear();
             for (std::size_t c = 0; c < before.size(); ++c)
                 if (now[c].valid())
                     append_key_cell(key, now[c], static_cast<std::int64_t>(g),
                                     refusal);
                 else
                     key.append(cells[c][g]);
-            if (!ids.emplace(std::move(key), static_cast<std::int32_t>(g))
-                     .second)
-                return refuse(moved.front());
+            const std::int32_t known =
+                keyed->insert(dstd::hash::xxh3_64(key), key);
+            if (known == HashArena::REFUSED)
+                return dstd::no_memory(keyed->bytes());
+            if (known != HashArena::NEW) return refuse(moved.front());
         }
         if (refusal.refused()) return refusal.error();
-        text_ids_ = std::move(ids);
+        texts_ = std::move(keyed);
         return {};
     }
 
@@ -938,11 +1045,11 @@ class GroupKeys {
 
     // One numeric key column: the key is its 64-bit value, with a flag for a
     // null.
-    void add_numeric1(const Series& col, std::size_t n, std::int32_t* gid,
-                      std::uint8_t* starts) {
+    dstd::Result<void> add_numeric1(const Series& col, std::size_t n,
+                                    std::int32_t* gid, std::uint8_t* starts) {
         NumClass cls = NumClass::Signed;
         num_class(col.type(), cls);
-        const NumCells cells = read_cells(col);
+        DFTRACER_UTILS_TRY(const NumCells cells, read_cells(col));
         const bool is_float = cls == NumClass::Float;
         g_single_numeric_key_rows.fetch_add(n, std::memory_order_relaxed);
         // A long batch is numbered in parallel by value_ids (first-seen
@@ -951,23 +1058,21 @@ class GroupKeys {
         // row-by-row loop gives.
         constexpr std::size_t PARALLEL_ROWS = std::size_t{1} << 16;
         ValueIds local;
+        bool is_numbered = false;
         if (!sorted_ && n >= PARALLEL_ROWS &&
             static_cast<std::size_t>(col.length()) == n &&
-            parallel_backend_installed() && value_ids(*col.handle(), local)) {
-            dstd::Vector<std::int32_t> global(local.first.size());
+            parallel_backend_installed()) {
+            DFTRACER_UTILS_TRY(is_numbered, value_ids(*col.handle(), local));
+        }
+        if (is_numbered) {
+            IdVector global;
+            DFTRACER_UTILS_TRY_VOID(global.try_resize(local.first.size()));
             for (std::size_t k = 0; k < local.first.size(); ++k) {
                 const auto r = static_cast<std::size_t>(local.first[k]);
-                if (cells.ok[r] == 0) {
-                    if (null_id_ < 0) null_id_ = groups_++;
-                    global[k] = null_id_;
-                    continue;
-                }
                 std::uint64_t bits = cells.bits[r];
                 if (is_float) bits = canonical_float_bits(bits);
-                auto it = word_ids_.find(bits);
-                if (it == word_ids_.end())
-                    it = word_ids_.emplace(bits, groups_++).first;
-                global[k] = static_cast<std::int32_t>(it->second);
+                global[k] = cells.ok[r] == 0 ? null_group() : word_group(bits);
+                if (global[k] < 0) return words_.refusal();
             }
             const std::int32_t* ids = local.ids.data();
             parallel_for(static_cast<std::int64_t>(n), std::int64_t{1} << 16,
@@ -976,7 +1081,7 @@ class GroupKeys {
                                  gid[r] =
                                      global[static_cast<std::size_t>(ids[r])];
                          });
-            return;
+            return {};
         }
         for (std::size_t r = 0; r < n; ++r) {
             const bool ok = cells.ok[r] != 0;
@@ -988,53 +1093,49 @@ class GroupKeys {
                     r, starts);
                 last_ok_ = ok;
                 last_bits_ = bits;
-            } else if (!ok) {
-                if (null_id_ < 0) null_id_ = groups_++;
-                gid[r] = null_id_;
             } else {
-                auto it = word_ids_.find(bits);
-                if (it == word_ids_.end())
-                    it = word_ids_.emplace(bits, groups_++).first;
-                gid[r] = it->second;
+                gid[r] = ok ? word_group(bits) : null_group();
+                if (gid[r] < 0) return words_.refusal();
             }
         }
+        return {};
     }
 
-    void add_numeric(dstd::Span<const Series> cols, std::size_t n,
-                     std::int32_t* gid, std::uint8_t* starts) {
+    dstd::Result<void> add_numeric(dstd::Span<const Series> cols, std::size_t n,
+                                   std::int32_t* gid, std::uint8_t* starts) {
         dstd::Vector<NumCells> cells;
         dstd::Vector<NumClass> cls(cols.size(), NumClass::Signed);
         cells.reserve(cols.size());
         for (std::size_t c = 0; c < cols.size(); ++c) {
             num_class(cols[c].type(), cls[c]);
-            cells.push_back(read_cells(cols[c]));
+            DFTRACER_UTILS_TRY(NumCells read, read_cells(cols[c]));
+            cells.push_back(std::move(read));
         }
         for (std::size_t r = 0; r < n; ++r) {
             Wide k;
             for (std::size_t c = 0; c < cols.size(); ++c) {
                 if (!cells[c].ok[r]) {
-                    k.w[MAX_NUMERIC] |= std::uint64_t{1} << c;
+                    k.w[0] |= std::uint64_t{1} << c;
                     continue;
                 }
                 std::uint64_t bits = cells[c].bits[r];
                 if (cls[c] == NumClass::Float)
                     bits = canonical_float_bits(bits);
-                k.w[c] = bits;
+                k.w[c + 1] = bits;
             }
             if (sorted_) {
                 start(!have_last_ || !(k == last_wide_), r, starts);
                 last_wide_ = k;
             } else {
-                auto it = wide_ids_.find(k);
-                if (it == wide_ids_.end())
-                    it = wide_ids_.emplace(k, groups_++).first;
-                gid[r] = it->second;
+                gid[r] = text_group(k.hash(cols.size()), k.bytes(cols.size()));
+                if (gid[r] < 0) return no_room_for_texts();
             }
         }
+        return {};
     }
 
-    void add_bytes(const Series& col, std::size_t n, std::int32_t* gid,
-                   std::uint8_t* starts) {
+    dstd::Result<void> add_bytes(const Series& col, std::size_t n,
+                                 std::int32_t* gid, std::uint8_t* starts) {
         for (std::size_t r = 0; r < n; ++r) {
             const auto i = static_cast<std::int64_t>(r);
             const bool null = col.is_null(i);
@@ -1046,16 +1147,12 @@ class GroupKeys {
                 start(!same, r, starts);
                 last_null_ = null;
                 if (!null && !same) last_bytes_.assign(v);
-            } else if (null) {
-                if (null_id_ < 0) null_id_ = groups_++;
-                gid[r] = null_id_;
             } else {
-                auto it = byte_ids_.find(v);
-                if (it == byte_ids_.end())
-                    it = byte_ids_.emplace(dstd::String(v), groups_++).first;
-                gid[r] = it->second;
+                gid[r] = null ? null_group() : text_group(v);
+                if (gid[r] < 0) return no_room_for_texts();
             }
         }
+        return {};
     }
 
     dstd::Result<void> add_text(dstd::Span<const Series> cols, std::size_t n,
@@ -1063,9 +1160,10 @@ class GroupKeys {
         KeyRefusal refusal;
         const bool has_struct = std::ranges::any_of(
             cols, [](const Series& c) { return c.type() == TypeId::Struct; });
+        dstd::String key;
         for (std::size_t r = 0; r < n; ++r) {
             const auto row = static_cast<std::int64_t>(r);
-            dstd::String key;
+            key.clear();
             for (const Series& c : cols)
                 if (has_struct)
                     append_key_cell(key, c, row, refusal);
@@ -1073,12 +1171,10 @@ class GroupKeys {
                     append_cell(key, c, row, refusal);
             if (sorted_) {
                 start(!have_last_ || key != last_text_, r, starts);
-                last_text_ = std::move(key);
+                std::swap(last_text_, key);
             } else {
-                auto it = text_ids_.find(key);
-                if (it == text_ids_.end())
-                    it = text_ids_.emplace(std::move(key), groups_++).first;
-                gid[r] = it->second;
+                gid[r] = text_group(key);
+                if (gid[r] < 0) return no_room_for_texts();
             }
         }
         if (refusal.refused()) return refusal.error();
@@ -1099,17 +1195,18 @@ class GroupKeys {
     Wide last_wide_;
     dstd::String last_bytes_;
     dstd::String last_text_;
-    dstd::HashMap<std::uint64_t, std::int32_t> word_ids_;
-    dstd::HashMap<Wide, std::int32_t, WideHash> wide_ids_;
-    dstd::StringViewMap<std::int32_t> byte_ids_;
-    dstd::HashMap<dstd::String, std::int32_t> text_ids_;
+    memory::Pool& pool_ = memory::detail::current_pool();
+    // The groups by the key of the Word path, and by that of the others, with
+    // the ids of text_group().
+    KeyTable<std::uint64_t> words_;
+    dstd::UniquePtr<HashArena> texts_ = dstd::make_unique<HashArena>(pool_);
 };
 
 // Runs a GroupTransformCore over a stream. Rows are grouped by a hash of the
 // key columns, or, when the stream is sorted by them, by runs of equal keys
 // that keep one group's state; with `keep_row` the last input column (the row
 // number) follows the results.
-class TransformPassCursor : public Cursor {
+class TransformPassCursor : public EndingCursor {
    public:
     TransformPassCursor(dstd::UniquePtr<Cursor> in,
                         dstd::Vector<std::size_t> keys,
@@ -1122,8 +1219,9 @@ class TransformPassCursor : public Cursor {
           core_(std::move(core)),
           keys_state_(std::move(key_names), sorted) {}
 
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        if (pending_.rows > pending_at_) co_return MorselResult(take(max_rows));
+   protected:
+    coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
+        if (pending_.rows > pending_at_) co_return take(max_rows);
         while (true) {
             // A hash pass reads large batches, so the parallel pass of the
             // core has chunks to spread; the caller gets slices of its size.
@@ -1134,11 +1232,15 @@ class TransformPassCursor : public Cursor {
             if (!m) co_return keys_state_.finish();
             if (m->rows == 0) continue;
             const auto n = static_cast<std::size_t>(m->rows);
-            dstd::Vector<std::int32_t> gid(n, 0);
-            dstd::Vector<std::uint8_t> starts;
+            dstd::RawBuffer<std::int32_t> gid;
+            dstd::RawBuffer<std::uint8_t> starts;
+            auto made = gid.try_assign(n, 0);
+            if (made && !keys_.empty()) made = starts.try_assign(n, 0);
+            if (!made) co_return made.error();
             if (!keys_.empty()) {
-                starts.assign(n, 0);
-                dstd::Vector<Series> cols = key_columns(m->columns, keys_);
+                auto flat = key_columns(m->columns, keys_);
+                if (!flat) co_return flat.error();
+                dstd::Vector<Series> cols = std::move(*flat);
                 // Rows sorted by their keys have one type in each.
                 if (!sorted_) {
                     auto met = keys_state_.meet(cols, m->rows);
@@ -1159,7 +1261,7 @@ class TransformPassCursor : public Cursor {
             if (out.rows <= max_rows) co_return MorselResult(std::move(out));
             pending_ = std::move(out);
             pending_at_ = 0;
-            co_return MorselResult(take(max_rows));
+            co_return take(max_rows);
         }
     }
 
@@ -1167,16 +1269,19 @@ class TransformPassCursor : public Cursor {
     static constexpr std::int64_t PASS_ROWS = std::int64_t{1} << 22;
 
     // The next slice of at most `max_rows` rows of the pending results.
-    Morsel take(std::int64_t max_rows) {
+    MorselResult take(std::int64_t max_rows) {
         const std::int64_t len =
             std::min(max_rows, pending_.rows - pending_at_);
         Morsel part;
         part.rows = len;
-        for (const Series& col : pending_.columns)
-            part.columns.push_back(col.slice(pending_at_, len));
+        for (const Series& col : pending_.columns) {
+            DFTRACER_UTILS_TRY(Series rows,
+                               try_slice(*col.handle(), pending_at_, len));
+            part.columns.push_back(std::move(rows));
+        }
         pending_at_ += len;
         if (pending_at_ == pending_.rows) pending_ = Morsel{};
-        return part;
+        return MorselResult(std::move(part));
     }
 
     Morsel pending_;
@@ -1287,22 +1392,30 @@ class NativeTransformCursor : public EndingCursor {
             auto m = co_await std::move(task).or_fail();
             if (!m) break;
             if (m->rows == 0) continue;
-            for (const std::size_t k : keys_) joined[k].add(m->columns[k]);
+            for (const std::size_t k : keys_) {
+                auto taken = joined[k].add(m->columns[k]);
+                if (!taken.has_value()) co_return taken.error();
+            }
             if (!too_many && !spool.spilled()) {
-                dstd::Vector<std::int32_t> scratch(
-                    static_cast<std::size_t>(m->rows));
+                IdVector scratch;
+                auto made =
+                    scratch.try_resize(static_cast<std::size_t>(m->rows));
+                if (!made) co_return made;
                 // Only a count, so values keep the types they have here.
-                auto grouped = groups.add(
-                    key_cells(key_columns(m->columns, keys_), m->rows), m->rows,
-                    scratch.data(), nullptr);
+                auto flat = key_columns(m->columns, keys_);
+                if (!flat) co_return flat.error();
+                auto cells = key_cells(*flat, m->rows);
+                if (!cells) co_return cells.error();
+                auto grouped =
+                    groups.add(*cells, m->rows, scratch.data(), nullptr);
                 if (!grouped) co_return grouped;
                 too_many = groups.groups() > cap_groups;
             }
-            dstd::Vector<std::int64_t> idx(static_cast<std::size_t>(m->rows));
-            std::iota(idx.begin(), idx.end(), row);
+            auto idx = row_numbers(row, m->rows);
+            if (!idx) co_return idx.error();
             row += m->rows;
             dstd::Vector<Series> cols = std::move(m->columns);
-            cols.push_back(Series::flat_i64(idx.data(), m->rows));
+            cols.push_back(std::move(*idx));
             auto added = spool.add(std::move(cols), m->rows);
             if (!added) co_return added;
         }

@@ -2,19 +2,19 @@
 #ifndef DFTRACER_UTILS_DUQL_LOOKUP_H
 #define DFTRACER_UTILS_DUQL_LOOKUP_H
 
-#include <dftracer/utils/dstd/deque.h>
+#include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/int128.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
-#include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/dstd/variant.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/evaluator.h>
 #include <dftracer/utils/duql/numbers.h>
 #include <dftracer/utils/duql/term.h>
+#include <dftracer/utils/memory/arena.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -37,6 +37,8 @@ void append_nan_key(dstd::String& out);
 void append_rounded_key(dstd::String& out, dstd::StringView key);
 void append_string_key(dstd::String& out, dstd::StringView v);
 void append_bool_key(dstd::String& out, bool v);
+/// The most bytes that a function above appends, without the text of a string.
+inline constexpr std::size_t MAX_KEY_PART_BYTES = 10;
 /// The decoded text of a key that append_string_key built, else nullopt.
 dstd::Optional<dstd::StringView> string_key_text(dstd::StringView key);
 /// `key` as duql text, for messages.
@@ -53,8 +55,13 @@ int compare_ordered(const Ordered& a, const Ordered& b);
 
 using RangeWide = ::dftracer::utils::dstd::int128_t;
 
-/// A range lookup's rows: each key's rows sorted by range value, and over
-/// them a segment tree of the RangeRead's aggregate.
+/// A cell of a lookup's rows: a null, or its value. Text points into the rows.
+using LookupCell = dstd::Variant<dstd::Monostate, std::int64_t, std::uint64_t,
+                                 double, dstd::StringView, bool>;
+
+/// What a range lookup reads over the rows of a @ref LookupTable, by their
+/// position: their range values, and over the rows of each key a segment tree
+/// of the RangeRead's aggregate.
 struct RangeIndex {
     struct Node {
         RangeWide isum = 0;
@@ -64,40 +71,46 @@ struct RangeIndex {
         /// MIN, MAX: the position of the best value, -1 for none.
         std::int64_t best = -1;
     };
-    /// By position: the frame row and its range value; MIN, MAX: its value.
-    dstd::Vector<std::int64_t> rows;
-    dstd::Vector<Ordered> values;
-    dstd::Vector<dstd::Optional<Ordered>> args;
-    /// Each key's positions [first, second).
-    dstd::StringViewMap<dstd::Pair<std::int64_t, std::int64_t>> keys;
+    dstd::RawBuffer<Ordered> values;
+    /// MIN, MAX: the value of each row; else empty.
+    dstd::RawBuffer<dstd::Optional<Ordered>> args;
     /// The tree of the key at [b, e) is at [2b, 2e), leaf i at 2b + (e - b)
     /// + i; empty for ROWS and COUNT.
-    dstd::Vector<Node> tree;
+    dstd::RawBuffer<Node> tree;
     /// SUM, MEAN: the value column holds integers.
     bool integral = false;
     /// The strings of `values` and `args` read from JSON cells.
-    dstd::Deque<dstd::String> owned;
+    dstd::Optional<memory::Arena> texts;
 };
 
-/// Lays out `leaves` (one per position of `index`) as each key's tree.
+/// Fills the tree over its leaves for each key, whose rows `starts` bounds as
+/// in @ref LookupTable.
 void build_range_tree(RangeIndex& index, duql::RangeRead read,
-                      dstd::Span<const RangeIndex::Node> leaves);
+                      dstd::Span<const std::int64_t> starts);
 
 /// A collected row set with its rows by key. Its columns are FLAT.
 struct LookupTable {
     dstd::String name;
     dstd::SharedPtr<const dataframe::DataFrame> frame;
-    dstd::StringViewMap<dstd::Vector<std::int64_t>> rows;
+    /// The number of a key, below 0 for one that no row has.
+    dstd::Function<std::int64_t(dstd::StringView)> id_of;
+    /// The rows of key `id` are rows[starts[id]] to rows[starts[id + 1]], in
+    /// the order of the frame, or for a range lookup in that of their range
+    /// values, with no row whose range value has no order.
+    dstd::RawBuffer<std::int64_t> starts;
+    dstd::RawBuffer<std::int64_t> rows;
     /// The columns the rows are keyed by.
     dstd::Vector<std::size_t> key_columns;
     /// ARROW: the column the lookup reads, none when the row set lacks it.
     dstd::Optional<std::size_t> value;
-    /// The cells of `value` (SCALAR: of the only column) for the row
-    /// evaluator; empty for a list or object cell, which it cannot read.
-    dstd::Vector<dstd::Optional<duql::Cell>> cells;
-    /// A range lookup's rows by key and range value; `rows` is then empty.
+    /// The cell of `value` (SCALAR: of the only column) in a row, for the row
+    /// evaluator; none for a list or object cell, which it cannot read. Empty
+    /// when the column has no rows.
+    dstd::Function<dstd::Optional<LookupCell>(std::int64_t)> cell;
+    /// Of a range lookup only.
     dstd::SharedPtr<const RangeIndex> range;
-    const dstd::Vector<std::int64_t>* find(dstd::StringView key) const;
+    /// The rows of `key`.
+    dstd::Span<const std::int64_t> find(dstd::StringView key) const;
 };
 
 /// What a range lookup gives for one enclosing row: the number of rows in

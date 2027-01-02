@@ -6,7 +6,6 @@
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
-#include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/duql/lookup.h>
 
 #include <algorithm>
@@ -104,10 +103,13 @@ dstd::String key_text(dstd::StringView key) {
     return parts > 1 ? dstd::fmt<"({})">(out) : out;
 }
 
-const dstd::Vector<std::int64_t>* LookupTable::find(
-    dstd::StringView key) const {
-    const auto it = rows.find(key);
-    return it == rows.end() ? nullptr : &it->second;
+dstd::Span<const std::int64_t> LookupTable::find(dstd::StringView key) const {
+    const std::int64_t id = id_of(key);
+    if (id < 0) return {};
+    const auto at = static_cast<std::size_t>(id);
+    return dstd::Span<const std::int64_t>(rows).subspan(
+        static_cast<std::size_t>(starts[at]),
+        static_cast<std::size_t>(starts[at + 1] - starts[at]));
 }
 
 void LookupFailure::set(DuqlError error) {
@@ -261,15 +263,11 @@ int compare_ordered(const duql::Ordered& a, const duql::Ordered& b) {
 }
 
 void build_range_tree(RangeIndex& ix, RangeRead read,
-                      dstd::Span<const duql::RangeIndex::Node> leaves) {
-    ix.tree.assign(2 * leaves.size(), {});
-    for (const auto& [key, span] : ix.keys) {
-        const auto [b, e] = span;
-        const std::int64_t m = e - b;
-        duql::RangeIndex::Node* t = ix.tree.data() + 2 * b;
-        for (std::int64_t i = 0; i < m; ++i)
-            t[m + i] = leaves[static_cast<std::size_t>(b + i)];
-        for (std::int64_t i = m - 1; i > 0; --i)
+                      dstd::Span<const std::int64_t> starts) {
+    for (std::size_t key = 0; key + 1 < starts.size(); ++key) {
+        const std::int64_t rows = starts[key + 1] - starts[key];
+        duql::RangeIndex::Node* t = ix.tree.data() + 2 * starts[key];
+        for (std::int64_t i = rows - 1; i > 0; --i)
             t[i] = combine(ix, read, t[2 * i], t[2 * i + 1]);
     }
 }
@@ -286,9 +284,10 @@ duql::RangeAnswer range_answer(const TLookup& l, const LookupTable& table,
     if ((l.low && !low) || (l.high && !high)) return out;
     if (low && high && kind_of(*low) != kind_of(*high)) return out;
     const duql::RangeIndex& ix = *table.range;
-    const auto it = ix.keys.find(key);
-    if (it == ix.keys.end()) return out;
-    const auto [first, last] = it->second;
+    const auto rows = table.find(key);
+    if (rows.empty()) return out;
+    const std::int64_t first = rows.data() - table.rows.data();
+    const std::int64_t last = first + static_cast<std::int64_t>(rows.size());
     auto [lo, hi] = kind_range(ix, first, last, low ? *low : *high);
     if (low) lo = position(ix, lo, hi, *low, *l.low == TermOp::Gt);
     if (high) hi = position(ix, lo, hi, *high, *l.high == TermOp::Le);
@@ -302,7 +301,7 @@ duql::RangeAnswer range_answer(const TLookup& l, const LookupTable& table,
                        table.name, out.rows,
                        (key.empty() ? dstd::String("a row")
                                     : dstd::fmt<"key {}">(key_text(key)))));
-        out.row = ix.rows[static_cast<std::size_t>(lo)];
+        out.row = table.rows[static_cast<std::size_t>(lo)];
         return out;
     }
     if (read == RangeRead::Count) {
@@ -340,7 +339,7 @@ duql::RangeAnswer range_answer(const TLookup& l, const LookupTable& table,
         case RangeRead::Min:
         case RangeRead::Max:
             if (acc.best >= 0)
-                out.row = ix.rows[static_cast<std::size_t>(acc.best)];
+                out.row = table.rows[static_cast<std::size_t>(acc.best)];
             break;
         case RangeRead::None:
         case RangeRead::Rows:

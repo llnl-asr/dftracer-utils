@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/key_table.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
 #include <dftracer/utils/dataframe/kernels/dictionary.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/hash/hash.h>
-#include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -21,20 +23,25 @@
 namespace dftracer::utils::dataframe {
 
 Series dictionary_encode(const Series& v) {
-    return Series{dftu_series_dictionary_encode(v.handle())};
+    return Series{entry(dftu_series_dictionary_encode, v.handle())};
 }
 
-Series dictionary_from_codes(dstd::Span<const std::int32_t> codes,
-                             Series&& values, const std::uint8_t* validity) {
-    Series out =
-        Series::flat(TypeId::Int32, codes.data(),
-                     static_cast<std::int64_t>(codes.size()), validity);
+Series dictionary_from_codes(Series&& codes, Series&& values) {
+    Series out = std::move(codes);
     dftu_series* h = out.handle();
     h->type = TypeId::String;
     h->params = TypeParams{};
     h->encoding = Encoding::Dictionary;
     h->set_child(adopt_series(values.release()));
     return out;
+}
+
+Series dictionary_from_codes(dstd::Span<const std::int32_t> codes,
+                             Series&& values, const std::uint8_t* validity) {
+    return dictionary_from_codes(
+        Series::flat(TypeId::Int32, codes.data(),
+                     static_cast<std::int64_t>(codes.size()), validity),
+        std::move(values));
 }
 
 namespace {
@@ -73,7 +80,6 @@ struct ShortKey {
     }
 };
 struct ShortKeyHash {
-    using is_avalanching = void;
     std::uint64_t operator()(const ShortKey& k) const noexcept {
         std::size_t h = 0;
         dftracer::utils::dstd::hash_combine(
@@ -85,139 +91,140 @@ struct ShortKeyHash {
     }
 };
 
+// The values of a dictionary in the making.
 template <class Off>
-dstd::Vector<std::int32_t> dictionary_encode_parallel(
-    const Off* off, dstd::StringView data, std::int64_t n,
-    dstd::Vector<Off>& dict_offsets, dstd::String& dict_data) {
-    // One hash per row: each chunk assigns local codes in its own flat map
+struct DictionaryText {
+    dstd::RawBuffer<Off> offsets;
+    dstd::RawBuffer<char> text;
+
+    dstd::Result<void> add(dstd::StringView s) {
+        const std::size_t at = text.size();
+        DFTRACER_UTILS_TRY_VOID(text.try_resize(at + s.size()));
+        if (!s.empty()) std::memcpy(text.data() + at, s.data(), s.size());
+        return offsets.try_push_back(static_cast<Off>(text.size()));
+    }
+};
+
+template <class Off>
+dstd::Result<void> dictionary_encode_parallel(const Off* off,
+                                              dstd::StringView data,
+                                              std::int64_t n,
+                                              DictionaryText<Off>& dict,
+                                              std::int32_t* codes) {
+    // One hash per row: each chunk assigns local codes in its own table
     // and records them; the chunk dictionaries are then merged into the
-    // global one (ordered by first appearance, as the serial pass would
-    // number them), and a per-chunk remap turns local codes into global
-    // ones without touching the strings again.
+    // global one in row order, as the serial pass would number them, and a
+    // per-chunk remap turns local codes into global ones without touching the
+    // strings again.
     const std::int64_t nchunks =
         (n + DICT_ENCODE_GRAIN - 1) / DICT_ENCODE_GRAIN;
     // A string of up to 16 bytes is keyed by its bytes as two words plus
     // its length (a whole-word hash and compare, no memcmp call); a longer
     // one by its bytes. Both share a chunk's local code space.
     struct Local {
-        dstd::HashMap<ShortKey, std::int32_t, ShortKeyHash> shorts;
-        dstd::HashMap<dstd::StringView, std::int32_t> longs;
-        dstd::Vector<std::int64_t> first_row;  // per local code
+        KeyTable<ShortKey, ShortKeyHash> shorts;
+        KeyTable<dstd::StringView> longs;
+        dstd::RawBuffer<std::int64_t> first_row;  // per local code
     };
     auto at = [&](std::int64_t i) {
         return dstd::StringView(data.data() + off[i],
                                 static_cast<std::size_t>(off[i + 1] - off[i]));
     };
     dstd::Vector<Local> local(static_cast<std::size_t>(nchunks));
-    dstd::Vector<std::int32_t> codes(static_cast<std::size_t>(n));
+    TaskRefusals refused;
     parallel_for(n, DICT_ENCODE_GRAIN, [&](std::int64_t b, std::int64_t e) {
+        if (refused.is_set()) return;
         Local& l = local[static_cast<std::size_t>(b / DICT_ENCODE_GRAIN)];
         for (std::int64_t i = b; i < e; ++i) {
             const dstd::StringView s = at(i);
             const auto next = static_cast<std::int32_t>(l.first_row.size());
-            std::int32_t code;
-            bool fresh;
-            if (s.size() <= 16) {
-                auto r = l.shorts.try_emplace(ShortKey::of(s), next);
-                code = r.first->second;
-                fresh = r.second;
-            } else {
-                auto r = l.longs.try_emplace(s, next);
-                code = r.first->second;
-                fresh = r.second;
+            std::int32_t code =
+                s.size() <= 16 ? l.shorts.try_find_or_add(ShortKey::of(s), next)
+                               : l.longs.try_find_or_add(s, next);
+            if (code < 0) {
+                if (code == l.longs.REFUSED)
+                    return refused.keep(s.size() <= 16 ? l.shorts.refusal()
+                                                       : l.longs.refusal());
+                if (!refused.push(l.first_row, i)) return;
+                code = next;
             }
-            if (fresh) l.first_row.push_back(i);
-            codes[static_cast<std::size_t>(i)] = code;
+            codes[i] = code;
         }
     });
-    // Global numbering by first appearance.
-    dstd::Vector<dstd::Pair<std::int64_t, dstd::StringView>> ordered;
-    dstd::HashMap<dstd::StringView, std::int64_t> first_seen;
-    for (const Local& l : local)
-        for (const std::int64_t row : l.first_row) {
-            auto [it, fresh] = first_seen.try_emplace(at(row), row);
-            if (!fresh && row < it->second) it->second = row;
-        }
-    ordered.reserve(first_seen.size());
-    for (const auto& [s, row] : first_seen) ordered.emplace_back(row, s);
-    std::sort(ordered.begin(), ordered.end());
-    dstd::HashMap<dstd::StringView, std::int32_t> code_of;
-    code_of.reserve(ordered.size());
-    dict_offsets.assign(1, 0);
-    for (std::size_t c = 0; c < ordered.size(); ++c) {
-        const dstd::StringView s = ordered[c].second;
-        code_of.emplace(s, static_cast<std::int32_t>(c));
-        dict_data.append(s);
-        dict_offsets.push_back(static_cast<Off>(dict_data.size()));
-    }
-    dstd::Vector<dstd::Vector<std::int32_t>> remap(
+    DFTRACER_UTILS_TRY_VOID(refused.result());
+    // The chunks hold their first rows in row order, so a value is numbered at
+    // its first row.
+    KeyTable<dstd::StringView> code_of;
+    dstd::Vector<Scratch<std::int32_t>> remap(
         static_cast<std::size_t>(nchunks));
     for (std::size_t c = 0; c < local.size(); ++c) {
-        remap[c].resize(local[c].first_row.size());
-        for (std::size_t lc = 0; lc < local[c].first_row.size(); ++lc)
-            remap[c][lc] = code_of.at(at(local[c].first_row[lc]));
+        const dstd::RawBuffer<std::int64_t>& rows = local[c].first_row;
+        DFTRACER_UTILS_TRY(remap[c],
+                           Scratch<std::int32_t>::try_make(rows.size()));
+        for (std::size_t j = 0; j < rows.size(); ++j) {
+            const dstd::StringView s = at(rows[j]);
+            const auto next = static_cast<std::int32_t>(code_of.size());
+            const std::int32_t code = code_of.try_find_or_add(s, next);
+            if (code == code_of.REFUSED) return code_of.refusal();
+            remap[c][j] = code < 0 ? next : code;
+            if (code < 0) DFTRACER_UTILS_TRY_VOID(dict.add(s));
+        }
     }
     parallel_for(n, DICT_ENCODE_GRAIN, [&](std::int64_t b, std::int64_t e) {
-        const dstd::Vector<std::int32_t>& r =
-            remap[static_cast<std::size_t>(b / DICT_ENCODE_GRAIN)];
-        for (std::int64_t i = b; i < e; ++i)
-            codes[static_cast<std::size_t>(i)] =
-                r[static_cast<std::size_t>(codes[static_cast<std::size_t>(i)])];
+        const std::int32_t* const r =
+            remap[static_cast<std::size_t>(b / DICT_ENCODE_GRAIN)].data();
+        for (std::int64_t i = b; i < e; ++i) codes[i] = r[codes[i]];
     });
-    return codes;
+    return {};
 }
 
 template <class Off>
-dftu_series* dictionary_encode_w(const dftu_series* v) {
+dstd::Result<Series> dictionary_encode_w(const dftu_series* v) {
     const Off* off = reinterpret_cast<const Off*>(offsets_of<Off>(*v).data());
     const dstd::StringView data(reinterpret_cast<const char*>(v->data.data()),
                                 v->data.size());
 
-    dstd::Vector<std::int32_t> codes;
-    dstd::Vector<Off> dict_offsets{0};
-    dstd::String dict_data;
+    DFTRACER_UTILS_TRY(BufferView code_cells,
+                       try_make_buffer(static_cast<std::size_t>(v->length) *
+                                       sizeof(std::int32_t)));
+    auto* const codes = reinterpret_cast<std::int32_t*>(writable(code_cells));
+    DictionaryText<Off> dict;
+    DFTRACER_UTILS_TRY_VOID(dict.offsets.try_push_back(0));
     if (parallel_backend_installed() && v->length > DICT_ENCODE_GRAIN) {
-        codes = dictionary_encode_parallel<Off>(off, data, v->length,
-                                                dict_offsets, dict_data);
+        DFTRACER_UTILS_TRY_VOID(
+            dictionary_encode_parallel<Off>(off, data, v->length, dict, codes));
     } else {
-        codes.resize(static_cast<std::size_t>(v->length));
-        dstd::HashMap<dstd::StringView, std::int32_t> codes_of;
+        KeyTable<dstd::StringView> codes_of;
         for (std::int64_t i = 0; i < v->length; ++i) {
             dstd::StringView s(data.data() + off[i],
                                static_cast<std::size_t>(off[i + 1] - off[i]));
-            auto it = codes_of.find(s);
-            std::int32_t code;
-            if (it == codes_of.end()) {
-                code = static_cast<std::int32_t>(codes_of.size());
-                codes_of.emplace(s, code);
-                dict_data.append(s);
-                dict_offsets.push_back(static_cast<Off>(dict_data.size()));
-            } else {
-                code = it->second;
+            const auto next = static_cast<std::int32_t>(codes_of.size());
+            std::int32_t code = codes_of.try_find_or_add(s, next);
+            if (code < 0) {
+                if (code == codes_of.REFUSED) return codes_of.refusal();
+                DFTRACER_UTILS_TRY_VOID(dict.add(s));
+                code = next;
             }
-            codes[static_cast<std::size_t>(i)] = code;
+            codes[i] = code;
         }
     }
 
-    auto* dict = new dftu_series();
-    dict->type = v->type;
-    dict->encoding = Encoding::Flat;
-    dict->length = static_cast<std::int64_t>(dict_offsets.size() - 1);
-    offsets_of<Off>(*dict) =
-        copy_buffer(dict_offsets.data(), dict_offsets.size() * sizeof(Off));
-    dict->data = copy_buffer(dict_data.data(), dict_data.size());
+    DFTRACER_UTILS_TRY(BufferView text,
+                       try_copy_buffer(dict.text.data(), dict.text.size()));
+    Series values =
+        flat_over(v->type, std::move(text),
+                  static_cast<std::int64_t>(dict.offsets.size() - 1));
+    DFTRACER_UTILS_TRY(offsets_of<Off>(*values.handle()),
+                       try_copy_buffer(dict.offsets.data(),
+                                       dict.offsets.size() * sizeof(Off)));
 
-    auto* out = new dftu_series();
-    out->type = v->type;
-    out->encoding = Encoding::Dictionary;
-    out->length = v->length;
-    out->null_count = v->null_count;
-    out->validity = v->validity;
-    out->data = new_buffer(codes.size() * sizeof(std::int32_t));
-    std::memcpy(writable(out->data), codes.data(),
-                codes.size() * sizeof(std::int32_t));
-    out->set_child(adopt_series(dict));
-    return out;
+    Series made = flat_over(v->type, std::move(code_cells), v->length);
+    dftu_series& out = *made.handle();
+    out.encoding = Encoding::Dictionary;
+    out.null_count = v->null_count;
+    out.validity = v->validity;
+    out.set_child(adopt_series(values.release()));
+    return made;
 }
 
 }  // namespace
@@ -240,8 +247,9 @@ dftu_series* expand_bool_dictionary(const dftu_series& v,
         values.null_count > 0 && values.validity.block()
             ? values.validity.data()
             : nullptr;
-    dftracer::utils::dstd::Vector<std::uint8_t> table(
-        static_cast<std::size_t>(values.length));
+    auto table = or_empty(Scratch<std::uint8_t>::try_make(
+        static_cast<std::size_t>(values.length)));
+    if (!table.data()) return nullptr;
     for (std::int64_t k = 0; k < values.length; ++k) {
         const bool bit = bits && ((bits[k >> 3] >> (k & 7)) & 1);
         const bool valid =
@@ -253,16 +261,13 @@ dftu_series* expand_bool_dictionary(const dftu_series& v,
     const auto* codes = reinterpret_cast<const std::int32_t*>(v.data.data());
     const std::size_t bytes = buffer_bytes(TypeId::Bool, n);
 
-    auto* out = new dftu_series();
-    out->type = TypeId::Bool;
-    out->encoding = Encoding::Flat;
-    out->length = n;
-    out->data = new_buffer(bytes == 0 ? 1 : bytes);
-    std::memset(writable(out->data), 0, out->data.size());
+    Series made{new_bool_series(n)};
+    if (!made.valid()) return nullptr;
+    dftu_series* const out = made.handle();
     BufferView validity;
     if (own || entry_valid) {
-        validity = new_buffer(bytes == 0 ? 1 : bytes);
-        std::memset(writable(validity), 0, validity.size());
+        validity = or_empty(try_make_bitmap(n));
+        if (!validity.block()) return nullptr;
     }
     std::uint8_t* ob = writable(out->data);
     std::uint8_t* ov = validity.block() ? writable(validity) : nullptr;
@@ -291,7 +296,7 @@ dftu_series* expand_bool_dictionary(const dftu_series& v,
         },
         [](std::int64_t a, std::int64_t b) { return a + b; });
     if (out->null_count > 0) out->validity = std::move(validity);
-    return out;
+    return made.release();
 }
 
 // `Code` is the unsigned type of the code width, so a negative code is past
@@ -343,6 +348,7 @@ dftu_series* dftu_dictionary_elementwise(const dftu_series& v,
 }
 
 dftu_series* dftu_series_dictionary_encode(const dftu_series* v) {
+    const dftracer::utils::dataframe::EntryName entry_name("dictionary_encode");
     using namespace dftracer::utils::dataframe;
     if (!v) return nullptr;
     DFTU_FLAT_OPERAND(v, flat_v, dftu_series_dictionary_encode(flat_v));
@@ -350,6 +356,6 @@ dftu_series* dftu_series_dictionary_encode(const dftu_series* v) {
     if (base != TypeId::String && base != TypeId::Binary) return nullptr;
     const bool wide = is_wide_offset_type(v->type);
     if (!v->offsets.block() || !v->data.block()) return nullptr;
-    return wide ? dictionary_encode_w<std::int64_t>(v)
-                : dictionary_encode_w<std::int32_t>(v);
+    return or_null(wide ? dictionary_encode_w<std::int64_t>(v)
+                        : dictionary_encode_w<std::int32_t>(v));
 }

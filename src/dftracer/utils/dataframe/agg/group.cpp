@@ -22,9 +22,11 @@
 #include <dftracer/utils/dataframe/internal/type_promotion.h>
 #include <dftracer/utils/dataframe/internal/value_ids.h>
 #include <dftracer/utils/dataframe/join.h>                    // gathered_bytes
+#include <dftracer/utils/dataframe/kernels/cast.h>
 #include <dftracer/utils/dataframe/kernels/field_stat.h>
-#include <dftracer/utils/dataframe/kernels/filter.h>  // take_all_ascending
+#include <dftracer/utils/dataframe/kernels/filter.h>  // try_take_all_ascending
 #include <dftracer/utils/dataframe/kernels/reduce.h>  // sum
+#include <dftracer/utils/dataframe/kernels/rows.h>
 #include <dftracer/utils/dataframe/kernels/sort.h>    // argsort
 #include <dftracer/utils/dataframe/kernels/stats.h>   // quantile
 #include <dftracer/utils/dataframe/ops/group_by.h>
@@ -428,12 +430,11 @@ std::size_t decimal_cast_bytes(dstd::Span<const AggSpec> specs,
 
 }  // namespace
 
-Series flat_or_ref(const Series& in, bool key) {
+dstd::Result<Series> flat_or_ref(const Series& in, bool key) {
     // A frame filter's view of VIEW text first becomes that VIEW's rows.
-    const Series c = view_rows(in);
-    return c.encoding() == Encoding::Flat || (key && by_ref(c))
-               ? c.share()
-               : c.materialize();
+    DFTRACER_UTILS_TRY(Series c, try_view_rows(in));
+    if (c.encoding() == Encoding::Flat || (key && by_ref(c))) return c;
+    return try_materialize(*c.handle());
 }
 
 namespace {
@@ -441,8 +442,28 @@ namespace {
 // A whole input column as a driver holds it: a chunked column stays as it is,
 // and the driver folds it a window at a time (see load_window), so no call
 // joins its chunks.
-Series held_input(const Series& c, bool key) {
-    return c.encoding() == Encoding::Chunked ? c.share() : flat_or_ref(c, key);
+dstd::Result<Series> held_input(const Series& c, bool key) {
+    if (c.encoding() == Encoding::Chunked) return c.share();
+    return flat_or_ref(c, key);
+}
+
+// held_input of each column, null for a null one. The rows stay in `owned`,
+// which has room for all of them, as the result points into it.
+dstd::Result<dstd::Vector<const Series*>> held_inputs(
+    dstd::Span<const Series* const> cols, bool key,
+    dstd::Vector<Series>& owned) {
+    dstd::Vector<const Series*> out;
+    out.reserve(cols.size());
+    for (const Series* c : cols) {
+        if (c == nullptr) {
+            out.push_back(nullptr);
+            continue;
+        }
+        DFTRACER_UTILS_TRY(Series one, held_input(*c, key));
+        owned.push_back(std::move(one));
+        out.push_back(&owned.back());
+    }
+    return out;
 }
 
 // A SELECTION with no bitmap of its own over a FLAT column: its rows are the
@@ -584,13 +605,12 @@ std::size_t window_bytes(const Series& c, const Series& s, std::int64_t b,
 // The rows [b, b + len) of `c`, whose slice is `s`, as one flat column: a
 // view when they sit in one chunk. slice() refuses a nested or constant
 // column, which is gathered instead.
-Series window_rows(const Series& c, Series s, std::int64_t b,
-                   std::int64_t len) {
+dstd::Result<Series> window_rows(const Series& c, const Series& s,
+                                 std::int64_t b, std::int64_t len) {
     if (s.valid()) return flat_or_ref(s, false);
-    dstd::Vector<std::int64_t> idx(static_cast<std::size_t>(len));
-    for (std::int64_t i = 0; i < len; ++i)
-        idx[static_cast<std::size_t>(i)] = b + i;
-    return flat_or_ref(c.take(idx), false);
+    DFTRACER_UTILS_TRY(const auto rows, run_of_rows(b, len));
+    DFTRACER_UTILS_TRY(const Series picked, try_take(*c.handle(), rows));
+    return flat_or_ref(picked, false);
 }
 
 dstd::Unexpected<dstd::Error> window_out_of_memory(std::size_t bytes) {
@@ -619,7 +639,7 @@ bool window_by_ref(const Series& s) {
 // is admitted first; the heap counts it once made.
 dstd::Result<Series> window_slice(const Series& c, std::int64_t b,
                                   std::int64_t len, bool key = false) {
-    Series s = c.slice(b, len);
+    DFTRACER_UTILS_TRY(const Series s, try_slice(*c.handle(), b, len));
     const bool ref = key && window_by_ref(s);
 #if DFTRACER_UTILS_TEST_PROBES
     if (ref) agg_window_probe().ref_keys.fetch_add(1);
@@ -632,7 +652,7 @@ dstd::Result<Series> window_slice(const Series& c, std::int64_t b,
         room = memory::detail::current_pool().try_reserve(need);
         if (!room) return window_out_of_memory(need);
     }
-    return ref ? flat_or_ref(s, true) : window_rows(c, std::move(s), b, len);
+    return ref ? flat_or_ref(s, true) : window_rows(c, s, b, len);
 }
 
 // SELECTION inputs over one index buffer (the columns of one frame filter),
@@ -685,36 +705,36 @@ struct Picked {
     }
 
     // The rows [b, b + len) of an index group, made FLAT.
-    void take(dstd::Span<const Series* const> group, std::int64_t b,
-              std::int64_t len) {
+    dstd::Result<void> take(dstd::Span<const Series* const> group,
+                            std::int64_t b, std::int64_t len) {
         dstd::Vector<Series> bases;
         for (const Series* c : group)
             bases.emplace_back(dftu_series_share(c->handle()->child().get()));
-        dstd::Vector<Series> got =
-            take_all(bases,
-                     reinterpret_cast<const std::int64_t*>(
-                         group.front()->handle()->data.data()) +
-                         b,
-                     len);
+        DFTRACER_UTILS_TRY(
+            dstd::Vector<Series> got,
+            try_take_all(bases,
+                         reinterpret_cast<const std::int64_t*>(
+                             group.front()->handle()->data.data()) +
+                             b,
+                         len));
         for (std::size_t g = 0; g < group.size(); ++g) {
             if (got[g].valid() && got[g].encoding() == Encoding::View) {
                 got[g].handle()->params = group[g]->handle()->params;
-                got[g] = got[g].materialize();
+                DFTRACER_UTILS_TRY(got[g], try_materialize(*got[g].handle()));
             }
             cols.push_back(group[g]);
             rows.push_back(std::move(got[g]));
         }
+        return {};
     }
 };
 
-// The rows `idx` of `f`, which rise with no null slot (a partition's rows of
-// a morsel), so the gather skips the scan of the row list.
-DataFrame rows_of(const DataFrame& f, dstd::Span<const std::int64_t> idx) {
-    DataFrame out;
-    out.names = f.names;
-    out.columns = take_all_ascending(f.columns, idx.data(),
-                                     static_cast<std::int64_t>(idx.size()));
-    return out;
+// The rows `rows` of each column, which rise with no null slot (a partition's
+// rows of a morsel), so the gather skips the scan of the row list.
+dstd::Result<dstd::Vector<Series>> rows_of(
+    dstd::Span<const Series> columns, dstd::Span<const std::int64_t> rows) {
+    return try_take_all_ascending(columns, rows.data(),
+                                  static_cast<std::int64_t>(rows.size()));
 }
 
 bool any_chunked(dstd::Span<const Series* const> cols) {
@@ -882,13 +902,15 @@ dstd::Result<void> load_window(dstd::Span<const Series* const> keys,
         memory::Reservation room;
         if (memory::explicit_hard_cap() != 0) {
             std::size_t need = 0;
-            for (const Series* c : group)
-                need = dstd::bits::add_sat(
-                    need, window_bytes(*c, c->slice(b, e - b), b, e - b));
+            for (const Series* c : group) {
+                DFTRACER_UTILS_TRY(const Series s,
+                                   try_slice(*c->handle(), b, e - b));
+                need = dstd::bits::add_sat(need, window_bytes(*c, s, b, e - b));
+            }
             room = memory::detail::current_pool().try_reserve(need);
             if (!room) return window_out_of_memory(need);
         }
-        w.picked.take(group, b, e - b);
+        DFTRACER_UTILS_TRY_VOID(w.picked.take(group, b, e - b));
 #if DFTRACER_UTILS_TEST_PROBES
         agg_window_probe().shared_takes.fetch_add(1);
 #endif
@@ -906,7 +928,8 @@ dstd::Result<void> load_window(dstd::Span<const Series* const> keys,
         w.keys.push_back(&w.owned.back());
     }
     for (std::size_t j = 0; j < cw.slots.size(); ++j) {
-        w.owned.push_back(flat_or_ref(made[j], false));
+        DFTRACER_UTILS_TRY(Series rows, flat_or_ref(made[j], false));
+        w.owned.push_back(std::move(rows));
         w.values[cw.slots[j]] = &w.owned.back();
     }
     for (std::size_t i = 0; i < values.size(); ++i)
@@ -1090,6 +1113,7 @@ static dstd::Result<AggStatePtr> group_agg_lanes(
     dstd::Span<const Series* const> in_keys,
     dstd::Span<const Series* const> in_values, dstd::Vector<AggSpec> specs,
     const Computed* cw = nullptr, bool by_window = false) {
+    const memory::detail::GrantedScope granted;
     // The accumulator reads FLAT columns and text keys held by reference (a
     // dictionary or views); any other layout is materialized once here.
     dstd::Vector<Series> owned;
@@ -1121,21 +1145,27 @@ static dstd::Result<AggStatePtr> group_agg_lanes(
                         dstd::Condition::OutOfMemory, need));
         }
     }
-    auto flat = [&](dstd::Span<const Series* const> cols, bool key) {
+    auto flat = [&](dstd::Span<const Series* const> cols,
+                    bool key) -> dstd::Result<dstd::Vector<const Series*>> {
         dstd::Vector<const Series*> out;
         out.reserve(cols.size());
         for (const Series* c : cols) {
             if (kept(c, key)) {
                 out.push_back(c);
             } else {
-                owned.push_back(key ? flat_or_ref(*c, true) : c->materialize());
+                DFTRACER_UTILS_TRY(Series one,
+                                   key ? flat_or_ref(*c, true)
+                                       : try_materialize(*c->handle()));
+                owned.push_back(std::move(one));
                 out.push_back(&owned.back());
             }
         }
         return out;
     };
-    const dstd::Vector<const Series*> keys = flat(in_keys, true);
-    dstd::Vector<const Series*> values = flat(in_values, false);
+    DFTRACER_UTILS_TRY(const dstd::Vector<const Series*> keys,
+                       flat(in_keys, true));
+    DFTRACER_UTILS_TRY(dstd::Vector<const Series*> values,
+                       flat(in_values, false));
     // Cast once here, not in each piece the lanes fold; by window, the
     // accumulator casts the window's rows.
     dstd::Vector<Series> as_f64;
@@ -1144,7 +1174,9 @@ static dstd::Result<AggStatePtr> group_agg_lanes(
         if (values[i] != nullptr &&
             agg_decimal_as_f64(specs, static_cast<std::int32_t>(i),
                                values[i]->type())) {
-            as_f64.push_back(values[i]->cast(TypeId::Float64));
+            DFTRACER_UTILS_TRY(Series wide,
+                               try_cast(*values[i], TypeId::Float64));
+            as_f64.push_back(std::move(wide));
             values[i] = &as_f64.back();
         }
     gather_room.release();
@@ -1164,10 +1196,9 @@ static dstd::Result<AggStatePtr> group_agg_lanes(
         dstd::Result<dstd::Vector<AggStatePtr>> folded = fold_lanes_admitted(
             keys, values, specs, groups, n, lanes, merge_room);
         if (!folded) return folded.error();
-        AggStatePtr merged = agg_in_first_seen_order(agg_merge_many(*folded));
-        if (dstd::Result<void> checked = agg_check(*merged); !checked)
-            return checked.error();
-        return merged;
+        DFTRACER_UTILS_TRY(AggStatePtr merged,
+                           agg_merge_many(std::move(*folded)));
+        return agg_in_first_seen_order(std::move(merged));
     }
     // A UDAF that two threads must not feed at once takes this single state.
     if (n <= AGG_GRAIN || agg_specs_serial(specs)) {
@@ -1248,7 +1279,8 @@ static dstd::Result<AggStatePtr> group_agg_lanes(
                     if (first && b == c * AGG_GRAIN) {
                         const std::size_t all = estimate_groups(*st, n);
                         if (all >= static_cast<std::size_t>(MANY_GROUPS))
-                            st->reserve_groups(lane_groups(all, lane_rows));
+                            failed.note(st->reserve_groups(
+                                lane_groups(all, lane_rows)));
                     }
                     b = pe;
                 }
@@ -1259,11 +1291,9 @@ static dstd::Result<AggStatePtr> group_agg_lanes(
     });
     if (failed.error) return *failed.error;
     // The merged groups go back into the order the frame first shows them.
-    AggStatePtr merged = agg_in_first_seen_order(agg_merge_many(lanes));
+    DFTRACER_UTILS_TRY(AggStatePtr merged, agg_merge_many(std::move(lanes)));
     if (!merged) return agg_new(std::move(specs));
-    if (dstd::Result<void> checked = agg_check(*merged); !checked)
-        return checked.error();
-    return merged;
+    return agg_in_first_seen_order(std::move(merged));
 }
 
 dstd::Result<AggStatePtr> group_agg_state(
@@ -1273,6 +1303,14 @@ dstd::Result<AggStatePtr> group_agg_state(
 }
 
 namespace {
+
+/// Frees the capacity past the size, or keeps it when the copy is refused.
+template <class T>
+void shrink_if_room(dstd::Vector<T>& v) {
+    if (v.capacity() == v.size()) return;
+    const memory::detail::BlockAhead copy(v.size() * sizeof(T), alignof(T));
+    if (copy.has_room()) dstd::shrink_to_fit(v);
+}
 
 dstd::Unexpected<dstd::Error> by_ids_out_of_memory(std::size_t bytes) {
     return dstd::Unexpected(
@@ -1509,7 +1547,8 @@ dstd::Result<dstd::Optional<DataFrame>> finalize_in_place(
         s0.key_type.begin(),
         s0.key_type.begin() + static_cast<std::ptrdiff_t>(kinds.size()));
     // The aggregate columns' schema, from the first partition's cells.
-    DataFrame piece0 = agg_finalize_values(s0);
+    const memory::detail::GrantedScope granted;
+    DFTRACER_UTILS_TRY(DataFrame piece0, agg_finalize_values(s0));
     const std::size_t ncols = piece0.columns.size();
     dstd::Vector<std::size_t> width(ncols);
     dstd::Vector<TypeId> ctype(ncols);
@@ -1523,17 +1562,19 @@ dstd::Result<dstd::Optional<DataFrame>> finalize_in_place(
     }
 
     // Each group's final row: the rank of its first row among all groups.
-    dstd::Vector<std::int64_t> first_all;
-    first_all.reserve(static_cast<std::size_t>(G));
-    dstd::Vector<std::uint16_t> li_of(static_cast<std::size_t>(G));
+    dstd::RawBuffer<std::int64_t> first_all;
+    DFTRACER_UTILS_TRY_VOID(first_all.try_reserve(groups));
+    DFTRACER_UTILS_TRY(Scratch<std::uint16_t> li_of,
+                       Scratch<std::uint16_t>::try_make(groups));
     for (std::size_t li = 0; li < live.size(); ++li) {
         const AggState& st = *states[live[li]];
-        first_all.insert(first_all.end(), st.group_first_row.begin(),
-                         st.group_first_row.end());
-        std::fill_n(li_of.begin() + base[li], st.ngroups(),
+        for (const std::int64_t row : st.group_first_row)
+            first_all.push_back(row);
+        std::fill_n(li_of.data() + base[li], st.ngroups(),
                     static_cast<std::uint16_t>(li));
     }
-    dstd::Vector<std::int32_t> order(static_cast<std::size_t>(G));
+    DFTRACER_UTILS_TRY(Scratch<std::int32_t> order,
+                       Scratch<std::int32_t>::try_make(groups));
     const std::int64_t last_first =
         first_all.empty()
             ? 0
@@ -1541,7 +1582,8 @@ dstd::Result<dstd::Optional<DataFrame>> finalize_in_place(
     if (last_first <= static_cast<std::int64_t>(UINT32_MAX)) {
         // Each group's first row and index in one word, sorted in parallel:
         // first rows are distinct, so the words sort by first row.
-        dstd::Vector<std::uint64_t> packed(static_cast<std::size_t>(G));
+        DFTRACER_UTILS_TRY(Scratch<std::uint64_t> packed,
+                           Scratch<std::uint64_t>::try_make(groups));
         parallel_for(G, std::int64_t{1} << 16,
                      [&](std::int64_t b, std::int64_t e) {
                          for (std::int64_t i = b; i < e; ++i)
@@ -1563,18 +1605,19 @@ dstd::Result<dstd::Optional<DataFrame>> finalize_in_place(
                                      0xFFFFFFFFULL);
                      });
     } else {
-        std::iota(order.begin(), order.end(), 0);
-        std::sort(order.begin(), order.end(),
+        std::iota(order.data(), order.data() + groups, 0);
+        std::sort(order.data(), order.data() + groups,
                   [&](std::int32_t a, std::int32_t b) {
                       return first_all[static_cast<std::size_t>(a)] <
                              first_all[static_cast<std::size_t>(b)];
                   });
     }
-    dstd::Vector<std::int32_t> rank(static_cast<std::size_t>(G));
+    DFTRACER_UTILS_TRY(Scratch<std::int32_t> rank,
+                       Scratch<std::int32_t>::try_make(groups));
     for (std::int64_t i = 0; i < G; ++i)
         rank[static_cast<std::size_t>(order[static_cast<std::size_t>(i)])] =
             static_cast<std::int32_t>(i);
-    dstd::Vector<std::int64_t>().swap(first_all);
+    first_all.release();
     sort_room->release();
 
     // The fold reserved each partition's cells from a group estimate; give
@@ -1592,8 +1635,8 @@ dstd::Result<dstd::Optional<DataFrame>> finalize_in_place(
                     copy = memory::detail::current_pool().try_reserve(bytes);
                     if (!copy) continue;
                 }
-                dstd::shrink_to_fit(st.light);
-                dstd::shrink_to_fit(st.fstats);
+                shrink_if_room(st.light);
+                shrink_if_room(st.fstats);
             }
         });
 
@@ -1689,9 +1732,10 @@ dstd::Result<dstd::Optional<DataFrame>> finalize_in_place(
         }
         h->null_count = nulls;
         out.names.push_back(dstd::SharedString{key_names[k]});
-        out.columns.push_back(kinds[k] == KeyKind::LargeStr
-                                  ? col.cast(TypeId::LargeString)
-                                  : std::move(col));
+        if (kinds[k] == KeyKind::LargeStr) {
+            DFTRACER_UTILS_TRY(col, try_cast(col, TypeId::LargeString));
+        }
+        out.columns.push_back(std::move(col));
     }
 
     // Aggregate columns: allocated once, filled partition by partition.
@@ -1714,7 +1758,7 @@ dstd::Result<dstd::Optional<DataFrame>> finalize_in_place(
         out.names.push_back(piece0.names[c]);
         out.columns.push_back(std::move(col));
     }
-    std::atomic<bool> has_failed{false};
+    TaskRefusals refusals;
     auto validity_of = [&](std::size_t c) {
         std::uint64_t* b = vbits[c].load(std::memory_order_acquire);
         if (b != nullptr) return b;
@@ -1723,7 +1767,7 @@ dstd::Result<dstd::Optional<DataFrame>> finalize_in_place(
         if (b == nullptr) {
             handle[c]->validity = try_new_buffer(words * 8);
             if (!handle[c]->validity.block()) {
-                has_failed.store(true);
+                refusals.keep(table_out_of_memory(need).error());
                 return b;
             }
             std::memset(writable(handle[c]->validity), 0xFF, words * 8);
@@ -1781,21 +1825,23 @@ dstd::Result<dstd::Optional<DataFrame>> finalize_in_place(
         }
     };
     scatter(0, piece0);
-    if (has_failed.load()) return table_out_of_memory(need);
+    DFTRACER_UTILS_TRY_VOID(refusals.result());
     piece0 = DataFrame{};
     states[live[0]].reset();  // frees the settled moments
     parallel_for(static_cast<std::int64_t>(live.size()), 1,
                  [&](std::int64_t l0, std::int64_t l1) {
                      for (std::int64_t li = l0; li < l1; ++li) {
                          if (li == 0) continue;
-                         if (has_failed.load()) return;
-                         DataFrame piece =
+                         if (refusals.is_set()) return;
+                         const memory::detail::GrantedScope in_room;
+                         dstd::Result<DataFrame> piece =
                              agg_finalize_values(*states[live[li]]);
-                         scatter(static_cast<std::size_t>(li), piece);
+                         if (!piece) return refusals.keep(piece.error());
+                         scatter(static_cast<std::size_t>(li), *piece);
                          states[live[li]].reset();
                      }
                  });
-    if (has_failed.load()) return table_out_of_memory(need);
+    DFTRACER_UTILS_TRY_VOID(refusals.result());
     for (std::size_t c = 0; c < ncols; ++c) {
         const std::int64_t nulls = nulls_of[c].load();
         if (nulls == 0)
@@ -1803,7 +1849,7 @@ dstd::Result<dstd::Optional<DataFrame>> finalize_in_place(
         handle[c]->null_count = nulls;
     }
     in_place_finalizes.fetch_add(1, std::memory_order_relaxed);
-    narrow_group_keys(key_types, out);
+    DFTRACER_UTILS_TRY_VOID(narrow_group_keys(key_types, out));
     return out;
 }
 
@@ -1909,15 +1955,17 @@ std::size_t text_key_bytes(dstd::Span<const Series* const> keys,
 
 // The groups the first `rows` rows of flat keys show, counted from the keys'
 // hashes in a table of the hashes: no state, and no value read.
-KeyProbe hash_probe(dstd::Span<const KeyView> views,
-                    dstd::Span<const std::uint8_t> nullable,
-                    std::int64_t rows) {
+dstd::Result<KeyProbe> hash_probe(dstd::Span<const KeyView> views,
+                                  dstd::Span<const std::uint8_t> nullable,
+                                  std::int64_t rows) {
     KeyProbe out;
     out.rows = rows;
     const std::size_t cap = std::bit_ceil(static_cast<std::size_t>(rows) * 2);
     const unsigned shift = 64U - static_cast<unsigned>(std::countr_zero(cap));
-    dstd::Vector<std::uint64_t> slot(cap, 0);
-    dstd::Vector<std::uint32_t> times(cap, 0);
+    DFTRACER_UTILS_TRY(Scratch<std::uint64_t> slot,
+                       Scratch<std::uint64_t>::try_make(cap, 0));
+    DFTRACER_UTILS_TRY(Scratch<std::uint32_t> times,
+                       Scratch<std::uint32_t>::try_make(cap, 0));
     for (std::int64_t i = 0; i < rows; ++i) {
         std::uint64_t h = 0;
         for (std::size_t j = 0; j < views.size(); ++j) {
@@ -1952,15 +2000,16 @@ bool hashes_in_place(const Series& c) {
 // What a probe of the keys' first `rows` rows holds: at most four slots a
 // row (a hash and a count each), and a flat copy of those rows of each key
 // the hash cannot read in place.
-std::size_t probe_bytes(dstd::Span<const Series* const> keys,
-                        std::int64_t rows) {
+dstd::Result<std::size_t> probe_bytes(dstd::Span<const Series* const> keys,
+                                      std::int64_t rows) {
     constexpr std::size_t HASH_ROW_BYTES =
         4 * (sizeof(std::uint64_t) + sizeof(std::uint32_t));
     std::size_t bytes = static_cast<std::size_t>(rows) * HASH_ROW_BYTES;
-    for (const Series* k : keys)
-        if (!hashes_in_place(*k))
-            bytes = dstd::bits::add_sat(
-                bytes, window_bytes(*k, k->slice(0, rows), 0, rows));
+    for (const Series* k : keys) {
+        if (hashes_in_place(*k)) continue;
+        DFTRACER_UTILS_TRY(const Series s, try_slice(*k->handle(), 0, rows));
+        bytes = dstd::bits::add_sat(bytes, window_bytes(*k, s, 0, rows));
+    }
     return bytes;
 }
 
@@ -1974,10 +2023,11 @@ dstd::Result<dstd::Optional<KeyProbe>> probe_keys(
         if (!is_orderable_type(c->type())) return dstd::Optional<KeyProbe>();
     memory::Reservation room;
     if (memory::explicit_hard_cap() != 0) {
-        const std::size_t need = probe_bytes(keys, rows);
+        DFTRACER_UTILS_TRY(const std::size_t need, probe_bytes(keys, rows));
         room = memory::detail::current_pool().try_reserve(need);
         if (!room) return by_ids_out_of_memory(need);
     }
+    const memory::detail::GrantedScope granted;
     dstd::Vector<Series> owned;
     owned.reserve(keys.size());
     dstd::Vector<KeyView> views;
@@ -1985,13 +2035,17 @@ dstd::Result<dstd::Optional<KeyProbe>> probe_keys(
     dstd::Vector<std::uint8_t> nullable;
     for (const Series* c : keys) {
         if (!hashes_in_place(*c)) {
-            owned.push_back(window_rows(*c, c->slice(0, rows), 0, rows));
+            DFTRACER_UTILS_TRY(const Series s,
+                               try_slice(*c->handle(), 0, rows));
+            DFTRACER_UTILS_TRY(Series flat, window_rows(*c, s, 0, rows));
+            owned.push_back(std::move(flat));
             c = &owned.back();
         }
         views.emplace_back(*c);
         nullable.push_back(c->null_count() > 0 ? 1 : 0);
     }
-    return dstd::Optional<KeyProbe>(hash_probe(views, nullable, rows));
+    DFTRACER_UTILS_TRY(const KeyProbe seen, hash_probe(views, nullable, rows));
+    return dstd::Optional<KeyProbe>(seen);
 }
 
 // Whether the specs take the layout of the columns: a state of them folds
@@ -2157,18 +2211,22 @@ dstd::Result<dstd::Optional<DataFrame>> finalize_partitions(
     FirstError failed;
     dstd::Vector<DataFrame> parts(states.size());
     dstd::Vector<dstd::Vector<std::int64_t>> first(states.size());
-    parallel_for(static_cast<std::int64_t>(states.size()), 1,
-                 [&](std::int64_t p0, std::int64_t p1) {
-                     for (std::int64_t p = p0; p < p1; ++p) {
-                         const auto pi = static_cast<std::size_t>(p);
-                         AggState& st = *states[pi];
-                         if (!st.inited || st.ngroups() == 0) continue;
-                         first[pi] = st.group_first_row;
-                         parts[pi] = agg_finalize(st, key_names);
-                         failed.note(agg_check(st));
-                         states[pi].reset();  // frees the settled moments
-                     }
-                 });
+    parallel_for(
+        static_cast<std::int64_t>(states.size()), 1,
+        [&](std::int64_t p0, std::int64_t p1) {
+            for (std::int64_t p = p0; p < p1; ++p) {
+                const auto pi = static_cast<std::size_t>(p);
+                AggState& st = *states[pi];
+                if (!st.inited || st.ngroups() == 0) continue;
+                const memory::detail::GrantedScope granted;
+                first[pi].swap(st.group_first_row);
+                failed.note(
+                    agg_finalize(st, key_names).transform([&](DataFrame part) {
+                        parts[pi] = std::move(part);
+                    }));
+                states[pi].reset();  // frees the settled moments
+            }
+        });
     if (failed.error) return *failed.error;
     return stitch_in_first_seen_order(parts, first, drop_keys);
 }
@@ -2201,16 +2259,10 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_partitioned(
         return dstd::nullopt;
     dstd::Vector<Series> owned;
     owned.reserve(in_keys.size() + in_values.size());
-    auto flat = [&](dstd::Span<const Series* const> cols, bool key) {
-        dstd::Vector<const Series*> out;
-        for (const Series* c : cols) {
-            owned.push_back(flat_or_ref(*c, key));
-            out.push_back(&owned.back());
-        }
-        return out;
-    };
-    const dstd::Vector<const Series*> keys = flat(in_keys, true);
-    const dstd::Vector<const Series*> values = flat(in_values, false);
+    DFTRACER_UTILS_TRY(const dstd::Vector<const Series*> keys,
+                       held_inputs(in_keys, true, owned));
+    DFTRACER_UTILS_TRY(const dstd::Vector<const Series*> values,
+                       held_inputs(in_values, false, owned));
     // A state of the specs over zero rows reads the layout the pages take. A
     // rejected layout is reported by the plain driver, which runs next.
     auto layout_room = admit(agg_empty_bytes(specs));
@@ -2274,7 +2326,9 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_partitioned(
         part.state = agg_new(dstd::Vector<AggSpec>(specs.begin(), specs.end()));
     const std::size_t per_page = AggPages::PAGE_WORDS / shape.stride;
     std::atomic<std::size_t> queued{0};
+    FirstError failed;
     auto drain = [&](std::size_t p) {
+        const memory::detail::GrantedScope granted;
         Partition& part = partitions[p];
         if (part.held.exchange(true, std::memory_order_acquire)) return;
         for (;;) {
@@ -2286,7 +2340,8 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_partitioned(
             if (got == 0) break;
             view.pages.resize(got);
             view.count = got * per_page;
-            agg_accumulate_packed(*part.state, keys, values, shape, view);
+            failed.note(
+                agg_accumulate_packed(*part.state, keys, values, shape, view));
             view.pages.clear();
             queued.fetch_sub(got, std::memory_order_relaxed);
         }
@@ -2343,24 +2398,25 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_partitioned(
     // The partial pages and whatever is still queued, one partition per
     // task, no holder to wait for.
     dstd::Vector<AggStatePtr> states(PARTITIONS);
-    parallel_for(static_cast<std::int64_t>(PARTITIONS), 1,
-                 [&](std::int64_t p0, std::int64_t p1) {
-                     for (std::int64_t p = p0; p < p1; ++p) {
-                         const auto pi = static_cast<std::size_t>(p);
-                         drain(pi);
-                         for (const dstd::UniquePtr<Pages>& pages : pool) {
-                             if (!pages) continue;
-                             AggPages& rest = (*pages)[pi];
-                             if (rest.count > 0)
-                                 agg_accumulate_packed(*partitions[pi].state,
-                                                       keys, values, shape,
-                                                       rest);
-                             rest.pages.clear();
-                         }
-                         states[pi] = std::move(partitions[pi].state);
-                     }
-                 });
+    parallel_for(
+        static_cast<std::int64_t>(PARTITIONS), 1,
+        [&](std::int64_t p0, std::int64_t p1) {
+            for (std::int64_t p = p0; p < p1; ++p) {
+                const auto pi = static_cast<std::size_t>(p);
+                drain(pi);
+                for (const dstd::UniquePtr<Pages>& pages : pool) {
+                    if (!pages) continue;
+                    AggPages& rest = (*pages)[pi];
+                    if (rest.count > 0)
+                        failed.note(agg_accumulate_packed(
+                            *partitions[pi].state, keys, values, shape, rest));
+                    rest.pages.clear();
+                }
+                states[pi] = std::move(partitions[pi].state);
+            }
+        });
     pool.clear();
+    if (failed.error) return *failed.error;
     room.release();
     return finalize_partitions(states, key_names, drop_keys, plan);
 }
@@ -2387,20 +2443,10 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_key_hash(
     if (!by_key_eligible(in_keys, specs)) return none();
     dstd::Vector<Series> owned;
     owned.reserve(in_keys.size() + in_values.size());
-    auto flat = [&](dstd::Span<const Series* const> cols, bool key) {
-        dstd::Vector<const Series*> out;
-        for (const Series* c : cols) {
-            if (c == nullptr) {
-                out.push_back(nullptr);
-                continue;
-            }
-            owned.push_back(held_input(*c, key));
-            out.push_back(&owned.back());
-        }
-        return out;
-    };
-    const dstd::Vector<const Series*> keys = flat(in_keys, true);
-    const dstd::Vector<const Series*> values = flat(in_values, false);
+    DFTRACER_UTILS_TRY(const dstd::Vector<const Series*> keys,
+                       held_inputs(in_keys, true, owned));
+    DFTRACER_UTILS_TRY(const dstd::Vector<const Series*> values,
+                       held_inputs(in_values, false, owned));
     const bool computed = cw != nullptr && cw->any();
     const Computed& windows = cw != nullptr ? *cw : NO_COMPUTED;
     dstd::Vector<std::uint8_t> nullable(keys.size());
@@ -2537,6 +2583,7 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_key_hash(
         if (!admitted) return admitted.error();
         table_room = std::move(*admitted);
     }
+    const memory::detail::GrantedScope granted;
     dstd::Vector<AggStatePtr> states(PARTITIONS);
     for (AggStatePtr& st : states) {
         st = agg_new(dstd::Vector<AggSpec>(specs.begin(), specs.end()));
@@ -2545,8 +2592,8 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_key_hash(
         st->groups_hint = groups_hint / PARTITIONS * 6 / 5 + 16;
     }
     struct Bucketed {
-        dstd::Vector<std::uint32_t> rows;  // row - morsel start, by partition
-        dstd::Vector<std::int64_t> off;    // PARTITIONS + 1 offsets into rows
+        Scratch<std::uint32_t> rows;     // row - morsel start, by partition
+        dstd::Vector<std::int64_t> off;  // PARTITIONS + 1 offsets into rows
     };
     dstd::Vector<Bucketed> win(static_cast<std::size_t>(WINDOW));
     // The computed values of each morsel in the window, its rows from 0.
@@ -2562,8 +2609,11 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_key_hash(
                              Bucketed& out) -> dstd::Result<void> {
         const std::int64_t b = m * AGG_GRAIN;
         const std::int64_t e = std::min(n, b + AGG_GRAIN);
-        dstd::Vector<std::int32_t> bucket(static_cast<std::size_t>(e - b));
-        dstd::Vector<std::uint64_t> hs(static_cast<std::size_t>(e - b), 0);
+        const auto count = static_cast<std::size_t>(e - b);
+        DFTRACER_UTILS_TRY(Scratch<std::int32_t> bucket,
+                           Scratch<std::int32_t>::try_make(count));
+        DFTRACER_UTILS_TRY(Scratch<std::uint64_t> hs,
+                           Scratch<std::uint64_t>::try_make(count, 0));
         out.off.assign(PARTITIONS + 1, 0);
         dstd::Vector<Series> sliced;
         dstd::Vector<KeyView> local;
@@ -2599,13 +2649,54 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_key_hash(
         }
         for (std::size_t p = 0; p < PARTITIONS; ++p)
             out.off[p + 1] += out.off[p];
-        out.rows.resize(static_cast<std::size_t>(e - b));
+        if (out.rows.size() < count)
+            DFTRACER_UTILS_TRY_VOID(
+                Scratch<std::uint32_t>::try_make(count).transform(
+                    [&](Scratch<std::uint32_t> rows) {
+                        out.rows = std::move(rows);
+                    }));
         dstd::Vector<std::int64_t> cur(out.off.begin(), out.off.end() - 1);
         for (std::int64_t i = b; i < e; ++i)
             out.rows[static_cast<std::size_t>(cur[static_cast<std::size_t>(
                 bucket[static_cast<std::size_t>(i - b)])]++)] =
                 static_cast<std::uint32_t>(i - b);
         return {};
+    };
+    // The rows of partition `p` in morsel `m` of the window from `w0`.
+    auto fold_part = [&](std::size_t p, std::int64_t w0,
+                         std::int64_t m) -> dstd::Result<void> {
+        const auto mi = static_cast<std::size_t>(m);
+        const Bucketed& bk = win[mi];
+        const auto from = static_cast<std::size_t>(bk.off[p]);
+        const auto count = static_cast<std::size_t>(bk.off[p + 1]) - from;
+        if (count == 0) return {};
+        const std::int64_t at = (w0 + m) * AGG_GRAIN;
+        DFTRACER_UTILS_TRY(Scratch<std::int64_t> mine,
+                           Scratch<std::int64_t>::try_make(count));
+        for (std::size_t i = 0; i < count; ++i)
+            mine[i] = at + bk.rows[from + i];
+        Scratch<std::int64_t> local;
+        if (computed || chunked_src) {
+            DFTRACER_UTILS_TRY(local, Scratch<std::int64_t>::try_make(count));
+            std::copy_n(bk.rows.data() + from, count, local.data());
+        }
+        DFTRACER_UTILS_TRY(const dstd::Vector<Series> sub,
+                           chunked_src ? rows_of(held[mi].columns, local)
+                                       : rows_of(src.columns, mine));
+        dstd::Vector<Series> sub_made;
+        if (computed) {
+            DFTRACER_UTILS_TRY(sub_made, rows_of(made[mi].columns, local));
+        }
+        dstd::Vector<const Series*> sk, sv;
+        for (std::size_t j = 0; j < keys.size(); ++j) sk.push_back(&sub[j]);
+        for (std::size_t j = 0; j < values.size(); ++j)
+            sv.push_back(values[j] != nullptr ? &sub[src_at[j]]
+                                              : &sub_made[made_at[j]]);
+        AggState& st = *states[p];
+        st.row_ids = mine.data();
+        dstd::Result<void> done = agg_accumulate(st, sk, sv);
+        st.row_ids = nullptr;
+        return done;
     };
     FirstError failed;
     for (std::int64_t w0 = 0; w0 < nmorsels; w0 += WINDOW) {
@@ -2646,60 +2737,28 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_key_hash(
                 for (Series& c : *cols) {
                     out.names.push_back(dstd::SharedString{
                         dstd::fmt<"c{}">(out.columns.size())});
-                    out.columns.push_back(flat_or_ref(c, false));
+                    dstd::Result<Series> rows = flat_or_ref(c, false);
+                    if (!rows) {
+                        failed.note(dstd::Result<void>(rows.error()));
+                        break;
+                    }
+                    out.columns.push_back(std::move(*rows));
                 }
             }
         });
         if (failed.error) return *failed.error;
-        parallel_for(
-            static_cast<std::int64_t>(PARTITIONS), 1,
-            [&](std::int64_t p0, std::int64_t p1) {
-                for (std::int64_t p = p0; p < p1; ++p) {
-                    const auto pi = static_cast<std::size_t>(p);
-                    AggState& st = *states[pi];
-                    for (std::int64_t m = 0; m < wn; ++m) {
-                        const Bucketed& bk = win[static_cast<std::size_t>(m)];
-                        if (bk.off[pi + 1] == bk.off[pi]) continue;
-                        const std::int64_t at = (w0 + m) * AGG_GRAIN;
-                        dstd::Vector<std::int64_t> mine;
-                        mine.reserve(static_cast<std::size_t>(bk.off[pi + 1] -
-                                                              bk.off[pi]));
-                        for (std::int64_t r = bk.off[pi]; r < bk.off[pi + 1];
-                             ++r)
-                            mine.push_back(
-                                at + bk.rows[static_cast<std::size_t>(r)]);
-                        dstd::Vector<std::int64_t> local;
-                        if (computed || chunked_src) {
-                            local.reserve(mine.size());
-                            for (const std::int64_t r : mine)
-                                local.push_back(r - at);
-                        }
-                        const DataFrame sub =
-                            chunked_src
-                                ? rows_of(held[static_cast<std::size_t>(m)],
-                                          local)
-                                : rows_of(src, mine);
-                        DataFrame sub_made;
-                        if (computed)
-                            sub_made = rows_of(
-                                made[static_cast<std::size_t>(m)], local);
-                        dstd::Vector<const Series*> sk, sv;
-                        for (std::size_t j = 0; j < keys.size(); ++j)
-                            sk.push_back(&sub.columns[j]);
-                        for (std::size_t j = 0; j < values.size(); ++j)
-                            sv.push_back(values[j] != nullptr
-                                             ? &sub.columns[src_at[j]]
-                                             : &sub_made.columns[made_at[j]]);
-                        st.row_ids = mine.data();
-                        dstd::Result<void> done = agg_accumulate(st, sk, sv);
-                        st.row_ids = nullptr;
-                        if (!done) {
-                            failed.note(std::move(done));
-                            return;
-                        }
-                    }
-                }
-            });
+        parallel_for(static_cast<std::int64_t>(PARTITIONS), 1,
+                     [&](std::int64_t p0, std::int64_t p1) {
+                         for (std::int64_t p = p0; p < p1; ++p)
+                             for (std::int64_t m = 0; m < wn; ++m) {
+                                 dstd::Result<void> done = fold_part(
+                                     static_cast<std::size_t>(p), w0, m);
+                                 if (!done) {
+                                     failed.note(std::move(done));
+                                     return;
+                                 }
+                             }
+                     });
         if (failed.error) return *failed.error;
     }
     win.clear();
@@ -2769,9 +2828,8 @@ dstd::Result<DataFrame> group_agg_whole(
         {&*state, 1},
         plan ? plan->output(static_cast<std::size_t>((*state)->ngroups())) : 0);
     if (!out_room) return out_room.error();
-    DataFrame whole = agg_finalize(**state, key_names);
-    if (dstd::Result<void> checked = agg_check(**state); !checked)
-        return checked.error();
+    const memory::detail::GrantedScope granted;
+    DFTRACER_UTILS_TRY(DataFrame whole, agg_finalize(**state, key_names));
     if (drop_keys != 0 && whole.columns.size() >= drop_keys) {
         whole.names.erase(
             whole.names.begin(),
@@ -3130,14 +3188,19 @@ dstd::Optional<Series> keyless_reduce(const AggSpec& spec,
                 if (v->count() == 0) return Series::nulls(t, 1);
                 const dstd::Result<Scalar> r =
                     spec.op == AggOp::Min ? v->min() : v->max();
-                if (!r) return dstd::nullopt;
+                if (!r) {
+                    if (r.error().is(dstd::Condition::OutOfMemory))
+                        keep_refusal(r.error());
+                    return dstd::nullopt;
+                }
                 const double x = r->f64();
                 return Series::flat_f64(&x, 1);
             }
             const std::int64_t at =
                 spec.op == AggOp::Min ? v->arg_min() : v->arg_max();
             if (at < 0) return Series::nulls(t, 1);
-            return v->take(dstd::Span<const std::int64_t>(&at, 1));
+            const std::int64_t row[] = {at};
+            return or_empty(try_take(*v->handle(), row));
         }
         case AggOp::Quantile: {
             // A level outside [0, 1] or NaN goes to the fold, which reports it.
@@ -3156,8 +3219,12 @@ dstd::Optional<Series> keyless_reduce(const AggSpec& spec,
 // One cell per spec; a spec the kernels cannot answer gets an invalid
 // Series, for the fold to fill. An exact distinct count is a full pass that
 // the fold redoes as a sketch, so it runs only when every other spec is done.
-DataFrame keyless_agg(dstd::Span<const Series* const> values,
-                      dstd::Span<const AggSpec> specs, std::int64_t rows) {
+dstd::Result<DataFrame> keyless_agg(dstd::Span<const Series* const> values,
+                                    dstd::Span<const AggSpec> specs,
+                                    std::int64_t rows) {
+    const auto reduce = [&](const AggSpec& spec) {
+        return try_value([&] { return keyless_reduce(spec, values, rows); });
+    };
     DataFrame out;
     out.names.reserve(specs.size());
     out.columns.resize(specs.size());
@@ -3165,16 +3232,17 @@ DataFrame keyless_agg(dstd::Span<const Series* const> values,
     for (std::size_t i = 0; i < specs.size(); ++i) {
         out.names.push_back(dstd::SharedString{specs[i].out});
         if (specs[i].op == AggOp::Distinct) continue;
-        dstd::Optional<Series> one = keyless_reduce(specs[i], values, rows);
+        DFTRACER_UTILS_TRY(dstd::Optional<Series> one, reduce(specs[i]));
         if (one) out.columns[i] = std::move(*one);
         all = all && one.has_value();
     }
     if (all)
         for (std::size_t i = 0; i < specs.size(); ++i)
-            if (specs[i].op == AggOp::Distinct)
-                if (dstd::Optional<Series> one =
-                        keyless_reduce(specs[i], values, rows))
-                    out.columns[i] = std::move(*one);
+            if (specs[i].op == AggOp::Distinct) {
+                DFTRACER_UTILS_TRY(dstd::Optional<Series> one,
+                                   reduce(specs[i]));
+                if (one) out.columns[i] = std::move(*one);
+            }
     return out;
 }
 
@@ -3322,7 +3390,7 @@ dstd::Result<DataFrame> group_agg_impl(dstd::Span<const Series* const> keys,
 // in the order of the output rows.
 struct IdGroups {
     dstd::Vector<std::int32_t> id;
-    dstd::Vector<std::int64_t> first;
+    RowVector first;
 };
 
 template <class T>
@@ -3365,18 +3433,19 @@ void co_accumulate(const Series& y, const Series& x, const std::int32_t* gid,
 
 // A key column as the drivers give it: integers widened to 64 bits, text
 // views as flat text.
-Series group_key_column(Series c) {
+dstd::Result<Series> group_key_column(Series c) {
     switch (c.type()) {
         case TypeId::Int8:
         case TypeId::Int16:
         case TypeId::Int32:
-            return c.cast(TypeId::Int64);
+            return try_cast(c, TypeId::Int64);
         case TypeId::Uint8:
         case TypeId::Uint16:
         case TypeId::Uint32:
-            return c.cast(TypeId::Uint64);
+            return try_cast(c, TypeId::Uint64);
         default:
-            if (c.encoding() == Encoding::View) return c.materialize();
+            if (c.encoding() == Encoding::View)
+                return try_materialize(*c.handle());
             return c;
     }
 }
@@ -3528,8 +3597,9 @@ std::size_t list_element_bytes(const dftu_series& h, std::int64_t first,
         lo = lists->values_of(first).lo;
         hi = lists->values_of(first + count - 1).hi;
     }
-    const Series some = all.slice(lo, hi - lo);
-    const Series& items = some.valid() ? some : all;
+    // With no memory for the slice the count is that of all items, no less.
+    const dstd::Result<Series> some = try_slice(*all.handle(), lo, hi - lo);
+    const Series& items = some && some->valid() ? *some : all;
     bytes = add_sat(byte_text(items.type()) ? gather_bytes(items, false) : 0,
                     static_cast<std::size_t>(hi - lo) *
                         (repr_row_bytes(items) + KEPT_ENTRY_BYTES));
@@ -3865,7 +3935,7 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
         static_cast<std::int64_t>(std::max<std::size_t>(1, parallel_threads()));
     std::size_t groups = 0;
     IdVector gid;
-    dstd::Vector<std::int64_t> dense_first;
+    RowVector dense_first;
     const bool capped = memory::explicit_hard_cap() != 0;
     {
         // The numbering's parts, keys, local and global ids, row lists and
@@ -3880,8 +3950,10 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
         }
         dstd::Vector<const dftu_series*> handles;
         for (const Series* k : keys) handles.push_back(k->handle());
-        if (!key_group_ids(handles, n, gid, groups, &dense_first, true))
-            return Maybe(dstd::nullopt);
+        DFTRACER_UTILS_TRY(
+            const bool is_numbered,
+            key_group_ids(handles, n, gid, groups, &dense_first, true));
+        if (!is_numbered) return Maybe(dstd::nullopt);
     }
     const auto G = groups;
     // Per-chunk tables of groups cost chunks * groups words; at most n. The
@@ -3915,8 +3987,10 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
     if (only_own) {
         if (dstd::Result<void> admitted = admit_own(); !admitted)
             return admitted.error();
-        og.first = dense_first.empty() ? first_rows_of_ids(gid, G)
-                                       : std::move(dense_first);
+        og.first = std::move(dense_first);
+        if (og.first.empty()) {
+            DFTRACER_UTILS_TRY(og.first, first_rows_of_ids(gid, G));
+        }
     } else {
         // The drivers fold the other specs by the ids, one key column of
         // them over the ids' own buffer, so the keys are not hashed a second
@@ -3967,11 +4041,11 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
         if ((!wide_ids && ids.type() != TypeId::Int32) ||
             ids.encoding() != Encoding::Flat)
             return Maybe(dstd::nullopt);
-        const dstd::Vector<std::int64_t> seen =
-            dense_first.empty() ? first_rows_of_ids(gid, G)
-                                : dstd::Vector<std::int64_t>{};
+        if (dense_first.empty()) {
+            DFTRACER_UTILS_TRY(dense_first, first_rows_of_ids(gid, G));
+        }
         dstd::Vector<std::int64_t> first_of(G, -1);
-        for (const std::int64_t r : dense_first.empty() ? seen : dense_first)
+        for (const std::int64_t r : dense_first)
             first_of[static_cast<std::size_t>(
                 gid[static_cast<std::size_t>(r)])] = r;
         og.first.resize(static_cast<std::size_t>(ids.length()));
@@ -3991,9 +4065,14 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
             if (!text_room) return by_ids_out_of_memory(text);
         }
         Series key = take_view_text(*keys[k], og.first);
-        if (!key.valid()) key = keys[k]->take(og.first);
-        if (key.encoding() == Encoding::Selection) key = key.materialize();
-        out.columns.push_back(group_key_column(std::move(key)));
+        if (!key.valid()) {
+            DFTRACER_UTILS_TRY(key, try_take(*keys[k]->handle(), og.first));
+        }
+        if (key.encoding() == Encoding::Selection) {
+            DFTRACER_UTILS_TRY(key, try_materialize(*key.handle()));
+        }
+        DFTRACER_UTILS_TRY(Series column, group_key_column(std::move(key)));
+        out.columns.push_back(std::move(column));
     }
     // A column a spec in order: the drivers' own, or a place for what the
     // ids give below.
@@ -4129,10 +4208,13 @@ dstd::Result<dstd::Optional<DataFrame>> group_agg_by_ids(
     if (counting) {
         const dstd::Vector<std::int64_t> rows =
             group_row_counts(gid.data(), n, G, chunks, step);
-        const Series counts{dftu_int64_column(ng, [&](std::int64_t r) {
+        const auto rows_of = [&](std::int64_t r) {
             return rows[static_cast<std::size_t>(
                 og.id[static_cast<std::size_t>(r)])];
-        })};
+        };
+        DFTRACER_UTILS_TRY(const Series counts, try_entry([&] {
+                               return dftu_int64_column(ng, rows_of);
+                           }));
         for (const AggSpec& q : specs) {
             if (q.op != AggOp::Count) continue;
             const std::int64_t oc = column_of(q.out);
@@ -4313,8 +4395,10 @@ dstd::Optional<double> state_estimate(dstd::Span<const Series* const> keys,
             const dstd::Result<memory::Reservation> room = admit_tables(bytes);
             if (!room) return room.error();
             for (const Series& c : read) {
-                picked.push_back(c.take(rows));
-                if (!picked.back().valid()) return table_out_of_memory(bytes);
+                DFTRACER_UTILS_TRY(Series some_rows,
+                                   try_take(*c.handle(), rows));
+                if (!some_rows.valid()) return table_out_of_memory(bytes);
+                picked.push_back(std::move(some_rows));
             }
         }
         dstd::Vector<const Series*> some = columns;
@@ -4336,6 +4420,7 @@ dstd::Optional<double> state_estimate(dstd::Span<const Series* const> keys,
         const dstd::Result<memory::Reservation> room =
             admit_tables(fold_room(*st, count, w));
         if (!room) return room.error();
+        const memory::detail::GrantedScope granted;
         agg_set_row_base(*st, base);
         return agg_accumulate(*st, w.keys, w.values);
     };
@@ -4455,10 +4540,8 @@ dstd::Result<DataFrame> group_agg_by_window(
         room = admit_tables(output.bytes());
         if (!room) return room.error();
     }
-    DataFrame out = agg_finalize(**state, key_names);
-    if (dstd::Result<void> checked = agg_check(**state); !checked)
-        return checked.error();
-    return out;
+    const memory::detail::GrantedScope granted;
+    return agg_finalize(**state, key_names);
 }
 
 dstd::Result<DataFrame> group_agg_impl(dstd::Span<const Series* const> keys,
@@ -4542,7 +4625,8 @@ dstd::Result<DataFrame> group_agg_impl(dstd::Span<const Series* const> keys,
     Picked picked;
     for (const dstd::Vector<const Series*>& group :
          index_groups(keys, values, false))
-        picked.take(group, 0, group.front()->length());
+        DFTRACER_UTILS_TRY_VOID(
+            named("group_by", picked.take(group, 0, group.front()->length())));
     auto flat = [&](dstd::Span<const Series* const> in,
                     bool key) -> dstd::Result<dstd::Vector<const Series*>> {
         dstd::Vector<const Series*> out;
@@ -4557,7 +4641,9 @@ dstd::Result<DataFrame> group_agg_impl(dstd::Span<const Series* const> keys,
             // place of once per driver below: the accumulator reads FLAT
             // columns, and keys held by reference.
             if (!stays_whole(c, key)) {
-                joined.push_back(flat_or_ref(*c, key));
+                DFTRACER_UTILS_TRY(Series one,
+                                   named("group_by", flat_or_ref(*c, key)));
+                joined.push_back(std::move(one));
                 c = &joined.back();
             }
             out.push_back(c);
@@ -4577,7 +4663,9 @@ dstd::Result<DataFrame> group_agg_impl(dstd::Span<const Series* const> keys,
         if (c != nullptr &&
             agg_decimal_as_f64(specs, static_cast<std::int32_t>(i),
                                c->type())) {
-            as_f64.push_back(c->cast(TypeId::Float64));
+            DFTRACER_UTILS_TRY(
+                Series one, named("group_by", try_cast(*c, TypeId::Float64)));
+            as_f64.push_back(std::move(one));
             c = &as_f64.back();
         }
     }
@@ -4613,8 +4701,9 @@ dstd::Result<DataFrame> group_agg_impl(dstd::Span<const Series* const> keys,
     };
     if (flat_keys.empty() && none_computed && !flat_values.empty() &&
         flat_values.front() != nullptr && flat_values.front()->length() > 0) {
-        DataFrame whole =
-            keyless_agg(flat_values, specs, flat_values.front()->length());
+        DFTRACER_UTILS_TRY(
+            DataFrame whole,
+            keyless_agg(flat_values, specs, flat_values.front()->length()));
         dstd::Vector<AggSpec> rest;
         for (std::size_t i = 0; i < specs.size(); ++i)
             if (!whole.columns[i].valid()) rest.push_back(specs[i]);
@@ -4640,7 +4729,7 @@ dstd::Result<DataFrame> keep_key_types(dstd::Span<const Series* const> keys,
     dstd::Vector<TypeId> types;
     for (const Series* k : keys)
         types.push_back(k == nullptr ? TypeId::Unknown : k->type());
-    narrow_group_keys(types, *out);
+    DFTRACER_UTILS_TRY_VOID(narrow_group_keys(types, *out));
     return out;
 }
 
@@ -4775,7 +4864,7 @@ dstd::Result<Series> wide_part(const Series& v, bool high, bool asked) {
     Series flat;
     const Series* src = &v;
     if (!v.is_flat()) {
-        flat = v.materialize();
+        DFTRACER_UTILS_TRY(flat, try_materialize(*v.handle()));
         src = &flat;
         if (!src->valid() || !src->is_flat())
             return common::make_error<
@@ -4914,11 +5003,11 @@ dstd::Result<void> repair_float_sums(DataFrame& out, std::size_t key_count,
             const Series* low = &parts[0].columns[key_count + k];
             const Series* high = &parts[1].columns[key_count + k];
             if (!low->is_flat()) {
-                low_held = low->materialize();
+                DFTRACER_UTILS_TRY(low_held, try_materialize(*low->handle()));
                 low = &low_held;
             }
             if (!high->is_flat()) {
-                high_held = high->materialize();
+                DFTRACER_UTILS_TRY(high_held, try_materialize(*high->handle()));
                 high = &high_held;
             }
             if (!low->valid() || !low->is_flat() ||
@@ -5122,13 +5211,14 @@ double agg_dyn_sum_growth(dstd::Span<const AggDynInput> dyn,
     return agg_float_sum_growth(at, cols, rows);
 }
 
-dstd::Result<void> agg_fold_wide(AggState& st,
-                                 dstd::Span<const Series* const> keys,
-                                 dstd::Span<const Series* const> values,
-                                 dstd::Span<const AggDynInput> dyn,
-                                 std::int64_t rows) {
-    auto whole = fold_into(st, keys, values, dyn, rows);
-    if (!whole) return whole;
+namespace {
+
+// Gives the float sums of `st`, which folded the rows, in two parts.
+dstd::Result<void> fold_sum_parts(AggState& st,
+                                  dstd::Span<const Series* const> keys,
+                                  dstd::Span<const Series* const> values,
+                                  dstd::Span<const AggDynInput> dyn,
+                                  std::int64_t rows) {
     const dstd::Vector<std::int32_t> columns = agg_float_sum_columns(st.specs);
     const bool split_dyn = has_dyn_sums(st) && !dyn.empty();
     AggStatePtr parts[2];
@@ -5169,8 +5259,18 @@ dstd::Result<void> agg_fold_wide(AggState& st,
         auto folded = fold_into(*parts[high], keys, wide.values, inputs, rows);
         if (!folded) return folded;
     }
-    agg_patch_wide(st, *parts[0], *parts[1], scaled, scaled_names);
-    return {};
+    return agg_patch_wide(st, *parts[0], *parts[1], scaled, scaled_names);
+}
+
+}  // namespace
+
+dstd::Result<void> agg_fold_wide(AggState& st,
+                                 dstd::Span<const Series* const> keys,
+                                 dstd::Span<const Series* const> values,
+                                 dstd::Span<const AggDynInput> dyn,
+                                 std::int64_t rows) {
+    DFTRACER_UTILS_TRY_VOID(fold_into(st, keys, values, dyn, rows));
+    return st.ended(fold_sum_parts(st, keys, values, dyn, rows));
 }
 
 dstd::Result<void> agg_accumulate_exact(AggState& st,
@@ -5178,6 +5278,7 @@ dstd::Result<void> agg_accumulate_exact(AggState& st,
                                         dstd::Span<const Series* const> values,
                                         dstd::Span<const AggDynInput> dyn,
                                         std::int64_t rows) {
+    const memory::detail::GrantedScope granted;
     constexpr double LIMIT = std::numeric_limits<double>::max();
     if (!st.float_cols_known) {
         st.float_cols = agg_float_sum_columns(st.specs);
@@ -5197,7 +5298,7 @@ dstd::Result<void> agg_accumulate_exact(AggState& st,
                       ? agg_fold_wide(*part, keys, values, dyn, rows)
                       : fold_into(*part, keys, values, dyn, rows);
     if (!folded) return folded;
-    agg_merge(st, *part);
+    DFTRACER_UTILS_TRY_VOID(agg_merge(st, *part));
     st.float_bound = LIMIT;
     return {};
 }
@@ -5393,11 +5494,14 @@ dstd::Result<DataFrame> group_agg(dstd::Span<const Series* const> keys,
                                   dstd::Span<const Series* const> values,
                                   dstd::Vector<AggSpec> specs,
                                   dstd::Span<const dstd::String> key_names) {
-    return group_agg_within_cap(
-        keys, values, std::move(specs), key_names, nullptr,
-        [&](dstd::Vector<AggSpec> todo, dstd::Span<const dstd::String> names) {
-            return group_agg_in_memory(keys, values, std::move(todo), names);
-        });
+    return named_bare(
+        "group_by",
+        group_agg_within_cap(keys, values, std::move(specs), key_names, nullptr,
+                             [&](dstd::Vector<AggSpec> todo,
+                                 dstd::Span<const dstd::String> names) {
+                                 return group_agg_in_memory(
+                                     keys, values, std::move(todo), names);
+                             }));
 }
 
 // No route folds over kept rows now: the caller filters, then groups.
@@ -5456,12 +5560,14 @@ dstd::Result<DataFrame> group_agg_computed(
     dstd::Span<const Series* const> keys,
     dstd::Span<const Series* const> values, dstd::Vector<AggSpec> specs,
     dstd::Span<const dstd::String> key_names, const AggComputed& computed) {
-    return group_agg_within_cap(
-        keys, values, std::move(specs), key_names, &computed,
-        [&](dstd::Vector<AggSpec> todo, dstd::Span<const dstd::String> names) {
-            return group_agg_computed_in_memory(keys, values, std::move(todo),
-                                                names, computed);
-        });
+    return named_bare(
+        "group_by", group_agg_within_cap(
+                        keys, values, std::move(specs), key_names, &computed,
+                        [&](dstd::Vector<AggSpec> todo,
+                            dstd::Span<const dstd::String> names) {
+                            return group_agg_computed_in_memory(
+                                keys, values, std::move(todo), names, computed);
+                        }));
 }
 
 dstd::Result<DataFrame> group_agg(const Series& key,
@@ -5473,11 +5579,13 @@ dstd::Result<DataFrame> group_agg(const Series& key,
     if (auto known = check_columns(keys, values, specs, nullptr); !known)
         return known.error();
     const dstd::String name(key_name);
-    return group_agg_in_memory(keys, values, std::move(specs),
-                               dstd::Span<const dstd::String>(&name, 1));
+    return named_bare(
+        "group_by",
+        group_agg_in_memory(keys, values, std::move(specs),
+                            dstd::Span<const dstd::String>(&name, 1)));
 }
 
-dstd::Optional<GroupDistinct> group_distinct_counts(
+dstd::Result<dstd::Optional<GroupDistinct>> group_distinct_counts(
     dstd::Span<const Series> keys, const Series& value) {
     const std::int64_t n = value.length();
     if (keys.empty() || n > std::numeric_limits<std::int32_t>::max())
@@ -5497,16 +5605,23 @@ dstd::Optional<GroupDistinct> group_distinct_counts(
     }
     IdVector gid;
     std::size_t groups = 0;
-    dstd::Vector<std::int64_t> first;
-    if (!key_group_ids(handles, n, gid, groups, &first, false))
-        return dstd::nullopt;
-    if (first.empty() && n > 0) first = first_rows_of_ids(gid, groups);
+    RowVector first;
+    DFTRACER_UTILS_TRY(const bool has_ids,
+                       key_group_ids(handles, n, gid, groups, &first, false));
+    if (!has_ids) return dstd::nullopt;
+    if (first.empty() && n > 0)
+        DFTRACER_UTILS_TRY_VOID(
+            first_rows_of_ids(gid, groups).transform([&](RowVector rows) {
+                first = std::move(rows);
+            }));
     const dftu_series* vh = value.handle();
     IdVector vid;
     std::size_t width = 0;
-    if (!key_group_ids(dstd::Span<const dftu_series* const>(&vh, 1), n, vid,
-                       width, nullptr, false))
-        return dstd::nullopt;
+    DFTRACER_UTILS_TRY(
+        const bool has_values,
+        key_group_ids(dstd::Span<const dftu_series* const>(&vh, 1), n, vid,
+                      width, nullptr, false));
+    if (!has_values) return dstd::nullopt;
     // Every null row has the id of the first one.
     std::int32_t null_id = -1;
     if (cell_null_count(*vh) > 0) {
@@ -5522,12 +5637,14 @@ dstd::Optional<GroupDistinct> group_distinct_counts(
                 break;
             }
     }
-    dstd::Vector<std::int64_t> counts(groups, 0);
+    DFTRACER_UTILS_TRY(Scratch<std::int64_t> counts,
+                       Scratch<std::int64_t>::try_make(groups, 0));
     const std::size_t words = (width + 63) / 64;
     if (groups * words <= static_cast<std::size_t>(n) / 8 + 1024) {
         // One bit per (group, value): read first and set once, so a hot word
         // is mostly read and not written by every thread.
-        dstd::Vector<std::uint64_t> bits(groups * words, 0);
+        DFTRACER_UTILS_TRY(Scratch<std::uint64_t> bits,
+                           Scratch<std::uint64_t>::try_make(groups * words, 0));
         parallel_for(
             n, std::int64_t{1} << 16, [&](std::int64_t b, std::int64_t e) {
                 for (std::int64_t r = b; r < e; ++r) {
@@ -5557,9 +5674,13 @@ dstd::Optional<GroupDistinct> group_distinct_counts(
     } else {
         // Many (group, value) pairs: number the pairs of the two id columns,
         // then each pair of a present value adds one to its group.
-        IdVector pid(gid.begin(), gid.end());
-        dstd::Vector<std::int64_t> pfirst(first.begin(), first.end());
-        combine_value_ids(pid, vid, pfirst, false);
+        IdVector pid;
+        DFTRACER_UTILS_TRY_VOID(pid.try_resize(gid.size()));
+        std::copy(gid.begin(), gid.end(), pid.begin());
+        RowVector pfirst;
+        DFTRACER_UTILS_TRY_VOID(pfirst.try_resize(first.size()));
+        std::copy(first.begin(), first.end(), pfirst.begin());
+        DFTRACER_UTILS_TRY_VOID(combine_value_ids(pid, vid, pfirst, false));
         parallel_for(static_cast<std::int64_t>(pfirst.size()),
                      std::int64_t{1} << 16,
                      [&](std::int64_t b, std::int64_t e) {
@@ -5579,15 +5700,19 @@ dstd::Optional<GroupDistinct> group_distinct_counts(
     DataFrame narrowed;
     dstd::Vector<TypeId> types;
     for (const Series& k : keys) {
-        narrowed.columns.push_back(group_key_column(k.take(first)));
+        DFTRACER_UTILS_TRY(Series firsts, try_take(*k.handle(), first));
+        DFTRACER_UTILS_TRY(Series key, group_key_column(std::move(firsts)));
+        narrowed.columns.push_back(std::move(key));
         types.push_back(k.type());
     }
-    narrow_group_keys(types, narrowed);
+    DFTRACER_UTILS_TRY_VOID(narrow_group_keys(types, narrowed));
     for (Series& k : narrowed.columns) out.keys.push_back(std::move(k));
-    out.count = Series{dftu_int64_column(ng, [&](std::int64_t j) {
+    const auto rows_of = [&](std::int64_t j) {
         return counts[static_cast<std::size_t>(
             gid[static_cast<std::size_t>(first[static_cast<std::size_t>(j)])])];
-    })};
+    };
+    DFTRACER_UTILS_TRY(
+        out.count, try_entry([&] { return dftu_int64_column(ng, rows_of); }));
     return out;
 }
 
@@ -5766,6 +5891,11 @@ std::size_t range_gather_bytes(const Series& c, std::int64_t first,
     return add_sat(
         bytes, add_sat(mul_sat(children, sizeof(std::int64_t)),
                        range_gather_bytes(c.child(0), start, stop - start)));
+}
+
+std::size_t text_bytes(const dftu_series& h, std::int64_t first,
+                       std::int64_t count) {
+    return range_text(h, first, count);
 }
 
 std::size_t nested_gather_bytes(const Series& c, std::int64_t first,

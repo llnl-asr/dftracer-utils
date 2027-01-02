@@ -58,7 +58,7 @@ DataFrame sample() {
 }
 
 dstd::String native(const DataFrame& f) {
-    return dftu_utils_test::ok(frame_to_native(f));
+    return dftu_utils_test::text_of(dftu_utils_test::ok(frame_to_native(f)));
 }
 
 dstd::String native_column(const DataFrame& f, std::size_t c) {

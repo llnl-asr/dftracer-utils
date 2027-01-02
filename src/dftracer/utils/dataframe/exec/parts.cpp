@@ -8,13 +8,15 @@
 #include <dftracer/utils/memory/budget.h>
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/heap_page.h>
 
 #include <algorithm>
 #include <utility>
 
 namespace dftracer::utils::dataframe::exec {
 
-dstd::Result<void> PartHolder::add(DataFrame&& df, std::int64_t place) {
+dstd::Result<void> PartHolder::add(DataFrame&& df, dstd::StringView who,
+                                   std::int64_t place) {
     if (budget_ != memory::NO_SPILL_BUDGET) {
         if (!file_)
             held_ = dstd::bits::add_sat<std::uint64_t>(
@@ -25,7 +27,7 @@ dstd::Result<void> PartHolder::add(DataFrame&& df, std::int64_t place) {
                 if (!file) return file.error();
                 file_ = std::move(*file);
             }
-            auto spilled = file_->append(df.columns);
+            auto spilled = named(who, file_->append(df.columns));
             if (!spilled) return spilled.error();
             df.columns = std::move(*spilled);
         }
@@ -79,8 +81,10 @@ dstd::Result<PartJoin> PartJoin::make(dstd::Vector<DataFrame> parts) {
             dstd::bits::add_sat(
                 dstd::bits::mul_sat(parts.front().columns.size(), CHUNK_BYTES),
                 LISTED_BYTES));
-        room = memory::detail::current_pool().try_reserve(need);
-        if (!room)
+        // A few parts take less than what the limit keeps for small state.
+        const bool asks = need > memory::detail::HEAP_PAGE_SIZE;
+        if (asks) room = memory::detail::current_pool().try_reserve(need);
+        if (asks && !room)
             return dstd::Unexpected(
                 dstd::Error::from_format<"collect: no memory for {} bytes to "
                                          "join {} parts">(
@@ -127,14 +131,14 @@ dstd::Result<DataFrame> join_parts_now(dstd::Vector<DataFrame> parts) {
     return made->finish();
 }
 
-dstd::Result<DataFrame> join_held(PartHolder held) {
+dstd::Result<DataFrame> join_held(PartHolder held, dstd::StringView who) {
     dstd::Vector<DataFrame> parts = held.take();
     if (held.spilled() || parts.size() < 2)
         return join_parts_now(std::move(parts));
     dstd::Vector<const DataFrame*> each;
     each.reserve(parts.size());
     for (const DataFrame& p : parts) each.push_back(&p);
-    return concat(each);
+    return try_concat(who, each);
 }
 
 }  // namespace dftracer::utils::dataframe::exec

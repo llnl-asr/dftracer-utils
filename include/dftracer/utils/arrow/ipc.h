@@ -12,9 +12,9 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
-#include <dftracer/utils/dstd/vector.h>
 
 #include <cstdint>
 
@@ -41,7 +41,9 @@ struct WriterOptions {
  * and written as it comes, so the file never holds the frame set. A buffer
  * holds the Arrow IPC stream format, which a `.arrow` file can also carry, and
  * @ref Reader reads both. An error is sticky: after a failed call every later
- * call fails the same way.
+ * call fails the same way. Only a batch refused for want of memory (@ref
+ * dstd::Condition::OutOfMemory) leaves the writer and its sink as they were, so
+ * it can be written again.
  *
  * Move-only, not thread safe. Call @ref finish before destroying a Writer, and
  * read the file only after it.
@@ -70,7 +72,7 @@ class Writer {
 
     /// The bytes of a buffer writer, after @ref finish. Empty for a file
     /// writer.
-    dstd::Vector<std::uint8_t> take_bytes();
+    dstd::RawBuffer<std::uint8_t> take_bytes();
 
    private:
     struct Impl;

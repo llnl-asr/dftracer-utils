@@ -370,6 +370,7 @@ dftu_series* temporal_scalar_op(const dftu_series* a, dftu_scalar s, BinOp op) {
     auto* out = new_flat_like(*a, res->id,
                               static_cast<std::size_t>(a->length) *
                                   byte_width(TypeId::Int64).value_or(0));
+    if (!out) return nullptr;
     out->set_time_unit(res->unit);
     run_scalar(op, TypeId::Int64, a->data.data(), s, writable(out->data),
                static_cast<std::size_t>(a->length));
@@ -396,6 +397,7 @@ dftu_series* scalar_op(const dftu_series* a, dftu_scalar s, BinOp op) {
     if (work == TypeId::Float64 && converts_in_place(a->type, work)) {
         const auto n = static_cast<std::size_t>(a->length);
         auto* out = new_flat_like(*a, work, n * sizeof(double));
+        if (!out) return nullptr;
         run_converted(op, a->type, a->data.data(), nullptr, true, &s,
                       writable(out->data), n);
         return out;
@@ -408,59 +410,42 @@ dftu_series* scalar_op(const dftu_series* a, dftu_scalar s, BinOp op) {
     auto* out = new_flat_like(*src, src->type,
                               static_cast<std::size_t>(src->length) *
                                   byte_width(src->type).value_or(0));
-    run_scalar(op, src->type, src->data.data(), s, writable(out->data),
-               static_cast<std::size_t>(src->length));
+    if (out)
+        run_scalar(op, src->type, src->data.data(), s, writable(out->data),
+                   static_cast<std::size_t>(src->length));
     if (casted) dftu_series_free(casted);
+    if (!out) return nullptr;
     return narrow_to(out, result);
 }
 
-// A Date32/Time32 column's Int32 ticks as Int64 in `unit`, checked for int64
-// overflow. A date counts its own day (86400 s) or millisecond.
-dstd::Optional<dstd::Vector<std::int64_t>> wide_ticks(const dftu_series& s,
-                                                      TimeUnit unit) {
-    const std::size_t n = static_cast<std::size_t>(s.length);
-    const std::int64_t ratio =
-        tick_nanos(s.type, s.time_unit()) / nanos_per_unit(unit);
-    const auto* p = static_cast<const std::int32_t*>(
-        static_cast<const void*>(s.data.data()));
-    dstd::Vector<std::int64_t> out(n);
-    for (std::size_t i = 0; i < n; ++i) {
-        std::int64_t r = 0;
-        if (dstd::bits::mul_overflow(static_cast<std::int64_t>(p[i]), ratio,
-                                     &r))
-            return dstd::nullopt;
-        out[i] = r;
-    }
-    return out;
-}
-
 // The int64 ticks of a temporal column in `unit`, kept in `tmp` when they need
-// a copy: a Date32/Time32 widens from Int32, the rest read their ticks and
-// rescale up to `unit`. None on overflow, as a column of no rows has no ticks
-// to point at.
-dstd::Optional<const std::int64_t*> ticks_in(const dftu_series& s,
-                                             TimeUnit unit,
-                                             dstd::Vector<std::int64_t>& tmp) {
+// a copy: a Date32/Time32 widens from Int32 and a date counts its own day
+// (86400 s) or millisecond, the rest rescale up to `unit`. None when a tick
+// passes int64, as a column of no rows has no ticks to point at.
+dstd::Result<dstd::Optional<const std::int64_t*>> ticks_in(
+    const dftu_series& s, TimeUnit unit, Scratch<std::int64_t>& tmp) {
+    using Ticks = dstd::Optional<const std::int64_t*>;
+    const auto n = static_cast<std::size_t>(s.length);
+    const void* p = s.data.data();
+    const bool narrow = s.type == TypeId::Date32 || s.type == TypeId::Time32;
     const TimeUnit from = date_diff_unit(s.type, s.time_unit());
-    if (s.type == TypeId::Date32 || s.type == TypeId::Time32) {
-        auto wide = wide_ticks(s, unit);
-        if (!wide) return dstd::nullopt;
-        tmp = std::move(*wide);
-        return tmp.data();
-    }
-    const auto* p = static_cast<const std::int64_t*>(
-        static_cast<const void*>(s.data.data()));
-    if (from == unit) return p;
-    auto rescaled =
-        rescale_ticks_up(p, static_cast<std::size_t>(s.length), from, unit);
-    if (!rescaled) return dstd::nullopt;
-    tmp = std::move(*rescaled);
-    return tmp.data();
+    if (!narrow && from == unit)
+        return Ticks(static_cast<const std::int64_t*>(p));
+    DFTRACER_UTILS_TRY(tmp, Scratch<std::int64_t>::try_make(n));
+    const bool fits =
+        narrow ? rescale_ticks(
+                     static_cast<const std::int32_t*>(p), n,
+                     tick_nanos(s.type, s.time_unit()) / nanos_per_unit(unit),
+                     tmp.data())
+               : rescale_ticks(static_cast<const std::int64_t*>(p), n,
+                               nanos_per_unit(from) / nanos_per_unit(unit),
+                               tmp.data());
+    return fits ? Ticks(tmp.data()) : Ticks();
 }
 
 // See temporal_binop_result (temporal_arith.h) for the rule table.
-dftu_series* temporal_binop(const dftu_series* a, const dftu_series* b,
-                            BinOp op) {
+dstd::Result<Series> temporal_binop(const dftu_series* a, const dftu_series* b,
+                                    BinOp op) {
     auto res =
         temporal_binop_result(a->type, a->time_unit(), a->timezone(), b->type,
                               b->time_unit(), b->timezone(), op);
@@ -468,29 +453,26 @@ dftu_series* temporal_binop(const dftu_series* a, const dftu_series* b,
         DFTRACER_UTILS_LOG_ERROR(
             "arithmetic: op not defined for temporal types '{}' and '{}'",
             type_name(a->type), type_name(b->type));
-        return nullptr;
+        return Series{};
     }
 
-    dstd::Vector<std::int64_t> tmp_a, tmp_b;
-    const auto pa = ticks_in(*a, res->unit, tmp_a);
-    const auto pb = ticks_in(*b, res->unit, tmp_b);
+    Scratch<std::int64_t> tmp_a, tmp_b;
+    DFTRACER_UTILS_TRY(const auto pa, ticks_in(*a, res->unit, tmp_a));
+    DFTRACER_UTILS_TRY(const auto pb, ticks_in(*b, res->unit, tmp_b));
     if (!pa || !pb) {
         DFTRACER_UTILS_LOG_ERROR(
             "arithmetic: temporal rescale overflowed int64");
-        return nullptr;
+        return Series{};
     }
     const std::size_t n = static_cast<std::size_t>(a->length);
 
-    auto* out = new dftu_series();
-    out->type = res->id;
-    out->encoding = Encoding::Flat;
-    out->length = a->length;
+    Series made{new_flat(res->id, a->length, n * sizeof(std::int64_t))};
+    if (!made.valid()) return made;
+    dftu_series* const out = made.handle();
     out->set_time_unit(res->unit);
     out->set_timezone(res->timezone);
-    out->data = new_buffer(n * byte_width(TypeId::Int64).value_or(0));
     run_columns(op, TypeId::Int64, *pa, *pb, writable(out->data), n);
-    and_validity(a, b, out);
-    return out;
+    return and_validity(a, b, out) ? std::move(made) : Series{};
 }
 
 // See decimal_arith.h for the scale/precision rules.
@@ -530,14 +512,12 @@ dftu_series* decimal_binop_exact(const dftu_series* a, const dftu_series* b,
         return nullptr;
     }
 
-    auto* out = new dftu_series();
-    out->type = a->type;
-    out->encoding = Encoding::Flat;
-    out->length = a->length;
-    out->set_decimal(result_precision, result_scale);
     const std::size_t width = is256 ? 32 : 16;
     const std::int64_t n = a->length;
-    out->data = new_buffer(static_cast<std::size_t>(n) * width);
+    Series made{new_flat(a->type, n, static_cast<std::size_t>(n) * width)};
+    if (!made.valid()) return nullptr;
+    dftu_series* const out = made.handle();
+    out->set_decimal(result_precision, result_scale);
     const auto* pa = static_cast<const std::uint8_t*>(a->data.data());
     const auto* pb = static_cast<const std::uint8_t*>(b->data.data());
     auto* po = static_cast<std::uint8_t*>(writable(out->data));
@@ -599,11 +579,9 @@ dftu_series* decimal_binop_exact(const dftu_series* a, const dftu_series* b,
     if (!ok) {
         DFTRACER_UTILS_LOG_ERROR(
             "arithmetic: decimal op overflowed its declared precision");
-        delete out;
         return nullptr;
     }
-    and_validity(a, b, out);
-    return out;
+    return and_validity(a, b, out) ? made.release() : nullptr;
 }
 
 dftu_series* binop(const dftu_series* a, const dftu_series* b, BinOp op) {
@@ -611,7 +589,7 @@ dftu_series* binop(const dftu_series* a, const dftu_series* b, BinOp op) {
         return nullptr;
     if (a->length != b->length) return nullptr;
     if (is_temporal_type(a->type) || is_temporal_type(b->type))
-        return temporal_binop(a, b, op);
+        return or_null(temporal_binop(a, b, op));
 
     if (is_decimal_type(a->type) && a->type == b->type) {
         // Decimal256 has no exact multiply/divide here (see
@@ -645,42 +623,35 @@ dftu_series* binop(const dftu_series* a, const dftu_series* b, BinOp op) {
     const bool ints_right = a->type == work && converts_in_place(b->type, work);
     if (result == work && (ints_left || ints_right)) {
         const auto n = static_cast<std::size_t>(a->length);
-        auto* out = new dftu_series();
-        out->type = work;
-        out->encoding = Encoding::Flat;
-        out->length = a->length;
-        out->data = new_buffer(n * sizeof(double));
+        Series made{new_flat(work, a->length, n * sizeof(double))};
+        if (!made.valid()) return nullptr;
+        dftu_series* const out = made.handle();
         const dftu_series* ints = ints_left ? a : b;
         const dftu_series* other = ints_left ? b : a;
         run_converted(op, ints->type, ints->data.data(), other->data.data(),
                       ints_left, nullptr, writable(out->data), n);
-        and_validity(a, b, out);
-        return out;
+        return and_validity(a, b, out) ? made.release() : nullptr;
     }
 
     bool failed = false;
-    dftu_series* casted_a = cast_or_null(a, work, failed);
+    Series casted_a{cast_or_null(a, work, failed)};
     if (failed) return nullptr;
-    dftu_series* casted_b = cast_or_null(b, work, failed);
-    if (failed) {
-        if (casted_a) dftu_series_free(casted_a);
-        return nullptr;
-    }
-    const dftu_series* pa_src = casted_a ? casted_a : a;
-    const dftu_series* pb_src = casted_b ? casted_b : b;
+    Series casted_b{cast_or_null(b, work, failed)};
+    if (failed) return nullptr;
+    const dftu_series* pa_src = casted_a.valid() ? casted_a.handle() : a;
+    const dftu_series* pb_src = casted_b.valid() ? casted_b.handle() : b;
 
-    auto* out = new dftu_series();
-    out->type = work;
-    out->encoding = Encoding::Flat;
-    out->length = pa_src->length;
-    out->data = new_buffer(static_cast<std::size_t>(pa_src->length) *
-                           byte_width(work).value_or(0));
+    Series made{new_flat(work, pa_src->length,
+                         static_cast<std::size_t>(pa_src->length) *
+                             byte_width(work).value_or(0))};
+    if (!made.valid()) return nullptr;
+    dftu_series* const out = made.handle();
     run_columns(op, work, pa_src->data.data(), pb_src->data.data(),
                 writable(out->data), static_cast<std::size_t>(pa_src->length));
-    and_validity(a, b, out);
-    if (casted_a) dftu_series_free(casted_a);
-    if (casted_b) dftu_series_free(casted_b);
-    return narrow_to(out, result);
+    if (!and_validity(a, b, out)) return nullptr;
+    casted_a = Series{};
+    casted_b = Series{};
+    return narrow_to(made.release(), result);
 }
 
 }  // namespace
@@ -756,11 +727,11 @@ std::atomic<std::uint64_t> ROW_LIST_RUNS{0};
 
 // Two SELECTION columns over one row list of FLAT columns of one type with
 // no nulls: the rows are read through the list once, with no copy of either
-// column first. Null when the shape does not fit.
-dftu_series* selection_binop(const dftu_series* a, const dftu_series* b,
-                             TemporalOp op) {
+// column first. Invalid when the shape does not fit.
+dstd::Result<Series> selection_binop(const dftu_series* a, const dftu_series* b,
+                                     TemporalOp op) {
     if (op != BinOp::Add && op != BinOp::Sub && op != BinOp::Mul)
-        return nullptr;
+        return Series{};
     auto plain = [](const dftu_series* s) {
         return s->encoding == Encoding::Selection && !s->arrow_dictionary &&
                !s->validity.block() && s->child() &&
@@ -778,14 +749,13 @@ dftu_series* selection_binop(const dftu_series* a, const dftu_series* b,
         a->data.data() != b->data.data() || a->type != b->type ||
         a->child()->length != b->child()->length ||
         (a->type != TypeId::Int64 && a->type != TypeId::Float64))
-        return nullptr;
+        return Series{};
     const std::int64_t n = a->length;
     const auto* idx = reinterpret_cast<const std::int64_t*>(a->data.data());
-    auto* out = new dftu_series();
-    out->type = a->type;
-    out->encoding = Encoding::Flat;
-    out->length = n;
-    out->data = new_buffer(static_cast<std::size_t>(n) * 8);
+    DFTRACER_UTILS_TRY(BufferView cells,
+                       try_make_buffer(static_cast<std::size_t>(n) * 8));
+    Series made = flat_over(a->type, std::move(cells), n);
+    dftu_series* const out = made.handle();
     const bool ok =
         a->type == TypeId::Int64
             ? gather_binop(reinterpret_cast<const std::int64_t*>(
@@ -799,13 +769,10 @@ dftu_series* selection_binop(const dftu_series* a, const dftu_series* b,
                   reinterpret_cast<const double*>(b->child()->data.data()),
                   a->child()->length, idx, n, op,
                   reinterpret_cast<double*>(writable(out->data)));
-    if (!ok) {
-        dftu_series_free(out);
-        return nullptr;
-    }
+    if (!ok) return Series{};
     if (COUNT_ROW_LIST.load(std::memory_order_relaxed))
         ROW_LIST_RUNS.fetch_add(1, std::memory_order_relaxed);
-    return out;
+    return made;
 }
 
 }  // namespace
@@ -820,20 +787,23 @@ void count_row_list_runs() noexcept {
 
 }  // namespace dftracer::utils::dataframe
 
-#define DFTRACER_UTILS_ARITH_COLUMN_ENTRY(name, impl, op)                    \
-    dftu_series* dftu_series_##name(const dftu_series* a,                    \
-                                    const dftu_series* b) {                  \
-        DFTU_PER_CHUNK_PAIR(a, b, dftu_series_##name(x_, y_));               \
-        if (dftu_series* r_ = ::dftracer::utils::dataframe::selection_binop( \
-                a, b, ::dftracer::utils::dataframe::TemporalOp::op))         \
-            return r_;                                                       \
-        DFTU_FLAT_OPERAND(a, flat_a, dftu_series_##name(flat_a, b));         \
-        DFTU_FLAT_OPERAND(b, flat_b, dftu_series_##name(a, flat_b));         \
-        return dftracer::utils::dataframe::impl(a, b);                       \
+#define DFTRACER_UTILS_ARITH_COLUMN_ENTRY(name, impl, op)                   \
+    dftu_series* dftu_series_##name(const dftu_series* a,                   \
+                                    const dftu_series* b) {                 \
+        const dftracer::utils::dataframe::EntryName entry_name(#name);      \
+        DFTU_PER_CHUNK_PAIR(a, b, dftu_series_##name(x_, y_));              \
+        auto rows_ = ::dftracer::utils::dataframe::selection_binop(         \
+            a, b, ::dftracer::utils::dataframe::TemporalOp::op);            \
+        if (!rows_ || rows_->valid())                                       \
+            return ::dftracer::utils::dataframe::or_null(std::move(rows_)); \
+        DFTU_FLAT_OPERAND(a, flat_a, dftu_series_##name(flat_a, b));        \
+        DFTU_FLAT_OPERAND(b, flat_b, dftu_series_##name(a, flat_b));        \
+        return dftracer::utils::dataframe::impl(a, b);                      \
     }
 #define DFTRACER_UTILS_ARITH_SCALAR_ENTRY(name, impl)                         \
     dftu_series* dftu_series_##name##_scalar(const dftu_series* a,            \
                                              dftu_scalar s) {                 \
+        const dftracer::utils::dataframe::EntryName entry_name(#name);        \
         DFTU_PER_CHUNK(a, dftu_series_##name##_scalar, s);                    \
         DFTU_DICTIONARY_ELEMENTWISE(a, dftu_series_##name##_scalar, s);       \
         DFTU_FLAT_OPERAND(a, flat_a, dftu_series_##name##_scalar(flat_a, s)); \

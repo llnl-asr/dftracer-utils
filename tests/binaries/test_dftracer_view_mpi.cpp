@@ -201,9 +201,10 @@ struct ViewMpiCase {
 
     // The output of `ranks` ranks that run the tool with `args`, with one line
     // "exit <code>" per rank. Each rank runs in its folder `<env>/<rank>` when
-    // there is one, and takes the argument in its file `arg` too.
-    dstd::String exits_with(int ranks,
-                            dstd::Span<const dstd::String> args) const {
+    // there is one, and takes the argument in its file `arg` too. The
+    // launcher's own exit code goes to `launcher_code`.
+    dstd::String exits_with(int ranks, dstd::Span<const dstd::String> args,
+                            int* launcher_code = nullptr) const {
         ::setenv("OMPI_ALLOW_RUN_AS_ROOT", "1", 1);
         ::setenv("OMPI_ALLOW_RUN_AS_ROOT_CONFIRM", "1", 1);
         dstd::Vector<dstd::String> launch = {
@@ -224,8 +225,10 @@ struct ViewMpiCase {
             view.bin};
         launch.insert(launch.end(), args.begin(), args.end());
         int code = 0;
-        return dftu_utils_test::run_process_capture(view.launcher, launch, true,
-                                                    &code);
+        dstd::String text = dftu_utils_test::run_process_capture(
+            view.launcher, launch, true, &code);
+        if (launcher_code) *launcher_code = code;
+        return text;
     }
 
     // The output path `<env>/<out_name>`, run or not.
@@ -396,14 +399,18 @@ TEST_SUITE("dftracer_view_mpi") {
             is_distributed = true;
             args.insert(args.end(), {"--group-by", "name", "--agg", "count"});
         }
-        const dstd::String done = c.exits_with(2, args);
+        int code = 0;
+        const dstd::String done = c.exits_with(2, args, &code);
         CAPTURE(done);
         CHECK(done.find(dstd::fmt<"Failed to open output file: {}">(missing)) !=
               dstd::String::npos);
         const dstd::Vector<dstd::String> exits = exit_lines(done);
         if (is_distributed) {
-            // MPI_Abort of one rank can end the other before its line.
-            REQUIRE_FALSE(exits.empty());
+            // MPI_Abort of one rank can end both before their lines.
+            if (exits.empty()) {
+                CHECK(done.find("MPI_Abort") != dstd::String::npos);
+                CHECK(code == 1);
+            }
             for (const dstd::String& line : exits) CHECK(line == "exit 1");
         } else {
             CHECK(exits == dstd::Vector<dstd::String>{"exit 0", "exit 1"});

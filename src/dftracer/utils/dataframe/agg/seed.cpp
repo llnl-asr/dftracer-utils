@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <numeric>
 #include <utility>
 
@@ -52,22 +53,29 @@ void copy_group(Vec& dst, const Vec& src, std::size_t stride, std::size_t o,
         dst[o * stride + j] = src[g * stride + j];
 }
 
-dstd::Vector<std::int64_t> iota_to(std::size_t n) {
-    dstd::Vector<std::int64_t> v(n);
-    std::iota(v.begin(), v.end(), std::int64_t{0});
-    return v;
-}
 }  // namespace
 
-void agg_sort_groups(AggState& st) {
-    const std::int64_t ng = st.ngroups();
-    if (ng <= 1) return;
-    dstd::Vector<std::int64_t> perm(static_cast<std::size_t>(ng));
-    std::iota(perm.begin(), perm.end(), std::int64_t{0});
-    std::sort(perm.begin(), perm.end(), [&](std::int64_t x, std::int64_t y) {
-        return agg_key_cmp(st, x, st, y) < 0;
-    });
-    agg_permute_groups(st, perm);
+dstd::Result<Scratch<std::int64_t>> iota_to(std::size_t n) {
+    DFTRACER_UTILS_TRY(Scratch<std::int64_t> v,
+                       Scratch<std::int64_t>::try_make(n));
+    std::iota(v.data(), v.data() + n, std::int64_t{0});
+    return v;
+}
+
+dstd::Result<Scratch<std::int64_t>> groups_of(const AggState& st) {
+    return iota_to(static_cast<std::size_t>(st.ngroups()));
+}
+
+dstd::Result<void> agg_sort_groups(AggState& st) {
+    const memory::detail::GrantedScope granted;
+    DFTRACER_UTILS_TRY_VOID(agg_check(st));
+    if (st.ngroups() <= 1) return {};
+    DFTRACER_UTILS_TRY(Scratch<std::int64_t> perm, groups_of(st));
+    std::sort(perm.data(), perm.data() + perm.size(),
+              [&](std::int64_t x, std::int64_t y) {
+                  return agg_key_cmp(st, x, st, y) < 0;
+              });
+    return agg_permute_groups(st, perm);
 }
 
 // One row per group of optional state members: the flag that guards them,
@@ -115,24 +123,33 @@ void copy_members(AggState& dst, const AggState& src, std::size_t stride,
     (copy_group(dst.*members, src.*members, stride, o, g), ...);
 }
 
-void agg_permute_groups(AggState& st, dstd::Span<const std::int64_t> perm) {
+dstd::Result<void> agg_permute_groups(AggState& st,
+                                      dstd::Span<const std::int64_t> perm) {
     st.changed();
     const std::int64_t ng = st.ngroups();
-    dstd::Vector<std::int64_t> heads;
+    const auto groups = static_cast<std::size_t>(ng);
+    dstd::RawBuffer<std::int64_t> heads;
     // A cycle that moves has two groups at least.
-    heads.reserve(static_cast<std::size_t>(ng / 2));
+    DFTRACER_UTILS_TRY_VOID(heads.try_reserve(groups / 2));
+    DFTRACER_UTILS_TRY(Scratch<std::int64_t> at,
+                       Scratch<std::int64_t>::try_make(groups));
+    dstd::Vector<std::int64_t> next;
+    DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(next, groups));
     {
-        dstd::Vector<bool> seen(static_cast<std::size_t>(ng), false);
+        DFTRACER_UTILS_TRY(Scratch<bool> seen,
+                           Scratch<bool>::try_make(groups, false));
         for (std::int64_t g = 0; g < ng; ++g) {
             if (seen[static_cast<std::size_t>(g)]) continue;
-            std::int64_t at = g;
+            std::int64_t to = g;
             do {
-                seen[static_cast<std::size_t>(at)] = true;
-                at = perm[static_cast<std::size_t>(at)];
-            } while (at != g);
+                seen[static_cast<std::size_t>(to)] = true;
+                to = perm[static_cast<std::size_t>(to)];
+            } while (to != g);
             if (perm[static_cast<std::size_t>(g)] != g) heads.push_back(g);
         }
     }
+    DFTRACER_UTILS_TRY(AggState::UdafTables tables, st.udaf_permuted(perm));
+    st.udaf_take(std::move(tables));
     for (std::size_t k = 0; k < st.nkeys; ++k) {
         if (st.key_is_bytes[k])
             permute_blocks(st.skey_cols[k], perm, heads, 1);
@@ -149,7 +166,6 @@ void agg_permute_groups(AggState& st, dstd::Span<const std::int64_t> perm) {
     if (st.flag) permute_members(st, perm, heads, st.stride, __VA_ARGS__);
     DFTRACER_UTILS_AGG_MEMBER_ROWS(DFTRACER_UTILS_PERMUTE_ROW)
 #undef DFTRACER_UTILS_PERMUTE_ROW
-    st.udaf_permute(perm);
     if (st.has_dyn) {
         if (st.dyn_light_on)
             permute_blocks(st.dyn_light, perm, heads, 1);
@@ -165,8 +181,7 @@ void agg_permute_groups(AggState& st, dstd::Span<const std::int64_t> perm) {
     st.fast_slots.clear();
     st.fast_words.clear();
     st.fast_hash.clear();
-    dstd::Vector<std::int64_t> at(static_cast<std::size_t>(ng));
-    for (std::size_t i = 0; i < at.size(); ++i)
+    for (std::size_t i = 0; i < groups; ++i)
         at[static_cast<std::size_t>(perm[i])] = static_cast<std::int64_t>(i);
     auto renumber = [&](std::int64_t g) {
         return g < 0 ? g : at[static_cast<std::size_t>(g)];
@@ -179,11 +194,12 @@ void agg_permute_groups(AggState& st, dstd::Span<const std::int64_t> perm) {
         st.light_carry.swap(carried);
     }
     for (auto& [h, g] : st.key_buckets) g = renumber(g);
-    dstd::Vector<std::int64_t> next(at.size());
-    for (std::size_t i = 0; i < at.size(); ++i)
-        next[i] =
-            renumber(st.next_in_bucket[static_cast<std::size_t>(perm[i])]);
+    for (std::size_t i = 0; i < groups; ++i)
+        next.push_back(
+            renumber(st.next_in_bucket[static_cast<std::size_t>(perm[i])]));
     st.next_in_bucket.swap(next);
+    st.group_room = 0;
+    return {};
 }
 
 namespace {
@@ -216,20 +232,32 @@ void adopt_light(AggState& out, const AggState& st) {
 }
 
 // Moves the first `cells` cells of `from` to `to`. An array that held many more
-// groups gives its memory back.
+// groups gives its memory back when there is room for the copy.
 template <class Vec>
-void move_front(Vec& to, Vec& from, std::size_t cells) {
+dstd::Result<void> move_front(Vec& to, Vec& from, std::size_t cells) {
+    DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(to, cells));
     const auto end = from.begin() + static_cast<std::ptrdiff_t>(cells);
     to.assign(std::make_move_iterator(from.begin()),
               std::make_move_iterator(end));
     from.erase(from.begin(), end);
-    if (from.size() < from.capacity() / 4) dstd::shrink_to_fit(from);
+    if (from.size() < from.capacity() / 4) {
+        Vec tight(from.get_allocator());
+        if (!dstd::try_reserve(tight, from.size())) return {};
+        tight.assign(std::make_move_iterator(from.begin()),
+                     std::make_move_iterator(from.end()));
+        from.swap(tight);
+    }
+    return {};
 }
 
 template <class... Vs>
-void move_front_members(AggState& to, AggState& from, std::size_t cells,
-                        Vs AggState::*... members) {
-    (move_front(to.*members, from.*members, cells), ...);
+dstd::Result<void> move_front_members(AggState& to, AggState& from,
+                                      std::size_t cells,
+                                      Vs AggState::*... members) {
+    dstd::Result<void> done;
+    (void)((done = move_front(to.*members, from.*members, cells)).has_value() &&
+           ...);
+    return done;
 }
 
 // Appends a group to `out` with the key of group `g` and empty cells.
@@ -273,104 +301,143 @@ void copy_cells(AggState& out, const AggState& st, std::size_t o,
 
 }  // namespace
 
-AggStatePtr agg_extract_groups(const AggState& st,
-                               dstd::Span<const std::int64_t> groups) {
+dstd::Result<AggStatePtr> agg_extract_groups(
+    const AggState& st, dstd::Span<const std::int64_t> groups) {
+    const memory::detail::GrantedScope granted;
+    DFTRACER_UTILS_TRY_VOID(agg_check(st));
     AggStatePtr out = empty_like(st);
     adopt_light(*out, st);
-    out->reserve_slots(groups.size(), true);
+    std::size_t room = std::numeric_limits<std::size_t>::max();
+    DFTRACER_UTILS_TRY_VOID(out->reserve_slots(groups.size(), true, room));
     for (std::size_t o = 0; o < groups.size(); ++o) {
         const auto g = static_cast<std::size_t>(groups[o]);
         add_group_like(*out, st, g);
         copy_cells(*out, st, o, g);
         if (st.has_qv) copy_group(out->qv, st.qv, st.n_qv, o, g);
     }
-    if (st.has_udaf) out->udaf_combine(st, iota_to(groups.size()), groups);
+    if (!st.has_udaf) return out;
+    DFTRACER_UTILS_TRY(const Scratch<std::int64_t> all, groups_of(*out));
+    DFTRACER_UTILS_TRY_VOID(out->udaf_combine(st, all, groups));
     return out;
 }
 
-AggStatePtr agg_take_front(AggState& st, std::size_t n) {
-    st.changed();
+namespace {
+
+// Moves the first `n` groups to `out`, which has the forms of `st` and their
+// UDAF states. An error leaves some arrays moved.
+dstd::Result<void> move_front_groups(AggState& out, AggState& st,
+                                     std::size_t n) {
     const auto groups = static_cast<std::size_t>(st.ngroups());
-    AggStatePtr out = empty_like(st);
-    adopt_light(*out, st);
-    if (st.has_udaf) {
-        // A UDAF state moves by a combine only, which reads both counts.
-        out->counts.assign(n, 0);
-        const dstd::Vector<std::int64_t> all = iota_to(groups);
-        const auto rows = dstd::Span<const std::int64_t>(all);
-        out->udaf_combine(st, rows.first(n), rows.first(n));
-        st.udaf_permute(rows.subspan(n));
-    }
     for (std::size_t k = 0; k < st.nkeys; ++k) {
         if (st.key_is_bytes[k])
-            move_front(out->skey_cols[k], st.skey_cols[k], n);
+            DFTRACER_UTILS_TRY_VOID(
+                move_front(out.skey_cols[k], st.skey_cols[k], n));
         else
-            move_front(out->ikey_cols[k], st.ikey_cols[k], n);
-        move_front(out->nkey_cols[k], st.nkey_cols[k], n);
+            DFTRACER_UTILS_TRY_VOID(
+                move_front(out.ikey_cols[k], st.ikey_cols[k], n));
+        DFTRACER_UTILS_TRY_VOID(
+            move_front(out.nkey_cols[k], st.nkey_cols[k], n));
     }
     if (agg_first_rows_known(st))
-        move_front(out->group_first_row, st.group_first_row, n);
-    move_front(out->counts, st.counts, n);
+        DFTRACER_UTILS_TRY_VOID(
+            move_front(out.group_first_row, st.group_first_row, n));
+    DFTRACER_UTILS_TRY_VOID(move_front(out.counts, st.counts, n));
     if (st.light_on)
-        move_front(out->light, st.light, n * st.light_stride);
+        DFTRACER_UTILS_TRY_VOID(
+            move_front(out.light, st.light, n * st.light_stride));
     else
-        move_front(out->fstats, st.fstats, n * st.nf);
+        DFTRACER_UTILS_TRY_VOID(move_front(out.fstats, st.fstats, n * st.nf));
     if (!st.light_carry.empty()) {
         dstd::HashMap<std::size_t, std::int64_t> left;
         for (const auto& [slot, wraps] : st.light_carry) {
             if (slot < n * st.nf)
-                out->light_carry[slot] = wraps;
+                out.light_carry[slot] = wraps;
             else
                 left[slot - n * st.nf] = wraps;
         }
         st.light_carry.swap(left);
     }
 #define DFTRACER_UTILS_MOVE_ROW(flag, stride, ...) \
-    if (st.flag) move_front_members(*out, st, n* st.stride, __VA_ARGS__);
+    if (st.flag)                                   \
+        DFTRACER_UTILS_TRY_VOID(                   \
+            move_front_members(out, st, n* st.stride, __VA_ARGS__));
     DFTRACER_UTILS_AGG_MEMBER_ROWS(DFTRACER_UTILS_MOVE_ROW)
 #undef DFTRACER_UTILS_MOVE_ROW
 #undef DFTRACER_UTILS_AGG_MEMBER_ROWS
 #undef DFTRACER_UTILS_AGG_FIXED_ROWS
     if (st.has_dyn) {
         if (st.dyn_light_on)
-            move_front(out->dyn_light, st.dyn_light, n);
+            DFTRACER_UTILS_TRY_VOID(move_front(out.dyn_light, st.dyn_light, n));
         else
-            move_front(out->dyn_fs, st.dyn_fs, n);
-        if (st.dyn_has_sketch) move_front(out->dyn_sketch, st.dyn_sketch, n);
+            DFTRACER_UTILS_TRY_VOID(move_front(out.dyn_fs, st.dyn_fs, n));
+        if (st.dyn_has_sketch)
+            DFTRACER_UTILS_TRY_VOID(
+                move_front(out.dyn_sketch, st.dyn_sketch, n));
     }
     // The groups left have new numbers, so the index over them is made again.
-    if (st.ngroups() < static_cast<std::int64_t>(groups / 4)) {
+    if (st.counts.size() < groups / 4) {
         st.key_buckets = {};
         dstd::Vector<std::int64_t>().swap(st.next_in_bucket);
         dstd::Vector<std::int64_t>().swap(st.direct_groups);
     }
-    st.rebuild_key_buckets(st.ngroups());
+    DFTRACER_UTILS_TRY_VOID(
+        st.reserve_index(static_cast<std::size_t>(st.ngroups())));
+    st.rebuild_key_buckets();
     st.direct_refused = 0;
     st.fast_refused = true;
     st.fast_slots.clear();
     st.fast_words.clear();
     st.fast_hash.clear();
+    return {};
+}
+
+}  // namespace
+
+dstd::Result<AggStatePtr> agg_take_front(AggState& st, std::size_t n) {
+    const memory::detail::GrantedScope granted;
+    DFTRACER_UTILS_TRY_VOID(agg_check(st));
+    st.changed();
+    AggStatePtr out = empty_like(st);
+    adopt_light(*out, st);
+    if (st.has_udaf) {
+        // A UDAF state moves by a combine only, which reads both counts.
+        DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(out->counts, n));
+        out->counts.assign(n, 0);
+        DFTRACER_UTILS_TRY(const Scratch<std::int64_t> all,
+                           iota_to(static_cast<std::size_t>(st.ngroups())));
+        const auto rows = dstd::Span<const std::int64_t>(all);
+        DFTRACER_UTILS_TRY_VOID(
+            out->udaf_combine(st, rows.first(n), rows.first(n)));
+        DFTRACER_UTILS_TRY(AggState::UdafTables rest,
+                           st.udaf_permuted(rows.subspan(n)));
+        st.udaf_take(std::move(rest));
+    }
+    DFTRACER_UTILS_TRY_VOID(st.ended(move_front_groups(*out, st, n)));
     return out;
 }
 
-AggStatePtr agg_extract_group(const AggState& st, std::int64_t g) {
+dstd::Result<AggStatePtr> agg_extract_group(const AggState& st,
+                                            std::int64_t g) {
     return agg_extract_groups(st, dstd::Span<const std::int64_t>(&g, 1));
 }
 
-AggStatePtr agg_extract_slice(const AggState& st, std::int64_t g,
-                              std::size_t slot, std::size_t begin,
-                              std::size_t end, bool rest) {
+dstd::Result<AggStatePtr> agg_extract_slice(const AggState& st, std::int64_t g,
+                                            std::size_t slot, std::size_t begin,
+                                            std::size_t end, bool rest) {
+    const memory::detail::GrantedScope granted;
+    DFTRACER_UTILS_TRY_VOID(agg_check(st));
     const auto gi = static_cast<std::size_t>(g);
     AggStatePtr out = empty_like(st);
     adopt_light(*out, st);
     add_group_like(*out, st, gi);
+    DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(out->qv[slot], end - begin));
     const double* values = st.qv[gi * st.n_qv + slot].data();
     out->qv[slot].assign(values + begin, values + end);
     if (!rest) return out;
     copy_cells(*out, st, 0, gi);
-    if (st.has_udaf)
-        out->udaf_combine(st, iota_to(1),
-                          dstd::Span<const std::int64_t>(&g, 1));
+    constexpr std::int64_t FIRST[] = {0};
+    DFTRACER_UTILS_TRY_VOID(
+        out->udaf_combine(st, FIRST, dstd::Span<const std::int64_t>(&g, 1)));
     return out;
 }
 
@@ -448,10 +515,13 @@ void agg_seed_begin(AggState& st, std::size_t nkeys) {
     st.inited = true;
 }
 
-void agg_seed_group(AggState& st, dstd::Span<const dstd::String> str_keys,
-                    dstd::Span<const std::uint8_t> null_keys,
-                    std::uint64_t count,
-                    dstd::Span<const AggSeedValue> values) {
+dstd::Result<void> agg_seed_group(AggState& st,
+                                  dstd::Span<const dstd::String> str_keys,
+                                  dstd::Span<const std::uint8_t> null_keys,
+                                  std::uint64_t count,
+                                  dstd::Span<const AggSeedValue> values) {
+    const memory::detail::GrantedScope granted;
+    DFTRACER_UTILS_TRY_VOID(agg_check(st));
     st.changed();
     if (!st.inited) agg_seed_begin(st, str_keys.size());
     for (const AggSpec& sp : st.specs)
@@ -464,6 +534,7 @@ void agg_seed_group(AggState& st, dstd::Span<const dstd::String> str_keys,
         [](std::size_t) -> std::int64_t { return 0; },
         [&](std::size_t k) -> dstd::StringView { return str_keys[k]; },
         [&](std::size_t k) { return k < null_keys.size() && null_keys[k]; });
+    if (g < 0) return st.group_refused();
     st.counts[static_cast<std::size_t>(g)] += count;
     for (const AggSeedValue& v : values) {
         int fj = -1;
@@ -486,6 +557,7 @@ void agg_seed_group(AggState& st, dstd::Span<const dstd::String> str_keys,
                     .merge(*v.sketch);
         }
     }
+    return {};
 }
 
 void agg_seed_finalize(AggState& st) {

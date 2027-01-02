@@ -2,32 +2,25 @@
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/internal/borrow_release_pin.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/string_reader.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/vector.h>
 
 #include <algorithm>
 #include <cstring>
 #include <limits>
 
-using dftracer::utils::dataframe::borrow_buffer;
-using dftracer::utils::dataframe::buffer_bytes;
-using dftracer::utils::dataframe::BufferView;
-using dftracer::utils::dataframe::byte_width;
-using dftracer::utils::dataframe::Encoding;
-using dftracer::utils::dataframe::new_buffer;
-using dftracer::utils::dataframe::TypeId;
-using dftracer::utils::dataframe::writable;
+using namespace dftracer::utils::dataframe;
+using dftracer::utils::dstd::Result;
 using dftracer::utils::dstd::String;
 
 namespace {
-
-using dftracer::utils::dataframe::BorrowRelease;
-using dftracer::utils::dataframe::drop_borrow_release_pin;
-using dftracer::utils::dataframe::pin_borrow_release;
 
 // Everything a deferred `release` needs: the callback, its context and the
 // pin that keeps the library holding that code mapped until it has run. The
@@ -84,15 +77,17 @@ std::int64_t count_nulls(const std::uint8_t* validity, std::int64_t n) {
     return n - valid;
 }
 
-// Gives `col` its own copy of the `n`-bit validity bitmap. A column with no
-// nulls has no bitmap: the kernels then take the path with no row test.
-void copy_validity(dftu_series& col, const std::uint8_t* validity,
-                   std::int64_t n) {
+// Gives `col` its own copy of the `n`-bit validity bitmap when it clears a bit.
+// A column with no nulls has no bitmap, so its kernels skip the null test.
+dftracer::utils::dstd::Result<void> copy_validity(dftu_series& col,
+                                                  const std::uint8_t* validity,
+                                                  std::int64_t n) {
     col.null_count = count_nulls(validity, n);
-    if (col.null_count == 0) return;
-    const auto vbytes = static_cast<std::size_t>(validity_bytes(n));
-    col.validity = new_buffer(vbytes);
-    std::memcpy(writable(col.validity), validity, vbytes);
+    if (col.null_count == 0) return {};
+    DFTRACER_UTILS_TRY(
+        col.validity,
+        try_copy_buffer(validity, static_cast<std::size_t>(validity_bytes(n))));
+    return {};
 }
 
 // The same without a copy.
@@ -105,30 +100,47 @@ void borrow_validity(dftu_series& col, const std::uint8_t* validity,
         validity, static_cast<std::size_t>(validity_bytes(n)), owner, LENT);
 }
 
+// `n` rows of a fixed-width type, each cell copied from `data` when there is
+// one, and unwritten otherwise.
+dftracer::utils::dstd::Result<Series> try_new_flat(
+    TypeId type, const void* data, std::int64_t n,
+    const std::uint8_t* validity) {
+    const std::size_t bytes = buffer_bytes(type, n);
+    DFTRACER_UTILS_TRY(auto cells, data != nullptr
+                                       ? try_copy_buffer(data, bytes)
+                                       : try_make_buffer(bytes));
+    Series made = flat_over(type, std::move(cells), n);
+    DFTRACER_UTILS_TRY_VOID(copy_validity(*made.handle(), validity, n));
+    return made;
+}
+
+// `n` text rows with room for their offsets and `data_size` bytes of text, both
+// unwritten.
+dftracer::utils::dstd::Result<Series> try_new_text(
+    TypeId type, std::int64_t n, std::size_t data_size,
+    const std::uint8_t* validity) {
+    DFTRACER_UTILS_TRY(auto offsets,
+                       try_make_buffer(static_cast<std::size_t>(n + 1) *
+                                       sizeof(std::int32_t)));
+    DFTRACER_UTILS_TRY(auto text, try_make_buffer(data_size));
+    Series made = flat_over(type, std::move(text), n);
+    made.handle()->offsets = std::move(offsets);
+    DFTRACER_UTILS_TRY_VOID(copy_validity(*made.handle(), validity, n));
+    return made;
+}
+
 }  // namespace
 
 dftu_series* dftu_series_new_flat(dftu_dtype type, const void* data,
                                   std::int64_t n,
                                   const std::uint8_t* validity) {
+    const dftracer::utils::dataframe::EntryName entry_name("new_flat");
     TypeId t = static_cast<TypeId>(type);
     // Fixed-width only; String/Binary are offset+data and need their own
     // builder. FixedSizeBinary also has no builder here: this signature has
     // no fixed_size parameter to record on the result.
     if (!byte_width(t)) return nullptr;
-
-    auto* col = new dftu_series();
-    col->type = t;
-    col->encoding = Encoding::Flat;
-    col->length = n;
-
-    std::size_t bytes = buffer_bytes(t, n);
-    col->data = new_buffer(bytes);
-    if (bytes != 0 && data != nullptr) {
-        std::memcpy(writable(col->data), data, bytes);
-    }
-
-    copy_validity(*col, validity, n);
-    return col;
+    return or_null(try_new_flat(t, data, n, validity));
 }
 
 dftu_series* dftu_series_new_flat_borrowed(dftu_dtype type, const void* data,
@@ -168,6 +180,7 @@ dftu_series* dftu_series_new_string_view(
     const std::uint8_t* validity, const void* const* buffers,
     const std::int64_t* sizes, std::int32_t n_buffers,
     void (*release)(void* ctx), void* ctx) {
+    const dftracer::utils::dataframe::EntryName entry_name("new_string_view");
     // Runs `release` once when the last column or buffer using it dies, and
     // on every early return below.
     dftracer::utils::dstd::SharedPtr<void> owner = borrow_owner(release, ctx);
@@ -219,28 +232,19 @@ dftu_series* dftu_series_new_string(dftu_dtype type,
                                     const std::int32_t* offsets,
                                     const void* data, std::int64_t n,
                                     const std::uint8_t* validity) {
+    const dftracer::utils::dataframe::EntryName entry_name("new_string");
     TypeId t = static_cast<TypeId>(type);
     if (t != TypeId::String && t != TypeId::Binary) return nullptr;
     if (offsets != nullptr && offsets[n] < 0) return nullptr;
 
-    auto* col = new dftu_series();
-    col->type = t;
-    col->encoding = Encoding::Flat;
-    col->length = n;
-
-    std::size_t off_bytes =
-        static_cast<std::size_t>(n + 1) * sizeof(std::int32_t);
-    col->offsets = new_buffer(off_bytes);
+    const auto data_size =
+        static_cast<std::size_t>(offsets != nullptr ? offsets[n] : 0);
+    dftu_series* const col = or_null(try_new_text(t, n, data_size, validity));
+    if (col == nullptr) return nullptr;
     if (offsets != nullptr)
-        std::memcpy(writable(col->offsets), offsets, off_bytes);
-    std::int32_t data_size = offsets != nullptr ? offsets[n] : 0;
-
-    col->data = new_buffer(static_cast<std::size_t>(data_size));
-    if (data != nullptr && data_size > 0)
-        std::memcpy(writable(col->data), data,
-                    static_cast<std::size_t>(data_size));
-
-    copy_validity(*col, validity, n);
+        std::memcpy(writable(col->offsets), offsets, col->offsets.size());
+    if (data != nullptr && data_size != 0)
+        std::memcpy(writable(col->data), data, data_size);
     return col;
 }
 
@@ -249,6 +253,7 @@ dftu_series* dftu_series_new_string_uninit(dftu_dtype type, std::int64_t n,
                                            const std::uint8_t* validity,
                                            std::int32_t** offsets,
                                            void** data) {
+    const dftracer::utils::dataframe::EntryName entry_name("new_string_uninit");
     if (offsets != nullptr) *offsets = nullptr;
     if (data != nullptr) *data = nullptr;
     if (offsets == nullptr || data == nullptr) return nullptr;
@@ -262,14 +267,9 @@ dftu_series* dftu_series_new_string_uninit(dftu_dtype type, std::int64_t n,
         data_size > std::numeric_limits<std::int32_t>::max())
         return nullptr;
 
-    auto* col = new dftu_series();
-    col->type = t;
-    col->encoding = Encoding::Flat;
-    col->length = n;
-    col->offsets =
-        new_buffer(static_cast<std::size_t>(n + 1) * sizeof(std::int32_t));
-    col->data = new_buffer(static_cast<std::size_t>(data_size));
-    copy_validity(*col, validity, n);
+    dftu_series* const col = or_null(
+        try_new_text(t, n, static_cast<std::size_t>(data_size), validity));
+    if (col == nullptr) return nullptr;
     *offsets = reinterpret_cast<std::int32_t*>(writable(col->offsets));
     *data = writable(col->data);
     return col;
@@ -338,17 +338,14 @@ dftu_series* dftu_series_new_struct(dftu_series** fields,
 
 dftu_series* dftu_series_new_list(const std::int32_t* offsets, std::int64_t n,
                                   dftu_series* values) {
-    auto* col = new dftu_series();
-    col->type = TypeId::List;
-    col->encoding = Encoding::Flat;
-    col->length = n;
-    std::size_t off_bytes =
+    const dftracer::utils::dataframe::EntryName entry_name("new_list");
+    Series child{values};
+    const std::size_t off_bytes =
         static_cast<std::size_t>(n + 1) * sizeof(std::int32_t);
-    col->offsets = new_buffer(off_bytes);
-    if (offsets != nullptr)
-        std::memcpy(writable(col->offsets), offsets, off_bytes);
-    col->set_child(adopt_series(values));
-    return col;
+    auto cells = offsets != nullptr ? try_copy_buffer(offsets, off_bytes)
+                                    : try_make_buffer(off_bytes);
+    if (!cells) return or_null(Result<Series>(cells.error()));
+    return list_over(std::move(*cells), std::move(child), n).release();
 }
 
 void dftu_series_free(dftu_series* col) { delete col; }
@@ -896,13 +893,13 @@ BufferView window(const BufferView& parent, std::size_t at, std::size_t bytes) {
 // Bits [offset, offset+len) of `bits` from bit 0: shared when the offset is
 // on a byte boundary (and the end too when `exact`, for Bool values that
 // byte-wise kernels count), repacked otherwise.
-BufferView window_bits(const BufferView& bits, std::int64_t offset,
-                       std::int64_t len, bool exact) {
+Result<BufferView> window_bits(const BufferView& bits, std::int64_t offset,
+                               std::int64_t len, bool exact) {
     const std::size_t nbytes = static_cast<std::size_t>((len + 7) / 8);
-    if (len == 0) return new_buffer(0);
+    if (len == 0) return try_make_buffer(0);
     if ((offset & 7) == 0 && (!exact || (len & 7) == 0))
         return window(bits, static_cast<std::size_t>(offset >> 3), nbytes);
-    auto out = new_buffer(nbytes);
+    DFTRACER_UTILS_TRY(BufferView out, try_make_buffer(nbytes));
     const std::uint8_t* src = bits.data() + (offset >> 3);
     const unsigned r = static_cast<unsigned>(offset & 7);
     // The last source byte holding bit offset+len-1; reading past it would
@@ -919,9 +916,9 @@ BufferView window_bits(const BufferView& bits, std::int64_t offset,
     return out;
 }
 
-dftu_series* slice_unnamed(const dftu_series* col, std::int64_t offset,
-                           std::int64_t len) {
-    if (!col) return nullptr;
+// Invalid for a layout with no slice.
+Result<Series> slice_unnamed(const dftu_series* col, std::int64_t offset,
+                             std::int64_t len) {
     if (offset < 0) offset = 0;
     if (offset > col->length) offset = col->length;
     if (len < 0 || len > col->length - offset) len = col->length - offset;
@@ -936,15 +933,17 @@ dftu_series* slice_unnamed(const dftu_series* col, std::int64_t offset,
             const std::int64_t lo = std::max(offset, starts[k]);
             const std::int64_t hi = std::min(offset + len, starts[k + 1]);
             if (hi <= lo) continue;
-            dftu_series* part = slice_unnamed(col->nested[k].series.get(),
-                                              lo - starts[k], hi - lo);
-            if (!part) return nullptr;
-            parts.push_back(adopt_series(part));
+            DFTRACER_UTILS_TRY(Series part,
+                               slice_unnamed(col->nested[k].series.get(),
+                                             lo - starts[k], hi - lo));
+            if (!part.valid()) return Series{};
+            parts.push_back(adopt_series(part.release()));
         }
         if (parts.empty())
             return slice_unnamed(col->nested.front().series.get(), 0, 0);
-        if (parts.size() == 1) return new dftu_series(*parts.front());
-        return dftracer::utils::dataframe::make_chunked(std::move(parts));
+        if (parts.size() == 1) return Series{new dftu_series(*parts.front())};
+        return Series{
+            dftracer::utils::dataframe::make_chunked(std::move(parts))};
     }
     const auto width = byte_width(col->type, col->fixed_size());
     const std::size_t w = width.value_or(0);
@@ -965,14 +964,15 @@ dftu_series* slice_unnamed(const dftu_series* col, std::int64_t offset,
         case Encoding::Flat:
             if (text ? !col->offsets.block()
                      : (!width || (w != 0 && !col->data.block())))
-                return nullptr;
+                return Series{};
             break;
         default:
-            return nullptr;
+            return Series{};
     }
-    if (index_width != 0 && !col->data.block()) return nullptr;
+    if (index_width != 0 && !col->data.block()) return Series{};
 
-    auto* out = new dftu_series();
+    Series made{new dftu_series()};
+    dftu_series* const out = made.handle();
     dftracer::utils::dataframe::adopt_type_from(*out, *col);
     out->encoding = col->encoding;
     out->arrow_dictionary = col->arrow_dictionary;
@@ -984,7 +984,8 @@ dftu_series* slice_unnamed(const dftu_series* col, std::int64_t offset,
             window(col->data, static_cast<std::size_t>(offset) * index_width,
                    static_cast<std::size_t>(len) * index_width);
     } else if (col->type == TypeId::Bool) {
-        out->data = window_bits(col->data, offset, len, true);
+        DFTRACER_UTILS_TRY(out->data,
+                           window_bits(col->data, offset, len, true));
     } else if (text) {
         const bool wide = col->wide_offsets();
         const std::size_t off_width =
@@ -1007,31 +1008,41 @@ dftu_series* slice_unnamed(const dftu_series* col, std::int64_t offset,
                            static_cast<std::size_t>(len) * w);
     }
     if (col->validity.block() && len > 0) {
-        out->validity = window_bits(col->validity, offset, len, false);
+        DFTRACER_UTILS_TRY(out->validity,
+                           window_bits(col->validity, offset, len, false));
         out->null_count = count_nulls(out->validity.data(), len);
         if (out->null_count == 0) out->validity = {};
     }
-    return out;
+    return made;
 }
 
 }  // namespace
 
+namespace dftracer::utils::dataframe {
+
+dstd::Result<Series> try_slice(const dftu_series& v, std::int64_t offset,
+                               std::int64_t len) {
+    DFTRACER_UTILS_TRY(Series out, slice_unnamed(&v, offset, len));
+    if (!out.valid()) return Series{};
+    out.handle()->name = v.name;
+    if (!v.labels) return out;
+    auto labels = dstd::make_shared<dftu_labels>();
+    labels->levels.reserve(v.labels->levels.size());
+    for (const dftu_nested& level : v.labels->levels) {
+        DFTRACER_UTILS_TRY(Series part,
+                           slice_unnamed(level.series.get(), offset, len));
+        if (!part.valid()) return Series{};
+        labels->levels.push_back({adopt_series(part.release()), level.name});
+    }
+    out.handle()->labels = std::move(labels);
+    return out;
+}
+
+}  // namespace dftracer::utils::dataframe
+
 dftu_series* dftu_series_slice(const dftu_series* col, std::int64_t offset,
                                std::int64_t len) {
-    dftu_series* out = slice_unnamed(col, offset, len);
-    if (!out) return out;
-    out->name = col->name;
-    if (!col->labels) return out;
-    auto labels = dftracer::utils::dstd::make_shared<dftu_labels>();
-    labels->levels.reserve(col->labels->levels.size());
-    for (const dftu_nested& level : col->labels->levels) {
-        dftu_series* part = slice_unnamed(level.series.get(), offset, len);
-        if (!part) {
-            dftu_series_free(out);
-            return nullptr;
-        }
-        labels->levels.push_back({adopt_series(part), level.name});
-    }
-    out->labels = std::move(labels);
-    return out;
+    const dftracer::utils::dataframe::EntryName entry_name("slice");
+    if (!col) return nullptr;
+    return or_null(dftracer::utils::dataframe::try_slice(*col, offset, len));
 }

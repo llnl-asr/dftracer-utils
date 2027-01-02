@@ -6,10 +6,12 @@
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/reshape.h>
 #include <dftracer/utils/dataframe/internal/value_ids.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -19,8 +21,15 @@ namespace dftracer::utils::dataframe {
 
 namespace {
 
-Series flat_view(const Series& s) {
-    return s.is_flat() ? s.share() : s.materialize();
+// `n` rows of Int64, their cells to be written through the second.
+dstd::Result<dstd::Pair<Series, std::int64_t*>> new_rows(std::int64_t n) {
+    DFTRACER_UTILS_TRY(
+        BufferView cells,
+        try_make_buffer(static_cast<std::size_t>(n) * sizeof(std::int64_t)));
+    Series out = flat_over(TypeId::Int64, std::move(cells), n);
+    auto* const at =
+        reinterpret_cast<std::int64_t*>(writable(out.handle()->data));
+    return dstd::Pair<Series, std::int64_t*>(std::move(out), at);
 }
 
 }  // namespace
@@ -29,55 +38,60 @@ dstd::Result<RowNumbers> number_rows(dstd::Span<const Series> keys,
                                      bool sorted) {
     const std::int64_t n = keys.empty() ? 0 : keys.front().length();
     IdVector comb;
-    dstd::Vector<std::int64_t> first;
+    RowVector first;
     for (const Series& key : keys)
         if (value_domain(key.type()) == ValueDomain::None)
             return invalid_argument<
                 "unstack: a level of type '{}' has no value to compare">(
                 type_name(key.type()));
     for (std::size_t c = 0; n > 0 && c < keys.size(); ++c) {
-        if (add_value_ids_column(*keys[c].handle(), c, n, comb, first)) break;
+        DFTRACER_UTILS_TRY(
+            const bool is_each_row,
+            add_value_ids_column(*keys[c].handle(), c, n, comb, first));
+        if (is_each_row) break;
     }
     const auto count = static_cast<std::int64_t>(first.size());
-    dstd::Vector<std::int64_t> out(static_cast<std::size_t>(n));
+    DFTRACER_UTILS_TRY(auto ids, new_rows(n));
+    DFTRACER_UTILS_TRY(auto firsts, new_rows(count));
+    std::int64_t* const out = ids.second;
     if (!sorted || count < 2) {
         for (std::int64_t i = 0; i < n; ++i)
-            out[static_cast<std::size_t>(i)] =
-                comb[static_cast<std::size_t>(i)];
-        return RowNumbers{Series::flat_i64(out.data(), n),
-                          Series::flat_i64(first.data(), count)};
+            out[i] = comb[static_cast<std::size_t>(i)];
+        std::copy_n(first.data(), count, firsts.second);
+        return RowNumbers{std::move(ids.first), std::move(firsts.first)};
     }
     DataFrame reps;
     dstd::Vector<dstd::String> names;
     for (std::size_t c = 0; c < keys.size(); ++c) {
         names.push_back(dstd::fmt<"k{}">(c));
         reps.names.emplace_back(dstd::StringView(names.back()));
-        reps.columns.push_back(keys[c].take(first));
+        DFTRACER_UTILS_TRY(Series rep, try_take(*keys[c].handle(), first));
+        reps.columns.push_back(std::move(rep));
     }
-    dstd::Vector<std::int64_t> group(static_cast<std::size_t>(count));
-    std::iota(group.begin(), group.end(), std::int64_t{0});
+    DFTRACER_UTILS_TRY(auto group, new_rows(count));
+    std::iota(group.second, group.second + count, std::int64_t{0});
     reps.names.emplace_back(dstd::StringView("g"));
-    reps.columns.push_back(Series::flat_i64(group.data(), count));
+    reps.columns.push_back(std::move(group.first));
     const std::uint8_t ascending[] = {0};
     const std::uint8_t nulls_first[] = {0};
     dstd::Result<DataFrame> ordered =
         reps.sort_by_multi(names, dstd::Span<const std::uint8_t>(ascending),
                            dstd::Span<const std::uint8_t>(nulls_first));
     if (!ordered) return ordered.error();
-    const Series order = flat_view(ordered->column("g"));
+    const Series sorted_ids = ordered->column("g");
+    DFTRACER_UTILS_TRY(const Series order,
+                       try_materialize(*sorted_ids.handle()));
     const std::int64_t* old_of = order.data<std::int64_t>();
-    dstd::Vector<std::int64_t> rank(static_cast<std::size_t>(count));
-    dstd::Vector<std::int64_t> sorted_first(static_cast<std::size_t>(count));
+    DFTRACER_UTILS_TRY(auto rank, Scratch<std::int64_t>::try_make(
+                                      static_cast<std::size_t>(count)));
     for (std::int64_t j = 0; j < count; ++j) {
         rank[static_cast<std::size_t>(old_of[j])] = j;
-        sorted_first[static_cast<std::size_t>(j)] =
-            first[static_cast<std::size_t>(old_of[j])];
+        firsts.second[j] = first[static_cast<std::size_t>(old_of[j])];
     }
     for (std::int64_t i = 0; i < n; ++i)
-        out[static_cast<std::size_t>(i)] =
+        out[i] =
             rank[static_cast<std::size_t>(comb[static_cast<std::size_t>(i)])];
-    return RowNumbers{Series::flat_i64(out.data(), n),
-                      Series::flat_i64(sorted_first.data(), count)};
+    return RowNumbers{std::move(ids.first), std::move(firsts.first)};
 }
 
 dstd::Result<Series> unstack_positions(const Series& rows, const Series& cols,
@@ -87,38 +101,43 @@ dstd::Result<Series> unstack_positions(const Series& rows, const Series& cols,
         col_count > std::numeric_limits<std::int32_t>::max() / row_count)
         return invalid_argument<
             "Unstacked DataFrame is too big, causing int32 overflow">();
-    const Series r = flat_view(rows);
-    const Series c = flat_view(cols);
+    DFTRACER_UTILS_TRY(const Series r, try_materialize(*rows.handle()));
+    DFTRACER_UTILS_TRY(const Series c, try_materialize(*cols.handle()));
     const std::int64_t n = r.length();
     const std::int64_t* ri = r.data<std::int64_t>();
     const std::int64_t* ci = c.data<std::int64_t>();
-    dstd::Vector<std::int64_t> pos(
-        static_cast<std::size_t>(row_count * col_count), -1);
+    const std::int64_t cells = row_count * col_count;
+    DFTRACER_UTILS_TRY(auto made, new_rows(cells));
+    std::int64_t* const pos = made.second;
+    std::fill_n(pos, cells, std::int64_t{-1});
     for (std::int64_t i = 0; i < n; ++i) {
-        std::int64_t& cell =
-            pos[static_cast<std::size_t>(ci[i] * row_count + ri[i])];
+        std::int64_t& cell = pos[ci[i] * row_count + ri[i]];
         if (cell >= 0)
             return invalid_argument<"unstack: two rows fill the same cell">();
         cell = i;
     }
-    return Series::flat_i64(pos.data(), row_count * col_count);
+    return std::move(made.first);
 }
 
 dstd::Result<dstd::Vector<Series>> unstack_columns(const Series& values,
                                                    const Series& positions,
                                                    std::int64_t row_count) {
-    const Series p = flat_view(positions);
+    DFTRACER_UTILS_TRY(const Series p, try_materialize(*positions.handle()));
     const std::int64_t cells = p.length();
-    const Series all =
-        values
-            .take(dstd::Span<const std::int64_t>(
-                p.data<std::int64_t>(), static_cast<std::size_t>(cells)))
-            .materialize();
+    DFTRACER_UTILS_TRY(
+        const Series rows,
+        try_take(*values.handle(),
+                 dstd::Span<const std::int64_t>(
+                     p.data<std::int64_t>(), static_cast<std::size_t>(cells))));
+    DFTRACER_UTILS_TRY(const Series all, try_materialize(*rows.handle()));
     dstd::Vector<Series> out;
     if (row_count == 0) return out;
     out.reserve(static_cast<std::size_t>(cells / row_count));
-    for (std::int64_t at = 0; at < cells; at += row_count)
-        out.push_back(all.slice(at, row_count));
+    for (std::int64_t at = 0; at < cells; at += row_count) {
+        DFTRACER_UTILS_TRY(Series column,
+                           try_slice(*all.handle(), at, row_count));
+        out.push_back(std::move(column));
+    }
     return out;
 }
 
@@ -152,16 +171,14 @@ dstd::Result<Series> dictionary_of(const Series& codes, const Series& values) {
     // the dictionary is one null entry that no code may miss.
     Series dictionary;
     if (size == 0) {
-        dictionary = null_column_like(values, 1);
+        DFTRACER_UTILS_TRY(dictionary, try_null_column_like(values, 1));
         if (!dictionary.valid())
             return invalid_argument<
                 "an empty dictionary of type '{}' cannot hold null rows">(
                 type_name(values.type()));
         rewrite = true;
-    } else if (values.is_flat()) {
-        dictionary = values.share();
     } else {
-        dictionary = values.materialize();
+        DFTRACER_UTILS_TRY(dictionary, try_materialize(*values.handle()));
         if (!dictionary.valid())
             return invalid_argument<
                 "the values of a dictionary of type '{}' cannot be made "
@@ -180,23 +197,17 @@ dstd::Result<Series> dictionary_of(const Series& codes, const Series& values) {
         h->null_count = c.null_count;
         return out;
     }
-    const auto bytes = static_cast<std::size_t>((n + 7) / 8);
-    h->data = new_buffer(static_cast<std::size_t>(n) * sizeof(std::int32_t));
-    h->validity = new_buffer(bytes);
-    auto* codes_out = reinterpret_cast<std::int32_t*>(writable(h->data));
-    std::uint8_t* valid_out = writable(h->validity);
-    std::memset(valid_out, 0, bytes);
-    std::int64_t nulls = 0;
+    DFTRACER_UTILS_TRY(auto kept, MarkedColumn<std::int32_t>::try_make(n, 0));
     for (std::int64_t i = 0; i < n; ++i) {
         if (is_valid(i) && in[i] >= 0 && in[i] < size) {
-            codes_out[i] = in[i];
-            valid_out[i >> 3] |= static_cast<std::uint8_t>(1U << (i & 7));
-        } else {
-            codes_out[i] = 0;
-            ++nulls;
+            kept[i] = in[i];
+            kept.mark(i);
         }
     }
-    h->null_count = nulls;
+    const Series codes_out = std::move(kept).finish(TypeId::Int32);
+    h->data = codes_out.handle()->data;
+    h->validity = codes_out.handle()->validity;
+    h->null_count = codes_out.handle()->null_count;
     return out;
 }
 

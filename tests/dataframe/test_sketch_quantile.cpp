@@ -290,18 +290,19 @@ TEST_CASE("sketch_quantile: the agg state merges and round-trips") {
     const dstd::Vector<const Series*> values{&s};
     dftu_utils_test::ok(dataframe::agg_accumulate(*a, keys, values, 0, half));
     dftu_utils_test::ok(dataframe::agg_accumulate(*b, keys, values, half, n));
-    auto b2 = dftu_utils_test::ok(
-        dataframe::agg_deserialize(dataframe::agg_serialize(*b)));
+    auto b2 = dftu_utils_test::ok(dataframe::agg_deserialize(
+        dftu_utils_test::ok(dataframe::agg_serialize(*b))));
     REQUIRE(b2);
-    dataframe::agg_merge(*a, *b2);
-    dataframe::agg_sort_groups(*a);
+    dftu_utils_test::ok(dataframe::agg_merge(*a, *b2));
+    dftu_utils_test::ok(dataframe::agg_sort_groups(*a));
 
     auto whole = dataframe::agg_new(specs);
     dftu_utils_test::ok(dataframe::agg_accumulate(*whole, keys, values));
-    dataframe::agg_sort_groups(*whole);
+    dftu_utils_test::ok(dataframe::agg_sort_groups(*whole));
 
-    const DataFrame got = dataframe::agg_finalize(*a, "k");
-    const DataFrame want = dataframe::agg_finalize(*whole, "k");
+    const DataFrame got = dftu_utils_test::ok(dataframe::agg_finalize(*a, "k"));
+    const DataFrame want =
+        dftu_utils_test::ok(dataframe::agg_finalize(*whole, "k"));
     REQUIRE(got.num_rows() == 4);
     REQUIRE(want.num_rows() == 4);
     for (const char* name : {"p50", "p99"}) {
@@ -346,7 +347,7 @@ TEST_CASE("DDSketch reads 0.1.2 sketches inside saved aggregates") {
     const Series* col[] = {&k};
     auto st = dftu_utils_test::ok(
         group_agg_state(col, col, {AggSpec{AggOp::Pct, 0, "q", 0.5}}));
-    const auto blob = agg_serialize(*st);
+    const auto blob = dftu_utils_test::ok(agg_serialize(*st));
     const auto placeholder = sketch_of({0}).serialize();
     const auto at = blob.find(reinterpret_cast<const char*>(placeholder.data()),
                               0, placeholder.size());

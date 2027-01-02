@@ -4,6 +4,7 @@
 
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/value_ids.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/shared_string.h>
@@ -29,8 +30,11 @@ namespace dftracer::utils::dataframe {
 dstd::Result<Series> chunked_column(dstd::Vector<Series> parts);
 /// A column of `n` null rows of the type of `like`, with its type parameters
 /// and, for a nested type, its child types. An invalid Series for a type with
-/// no null column.
-Series null_column_like(const Series& like, std::int64_t n);
+/// no null column, and @ref dstd::Condition::OutOfMemory with no room.
+dstd::Result<Series> try_null_column_like(const Series& like, std::int64_t n);
+/// @ref Series::nulls, or @ref dstd::Condition::OutOfMemory when it has no
+/// room.
+dstd::Result<Series> try_nulls(TypeId type, std::int64_t n);
 /// Field `f` of the struct column `c`, in the layout of `c` and on its buffers.
 Series field_rows(const dftu_series& c, std::size_t f);
 
@@ -63,6 +67,32 @@ DataFrame take(const DataFrame& b, dstd::Span<const std::int64_t> indices);
 /// The same by an Int64 index column (an argsort's output), read in place.
 DataFrame take(const DataFrame& b, const Series& indices);
 
+/// @ref take, @ref filter, @ref slice, @ref tail, @ref reverse, @ref sample,
+/// @ref drop_nulls and @ref fill_null for a caller that can report an error:
+/// OutOfMemory in the name of the operation `who` when the hard limit refuses
+/// an allocation. The forms with no `try_` end the process then.
+dstd::Result<DataFrame> try_take(dstd::StringView who, const DataFrame& b,
+                                 dstd::Span<const std::int64_t> indices);
+dstd::Result<DataFrame> try_filter(dstd::StringView who, const DataFrame& b,
+                                   const Series& mask, Series& positions,
+                                   std::uint32_t held = 0);
+/// @ref try_filter with no index rule applied. `positions` gets the rows of `b`
+/// that `mask` keeps, an Int64 column.
+dstd::Result<DataFrame> try_filter_raw(dstd::StringView who, const DataFrame& b,
+                                       const Series& mask, Series& positions,
+                                       std::uint32_t held = 0);
+dstd::Result<DataFrame> try_slice(dstd::StringView who, const DataFrame& b,
+                                  std::int64_t offset, std::int64_t len);
+dstd::Result<DataFrame> try_tail(dstd::StringView who, const DataFrame& b,
+                                 std::int64_t n);
+dstd::Result<DataFrame> try_reverse(dstd::StringView who, const DataFrame& b);
+dstd::Result<DataFrame> try_sample(dstd::StringView who, const DataFrame& b,
+                                   std::int64_t n, std::uint64_t seed);
+dstd::Result<DataFrame> try_drop_nulls(dstd::StringView who,
+                                       const DataFrame& b);
+dstd::Result<DataFrame> try_fill_null(dstd::StringView who, const DataFrame& b,
+                                      dftu_scalar value);
+
 /// Keep the rows where the bit-packed Bool `mask` (length == b.num_rows()) is
 /// true, across every column. A filter that keeps a quarter of the rows or
 /// more hands out views. `held`, when not 0, is how many references to each
@@ -72,10 +102,6 @@ DataFrame take(const DataFrame& b, const Series& indices);
 /// its rows' bytes alive once the other holder lets go.
 DataFrame filter(const DataFrame& b, const Series& mask,
                  std::uint32_t held = 0);
-/// The rows a Bool `mask` keeps with no index rule applied, and their
-/// positions in `b` as an Int64 column. `held` as for filter.
-DataFrame filter_raw(const DataFrame& b, const Series& mask, Series& positions,
-                     std::uint32_t held = 0);
 /// All the bytes `s` holds: its data, bits, offsets, blobs and children.
 std::size_t held_bytes(const Series& s);
 /// The bytes filter(b, mask, held) takes: the kept rows' positions and the
@@ -124,16 +150,18 @@ dstd::Result<DataFrame> with_columns_at(const DataFrame& b,
 dstd::Result<DataFrame> sort_by(const DataFrame& b, dstd::StringView name,
                                 bool descending, bool nulls_last = true);
 
-/// Sort a run that already has room. Keys point into b.columns. `rows` gets the
-/// row of `b` that each row of the result was.
-dstd::Result<DataFrame> sort_in_memory(
-    const DataFrame& b, std::size_t at, bool descending, bool nulls_last,
-    dstd::Vector<std::int64_t>* rows = nullptr);
+/// Sort with no spill. Keys point into b.columns. `who` is as for @ref
+/// try_take: empty for a run that already has room. `rows` gets the row of `b`
+/// that each row of the result was.
+dstd::Result<DataFrame> sort_in_memory(const DataFrame& b, std::size_t at,
+                                       bool descending, bool nulls_last,
+                                       RowVector* rows = nullptr,
+                                       dstd::StringView who = {});
 dstd::Result<DataFrame> sort_in_memory(
     const DataFrame& b, dstd::Vector<const Series*> keys,
     dstd::Span<const std::uint8_t> descending,
-    dstd::Span<const std::uint8_t> nulls_last,
-    dstd::Vector<std::int64_t>* rows = nullptr);
+    dstd::Span<const std::uint8_t> nulls_last, RowVector* rows = nullptr,
+    dstd::StringView who = {});
 
 /// The k rows with the largest (or smallest) values of column `name`, ordered
 /// best-first. A NotFound error if `name` is absent, an InvalidArgument error
@@ -160,6 +188,10 @@ enum class ConcatHow : std::int32_t {
 /// share a type.
 dstd::Result<DataFrame> concat(dstd::Span<const DataFrame* const> parts,
                                ConcatHow how = ConcatHow::Vertical);
+/// @ref concat that asks for its memory, as @ref try_take does.
+dstd::Result<DataFrame> try_concat(dstd::StringView who,
+                                   dstd::Span<const DataFrame* const> parts,
+                                   ConcatHow how = ConcatHow::Vertical);
 
 /// The type that `parts`, number columns of two types, have as one column: the
 /// one of Int64 and UInt64 that holds each value of them, else Float64. A part
@@ -187,7 +219,7 @@ class JoinedColumn {
 
     /// Takes the next part. Whether the joined column now has another type for
     /// values of an earlier part.
-    bool add(const Series& part);
+    dstd::Result<bool> add(const Series& part);
     /// An error that names the column when no type holds all parts. Before the
     /// last part, only when some had values: a later one with values decides
     /// where nulls did not.
@@ -279,7 +311,8 @@ enum class JoinLabels : std::uint8_t {
 
 /// `rows` nulls that take the type of what they meet (see
 /// DataType::is_untyped).
-Series untyped_nulls(std::int64_t rows, TypeId type = TypeId::Int64);
+dstd::Result<Series> try_untyped_nulls(std::int64_t rows,
+                                       TypeId type = TypeId::Int64);
 
 /// `lists`, a List column whose rows become nulls where it meets a part with
 /// scalar values.
@@ -287,15 +320,18 @@ Series weak_lists(Series lists);
 bool is_weak_list(const Series& c);
 
 /// The rows of `c` in a FLAT column. An index with no row in the child, which
-/// Series::materialize refuses, gives a null.
-Series flat_rows(const Series& c);
+/// Series::materialize refuses, gives a null. Invalid for another column that
+/// it refuses. Errors: OutOfMemory.
+dstd::Result<Series> flat_rows(const Series& c);
 
 /// The items that the rows of `lists`, a List, LargeList or Map column, hold.
-/// Those under a null row are left out unless they are nested.
-Series shown_items(const Series& lists);
+/// Those under a null row are left out unless they are nested. Errors:
+/// OutOfMemory.
+dstd::Result<Series> shown_items(const Series& lists);
 /// The flat rows that a Selection or Dictionary names, each of them once and in
-/// the order of the column below; the flat rows of any other column.
-Series used_rows(const Series& c);
+/// the order of the column below; the flat rows of any other column. Errors:
+/// OutOfMemory.
+dstd::Result<Series> used_rows(const Series& c);
 
 /// Vertically concatenate columns of the same type into one FLAT column. A
 /// JSON part makes the result JSON, other parts converted by to_json_series.
@@ -325,12 +361,7 @@ dstd::Result<Series> to_json_series(const Series& s);
 /// `s`, a JSON column that is FLAT or holds views, as a FLAT column of plain
 /// text: a JSON string as the text in it, any other value as its JSON text. The
 /// result takes no more than the FLAT `s`, and nothing is made beside it.
-Series to_plain_text(const Series& s);
-
-/// A flat LargeString column of `values`: the bytes are copied once, and the
-/// 64-bit offsets do not overflow.
-Series large_strings(dstd::Span<const dstd::StringView> values);
-
+dstd::Result<Series> to_plain_text(const Series& s);
 /// Group the rows of `b` by the values of column `key` and compute each
 /// aggregate, with the groups in the order of @ref group_agg. Re-aggregation
 /// over a materialized batch (e.g. merging partial results); the scan-time path
@@ -372,11 +403,13 @@ dstd::Result<dstd::Vector<DataFrame>> hash_partition(
 /// items when it has none. An Int64 column with a negative value has -1, and a
 /// UInt64 column with a value past INT64_MAX the greatest UInt64, and so have
 /// the integer items of a list. No rows when `b` has none. Each series has the
-/// name of its column, so frames of equal types give equal bytes.
-DataFrame type_rows(const DataFrame& b);
+/// name of its column, so frames of equal types give equal bytes. Errors:
+/// OutOfMemory.
+dstd::Result<DataFrame> type_rows(const DataFrame& b);
 
-/// `b` with none of its rows, which keeps no buffer of `b` alive.
-DataFrame no_rows_of(const DataFrame& b);
+/// `b` with none of its rows, which keeps no buffer of `b` alive. Errors:
+/// OutOfMemory.
+dstd::Result<DataFrame> no_rows_of(const DataFrame& b);
 
 /// The @ref type_rows of the batches of a stream, found a batch at a time. It
 /// holds no value of a batch, and reads a column only for what the batches
@@ -394,11 +427,13 @@ class StreamTypes {
     /// their own in the frame; a place past the columns means none does.
     void reset(dstd::Span<const Series> columns,
                dstd::Span<const std::uint8_t> is_fixed, std::size_t spread);
-    /// Whether the batch says something new about the types.
-    bool add(dstd::Span<const Series> columns);
+    /// Whether the batch says something new about the types. Errors:
+    /// OutOfMemory.
+    dstd::Result<bool> add(dstd::Span<const Series> columns);
     /// The rows that stand for all batches since reset(). `like` has the types
-    /// of a batch.
-    dstd::Vector<Series> rows(dstd::Span<const Series> like) const;
+    /// of a batch. Errors: OutOfMemory.
+    dstd::Result<dstd::Vector<Series>> rows(
+        dstd::Span<const Series> like) const;
 
    private:
     struct Column;
@@ -407,10 +442,10 @@ class StreamTypes {
 
 /// Rows of the types of `like` with a zero or empty value at each level, but -1
 /// in an Int64 column and the greatest UInt64 in a UInt64 column, and so in the
-/// integer items of a list. In front of a
-/// @ref concat they give the result these types and this order of struct fields
-/// when the other parts are cut from frames that met in them.
-DataFrame full_rows(const DataFrame& like);
+/// integer items of a list. In front of a @ref concat they give the result
+/// these types and this order of struct fields when the other parts are cut
+/// from frames that met in them. Errors: OutOfMemory.
+dstd::Result<DataFrame> full_rows(const DataFrame& like);
 
 /// Hash join `left` with `right` on the key pairs `left_on[i]` = `right_on[i]`
 /// (exact match; a null key never matches; each pair must share a type).
@@ -502,6 +537,9 @@ DataFrame sample(const DataFrame& b, std::int64_t n, std::uint64_t seed);
 
 /// Prepend an Int64 column [0, num_rows) named `name`.
 DataFrame with_row_index(const DataFrame& b, dstd::StringView name);
+dstd::Result<DataFrame> try_with_row_index(dstd::StringView who,
+                                           const DataFrame& b,
+                                           dstd::StringView name);
 
 /// Per-column summary statistics: one row per statistic (count, null_count,
 /// mean, std, min, max) and one Float64 column per numeric input column, plus a

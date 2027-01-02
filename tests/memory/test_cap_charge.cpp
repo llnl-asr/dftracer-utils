@@ -660,6 +660,20 @@ TEST_CASE("a reservation past 48 bits is counted in full") {
     CHECK(root().reserved() == reserved0);
 }
 
+TEST_CASE("granted work uses the kept room and is refused at the hard cap") {
+    FallibleFull full;
+    REQUIRE(try_allocate(MIB, 16) == nullptr);
+    {
+        const GrantedScope granted;
+        void* const kept = try_allocate(MIB, 16);
+        CHECK(kept != nullptr);
+        deallocate(kept);
+        CHECK(try_allocate(2 * FallibleFull::FATAL_ROOM, 16) == nullptr);
+        CHECK(root().try_reserve(MIB).status() == Status::OverCap);
+    }
+    CHECK(try_allocate(MIB, 16) == nullptr);
+}
+
 TEST_CASE("the cap admits its exact room and refuses one byte more") {
     trim(Mode::All);
     const std::size_t reserved0 = root().reserved();
@@ -4607,6 +4621,30 @@ TEST_CASE("a fallible request never waits for bytes on their way out") {
         void* got = &full;
         std::thread([&] { got = try_allocate(64, 16); }).join();
         ::_exit(got == nullptr && backed_total() == full.cap ? 0 : 3);
+    });
+    CHECK(exit_code(status) == 0);
+}
+
+TEST_CASE("a fallible request takes the idle pages of its own thread") {
+    const int status = memory_test::run_in_child([] {
+        trim(Mode::All);
+        // Blocks that stay between the freed ones keep their spans in the heap.
+        constexpr std::size_t PAIRS = 8;
+        void* kept[PAIRS];
+        void* freed[PAIRS];
+        for (std::size_t i = 0; i < PAIRS; ++i) {
+            kept[i] = allocate(HEAP_PAGE_SIZE, 16);
+            freed[i] = allocate(GIVEN_PAGES, 16);
+        }
+        for (void* p : freed) deallocate(p);
+        const std::size_t cap = backed_total();
+        CapSettings settings(cap);
+        set_cap_probe(no_wait_probe);
+        // No idle run is this long, so it needs a map of its own.
+        void* got = try_allocate(PAIRS / 2 * GIVEN_PAGES, 16);
+        if (backed_total() > cap) ::_exit(4);
+        for (void* p : kept) deallocate(p);
+        ::_exit(got != nullptr ? 0 : 3);
     });
     CHECK(exit_code(status) == 0);
 }

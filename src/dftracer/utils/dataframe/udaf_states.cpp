@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/internal/validate.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/udaf_states.h>
 #include <dftracer/utils/dataframe/udf_support.h>
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/error.h>
+#include <dftracer/utils/dstd/try_reserve.h>
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
@@ -136,7 +139,8 @@ dstd::Result<void> UdafStates::grow(std::int64_t groups) {
         blocks_.push_back(std::move(block));
     }
     scratch_.clear();
-    scratch_.reserve(static_cast<std::size_t>(groups - count_));
+    DFTRACER_UTILS_TRY_VOID(
+        dstd::try_reserve(scratch_, static_cast<std::size_t>(groups - count_)));
     for (std::int64_t g = count_; g < groups; ++g)
         scratch_.push_back(state_at(g));
     binding_->udaf().desc().init(binding_->bound(), scratch_.data(),
@@ -183,6 +187,7 @@ dstd::Result<void> UdafStates::feed(dstd::Span<const std::int64_t> gids,
             return fail(u, "update got a column of another length than gids");
     if (rows == 0) return {};
 
+    DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(scratch_, rows));
     scratch_.resize(rows);
     for (std::size_t i = 0; i < rows; ++i) {
         const std::int64_t g = gids[i];
@@ -216,7 +221,10 @@ dstd::Result<void> UdafStates::feed(dstd::Span<const std::int64_t> gids,
             handles_.push_back(arg->handle());
             continue;
         }
-        flat_.push_back(arg->materialize());
+        DFTRACER_UTILS_TRY(Series flat, try_materialize(*arg->handle()));
+        if (!flat.valid())
+            return fail(u, "cannot read an argument in its layout");
+        flat_.push_back(std::move(flat));
         handles_.push_back(flat_.back().handle());
     }
     if (!u.is_null_aware()) {
@@ -260,6 +268,8 @@ dstd::Result<void> UdafStates::combine_impl(
     if (into.size() != from.size())
         return fail(u, "combine needs one source group per target group");
     if (into.empty()) return {};
+    DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(sources_, from.size()));
+    DFTRACER_UTILS_TRY_VOID(dstd::try_reserve(scratch_, into.size()));
     sources_.resize(from.size());
     scratch_.resize(into.size());
     for (std::size_t i = 0; i < into.size(); ++i) {
@@ -284,7 +294,8 @@ dstd::Result<void> UdafStates::combine_from(
     const UdafRecord& u = binding_->udaf();
     if (mapping.size() != static_cast<std::size_t>(other.count_))
         return fail(u, "combine needs one target group per source group");
-    dstd::Vector<std::int64_t> from(mapping.size());
+    DFTRACER_UTILS_TRY(Scratch<std::int64_t> from,
+                       Scratch<std::int64_t>::try_make(mapping.size()));
     for (std::size_t i = 0; i < from.size(); ++i)
         from[i] = static_cast<std::int64_t>(i);
     dstd::Result<void> merged = combine_pairs(other, mapping, from);
@@ -295,6 +306,8 @@ dstd::Result<void> UdafStates::combine_from(
 
 dstd::Result<Series> UdafStates::finalize() {
     const UdafRecord& u = binding_->udaf();
+    DFTRACER_UTILS_TRY_VOID(
+        dstd::try_reserve(scratch_, static_cast<std::size_t>(count_)));
     fill_all(scratch_);
     CallContext ctx;
     dftu_series* produced = nullptr;

@@ -19,6 +19,7 @@
 #include <dftracer/utils/trace/views/view_plan_ops.h>
 #include <dftracer/utils/trace/views/view_scan.h>
 #include <memory/fresh_process.h>
+#include <span_list.h>
 #include <task_result.h>
 #include <testing_utilities.h>
 #include <trace/views/test_view_common.h>
@@ -252,8 +253,9 @@ TEST_SUITE("LookupStore") {
             const auto old =
                 trace::index::cache::lookup_signature(*plan, side.key);
             REQUIRE(old);
-            const dstd::String stale = ok(dataframe::frame_to_native(flat_frame(
-                view_of(gz).duql("select u = ts, p = pid, w = args.b"))));
+            const dstd::String stale = dftu_utils_test::text_of(
+                ok(dataframe::frame_to_native(flat_frame(
+                    view_of(gz).duql("select u = ts, p = pid, w = args.b")))));
             {
                 const auto db = trace::index::cache::open_lookup_db(
                     now->path,

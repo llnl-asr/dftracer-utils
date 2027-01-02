@@ -15,10 +15,12 @@
 #include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/text_writer.h>
 #include <dftracer/utils/dataframe/internal/view_builder.h>
+#include <dftracer/utils/dataframe/kernels/cast.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/parallel.h>
-#include <dftracer/utils/dstd/buffer_room.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/json/dom_form.h>
@@ -40,7 +42,7 @@ using dataframe::borrow_buffer;
 using dataframe::BufferView;
 using dataframe::DataFrame;
 using dataframe::Encoding;
-using dataframe::new_buffer;
+using dataframe::or_empty;
 using dataframe::Series;
 using dataframe::TimeUnit;
 using dataframe::TypeId;
@@ -182,7 +184,9 @@ void release_exported(ArrowArray* array) {
     array->release = nullptr;
 }
 
-void export_array(const dftu_series& col, ArrowArray* array);
+// Zeroes `array` and fills it. After an error the caller still releases what it
+// holds.
+dstd::Result<void> export_array(const dftu_series& col, ArrowArray* array);
 
 const void* buffer_or_null(const BufferView& b) {
     return b.block() ? b.data() : nullptr;
@@ -251,7 +255,7 @@ void export_view(const dftu_series& col, ArrowArray* array) {
 // SELECTION and DICTIONARY both export as an Arrow dictionary array: int32
 // codes or int64 indices with the base/dictionary as the child array. A
 // SELECTION outer-fill row (index -1) exports as a null row over index 0.
-void export_dict(const dftu_series& col, ArrowArray* array) {
+dstd::Result<void> export_dict(const dftu_series& col, ArrowArray* array) {
     auto* h = begin_export(col, array, 2);
     h->keep.push_back(col.data);
     h->child_keep = col.child();
@@ -263,9 +267,11 @@ void export_dict(const dftu_series& col, ArrowArray* array) {
         std::int64_t fills = 0;
         for (std::int64_t i = 0; i < n; ++i) fills += idx[i] < 0;
         if (fills > 0) {
-            auto fixed =
-                new_buffer(static_cast<std::size_t>(n) * sizeof(std::int64_t));
-            auto valid = new_buffer(static_cast<std::size_t>(n + 7) / 8);
+            DFTRACER_UTILS_TRY(
+                BufferView fixed,
+                dataframe::try_make_buffer(static_cast<std::size_t>(n) *
+                                           sizeof(std::int64_t)));
+            DFTRACER_UTILS_TRY(BufferView valid, dataframe::try_make_bitmap(n));
             auto* out = reinterpret_cast<std::int64_t*>(writable(fixed));
             if (col.validity.block())
                 std::memcpy(writable(valid), col.validity.data(), valid.size());
@@ -288,7 +294,7 @@ void export_dict(const dftu_series& col, ArrowArray* array) {
         }
     }
     array->dictionary = h->reserve_arrays(1);
-    export_array(*col.child(), array->dictionary);
+    return export_array(*col.child(), array->dictionary);
 }
 
 void export_varwidth(const dftu_series& col, ArrowArray* array) {
@@ -299,37 +305,41 @@ void export_varwidth(const dftu_series& col, ArrowArray* array) {
     h->buffers[2] = buffer_or_null(col.data);
 }
 
-void export_child(ExportedArray* h, ArrowArray* array, const dftu_series& col) {
+dstd::Result<void> export_child(ExportedArray* h, ArrowArray* array,
+                                const dftu_series& col) {
     h->child_keep = col.child();
     h->set_children(array, 1);
-    export_array(*col.child(), array->children[0]);
+    return export_array(*col.child(), array->children[0]);
 }
 
 // STRUCT: one validity buffer, one child array per field.
-void export_struct(const dftu_series& col, ArrowArray* array) {
+dstd::Result<void> export_struct(const dftu_series& col, ArrowArray* array) {
     auto* h = begin_export(col, array, 1);
     h->set_children(array, col.num_fields());
     for (std::size_t i = 0; i < col.num_fields(); ++i) {
-        export_array(*col.nested[i].series, array->children[i]);
+        DFTRACER_UTILS_TRY_VOID(
+            export_array(*col.nested[i].series, array->children[i]));
         h->children_keep.push_back(col.nested[i].series);
     }
+    return {};
 }
 
 // LIST, MAP and LargeList: validity + offsets, one child array (the flattened
 // values for LIST, the Struct{key, value} entries for MAP). LargeList uses
 // int64 offsets in the same slot.
-void export_list(const dftu_series& col, ArrowArray* array) {
+dstd::Result<void> export_list(const dftu_series& col, ArrowArray* array) {
     auto* h = begin_export(col, array, 2);
     h->keep.push_back(col.offsets);
     h->buffers[1] = buffer_or_null(col.offsets);
-    export_child(h, array, col);
+    return export_child(h, array, col);
 }
 
 // FixedSizeList: validity only, no offsets - each row is `col.fixed_size`
 // elements of the flattened child.
-void export_fixed_size_list(const dftu_series& col, ArrowArray* array) {
+dstd::Result<void> export_fixed_size_list(const dftu_series& col,
+                                          ArrowArray* array) {
     auto* h = begin_export(col, array, 1);
-    export_child(h, array, col);
+    return export_child(h, array, col);
 }
 
 bool is_dict_encoded(const dftu_series& col) {
@@ -342,53 +352,60 @@ bool exports_gathered(const dftu_series& col) {
     return col.encoding == Encoding::Selection && !col.arrow_dictionary;
 }
 
-Series gathered(const dftu_series& col) {
+dstd::Result<Series> try_gathered(const dftu_series& col) {
     // The selected rows in the base's own layout, so a view stays a view.
     if (!col.validity.block() && col.child() &&
         (col.length == 0 || col.data.block())) {
-        Series rows{dftu_series_take(
-            col.child().get(),
-            reinterpret_cast<const std::int64_t*>(col.data.data()),
-            col.length)};
+        DFTRACER_UTILS_TRY(
+            Series rows,
+            dataframe::try_take(
+                *col.child(),
+                dstd::Span<const std::int64_t>(
+                    reinterpret_cast<const std::int64_t*>(col.data.data()),
+                    static_cast<std::size_t>(col.length))));
         if (rows.valid()) return rows;
     }
-    Series out{dftu_series_materialize(&col)};
+    DFTRACER_UTILS_TRY(Series out, dataframe::try_materialize(col));
     if (!out.valid()) dstd::fatal("to_arrow: cannot gather a selection");
     return out;
 }
 
-void export_array(const dftu_series& col, ArrowArray* array) {
+Series gathered(const dftu_series& col) {
+    return dataframe::or_end([&] { return try_gathered(col); });
+}
+
+dstd::Result<void> export_array(const dftu_series& col, ArrowArray* array) {
     std::memset(array, 0, sizeof(*array));
     if (col.is_chunked()) {
-        Series joined{dftu_series_materialize(&col)};
+        DFTRACER_UTILS_TRY(const Series joined,
+                           dataframe::try_materialize(col));
         if (!joined.valid())
             dstd::fatal("to_arrow: cannot join a chunked column");
-        export_array(*joined.handle(), array);
-        return;
+        return export_array(*joined.handle(), array);
     }
     if (exports_gathered(col)) {
-        export_array(*gathered(col).handle(), array);
-        return;
+        DFTRACER_UTILS_TRY(const Series rows, try_gathered(col));
+        return export_array(*rows.handle(), array);
     }
-    if (is_dict_encoded(col))
-        export_dict(col, array);
-    else if (col.type == TypeId::Struct)
-        export_struct(col, array);
-    else if (is_list_like(col.type) || col.type == TypeId::LargeList)
-        export_list(col, array);
-    else if (col.type == TypeId::FixedSizeList)
-        export_fixed_size_list(col, array);
-    else if (col.encoding == Encoding::View && view_exports_plain(col)) {
-        Series flat{dftu_series_materialize(&col)};
-        if (!flat.valid()) dstd::fatal("to_arrow: cannot copy a view column");
-        export_array(*flat.handle(), array);
+    if (is_dict_encoded(col)) return export_dict(col, array);
+    if (col.type == TypeId::Struct) return export_struct(col, array);
+    if (is_list_like(col.type) || col.type == TypeId::LargeList)
+        return export_list(col, array);
+    if (col.type == TypeId::FixedSizeList)
+        return export_fixed_size_list(col, array);
+    if (col.encoding == Encoding::View && view_exports_plain(col)) {
         // The array holds the buffers of the copy.
-    } else if (col.encoding == Encoding::View)
+        DFTRACER_UTILS_TRY(const Series flat, dataframe::try_materialize(col));
+        if (!flat.valid()) dstd::fatal("to_arrow: cannot copy a view column");
+        return export_array(*flat.handle(), array);
+    }
+    if (col.encoding == Encoding::View)
         export_view(col, array);
     else if (is_varwidth(col.type) || is_varwidth_large(col.type))
         export_varwidth(col, array);
     else
         export_flat(col, array);
+    return {};
 }
 
 void build_schema(const dftu_series& col, ArrowSchema* schema);
@@ -505,12 +522,13 @@ bool type_depends_on_join(const dftu_series& col) {
 // search goes through struct fields, list-like and map children, and the
 // base of a SELECTION or DICTIONARY. False, leaving `out` alone, when `col`
 // has none.
-bool join_for_export(const dftu_series& col, Series& out) {
+dstd::Result<bool> join_for_export(const dftu_series& col, Series& out) {
     if (exports_gathered(col)) {
-        Series rows = gathered(col);
+        DFTRACER_UTILS_TRY(Series rows, try_gathered(col));
         Series joined;
-        out = join_for_export(*rows.handle(), joined) ? std::move(joined)
-                                                      : std::move(rows);
+        DFTRACER_UTILS_TRY(const bool is_joined,
+                           join_for_export(*rows.handle(), joined));
+        out = is_joined ? std::move(joined) : std::move(rows);
         return true;
     }
     if (type_depends_on_join(col)) {
@@ -521,24 +539,25 @@ bool join_for_export(const dftu_series& col, Series& out) {
             for (const dftu_nested& n : col.nested)
                 owned.emplace_back(dftu_series_share(n.series.get()));
             for (const Series& p : owned) parts.push_back(&p);
-            dstd::Result<Series> dictionary =
-                dataframe::concat_dictionaries(parts);
-            if (!dictionary)
-                dstd::fatal("to_arrow: cannot join a chunked column");
-            if (dictionary->valid()) {
-                out = std::move(*dictionary);
+            DFTRACER_UTILS_TRY(Series dictionary,
+                               dataframe::concat_dictionaries(parts));
+            if (dictionary.valid()) {
+                out = std::move(dictionary);
                 return true;
             }
         }
-        out = Series{dftu_series_materialize(&col)};
+        DFTRACER_UTILS_TRY(out, dataframe::try_materialize(col));
         if (!out.valid()) dstd::fatal("to_arrow: cannot join a chunked column");
         return true;
     }
     if (col.is_chunked() || col.nested.empty()) return false;
     dstd::Vector<Series> joined(col.nested.size());
     bool any = false;
-    for (std::size_t i = 0; i < col.nested.size(); ++i)
-        any |= join_for_export(*col.nested[i].series, joined[i]);
+    for (std::size_t i = 0; i < col.nested.size(); ++i) {
+        DFTRACER_UTILS_TRY(const bool is_joined,
+                           join_for_export(*col.nested[i].series, joined[i]));
+        any |= is_joined;
+    }
     if (!any) return false;
     auto* copy = new dftu_series(col);
     for (std::size_t i = 0; i < joined.size(); ++i)
@@ -565,15 +584,6 @@ bool same_layout_of(const dftu_series& a, const dftu_series& b) {
     return true;
 }
 
-// Whether `col` and everything under it is FLAT, so a batch of it exports
-// without a join.
-bool is_flat_through(const dftu_series& col) {
-    if (col.encoding != Encoding::Flat) return false;
-    for (const dftu_nested& n : col.nested)
-        if (!is_flat_through(*n.series)) return false;
-    return true;
-}
-
 // Whether the type of `a` and `b` is the same at every node: formats, names,
 // children and dictionaries. Only the metadata of a child counts (the JSON
 // extension), as the root carries the frame's index.
@@ -593,6 +603,8 @@ bool same_schema_node(const ArrowSchema& a, const ArrowSchema& b, bool root) {
            same_schema_node(*a.dictionary, *b.dictionary, false);
 }
 
+constexpr dstd::StringView STREAM_OP = "to_arrow_stream";
+
 bool is_text_column(TypeId t) {
     return t == TypeId::String || t == TypeId::LargeString ||
            t == TypeId::Binary || t == TypeId::LargeBinary;
@@ -609,8 +621,11 @@ bool is_text_column(TypeId t) {
 dstd::Result<Series> conform_column(const Series& col,
                                     const ArrowSchema& target, bool by_name) {
     const dftu_series& c = *col.handle();
-    if (exports_gathered(c))
-        return conform_column(gathered(c), target, by_name);
+    if (exports_gathered(c)) {
+        DFTRACER_UTILS_TRY(const Series rows,
+                           dataframe::named(STREAM_OP, try_gathered(c)));
+        return conform_column(rows, target, by_name);
+    }
     const bool want_dict = target.dictionary != nullptr;
     const bool want_selection =
         want_dict && std::strcmp(target.format, "l") == 0;
@@ -637,8 +652,12 @@ dstd::Result<Series> conform_column(const Series& col,
                         is_text_column(c.type) && !c.json() &&
                         own_values(target.dictionary->format);
     if (decode || encode) {
-        Series changed = decode ? Series{dftu_series_materialize(&c)}
-                                : col.dictionary_encode();
+        Series changed;
+        if (decode) {
+            DFTRACER_UTILS_TRY(changed, dataframe::try_materialize(c));
+        } else {
+            changed = col.dictionary_encode();
+        }
         if (!changed.valid())
             return common::make_error<
                 "to_arrow_stream: a column cannot change its dictionary "
@@ -684,14 +703,13 @@ dstd::Result<Series> conform_column(const Series& col,
         }
         if (want_view) {
             dataframe::ViewBuilder builder;
-            builder.reserve(c.length);
-            builder.append_column(c);
+            DFTRACER_UTILS_TRY_VOID(builder.try_append_column(c));
             const bool binary =
                 c.type == TypeId::Binary || c.type == TypeId::LargeBinary;
             return builder.finish(binary ? TypeId::Binary : TypeId::String,
                                   c.json());
         }
-        Series flat{dftu_series_materialize(&c)};
+        DFTRACER_UTILS_TRY(Series flat, dataframe::try_materialize(c));
         if (!flat.valid())
             return common::make_error<
                 "to_arrow_stream: a text column cannot be made plain">(
@@ -810,12 +828,22 @@ dstd::Result<Series> conform_to_schema(const Series& col,
     return out;
 }
 
-Series for_export(const Series& col) {
+dstd::Result<Series> for_export(const Series& col) {
     const dftu_series* c = col.handle();
     if (c == nullptr) return Series{};
     Series joined;
-    if (join_for_export(*c, joined)) return joined;
+    DFTRACER_UTILS_TRY(
+        const bool is_joined,
+        dataframe::named("to_arrow", join_for_export(*c, joined)));
+    if (is_joined) return joined;
     return col.share();
+}
+
+dstd::Result<Series> export_first(const Series& col, ArrowSchema* schema) {
+    DFTRACER_UTILS_TRY(Series ready, for_export(col));
+    const dstd::Result<void> named = column_schema(ready, schema);
+    if (!named) return named.error();
+    return ready;
 }
 
 bool same_layout(const Series& a, const Series& b) {
@@ -824,15 +852,16 @@ bool same_layout(const Series& a, const Series& b) {
 
 dstd::Result<void> to_arrow(const Series& col, ArrowSchema* schema,
                             ArrowArray* array) {
-    const Series ready = for_export(col);
+    DFTRACER_UTILS_TRY(const Series ready, for_export(col));
     dstd::Result<void> named = column_schema(ready, schema);
     if (!named) return named;
-    column_array(ready, array);
-    return {};
+    dstd::Result<void> filled = column_array(ready, array);
+    if (!filled) schema->release(schema);
+    return filled;
 }
 
 dstd::Result<void> column_schema(const Series& col, ArrowSchema* schema) {
-    const Series ready = for_export(col);
+    DFTRACER_UTILS_TRY(const Series ready, for_export(col));
     const dftu_series* c = ready.handle();
     if (c == nullptr) {
         ArrowSchemaInitFromType(schema, NANOARROW_TYPE_STRUCT);
@@ -850,12 +879,16 @@ dstd::Result<void> check_field_names(const Series& col) {
     return check_names(*c);
 }
 
-void column_array(const Series& col, ArrowArray* array) {
+// `made`, with its name, and nothing left in `array` after an error.
+static dstd::Result<void> keep_whole(dstd::Result<void> made,
+                                     ArrowArray* array) {
+    if (!made.has_value() && array->release != nullptr) array->release(array);
+    return dataframe::named("to_arrow", std::move(made));
+}
+
+dstd::Result<void> column_array(const Series& col, ArrowArray* array) {
     const dftu_series* c = col.handle();
-    if (c != nullptr) {
-        export_array(*c, array);
-        return;
-    }
+    if (c != nullptr) return keep_whole(export_array(*c, array), array);
     auto* h = new ExportedArray();
     std::memset(array, 0, sizeof(*array));
     array->length = 0;
@@ -863,58 +896,7 @@ void column_array(const Series& col, ArrowArray* array) {
     array->buffers = h->buffers;
     array->private_data = h;
     array->release = release_exported;
-}
-
-dstd::Result<dstd::Vector<ArrowArray>> to_arrow_batches(const Series& st,
-                                                        ArrowSchema* schema) {
-    const dftu_series* c = st.handle();
-    dstd::Vector<ArrowArray> out;
-    bool per_chunk = c != nullptr && c->type == TypeId::Struct &&
-                     c->num_fields() > 0 && !c->validity.block();
-    std::size_t nchunks = 0;
-    if (per_chunk) {
-        const dftu_series& first = *c->nested[0].series;
-        per_chunk = first.is_chunked();
-        if (per_chunk) nchunks = first.nested.size();
-        for (std::size_t i = 0; per_chunk && i < c->num_fields(); ++i) {
-            const dftu_series& f = *c->nested[i].series;
-            per_chunk = f.is_chunked() && f.nested.size() == nchunks &&
-                        std::memcmp(f.data.data(), first.data.data(),
-                                    (nchunks + 1) * sizeof(std::int64_t)) == 0;
-            // One schema describes every batch, so the chunks of a column
-            // share a layout.
-            for (std::size_t k = 0; per_chunk && k < nchunks; ++k)
-                per_chunk =
-                    is_flat_through(*f.nested[k].series) &&
-                    same_layout_of(*f.nested[k].series, *f.nested[0].series);
-        }
-    }
-    if (!per_chunk) {
-        out.emplace_back();
-        dstd::Result<void> named = to_arrow(st, schema, &out.back());
-        if (!named) return dstd::Unexpected(std::move(named.error()));
-        return out;
-    }
-    auto fill_batch = [&](std::size_t k, dftu_series& batch) {
-        batch.type = TypeId::Struct;
-        batch.length = c->nested[0].series->nested[k].series->length;
-        for (std::size_t i = 0; i < c->num_fields(); ++i)
-            batch.nested.push_back(
-                {c->nested[i].series->nested[k].series, c->nested[i].name});
-    };
-    dftu_series first_batch;
-    fill_batch(0, first_batch);
-    dstd::Result<void> named = check_names(first_batch);
-    if (!named) return dstd::Unexpected(std::move(named.error()));
-    build_schema(first_batch, schema);
-    out.reserve(nchunks);
-    for (std::size_t k = 0; k < nchunks; ++k) {
-        dftu_series batch;
-        fill_batch(k, batch);
-        out.emplace_back();
-        export_struct(batch, &out.back());
-    }
-    return out;
+    return {};
 }
 
 }  // namespace detail
@@ -922,14 +904,15 @@ dstd::Result<dstd::Vector<ArrowArray>> to_arrow_batches(const Series& st,
 namespace {
 
 // The validity or bool bits [offset, offset + n) of `bits`: wrapped when the
-// offset is byte-aligned, else copied into a fresh bitmap.
+// offset is byte-aligned, else copied into a fresh bitmap. Empty when the
+// memory is not available, with the error left by keep_refusal.
 BufferView import_bits(const void* bits, std::int64_t offset, std::int64_t n,
                        const dstd::SharedPtr<void>& owner) {
     auto* p = static_cast<std::uint8_t*>(const_cast<void*>(bits));
     const std::size_t bytes = (static_cast<std::size_t>(n) + 7) / 8;
     if (offset % 8 == 0) return borrow_buffer(p + offset / 8, bytes, owner);
-    auto out = new_buffer(bytes);
-    std::memset(writable(out), 0, bytes);
+    auto out = or_empty(dataframe::try_make_bitmap(n));
+    if (!out.block()) return out;
     for (std::int64_t i = 0; i < n; ++i) {
         const std::int64_t b = offset + i;
         if ((p[b >> 3] >> (b & 7)) & 1)
@@ -945,7 +928,7 @@ void import_validity(dftu_series* col, const ArrowArray* arr,
         return;
     col->validity =
         import_bits(arr->buffers[0], arr->offset, arr->length, owner);
-    if (arr->null_count < 0) {
+    if (arr->null_count < 0 && col->validity.block()) {
         std::int64_t nulls = 0;
         for (std::int64_t i = 0; i < arr->length; ++i)
             nulls += !((col->validity.data()[i >> 3] >> (i & 7)) & 1);
@@ -1204,7 +1187,12 @@ Series import_dict(const ArrowSchema* schema, const ArrowArray* arr,
 
     // Other index widths (int8/16, uint*): copy into int32 DICTIONARY codes.
     col->encoding = Encoding::Dictionary;
-    col->data = new_buffer(static_cast<std::size_t>(n) * sizeof(std::int32_t));
+    col->data = or_empty(dataframe::try_make_buffer(
+        static_cast<std::size_t>(n) * sizeof(std::int32_t)));
+    if (!col->data.block()) {
+        delete col;
+        return Series{};
+    }
     auto* codes = reinterpret_cast<std::int32_t*>(writable(col->data));
     const std::size_t w = byte_width(index_type).value_or(0);
     const auto* raw =
@@ -1231,10 +1219,11 @@ Series import_dict(const ArrowSchema* schema, const ArrowArray* arr,
 
 // The text column `text` as a JSON column, which has 32-bit offsets; an invalid
 // Series when they do not hold its text.
-Series json_of(const Series& text) {
-    return text.type() == TypeId::LargeString
-               ? text.cast(TypeId::String).as_json()
-               : text.as_json();
+dstd::Result<Series> json_of(const Series& text) {
+    if (text.type() != TypeId::LargeString) return text.as_json();
+    DFTRACER_UTILS_TRY(const Series narrow,
+                       dataframe::try_cast(text, TypeId::String));
+    return narrow.valid() ? narrow.as_json() : Series{};
 }
 
 // Dispatch on the Arrow type: dictionary-encoded via import_dict, List/
@@ -1266,13 +1255,13 @@ Series import_any(const ArrowSchema* schema, const ArrowArray* arr,
     // is a String column of nulls (polars and pandas give it for an all-null
     // column).
     if (view.type == NANOARROW_TYPE_NA)
-        return Series::nulls(TypeId::String, arr->length);
+        return or_empty(dataframe::try_nulls(TypeId::String, arr->length));
     Series out = import_flat(schema, arr, owner);
     if (!out.valid() || !detail::is_json_extension(*schema)) return out;
     if (out.type() != TypeId::String && out.type() != TypeId::LargeString)
         return out;
-    Series cells = json_of(out);
-    if (cells.valid()) return cells;
+    auto cells = json_of(out);
+    if (!cells || cells->valid()) return or_empty(std::move(cells));
     // The mark on a LargeString makes check_cells refuse it.
     out.handle()->set_json(true);
     return out;
@@ -1323,13 +1312,18 @@ void for_held_rows(const dftu_series& col, dstd::Span<const std::uint8_t> held,
     });
 }
 
+using RowFlags = dstd::RawBuffer<std::uint8_t>;
+
 // One flag per row of the children of `at`: whether a row that is null at no
 // level above holds it.
-dstd::Vector<std::uint8_t> reached_rows(const Holder& at) {
-    dstd::Vector<std::uint8_t> held;
-    if (at.above != nullptr) held = reached_rows(*at.above);
-    dstd::Vector<std::uint8_t> out(
-        static_cast<std::size_t>(at.col.nested.front().series->length), 0);
+dstd::Result<RowFlags> reached_rows(const Holder& at) {
+    RowFlags held;
+    if (at.above != nullptr) {
+        DFTRACER_UTILS_TRY(held, reached_rows(*at.above));
+    }
+    RowFlags out;
+    DFTRACER_UTILS_TRY_VOID(out.try_assign(
+        static_cast<std::size_t>(at.col.nested.front().series->length), 0));
     for_held_rows(at.col, held,
                   [&](std::int64_t, std::int64_t begin, std::int64_t end) {
                       for (std::int64_t k = begin; k < end; ++k)
@@ -1340,10 +1334,11 @@ dstd::Vector<std::uint8_t> reached_rows(const Holder& at) {
 
 // The first row of the whole column that shows a row that `bad` flags, a flag
 // per row of the children of `at`; null `at`: per row of the column.
-std::int64_t first_shown(const Holder* at, dstd::Vector<std::uint8_t> bad) {
+dstd::Result<std::int64_t> first_shown(const Holder* at, RowFlags bad) {
     for (; at != nullptr; at = at->above) {
-        dstd::Vector<std::uint8_t> up(static_cast<std::size_t>(at->col.length),
-                                      0);
+        RowFlags up;
+        DFTRACER_UTILS_TRY_VOID(
+            up.try_assign(static_cast<std::size_t>(at->col.length), 0));
         for_held_rows(
             at->col, {},
             [&](std::int64_t i, std::int64_t begin, std::int64_t end) {
@@ -1357,34 +1352,40 @@ std::int64_t first_shown(const Holder* at, dstd::Vector<std::uint8_t> bad) {
 }
 
 // Makes each row of `col` null that `reached` leaves out.
-void drop_unreached(dftu_series& col, dstd::Span<const std::uint8_t> reached) {
-    dstd::Vector<std::uint8_t> valid(reached.size());
+dstd::Result<void> drop_unreached(dftu_series& col,
+                                  dstd::Span<const std::uint8_t> reached) {
+    DFTRACER_UTILS_TRY(BufferView valid,
+                       dataframe::try_make_bitmap(col.length));
+    std::uint8_t* bits = dataframe::writable(valid);
     std::int64_t nulls = 0;
     for (std::int64_t i = 0; i < col.length; ++i) {
-        const auto row = static_cast<std::size_t>(i);
-        valid[row] = reached[row] != 0 && dataframe::own_valid(col, i);
-        nulls += valid[row] == 0;
+        const bool is_kept = reached[static_cast<std::size_t>(i)] != 0 &&
+                             dataframe::own_valid(col, i);
+        bits[i >> 3] |= static_cast<std::uint8_t>(is_kept << (i & 7));
+        nulls += !is_kept;
     }
-    col.validity =
-        dataframe::copy_bitmap(dataframe::bitmap_of(valid).data(), col.length);
+    col.validity = std::move(valid);
     col.null_count = nulls;
+    return {};
 }
 
-dstd::Unexpected<dstd::Error> outside_code(const dftu_series& col,
-                                           dstd::StringView label,
-                                           const Holder* above,
-                                           std::int64_t first_row) {
+dstd::Result<void> outside_code(const dftu_series& col, dstd::StringView label,
+                                const Holder* above, std::int64_t first_row) {
     const std::int64_t entries = col.child()->length;
-    dstd::Vector<std::uint8_t> bad(static_cast<std::size_t>(col.length));
+    RowFlags bad;
+    DFTRACER_UTILS_TRY_VOID(
+        bad.try_resize(static_cast<std::size_t>(col.length)));
     for (std::int64_t row = 0; row < col.length; ++row) {
         const std::int64_t code = code_at(col, row);
         bad[static_cast<std::size_t>(row)] =
             dataframe::own_valid(col, row) && (code < 0 || code >= entries);
     }
+    DFTRACER_UTILS_TRY(const std::int64_t shown,
+                       first_shown(above, std::move(bad)));
     return common::make_error<
         "arrow import: {}: the code of row {} is outside its dictionary of {} "
-        "values">(common::ErrorCode::InvalidArgument, label,
-                  first_row + first_shown(above, std::move(bad)), entries);
+        "values">(common::ErrorCode::InvalidArgument, label, first_row + shown,
+                  entries);
 }
 
 // What the cells of a JSON column are.
@@ -1447,16 +1448,16 @@ dstd::Unexpected<dstd::Error> wide_json(dstd::StringView label) {
 
 // The error of the JSON column `cells`, whose first shown cell that is no JSON
 // is at `bad`. `reached` as `shown` in read_json_cells.
-dstd::Unexpected<dstd::Error> no_json(const Series& cells,
-                                      dstd::StringView label, std::int64_t bad,
-                                      dstd::Span<const std::uint8_t> reached,
-                                      const Holder* above,
-                                      std::int64_t first_row) {
+dstd::Result<void> no_json(const Series& cells, dstd::StringView label,
+                           std::int64_t bad,
+                           dstd::Span<const std::uint8_t> reached,
+                           const Holder* above, std::int64_t first_row) {
     std::int64_t row = bad;
     if (above != nullptr) {
         // The rows above can show the cells in another order.
-        dstd::Vector<std::uint8_t> flags(
-            static_cast<std::size_t>(cells.length()));
+        RowFlags flags;
+        DFTRACER_UTILS_TRY_VOID(
+            flags.try_assign(static_cast<std::size_t>(cells.length()), 0));
         flags[static_cast<std::size_t>(bad)] = 1;
         json::RecordParser parser;
         for (std::int64_t i = bad + 1; i < cells.length(); ++i) {
@@ -1466,7 +1467,7 @@ dstd::Unexpected<dstd::Error> no_json(const Series& cells,
                 json::is_json_value(parser, cells.string_at(i), JSON_STEP);
             flags[at] = checked.has_value() && !*checked;
         }
-        row = first_shown(above, std::move(flags));
+        DFTRACER_UTILS_TRY(row, first_shown(above, std::move(flags)));
     }
     return common::make_error<
         "arrow import: {}: the cell of row {} is not JSON">(
@@ -1484,12 +1485,10 @@ dstd::Result<Series> json_on_one_line(const Series& cells) {
             "bytes, more than one column of JSON does">(
             common::ErrorCode::InvalidArgument, total);
     const auto rows = static_cast<std::size_t>(cells.length());
-    memory::Reservation room;
-    if (auto admitted = dstd::admit(
-            room, total + (rows + 1) * sizeof(std::int32_t), JSON_STEP);
-        !admitted)
-        return admitted.error();
-    dataframe::TextWriter out(TypeId::String, rows, total);
+    DFTRACER_UTILS_TRY(
+        dataframe::TextWriter out,
+        dataframe::named(JSON_STEP, dataframe::TextWriter::try_make(
+                                        TypeId::String, rows, total)));
     for (std::int64_t i = 0; i < cells.length(); ++i) {
         if (!cells.is_null(i)) {
             const dstd::StringView cell = cells.string_at(i);
@@ -1512,8 +1511,10 @@ dstd::Result<Series> json_on_one_line(const Series& cells) {
 dstd::Result<void> check_json(dftu_series& cells, dstd::StringView label,
                               const Holder* above, std::int64_t first_row) {
     if (cells.type != TypeId::String) return wide_json(label);
-    dstd::Vector<std::uint8_t> reached;
-    if (above != nullptr) reached = reached_rows(*above);
+    RowFlags reached;
+    if (above != nullptr) {
+        DFTRACER_UTILS_TRY(reached, reached_rows(*above));
+    }
     const Series column{dftu_series_share(&cells)};
     const JsonCells read = read_json_cells(column, reached);
     if (read.bad != JsonCells::NO_ROW)
@@ -1534,7 +1535,11 @@ dstd::Result<void> check_cells(dftu_series& col, dstd::StringView label,
                                const Holder* above, std::int64_t first_row) {
     if (is_dict_encoded(col)) {
         if (!dftu_dictionary_codes_in_range(col)) {
-            if (above != nullptr) drop_unreached(col, reached_rows(*above));
+            if (above != nullptr) {
+                DFTRACER_UTILS_TRY(const RowFlags reached,
+                                   reached_rows(*above));
+                DFTRACER_UTILS_TRY_VOID(drop_unreached(col, reached));
+            }
             if (above == nullptr || !dftu_dictionary_codes_in_range(col))
                 return outside_code(col, label, above, first_row);
         }
@@ -1553,15 +1558,21 @@ dstd::Result<void> check_cells(dftu_series& col, dstd::StringView label,
 }
 
 // A column of `schema`, checked; an invalid Series for a type the engine
-// cannot hold. A row that `held` leaves out is null; empty: every row is held.
+// cannot hold, and OutOfMemory for a copy with no room. A row that `held`
+// leaves out is null; empty: every row is held.
 dstd::Result<Series> import_column(const ArrowSchema* schema,
                                    const ArrowArray* array,
                                    const dstd::SharedPtr<void>& owner,
                                    dstd::Span<const std::uint8_t> held,
                                    std::int64_t first_row) {
-    Series col = import_any(schema, array, owner);
+    DFTRACER_UTILS_TRY(
+        Series col, dataframe::named("arrow import", dataframe::try_value([&] {
+                                         return import_any(schema, array,
+                                                           owner);
+                                     })));
     if (!col.valid()) return col;
-    if (!held.empty()) drop_unreached(*col.handle(), held);
+    if (!held.empty())
+        DFTRACER_UTILS_TRY_VOID(drop_unreached(*col.handle(), held));
     const char* name = schema->name != nullptr ? schema->name : "";
     if (auto ok = check_cells(*col.handle(), dstd::fmt<"column '{}'">(name),
                               nullptr, first_row);
@@ -1605,7 +1616,8 @@ dstd::Result<Series> import_series(const ArrowSchema* schema, ArrowArray* array,
 
 dstd::Result<Series> import_json(const Series& text, dstd::StringView name) {
     const dstd::String label = dstd::fmt<"column '{}'">(name);
-    Series col = json_of(text);
+    DFTRACER_UTILS_TRY(Series col,
+                       dataframe::named("arrow import", json_of(text)));
     if (!col.valid()) return wide_json(label);
     if (auto ok = check_cells(*col.handle(), label, nullptr, 0); !ok)
         return ok.error();
@@ -1626,11 +1638,17 @@ dstd::Result<DataFrame> import_frame(const ArrowSchema* schema,
     // A frame has no rows of its own: the window and the nulls of the struct go
     // to each column.
     const ArrowArray& root = owner->array;
-    const Series rows{begin_import(TypeId::Struct, &root)};
-    import_validity(rows.handle(), &root, owner);
-    dstd::Vector<std::uint8_t> held;
+    DFTRACER_UTILS_TRY(
+        const Series rows,
+        dataframe::named("arrow import", dataframe::try_value([&] {
+                             Series made{begin_import(TypeId::Struct, &root)};
+                             import_validity(made.handle(), &root, owner);
+                             return made;
+                         })));
+    RowFlags held;
     if (rows.handle()->null_count > 0) {
-        held.resize(static_cast<std::size_t>(root.length));
+        DFTRACER_UTILS_TRY_VOID(
+            held.try_resize(static_cast<std::size_t>(root.length)));
         for (std::int64_t i = 0; i < root.length; ++i)
             held[static_cast<std::size_t>(i)] =
                 dataframe::own_valid(*rows.handle(), i);

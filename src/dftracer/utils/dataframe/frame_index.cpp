@@ -4,6 +4,7 @@
 #include <dftracer/utils/dataframe/internal/frame_index.h>
 #include <dftracer/utils/dataframe/internal/label_cache.h>
 #include <dftracer/utils/dataframe/internal/label_index.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/shared_string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -238,15 +239,18 @@ dstd::Vector<Series> index_levels(const DataFrame& frame) {
 
 dstd::Result<Located> DataFrame::locate(dstd::Span<const Series> keys) const {
     const dstd::Vector<Series> levels = index_levels(*this);
-    return locate_labels(row_index ? row_index->cache.get() : nullptr, levels,
-                         num_rows(), keys);
+    return named("locate",
+                 locate_labels(row_index ? row_index->cache.get() : nullptr,
+                               levels, num_rows(), keys));
 }
 
 dstd::Result<LabelSpan> DataFrame::locate_range(
     dstd::Span<const Series> start, dstd::Span<const Series> stop) const {
     const dstd::Vector<Series> levels = index_levels(*this);
-    return locate_label_range(row_index ? row_index->cache.get() : nullptr,
-                              levels, num_rows(), start, stop);
+    return named(
+        "locate_range",
+        locate_label_range(row_index ? row_index->cache.get() : nullptr, levels,
+                           num_rows(), start, stop));
 }
 
 DataFrame DataFrame::without_index() const {

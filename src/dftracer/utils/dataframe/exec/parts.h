@@ -33,9 +33,12 @@ class PartHolder {
     explicit PartHolder(std::uint64_t budget)
         : budget_(CAN_MAP_FILES ? budget : memory::NO_SPILL_BUDGET) {}
 
-    /// `place` is that of the rows in the result (see Morsel::place), -1 for
-    /// rows that come after those before them. A part of no rows needs none.
-    dstd::Result<void> add(DataFrame&& df, std::int64_t place = -1);
+    /// A part that goes to the file is made flat first. An OutOfMemory error
+    /// names the operation `who`, when it is not empty. `place` is that of the
+    /// rows in the result (see Morsel::place), -1 for rows that come after
+    /// those before them. A part of no rows needs none.
+    dstd::Result<void> add(DataFrame&& df, dstd::StringView who = {},
+                           std::int64_t place = -1);
     /// The parts by their places, or as they came when they have none.
     dstd::Vector<DataFrame> take();
     /// Whether a part went to the file.
@@ -56,16 +59,18 @@ class PartHolder {
 
 /// Adds `rows` rows to `to` in slices of at most `most` rows. `make(from, n)`
 /// gives the frame of the `n` rows at `from` as a Result<Optional<DataFrame>>.
-/// No frame asks for half the rows, which one row must not do.
+/// No frame asks for half the rows, which one row must not do. `who` is as for
+/// @ref PartHolder::add.
 template <class Make>
 dstd::Result<void> add_slices(PartHolder& to, std::int64_t rows,
-                              std::int64_t most, Make&& make) {
+                              std::int64_t most, dstd::StringView who,
+                              Make&& make) {
     for (std::int64_t from = 0; from < rows;) {
         std::int64_t n = std::min(most, rows - from);
         auto part = make(from, n);
         while (part && !*part) part = make(from, n /= 2);
         if (!part) return part.error();
-        auto added = to.add(std::move(**part));
+        auto added = to.add(std::move(**part), who);
         if (!added) return added;
         from += n;
     }
@@ -102,8 +107,9 @@ class PartJoin {
 dstd::Result<DataFrame> join_parts_now(dstd::Vector<DataFrame> parts);
 
 /// The parts of `held` as the result of an op on a frame in memory: flat
-/// columns while they fit its budget, else @ref join_parts_now.
-dstd::Result<DataFrame> join_held(PartHolder held);
+/// columns while they fit its budget, else @ref join_parts_now. `who` is as for
+/// @ref try_concat.
+dstd::Result<DataFrame> join_held(PartHolder held, dstd::StringView who);
 
 }  // namespace dftracer::utils::dataframe::exec
 

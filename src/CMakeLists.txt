@@ -100,6 +100,7 @@ set(DFTRACER_UTILS_MEMORY_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/memory/heap_page.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/memory/heap_system.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/memory/manager.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/memory/plain_blocks.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dftracer/utils/memory/pressure.cpp)
 if(EMSCRIPTEN)
   list(APPEND DFTRACER_UTILS_MEMORY_SOURCES

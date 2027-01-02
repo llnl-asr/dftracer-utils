@@ -2,12 +2,15 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <arrow/arrow_helpers.h>
 #include <dataframe/builders_types.h>
+#include <dataframe/op_inputs.h>
+#include <dataframe/refuse_steps.h>
 #include <dftracer/utils/arrow/internal.h>
 #include <dftracer/utils/arrow/ipc.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/error.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
@@ -19,6 +22,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <utility>
 
@@ -213,6 +217,85 @@ TEST_CASE("ipc: a failed first write leaves the writer usable") {
     }
     CHECK(rows == 4);
 }
+
+#if DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("ipc: a refused batch can be written again") {
+    constexpr std::int64_t ROWS = 300;
+    DataFrame frame;
+    for (const op_inputs::Kind& kind : op_inputs::KINDS) {
+        const Series column = kind.make(ROWS);
+        frame.names.emplace_back(kind.name);
+        frame.columns.push_back(column.has_index() ? column.without_index()
+                                                   : column.share());
+    }
+    const dstd::Path path = temp_path("refused.arrow");
+    const auto contents = [&] {
+        dstd::String bytes;
+        std::FILE* const file = std::fopen(path.c_str(), "rb");
+        REQUIRE(file != nullptr);
+        char part[4096];
+        while (const std::size_t n = std::fread(part, 1, sizeof(part), file))
+            bytes.append(part, n);
+        std::fclose(file);
+        return bytes;
+    };
+    for (const Compression compression : {Compression::None, Compression::Zstd})
+        for (const bool is_file : {false, true}) {
+            CAPTURE(static_cast<int>(compression));
+            CAPTURE(is_file);
+            // Two batches, as the first has the schema with it. The step number
+            // `nth` of each call is refused.
+            const auto write_all = [&](int nth, int& refused) {
+                const auto open = [&]() -> Writer {
+                    if (!is_file) return Writer::to_buffer({compression});
+                    return dftu_utils_test::ok(
+                        Writer::open(path, {compression}));
+                };
+                Writer writer = open();
+                bool was_refused = false;
+                const auto twice = [&](auto call) {
+                    const auto made = [&] {
+                        const op_inputs::RefuseNth hook(nth);
+                        auto out = call();
+                        was_refused |= hook.was_refused();
+                        return out;
+                    }();
+                    if (made) return;
+                    ++refused;
+                    CHECK(made.error().is(dstd::Condition::OutOfMemory));
+                    CHECK(made.error().message().starts_with(
+                        "arrow ipc write: "));
+                    const auto again = call();
+                    REQUIRE_MESSAGE(again, again.error().message());
+                };
+                twice([&] { return writer.write(frame); });
+                twice([&] { return writer.write(frame); });
+                twice([&] { return writer.finish(); });
+                dstd::String bytes;
+                if (is_file) {
+                    bytes = contents();
+                } else {
+                    const auto taken = writer.take_bytes();
+                    bytes.append(reinterpret_cast<const char*>(taken.data()),
+                                 taken.size());
+                }
+                return dstd::Pair<dstd::String, bool>{std::move(bytes),
+                                                      was_refused};
+            };
+            int refused = 0;
+            const dstd::String want =
+                write_all(std::numeric_limits<int>::max(), refused).first;
+            REQUIRE(refused == 0);
+            for (int nth = 0;; ++nth) {
+                CAPTURE(nth);
+                const auto [bytes, was_refused] = write_all(nth, refused);
+                CHECK((bytes == want));
+                if (!was_refused) break;
+            }
+            CHECK(refused > 0);
+        }
+}
+#endif
 
 TEST_CASE("ipc: writing after finish is an error") {
     Writer writer = Writer::to_buffer();

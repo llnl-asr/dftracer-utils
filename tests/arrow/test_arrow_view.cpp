@@ -6,8 +6,8 @@
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
+#include <span_list.h>
 
 #include <cstdint>
 #include <cstring>
@@ -47,8 +47,7 @@ TEST_CASE("IPC writes a view column as values") {
     arrow::Writer writer = arrow::Writer::to_buffer(options);
     REQUIRE(writer.write(frame));
     REQUIRE(writer.finish());
-    const dstd::Vector<std::uint8_t>& bytes = writer.take_bytes();
-    const dstd::String text(bytes.begin(), bytes.end());
+    const dstd::String text = dftu_utils_test::text_of(writer.take_bytes());
     CHECK(text.find("a value longer than twelve") != dstd::String::npos);
     CHECK(text.find("zz another long value here") != dstd::String::npos);
 }

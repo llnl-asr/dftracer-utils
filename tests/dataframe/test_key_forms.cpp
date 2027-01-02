@@ -896,16 +896,20 @@ TEST_CASE("a distinct count over two number types is right or an error") {
                 if (merged) {
                     AggStatePtr other = agg_new(specs);
                     ok(agg_accumulate(*other, no_keys, two));
-                    agg_merge(*state, *other);
+                    if (auto r = agg_merge(*state, *other); !r) {
+                        CHECK_FALSE(c.is_counted);
+                        continue;
+                    }
                 } else if (auto r = agg_accumulate(*state, no_keys, two); !r) {
                     CHECK_FALSE(c.is_counted);
                     continue;
                 }
-                const DataFrame out = agg_finalize(*state, no_names);
-                if (auto checked = agg_check(*state); !checked) {
+                const auto made = agg_finalize(*state, no_names);
+                if (!made) {
                     CHECK_FALSE(c.is_counted);
                     continue;
                 }
+                const DataFrame& out = *made;
                 const auto n =
                     static_cast<double>(out.columns[0].data<std::int64_t>()[0]);
                 const auto all = static_cast<double>(a.length() + b.length());

@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_DATAFRAME_KERNELS_COMPARISON_H
 
 #include <dftracer/utils/dataframe/dataframe.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/scalar.h>
 
 namespace dftracer::utils::dataframe {
@@ -15,32 +16,32 @@ namespace dftracer::utils::dataframe {
 template <class T>
 inline Series gt(const Series& v, T value) {
     return Series{
-        dftu_series_compare(v.handle(), DFTU_CMP_GT, to_scalar(value))};
+        entry(dftu_series_compare, v.handle(), DFTU_CMP_GT, to_scalar(value))};
 }
 template <class T>
 inline Series ge(const Series& v, T value) {
     return Series{
-        dftu_series_compare(v.handle(), DFTU_CMP_GE, to_scalar(value))};
+        entry(dftu_series_compare, v.handle(), DFTU_CMP_GE, to_scalar(value))};
 }
 template <class T>
 inline Series lt(const Series& v, T value) {
     return Series{
-        dftu_series_compare(v.handle(), DFTU_CMP_LT, to_scalar(value))};
+        entry(dftu_series_compare, v.handle(), DFTU_CMP_LT, to_scalar(value))};
 }
 template <class T>
 inline Series le(const Series& v, T value) {
     return Series{
-        dftu_series_compare(v.handle(), DFTU_CMP_LE, to_scalar(value))};
+        entry(dftu_series_compare, v.handle(), DFTU_CMP_LE, to_scalar(value))};
 }
 template <class T>
 inline Series eq(const Series& v, T value) {
     return Series{
-        dftu_series_compare(v.handle(), DFTU_CMP_EQ, to_scalar(value))};
+        entry(dftu_series_compare, v.handle(), DFTU_CMP_EQ, to_scalar(value))};
 }
 template <class T>
 inline Series ne(const Series& v, T value) {
     return Series{
-        dftu_series_compare(v.handle(), DFTU_CMP_NE, to_scalar(value))};
+        entry(dftu_series_compare, v.handle(), DFTU_CMP_NE, to_scalar(value))};
 }
 
 }  // namespace dftracer::utils::dataframe

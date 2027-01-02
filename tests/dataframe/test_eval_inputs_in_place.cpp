@@ -91,7 +91,7 @@ Series strings(std::int64_t n, bool nulls) {
 
 Series as_view(const Series& flat) {
     ViewBuilder b;
-    b.append_column(*flat.handle());
+    dftu_utils_test::ok(b.try_append_column(*flat.handle()));
     return b.finish(TypeId::String, false);
 }
 

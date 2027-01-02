@@ -48,6 +48,7 @@
 #include <memory/fresh_process.h>
 #include <scoped_env.h>
 #include <small_files.h>
+#include <span_list.h>
 #include <spill_folders.h>
 #include <stdlib.h>
 #include <task_result.h>
@@ -462,7 +463,7 @@ DataFrame with_big_text(DataFrame f, std::int64_t texts, std::size_t bytes) {
     ViewBuilder views;
     for (std::int64_t r = 0; r < f.num_rows(); ++r) {
         codes.push_back(static_cast<std::int32_t>(r * 7 % texts));
-        views.append_row(*all.handle(), codes.back());
+        REQUIRE(views.append_row(*all.handle(), codes.back()));
     }
     f.names.push_back(dstd::SharedString{dstd::String("dict")});
     f.columns.push_back(dictionary_from_codes(codes, all.share(), nullptr));
@@ -1675,7 +1676,7 @@ static void group_beside_idle_pages(bool scarce) {
     fill_all(std::numeric_limits<std::size_t>::max(), 1);
     const std::size_t cap = cap_with(24 * MIB);
     const std::size_t limit = memory::detail::fallible_cap_for(cap);
-    const CapGuard guard(cap);
+    dstd::Optional<CapGuard> guard(std::in_place, cap);
     if (!cap_holds()) return;
     dstd::Vector<char> held;
     if (scarce) {
@@ -1698,6 +1699,8 @@ static void group_beside_idle_pages(bool scarce) {
     INFO("error: " << doctest::String(why.data()));
     REQUIRE(got.has_value());
     CHECK(before.since().runs == 1);
+    // The copies of the check are not a part of what the cap has room for.
+    guard.reset();
     check_same(in_first_order(*got), want);
 }
 
@@ -2430,7 +2433,8 @@ TEST_CASE("many partials merged at once keep the bound and the arrays") {
         parts.push_back(folded(keys_only(few, 2.0), specs));
         bound += parts.back()->float_bound;
     }
-    const AggStatePtr all = agg_merge_many(parts);
+    const AggStatePtr all =
+        dftu_utils_test::ok(agg_merge_many(std::move(parts)));
     CHECK(agg_group_count(*all) == 1010);
     CHECK(all->counts.capacity() == room);
     CHECK(all->float_bound == bound);
@@ -2662,7 +2666,7 @@ struct RoomTaker {
 
 void sink_rows(ops::GroupByOp& op, const DataFrame& in, std::int64_t at,
                std::int64_t count) {
-    const Morsel morsel = lazy_internal::morsel_of(in.slice(at, count));
+    const Morsel morsel = flat_morsel(in.slice(at, count));
     ok(fold_rows(op, {&morsel, 1}, {&at, 1}));
 }
 
@@ -2730,8 +2734,7 @@ TEST_CASE("a group-by binds a UDAF one time") {
             dstd::Vector<std::int64_t> at;
             for (std::int64_t m = 0; m < 32; ++m) {
                 at.push_back(s * ROWS + m * 1024);
-                batch.push_back(
-                    lazy_internal::morsel_of(in.slice(at.back(), 1024)));
+                batch.push_back(flat_morsel(in.slice(at.back(), 1024)));
             }
             ok(fold_rows(*op, batch, at));
             CHECK(ok(op->spill()));
@@ -2961,9 +2964,8 @@ TEST_CASE("a group-by counts what its states hold") {
             auto op = group_op(in, dstd::Vector<GroupAgg>{kind},
                                memory::NO_SPILL_BUDGET);
             probe.most_held = 0;
-            const Morsel half[] = {
-                lazy_internal::morsel_of(in.slice(0, 100'000)),
-                lazy_internal::morsel_of(in.slice(100'000, 100'000))};
+            const Morsel half[] = {flat_morsel(in.slice(0, 100'000)),
+                                   flat_morsel(in.slice(100'000, 100'000))};
             const std::int64_t base[] = {0, 100'000};
             const std::size_t rows = pool->live();
             ok(fold_rows(*op, half, base));
@@ -3123,13 +3125,13 @@ TEST_CASE("a fold asks for what its state can grow by") {
     ops::group_by_probe().most_held = 0;
     sink_rows(*op, in, 0, GROUPS);
     const std::size_t held = ops::group_by_probe().most_held;
-    const Morsel few = lazy_internal::morsel_of(in.slice(0, 16));
+    const Morsel few = flat_morsel(in.slice(0, 16));
     const std::size_t asked = op->need({&few, 1});
     CHECK(asked >= held / 2);
     CHECK(asked <= 5 * held / 2);
     // Groups in key order are taken out and copied after the fold, with no
     // spare room.
-    const Morsel all = lazy_internal::morsel_of(in.slice(0, GROUPS));
+    const Morsel all = flat_morsel(in.slice(0, GROUPS));
     const auto fold = group_op(in, {agg(Agg::Sum, "y", "s")}, 0);
     const auto ranged = group_op(in, {agg(Agg::Sum, "y", "s")}, 0, {1, 2});
     CHECK(ranged->need({&all, 1}) <= 2 * fold->need({&all, 1}));
@@ -3144,8 +3146,8 @@ TEST_CASE("rows of groups that are there ask no room for new ones") {
     ops::group_by_probe().most_held = 0;
     sink_rows(*op, in, 0, GROUPS);
     const std::size_t held = ops::group_by_probe().most_held;
-    const Morsel known = lazy_internal::morsel_of(in.slice(0, ROWS));
-    const Morsel fresh = lazy_internal::morsel_of(in.slice(GROUPS, ROWS));
+    const Morsel known = flat_morsel(in.slice(0, ROWS));
+    const Morsel fresh = flat_morsel(in.slice(GROUPS, ROWS));
     CHECK(op->need({&known, 1}) <= held / 8);
     CHECK(op->need({&fresh, 1}) >= held / 2);
 }

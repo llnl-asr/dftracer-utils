@@ -3,16 +3,19 @@
 #define DFTRACER_UTILS_DATAFRAME_INTERNAL_VALUE_IDS_H
 
 #include <dftracer/utils/dataframe/internal/column_data.h>
+#include <dftracer/utils/dstd/raw_buffer.h>
+#include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
-#include <dftracer/utils/dstd/vector.h>
 
 #include <cstdint>
 #include <type_traits>
 
 namespace dftracer::utils::dataframe {
 
-/// Row ids: `resize` leaves the new ids unset.
-using IdVector = dstd::NoFillVector<std::int32_t>;
+/// The id of each row, and rows by their number. Both follow the input, so
+/// they grow by the forms that can be refused.
+using IdVector = dstd::RawBuffer<std::int32_t>;
+using RowVector = dstd::RawBuffer<std::int64_t>;
 
 /// The rows of a FLAT column, or of a SELECTION with no bitmap of its own
 /// over a FLAT column: row `r` is `base` row `idx[r]` (a negative index is a
@@ -80,7 +83,7 @@ class RangeIds {
 /// first-seen row order, and `first[id]` is the first row holding it.
 struct ValueIds {
     IdVector ids;
-    dstd::Vector<std::int64_t> first;
+    RowVector first;
     /// The id of the null rows, -1 when there are none.
     std::int32_t null_id = -1;
 };
@@ -88,13 +91,18 @@ struct ValueIds {
 /// Fills `out` for a column in any layout, comparing rows as the dedupe keys
 /// of append_cell do: a null is one value, byte-domain values compare by their
 /// bytes, Bool by its bit, other fixed-width values by their raw bytes.
-/// Returns false, leaving `out` untouched, for a type with no per-row value.
-bool value_ids(const dftu_series& v, ValueIds& out);
+/// Gives false, leaving `out` untouched, for a type with no per-row value, and
+/// an error for more distinct values than an id can number.
+dstd::Result<bool> value_ids(const dftu_series& v, ValueIds& out);
+
+/// @ref value_ids with an error for a type with no per-row value.
+dstd::Result<void> need_value_ids(const dftu_series& v, ValueIds& out);
 
 /// The count of distinct values of a long FLAT or VIEW string column whose
 /// values are all short, a null counted as one value, with no id per row.
 /// False when the column is short, of another kind, or holds many values.
-bool short_text_distinct(const dftu_series& h, std::size_t& count);
+dstd::Result<bool> short_text_distinct(const dftu_series& h,
+                                       std::size_t& count);
 
 /// Whether every one of the first `n` cells of a FLAT or VIEW string column is
 /// short (SHORT_TEXT_BYTES or less, `view_bytes` for views), found from the
@@ -109,13 +117,14 @@ bool all_short_text(const dftu_series& h, std::int64_t n,
 /// `comb`; on entry `first` holds the first row of each id of `comb`, on
 /// return the first row of each pair, ascending. With `ordered` false the
 /// ids are dense but not in first-seen order, which saves a pass.
-void combine_value_ids(IdVector& comb, dstd::Span<const std::int32_t> next,
-                       dstd::Vector<std::int64_t>& first, bool ordered = true);
+dstd::Result<void> combine_value_ids(IdVector& comb,
+                                     dstd::Span<const std::int32_t> next,
+                                     RowVector& first, bool ordered = true);
 
 /// The first row of each id of `gid` (ids below `groups`) that occurs, in
 /// ascending order: the groups in first-seen order.
-dstd::Vector<std::int64_t> first_rows_of_ids(dstd::Span<const std::int32_t> gid,
-                                             std::size_t groups);
+dstd::Result<RowVector> first_rows_of_ids(dstd::Span<const std::int32_t> gid,
+                                          std::size_t groups);
 
 /// Each of the `n` rows' group over the key columns `keys` into `gid`: rows
 /// whose keys are equal as value_ids compares them share an id. Ids lie
@@ -124,16 +133,18 @@ dstd::Vector<std::int64_t> first_rows_of_ids(dstd::Span<const std::int32_t> gid,
 /// first_rows_of_ids gives it; else it is left empty. False for a column with
 /// no per-row value, and with `raw_only_selection` also for a SELECTION key
 /// that only the row-by-row ids would take.
-bool key_group_ids(dstd::Span<const dftu_series* const> keys, std::int64_t n,
-                   IdVector& gid, std::size_t& groups,
-                   dstd::Vector<std::int64_t>* first_seen = nullptr,
-                   bool raw_only_selection = false);
+dstd::Result<bool> key_group_ids(dstd::Span<const dftu_series* const> keys,
+                                 std::int64_t n, IdVector& gid,
+                                 std::size_t& groups,
+                                 RowVector* first_seen = nullptr,
+                                 bool raw_only_selection = false);
 
 /// Folds key column number `c` of `n` rows into the composite ids `comb` and
-/// their first rows `first`. Returns true once every row has its own id, when
+/// their first rows `first`. Gives true once every row has its own id, when
 /// the remaining columns cannot tell rows apart.
-bool add_value_ids_column(const dftu_series& col, std::size_t c, std::int64_t n,
-                          IdVector& comb, dstd::Vector<std::int64_t>& first);
+dstd::Result<bool> add_value_ids_column(const dftu_series& col, std::size_t c,
+                                        std::int64_t n, IdVector& comb,
+                                        RowVector& first);
 
 }  // namespace dftracer::utils::dataframe
 

@@ -25,7 +25,6 @@ namespace dftracer::utils::dataframe::ops {
 
 using namespace lazy_internal;
 using memory::detail::PoolAccess;
-using memory::detail::Scope;
 
 namespace {
 
@@ -93,21 +92,38 @@ PartBytes part_bytes(const Series& c, std::int64_t first, std::int64_t rows) {
     return {flat_rows_bytes(c, first, rows), true};
 }
 
+// The rows [first, first + rows) of `c`, invalid when it has no slice. That
+// takes no more than a new null map.
+dstd::Result<Series> slice_of(const Series& c, std::int64_t first,
+                              std::int64_t rows) {
+    if (rows == c.length()) return c.share();
+    const memory::detail::GrantedScope granted;
+    return named("group_by", try_slice(*c.handle(), first, rows));
+}
+
 // The rows [first, first + rows) of `columns`. A column with no slice gives a
-// copy, empty when memory refuses that.
-dstd::Vector<Series> part_of(dstd::Span<const Series> columns,
-                             std::int64_t first, std::int64_t rows) {
+// copy, for which the caller asked before.
+dstd::Result<dstd::Vector<Series>> part_of(dstd::Span<const Series> columns,
+                                           std::int64_t first,
+                                           std::int64_t rows) {
+    const memory::detail::GrantedScope granted;
     dstd::Vector<Series> out;
     out.reserve(columns.size());
-    dstd::Vector<std::int64_t> index;
+    Scratch<std::int64_t> index;
     for (const Series& c : columns) {
-        Series part = rows == c.length() ? c.share() : c.slice(first, rows);
+        DFTRACER_UTILS_TRY(Series part, slice_of(c, first, rows));
         if (!part.valid()) {
-            if (index.empty()) {
-                index.resize(static_cast<std::size_t>(rows));
-                std::iota(index.begin(), index.end(), first);
+            const auto n = static_cast<std::size_t>(rows);
+            if (index.size() == 0) {
+                DFTRACER_UTILS_TRY(
+                    index,
+                    named("group_by", Scratch<std::int64_t>::try_make(n)));
+                std::iota(index.data(), index.data() + n, first);
             }
-            part = c.take(index);
+            DFTRACER_UTILS_TRY(
+                part, named("group_by", try_take(*c.handle(),
+                                                 dstd::Span<const std::int64_t>(
+                                                     index.data(), n))));
         }
         out.push_back(std::move(part));
     }
@@ -442,7 +458,7 @@ dstd::Result<void> GroupByOp::open() {
 }
 
 AggStatePtr GroupByOp::new_state() const {
-    const Scope in_states(*states_);
+    const StateScope in_states(*states_);
     return agg_new_like(*shape_);
 }
 
@@ -510,11 +526,18 @@ std::size_t GroupByOp::flat_need(const Morsel& m) const {
     return bytes;
 }
 
-void GroupByOp::make_flat(Morsel& m) const {
+dstd::Result<void> GroupByOp::make_flat(Morsel& m) const {
+    dstd::Result<void> made;
     each_input([&](int i) {
         Series& c = m.columns[static_cast<std::size_t>(i)];
-        if (!reads_as_is(i, c)) c = flat_or_ref(c, reads_by_ref(i));
+        if (!made || reads_as_is(i, c)) return;
+        auto flat = flat_or_ref(c, reads_by_ref(i));
+        if (flat)
+            c = std::move(*flat);
+        else
+            made = flat.error();
     });
+    return made;
 }
 
 // The columns of a morsel at `at`, in order.
@@ -531,7 +554,7 @@ dstd::Vector<const Series*> GroupByOp::pick(const Morsel& m,
 dstd::Vector<AggDynInput> GroupByOp::dyn_inputs(const Morsel& m,
                                                 DataFrame& rest) const {
     dstd::Vector<AggDynInput> dyn;
-    if (rest_dyn_) rest = rest_fields(m.columns.back());
+    if (rest_dyn_) rest = or_end([&] { return rest_fields(m.columns.back()); });
     dyn.reserve(dyn_columns_.size() + rest.columns.size());
     for (const auto& [ci, name] : dyn_columns_)
         dyn.push_back({name, &m.columns[static_cast<std::size_t>(ci)]});
@@ -824,7 +847,7 @@ dstd::Result<void> GroupByOp::fold(AggState& st, const Morsel& m,
     if (!in_.dyn.empty()) dyn = dyn_inputs(m, rest);
     // need() has the room of the parts.
     st.parts_asked = true;
-    const Scope in_states(*states_);
+    const StateScope in_states(*states_);
     return agg_accumulate_exact(st, keys, values, dyn, m.rows);
 }
 
@@ -910,9 +933,8 @@ dstd::Result<void> GroupByOp::fold_in_turn(
             gain = dstd::bits::add_sat(gain, fold_gain(m));
             in_all.add(sketches_of(m, {m.rows, m.rows}));
         }
-        after(z);
+        DFTRACER_UTILS_TRY_VOID(after(z));
     }
-    if (auto kept = agg_check(*base_); !kept) return kept;
     gain = dstd::bits::add_sat(
         gain, agg_started_sketch_bytes(base_sketches(), in_all));
     base_rows_ += rows;
@@ -1016,8 +1038,8 @@ void GroupByOp::measure(const Added& of, std::int64_t rows) {
 // thread. Smaller ones of rows that share their groups merge in pairs. Else
 // most groups are new, or have large values that pairs move many times, and one
 // after another is best.
-void GroupByOp::merge_partials() {
-    const Scope in_states(*states_);
+dstd::Result<void> GroupByOp::merge_partials() {
+    const StateScope in_states(*states_);
     // The merge order sets the rounding of a sum, so a first morsel that folded
     // alone merges as the partial that it is with more room.
     if (base_ && is_one_morsel_)
@@ -1047,21 +1069,22 @@ void GroupByOp::merge_partials() {
     const bool in_pairs =
         can_pair() && !(at_once && wide) && pairs_pay(partials_);
     if (in_pairs) {
-        merge_in_pairs(partials_);
+        DFTRACER_UTILS_TRY_VOID(merge_in_pairs(partials_));
     } else if (at_once) {
         partials_.insert(partials_.begin(), std::move(base_));
-        base_ = agg_merge_many(partials_);
+        DFTRACER_UTILS_TRY(base_, agg_merge_many(std::move(partials_)));
         partials_.clear();
     }
     for (AggStatePtr& p : partials_) {
         if (!p) continue;
         if (base_)
-            agg_merge(*base_, *p);
+            DFTRACER_UTILS_TRY_VOID(agg_merge(*base_, *p));
         else
             base_ = std::move(p);
         p.reset();
     }
     partials_.clear();
+    return {};
 }
 
 // The base alone, with the first of the partials when there is none.
@@ -1071,17 +1094,16 @@ void GroupByOp::take_first() {
     partials_.erase(partials_.begin());
 }
 
-void GroupByOp::merge_first() {
+dstd::Result<void> GroupByOp::merge_first() {
     take_first();
-    const Scope in_states(*states_);
-    agg_merge(*base_, *partials_.front());
+    const StateScope in_states(*states_);
+    DFTRACER_UTILS_TRY_VOID(agg_merge(*base_, *partials_.front()));
     partials_.erase(partials_.begin());
+    return {};
 }
 
-// A merge keeps its error in the state, and no piece of the state has it.
 dstd::Result<void> GroupByOp::count_merge() {
     is_one_morsel_ = false;
-    if (auto merged = agg_check(*base_); !merged) return merged;
     if (pass_.sort)
         if (auto sorted = sort_values(); !sorted) return sorted;
     bytes_.merged(partial_inner_);
@@ -1139,8 +1161,8 @@ GroupByOp::Added GroupByOp::alone(const Morsel& m, std::uint64_t made,
             true};
 }
 
-GroupByOp::Added GroupByOp::worst_front(std::int64_t rows,
-                                        std::uint64_t most_gain) const {
+dstd::Result<GroupByOp::Added> GroupByOp::worst_front(
+    std::int64_t rows, std::uint64_t most_gain) const {
     using dstd::bits::add_sat;
     const Morsel& first = rows_.front();
     if (rows == first.rows) return worst(dstd::Span<const Morsel>(&first, 1));
@@ -1159,7 +1181,8 @@ GroupByOp::Added GroupByOp::worst_front(std::int64_t rows,
         const PartBytes rest =
             part_bytes(c, done_ + rows, first.rows - done_ - rows);
         if (!rest.is_copy) cut = add_sat(cut, rest.bytes);
-        part.columns.push_back(c.slice(done_, rows));
+        DFTRACER_UTILS_TRY(Series cells, slice_of(c, done_, rows));
+        part.columns.push_back(std::move(cells));
     }
     Added out = worst(dstd::Span<const Morsel>(&part, 1), most_gain, done_);
     out.bytes = add_sat<std::uint64_t>(out.bytes, cut);
@@ -1278,12 +1301,12 @@ GroupWork GroupByOp::merge_work() const {
     return work;
 }
 
-GroupWork GroupByOp::fold_work() {
+dstd::Result<GroupWork> GroupByOp::fold_work() {
     GroupWork work;
     work.what = "fold a morsel";
     work.kind = GroupWork::Kind::Fold;
     const std::int64_t left_rows = std::min(rows_.front().rows - done_, look_);
-    front_ = worst_front(left_rows);
+    DFTRACER_UTILS_TRY(front_, worst_front(left_rows));
     const std::uint64_t whole = price(front_);
     work.want = whole;
     if (const std::size_t count = in_look(); count > 1) {
@@ -1301,7 +1324,8 @@ GroupWork GroupByOp::fold_work() {
     if (work.want <= MIN_FOLD_BYTES ||
         work.want <= std::min(free_bytes / 64, SMALL_FOLD_BYTES))
         return work;
-    std::uint64_t least = price(worst_front(1));
+    DFTRACER_UTILS_TRY(const Added one_row, worst_front(1));
+    std::uint64_t least = price(one_row);
     least_front_ = {1, least};
     if (can_write() && memory_->pays_writes() && least < whole) {
         // Most of the price of a row is that of the growth of the state,
@@ -1313,7 +1337,9 @@ GroupWork GroupByOp::fold_work() {
             (whole - least) / static_cast<std::uint64_t>(left_rows - 1) + 1;
         const std::int64_t rows = std::min<std::int64_t>(
             left_rows, static_cast<std::int64_t>(some / each) + 1);
-        least = std::max(least, price(worst_front(rows, front_.gain)));
+        DFTRACER_UTILS_TRY(const Added some_rows,
+                           worst_front(rows, front_.gain));
+        least = std::max(least, price(some_rows));
         least_front_ = {rows, least};
     }
     work.least = std::min(work.want, std::max(least, MIN_FOLD_BYTES));
@@ -1354,18 +1380,16 @@ dstd::Optional<GroupWork> GroupByOp::ready_work() const {
 dstd::Result<void> GroupByOp::make_ready() {
     const bool sorts = leaves_in_order();
     {
-        const Scope in_states(*states_);
-        if (sorts)
-            agg_sort_groups(*base_);
-        else
-            settled(*base_);
+        const StateScope in_states(*states_);
+        DFTRACER_UTILS_TRY_VOID(sorts ? agg_sort_groups(*base_)
+                                      : settle(*base_));
     }
     if (!sorts) {
         agg_dyn_layout_add(layout_, *base_);
         has_layout_ = true;
     }
     read_states();
-    return agg_check(*base_);
+    return {};
 }
 
 dstd::Optional<GroupWork> GroupByOp::close_work() {
@@ -1403,16 +1427,18 @@ dstd::Result<void> GroupByOp::close_groups() {
     const dstd::Vector<std::int64_t>& keys = base_->ikey_cols.front();
     AggStatePtr front;
     {
-        const Scope in_states(*states_);
+        const StateScope in_states(*states_);
         const auto n = static_cast<std::size_t>(
             std::upper_bound(keys.begin(), keys.end(), key) - keys.begin());
-        front = n == keys.size() ? std::move(base_) : agg_take_front(*base_, n);
+        if (n == keys.size()) {
+            front = std::move(base_);
+        } else {
+            DFTRACER_UTILS_TRY(front, agg_take_front(*base_, n));
+        }
     }
     auto closed = finalize(*front);
     if (!closed) return closed.error();
     closed_ = std::move(*closed);
-    if (base_)
-        if (auto kept = agg_check(*base_); !kept) return kept;
     front.reset();
     read_states();
     return {};
@@ -1501,9 +1527,13 @@ dstd::Result<void> GroupByOp::give_groups(const GroupWork& work,
             slice_from(given_, std::min(dstd::bits::add_sat(bytes, work.has),
                                         slice_limit()))
                 .first;
-        dstd::Vector<std::int64_t> at(end - given_);
-        std::iota(at.begin(), at.end(), static_cast<std::int64_t>(given_));
-        const AggStatePtr some = agg_extract_groups(*base_, at);
+        const memory::detail::GrantedScope granted;
+        DFTRACER_UTILS_TRY(Scratch<std::int64_t> at,
+                           Scratch<std::int64_t>::try_make(end - given_));
+        std::iota(at.data(), at.data() + at.size(),
+                  static_cast<std::int64_t>(given_));
+        DFTRACER_UTILS_TRY(const AggStatePtr some,
+                           agg_extract_groups(*base_, at));
         out = finalize(*some);
         given_ = end;
     }
@@ -1512,16 +1542,19 @@ dstd::Result<void> GroupByOp::give_groups(const GroupWork& work,
     return {};
 }
 
-dstd::Optional<GroupWork> GroupByOp::next_work() {
+dstd::Result<dstd::Optional<GroupWork>> GroupByOp::next_work() {
+    using Next = dstd::Optional<GroupWork>;
     // Groups that become one join before a sort knows them by their number.
     if (pass_.share != 0)
         if (auto meeting = meet_work()) return meeting;
     // One state alone is the base, and that asks for nothing.
     if (partials_.size() == 1) take_first();
-    if (!partials_.empty()) return merge_work();
+    if (!partials_.empty()) return Next(merge_work());
     if (!rows_.empty()) {
-        if (done_ == 0 && partials_pay()) cut_for_partials();
-        return fold_work();
+        if (done_ == 0 && partials_pay())
+            DFTRACER_UTILS_TRY_VOID(cut_for_partials());
+        DFTRACER_UTILS_TRY(const GroupWork folding, fold_work());
+        return Next(folding);
     }
     if (auto closing = close_work()) return closing;
     if (auto reading = read_work()) return reading;
@@ -1529,10 +1562,10 @@ dstd::Optional<GroupWork> GroupByOp::next_work() {
     // What a split has some of goes there whole.
     if (!finished_ || !base_ || pass_.split.file ||
         agg_group_count(*base_) == 0)
-        return dstd::nullopt;
+        return Next();
     if (given_ == 0)
         if (auto ready = ready_work()) return ready;
-    return output_work();
+    return Next(output_work());
 }
 
 dstd::Result<void> GroupByOp::do_work(const GroupWork& work,
@@ -1541,7 +1574,8 @@ dstd::Result<void> GroupByOp::do_work(const GroupWork& work,
         case GroupWork::Kind::Fold:
             return fold_rows(work, bytes);
         case GroupWork::Kind::Merge:
-            bytes >= work.want ? merge_partials() : merge_first();
+            DFTRACER_UTILS_TRY_VOID(bytes >= work.want ? merge_partials()
+                                                       : merge_first());
             return count_merge();
         case GroupWork::Kind::Close:
             return close_groups();
@@ -1571,7 +1605,7 @@ std::size_t GroupByOp::in_look() const {
 
 // The most rows of the first morsel that `bytes` cover, one at least, for the
 // state that fold_work() read.
-std::int64_t GroupByOp::rows_that_fit(std::uint64_t bytes) const {
+dstd::Result<std::int64_t> GroupByOp::rows_that_fit(std::uint64_t bytes) const {
     const std::int64_t most = std::min(rows_.front().rows - done_, look_);
     if (price(front_) <= bytes) return most;
     // Each price reads its rows, so a few tries on the line between the last
@@ -1589,7 +1623,8 @@ std::int64_t GroupByOp::rows_that_fit(std::uint64_t bytes) const {
         const auto more = static_cast<std::int64_t>(
             static_cast<double>(high - low) * std::min(share, 1.0) * 0.875);
         const std::int64_t rows = std::clamp(low + more, low + 1, high - 1);
-        const std::uint64_t now = price(worst_front(rows, front_.gain));
+        DFTRACER_UTILS_TRY(const Added some, worst_front(rows, front_.gain));
+        const std::uint64_t now = price(some);
         const bool fits = now <= bytes;
         (fits ? low : high) = rows;
         (fits ? low_price : high_price) = now;
@@ -1599,15 +1634,12 @@ std::int64_t GroupByOp::rows_that_fit(std::uint64_t bytes) const {
 
 // Makes the first `rows` rows of morsel `at` one of their own. The others keep
 // its bytes, as they hold all of it.
-void GroupByOp::cut(std::size_t at, std::int64_t rows) {
+dstd::Result<void> GroupByOp::cut(std::size_t at, std::int64_t rows) {
     Morsel& first = rows_[at];
-    DataFrame all;
-    all.names.resize(first.columns.size());
-    all.columns = std::move(first.columns);
     Morsel rest;
     rest.rows = first.rows - rows;
-    rest.columns = slice(all, rows, rest.rows).columns;
-    first.columns = slice(all, 0, rows).columns;
+    DFTRACER_UTILS_TRY(rest.columns, part_of(first.columns, rows, rest.rows));
+    DFTRACER_UTILS_TRY(first.columns, part_of(first.columns, 0, rows));
     first.rows = rows;
     const auto next = static_cast<std::ptrdiff_t>(at) + 1;
     rows_.insert(rows_.begin() + next, std::move(rest));
@@ -1616,18 +1648,19 @@ void GroupByOp::cut(std::size_t at, std::int64_t rows) {
 #if DFTRACER_UTILS_TEST_PROBES
     group_by_probe().splits.fetch_add(1);
 #endif
+    return {};
 }
 
 // Cuts long morsels, so that the partials of a few fit side by side. With room
 // for whole ones no cut changes the rounding of a sum.
-void GroupByOp::cut_for_partials() {
-    if (!has_cap(budget_)) return;
+dstd::Result<void> GroupByOp::cut_for_partials() {
+    if (!has_cap(budget_)) return {};
     if (measured_rows_ == 0) {
         if (rows_.front().rows > FIRST_ROWS &&
             can_cut(rows_.front(), FIRST_ROWS) &&
             side_by_side(UINT64_MAX).first == 0)
-            cut(0, FIRST_ROWS);
-        return;
+            return cut(0, FIRST_ROWS);
+        return {};
     }
     const std::uint64_t most = memory_->bound() / (4 * share::CHUNK);
     for (std::size_t z = 0; z < rows_.size(); ++z) {
@@ -1640,15 +1673,17 @@ void GroupByOp::cut_for_partials() {
         Morsel piece;
         piece.rows = std::max(some, MIN_PARTIAL_ROWS);
         if (!can_cut(rows_[z], piece.rows)) continue;
-        piece.columns = part_of(rows_[z].columns, 0, piece.rows);
+        DFTRACER_UTILS_TRY(piece.columns,
+                           part_of(rows_[z].columns, 0, piece.rows));
         // Fewer rows can have as many groups, which each piece then holds.
         if (static_cast<double>(expected(piece).groups) *
                 static_cast<double>(measured_rows_) >
             2.0 * static_cast<double>(measured_.groups) *
                 static_cast<double>(piece.rows))
             continue;
-        cut(z, piece.rows);
+        DFTRACER_UTILS_TRY_VOID(cut(z, piece.rows));
     }
+    return {};
 }
 
 dstd::Result<void> GroupByOp::fold_rows(const GroupWork& work,
@@ -1672,13 +1707,14 @@ dstd::Result<void> GroupByOp::fold_rows(const GroupWork& work,
     const std::int64_t looked = look_;
     if (has_all) look_ = dstd::bits::mul_sat(look_, LOOK_GROWTH);
     if (count == 1 && !is_whole) {
-        const std::int64_t rows =
-            has_all ? std::min(rows_.front().rows - done_, looked)
-                    : rows_that_fit(bytes);
+        std::int64_t rows = std::min(rows_.front().rows - done_, looked);
+        if (!has_all) {
+            DFTRACER_UTILS_TRY(rows, rows_that_fit(bytes));
+        }
         if (!has_all) look_ = dstd::bits::mul_sat(rows, LOOK_GROWTH);
         // A cut reads the nulls of all the rows that stay.
         if (!can_part || !can_cut(rows_.front(), rows)) return fold_front(rows);
-        if (rows < rows_.front().rows) cut(0, rows);
+        if (rows < rows_.front().rows) DFTRACER_UTILS_TRY_VOID(cut(0, rows));
     }
     const auto batch = dstd::Span<Morsel>(rows_).first(count);
     const auto row_base =
@@ -1690,20 +1726,26 @@ dstd::Result<void> GroupByOp::fold_rows(const GroupWork& work,
 #endif
     dstd::Result<void> folded;
     if (!can_part || count == 1) {
-        make_flat(batch.front());
+        DFTRACER_UTILS_TRY_VOID(make_flat(batch.front()));
         // The rows of a morsel go before the next one is made flat.
         folded = fold_in_turn(batch, row_base, [&](std::size_t z) {
             batch[z].columns = dstd::Vector<Series>{};
-            if (z + 1 < batch.size()) make_flat(batch[z + 1]);
+            return z + 1 < batch.size() ? make_flat(batch[z + 1])
+                                        : dstd::Result<void>{};
         });
     } else {
         if (std::any_of(batch.begin(), batch.end(),
-                        [&](const Morsel& m) { return flat_need(m) != 0; }))
-            parallel_for(static_cast<std::int64_t>(count), 1,
-                         [&](std::int64_t b, std::int64_t e) {
-                             for (std::int64_t z = b; z < e; ++z)
-                                 make_flat(batch[static_cast<std::size_t>(z)]);
-                         });
+                        [&](const Morsel& m) { return flat_need(m) != 0; })) {
+            TaskRefusals refused;
+            parallel_for(
+                static_cast<std::int64_t>(count), 1,
+                [&](std::int64_t b, std::int64_t e) {
+                    for (std::int64_t z = b; z < e && !refused.is_set(); ++z)
+                        refused.granted(
+                            make_flat(batch[static_cast<std::size_t>(z)]));
+                });
+            DFTRACER_UTILS_TRY_VOID(refused.result());
+        }
         folded = fold_partials(batch, row_base);
     }
     if (!folded) return folded;
@@ -1715,7 +1757,8 @@ dstd::Result<void> GroupByOp::fold_rows(const GroupWork& work,
 dstd::Result<void> GroupByOp::fold_front(std::int64_t rows) {
     Morsel part;
     part.rows = rows;
-    part.columns = part_of(rows_.front().columns, done_, rows);
+    DFTRACER_UTILS_TRY(part.columns,
+                       part_of(rows_.front().columns, done_, rows));
     const std::int64_t row_base = row_base_.front() + done_;
 #if DFTRACER_UTILS_TEST_PROBES
     group_by_probe().folds.fetch_add(1);
@@ -1724,10 +1767,10 @@ dstd::Result<void> GroupByOp::fold_front(std::int64_t rows) {
 #endif
     done_ += rows;
     if (done_ == rows_.front().rows) drop_front(1);
-    make_flat(part);
+    DFTRACER_UTILS_TRY_VOID(make_flat(part));
     return fold_in_turn(dstd::Span<const Morsel>(&part, 1),
                         dstd::Span<const std::int64_t>(&row_base, 1),
-                        [](std::size_t) {});
+                        [](std::size_t) { return dstd::Result<void>{}; });
 }
 
 // Lets go of the first morsels, which are folded.
@@ -1788,7 +1831,9 @@ dstd::Result<bool> GroupByOp::advance(bool has_waited) {
 #if DFTRACER_UTILS_TEST_PROBES
     bool should_spill = false;
 #endif
-    while (const dstd::Optional<GroupWork> work = next_work()) {
+    while (true) {
+        DFTRACER_UTILS_TRY(const dstd::Optional<GroupWork> work, next_work());
+        if (!work) break;
         const auto got = memory_->step(*work, has_waited);
         if (!got) return got.error();
         if (got->answer == Answer::Wait) return false;
@@ -1857,8 +1902,11 @@ bool GroupByOp::empty_input(Morsel& out) const {
            std::all_of(value_idx_.begin(), value_idx_.end(), bind);
 }
 
-void GroupByOp::flatten(DataFrame& f) {
-    for (Series& c : f.columns) c = c.materialize();
+dstd::Result<void> GroupByOp::flatten(DataFrame& f) {
+    for (Series& c : f.columns) {
+        DFTRACER_UTILS_TRY(c, named("group_by", try_materialize(*c.handle())));
+    }
+    return {};
 }
 
 // Gives an input of no row a state with the types of its columns.
@@ -1869,7 +1917,7 @@ dstd::Result<void> GroupByOp::bind_no_rows() {
         if (auto bound = bind_udafs(*typed_); !bound) return bound;
         return fold_in_turn(dstd::Span<const Morsel>(&*typed_, 1),
                             dstd::Span<const std::int64_t>(&first_row, 1),
-                            [](std::size_t) {});
+                            [](std::size_t) { return dstd::Result<void>{}; });
     }
     // The state binds to the types the plan gives its columns, as the eager
     // group-by binds to the frame's.
@@ -1877,18 +1925,19 @@ dstd::Result<void> GroupByOp::bind_no_rows() {
     Morsel none;
     if (in_.dyn.empty() && empty_input(none)) return fold(*base_, none, 0);
     if (in_.keys.empty()) {
-        const Scope in_states(*states_);
-        agg_open_global_group(*base_);
+        const StateScope in_states(*states_);
+        return agg_open_global_group(*base_);
     }
     return {};
 }
 
 // With dyn columns every piece finalizes under the names of all groups.
 dstd::Result<DataFrame> GroupByOp::finalize(const AggState& st) const {
-    DataFrame r = in_.dyn.empty() ? agg_finalize(st, in_.keys)
-                                  : agg_finalize(st, in_.keys, layout_);
-    if (auto checked = agg_check(st); !checked) return checked.error();
-    flatten(r);
+    const memory::detail::GrantedScope granted;
+    DFTRACER_UTILS_TRY(DataFrame r, in_.dyn.empty()
+                                        ? agg_finalize(st, in_.keys)
+                                        : agg_finalize(st, in_.keys, layout_));
+    DFTRACER_UTILS_TRY_VOID(flatten(r));
     return r;
 }
 
@@ -1971,13 +2020,7 @@ class ColumnRows {
         }
         Morsel out;
         out.rows = n;
-        out.columns = part_of(columns_, at_, n);
-        if (std::any_of(out.columns.begin(), out.columns.end(),
-                        [](const Series& c) { return !c.valid(); }))
-            return dstd::Unexpected(
-                dstd::Error::from_format<"group_by: no memory to copy {} "
-                                         "rows">(dstd::Condition::OutOfMemory,
-                                                 n));
+        DFTRACER_UTILS_TRY(out.columns, part_of(columns_, at_, n));
         if (computed_.any()) {
             // A refusal of more than one row is asked again for fewer.
             auto made = computed_.windows->eval_admitted(at_, n, n < 2);

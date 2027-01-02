@@ -31,6 +31,7 @@
 #include <memory/fresh_process.h>
 #include <scoped_env.h>
 #include <small_files.h>
+#include <span_list.h>
 #include <stdlib.h>
 #include <task_result.h>
 #include <testing_utilities.h>
@@ -172,7 +173,7 @@ void check_same(const DataFrame& got, const DataFrame& want) {
     REQUIRE(got.columns.size() == want.columns.size());
     REQUIRE(got.num_rows() == want.num_rows());
     for (std::size_t c = 0; c < want.columns.size(); ++c) {
-        dstd::String a, b;
+        ByteWriter a, b;
         REQUIRE(spill::put_series(a, got.columns[c].materialize()).has_value());
         REQUIRE(
             spill::put_series(b, want.columns[c].materialize()).has_value());
@@ -181,7 +182,7 @@ void check_same(const DataFrame& got, const DataFrame& want) {
                  static_cast<unsigned>(want.names[c].size())));
         CHECK(got.names[c].view() == want.names[c].view());
         CHECK(got.columns[c].data_type() == want.columns[c].data_type());
-        CHECK(a == b);
+        CHECK(dftu_utils_test::text_of(a) == dftu_utils_test::text_of(b));
     }
 }
 

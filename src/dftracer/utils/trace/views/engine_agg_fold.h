@@ -121,8 +121,7 @@ class EngineAggFold : public UnitlessFold {
         auto& o = static_cast<EngineAggFold&>(other);
         saw_call_totals_ = saw_call_totals_ || o.saw_call_totals_;
         if (!ordered_) {
-            dftracer::utils::dataframe::agg_merge(*state_, *o.state_);
-            return {};
+            return dftracer::utils::dataframe::agg_merge(*state_, *o.state_);
         }
         o.close_part();
         for (auto& part : o.parts_) parts_.push_back(std::move(part));
@@ -131,22 +130,19 @@ class EngineAggFold : public UnitlessFold {
     }
 
     coro::CoroTask<dstd::Result<bool>> finalize(const CoverageSet&) override {
-        settle();
+        if (auto settled = settle(); !settled) co_return settled.error();
         co_return true;
     }
 
     /// Whether the fold took a producer aggregate (ph 3) as one row.
     bool saw_call_totals() const { return saw_call_totals_; }
 
-    /// The merged partial; the caller finalizes, serializes, or merges it.
-    dftracer::utils::dataframe::AggState& state() {
-        settle();
-        return *state_;
-    }
+    /// The merged partial, valid after finalize. The caller finalizes,
+    /// serializes, or merges it.
+    dftracer::utils::dataframe::AggState& state() { return *state_; }
 
     /// Hands the state over; the fold takes no more events afterwards.
     dftracer::utils::dataframe::AggStatePtr take_state() {
-        settle();
         return std::move(state_);
     }
 
@@ -194,8 +190,8 @@ class EngineAggFold : public UnitlessFold {
     }
 
     // Merges the parts in scan order into one state.
-    void settle() {
-        if (parts_.empty()) return;
+    dstd::Result<void> settle() {
+        if (parts_.empty()) return {};
         close_part();
         std::sort(parts_.begin(), parts_.end(),
                   [](const Part& a, const Part& b) {
@@ -203,8 +199,10 @@ class EngineAggFold : public UnitlessFold {
                   });
         state_ = std::move(parts_.front().state);
         for (std::size_t i = 1; i < parts_.size(); ++i)
-            dftracer::utils::dataframe::agg_merge(*state_, *parts_[i].state);
+            DFTRACER_UTILS_TRY_VOID(dftracer::utils::dataframe::agg_merge(
+                *state_, *parts_[i].state));
         parts_.clear();
+        return {};
     }
 
     static bool arg_free_field(dstd::StringView f) {

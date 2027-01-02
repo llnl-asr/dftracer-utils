@@ -4,9 +4,10 @@
 
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/expr.h>
+#include <dftracer/utils/dataframe/internal/value_ids.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/types.h>
-#include <dftracer/utils/dstd/deque.h>
+#include <dftracer/utils/dstd/function_ref.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/result.h>
@@ -127,22 +128,35 @@ dataframe::Series call_column(const duql::Term& t,
                               const dataframe::DataType& type,
                               std::int64_t rows);
 
+/// Makes room in `out` for one more key part with `text_size` bytes of text,
+/// and a little more, so that rows of rising length do not each ask.
+dstd::Result<void> reserve_key_part(dstd::String& out, std::size_t text_size);
+
 /// The key of a JSON scalar, as a typed column of its value would key it; false
 /// for an object, an array, a null and text that is not JSON.
-bool append_json_key(dstd::String& out, dstd::StringView text);
+dstd::Result<bool> try_append_json_key(dstd::String& out,
+                                       dstd::StringView text);
 
-/// Row `r` of a flat column, absent for null, NaN and containers.
-/// A string borrows the column or, for a JSON cell, `owned`.
-dstd::Optional<duql::Ordered> ordered_of(const dataframe::Series& s,
-                                         std::int64_t r,
-                                         dstd::Deque<dstd::String>& owned);
+using MaybeOrdered = dstd::Optional<duql::Ordered>;
+
+/// Row `r` of a flat column, absent for null, NaN and containers. A string
+/// borrows the column. That of a JSON cell is gone with the next one, so it is
+/// what `keep` gives for it.
+dstd::Result<MaybeOrdered> ordered_of(
+    const dataframe::Series& s, std::int64_t r,
+    dstd::FunctionRef<dstd::Result<dstd::StringView>(dstd::StringView)> keep);
 
 /// The key of row `r` of the FLAT column `s`; false when it has none.
 bool append_cell_key(dstd::String& out, const dataframe::Series& s,
                      std::int64_t r);
 
+/// As @ref append_cell_key, or the OutOfMemory error for a text with no room.
+dstd::Result<bool> try_append_cell_key(dstd::String& out,
+                                       const dataframe::Series& s,
+                                       std::int64_t r);
+
 /// A frame with every column FLAT, for LookupTable.
-dataframe::DataFrame flat_frame(dataframe::DataFrame f);
+dstd::Result<dataframe::DataFrame> flat_frame(dataframe::DataFrame f);
 
 /// The bytes the buffers of the FLAT frame `f` hold.
 std::uint64_t frame_bytes(const dataframe::DataFrame& f);
@@ -158,17 +172,10 @@ dstd::Optional<std::size_t> column_of(const dataframe::DataFrame& f,
 dstd::Result<dstd::SharedPtr<const duql::LookupTable>> make_lookup_table(
     const duql::TLookup& t, dstd::SharedPtr<const dataframe::DataFrame> frame);
 
-/// A table over `frame` keyed by `columns`.
-dstd::SharedPtr<const duql::LookupTable> make_lookup_table(
-    dstd::String name, dstd::SharedPtr<const dataframe::DataFrame> frame,
-    dstd::Span<const std::size_t> columns);
-
-/// Each row's matching rows: row r's are rows[offsets[r], offsets[r + 1]);
-/// keyed[r] is 0 when a key part is null or missing.
+/// Each row's matching rows: row r's are rows[offsets[r], offsets[r + 1]).
 struct Matches {
-    dstd::Vector<std::int64_t> offsets;
-    dstd::Vector<std::int64_t> rows;
-    dstd::Vector<std::uint8_t> keyed;
+    RowVector offsets;
+    RowVector rows;
 };
 
 /// The key of row `r` of the key columns `keys`, for messages.
@@ -176,8 +183,9 @@ dstd::String row_key(dstd::Span<const dataframe::Series* const> keys,
                      std::int64_t r);
 
 /// The matches in `table` of each of the `n` rows of the key columns `keys`.
-Matches match(const duql::LookupTable& table,
-              dstd::Span<const dataframe::Series* const> keys, std::int64_t n);
+dstd::Result<Matches> match(const duql::LookupTable& table,
+                            dstd::Span<const dataframe::Series* const> keys,
+                            std::int64_t n);
 
 /// The column the bound lookup `t` gives for `n` rows with key columns
 /// `keys`: IN a Bool, ARROW the value (an InvalidArgument error, naming the row
@@ -191,9 +199,9 @@ dstd::Result<dataframe::Series> lookup_column(
 /// where no side row matched): TRUE on a match (FALSE when `negated`), the
 /// opposite without one, null when one of the first `subject` key columns
 /// has no value.
-dataframe::Series in_column(dstd::Span<const dataframe::Series* const> keys,
-                            std::size_t subject,
-                            const dataframe::Series& matched, bool negated);
+dstd::Result<dataframe::Series> in_column(
+    dstd::Span<const dataframe::Series* const> keys, std::size_t subject,
+    const dataframe::Series& matched, bool negated);
 
 /// A joined keyed scalar over `nest`, the side rows its nest join gathered:
 /// the value of struct field `field` of the one row, the CORRELATED_VALUE of
@@ -204,9 +212,10 @@ dstd::Result<dataframe::Series> scalar_column(
     const dataframe::Series& nest, std::size_t field,
     const dataframe::DataFrame* empty);
 
-/// Row `a` of `x` equals row `b` of `y` as duql values; null equals null.
-bool same_cell(const dataframe::Series& x, std::int64_t a,
-               const dataframe::Series& y, std::int64_t b);
+/// Row `a` of `x` equals row `b` of `y` as duql values; null equals null. The
+/// one error is OutOfMemory.
+dstd::Result<bool> same_cell(const dataframe::Series& x, std::int64_t a,
+                             const dataframe::Series& y, std::int64_t b);
 
 }  // namespace dftracer::utils::dataframe::query
 

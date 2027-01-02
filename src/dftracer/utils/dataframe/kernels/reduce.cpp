@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/common/c_api_error.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/dataframe/c_api.h>
 #include <dftracer/utils/dataframe/field_stat.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
+#include <dftracer/utils/dataframe/internal/key_table.h>
 #include <dftracer/utils/dataframe/internal/numeric_dispatch.h>
 #include <dftracer/utils/dataframe/internal/numpy_types.h>
+#include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/internal/pairwise_sum.h>
 #include <dftracer/utils/dataframe/internal/radix_dedup.h>  // parallel dedup
 #include <dftracer/utils/dataframe/internal/reduce_simd.h>
@@ -14,11 +17,11 @@
 #include <dftracer/utils/dataframe/internal/string_reader.h>
 #include <dftracer/utils/dataframe/internal/type_promotion.h>
 #include <dftracer/utils/dataframe/internal/wrapping.h>
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/kernels/reduce.h>
 #include <dftracer/utils/dataframe/kernels/running.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/fmt.h>
-#include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/int128.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -236,22 +239,10 @@ void store_domain(dftu_scalar& out, T value) {
     }
 }
 
-// The ERR scalar a reduction returns instead of a value. The error and its text
-// live in thread-local storage, so they stay valid until the next reduction on
-// this thread (dftu_error borrows its message).
 dftu_scalar refuse(dftracer::utils::dstd::StringView message) {
-    static thread_local dftracer::utils::dstd::String text;
-    static thread_local dftu_error err;
-    text = message;
-    err.domain = dftracer::utils::dstd::CORE_ERROR_DOMAIN.id;
-    err.code = static_cast<std::int32_t>(
-        dftracer::utils::dstd::Condition::Unsupported);
-    err.status = DFTU_E_UNSUPPORTED;
-    err.message = text.c_str();
-    dftu_scalar out{};
-    out.kind = DFTU_SCALAR_TAG_ERR;
-    out.value.err = &err;
-    return out;
+    return dftracer::utils::dataframe::refused_reduction(
+        dftracer::utils::dstd::Error(
+            dftracer::utils::dstd::Condition::Unsupported, message));
 }
 
 void store_domain(dftu_scalar& out, dftracer::utils::dstd::StringView value) {
@@ -593,20 +584,33 @@ void argextreme_one(const dftu_series& v, bool is_min, std::int64_t& out_idx) {
 
 // Serial fallback (and reference algorithm): strictly-greater keeps the value
 // that first reached the top count, so ties resolve to whichever value's
-// count first attains the eventual maximum.
+// count first attains the eventual maximum. `distinct` is how many values there
+// are, 0 when that is not known.
 template <class T>
-void mode_serial(dftracer::utils::dstd::Span<const T> vals, dftu_scalar& out) {
-    dftracer::utils::dstd::HashMap<T, std::int64_t> counts;
+dftracer::utils::dstd::Result<void> mode_serial(
+    dftracer::utils::dstd::Span<const T> vals, std::size_t distinct,
+    dftu_scalar& out) {
+    dftracer::utils::dataframe::KeyTable<T> known;
+    DFTRACER_UTILS_TRY_VOID(known.try_reserve(distinct));
+    dftracer::utils::dstd::RawBuffer<std::int64_t> counts;
     T best{};
     std::int64_t best_count = 0;
     for (const T x : vals) {
-        const std::int64_t c = ++counts[x];
+        const auto next = static_cast<std::int32_t>(counts.size());
+        std::int32_t id = known.try_find_or_add(x, next);
+        if (id < 0) {
+            if (id == known.REFUSED) return known.refusal();
+            id = next;
+            DFTRACER_UTILS_TRY_VOID(counts.try_push_back(0));
+        }
+        const std::int64_t c = ++counts[static_cast<std::size_t>(id)];
         if (c > best_count) {
             best_count = c;
             best = x;
         }
     }
     store_domain(out, best);
+    return {};
 }
 
 // The valid values of `v` in row order, each chunk of a CHUNKED column read
@@ -614,7 +618,7 @@ void mode_serial(dftracer::utils::dstd::Span<const T> vals, dftu_scalar& out) {
 // is 0.0: a zero is counted with its sign dropped.
 template <class T>
 void collect_mode_values(const dftu_series& v,
-                         dftracer::utils::dstd::Vector<T>& vals) {
+                         dftracer::utils::dstd::RawBuffer<T>& vals) {
     using dftracer::utils::dataframe::ColumnCells;
     if (v.is_chunked()) {
         for (const auto& chunk : v.nested)
@@ -635,22 +639,23 @@ void collect_mode_values(const dftu_series& v,
 }
 
 template <class T>
-void mode_one(const dftu_series& v, dftu_scalar& out) {
+dftracer::utils::dstd::Result<void> mode_of(const dftu_series& v,
+                                            dftu_scalar& out) {
+    using dftracer::utils::dataframe::KeyTable;
     using dftracer::utils::dataframe::radix_counts_by;
-    dftracer::utils::dstd::Vector<T> vals;
-    vals.reserve(static_cast<std::size_t>(v.length));
+    dftracer::utils::dstd::RawBuffer<T> vals;
+    DFTRACER_UTILS_TRY_VOID(
+        vals.try_reserve(static_cast<std::size_t>(v.length)));
     collect_mode_values<T>(v, vals);
     const std::int64_t m = static_cast<std::int64_t>(vals.size());
 
     if (m == 0) {
         out.kind = DFTU_SCALAR_TAG_NULL;
-        return;
+        return {};
     }
     if (!dftracer::utils::dataframe::parallel_backend_installed() ||
-        m < dftracer::utils::dataframe::RADIX_DEDUP_MIN_ROWS) {
-        mode_serial<T>(vals, out);
-        return;
-    }
+        m < dftracer::utils::dataframe::RADIX_DEDUP_MIN_ROWS)
+        return mode_serial<T>(vals, 0, out);
 
     // Frequency of each valid position's value, radix-partitioned and merged
     // (the same shape as group_agg Count). A unique highest-frequency value
@@ -659,31 +664,57 @@ void mode_one(const dftu_series& v, dftu_scalar& out) {
     // "first-reaching-top" tie-break exactly (the last event on the winning
     // path can only ever be caused by a value at the eventual maximum count,
     // so skipping non-candidate rows cannot change the outcome).
-    dftracer::utils::dstd::Vector<std::int64_t> counts = radix_counts_by<T>(
-        m, [&](std::int64_t j) { return vals[static_cast<std::size_t>(j)]; });
+    DFTRACER_UTILS_TRY(const auto found,
+                       radix_counts_by<T>(m, [&](std::int64_t j) {
+                           return vals[static_cast<std::size_t>(j)];
+                       }));
+    const dftracer::utils::dstd::Span<const std::int64_t> counts(found.data(),
+                                                                 found.size());
     std::int64_t best_count = 0;
     for (std::int64_t c : counts) best_count = std::max(best_count, c);
 
-    dftracer::utils::dstd::HashSet<T> candidates;
+    // No value comes twice, so the first one reached the top count first.
+    if (best_count == 1) {
+        store_domain(out, vals[0]);
+        return {};
+    }
+    std::size_t rows = 0;
+    for (std::int64_t c : counts) rows += c == best_count;
+    const std::size_t values = rows / static_cast<std::size_t>(best_count);
+
+    dftracer::utils::dataframe::KeyTable<T> candidates;
+    DFTRACER_UTILS_TRY_VOID(candidates.try_reserve(values));
+    T top{};
     for (std::int64_t j = 0; j < m; ++j)
-        if (counts[static_cast<std::size_t>(j)] == best_count)
-            candidates.insert(vals[static_cast<std::size_t>(j)]);
+        if (counts[static_cast<std::size_t>(j)] == best_count) {
+            top = vals[static_cast<std::size_t>(j)];
+            if (candidates.try_find_or_add(top, 0) == candidates.REFUSED)
+                return candidates.refusal();
+        }
 
     if (candidates.size() == 1) {
-        store_domain(out, *candidates.begin());
-        return;
+        store_domain(out, top);
+        return {};
     }
 
-    dftracer::utils::dstd::Vector<T> tied;
+    dftracer::utils::dstd::RawBuffer<T> tied;
+    DFTRACER_UTILS_TRY_VOID(tied.try_reserve(rows));
     for (const T x : vals)
-        if (candidates.count(x) != 0) tied.push_back(x);
-    mode_serial<T>(tied, out);
+        if (candidates.find(x) >= 0) tied.push_back(x);
+    return mode_serial<T>(tied, values, out);
 }
 
-// The mode of a text column, borrowed from it.
+template <class T>
+void mode_one(
+    const dftu_series& v, dftu_scalar& out,
+    dftracer::utils::dstd::Optional<dftracer::utils::dstd::Error>& refused) {
+    if (const auto made = mode_of<T>(v, out); !made)
+        refused.emplace(made.error());
+}
+
 void collect_mode_texts(
     const dftu_series& v,
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::StringView>& vals) {
+    dftracer::utils::dstd::RawBuffer<dftracer::utils::dstd::StringView>& vals) {
     if (v.is_chunked()) {
         for (const auto& chunk : v.nested)
             if (chunk.series) collect_mode_texts(*chunk.series, vals);
@@ -694,14 +725,17 @@ void collect_mode_texts(
         if (dftracer::utils::dataframe::str_at(&v, i, cur)) vals.push_back(cur);
 }
 
-dftu_scalar mode_text(const dftu_series& v) {
-    dftracer::utils::dstd::Vector<dftracer::utils::dstd::StringView> vals;
-    vals.reserve(static_cast<std::size_t>(v.length));
+// The mode of a text column, borrowed from it.
+dftracer::utils::dstd::Result<dftu_scalar> mode_text(const dftu_series& v) {
+    dftracer::utils::dstd::RawBuffer<dftracer::utils::dstd::StringView> vals;
+    DFTRACER_UTILS_TRY_VOID(
+        vals.try_reserve(static_cast<std::size_t>(v.length)));
     collect_mode_texts(v, vals);
     dftu_scalar out{};
     out.kind = DFTU_SCALAR_TAG_NULL;
     if (!vals.empty())
-        mode_serial<dftracer::utils::dstd::StringView>(vals, out);
+        DFTRACER_UTILS_TRY_VOID(
+            mode_serial<dftracer::utils::dstd::StringView>(vals, 0, out));
     return out;
 }
 
@@ -848,15 +882,32 @@ dftu_scalar combine_scalar(dftu_scalar acc, const dftu_scalar& r, int op) {
     return acc;
 }
 
-// A borrowed FLAT series over one gathered block, so a kernel's own FLAT path
-// runs on the block unchanged (SIMD included).
-template <class T>
-dftu_series* borrow_block(const dftu_series& v, T* buf, std::uint8_t* valid,
-                          std::int64_t n, std::int64_t nvalid) noexcept {
-    return dftu_series_new_flat_borrowed(
-        static_cast<dftu_dtype>(physical_type(v.type)), buf, n,
-        nvalid == n ? nullptr : valid, nullptr, nullptr);
-}
+// What a range of blocks folds to, and one column handle over the buffers that
+// each_block fills again for each block of the range.
+template <class T, class Value>
+struct RangeFold {
+    Value value{};
+    dftracer::utils::dstd::SharedPtr<dftu_series> column;
+    dftracer::utils::dataframe::BufferView validity;
+
+    // The handle, set to the `n` rows of the block. The first block of a range
+    // is the longest.
+    const dftu_series* over(const dftu_series& v, const T* buf,
+                            const std::uint8_t* valid, std::int64_t n,
+                            std::int64_t nvalid) {
+        if (!column) {
+            column = adopt_series(dftu_series_new_flat_borrowed(
+                static_cast<dftu_dtype>(physical_type(v.type)), buf, n, valid,
+                nullptr, nullptr));
+            validity = column->validity;
+        }
+        column->length = n;
+        column->null_count = n - nvalid;
+        column->validity =
+            nvalid == n ? dftracer::utils::dataframe::BufferView{} : validity;
+        return column.get();
+    }
+};
 
 dftu_scalar null_scalar() noexcept {
     dftu_scalar out{};
@@ -871,15 +922,12 @@ bool serial_only_layout(dftracer::utils::dataframe::TypeId t) noexcept {
     return t == TypeId::Float32 || t == TypeId::Float64;
 }
 
-// `fn` (a FLAT kernel returning a scalar) on one gathered block.
-template <class T, class Fn>
-dftu_scalar on_block(const dftu_series& v, T* buf, std::uint8_t* valid,
-                     std::int64_t n, std::int64_t nvalid, Fn fn) {
-    dftu_series* part = borrow_block(v, buf, valid, n, nvalid);
-    if (part == nullptr) return null_scalar();
-    const dftu_scalar out = fn(part);
-    dftu_series_free(part);
-    return out;
+// `fn` (a FLAT kernel returning a scalar) on no rows of `v`'s physical type.
+template <class Fn>
+dftu_scalar on_no_rows(const dftu_series& v, Fn fn) {
+    dftu_series none;
+    none.type = physical_type(v.type);
+    return fn(&none);
 }
 
 // A non-FLAT column folded to one scalar a range of blocks at a time:
@@ -901,14 +949,16 @@ bool scalar_blocks(const dftu_series& v, bool skip_empty, Fn fn,
         const RowBlock<T> block(v);
         if (!block.usable()) return false;
         handled = true;
-        out = each_block<T>(
-            block, 0, v.length, null_scalar(),
-            [&](dftu_scalar& acc, std::int64_t, std::int64_t count, T* buf,
+        using Fold = RangeFold<T, dftu_scalar>;
+        const Fold folded = each_block<T>(
+            block, 0, v.length, Fold{null_scalar(), {}, {}},
+            [&](Fold& range, std::int64_t, std::int64_t count, T* buf,
                 std::uint8_t* valid, std::int64_t nvalid) {
+                dftu_scalar& acc = range.value;
                 if (acc.kind == DFTU_SCALAR_TAG_ERR) return;
                 if (skip_empty && nvalid == 0) return;
                 const dftu_scalar r =
-                    on_block(v, buf, valid, count, nvalid, fn);
+                    fn(range.over(v, buf, valid, count, nvalid));
                 if (r.kind == DFTU_SCALAR_TAG_ERR) {
                     acc = r;
                     return;
@@ -916,13 +966,15 @@ bool scalar_blocks(const dftu_series& v, bool skip_empty, Fn fn,
                 if (r.kind == DFTU_SCALAR_TAG_NULL) return;
                 acc = acc.kind == DFTU_SCALAR_TAG_NULL ? r : combine(acc, r);
             },
-            [combine](dftu_scalar a, const dftu_scalar& b) {
-                if (a.kind == DFTU_SCALAR_TAG_ERR) return a;
-                if (b.kind == DFTU_SCALAR_TAG_ERR) return b;
-                if (b.kind == DFTU_SCALAR_TAG_NULL) return a;
-                if (a.kind == DFTU_SCALAR_TAG_NULL) return b;
-                return combine(a, b);
+            [combine](Fold a, const Fold& b) {
+                if (a.value.kind == DFTU_SCALAR_TAG_ERR) return a;
+                if (b.value.kind == DFTU_SCALAR_TAG_ERR) return b;
+                if (b.value.kind == DFTU_SCALAR_TAG_NULL) return a;
+                if (a.value.kind == DFTU_SCALAR_TAG_NULL) return b;
+                a.value = combine(a.value, b.value);
+                return a;
             });
+        out = folded.value;
         return true;
     }
 }
@@ -939,8 +991,7 @@ bool reduce_blocks(const dftu_series& v, std::int32_t op, dftu_scalar& out,
             return combine_scalar(a, b, op);
         },
         out, handled);
-    if (ok && out.kind == DFTU_SCALAR_TAG_NULL)
-        out = on_block<T>(v, nullptr, nullptr, 0, 0, fn);
+    if (ok && out.kind == DFTU_SCALAR_TAG_NULL) out = on_no_rows(v, fn);
     return ok;
 }
 
@@ -999,8 +1050,7 @@ bool product_blocks(const dftu_series& v, dftu_scalar& out, bool& handled) {
     };
     const bool ok =
         scalar_blocks<T>(v, false, fn, combine_product, out, handled);
-    if (ok && out.kind == DFTU_SCALAR_TAG_NULL)
-        out = on_block<T>(v, nullptr, nullptr, 0, 0, fn);
+    if (ok && out.kind == DFTU_SCALAR_TAG_NULL) out = on_no_rows(v, fn);
     return ok;
 }
 
@@ -1012,9 +1062,8 @@ dftu_scalar product_by_chunk(const dftu_series& v) {
         if (chunk.series)
             acc = combine_product(acc, dftu_series_product(chunk.series.get()));
     if (acc.kind != DFTU_SCALAR_TAG_NULL) return acc;
-    return on_block<std::uint8_t>(
-        v, nullptr, nullptr, 0, 0,
-        [](const dftu_series* part) { return dftu_series_product(part); });
+    return on_no_rows(
+        v, [](const dftu_series* part) { return dftu_series_product(part); });
 }
 
 inline bool product_in_blocks(const dftu_series& v, dftu_scalar& out) {
@@ -1069,16 +1118,17 @@ bool arg_blocks(const dftu_series& v, bool is_min, std::int64_t& out,
         const RowBlock<T> block(v);
         if (!block.usable()) return false;
         handled = true;
-        const ArgExtreme<T> acc = each_block<T>(
-            block, 0, v.length, ArgExtreme<T>{},
-            [&](ArgExtreme<T>& a, std::int64_t from, std::int64_t count, T* buf,
+        using Fold = RangeFold<T, ArgExtreme<T>>;
+        const Fold folded = each_block<T>(
+            block, 0, v.length, Fold{},
+            [&](Fold& range, std::int64_t from, std::int64_t count, T* buf,
                 std::uint8_t* valid, std::int64_t nvalid) {
                 if (nvalid == 0) return;
-                dftu_series* part = borrow_block(v, buf, valid, count, nvalid);
-                if (part == nullptr) return;
+                ArgExtreme<T>& a = range.value;
+                const dftu_series* const part =
+                    range.over(v, buf, valid, count, nvalid);
                 const std::int64_t local = is_min ? dftu_series_arg_min(part)
                                                   : dftu_series_arg_max(part);
-                dftu_series_free(part);
                 if (local < 0) return;
                 const T x = buf[local];
                 if (a.idx < 0) {
@@ -1091,14 +1141,14 @@ bool arg_blocks(const dftu_series& v, bool is_min, std::int64_t& out,
                     a.idx = from + local;
                 }
             },
-            [is_min](ArgExtreme<T> a, const ArgExtreme<T>& b) {
-                if (b.idx < 0) return a;
-                if (a.idx < 0) return b;
-                if (is_min ? (b.value < a.value) : (b.value > a.value))
+            [is_min](Fold a, const Fold& b) {
+                if (b.value.idx < 0) return a;
+                if (a.value.idx < 0 || (is_min ? b.value.value < a.value.value
+                                               : b.value.value > a.value.value))
                     return b;
                 return a;
             });
-        out = acc.idx;
+        out = folded.value.idx;
         return true;
     }
 }
@@ -1157,20 +1207,35 @@ double float32_wide_sum(const Series& v) {
         [&](auto at) { return float_sum<double>(rows, at, h.length); });
 }
 
+// The error and its text live in thread-local storage, as dftu_error borrows
+// its message.
+dftu_scalar refused_reduction(const dstd::Error& error) {
+    static thread_local dstd::String text;
+    static thread_local dftu_error err;
+    text = error.message();
+    err.domain = error.domain().id;
+    err.code = error.code();
+    err.status = common::to_status(error.condition());
+    err.message = text.c_str();
+    dftu_scalar out{};
+    out.kind = DFTU_SCALAR_TAG_ERR;
+    out.value.err = &err;
+    return out;
+}
+
 dftu_scalar refused_reduction(dstd::StringView name, TypeId t) {
     return refuse(dstd::fmt<"reduce: {} is not defined for type '{}'">(
         name, type_name(t)));
 }
 
+dftu_scalar refused_memory(dstd::StringView name, const dstd::Error& error) {
+    return refused_reduction(named_refusal(name, error));
+}
+
 }  // namespace dftracer::utils::dataframe
 
 dftu_scalar dftu_series_reduce(const dftu_series* v, dftu_reduce_op op) {
-    using dftracer::utils::dataframe::Encoding;
-    using dftracer::utils::dataframe::is_arithmetic_type;
-    using dftracer::utils::dataframe::is_temporal_type;
-    using dftracer::utils::dataframe::physical_type;
-    using dftracer::utils::dataframe::promote_for_arithmetic;
-    using dftracer::utils::dataframe::TypeId;
+    using namespace dftracer::utils::dataframe;
     dftu_scalar out{};
     out.kind = DFTU_SCALAR_TAG_I64;
 
@@ -1209,11 +1274,10 @@ dftu_scalar dftu_series_reduce(const dftu_series* v, dftu_reduce_op op) {
             v->type == TypeId::String || v->type == TypeId::LargeString;
         if (!string_column &&
             dftracer::utils::dataframe::is_double_decoded(v->type)) {
-            dftu_series* flat = dftu_series_materialize(v);
-            if (flat == nullptr) return refuse_type(op, v->type);
-            const dftu_scalar r = dftu_series_reduce(flat, op);
-            dftu_series_free(flat);
-            return r;
+            const auto flat = try_materialize(*v);
+            if (!flat) return refused_memory(reduce_op_name(op), flat.error());
+            if (!flat->valid()) return refuse_type(op, v->type);
+            return dftu_series_reduce(flat->handle(), op);
         }
         if (!string_column) {
             dftu_scalar acc{};
@@ -1236,10 +1300,9 @@ dftu_scalar dftu_series_reduce(const dftu_series* v, dftu_reduce_op op) {
             }
             if (acc.kind != DFTU_SCALAR_TAG_NULL) return acc;
             if (first.kind != DFTU_SCALAR_TAG_NULL) return first;
-            return on_block<std::uint8_t>(
-                *v, nullptr, nullptr, 0, 0, [op](const dftu_series* part) {
-                    return dftu_series_reduce(part, op);
-                });
+            return on_no_rows(*v, [op](const dftu_series* part) {
+                return dftu_series_reduce(part, op);
+            });
         }
     }
 
@@ -1254,11 +1317,10 @@ dftu_scalar dftu_series_reduce(const dftu_series* v, dftu_reduce_op op) {
 
     // A bool counts true as 1, as the group-by engine does: reduce it as int64.
     if (v->type == TypeId::Bool) {
-        dftu_series* as_int = dftu_series_cast(v, DFTU_TYPE_INT64);
-        if (as_int == nullptr) return refuse_type(op, v->type);
-        dftu_scalar r = dftu_series_reduce(as_int, op);
-        dftu_series_free(as_int);
-        return r;
+        const auto as_int = try_entry(dftu_series_cast, v, DFTU_TYPE_INT64);
+        if (!as_int) return refused_memory(reduce_op_name(op), as_int.error());
+        if (!as_int->valid()) return refuse_type(op, v->type);
+        return dftu_series_reduce(as_int->handle(), op);
     }
 
     if (v->type == TypeId::String || v->type == TypeId::LargeString) {
@@ -1270,42 +1332,32 @@ dftu_scalar dftu_series_reduce(const dftu_series* v, dftu_reduce_op op) {
 
     // Float16 has no reduction kernel; Decimal128/256 have no exact one. Both
     // promote here, once, before any dispatch below sees them.
-    dftu_series* promoted = nullptr;
     // A Float32 sum adds in float32, but pandas sums Float16 in float64.
-    if (v->type == TypeId::Float16 && op == DFTU_REDUCE_SUM)
-        v = promoted = dftu_series_cast(v, DFTU_TYPE_FLOAT64);
-    else
-        v = promote_for_arithmetic(v, promoted);
+    const bool is_half_sum =
+        v->type == TypeId::Float16 && op == DFTU_REDUCE_SUM;
+    const auto promoted =
+        is_half_sum ? try_entry(dftu_series_cast, v, DFTU_TYPE_FLOAT64)
+                    : promote_for_arithmetic(v);
+    if (!promoted) return refused_memory(reduce_op_name(op), promoted.error());
+    if (is_half_sum) v = promoted->handle();
 
     if (v->encoding == Encoding::Flat) {
-        if (dftracer::utils::dataframe::reduce(*v, op, out)) {
-            if (promoted) dftu_series_free(promoted);
-            return out;
-        }
+        if (dftracer::utils::dataframe::reduce(*v, op, out)) return out;
         DFTRACER_UTILS_NUMERIC_DISPATCH(v->type, reduce_one, *v, op, out)
-        if (promoted) dftu_series_free(promoted);
         return out;
     }
     // A float kernel is one serial pass over a contiguous buffer, so only the
     // materialized column reproduces its bits block for block: copy it once,
     // as the pre-block path did, and keep the parallel gather's speed.
     if (serial_only_layout(v->type)) {
-        dftu_series* flat = dftu_series_materialize(v);
-        if (flat != nullptr) {
-            const dftu_scalar r = dftu_series_reduce(flat, op);
-            dftu_series_free(flat);
-            if (promoted) dftu_series_free(promoted);
-            return r;
-        }
+        const auto flat = try_materialize(*v);
+        if (!flat) return refused_memory(reduce_op_name(op), flat.error());
+        if (flat->valid()) return dftu_series_reduce(flat->handle(), op);
     }
     // A non-FLAT column gathers a block of rows and runs the same FLAT reduce
     // on it, so the SIMD path stays and no copy of the column is made.
-    if (reduce_in_blocks(*v, op, out)) {
-        if (promoted) dftu_series_free(promoted);
-        return out;
-    }
+    if (reduce_in_blocks(*v, op, out)) return out;
     DFTRACER_UTILS_NUMERIC_DISPATCH(v->type, reduce_one, *v, op, out)
-    if (promoted) dftu_series_free(promoted);
     return out;
 }
 
@@ -1333,31 +1385,24 @@ dftu_scalar dftu_series_product(const dftu_series* v) {
     if (is_temporal_type(v->type) || !is_arithmetic_type(v->type))
         return dftracer::utils::dataframe::refused_reduction("product",
                                                              v->type);
-    dftu_series* promoted = nullptr;
-    v = promote_for_arithmetic(v, promoted);
+    const auto promoted = promote_for_arithmetic(v);
+    if (!promoted)
+        return dftracer::utils::dataframe::refused_memory("product",
+                                                          promoted.error());
     // Floats stay on the materialized column, as reduce does above.
     if (v->encoding != dftracer::utils::dataframe::Encoding::Flat &&
         serial_only_layout(v->type)) {
-        dftu_series* flat = dftu_series_materialize(v);
-        if (flat != nullptr) {
-            out = dftu_series_product(flat);
-            dftu_series_free(flat);
-            if (promoted) dftu_series_free(promoted);
-            return out;
-        }
+        const auto flat = dftracer::utils::dataframe::try_materialize(*v);
+        if (!flat)
+            return dftracer::utils::dataframe::refused_memory("product",
+                                                              flat.error());
+        if (flat->valid()) return dftu_series_product(flat->handle());
     }
-    if (v->is_chunked()) {
-        out = product_by_chunk(*v);
-        if (promoted) dftu_series_free(promoted);
-        return out;
-    }
+    if (v->is_chunked()) return product_by_chunk(*v);
     if (v->encoding != dftracer::utils::dataframe::Encoding::Flat &&
-        product_in_blocks(*v, out)) {
-        if (promoted) dftu_series_free(promoted);
+        product_in_blocks(*v, out))
         return out;
-    }
     DFTRACER_UTILS_NUMERIC_DISPATCH(v->type, product_one, *v, out)
-    if (promoted) dftu_series_free(promoted);
     return out;
 }
 
@@ -1501,7 +1546,8 @@ std::int32_t dftu_series_any(const dftu_series* v) {
     return 0;
 }
 
-static std::int64_t arg_extreme(const dftu_series* v, bool is_min) {
+static dftracer::utils::dstd::Result<std::int64_t> arg_extreme(
+    const dftu_series* v, bool is_min) {
     using dftracer::utils::dataframe::is_arithmetic_type;
     using dftracer::utils::dataframe::is_temporal_type;
     using dftracer::utils::dataframe::physical_type;
@@ -1520,25 +1566,17 @@ static std::int64_t arg_extreme(const dftu_series* v, bool is_min) {
                                  type_name(v->type));
         return -1;
     }
-    dftu_series* promoted = nullptr;
-    v = promote_for_arithmetic(v, promoted);
+    DFTRACER_UTILS_TRY(const auto promoted, promote_for_arithmetic(v));
     std::int64_t idx = -1;
     if (v->encoding != dftracer::utils::dataframe::Encoding::Flat) {
         // Floats stay on the materialized column, as reduce does.
         if (serial_only_layout(v->type)) {
-            dftu_series* flat = dftu_series_materialize(v);
-            if (flat != nullptr) {
-                idx = arg_extreme(flat, is_min);
-                dftu_series_free(flat);
-                if (promoted) dftu_series_free(promoted);
-                return idx;
-            }
+            DFTRACER_UTILS_TRY(const auto flat,
+                               dftracer::utils::dataframe::try_materialize(*v));
+            if (flat.valid()) return arg_extreme(flat.handle(), is_min);
         } else if (v->is_chunked()) {
-            idx = arg_by_chunk(*v, is_min);
-            if (promoted) dftu_series_free(promoted);
-            return idx;
+            return arg_by_chunk(*v, is_min);
         } else if (arg_in_blocks(*v, is_min, idx)) {
-            if (promoted) dftu_series_free(promoted);
             return idx;
         }
     }
@@ -1546,39 +1584,46 @@ static std::int64_t arg_extreme(const dftu_series* v, bool is_min) {
         !dftracer::utils::dataframe::arg_extreme_simd(*v, is_min, idx))
         DFTRACER_UTILS_NUMERIC_DISPATCH(v->type, argextreme_one, *v, is_min,
                                         idx)
-    if (promoted) dftu_series_free(promoted);
     return idx;
 }
 
 std::int64_t dftu_series_arg_min(const dftu_series* v) {
-    return arg_extreme(v, true);
+    const dftracer::utils::dataframe::EntryName entry_name("arg_min");
+    return dftracer::utils::dataframe::or_value(
+        std::int64_t{-1}, [&] { return arg_extreme(v, true); });
 }
 
 std::int64_t dftu_series_arg_max(const dftu_series* v) {
-    return arg_extreme(v, false);
+    const dftracer::utils::dataframe::EntryName entry_name("arg_max");
+    return dftracer::utils::dataframe::or_value(
+        std::int64_t{-1}, [&] { return arg_extreme(v, false); });
 }
 
 dftu_scalar dftu_series_mode(const dftu_series* v) {
-    using dftracer::utils::dataframe::is_arithmetic_type;
-    using dftracer::utils::dataframe::is_temporal_type;
-    using dftracer::utils::dataframe::physical_type;
-    using dftracer::utils::dataframe::promote_for_arithmetic;
-    using dftracer::utils::dataframe::TypeId;
+    const auto made = dftracer::utils::dataframe::named(
+        "mode", dftracer::utils::dataframe::try_mode(*v));
+    return made ? *made
+                : dftracer::utils::dataframe::refused_reduction(made.error());
+}
+
+dftracer::utils::dstd::Result<dftu_scalar> dftracer::utils::dataframe::try_mode(
+    const dftu_series& column) {
+    const dftu_series* v = &column;
     dftu_scalar out{};
     out.kind = DFTU_SCALAR_TAG_I64;
     if (v->type == TypeId::String || v->type == TypeId::LargeString)
         return mode_text(*v);
     if (v->type == TypeId::Bool) return mode_bool(*v);
+    dstd::Optional<dstd::Error> refused;
     if (is_temporal_type(v->type)) {
         DFTRACER_UTILS_NUMERIC_DISPATCH(physical_type(v->type), mode_one, *v,
-                                        out)
+                                        out, refused)
+        if (refused) return *refused;
         return out;
     }
-    if (!is_arithmetic_type(v->type))
-        return dftracer::utils::dataframe::refused_reduction("mode", v->type);
-    dftu_series* promoted = nullptr;
-    v = promote_for_arithmetic(v, promoted);
-    DFTRACER_UTILS_NUMERIC_DISPATCH(v->type, mode_one, *v, out)
-    if (promoted) dftu_series_free(promoted);
+    if (!is_arithmetic_type(v->type)) return refused_reduction("mode", v->type);
+    DFTRACER_UTILS_TRY(const auto promoted, promote_for_arithmetic(v));
+    DFTRACER_UTILS_NUMERIC_DISPATCH(v->type, mode_one, *v, out, refused)
+    if (refused) return *refused;
     return out;
 }

@@ -10,9 +10,11 @@
 #include <dftracer/utils/common/worker_share.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/plain_blocks.h>
 #include <dftracer/utils/plugins/abi_version.h>
 #include <dftracer/utils/python/artifact/artifact.h>
 #include <dftracer/utils/python/core/arrow_batch_capsule.h>
@@ -151,6 +153,55 @@ PyObject* py_group_by_spills(PyObject*, PyObject*) {
         dftracer::utils::dataframe::lazy_internal::group_by_spills());
 }
 
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+dftracer::utils::dstd::Optional<dftracer::utils::memory::detail::PlainBlocks>
+    g_plain_blocks;
+
+PyObject* py_plain_blocks_start(PyObject*, PyObject*) {
+    g_plain_blocks.emplace();
+    Py_RETURN_NONE;
+}
+
+// _plain_blocks_stop() -> (largest, total, [(largest, total, is_ending), ...]):
+// the requests for memory since the start whose refusal ends the process.
+PyObject* py_plain_blocks_stop(PyObject*, PyObject*) {
+    g_plain_blocks->stop();
+    PyObject* sites = PyList_New(0);
+    if (sites == nullptr) return nullptr;
+    for (const auto& site : g_plain_blocks->sites()) {
+        PyObject* row =
+            Py_BuildValue("nni", static_cast<Py_ssize_t>(site.largest),
+                          static_cast<Py_ssize_t>(site.total),
+                          static_cast<int>(site.is_ending));
+        const bool is_added = row != nullptr && PyList_Append(sites, row) == 0;
+        Py_XDECREF(row);
+        if (!is_added) {
+            Py_DECREF(sites);
+            return nullptr;
+        }
+    }
+    return Py_BuildValue(
+        "nnN", static_cast<Py_ssize_t>(g_plain_blocks->largest()),
+        static_cast<Py_ssize_t>(g_plain_blocks->total()), sites);
+}
+
+// _plain_blocks_frames(i) -> str: the frames of site `i` of the last stop. A
+// lookup walks the symbols of the extension, which is slow on glibc.
+PyObject* py_plain_blocks_frames(PyObject*, PyObject* args) {
+    Py_ssize_t i = 0;
+    if (!PyArg_ParseTuple(args, "n", &i)) return nullptr;
+    const auto sites = g_plain_blocks->sites();
+    if (i < 0 || static_cast<std::size_t>(i) >= sites.size()) {
+        PyErr_SetString(PyExc_IndexError, "no such site");
+        return nullptr;
+    }
+    const auto text = dftracer::utils::memory::detail::describe(
+        sites[static_cast<std::size_t>(i)]);
+    return PyUnicode_FromStringAndSize(text.data(),
+                                       static_cast<Py_ssize_t>(text.size()));
+}
+#endif
+
 PyObject* py_set_fatal_fd(PyObject*, PyObject* args) {
     int fd = 0;
     if (!PyArg_ParseTuple(args, "i", &fd)) return nullptr;
@@ -268,6 +319,11 @@ PyMethodDef dftracer_utils_methods[] = {
     {"_set_fatal_fd", py_set_fatal_fd, METH_VARARGS,
      "_set_fatal_fd(fd: int) -> None\n\n"
      "Write the text of a native abort to `fd` in place of stderr."},
+#if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
+    {"_plain_blocks_start", py_plain_blocks_start, METH_NOARGS, nullptr},
+    {"_plain_blocks_stop", py_plain_blocks_stop, METH_NOARGS, nullptr},
+    {"_plain_blocks_frames", py_plain_blocks_frames, METH_VARARGS, nullptr},
+#endif
     {"set_log_level", py_set_log_level, METH_VARARGS,
      "set_log_level(level: str) -> None\n\n"
      "Set the C++ logger level (trace|debug|info|warn|error|off)."},

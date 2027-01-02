@@ -89,7 +89,7 @@ Series flat_of(const Rows& rows) {
 Series view_of(const Rows& rows) {
     Series flat = flat_of(rows);
     ViewBuilder b;
-    b.append_column(*flat.handle());
+    dftu_utils_test::ok(b.try_append_column(*flat.handle()));
     return b.finish(TypeId::String, false);
 }
 
@@ -345,12 +345,13 @@ TEST_SUITE("kernels keep layouts") {
         }
     }
 
-    TEST_CASE("take32 and take_all keep layout") {
+    TEST_CASE("try_take over 32-bit rows and take_all keep layout") {
         for (const Case& c : cases()) {
             CAPTURE(c.name);
             const Idx idx = gather_idx();
             dstd::Vector<std::int32_t> idx32(idx.begin(), idx.end());
-            Series t = take32(c.col, idx32);
+            const Series t = dftu_utils_test::ok(try_take(
+                *c.col.handle(), dstd::Span<const std::int32_t>(idx32)));
             check_layout(c, t);
             CHECK(rows_of(t) == pick(c.rows, idx));
 
@@ -672,7 +673,7 @@ void scale_case(bool long_keys) {
         values, scale_specs(), names));
     REQUIRE(want.num_rows() > 2048);
     ViewBuilder vb;
-    vb.append_column(*flat.handle());
+    dftu_utils_test::ok(vb.try_append_column(*flat.handle()));
     const Series view = vb.finish(TypeId::String, false);
     const Series dict = flat.dictionary_encode();
     REQUIRE(view.encoding() == Encoding::View);
@@ -3855,7 +3856,8 @@ TEST_CASE("a sparse filter counts a column's uses through a selection base") {
     {
         DataFrame df = frame();
         Series positions;
-        DataFrame out = filter_raw(df, mask, positions, 1);
+        DataFrame out = dftu_utils_test::ok(
+            try_filter_raw("filter", df, mask, positions, 1));
         CHECK(out.columns[0].handle()->encoding == Encoding::Flat);
         CHECK(out.columns[0].values<std::int64_t>()[1] == 15);
     }
@@ -3863,7 +3865,8 @@ TEST_CASE("a sparse filter counts a column's uses through a selection base") {
         DataFrame df = frame();
         Series outside = df.columns[0].share();
         Series positions;
-        DataFrame out = filter_raw(df, mask, positions, 1);
+        DataFrame out = dftu_utils_test::ok(
+            try_filter_raw("filter", df, mask, positions, 1));
         CHECK(out.columns[0].handle()->encoding == Encoding::Selection);
     }
     {
@@ -3874,7 +3877,8 @@ TEST_CASE("a sparse filter counts a column's uses through a selection base") {
         df.columns.push_back(df.columns[1].share());
         Series outside = df.columns[0].share();
         Series positions;
-        DataFrame out = filter_raw(df, mask, positions, 1);
+        DataFrame out = dftu_utils_test::ok(
+            try_filter_raw("filter", df, mask, positions, 1));
         CHECK(out.columns[0].handle()->encoding == Encoding::Selection);
     }
 }

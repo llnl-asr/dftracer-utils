@@ -144,7 +144,7 @@ class CompareAggCursor : public EndingCursor {
         if (!df) co_return MorselResult(dstd::nullopt);
         if (!*df) co_return df->error();
         out_names_ = dstd::to_strings((*df)->names);
-        co_return MorselResult(morsel_of(std::move(**df)));
+        co_return morsel_of("compare_agg", **df);
     }
 
     void close() override {

@@ -34,9 +34,14 @@ dstd::Result<double> mean_or(const Series& v, double empty);
 /// cell read in place: no column is built, whatever the layout. `v` is Float32.
 double float32_wide_sum(const Series& v);
 
-/// The error scalar of the reduction `name`, which type `t` has no value for.
-/// Its message is valid until the next reduction on this thread.
+/// The error scalar of a reduction that ended in `error`. Its message is valid
+/// until the next reduction on this thread.
+dftu_scalar refused_reduction(const dstd::Error& error);
+/// The same for the reduction `name`, which type `t` has no value for.
 dftu_scalar refused_reduction(dstd::StringView name, TypeId t);
+
+/// The same for the reduction `name` whose allocation ended in `error`.
+dftu_scalar refused_memory(dstd::StringView name, const dstd::Error& error);
 
 /// Product of the non-null values, in the column's wide domain (like sum); an
 /// error scalar for a type with no product.
@@ -53,6 +58,8 @@ std::int64_t arg_max(const Series& v);
 
 /// Most frequent non-null value (hash-based; first-seen wins on ties).
 dftu_scalar mode(const Series& v);
+/// @ref mode that gives an OutOfMemory error when there is no room for it.
+dstd::Result<dftu_scalar> try_mode(const dftu_series& v);
 
 }  // namespace dftracer::utils::dataframe
 

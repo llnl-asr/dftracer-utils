@@ -97,9 +97,11 @@ dstd::Result<void> agg_wide_values(dstd::Span<const std::int32_t> columns,
 /// cells of the dyn names `dyn_names` are patched the same way. The other
 /// statistics of `into` stay as its fold made them. The cells are wide (@ref
 /// FieldStat::wide), so a merge adds them without passing the largest double.
-void agg_patch_wide(AggState& into, const AggState& low, const AggState& high,
-                    dstd::Span<const std::int32_t> columns,
-                    dstd::Span<const dstd::StringView> dyn_names);
+/// Nothing changes when the room for the full cells is refused.
+dstd::Result<void> agg_patch_wide(AggState& into, const AggState& low,
+                                  const AggState& high,
+                                  dstd::Span<const std::int32_t> columns,
+                                  dstd::Span<const dstd::StringView> dyn_names);
 
 /// Folds `rows` rows into `st` as @ref agg_accumulate does, for a morsel whose
 /// float sums can pass the largest double alone: one fold of the cells fixes

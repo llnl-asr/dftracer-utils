@@ -219,6 +219,7 @@ dataframe/test_eager_budget: a filtering join past the budget keeps its rows
 dataframe/test_eager_budget: a join past the budget keeps its rows and their order
 dataframe/test_eager_budget: a join with many matches keeps the heap near the budget
 dataframe/test_eager_budget: a list of structs past the budget leaves as columns
+dataframe/test_eager_budget: a lookup past the budget keeps its rows and their order
 dataframe/test_eager_budget: a sample of a column in chunks does not join it
 dataframe/test_eager_budget: an explode of empty lists counts the rows it makes
 dataframe/test_eager_budget: an explode of uneven lists cuts its pieces by the rows they make
@@ -235,9 +236,12 @@ dataframe/test_eager_joins: an outer, cut or cross join stays near the budget
 dataframe/test_eager_joins: small parts that come in order are joined
 dataframe/test_join_spill: a join counts each retained text buffer up to its largest extent
 dataframe/test_join_spill: a spill stores a repeated text view once per part
+dataframe/test_join_spill: parts past the budget stay in memory when there is no disk
 dataframe/test_join_spill: small parts of a collect lie side by side on disk
+dataframe/test_rows_refused: a refused request of a lookup that spills gives its error
 dataframe/test_sort_room: a spilled sort writes repeated long strings in small batches
 dataframe/test_sort_room: eager sort spills rows larger than its room and keeps ties in order
+dataframe/test_spill: a file part drops row labels that have no slice
 dataframe/test_spill: the file of a few small parts is no larger than twice them
 dataframe/test_spill_full_disk: a collect goes on in the next folder and keeps what it needs
 dataframe/test_spill_full_disk: a collected frame holds its spill bytes until it is destroyed

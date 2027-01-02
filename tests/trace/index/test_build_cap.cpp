@@ -411,6 +411,24 @@ dstd::Result<dstd::String> read_text(ReaderInflater& inflater, int fd,
     return default_runtime().block_on(coro::named("index_cap_inflate", read()));
 }
 
+// Its first drain fails, and then it goes on as if it had not.
+struct DrainVisitor : build::IndexVisitor {
+    void begin(std::size_t) override {}
+    coro::CoroTask<dstd::Result<void>> on_checkpoint(std::size_t) override {
+        co_return dstd::Result<void>{};
+    }
+    coro::CoroTask<dstd::Result<void>> on_chunk(dstd::StringView,
+                                                std::size_t) override {
+        co_return dstd::Result<void>{};
+    }
+    coro::CoroTask<dstd::Result<void>> drain_pending() override {
+        if (drains++ == 0) co_return error;
+        co_return dstd::Result<void>{};
+    }
+    const dstd::Error error{common::ErrorCode::Io, "the drain failed"};
+    int drains = 0;
+};
+
 // Starts `name` in a process of its own with 4 workers.
 bool runs_alone(dstd::StringView name, int most_ms = 600000) {
     dftu_utils_test::ScopedEnv threads("DFTRACER_UTILS_THREADS", "4");
@@ -775,8 +793,10 @@ TEST_CASE("the room of a read" * doctest::skip()) {
     const std::int64_t rows = ok(count_rows(view()));
 
     {
-        // The first buffer of a read, as large as the span it expects.
+        // The first buffer of a read, as large as the span it expects. Half of
+        // what the cap keeps back must not hold it, on any machine.
         Wait wait(1);
+        memory::detail::set_fallible_reserve_max(4 * MIB);
         const auto file = ok(dstd::File::open(path, dstd::OpenOptions{}));
         trace::reader::internal::ReaderInflater inflater;
         off_t offset = 0;
@@ -790,6 +810,7 @@ TEST_CASE("the room of a read" * doctest::skip()) {
                                : dstd::String(made.error().message());
             }())));
         CHECK(begun.find("no memory") != dstd::String::npos);
+        memory::detail::set_fallible_reserve_max(64 * MIB);
     }
 
     ConfigGuard guard(CapGuard::with(4096 * MIB, 4096 * MIB));
@@ -1055,6 +1076,21 @@ TEST_CASE("the room of what adds up in small steps" * doctest::skip()) {
         REQUIRE_FALSE(refused);
         check_no_memory(refused.error());
     }
+    SUBCASE("the texts of small members") {
+        constexpr std::size_t MEMBERS = 300;
+        const auto member = gzip_member_helpers::gzip_member(lines_of(60000));
+        dstd::Vector<std::uint8_t> bytes;
+        for (std::size_t m = 0; m < MEMBERS; ++m)
+            bytes.insert(bytes.end(), member.begin(), member.end());
+        const dstd::Path path = write_bytes(temp.path(), bytes);
+        DrainVisitor visitor;
+        gzip::CheckpointIndexer::VisitorList visitors;
+        visitors.emplace_back(visitor);
+        g_cap_asks = 0;
+        const auto built = ok(read_members(path, 32 * MIB, visitors));
+        CHECK(built.members.size() == MEMBERS);
+        CHECK(g_cap_asks.load() >= MEMBERS);
+    }
     SUBCASE("the windows of the restart points") {
         const dstd::Path path = write_bytes(
             temp.path(), gzip_member_helpers::gzip_member(
@@ -1073,42 +1109,31 @@ TEST_CASE("each part of what adds up asks for its room") {
 
 TEST_CASE("a visitor that fails when it gives room back" * doctest::skip()) {
     fresh_process::announce();
-    // Fails the first time, and then goes on as if it had not.
-    struct Visitor : build::IndexVisitor {
-        void begin(std::size_t) override {}
-        coro::CoroTask<dstd::Result<void>> on_checkpoint(std::size_t) override {
-            co_return dstd::Result<void>{};
-        }
-        coro::CoroTask<dstd::Result<void>> on_chunk(dstd::StringView,
-                                                    std::size_t) override {
-            co_return dstd::Result<void>{};
-        }
-        coro::CoroTask<dstd::Result<void>> drain_pending() override {
-            if (drains++ == 0) co_return error;
-            co_return dstd::Result<void>{};
-        }
-        const dstd::Error error{common::ErrorCode::Io, "the drain failed"};
-        int drains = 0;
-    };
     auto temp = dftu_utils_test::make_temp_dir("index-cap");
     const dstd::Path path = write_trace(temp.path(), 24 * MIB);
     ConfigGuard guard(CapGuard::with(4096 * MIB, 4096 * MIB));
-    int failures = 0;
-    std::uint64_t ask = 0;
-    for (bool is_asked = true; is_asked; ++ask) {
-        CAPTURE(ask);
-        Visitor visitor;
-        gzip::CheckpointIndexer::VisitorList visitors;
-        visitors.emplace_back(visitor);
-        Refusal refusal(ask, ask + 1);
-        const auto built = read_members(path, 32 * MIB, visitors);
-        is_asked = g_cap_asks.load() > ask;
-        if (visitor.drains == 0) continue;
-        ++failures;
-        REQUIRE_FALSE(built);
-        CHECK(built.error().message() == visitor.error.message());
+    for (const bool is_last : {false, true}) {
+        CAPTURE(is_last);
+        int failures = 0;
+        std::uint64_t ask = 0;
+        for (bool is_asked = true; is_asked; ++ask) {
+            CAPTURE(ask);
+            DrainVisitor visitor;
+            gzip::CheckpointIndexer::VisitorList visitors;
+            visitors.emplace_back(visitor);
+            Refusal refusal(ask, is_last ? NEVER : ask + 1);
+            const auto built = read_members(path, 32 * MIB, visitors);
+            is_asked = g_cap_asks.load() > ask;
+            if (visitor.drains == 0) {
+                if (!built) check_no_memory(built.error());
+                continue;
+            }
+            ++failures;
+            REQUIRE_FALSE(built);
+            CHECK(built.error().message() == visitor.error.message());
+        }
+        CHECK(failures > 0);
     }
-    CHECK(failures > 0);
 }
 
 TEST_CASE("the error of a visitor that gives room back ends the read") {

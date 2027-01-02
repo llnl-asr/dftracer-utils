@@ -140,15 +140,15 @@ struct Outbox {
 
     auto guard() { return producer.guard(); }
 
-    // Under a hard limit, room for `bytes` that the next step makes. A range
-    // ahead of the dispatcher leaves room for the next input and output of the
-    // range that is read, and waits for its turn when it finds none. The wait
-    // after that has an end, so the worker always sends an error or its text.
+    // Under a hard limit, room for `bytes` of the next step, a small one too,
+    // as its texts add up. A range ahead of the dispatcher leaves room for the
+    // range that is read, and waits for its turn when it finds none. Then the
+    // wait has an end, so the worker always sends its text or an error.
     dftracer::utils::coro::CoroTask<dstd::Result<void>> ask(
         dftracer::utils::memory::Reservation& room, std::size_t bytes) {
         static constexpr dstd::StringView STEP = "the text of a gzip range";
         constexpr std::size_t KEPT = READ_CHUNK + SHIP_BYTES + OUT_STEP;
-        if (bytes <= UNASKED_BYTES || !dstd::has_hard_limit())
+        if (bytes == 0 || !dstd::has_hard_limit())
             co_return dstd::Result<void>{};
         const auto past_ticket = [this](std::size_t want) -> std::size_t {
             return meter ? meter->past_ticket(want) : want;
@@ -157,14 +157,15 @@ struct Outbox {
         const auto past = [&] {
             return past_ticket(bytes + (is_ahead ? KEPT : 0));
         };
-        if (admit_step(meter, room, past, STEP)) co_return dstd::Result<void>{};
+        if (admit_step(meter, room, past, STEP, 0))
+            co_return dstd::Result<void>{};
         ParallelInflateMsg msg;
         msg.starved = answers;
         const bool is_sent = co_await send(std::move(msg));
         if (is_sent) co_await answers->acquire(1);
         if (!is_sent || turn->load(std::memory_order_acquire) == NO_RANGE)
             co_return dstd::no_memory(STEP, bytes);
-        auto waiting = wait_step(room, past_ticket(bytes), STEP);
+        auto waiting = wait_step(room, past_ticket(bytes), STEP, 0);
         co_return co_await std::move(waiting);
     }
 
@@ -649,6 +650,10 @@ static dftracer::utils::coro::CoroTask<dstd::Result<void>> stream_member(
             msg.restart = true;
             msg.bits = static_cast<std::uint8_t>(data_type & 7);
             msg.member_c_end = c_off + gz.total_in();
+            memory::Reservation room;
+            auto asked =
+                co_await producer.ask(room, RESTART_WINDOW + emit_bytes());
+            if (!asked) co_return asked;
             const char* bytes = reinterpret_cast<const char*>(piece.data());
             if (piece.size() >= RESTART_WINDOW) {
                 msg.window.assign(bytes + piece.size() - RESTART_WINDOW,
@@ -660,9 +665,6 @@ static dftracer::utils::coro::CoroTask<dstd::Result<void>> stream_member(
                 msg.window.append(bytes, piece.size());
             }
             since_restart = 0;
-            memory::Reservation room;
-            auto asked = co_await producer.ask(room, emit_bytes());
-            if (!asked) co_return asked;
             emit(msg);
             room.release();
             const auto send_ok = co_await producer.send(std::move(msg));
@@ -1735,7 +1737,7 @@ static dftracer::utils::coro::CoroTask<dstd::Result<bool>> parallel_dispatcher(
                     "{}",
                     flushed.error().format());
         }
-        co_return ran.error();
+        co_return drain_error ? *drain_error : ran.error();
     }
 
     if (has_visitors) {

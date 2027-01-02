@@ -14,7 +14,9 @@ from __future__ import annotations
 import collections.abc
 import datetime
 import functools
+import numbers
 import re
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Callable, Protocol, Sequence, cast
 
 from . import dftracer_utils_ext as _ext
@@ -95,7 +97,7 @@ def texts(native: Series, na: NAType | None = None) -> npt.NDArray[Any]:
 def missing(value: object) -> bool:
     """Whether ``value`` stands for a null: ``None``, ``pd.NA``, ``NaT`` or a
     NaN, with no pandas import."""
-    if is_na(value) or type(value).__name__ == "NaTType":
+    if is_na(value) or is_nat(value):
         return True
     if isinstance(value, float):
         return value != value
@@ -113,6 +115,115 @@ def is_na(value: object) -> bool:
     """Whether ``value`` is ``None`` or ``pd.NA``, with no pandas import; a NaN is
     not."""
     return value is None or type(value).__name__ == "NAType"
+
+
+def is_nat(value: object) -> bool:
+    """Whether ``value`` is ``pd.NaT`` or a NumPy ``NaT``, with no import."""
+    name = type(value).__name__
+    return name == "NaTType" or (name in ("datetime64", "timedelta64") and value != value)
+
+
+def raw_items(value: object) -> list[object] | None:
+    """The items of a list, a tuple or a column of Python objects (a NumPy object
+    array of one dimension or of one column, a pandas object Series or Index),
+    each as it is, a NaN and a ``NaT`` too. None for any other value."""
+    if isinstance(value, (list, tuple)):
+        return value if isinstance(value, list) else list(value)
+    # A pandas Series shows its row labels as attributes, so the class is asked.
+    if str(getattr(value, "dtype", "")) != "object" or hasattr(type(value), "levels"):
+        return None
+    held: Any = value
+    array = held.to_numpy(dtype=object) if hasattr(held, "to_numpy") else held
+    if array.ndim != 1 and array.shape[1:] != (1,):
+        return None
+    return cast("list[object]", array.reshape(-1).tolist())
+
+
+# The bits of an integer that a float keeps; a float64 keeps 53.
+_KEPT_BITS = {DType.FLOAT16: 11, DType.FLOAT32: 24}
+
+
+def rounds(value: object, built: Series, like: Series) -> bool:
+    """Whether an integer in ``value``, a holder of Python objects, lost digits in
+    ``built``, the column that the native build made of it, or loses them in the type
+    of ``like``: the build reads an integer beside floats as a float."""
+    # The values are read only when the column holds a number that is large enough.
+    if not _is_large(built, like):
+        return False
+    values = raw_items(value) or []
+    if built.dtype == DType.FLOAT64:
+        bits = _KEPT_BITS.get(like.dtype, 53)
+        whole = tuple(
+            t
+            for t in set(map(type, values))
+            if issubclass(t, numbers.Integral) and not issubclass(t, bool)
+        )
+        given = [abs(int(cast("int", v))) for v in values if whole and isinstance(v, whole)]
+        return any(n and (n // (n & -n)).bit_length() > bits for n in given)
+    if built.dtype == DType.LIST:
+        rows = (cast("Sequence[object]", v) for v in values if hasattr(v, "__len__"))
+        columns = [list(chain.from_iterable(rows))]
+    else:
+        dicts = [v for v in values if isinstance(v, dict)]
+        columns = [
+            [v.get(name) for v in dicts] for name in dict.fromkeys(chain.from_iterable(dicts))
+        ]
+    return any(rounds(v, *pair) for v, pair in zip(columns, _children(built, like)))
+
+
+def _is_large(built: Series, like: Series) -> bool:
+    """Whether ``built`` holds a float64, at any depth, from which on the type of
+    ``like`` does not keep each integer."""
+    if built.dtype == DType.FLOAT64:
+        low, high = cast("float | None", built.min()), cast("float | None", built.max())
+        first = 2 ** _KEPT_BITS.get(like.dtype, 53)
+        return low is not None and high is not None and max(-low, high) >= first
+    return built.num_children() > 0 and any(_is_large(*pair) for pair in _children(built, like))
+
+
+def _children(built: Series, like: Series) -> list[tuple[Series, Series]]:
+    """Each child of ``built`` with that of ``like``, itself where ``like`` has others."""
+    count = built.num_children()
+    like = like if like.num_children() == count else built
+    return [(built.child(i), like.child(i)) for i in range(count)]
+
+
+def by_type(values: Sequence[object], out: Series, convert: Callable[[Series], Series]) -> Series:
+    """``out``, a column of nulls, with ``values`` in it: those of each Python type
+    make a column of their own, which ``convert`` gives the type of ``out``."""
+    from ._series import Series as _Series
+
+    for kind in {type(v) for v in values if not is_na(v)}:
+        part = _Series.from_list([v if type(v) is kind else None for v in values])
+        out = out.where(part.is_null(), convert(part))
+    return out
+
+
+def is_number(dtype: DType) -> bool:
+    """Whether ``dtype`` is one of numbers, a float16 too."""
+    return dtype.is_numeric or dtype.is_float
+
+
+def in_number(new: Series, column: DType) -> Series | None:
+    """The numbers of ``new`` as ``column``, None when a value does not fit. The
+    limits are compared as Python numbers, for a cast wraps or stops at them."""
+    if new.dtype == DType.FLOAT16:
+        new = new.astype(DType.FLOAT64)
+    own, out = new.dtype, new.astype(column)
+    wide = out.astype(DType.FLOAT64) if column == DType.FLOAT16 else out
+    if own.is_float and column.is_float:
+        # Only a value that is too large turns into an infinity.
+        return out if wide.is_infinite().sum() == new.is_infinite().sum() else None
+    checked, limits = (new, column.int_range) if column.is_integer else (wide, own.int_range)
+    low, high = cast("float | None", checked.min()), cast("float | None", checked.max())
+    if low is None or high is None:
+        return out if new.null_count == len(new) else None
+    if limits is None or low < limits[0] or not high <= limits[1]:
+        return None
+    # Below the limit, for one just past it is rounded to it.
+    if own.is_integer and (column.is_integer or max(-low, high) < 2 ** _KEPT_BITS.get(column, 53)):
+        return out
+    return out if (out.astype(own) == new).all() else None
 
 
 def timedelta_nanos(value: datetime.timedelta) -> int:
@@ -567,6 +678,14 @@ def _tick_column(values: Sequence[object], np_type: type, convert: Callable[[Any
     return _ext._series_from_numpy(ticks, nulls if nulls.any() else None)
 
 
+def check_zone(is_aware: bool, zone: str, value: object) -> None:
+    """``TypeError`` for a time that knows its zone in a column of ``zone`` ``""``, and
+    for one that does not in a column with a zone. One with none counts as UTC."""
+    if not zone if is_aware else zone not in ("", "UTC"):
+        what = f"in {zone}" if zone else "with no zone"
+        raise TypeError(f"{value!r} does not fit a column of times {what}")
+
+
 def temporal_from_values(
     values: Sequence[object], dtype: DType, unit: str, zone: str = ""
 ) -> Series:
@@ -584,6 +703,8 @@ def temporal_from_values(
         if _is_span(value) != (dtype == DType.DURATION):
             want = "a time span" if dtype == DType.DURATION else "a point in time"
             raise TypeError(f"{value!r} is not {want}")
+        if dtype == DType.TIMESTAMP:
+            check_zone(getattr(value, "tzinfo", None) is not None, zone, value)
         whole, rest = divmod(_nanos(value), tick)
         if rest:
             raise ValueError(f"{value!r} is not a whole number of {unit}")
@@ -617,10 +738,12 @@ def _refuse_float32_overflow(items: list[object], child: Series) -> None:
             raise ValueError("a value does not fit float32")
 
 
-def _list_like(values: Sequence[object], like: Series) -> Series:
+def list_like(
+    values: Sequence[object], like: Series, build: Callable[[Sequence[object], Series], Series]
+) -> Series:
     """``values`` (each a sequence or null) as a List or LargeList column whose
-    items take the type of ``like``'s items, built natively from the flattened
-    items and the row ends."""
+    items ``build`` makes, given the type of ``like``'s items, from the flattened
+    items; the lists come from the row ends."""
     import numpy as np
 
     items: list[object] = []
@@ -637,15 +760,22 @@ def _list_like(values: Sequence[object], like: Series) -> Series:
             items.extend(cast("Sequence[object]", row))
         ends.append(len(items))
     try:
-        child = values_like(items, like.child(0))
+        child = build(items, like.child(0))
     except OverflowError as exc:
         raise ValueError(str(exc)) from None
     if DType(like.child(0).type) == DType.FLOAT32 and len(items):
         _refuse_float32_overflow(items, child)
     ends_column = cast("Series[int]", _ext._series_from_numpy(np.array(ends, dtype=np.int64), None))
-    out = _ext._series_list_of(child, ends_column)
-    if not valid.all():
-        out = out.where(_ext._series_from_numpy(valid, None), out._nulls_like(len(values)))
+    present = None if valid.all() else _ext._series_from_numpy(valid, None)
+    return list_of(child, ends_column, present, like)
+
+
+def list_of(child: Series, ends: Series[int], present: Series | None, like: Series) -> Series:
+    """The items ``child`` as lists that stop at ``ends``, null where ``present``
+    is false, of the list type of ``like``."""
+    out = _ext._series_list_of(child, ends)
+    if present is not None:
+        out = out.where(present, out._nulls_like(len(out)))
     return out._cast(int(like.type)) if DType(like.type) == DType.LARGE_LIST else out
 
 
@@ -713,7 +843,7 @@ def values_like(values: Sequence[object], like: Series) -> Series:
         native = _tick_column(values, np.int32 if kind == DType.TIME32 else np.int64, convert)
         return _ext._series_retype(native, int(kind), like.time_unit)
     if kind in (DType.LIST, DType.LARGE_LIST):
-        return _list_like(values, like)
+        return list_like(values, like, values_like)
     if kind == DType.FIXED_SIZE_BINARY:
         return _fixed_binary_like(values, like)
     if kind in (DType.STRUCT, DType.MAP, DType.FIXED_SIZE_LIST):
@@ -759,9 +889,9 @@ def _objects(values: Sequence[object], mask: npt.NDArray[Any] | None) -> Series:
     items = list(values)
     if mask is not None:
         items = [None if m else v for v, m in zip(items, mask.tolist())]
-    if all(v is None for v in items):
-        return _ext._series_from_list(items, int(DType.STRING))
-    return _ext._series_from_list(items)
+    from ._series import Series as _Series
+
+    return _Series.from_list(items)
 
 
 def _temporal(a: npt.NDArray[Any], mask: npt.NDArray[Any] | None, zone: str = "") -> Series:
@@ -866,6 +996,8 @@ def pandas_to_native(s: pd.Series) -> Series:
     import numpy as np
     import pandas as pd
 
+    if isinstance(s.dtype, pd.SparseDtype):
+        s = s.sparse.to_dense()
     dtype = s.dtype
     if hasattr(pd, "ArrowDtype") and isinstance(dtype, pd.ArrowDtype):
         raise NeedsArrow(f"a pandas column of dtype {dtype} needs pyarrow")
@@ -883,7 +1015,7 @@ def pandas_to_native(s: pd.Series) -> Series:
         s = s.astype(object)
         dtype = s.dtype
     if isinstance(dtype, pd.StringDtype) or getattr(dtype, "kind", None) == "O":
-        # None where null in one pass, so no mask is merged in a Python loop
+        # With no type asked for, a NaN or a NaT beside other values is a null.
         return _objects(s.to_numpy(dtype=object, na_value=None).tolist(), None)
     mask = s.isna().to_numpy()
     hidden = mask if mask.any() else None

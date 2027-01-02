@@ -127,6 +127,11 @@ The name-based ``F`` covers the common single-column case.
 
 ``df.with_columns(z=1)`` and ``z=lit(1)`` add a column matching the frame's row
 count.
+``df["z"] = values``, ``insert``, ``assign`` and ``with_columns`` also take one value for each row: a list, a NumPy array, a pandas ``Series``, flat ``Index`` or array, a polars ``Series`` or an Arrow array.
+The column keeps the type of the array.
+It holds a copy of a NumPy or pandas array, and shares the data of a polars ``Series`` or an Arrow array, which does not change.
+``DataFrame({"z": values})`` borrows the numbers of a contiguous NumPy array or of a pandas ``Series``, ``Index`` or array, so a later write to them changes the frame.
+It copies an array with a step, bools, times and text.
 ``df.astype(dtype)`` casts every column when given one dtype, or only named
 columns when given a mapping, raising ``TypeError`` with the column name and
 both types on failure.

@@ -28,6 +28,7 @@ from typing import (
     NamedTuple,
     NoReturn,
     Optional,
+    Protocol,
     Sequence,
     TypeVar,
     Union,
@@ -49,10 +50,18 @@ from ._convert import (
     _row_indices,
     arrow_native_type,
     arrow_pandas,
+    by_type,
+    check_zone,
+    in_number,
     is_na,
+    is_nat,
+    is_number,
+    list_like,
     numpy_to_native,
     pandas_to_native,
     polars_to_native,
+    raw_items,
+    rounds,
     temporal_from_values,
     values_like,
 )
@@ -99,12 +108,41 @@ if TYPE_CHECKING:
     import pandas as pd
     import polars as pl
     import pyarrow as pa
-    from typing_extensions import Self, TypeAlias
+    from pandas.api.extensions import ExtensionArray
+    from typing_extensions import Self, TypeAlias, TypeGuard
 
+    from ._apply import Row
     from ._dataframe import DataFrame
     from .dftracer_utils_ext import Scalar, T_co
 
     _WhereOther: TypeAlias = "Series | int | float | np.generic | npt.NDArray[Any] | None"
+
+    class _ArrowArray(Protocol):
+        def __arrow_c_array__(self, requested_schema: object = None) -> tuple[object, object]: ...
+
+    class _ArrowStream(Protocol):
+        def __arrow_c_stream__(self, requested_schema: object = None) -> object: ...
+
+    # The value of one row: a scalar, or a list or a struct of values.
+    Cell: TypeAlias = Union[
+        Scalar, np.generic, npt.NDArray[np.generic], Sequence["Cell"], Mapping[str, "Cell"], None
+    ]
+    # One value for each row.
+    ArrayData: TypeAlias = Union[
+        "Series",
+        Sequence[Cell],
+        npt.NDArray[np.generic],
+        pd.Series,
+        pd.Index,
+        ExtensionArray,
+        pl.Series,
+        _ArrowArray,
+    ]
+    ColumnData: TypeAlias = Union[ArrayData, _ArrowStream]
+    # What an assignment to a frame takes: one column, or one for each target.
+    FrameData: TypeAlias = Union[
+        ColumnData, Cell, Row, DataFrame, Sequence["Series"], Mapping[str, "FrameData"]
+    ]
 else:
     # The checkers read T_co (covariant, defaulting to Scalar) from the stub.
     T_co = TypeVar("T_co", covariant=True)
@@ -482,13 +520,15 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
     ``ne``) return a boolean mask Series.
 
     ``Series([1, 2, 3])`` builds one from a Python sequence, the pandas / polars
-    constructor; an Arrow array (anything with ``__arrow_c_array__``) imports
+    constructor; a 1-D NumPy array of numbers, bools or times is copied and
+    keeps its type; an Arrow array (anything with ``__arrow_c_array__``) imports
     zero-copy with its own type, so an empty or all-null one keeps it;
-    ``Series(series)`` shares the values of another Series. ``name=`` names the
-    Series (see :attr:`name`); without it a Series keeps its own name.
-    ``index=`` gives the row labels: a sequence or an array takes them by
-    position, while a Series is looked up by them (a label it does not have
-    gives null), as pandas."""
+    ``Series(series)`` shares the values of another Series. A pandas Series, Index
+    or array is copied, a polars Series is shared, and each keeps its type, a
+    pandas Series its row labels too. ``name=`` names the Series (see :attr:`name`);
+    without it a Series, a pandas one too, keeps its own name. ``index=`` gives
+    the row labels: a sequence or an array takes them by position, while a
+    Series is looked up by them (a label it does not have gives null), as pandas."""
 
     __slots__ = ()
     # Above a numpy scalar's and below an ndarray's: a numpy scalar on the left
@@ -501,7 +541,7 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
     # here, and __new__ hands back the Series a native importer built.
     def __new__(
         cls,
-        data: Series[Scalar] | Sequence[object] = (),
+        data: ArrayData = (),
         name: builtins.str | None = None,
         dtype: DType | int | builtins.str | pa.DataType | None = None,
         *,
@@ -513,41 +553,38 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
                 "_bind_types, so an instance of a subclass would come back as a Series"
             )
         out: Series[Scalar]
+        labelled = False
         if isinstance(data, Series):
-            if dtype is None:
-                out = data.share()
-            elif _list_element(dtype) is not None:
-                out = data.cast(cast("builtins.str", dtype))
-            else:
-                kind, unit, zone = _list_dtype(dtype)
-                if unit and int(kind) != int(data.dtype):
-                    raise TypeError(f"Series: cannot cast a {data.dtype.name} column to {dtype}")
-                out = data.cast(kind)
-                if unit:
-                    # the same instants in the unit and zone the dtype names
-                    if UNIT_CODES[unit] != out.time_unit:
-                        out = out.dt.as_unit(unit)
-                    if kind == DType.TIMESTAMP and zone != out.timezone:
-                        out = out.with_timezone(zone)
+            labelled = True
+            out = data.share() if dtype is None else _in_dtype(data, dtype)
+        elif isinstance(data, (list, tuple)):
+            out = Series.from_list(data, dtype)
+        # Every NumPy, pandas and polars column has a dtype. An array of arrays goes
+        # through its values.
+        elif (
+            hasattr(data, "dtype")
+            and (not _is_numpy(data) or data.ndim == 1)
+            and (column := _imported(data, dtype)) is not None
+        ):
+            out = column
+            labelled = _is_series(data, "pandas")
+            if labelled:
+                labels = pandas_labels(cast("pd.Series", data))
+                if labels is not None:
+                    out = with_levels(out, *labels)
         elif hasattr(data, "__arrow_c_array__"):
             out = _series_from_arrow(data)
+            out = out if dtype is None else _of_dtype(out, dtype)
         else:
-            values = list(data)
-            numpy_dtype = getattr(data, "dtype", None)
-            if (
-                dtype is None
-                and not values
-                and getattr(numpy_dtype, "kind", "") in ("b", "i", "u", "f")
-            ):
-                # An empty NumPy array of numbers or bools still names its type.
-                dtype = cast("builtins.type", numpy_dtype)
-            out = Series.from_list(values, dtype)
+            out = Series.from_list(list(data), dtype)
         if name is not None:
             out.name = name
         if index is not None:
             # A Series is looked up by the new labels, as pandas does; other
             # data takes them by position.
-            out = out.reindex(index) if isinstance(data, Series) else out.set_axis(index)
+            if not labelled:
+                return out.set_axis(index)
+            out = out.reindex(index) if dtype is None else _looked_up(out, index)
         return out
 
     # Only the checkers read these overloads; the runtime __init__ has nothing
@@ -591,7 +628,7 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
     @overload
     def __init__(
         self,
-        data: Series[Scalar] | Sequence[object] = (),
+        data: ArrayData = (),
         name: builtins.str | None = None,
         dtype: DType | int | builtins.str | pa.DataType | None = None,
         *,
@@ -599,7 +636,7 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
     ) -> None: ...
     def __init__(
         self,
-        data: Series[Scalar] | Sequence[object] = (),
+        data: ArrayData = (),
         name: builtins.str | None = None,
         dtype: DType | int | builtins.str | pa.DataType | None = None,
         *,
@@ -674,17 +711,19 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
         scalars and arrays read as their Python values, and a list of only
         ``datetime64`` (or only ``timedelta64``) keeps the NumPy unit. Int
         columns are int64 (uint64 when too large), decimals decimal128 with the
-        widest scale, times and datetimes microseconds. ``dtype`` takes any
+        widest scale, times and datetimes microseconds, or nanoseconds when a pandas
+        ``Timestamp`` or ``Timedelta`` counts them. ``dtype`` takes any
         spelling :meth:`cast` takes, or a pyarrow integer, float, bool, string,
         binary, date32, timestamp or duration type (``TypeError`` for any other);
-        it also types an empty or all-null list. A value the integer ``dtype``
-        cannot hold raises ``OverflowError``, as does a float with a fraction.
+        it also types an empty or all-null list. The column has that type or the
+        call raises: ``OverflowError`` for a number that does not fit or a float with
+        a fraction in an integer type, ``ValueError`` for text that is no number and
+        ``TypeError`` for a time in a type of numbers. A float type rounds.
         With no type, an empty or all-null list is a ``string`` column of nulls,
         the type :meth:`DataFrame.from_pandas` gives a column of ``None``. Lists
         and tuples become list columns and dicts struct columns (keys in
         first-seen order, a missing key null), to any depth."""
-        values = list(values)
-        kind_args: tuple[int, ...] = ()
+        values = values if isinstance(values, list) else list(values)
         if dtype is not None:
             elem = _list_element(dtype)
             if elem is not None:
@@ -692,19 +731,29 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
             kind, unit, zone = _list_dtype(dtype)
             if unit:
                 return temporal_from_values(values, kind, unit, zone)
-            kind_args = (int(kind),)
-        elif all(v is None for v in values):
-            kind_args = (int(DType.STRING),)
+            return _values_in_kind(values, kind)
+        if all(v is None for v in values):
+            return _ext._series_from_list(values, int(DType.STRING))
         try:
-            return _ext._series_from_list(values, *kind_args)
+            out = _ext._series_from_list(values)
         except TypeError:
             spans = _numpy_spans(values)
-            if spans is not None and not kind_args:
+            if spans is not None:
                 return spans
             plain = _python_scalars(values)
             if plain is values:
                 raise
-            return _ext._series_from_list(plain, *kind_args)
+            return cls.from_list(plain)
+        except ValueError:
+            if not any(map(is_nat, values)):
+                raise
+            times = _times_or_none([None if is_nat(v) else v for v in values])
+            if times is None:
+                raise
+            return times
+        if out.type in _HOLDS_TIMES and "pandas" in sys.modules:
+            return _with_nanos(values, out)
+        return out
 
     def to_arrow(self) -> pa.Array:
         """This column as a ``pyarrow.Array`` (zero-copy via the C Data
@@ -1038,7 +1087,7 @@ class Series(SeriesPandasMixin, _ext.Series[T_co]):
         if int(self.dtype) not in (int(DType.LIST), int(DType.LARGE_LIST)):
             return self._one_value_lists(elem, name)
         # The native cast has no list form, so the rows pass through Python lists.
-        out = values_like(self.to_list(), _typed_list_like(elem))
+        out = list_like(self.to_list(), _typed_list_like(elem), _cast_items)
         out.name = self.name
         names = names_of(self)
         return with_levels(out, names, levels_of(self)) if names else out
@@ -2704,12 +2753,156 @@ def _numpy_spans(values: list[object]) -> Series | None:
     ``None`` for any other list."""
     import numpy as np
 
-    present = [v for v in values if v is not None]
-    for kind in (np.datetime64, np.timedelta64):
+    present: list[Any] = [v for v in values if v is not None]
+    for kind, to in ((np.datetime64, DType.TIMESTAMP), (np.timedelta64, DType.DURATION)):
         if present and all(isinstance(v, kind) for v in present):
+            dtype = np.array(present).dtype
+            unit = np.datetime_data(dtype)[0]
+            if unit in UNIT_CODES and len({v.dtype for v in present}) > 1:
+                # A change of the unit wraps in NumPy.
+                try:
+                    return temporal_from_values(values, to, unit)
+                except OverflowError:
+                    raise ValueError(f"a time does not fit the unit {unit} of the others") from None
             # NumPy reads None as NaT in a datetime64 or timedelta64 array
-            return numpy_to_native(np.array(values, dtype=np.array(present).dtype))
+            return numpy_to_native(np.array(values, dtype=dtype))
     return None
+
+
+# The types of a column of times, and those that can also hold one.
+_TIMED = frozenset({int(DType.TIMESTAMP), int(DType.DURATION)})
+_HOLDS_TIMES = _TIMED | {int(DType.LIST), int(DType.STRUCT)}
+
+
+def _with_nanos(values: Sequence[object], out: Series) -> Series:
+    """``out``, which the native build made of ``values`` in microseconds, in
+    nanoseconds where a pandas ``Timestamp`` or ``Timedelta`` counts them.
+    ``ValueError`` for one inside a dict that is no whole microsecond."""
+    if out.type in _TIMED:
+        pandas = sys.modules["pandas"]
+        exact = {pandas.Timestamp, pandas.Timedelta}
+        if exact.isdisjoint(map(type, values)) or not any(
+            type(v) in exact and getattr(v, "unit", "ns") == "ns" for v in values
+        ):
+            return out
+        kind = DType(out.type)
+        try:
+            return temporal_from_values(values, kind, "ns", out.timezone)
+        except OverflowError:
+            # Past the years that nanoseconds reach.
+            return temporal_from_values(values, kind, "us", out.timezone)
+    if not _has_times(out):
+        return out
+    if out.type == int(DType.LIST):
+        return list_like(values, out, lambda items, _: Series.from_list(items))
+    for value in values:
+        if _is_finer(value):
+            raise ValueError(f"{value!r} holds a time finer than a microsecond")
+    return out
+
+
+def _has_times(s: Series) -> bool:
+    """Whether ``s`` or a column inside it is one of timestamps or durations."""
+    if s.type not in _HOLDS_TIMES:
+        return False
+    return s.type in _TIMED or any(_has_times(s.child(i)) for i in range(s.num_children()))
+
+
+def _is_finer(value: object) -> bool:
+    """Whether ``value`` or a value in it, at any depth, is a pandas time that is
+    no whole microsecond."""
+    if isinstance(value, dict):
+        return any(map(_is_finer, value.values()))
+    if isinstance(value, (list, tuple)):
+        return any(map(_is_finer, value))
+    if isinstance(value, (datetime.datetime, datetime.timedelta)):
+        return bool(getattr(value, "nanosecond", 0) or getattr(value, "nanoseconds", 0))
+    return False
+
+
+def _times_or_none(values: list[object]) -> Series | None:
+    """``values``, null where a NaT was, when they are times; a column of only
+    NaT is one of timestamps, as in pandas."""
+    if all(v is None for v in values):
+        return temporal_from_values(values, DType.TIMESTAMP, "us")
+    out = Series.from_list(values)
+    return out if out.type in _TIMED else None
+
+
+def _values_in_kind(values: list[object], kind: DType) -> Series:
+    """``values`` as a column of the type ``kind`` (see :func:`_as_kind`), each
+    Python type on its own when one column of them all changes a value."""
+    try:
+        built = Series.from_list(values)
+    except (TypeError, ValueError):
+        # A mix of types, or a pd.NA beside others.
+        pass
+    else:
+        if not rounds(values, built, built):
+            return _as_kind(built, kind)
+        if built.num_children():
+            raise OverflowError("a float does not hold the digits of an integer beside it")
+    return by_type(values, _nulls(kind, len(values)), lambda part: _as_kind(part, kind))
+
+
+def _cast_items(values: Sequence[object], like: Series) -> Series:
+    """The items of a list column as the type of ``like``, by the rules of a cast:
+    text that is no number is null, and a time with no zone counts as UTC."""
+    kind = like.dtype
+    if is_number(kind) or kind in (DType.BOOL, DType.STRING):
+        return _ext._series_from_list(list(values), int(kind))
+    if kind == DType.LARGE_STRING:
+        # The null gives an empty list a type to widen.
+        text = _ext._series_from_list([*values, None], int(DType.STRING))
+        return text._cast(int(kind)).head(len(values))
+    if kind == DType.TIMESTAMP:
+        zone = "UTC" if any(getattr(v, "tzinfo", None) for v in values) else ""
+        out = temporal_from_values(values, kind, unit_letters(like.time_unit), zone)
+        return _ext._series_retype(out, int(kind), like.time_unit, like.timezone)
+    return values_like(values, like)
+
+
+def _nulls(kind: DType, n: int) -> Series:
+    """``n`` nulls of the type ``kind``; ``TypeError`` for a nested type."""
+    out = _ext._series_from_list([None] * n, int(kind))
+    # A decimal of precision 0 is no type.
+    return _ext._series_retype(out, int(kind), 0, "", 38, 0) if kind == DType.DECIMAL128 else out
+
+
+def _as_kind(s: Series, kind: DType) -> Series:
+    """The values of ``s`` in the type ``kind``, as a ``dtype`` argument asks: text
+    is read as a number, a number or a bool is written as text, and a number but 0 is
+    True. An error, where a cast wraps or gives null or an infinity."""
+    own, number = s.dtype, is_number(kind)
+    if own == kind:
+        return s
+    if own.is_temporal and (number or kind == DType.BOOL):
+        raise TypeError(f"a {own.name.lower()} is no {kind.name.lower()}")
+    if s.null_count == len(s):
+        return _nulls(kind, len(s))
+    if own in (DType.DATE32, DType.DATE64) and kind == DType.TIMESTAMP:
+        return temporal_from_values(s.to_list(), kind, "us")
+    if kind == DType.STRING:
+        s = _nan_as_null(s)
+    out = s
+    if kind.is_float and own.is_integer:
+        out = s._cast(int(kind))
+        if out.is_infinite().any():
+            raise OverflowError(f"a value does not fit the requested type '{kind.name.lower()}'")
+        return out
+    if number and own.is_text:
+        wide = kind if kind == DType.UINT64 else DType.INT64
+        out = s._cast(int(wide if kind.is_integer else DType.FLOAT64))
+    elif not (number and is_number(own)):
+        out = s._cast(int(kind))
+    if out.null_count != s.null_count:
+        raise ValueError(f"a {own.name.lower()} value is no {kind.name.lower()}")
+    if not number or out.dtype == kind:
+        return out
+    fitted = in_number(out, kind)
+    if fitted is None:
+        raise OverflowError(f"a value does not fit the requested type '{kind.name.lower()}'")
+    return fitted
 
 
 def _python_scalar(value: object) -> object:
@@ -2718,8 +2911,8 @@ def _python_scalar(value: object) -> object:
     ``datetime`` or ``timedelta``, so a finer tick must be zero."""
     import numpy as np
 
-    if isinstance(value, np.ndarray):
-        return [_python_scalar(v) for v in value]
+    if isinstance(value, np.ndarray) or _is_pandas_column(value):
+        return [_python_scalar(v) for v in cast("Sequence[object]", value)]
     if isinstance(value, (np.datetime64, np.timedelta64)):
         if np.isnat(value):
             return None
@@ -2728,6 +2921,14 @@ def _python_scalar(value: object) -> object:
         if micro != value:
             raise ValueError(f"{value!r} is finer than a microsecond; pass a NumPy array")
         return micro.item()
+    if isinstance(value, (np.longdouble, np.clongdouble)):
+        # Its own item is a long value again.
+        wide: Any = value
+        if wide.dtype.kind == "c":
+            return complex(wide)
+        if math.isinf(float(wide)) and not np.isinf(wide):
+            raise ValueError(f"{value!r} does not fit float64")
+        return float(wide)
     if isinstance(value, np.generic):
         return value.item()
     if isinstance(value, (list, tuple)):
@@ -2737,14 +2938,145 @@ def _python_scalar(value: object) -> object:
     return value
 
 
+def _is_pandas_column(value: object) -> bool:
+    """Whether ``value`` is a pandas Series, Index or array."""
+    is_flat = type(value).__module__.startswith("pandas") and not hasattr(type(value), "columns")
+    return is_flat and hasattr(value, "__len__")
+
+
 def _holds_numpy(value: object) -> bool:
-    if type(value).__module__ == "numpy":
+    if type(value).__module__ == "numpy" or _is_pandas_column(value):
         return True
     if isinstance(value, (list, tuple)):
         return any(_holds_numpy(v) for v in value)
     if isinstance(value, dict):
         return any(_holds_numpy(v) for v in value.values())
     return False
+
+
+def _in_dtype(s: Series, dtype: DType | int | builtins.str | pa.DataType) -> Series:
+    """``s`` cast to what the ``dtype`` argument of :class:`Series` names."""
+    if _list_element(dtype) is not None:
+        return s.cast(cast("builtins.str", dtype))
+    kind, unit, zone = _list_dtype(dtype)
+    if unit and int(kind) != int(s.dtype):
+        raise TypeError(f"Series: cannot cast a {s.dtype.name} column to {dtype}")
+    out = s.cast(kind)
+    if unit:
+        # the same instants in the unit and zone the dtype names
+        if UNIT_CODES[unit] != out.time_unit:
+            out = out.dt.as_unit(unit)
+        if kind == DType.TIMESTAMP and zone != out.timezone:
+            out = out.with_timezone(zone)
+    return out
+
+
+def _looked_up(s: Series, index: Sequence[object]) -> Series:
+    """``s.reindex(index)`` in the type of ``s``, where a reindex turns integers with
+    a missing row into floats."""
+    out = s.reindex(index)
+    if out.dtype == s.dtype:
+        return out
+    rows = with_levels(positions(len(s)), names_of(s), levels_of(s))
+    picked = s.gather(rows.reindex(index).fill_null(-1).astype(DType.INT64))
+    picked.name = s.name
+    return with_levels(picked, names_of(out), levels_of(out))
+
+
+def _imported(
+    data: object, dtype: DType | int | builtins.str | pa.DataType | None
+) -> Series | None:
+    """A copy of the column ``data`` with its name, in ``dtype`` when there is one;
+    None when ``data`` is no column."""
+    if dtype is not None and (items := raw_items(data)) is not None:
+        out = Series.from_list(items, dtype)
+        if isinstance(name := getattr(data, "name", None), str):
+            out.name = name
+        return out
+    column = _column_of(data, copy=True)
+    return column if column is None or dtype is None else _of_dtype(column, dtype)
+
+
+def _of_dtype(s: Series, dtype: DType | int | builtins.str | pa.DataType) -> Series:
+    """The values of the imported ``s`` in ``dtype``, each as
+    :meth:`Series.from_list` takes it: a value that does not fit is an error,
+    where a cast wraps it. A column of times never becomes a list, which would
+    drop its nanoseconds."""
+    if _list_element(dtype) is None:
+        kind, unit, zone = _list_dtype(dtype)
+        if kind == s.dtype and not unit:
+            return s
+        if kind == s.dtype:
+            if kind == DType.TIMESTAMP:
+                check_zone(bool(s.timezone), zone, s.dtype.name.lower())
+            out = _in_dtype(s, dtype)
+            if not out.dt.as_unit(unit_letters(s.time_unit)).cast("int64").equals(s.cast("int64")):
+                raise ValueError(f"Series: a value is finer than the unit of {dtype}")
+            return out
+        if kind == DType.INT64 and s.type in _TIMED:
+            # The ticks, as pandas.
+            out = s._cast(int(kind))
+        elif unit:
+            out = Series.from_list(s.to_list(), dtype)
+        else:
+            out = _as_kind(s, kind)
+    else:
+        from ._loc import _TIMES, _in_type_of
+
+        like = _typed_list_like(cast(_Item, _list_element(dtype)))
+        items = s.child(0).dtype if s.num_children() == 1 else None
+        to = like.child(0).dtype
+        # Python times hold no nanoseconds.
+        if _has_times(s) or items == to or _TIMES.issuperset((items, to)):
+            out = _in_type_of(s, like)
+        else:
+            out = Series.from_list(s.to_list(), dtype)
+    out.name = s.name
+    return out
+
+
+def _is_series(value: object, *libraries: str) -> bool:
+    """Whether ``value`` is a Series of one of ``libraries``; none is imported."""
+    loaded = [sys.modules[name] for name in libraries if name in sys.modules]
+    return any(isinstance(value, library.Series) for library in loaded)
+
+
+def _is_numpy(value: object) -> TypeGuard[npt.NDArray[np.generic]]:
+    """Whether ``value`` is a NumPy array, masked or not."""
+    numpy = sys.modules.get("numpy")
+    return numpy is not None and isinstance(value, numpy.ndarray)
+
+
+def _column_of(value: object, copy: bool) -> Series | None:
+    """The values of ``value`` as a column when it holds one for each row: a
+    Series, a list, tuple or range, a 1-D NumPy array, a pandas Series, flat
+    Index or array, a polars Series or an Arrow array. ``None`` for any other
+    value. The index of a pandas Series is left out. Without ``copy`` the column
+    can borrow the memory of ``value``, and it always shares that of a polars Series
+    or an Arrow array, whose data does not change. ``TypeError`` for values no column
+    holds."""
+    if isinstance(value, Series):
+        return value
+    if isinstance(value, (list, tuple, range)):
+        return Series.from_list(value)
+    pd = sys.modules.get("pandas")
+    if pd is not None:
+        flat = isinstance(value, pd.Index) and not isinstance(value, pd.MultiIndex)
+        if flat or isinstance(value, pd.api.extensions.ExtensionArray):
+            value = pd.Series(value, copy=False)
+        if isinstance(value, pd.Series):
+            return Series._from_pandas_values(value.copy() if copy else value)
+    pl = sys.modules.get("polars")
+    if pl is not None and isinstance(value, pl.Series):
+        return Series.from_polars(value)
+    if _is_numpy(value):
+        try:
+            return Series.from_numpy(value.copy() if copy else value)
+        except (BufferError, RuntimeError) as e:
+            raise TypeError(f"cannot import a NumPy array of dtype {value.dtype}") from e
+    if hasattr(value, "__arrow_c_array__") or hasattr(value, "__arrow_c_stream__"):
+        return Series.from_arrow(cast("pa.Array", value))
+    return None
 
 
 def _python_scalars(values: list[object]) -> list[object]:

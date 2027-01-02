@@ -46,6 +46,8 @@ assert_type(df.filter(mask), DataFrame)
 assert_type(df.select("x"), DataFrame)
 assert_type(df.rename({"x": "y"}), DataFrame)
 assert_type(df.with_column("z", df["x"]), DataFrame)
+assert_type(df.assign(a=[1, None], b=[[1], [2]], c=mask, d=range(2), e=1.5), DataFrame)
+assert_type(df.with_columns(a=(1, 2), b="x", c=None), DataFrame)
 assert_type(df.copy(), DataFrame)
 assert_type(df.share(), DataFrame)
 

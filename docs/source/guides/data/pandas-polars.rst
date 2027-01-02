@@ -334,16 +334,32 @@ when the rounded wall time happens twice or never, as pandas does.
    ts.between_time("09:00", "17:00", inclusive="left")
    ts.asfreq("1min", method="ffill")
 
-Several columns can be assigned at once from a frame or a list of Series.
+A column can be assigned from a list, a NumPy array, or a pandas ``Series``, ``Index`` or array, one value for each row.
+The values go in by position: the labels of a ``Series`` are not read, unlike in pandas.
+A write to some of the rows keeps the type of the column, and a value that does not fit that type is a ``TypeError``.
+This holds for the items of a list column and the fields of a struct column too, where a ``dict`` is one value.
+Only a float may round, when it goes into a smaller float type.
+A list with a pandas ``Timestamp`` or ``Timedelta`` that counts nanoseconds gives a column in nanoseconds.
+
+.. code-block:: python
+
+   df["a"] = np.array([1, 2, 3], dtype="uint32")   # a uint32 column
+   df.loc[[2, 0], "a"] = [30, 10]                  # row 2 gets 30, row 0 gets 10
+   df = df.assign(b=pd.Categorical(["x", "y", "x"]))
+
+Several columns can be assigned at once from a frame, a list of Series or a 2-D array.
 The targets and the value's columns pair by position.
 The value's own names are ignored, as in pandas.
 A target that does not exist is added.
+A list or a 1-D array gives each target one value for all its rows, so it needs as many values as there are targets.
 A count or row mismatch is a ``ValueError`` that names it before any column changes.
 
 .. code-block:: python
 
    df[["a", "b"]] = other[["x", "y"]]          # a gets x, b gets y
    df[["p", "q"]] = [s1, s2]                   # one Series per target
+   df[["p", "q"]] = [1, 2]                     # p is 1 in every row, q is 2
+   df.loc[0, ["p", "q"]] = [3, 4]              # row 0 only
    df.loc[mask, ["a", "b"]] = selected         # the selected rows only
 
 Replace

@@ -6,6 +6,8 @@
 #include <dftracer/utils/dstd/thread.h>
 
 #include <atomic>
+#include <mutex>
+#include <thread>
 #include <utility>
 
 // Tables that many writers save, each one partition of them.
@@ -740,31 +742,77 @@ TEST_CASE("readers go on while writers and compact change the partitions") {
     const DataFrame want =
         joined(rows_of(0, LARGE), rows_of(1), rows_of(2), rows_of(3));
     std::atomic<bool> is_done{false};
-    std::atomic<int> failures{0};
+    std::mutex lock;
+    dstd::String failures;
+    const auto note = [&](dstd::StringView what, dstd::StringView why) {
+        const std::lock_guard held(lock);
+        dstd::fmt_append<"{}: {}\n">(failures, what, why);
+    };
     std::atomic<int> loads{0};
     dstd::Vector<dstd::Thread> readers;
     for (int t = 0; t < 2; ++t)
         readers.emplace_back([&] {
             while (!is_done.load()) {
                 const auto got = load(path, "t");
-                if (!got || !same_frame(*got, want)) ++failures;
+                if (!got)
+                    note("load", got.error().message());
+                else if (!same_frame(*got, want))
+                    note("load", "other rows");
                 ++loads;
             }
         });
     dstd::Vector<dstd::Thread> writers;
     for (std::uint64_t n = 0; n < COUNT; ++n)
         writers.emplace_back([&, n] {
-            for (int i = 0; i < 6; ++i)
-                if (!save_part(path, rows_of(n, n == 0 ? LARGE : SMALL), n))
-                    ++failures;
+            for (int i = 0; i < 6; ++i) {
+                const auto saved =
+                    save_part(path, rows_of(n, n == 0 ? LARGE : SMALL), n);
+                if (!saved) note("save", saved.error().message());
+            }
         });
     for (int i = 0; i < 6; ++i)
-        if (!artifact::compact(path)) ++failures;
+        if (const auto done = artifact::compact(path); !done)
+            note("compact", done.error().message());
     for (dstd::Thread& t : writers) t.join();
     is_done.store(true);
     for (dstd::Thread& t : readers) t.join();
-    CHECK(failures.load() == 0);
+    CHECK(failures == "");
     CHECK(loads.load() > 0);
+}
+
+TEST_CASE("a reader follows a link while compact replaces its file") {
+    ScopedTestDir dir("artifact_part_link");
+    const dstd::Path path = dir.file("a.dfa");
+    const DataFrame want = rows_of(0, LARGE);
+    require_ok(save_part(path, want, 0, 1), "save");
+    // The part files lie beside the file, not beside the link.
+    const dstd::Path folder = dir.file("links");
+    require_ok(dstd::fs::create_directory(folder), "create_directory");
+    const dstd::Path link = folder / "b.dfa";
+    if (!dftu_utils_test::has_symlink(path, link)) return;
+    std::atomic<bool> is_done{false};
+    std::atomic<int> loads{0};
+    dstd::String failure;
+    dstd::Thread reader([&] {
+        while (!is_done.load()) {
+            const auto got = load(link, "t");
+            if (!got)
+                failure = got.error().message();
+            else if (!same_frame(*got, want))
+                failure = "other rows";
+            ++loads;
+        }
+    });
+    while (loads.load() == 0) std::this_thread::yield();
+    int refused = 0;
+    for (int i = 0; i < 20; ++i) {
+        refused += !save_part(path, want, 0);
+        refused += !artifact::compact(path);
+    }
+    is_done.store(true);
+    reader.join();
+    CHECK(refused == 0);
+    CHECK(failure == "");
 }
 
 // Every step that changes the disk fails once, in each state that the file can

@@ -109,6 +109,10 @@ dstd::Result<void> sync_file(const dstd::File& file,
 /// Makes a new or renamed file at @p path, which is absolute, durable.
 dstd::Result<void> sync_folder_of(dstd::PathView path);
 
+/// Opens the file at @p path to read it. While @ref rename_over replaces it,
+/// Windows can have no file of that name for a moment.
+dstd::Result<dstd::File> open_to_read(dstd::PathView path);
+
 /// Makes a new file at @p path and opens it for reads and writes. An error when
 /// the name is taken.
 dstd::Result<dstd::File> create_file(dstd::PathView path, std::uint32_t mode);

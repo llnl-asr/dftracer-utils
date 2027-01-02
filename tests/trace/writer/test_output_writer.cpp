@@ -359,7 +359,7 @@ bool has_name(dstd::PathView dir, dstd::StringView name) {
 int rename_tries() {
     static const int s_tries = [] {
         int tries = 1;
-        while (dstd::internal::wait_to_move_dir(tries - 1)) ++tries;
+        while (dstd::internal::wait_to_retry(tries - 1)) ++tries;
         return tries;
     }();
     return s_tries;

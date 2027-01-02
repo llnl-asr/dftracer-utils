@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/open_dirs.h>
 
 #include <algorithm>
 #include <atomic>
@@ -176,6 +177,12 @@ dstd::Result<void> sync_folder_of(dstd::PathView path) {
     count(g_syncs);
     coro::BlockingRegion blocking;
     return dstd::fs::sync_directory(path.parent());
+}
+
+dstd::Result<dstd::File> open_to_read(dstd::PathView path) {
+    coro::BlockingRegion blocking;
+    return dstd::internal::retry_on(dstd::Condition::NotFound,
+                                    [&] { return dstd::File::open(path, {}); });
 }
 
 dstd::Result<dstd::File> create_file(dstd::PathView path, std::uint32_t mode) {

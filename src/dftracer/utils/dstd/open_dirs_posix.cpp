@@ -25,6 +25,6 @@ bool internal::can_move_open_dirs() noexcept { return true; }
 
 #endif
 
-bool internal::wait_to_move_dir(int /*attempt*/) noexcept { return false; }
+bool internal::wait_to_retry(int /*attempt*/) noexcept { return false; }
 
 }  // namespace dftracer::utils::dstd

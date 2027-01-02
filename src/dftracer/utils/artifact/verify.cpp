@@ -799,7 +799,7 @@ class Checker {
 
 dstd::Result<Report> verify_file(dstd::PathView path, coro::CancelView cancel) {
     DFTRACER_UTILS_TRY(const dstd::Path resolved, resolve(path));
-    DFTRACER_UTILS_TRY(dstd::File opened, dstd::File::open(resolved, {}));
+    DFTRACER_UTILS_TRY(dstd::File opened, open_to_read(resolved));
     const auto file = dstd::make_shared<const dstd::File>(std::move(opened));
     Report report;
     const auto state = read_file_state(*file);

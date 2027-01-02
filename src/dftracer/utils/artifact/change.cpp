@@ -11,6 +11,7 @@
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/hash/hex64.h>
+#include <dftracer/utils/dstd/open_dirs.h>
 
 #include <algorithm>
 
@@ -74,7 +75,22 @@ dstd::Result<dstd::Path> resolve(dstd::PathView path) {
         return common::make_error<"a file needs a name">(
             ErrorCode::InvalidArgument);
     coro::BlockingRegion blocking;
-    return dstd::fs::weakly_canonical(path);
+    auto resolved = dstd::fs::weakly_canonical(path);
+    // A link stays in the path when its file is missing, as it can be for a
+    // moment while Windows replaces it.
+    const auto is_link = [&] {
+        const auto stat = dstd::fs::lstat(*resolved);
+        return stat && stat->kind == dstd::fs::FileKind::Symlink;
+    };
+    int attempt = 0;
+    for (; resolved && is_link() && dstd::internal::wait_to_retry(attempt);
+         ++attempt)
+        resolved = dstd::fs::weakly_canonical(path);
+    // The file can come back later, and the link is not its name.
+    if (attempt > 0 && resolved && is_link())
+        return common::make_error<"the file of the link {} is not there">(
+            ErrorCode::NotFound, path.str());
+    return resolved;
 }
 
 dstd::Path private_path(dstd::PathView path) {

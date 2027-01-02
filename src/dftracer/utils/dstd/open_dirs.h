@@ -4,6 +4,8 @@
 
 #include <dftracer/utils/dstd/error.h>
 
+#include <utility>
+
 namespace dftracer::utils::dstd::internal {
 
 /// True when a directory can be renamed while a file or directory in it is
@@ -11,23 +13,28 @@ namespace dftracer::utils::dstd::internal {
 /// is. An entry in use can be removed on every system.
 bool can_move_open_dirs() noexcept;
 
-/// Waits before the retry `attempt`, from 0, of a rename of a directory that
-/// this process has closed. A virus scanner or an indexer may still hold a file
-/// in it for a moment. False when a retry cannot help.
-bool wait_to_move_dir(int attempt) noexcept;
+/// Waits before the retry `attempt`, from 0, of a call that another process can
+/// fail for a moment. False when a retry cannot help.
+bool wait_to_retry(int attempt) noexcept;
 
-/// The result of `move`, a rename of a directory that this process has closed,
-/// run again while @ref wait_to_move_dir allows it.
+/// The result of `call`, run again while its error is `condition` and
+/// @ref wait_to_retry allows it.
+template <class Call>
+auto retry_on(Condition condition, Call call) {
+    auto result = call();
+    for (int attempt = 0; !result.has_value() && result.error().is(condition) &&
+                          wait_to_retry(attempt);
+         ++attempt) {
+        result = call();
+    }
+    return result;
+}
+
+/// The result of `move`, a rename of a directory that this process has closed.
+/// A virus scanner or an indexer may still hold a file in it for a moment.
 template <class Move>
 auto move_closed_dir(Move move) {
-    auto moved = move();
-    for (int attempt = 0;
-         !moved.has_value() && moved.error().is(Condition::Io) &&
-         wait_to_move_dir(attempt);
-         ++attempt) {
-        moved = move();
-    }
-    return moved;
+    return retry_on(Condition::Io, std::move(move));
 }
 
 }  // namespace dftracer::utils::dstd::internal

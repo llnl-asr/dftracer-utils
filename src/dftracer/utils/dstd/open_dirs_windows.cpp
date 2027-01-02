@@ -10,7 +10,7 @@ void detail::refuse_open_dir_moves(bool /*refuse*/) noexcept {}
 
 bool internal::can_move_open_dirs() noexcept { return false; }
 
-bool internal::wait_to_move_dir(int attempt) noexcept {
+bool internal::wait_to_retry(int attempt) noexcept {
     // 255 ms in all.
     constexpr int ATTEMPTS = 8;
     if (attempt >= ATTEMPTS) return false;

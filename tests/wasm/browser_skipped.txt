@@ -6,6 +6,7 @@ artifact/test_changes: a file with two names cannot change
 artifact/test_lock: a second name that a crash left does no harm
 artifact/test_part_files: a drop gives no new time to what a link names
 artifact/test_part_files: a parts folder that is a link is read and never cleaned
+artifact/test_partitions: a reader follows a link while compact replaces its file
 common/test_spill_dir: a TMPDIR that is only /tmp is nobody's choice
 dstd/test_dir: Dir lists names and kinds without a stat
 dstd/test_dir: Dir opens its own handle and refuses a symlink when asked

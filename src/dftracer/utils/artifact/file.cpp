@@ -42,7 +42,7 @@ dstd::Result<File> File::open(dstd::PathView path, OpenOptions options) {
     // A symlink on the way can change, so the file and the folder of its
     // partitions come from one look at it.
     DFTRACER_UTILS_TRY(const dstd::Path resolved, detail::resolve(path));
-    auto file = dstd::File::open(resolved, {});
+    auto file = detail::open_to_read(resolved);
     if (!file) return file.error();
     auto state = detail::read_file_state(*file);
     if (!state)

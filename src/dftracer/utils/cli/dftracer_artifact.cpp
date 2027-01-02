@@ -562,13 +562,16 @@ dstd::Result<void> add_rows(const ArtifactArgs& cli, artifact::Writer& writer) {
         {.partition = cli.partition, .num_partitions = cli.num_partitions});
 }
 
+dstd::Result<void> add_item(const ArtifactArgs& cli, artifact::Writer& writer) {
+    if (is_given(cli.text)) return writer.add_note(cli.name(), cli.text);
+    if (cli.is_table) return add_rows(cli, writer);
+    return add_file(cli, writer);
+}
+
 dstd::Result<int> run_save(const ArtifactArgs& cli) {
     DFTRACER_UTILS_TRY(artifact::Writer writer,
                        artifact::Writer::open(cli.file()));
-    DFTRACER_UTILS_TRY_VOID(is_given(cli.text)
-                                ? writer.add_note(cli.name(), cli.text)
-                            : cli.is_table ? add_rows(cli, writer)
-                                           : add_file(cli, writer));
+    DFTRACER_UTILS_TRY_VOID(add_item(cli, writer));
     DFTRACER_UTILS_TRY_VOID(writer.commit());
     return 0;
 }

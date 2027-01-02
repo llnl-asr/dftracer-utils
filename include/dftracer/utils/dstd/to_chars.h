@@ -26,10 +26,11 @@
 #define DFTRACER_UTILS_FP_TO_CHARS_UNAVAILABLE 1
 #endif
 
-// libc++ has no floating-point std::from_chars before LLVM 20, whatever the
-// deployment target.
-#if defined(DFTRACER_UTILS_FP_TO_CHARS_UNAVAILABLE) || \
-    (defined(_LIBCPP_VERSION) && _LIBCPP_VERSION < 200000)
+// libc++ has no floating-point std::from_chars before LLVM 20, and Apple's
+// needs macOS 26.
+#if defined(DFTRACER_UTILS_FP_TO_CHARS_UNAVAILABLE) ||        \
+    (defined(_LIBCPP_VERSION) && _LIBCPP_VERSION < 200000) || \
+    (defined(__APPLE__) && __MAC_OS_X_VERSION_MIN_REQUIRED < 260000)
 #define DFTRACER_UTILS_FP_FROM_CHARS_UNAVAILABLE 1
 #endif
 

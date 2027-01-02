@@ -295,6 +295,14 @@ Both suites are the gate for every commit; run them one after the other,
 not side by side (the two builds compete for cores and the slow tests time
 out).
 
+A full suite writes more than 100 GB to disk, so on macOS it starts only with
+``DFTRACER_UTILS_FULL_SUITE=1``, to spare the SSD.
+A part of it, such as ``ctest -R <regex>`` or one pytest file, always runs.
+``scripts/watch_writes.py`` watches each run and stops a test that writes more than 20 GB.
+``DFTRACER_UTILS_TEST_MAX_WRITE_GB`` changes that limit.
+At the end it lists the tests that wrote more than 1 GB, for ctest also in
+``Testing/Temporary/Writes.txt`` of the build directory.
+
 Sanitizers
 ~~~~~~~~~~
 

@@ -221,10 +221,9 @@ dstd::Result<Series> index_column(std::int64_t n, At at) {
 template <class P>
 void sort_first(P* p, std::size_t num, std::size_t k) {
     if (k == 0 || num < 2) return;
-    if (k >= num)
-        vqsort(p, num);
-    else
-        hwy::VQPartialSort(p, num, k, hwy::SortAscending());
+    if (k >= num) return vqsort(p, num);
+    touch_keys(p, num);
+    hwy::VQPartialSort(p, num, k, hwy::SortAscending());
 }
 
 // The first k of n packed words in sorted order, a run at a time: each run

@@ -120,6 +120,15 @@ set_tests_properties(c_abi_guard PROPERTIES RUN_SERIAL TRUE)
 # compiler for every number, so a shape change shows as one changed line.
 # python3 is required and not optional: without it there is no manifest.
 find_package(Python3 3.8 COMPONENTS Interpreter REQUIRED)
+
+if(UNIX)
+  configure_file(cmake/watch_writes.cmake.in
+                 ${CMAKE_BINARY_DIR}/watch_writes.cmake @ONLY)
+  set_property(
+    DIRECTORY ${PROJECT_SOURCE_DIR}
+    APPEND
+    PROPERTY TEST_INCLUDE_FILES ${CMAKE_BINARY_DIR}/watch_writes.cmake)
+endif()
 file(GLOB_RECURSE DFTRACER_UTILS_ABI_HEADER_DEPS
      ${CMAKE_SOURCE_DIR}/include/dftracer/*.h)
 set(PLUGIN_ABI_MANIFEST_SRC

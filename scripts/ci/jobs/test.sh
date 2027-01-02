@@ -55,10 +55,10 @@ run() {
   if [[ -n "$coverage" ]]; then
     COVERAGE_SUITE="$suite" scripts/coverage.sh --test-only
   elif [[ "$suite" == cpp ]]; then
-    local skip="${CI_SKIP_TESTS:-}"
-    # The job `naming` runs it on Linux.
-    if [[ "$(uname)" == Linux ]]; then skip="^naming\$${skip:+|$skip}"; fi
-    ctest --preset tests -j "$(getconf _NPROCESSORS_ONLN)" --no-tests=error ${skip:+-E "$skip"}
+    # The job `naming` checks all headers on Linux.
+    if [[ "$(uname)" == Darwin ]]; then scripts/check_naming.sh . build/build-tests --mac; fi
+    ctest --preset tests -j "$(getconf _NPROCESSORS_ONLN)" --no-tests=error \
+      -E "^naming\$${CI_SKIP_TESTS:+|$CI_SKIP_TESTS}"
   else
     make test-py RUN_TY=1 PYTEST_ARGS="${mixed:+--mixed}"
   fi

@@ -408,12 +408,8 @@ TEST_CASE("a cap that refuses the flat copy still groups the views") {
     // 40 values over one index buffer and one base: the frame is small and its
     // flat copy is 40 columns of 8 bytes a row.
     constexpr std::size_t WIDE = 40;
-    Views in = make_views(ROWS, 100, false);
-    const Series num = in.values[INT].share();
-    in.values.clear();
     dstd::Vector<AggSpec> specs;
     for (std::size_t c = 0; c < WIDE; ++c) {
-        in.values.push_back(num.share());
         AggSpec sp;
         sp.op = c % 2 ? AggOp::Sum : AggOp::First;
         sp.value_col = static_cast<std::int32_t>(c);
@@ -421,49 +417,69 @@ TEST_CASE("a cap that refuses the flat copy still groups the views") {
         specs.push_back(std::move(sp));
     }
     install_runtime_parallel_backend();
-    const DataFrame want = dftu_utils_test::ok(group(flat_copy(in), specs));
-    const std::size_t copy = WIDE * 8 * static_cast<std::size_t>(ROWS);
     AggWindowProbe& probe = agg_window_probe();
-    std::uint64_t stopped = 0, halved = 0, refused = 0, finished = 0;
+    std::uint64_t stopped = 0, halved = 0, refused = 0, spilled = 0;
+    // With 8 threads and with 1.
+    std::uint64_t finished[2] = {0, 0};
     // Down to two heap pages: the text of an error takes one.
     constexpr std::size_t LEAST = std::size_t{128} << 10;
-    for (std::size_t room = copy * 9 / 10; room > LEAST; room = room * 2 / 3) {
-        CAPTURE(room);
-        const std::uint64_t at = runs();
-        const std::uint64_t stops = probe.stopped_lanes.load();
-        const std::uint64_t halvings = probe.halvings.load();
-        const std::uint64_t left = left_memory();
-        const std::size_t cap = cap_with(room);
-        const Threads pool(finished % 2 ? 1 : 8);
-        dstd::Result<DataFrame> got = [&] {
-            const CapGuard guard(cap);
-            dstd::Result<DataFrame> out = group(in, specs);
-            CHECK(memory::detail::backed_total() <= cap);
-            return out;
-        }();
-        CHECK(runs() == at + 1);
-        stopped += probe.stopped_lanes.load() - stops;
-        halved += probe.halvings.load() - halvings;
-        if (got) {
-            ++finished;
-            if (left_memory() == left)
-                check_same(*got, want);
-            else
-                check_same_groups(*got, want);
-        } else {
-            ++refused;
-            CHECK(got.error().condition() == dstd::Condition::OutOfMemory);
-            CHECK(dstd::StringView(got.error().format()).find("bytes") !=
-                  dstd::StringView::npos);
+    constexpr std::size_t MIDDLE = std::size_t{8} << 20;
+    std::size_t steps = 0;
+    // With all rows the steps below MIDDLE write gigabytes of spill.
+    for (const bool few : {false, true}) {
+        CAPTURE(few);
+        const std::int64_t rows = few ? 2 * MORSEL + 77 : ROWS;
+        Views in = make_views(rows, 100, false);
+        const Series num = in.values[INT].share();
+        in.values.clear();
+        for (std::size_t c = 0; c < WIDE; ++c) in.values.push_back(num.share());
+        const DataFrame want = dftu_utils_test::ok(group(flat_copy(in), specs));
+        const std::size_t copy = WIDE * 8 * static_cast<std::size_t>(rows);
+        for (std::size_t room = few ? MIDDLE : copy * 9 / 10;
+             room > (few ? LEAST : MIDDLE); room = room * 2 / 3) {
+            CAPTURE(room);
+            const std::uint64_t at = runs();
+            const std::uint64_t stops = probe.stopped_lanes.load();
+            const std::uint64_t halvings = probe.halvings.load();
+            const std::uint64_t left = left_memory();
+            const std::size_t cap = cap_with(room);
+            const std::uint64_t written = ops::group_by_probe().blobs_written;
+            const std::size_t one = steps++ % 2;
+            const Threads pool(one ? 1 : 8);
+            dstd::Result<DataFrame> got = [&] {
+                const CapGuard guard(cap);
+                dstd::Result<DataFrame> out = group(in, specs);
+                CHECK(memory::detail::backed_total() <= cap);
+                return out;
+            }();
+            CHECK(runs() == at + 1);
+            stopped += probe.stopped_lanes.load() - stops;
+            halved += probe.halvings.load() - halvings;
+            if (got) {
+                ++finished[one];
+                spilled += ops::group_by_probe().blobs_written - written;
+                if (left_memory() == left)
+                    check_same(*got, want);
+                else
+                    check_same_groups(*got, want);
+            } else {
+                ++refused;
+                CHECK(got.error().condition() == dstd::Condition::OutOfMemory);
+                CHECK(dstd::StringView(got.error().format()).find("bytes") !=
+                      dstd::StringView::npos);
+            }
         }
+        // Few rows leave the lanes little room next to their first pages.
+        if (!few) CHECK(finished[0] > 0);
+        if (!few && !SANITIZED) CHECK(finished[1] > 0);
     }
-    MESSAGE("finished " << finished << " refused " << refused << " stopped "
-                        << stopped << " halved " << halved);
-    // Few rows leave the lanes little room next to their first pages.
-    CHECK(finished > (SANITIZED ? 0 : 1));
+    MESSAGE("finished " << finished[0] + finished[1] << " refused " << refused
+                        << " stopped " << stopped << " halved " << halved
+                        << " spilled " << spilled);
     CHECK(refused > 0);
     CHECK(stopped > 0);
     CHECK(halved > 0);
+    CHECK(spilled > 0);
 }
 
 TEST_CASE("one row too large for the cap is a typed error") {

@@ -5,8 +5,11 @@ import functools
 import gc
 import os
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -26,7 +29,45 @@ def _is_wheel_file(path):
     return _WHEEL.search(path.read_text(encoding="utf-8")) is not None
 
 
+# scripts/watch_writes.py reads here which test each process of this run is in.
+_WRITES = "DFTRACER_UTILS_WRITES_FOLDER"
+_watched = None
+_WATCH = Path(__file__).parents[2] / "scripts" / "watch_writes.py"
+
+
+def _watch_writes(config):
+    """Refuses a full run on a Mac and starts the watcher of this run."""
+    global _watched
+    if sys.platform not in ("linux", "darwin") or not _WATCH.exists():
+        return
+    option = config.option
+    paths = {arg.partition("::")[0] for arg in config.args}
+    many = len(paths) > 50 or any(map(os.path.isdir, paths))
+    if many and not option.keyword and not option.collectonly:
+        full = subprocess.run([sys.executable, _WATCH, "full"], stdout=subprocess.PIPE, text=True)
+        if full.returncode:
+            raise pytest.UsageError(full.stdout.strip())
+    if os.environ.get("DFTRACER_UTILS_VALGRIND"):
+        return
+    folder = tempfile.mkdtemp(prefix="dftu-writes-")
+    Path(folder, "run").write_text(str(os.getpid()), encoding="ascii")
+    os.environ[_WRITES] = _watched = folder
+    env = {name: value for name, value in os.environ.items() if name != "LD_PRELOAD"}
+    command = [sys.executable, _WATCH, "pytest", str(os.getpid()), folder]
+    subprocess.run(command, env=env, stdin=subprocess.DEVNULL, check=True)
+
+
+@functools.cache
+def _open_writes(folder, pid):
+    return os.open(os.path.join(folder, str(pid)), os.O_WRONLY | os.O_CREAT, 0o600)
+
+
 def pytest_configure(config):
+    if not hasattr(config, "workerinput"):
+        os.environ.pop(_WRITES, None)
+    # With -n and a folder above this one only the workers read this file.
+    if _WRITES not in os.environ:
+        _watch_writes(config)
     # Capture is off here, so descriptor 2 is still the real stderr.
     try:
         from dftracer.utils.dftracer_utils_ext import _set_fatal_fd
@@ -52,8 +93,16 @@ def pytest_configure(config):
     )
 
 
+def pytest_unconfigure(config):
+    if _watched:
+        os.environ.pop(_WRITES, None)
+        shutil.rmtree(_watched, ignore_errors=True)
+
+
 def pytest_terminal_summary(terminalreporter):
     env = os.environ
+    if _WRITES in env and (report := Path(env[_WRITES], "report")).is_file():
+        terminalreporter.write(report.read_text(encoding="utf-8"))
     if env.get("DFTRACER_UTILS_VALGRIND") or env.get("DFTRACER_UTILS_COVERAGE"):
         cases = "fewer, for Valgrind or coverage"
     elif env.get("DFTRACER_UTILS_QUICK_TESTS") == "1":
@@ -65,6 +114,10 @@ def pytest_terminal_summary(terminalreporter):
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)
 def pytest_runtest_protocol(item):
+    if folder := os.environ.get(_WRITES):
+        # One write of one length, so the watcher never reads half a name.
+        name = item.nodeid.encode()[:500].ljust(500)
+        os.pwrite(_open_writes(folder, os.getpid()), name, 0)
     run_id = getattr(item.config, "workerinput", {}).get("testrunuid")
     if run_id is None:
         return (yield)

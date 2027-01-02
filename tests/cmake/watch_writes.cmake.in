@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+# ctest reads this once, before it runs a test.
+execute_process(
+  COMMAND
+    sh -c
+    "exec '@Python3_EXECUTABLE@' '@PROJECT_SOURCE_DIR@/scripts/watch_writes.py' ctest $PPID Testing/Temporary/Writes.txt"
+  WORKING_DIRECTORY "@PROJECT_BINARY_DIR@"
+  RESULT_VARIABLE result)
+if(NOT result EQUAL 0)
+  message(FATAL_ERROR "scripts/watch_writes.py did not let this run of ctest start.")
+endif()

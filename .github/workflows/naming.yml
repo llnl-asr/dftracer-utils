@@ -1,6 +1,6 @@
 name: Naming
 
-# The Linux test jobs leave the ctest `naming` out; the macOS one runs it.
+# The Linux test jobs leave the ctest `naming` out; the macOS one checks only the headers with macOS code.
 on:
   workflow_call:
 

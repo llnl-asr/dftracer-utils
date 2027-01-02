@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 // The @NAME@ sink plugin, made by `dftracer_plugin new`.
 #include <dftracer/utils/dataframe/c_api.h>
+#include <dftracer/utils/dstd/file.h>
+#include <dftracer/utils/dstd/file_buffer.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/plugins/plugin.h>
 
+#include <array>
 #include <cstdint>
-#include <cstdio>
+#include <utility>
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::plugins;
@@ -16,33 +19,30 @@ namespace {
 
 class LineWriter : public SinkWriter {
    public:
-    explicit LineWriter(std::FILE* file) : file_(file) {}
+    explicit LineWriter(dstd::File file) : file_(std::move(file)) {}
 
     dstd::Result<void> write(FrameView batch) override {
         for (std::int64_t row = 0; row < batch.row_count(); ++row) {
-            std::fputs("row\n", file_);
+            auto wrote = out_.write(dstd::ByteView("row\n"));
+            if (!wrote) return wrote;
         }
-        if (std::ferror(file_) != 0)
-            return dstd::Unexpected(io_error("@NAME@: write failed"));
         return {};
     }
 
     dstd::Result<void> finalize() override {
-        if (file_ == nullptr)
+        if (!file_.is_open())
             return dstd::Unexpected(invalid_argument("@NAME@: already closed"));
-        std::fclose(file_);
-        file_ = nullptr;
-        return {};
+        auto flushed = out_.flush();
+        auto closed = file_.close();
+        return flushed ? closed : flushed;
     }
 
-    void abort() override {
-        if (file_ == nullptr) return;
-        std::fclose(file_);
-        file_ = nullptr;
-    }
+    void abort() override { file_.close().discard(); }
 
    private:
-    std::FILE* file_ = nullptr;
+    dstd::File file_;
+    std::array<std::uint8_t, 4096> buffer_{};
+    dstd::FileWriter out_{file_, buffer_};
 };
 
 class LineSink : public Sink {
@@ -53,11 +53,12 @@ class LineSink : public Sink {
         if (path.empty())
             return dstd::Unexpected(invalid_argument(
                 "@NAME@: bind needs the option path, e.g. path \"out.txt\""));
-        const dstd::String file_path(path);
-        std::FILE* file = std::fopen(file_path.c_str(), "wb");
-        if (file == nullptr)
-            return dstd::Unexpected(io_error("@NAME@: cannot open the output"));
-        return dstd::UniquePtr<SinkWriter>(dstd::make_unique<LineWriter>(file));
+        auto file =
+            dstd::File::open(path, {.access = dstd::Access::Write,
+                                    .creation = dstd::Creation::AlwaysNew});
+        if (!file) return dstd::Unexpected(file.error());
+        return dstd::UniquePtr<SinkWriter>(
+            dstd::make_unique<LineWriter>(std::move(*file)));
     }
 };
 

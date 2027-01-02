@@ -2,6 +2,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <binaries/cli_tool.h>
 #include <dftracer/utils/dstd/cstring_view.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/span.h>
@@ -222,6 +223,21 @@ TEST_SUITE("DFTracerGenDlioConfig") {
         check_yaml_has(c.out, {"train:", "computation_time:", "reader:",
                                "preprocess_time:", "type:", "max_bound:"});
         CHECK(read_file(c.out.str()).find('\r') == dstd::String::npos);
+    }
+
+    TEST_CASE("an output that cannot be written is an error with its cause") {
+        DlioCase c;
+        c.make_trace(1, 200);
+        const auto out = c.env.dir() / "missing" / "dlio.yaml";
+        const auto result = dftu_utils_test::run_tool_result(
+            c.binary,
+            {dftu_utils_test::cli_arg(c.env.dir()), "-o",
+             dftu_utils_test::cli_arg(out), "--simulation-iterations", "2"});
+        CHECK(result.exit_code == 1);
+        CHECK(dftu_utils_test::has(
+            result.text,
+            dstd::fmt<"Failed to write {}: No such file or directory">(
+                out.str())));
     }
 
     TEST_CASE("DLIO reads the ranks in a subfolder too") {

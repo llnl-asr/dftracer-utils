@@ -744,8 +744,10 @@ TEST_CASE("the next spill removes the files of a killed process") {
         const auto child = fresh_process::run(
             is_kill ? "child: SIGKILL ends*" : "child: SIGTERM ends*", 60000);
         REQUIRE(child.announced);
-        REQUIRE(WIFSIGNALED(child.status));
-        CHECK(WTERMSIG(child.status) == (is_kill ? SIGKILL : SIGTERM));
+        // The macros of macOS cast away a const.
+        int status = child.status;
+        REQUIRE(WIFSIGNALED(status));
+        CHECK(WTERMSIG(status) == (is_kill ? SIGKILL : SIGTERM));
         const auto left = dftu_utils_test::walk_dir(dir.dir.path());
         CHECK(std::any_of(left.begin(), left.end(), [](const auto& entry) {
             return entry.kind == dstd::fs::FileKind::File;

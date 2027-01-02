@@ -9,6 +9,8 @@ on:
         type: boolean
         default: true
   workflow_dispatch:
+  push:
+    branches: [ci/try-windows]
 
 jobs:
   test:

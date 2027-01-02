@@ -8,6 +8,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
+#include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/to_chars.h>
@@ -20,9 +21,12 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <clocale>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <iterator>
 #include <limits>
 #include <random>
 #include <string>
@@ -267,6 +271,20 @@ TEST_CASE("to_chars writes integers and the shortest float that reads back") {
     check_writes(-1234, "-1234");
     check_writes(2.5, "2.5");
     check_writes(0.1f, "0.1");
+    check_writes(0.0, "0");
+    check_writes(-0.0, "-0");
+    check_writes(0x1p60, "1152921504606846976");
+    check_writes(1e22, "1e+22");
+    check_writes(100000.0, "1e+05");
+    check_writes(-0.00012, "-0.00012");
+    check_writes(1.5e-7, "1.5e-07");
+    check_writes(5e-324, "5e-324");
+    check_writes(10000.0, "10000");
+    check_writes(0.0001, "1e-04");
+    check_writes(0.001, "0.001");
+    check_writes(std::nextafter(0x1p72, 0.0), "4722366482869644689408");
+    check_writes(0x1p30f, "1073741824");
+    check_writes(1e-45f, "1e-45");
     char tiny[2];
     CHECK(dstd::to_chars(tiny, tiny + sizeof(tiny), 0.125).ec ==
           std::errc::value_too_large);
@@ -303,6 +321,112 @@ TEST_CASE("to_chars_scientific writes the fewest digits that read back") {
     char tiny[5];
     CHECK(dstd::to_chars_scientific(tiny, tiny + 4, 2.0) == nullptr);
     CHECK(dstd::to_chars_scientific(tiny, tiny + 5, 2.0) == tiny + 5);
+}
+
+#ifndef DFTRACER_UTILS_FP_TO_CHARS_UNAVAILABLE
+namespace {
+
+/// Whether both forms that we write without std::to_chars have its text, fit a
+/// buffer of just that size and leave a smaller one.
+template <class T>
+bool same_as_std(T value) {
+    constexpr char GUARD = '#';
+    char ours[40];
+    char theirs[40];
+    const auto is_same = [&](auto write, dstd::ToCharsResult want) {
+        const std::ptrdiff_t size = want.ptr - theirs;
+        std::fill(std::begin(ours), std::end(ours), GUARD);
+        return write(ours, ours + size - 1, value) == nullptr &&
+               ours[size - 1] == GUARD &&
+               write(ours, ours + size, value) == ours + size &&
+               ours[size] == GUARD &&
+               dstd::StringView(ours, ours + size) ==
+                   dstd::StringView(theirs, want.ptr);
+    };
+    char* const last = theirs + sizeof(theirs);
+    return is_same(dstd::detail::to_chars_by_printf<T>,
+                   std::to_chars(theirs, last, value)) &&
+           is_same(dstd::detail::to_chars_scientific_by_printf<T>,
+                   std::to_chars(theirs, last, value,
+                                 std::chars_format::scientific));
+}
+
+/// Counts the numbers of type T whose text differs, over all powers of two and
+/// of ten with their neighbors, whole numbers and random bits.
+template <class T, class Bits>
+int count_different() {
+    int wrong = 0;
+    const auto check = [&](T v) {
+        if (!std::isfinite(v)) return;
+        for (const T value : {v, -v}) {
+            if (same_as_std(value)) continue;
+            if (wrong++ == 0) MESSAGE("first: ", dstd::fmt<"{}">(value));
+        }
+    };
+    const auto around = [&](T v) {
+        check(v);
+        check(std::nextafter(v, T{0}));
+        check(std::nextafter(v, std::numeric_limits<T>::max()));
+    };
+    using Limits = std::numeric_limits<T>;
+    for (int e = Limits::min_exponent - Limits::digits;
+         e < Limits::max_exponent; ++e)
+        around(std::ldexp(T{1}, e));
+    for (int e = Limits::min_exponent10 - Limits::max_digits10;
+         e <= Limits::max_exponent10; ++e)
+        for (int lead = 1; lead < 10; ++lead) {
+            const double v = lead * std::pow(10.0, e);
+            if (v <= static_cast<double>(Limits::max()))
+                around(static_cast<T>(v));
+        }
+    std::mt19937_64 random(11);
+    for (int i = 0; i < 100000; ++i) {
+        check(std::bit_cast<T>(static_cast<Bits>(random())));
+        check(static_cast<T>(random() >> random() % 64));
+        check(static_cast<T>(random() % 1000000) / T{1000});
+    }
+    return wrong;
+}
+
+}  // namespace
+
+TEST_CASE("without std::to_chars a number has the same text") {
+    CHECK(count_different<double, std::uint64_t>() == 0);
+    CHECK(count_different<float, std::uint32_t>() == 0);
+}
+#endif
+
+TEST_CASE("the locale does not change the text of a number") {
+    const dstd::String before = std::setlocale(LC_NUMERIC, nullptr);
+    const bool has_comma =
+        std::setlocale(LC_NUMERIC, "de_DE.UTF-8") != nullptr &&
+        *std::localeconv()->decimal_point == ',';
+    const auto restore =
+        dstd::defer([&] { std::setlocale(LC_NUMERIC, before.c_str()); });
+    if (!has_comma) {
+        MESSAGE("this system has no locale with a comma: not checked");
+        return;
+    }
+    check_writes(1.5, "1.5");
+    check_writes(0.1f, "0.1");
+    CHECK(dstd::fixed_text(2.5) == "2.500000");
+#if defined(__APPLE__) || !defined(DFTRACER_UTILS_FP_FROM_CHARS_UNAVAILABLE)
+    double read = 0;
+    CHECK(dstd::from_chars("2.5", read).ec == std::errc{});
+    CHECK(read == 2.5);
+#endif
+#ifdef __APPLE__
+    const auto fallback = [](auto value) {
+        char buf[40];
+        char* const end =
+            dstd::detail::to_chars_by_printf(buf, buf + sizeof(buf), value);
+        REQUIRE(end != nullptr);
+        return dstd::String(buf, end);
+    };
+    CHECK(fallback(1.5) == "1.5");
+    CHECK(fallback(0.1f) == "0.1");
+    CHECK(fallback(0x1p60) == "1152921504606846976");
+#endif
 }
 
 TEST_CASE("exact_fixed_text has six decimals only when they read back") {

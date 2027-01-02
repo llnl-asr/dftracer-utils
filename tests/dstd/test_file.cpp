@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/file_buffer.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -11,22 +12,30 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/temp_dir.h>
 #include <dftracer/utils/dstd/temp_file.h>
+#include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
+#include <file_faults.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <testing_utilities.h>
 
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <utility>
 
 using namespace dftracer::utils;
 
 namespace {
+
+using dftu_utils_test::FileCall;
+using dftu_utils_test::FileFault;
 
 dstd::Path in(const dftu_utils_test::ScopedTestDir& dir,
               dstd::StringView name) {
@@ -624,3 +633,82 @@ TEST_CASE("touch gives the file the time of now") {
     CHECK(*dstd::fs::read_file(path) == "text");
     CHECK_FALSE(dstd::File().touch());
 }
+
+#if DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("a File reports a failed close and takes an interrupted one") {
+    for (const FileFault fault : {FileFault::Failed, FileFault::Interrupted}) {
+        CAPTURE(static_cast<int>(fault));
+        auto temp = dstd::TempFile::create();
+        REQUIRE(temp);
+        dftu_utils_test::PlannedFault close(FileCall::Close, fault);
+        CHECK(temp->file().close().has_value() ==
+              (fault == FileFault::Interrupted));
+        CHECK(close.was_taken());
+        CHECK_FALSE(temp->file().is_open());
+    }
+}
+
+TEST_CASE("interrupted and short writes of a File lose no byte") {
+    auto temp = dstd::TempFile::create();
+    REQUIRE(temp);
+    auto& file = temp->file();
+    const dstd::ByteView parts[] = {{"", 0}, {"abc", 3}, {"de", 2}, {"f", 1}};
+    dftu_utils_test::CutWrites cut;
+    for (std::uint64_t at = 0; at < 60; at += 12) {
+        REQUIRE(file.write_all_at(at, {"012345", 6}));
+        REQUIRE(file.write_all_vectored_at(at + 6, parts));
+    }
+    CHECK(cut.end() > 4);
+    std::uint8_t text[60];
+    REQUIRE(file.read_exact_at(0, text));
+    for (std::size_t at = 0; at < sizeof(text); at += 12)
+        CHECK(std::memcmp(text + at, "012345abcdef", 12) == 0);
+}
+
+TEST_CASE("each planned fault ends one write of another thread") {
+    auto temp = dstd::TempFile::create();
+    REQUIRE(temp);
+    std::atomic<bool> has_ended{false};
+    std::atomic<int> empty_count{0};
+    dstd::Vector<dstd::Thread> writers;
+    for (int i = 0; i < 4; ++i) {
+        writers.emplace_back([&] {
+            while (!has_ended) {
+                const auto wrote = temp->file().write_at(0, {"a", 1});
+                if (wrote && *wrote == 0) ++empty_count;
+            }
+        });
+    }
+    int taken_count = 0;
+    // A yield is slow when the threads outnumber the processors.
+    const auto end = dstd::steady_now() + std::chrono::seconds(2);
+    for (std::uint32_t i = 0;
+         i < 20000 && (taken_count == 0 || dstd::steady_now() < end); ++i) {
+        dftu_utils_test::PlannedFault zero(FileCall::Write, FileFault::Zero,
+                                           i % 3);
+        for (std::uint32_t spin = 0; spin < i % 50; ++spin)
+            std::this_thread::yield();
+        if (zero.was_taken()) ++taken_count;
+    }
+    has_ended = true;
+    for (dstd::Thread& writer : writers) writer.join();
+    CHECK(taken_count > 0);
+    CHECK(empty_count == taken_count);
+}
+
+TEST_CASE("a write of no byte is the error of a File") {
+    auto temp = dstd::TempFile::create();
+    REQUIRE(temp);
+    auto& file = temp->file();
+    const dstd::ByteView parts[] = {{"abc", 3}};
+    for (const bool is_vectored : {false, true}) {
+        CAPTURE(is_vectored);
+        dftu_utils_test::PlannedFault zero(FileCall::Write, FileFault::Zero);
+        const auto wrote = is_vectored ? file.write_all_vectored_at(0, parts)
+                                       : file.write_all_at(0, parts[0]);
+        REQUIRE_FALSE(wrote.has_value());
+        CHECK(wrote.error().is(dstd::Condition::Io));
+        CHECK(zero.was_taken());
+    }
+}
+#endif

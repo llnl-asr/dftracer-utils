@@ -4,6 +4,7 @@
 #include <dftracer/utils/coro/stop_token.h>
 #include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/file.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/scoped_fd.h>
 #include <dftracer/utils/dstd/string.h>
@@ -13,10 +14,15 @@
 #include <dftracer/utils/runtime/io/io_backend.h>
 #include <dftracer/utils/runtime/io/ops_posix.h>
 #include <dftracer/utils/runtime/io/socket.h>
+#include <dftracer/utils/runtime/io/thread_pool_backend.h>
+#include <dftracer/utils/runtime/io/thread_pool_file_ops.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
+#include <file_faults.h>
 #include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <small_files.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -29,6 +35,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 
 using namespace dftracer::utils;
 
@@ -1319,3 +1326,293 @@ TEST_CASE("AsyncIO - open_file reports NotFound for a missing file") {
     dftu_utils_test::ok(rt.block_on(body()));
     CHECK(is_not_found);
 }
+
+namespace {
+
+void set_flag(runtime::io::IoOp& op) noexcept {
+    static_cast<std::atomic<bool>*>(op.context)->store(true);
+}
+
+bool wait_for(const std::atomic<bool>& flag) {
+    for (int i = 0; i < 2000 && !flag; ++i) ::usleep(1000);
+    return flag;
+}
+
+/// A read of a pipe on a pool of one thread.
+class PoolRead {
+   public:
+    PoolRead() {
+        REQUIRE(::pipe(ends_) == 0);
+        REQUIRE(pool.start().has_value());
+    }
+    ~PoolRead() {
+        pool.stop();
+        ::close(ends_[0]);
+        ::close(ends_[1]);
+    }
+    PoolRead(const PoolRead&) = delete;
+    PoolRead& operator=(const PoolRead&) = delete;
+
+    void put_byte() { REQUIRE(::write(ends_[1], "x", 1) == 1); }
+    void take_byte() {
+        char byte = 0;
+        REQUIRE(::read(ends_[0], &byte, 1) == 1);
+    }
+
+    void start() {
+        op_.kind = runtime::io::IoOpKind::Read;
+        op_.handle = ends_[0];
+        op_.buffer = &byte_;
+        op_.length = 1;
+        op_.complete = &set_flag;
+        op_.context = &has_ended;
+        pool.submit(op_);
+        pool.flush();
+    }
+
+    /// Its result. A read that no cancel ends gets a byte in the end.
+    std::int64_t result() {
+        if (!wait_for(has_ended)) put_byte();
+        REQUIRE(wait_for(has_ended));
+        return op_.result;
+    }
+
+    runtime::io::ThreadPoolBackend pool{1};
+    std::atomic<bool> has_ended{false};
+
+   private:
+    int ends_[2] = {-1, -1};
+    char byte_ = 0;
+    runtime::io::IoOp op_{};
+};
+
+std::atomic<int> g_signals{0};
+
+}  // namespace
+
+TEST_CASE("AsyncIO - a cancel ends a read that a signal interrupted") {
+    PoolRead read;
+    std::atomic<bool> has_thread{false};
+    pthread_t thread{};
+    runtime::io::IoOp who{};
+    who.kind = runtime::io::IoOpKind::Call;
+    who.call = [](void* to) noexcept -> std::int64_t {
+        *static_cast<pthread_t*>(to) = ::pthread_self();
+        return 0;
+    };
+    who.call_context = &thread;
+    who.complete = &set_flag;
+    who.context = &has_thread;
+    read.pool.submit(who);
+    read.pool.flush();
+    REQUIRE(wait_for(has_thread));
+
+    struct sigaction counted{};
+    struct sigaction before{};
+    counted.sa_handler = [](int) { ++g_signals; };
+    REQUIRE(::sigaction(SIGUSR1, &counted, &before) == 0);
+    read.start();
+    ::usleep(50 * 1000);
+    for (int sent = 1; sent <= 5; ++sent) {
+        REQUIRE(::pthread_kill(thread, SIGUSR1) == 0);
+        for (int i = 0; i < 2000 && g_signals < sent; ++i) ::usleep(1000);
+        CHECK(g_signals == sent);
+        ::usleep(5 * 1000);
+    }
+    CHECK_FALSE(read.has_ended);
+    read.pool.cancel_pending();
+    CHECK(read.result() == -ECANCELED);
+    ::sigaction(SIGUSR1, &before, nullptr);
+}
+
+#if DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("AsyncIO - a close is not one of the probed operations") {
+    dftu_utils_test::PlannedFault fault(
+        dftu_utils_test::FileCall::IoOp,
+        dftu_utils_test::FileFault::Interrupted);
+    const int fd = ::dup(STDERR_FILENO);
+    auto op = runtime::io::close(fd);
+    CHECK(runtime::io::run_blocking(op) == 0);
+    CHECK_FALSE(fault.was_taken());
+    CHECK(::fcntl(fd, F_GETFD) == -1);
+}
+
+namespace {
+
+PoolRead* g_read = nullptr;
+
+void empty_and_cancel() {
+    g_read->take_byte();
+    g_read->pool.cancel_pending();
+}
+
+}  // namespace
+
+TEST_CASE("AsyncIO - an interrupted read waits again before the next try") {
+    PoolRead read;
+    g_read = &read;
+    read.put_byte();
+    dftu_utils_test::PlannedFault fault(dftu_utils_test::FileCall::IoOp,
+                                        dftu_utils_test::FileFault::Interrupted,
+                                        0, &empty_and_cancel);
+    read.start();
+    CHECK(read.result() == -ECANCELED);
+    CHECK(fault.was_taken());
+}
+
+TEST_CASE("AsyncIO - an interrupted file operation is tried again") {
+    using namespace dftracer::utils::runtime;
+    using dftu_utils_test::FileCall;
+    using dftu_utils_test::FileFault;
+    using dftu_utils_test::PlannedFault;
+    dstd::String path;
+    const int fd = temp_file(path, "0123456789");
+    // Runs `op` with an interrupted first try.
+    const auto interrupted = [](io::IoAwaitable op) {
+        PlannedFault fault(FileCall::IoOp, FileFault::Interrupted);
+        CHECK(op.await_ready());
+        CHECK(fault.was_taken());
+        return op.result;
+    };
+    char buf[16];
+    io::Buffer part[] = {{buf, 4}};
+    CHECK(interrupted(io::pread(fd, buf, 4, 2)) == 4);
+    CHECK(interrupted(io::preadv(fd, part, 2)) == 4);
+    CHECK(dstd::StringView(buf, 4) == "2345");
+    CHECK(interrupted(io::pwrite(fd, "ab", 2, 0)) == 2);
+    part[0].size = 2;
+    CHECK(interrupted(io::pwritev(fd, part, 2)) == 2);
+    CHECK(interrupted(io::lseek(fd, 0, SEEK_SET)) == 0);
+    CHECK(interrupted(io::read(fd, buf, 4)) == 4);
+    CHECK(dstd::StringView(buf, 4) == "ab23");
+    CHECK(interrupted(io::write(fd, "cd", 2)) == 2);
+    CHECK(interrupted(io::fsync(fd)) == 0);
+    CHECK(interrupted(io::ftruncate(fd, 8)) == 0);
+    CHECK(text_of(fd, "ab23cd67") == "ab23cd67");
+#if defined(__linux__)
+    const std::int64_t grown = interrupted(io::fallocate(fd, 0, 0, 9));
+    CHECK((grown == 0 || grown == -EOPNOTSUPP));
+#endif
+    auto open = io::open(path.c_str());
+    {
+        PlannedFault fault(FileCall::IoOp, FileFault::Interrupted);
+        CHECK(open.await_ready());
+        CHECK(fault.was_taken());
+    }
+    auto opened = open.await_resume();
+    REQUIRE(opened);
+
+    const auto closed = [&](FileFault fault, io::IoAwaitable op, int file) {
+        PlannedFault close(FileCall::Close, fault);
+        CHECK(op.await_ready());
+        CHECK(close.was_taken());
+        CHECK(::fcntl(file, F_GETFD) == -1);
+        return op.result;
+    };
+    const int file = opened->release();
+    CHECK(closed(FileFault::Interrupted, io::close(file), file) == 0);
+    CHECK(closed(FileFault::Failed, io::close(fd), fd) == -EIO);
+    const int socket = ::socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(closed(FileFault::Interrupted, io::close_socket(socket), socket) ==
+          0);
+    // A server ends its wait on EINTR.
+    PlannedFault fault(FileCall::IoOp, FileFault::Interrupted);
+    auto accepting = io::accept(-1);
+    CHECK(io::run_blocking(accepting) == -EINTR);
+    CHECK(fault.was_taken());
+    ::unlink(path.c_str());
+}
+
+#ifdef DFTRACER_UTILS_HAVE_IO_URING
+TEST_CASE("AsyncIO - an interrupted completion of io_uring") {
+    using namespace dftracer::utils::runtime;
+    using dftu_utils_test::FileCall;
+    using dftu_utils_test::FileFault;
+    using dftu_utils_test::PlannedFault;
+    Runtime rt(ExecutorConfig{.thread_count = 2,
+                              .io_backend_type = io::IoBackendType::IoUring});
+    io::IoBackend& backend = rt.executor()->io_backend();
+    if (!dstd::StringView(backend.name()).starts_with("io_uring")) {
+        MESSAGE("no io_uring here");
+        return;
+    }
+    dstd::String path;
+    const int fd = temp_file(path, "0123456789");
+    // From a worker, on its ring.
+    const auto on_worker = [&](const auto& make, FileCall call,
+                               FileFault fault) {
+        PlannedFault planned(call, fault);
+        std::int64_t result = -1;
+        const auto body = [&]() -> coro::CoroTask<void> {
+            io::IoAwaitable op = make();
+            result = co_await op;
+        };
+        dftu_utils_test::ok(rt.block_on(body()));
+        CHECK(planned.was_taken());
+        return result;
+    };
+    // From a thread with no ring, on the one of the backend.
+    const auto from_here = [&](const auto& make, FileCall call,
+                               FileFault fault) {
+        io::IoOp op = make();
+        PlannedFault planned(call, fault);
+        std::atomic<bool> has_ended{false};
+        op.complete = &set_flag;
+        op.context = &has_ended;
+        backend.submit(op);
+        backend.flush();
+        REQUIRE(wait_for(has_ended));
+        CHECK(planned.was_taken());
+        return op.result;
+    };
+    const auto check = [&](const auto& run) {
+        constexpr auto Interrupted = FileFault::Interrupted;
+        char buf[4] = {};
+        CHECK(run([&] { return io::pwrite(fd, "abcd", 4, 2); }, FileCall::IoOp,
+                  Interrupted) == 4);
+        CHECK(run([&] { return io::pread(fd, buf, 4, 1); }, FileCall::IoOp,
+                  Interrupted) == 4);
+        CHECK(dstd::StringView(buf, 4) == "1abc");
+        CHECK(run([&] { return io::fsync(fd); }, FileCall::IoOp, Interrupted) ==
+              0);
+        for (const FileFault fault : {Interrupted, FileFault::Failed}) {
+            const int copy = ::dup(fd);
+            CHECK(run([&] { return io::close(copy); }, FileCall::Close,
+                      fault) == (fault == Interrupted ? 0 : -EIO));
+            CHECK(::fcntl(copy, F_GETFD) == -1);
+        }
+        const int socket = ::socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(run([&] { return io::close_socket(socket); }, FileCall::Close,
+                  Interrupted) == 0);
+        CHECK(::fcntl(socket, F_GETFD) == -1);
+    };
+    check(on_worker);
+    check(from_here);
+
+    // The first try finds no file, and the second one does.
+    static const char* s_late = nullptr;
+    const dstd::String late = dstd::fmt<"{}.late">(path);
+    s_late = late.c_str();
+    {
+        PlannedFault planned(FileCall::IoOp, FileFault::Interrupted, 0,
+                             [] { ::close(::creat(s_late, 0600)); });
+        std::atomic<bool> has_ended{false};
+        io::IoOp op;
+        op.kind = io::IoOpKind::Open;
+        op.path = s_late;
+        std::construct_at(&op.open);
+        op.complete = &set_flag;
+        op.context = &has_ended;
+        backend.submit(op);
+        backend.flush();
+        REQUIRE(wait_for(has_ended));
+        CHECK(planned.was_taken());
+        CHECK(op.result == 0);
+        CHECK(::close(op.handle) == 0);
+    }
+    ::unlink(s_late);
+    ::close(fd);
+    ::unlink(path.c_str());
+}
+#endif
+#endif

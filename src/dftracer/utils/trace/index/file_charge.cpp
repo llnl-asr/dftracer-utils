@@ -48,7 +48,7 @@ void report_charges() noexcept {
         line, sizeof(line), g_file_peak.load(),
         event_cost::g_charge_peak.load(), g_build_cap.load(), g_passed.load(),
         g_extended.load(), g_outside_at_peak.load());
-    std::size_t n = std::min(made.size, sizeof(line) - 1);
+    memory::detail::report_line({line, std::min(made.size, sizeof(line) - 1)});
     for (std::size_t i = 0; i < FileCharge::MAX_POOLS; ++i) {
         const std::uint64_t held = g_pools_at_peak[i].load();
         if (held == 0) continue;
@@ -56,10 +56,10 @@ void report_charges() noexcept {
         for (std::size_t c = 0; c < POOL_NAME_BYTES; ++c)
             name[c] = g_pool_names[i][c].load(std::memory_order_relaxed);
         auto more = dstd::fmt_to<"  at build peak: {}={}\n">(
-            line + n, sizeof(line) - n, dstd::StringView{name.data()}, held);
-        n = std::min(n + more.size, sizeof(line) - 1);
+            line, sizeof(line), dstd::StringView{name.data()}, held);
+        memory::detail::report_line(
+            {line, std::min(more.size, sizeof(line) - 1)});
     }
-    memory::detail::report_line({line, n});
 }
 
 void register_report() noexcept {

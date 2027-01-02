@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/hash/splitmix64.h>
 #include <dftracer/utils/dstd/little_endian.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -27,8 +28,11 @@
 #include <dftracer/utils/store/transaction.h>
 #include <dftracer/utils/store/writer.h>
 #include <doctest/doctest.h>
+#include <file_faults.h>
 #include <memory/fallible_full.h>
 #include <memory/fresh_process.h>
+#include <short_writes.h>
+#include <small_files.h>
 #include <store/test_support.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -160,6 +164,21 @@ void write_one(Store& store) {
 }
 
 using Rows = dstd::Vector<dstd::Pair<dstd::String, dstd::String>>;
+
+/// 40 rows of 2000 bytes that no codec makes small.
+Rows rows_of_noise() {
+    Rows rows;
+    std::uint64_t seed = 1;
+    for (int i = 0; i < 40; ++i) {
+        dstd::String value;
+        while (value.size() < 2000) {
+            seed = dstd::hash::splitmix64(seed);
+            dstd::fmt_append<"{:016x}">(value, seed);
+        }
+        rows.emplace_back(dstd::fmt<"k{}">(100 + i), std::move(value));
+    }
+    return rows;
+}
 
 // Read once by the first snapshot of the process, so set before main.
 const int REFRESH_EVERY_SNAPSHOT = [] {
@@ -921,6 +940,111 @@ TEST_SUITE("store api") {
             seen = get_value(store, ns, scope, "k1000");
         }
         CHECK(seen == dstd::Optional<dstd::String>(rows[0].second));
+    }
+
+    TEST_CASE("a full disk ends a commit and the last good one stays") {
+        dftu_utils_test::ScopedTestDir dir("store_api_full");
+        const NamespaceSpec spec = spec_of("dftu.test.full");
+        const ScopeKey good = scope_of("/traces/good.pfw");
+        bool has_good = false;
+        SUBCASE("in a store with a commit") {
+            Store store = open_store(dir);
+            put_all(store, register_ns(store, spec), good, {{"k", "good"}});
+            REQUIRE(run(store.close()).has_value());
+            has_good = true;
+        }
+        SUBCASE("in a new store") {}
+
+        const Rows rows = rows_of_noise();
+        const auto write = [&](const ScopeKey& scope) -> dstd::Result<void> {
+            auto store = Store::open(dir.path());
+            if (!store) return store.error();
+            const auto ns = store->ns(spec);
+            if (!ns) return ns.error();
+            Batch batch = store->batch(*ns, scope);
+            for (const auto& [key, value] : rows)
+                batch.put(view_of(key), view_of(value));
+            auto done = run(store->commit(std::move(batch)));
+            if (done) done = run(store->flush());
+            auto closed = run(store->close());
+            if (done) return closed;
+            closed.discard();
+            return done;
+        };
+
+        int full_count = 0;
+        for (rlim_t room = 4;; room *= 2) {
+            CAPTURE(room);
+            REQUIRE(room < rlim_t{1} << 32);
+            const ScopeKey scope =
+                scope_of(dstd::fmt<"/traces/{}.pfw">(std::uint64_t{room}));
+            const auto done = [&] {
+                const dftu_utils_test::SmallFiles guard(room);
+                return write(scope);
+            }();
+            if (!done) ++full_count;
+            // An open waits for the creator of a short one.
+            const auto id = dstd::fs::file_size(dir.file("store.id"));
+            CHECK((id ? *id == 16 : id.error().is(dstd::Condition::NotFound)));
+
+            Store store = open_store(dir);
+            const Namespace ns = register_ns(store, spec);
+            if (has_good) check_get(store, ns, good, "k", "good");
+            auto snapshot = store.snapshot();
+            REQUIRE(snapshot.has_value());
+            const Rows got = collect(snapshot->scan(ns, scope, {}, {}));
+            // The commit may be whole when only the close failed.
+            if (done || !got.empty()) CHECK((got == rows));
+            const ScopeKey next = scope_of("/traces/next.pfw");
+            const dstd::String value = dstd::fmt<"{}">(std::uint64_t{room});
+            put_all(store, ns, next, {{"k", value}});
+            REQUIRE(run(store.close()).has_value());
+            check_get(store, ns, next, "k", value);
+            if (done) break;
+        }
+        CHECK(full_count > 5);
+        CHECK(write(good).has_value());
+    }
+
+    TEST_CASE("interrupted and short writes of a commit lose nothing") {
+        dftu_utils_test::ScopedTestDir dir("store_api_cut");
+        const NamespaceSpec spec = spec_of("dftu.test.cut");
+        const ScopeKey scope = scope_of("/traces/a.pfw");
+        const Rows rows = rows_of_noise();
+        {
+#if DFTRACER_UTILS_TEST_PROBES
+            dftu_utils_test::CutWrites cut;
+#endif
+            Store store = open_store(dir);
+            put_all(store, register_ns(store, spec), scope, rows);
+            const auto closed = run(store.close());
+            REQUIRE_MESSAGE(closed.has_value(), closed.error().message());
+#if DFTRACER_UTILS_TEST_PROBES
+            CHECK(cut.end() > 0);
+#endif
+        }
+        // The extents of a writer go through the backend of its runtime.
+        const ScopeKey other = scope_of("/traces/b.pfw");
+        {
+            Runtime runtime(dftu_utils_test::ShortWrites::config());
+            auto writer = dftu_utils_test::ok(
+                engine::Writer::create(dir.path(), *runtime.executor()));
+            Batch batch = writer->batch(*add_ns(*writer, spec), other, 0);
+            for (const auto& [key, value] : rows)
+                batch.put(view_of(key), view_of(value));
+            commit_ok(*writer, std::move(batch));
+            const auto closed = runtime.submit(writer->close()).get();
+            REQUIRE_MESSAGE(closed.has_value(), closed.error().message());
+            CHECK(dftu_utils_test::ShortWrites::cut > 0);
+            CHECK(dftu_utils_test::ShortWrites::interrupted > 0);
+        }
+        CHECK(store_id_of(dir).size() == 16);
+        Store store = open_store(dir);
+        const Namespace ns = register_ns(store, spec);
+        auto snapshot = store.snapshot();
+        REQUIRE(snapshot.has_value());
+        CHECK((collect(snapshot->scan(ns, scope, {}, {})) == rows));
+        CHECK((collect(snapshot->scan(ns, other, {}, {})) == rows));
     }
 
     TEST_CASE("a batch made before a close is refused after it") {

@@ -14,6 +14,7 @@
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/scoped_fd.h>
@@ -42,6 +43,8 @@
 #include <dftracer/utils/trace/views/view_definition.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -321,15 +324,25 @@ class ViewArgParse : public cli::ArgParse {
     }
 };
 
+// Drops what comes after a write that failed.
 class FileSink : public ExportSink {
    public:
-    explicit FileSink(FILE* f) : f_(f) {}
+    explicit FileSink(std::FILE* f) : f_(f) {}
     void write(dstd::StringView data) override {
-        std::fwrite(data.data(), 1, data.size(), f_);
+        if (!has_failed()) error_ = cli::write_output(f_, data);
+    }
+    bool has_failed() const { return error_ != 0; }
+
+    /// Writes out what the file still holds. Gives the errno of the first
+    /// write that failed, or 0.
+    int finish() {
+        if (!has_failed()) error_ = cli::flush_output(f_);
+        return error_;
     }
 
    private:
-    FILE* f_;
+    std::FILE* f_;
+    std::atomic<int> error_{0};
 };
 
 // Discards everything. Used by --verify to drive a scan for its event count
@@ -489,21 +502,23 @@ static bool parse_agg(dstd::StringView spec, dstd::Vector<AggSpec>& out) {
 }
 
 // Print a collect() result as one JSON object per row.
-static void print_table(FILE* out, const dataframe::DataFrame& table) {
+static void print_table(FileSink& out, const dataframe::DataFrame& table) {
     constexpr std::int64_t ROWS_PER_WRITE = 1024;
     const std::int64_t nrows = table.num_rows();
     dftracer::utils::dstd::String s;
-    for (std::int64_t r = 0; r < nrows; r += ROWS_PER_WRITE) {
+    for (std::int64_t r = 0; r < nrows && !out.has_failed();
+         r += ROWS_PER_WRITE) {
         s.clear();
         cli::append_rows_json(s, table, r, std::min(r + ROWS_PER_WRITE, nrows));
-        std::fwrite(s.data(), 1, s.size(), out);
+        out.write(s);
     }
 }
 
 // Emit the three index record families to `out` as NDJSON rows, each family
 // preceded by a header on stderr so the sections stay identifiable when the
 // data stream is redirected.
-static void emit_index_records(FILE* out, const dataframe::DataFrame& regular,
+static void emit_index_records(FileSink& out,
+                               const dataframe::DataFrame& regular,
                                const dataframe::DataFrame& aggregated,
                                const dataframe::DataFrame& counters) {
     const dstd::Pair<const char*, const dataframe::DataFrame*> families[] = {
@@ -799,8 +814,8 @@ struct ViewRun {
     dstd::Vector<ViewFile> view_files;
     dstd::Path final_output;
     dstd::SharedPtr<ScanCounter> scans;
-    FILE* out_file = nullptr;
-    FILE* out_target = nullptr;
+    /// The file of --output, null for standard output.
+    dstd::ScopedFile out_file;
     FileSink* sink = nullptr;
     ExportStats stats;
     bool verify_failed = false;
@@ -833,6 +848,8 @@ struct ViewRun {
         comm::Group& world);
     coro::CoroTask<dstd::Result<void>> run_shard_set();
     coro::CoroTask<dstd::Result<void>> run_local();
+    /// Ends the output. A part of it that is lost is an error.
+    dstd::Result<void> finish_output();
     coro::CoroTask<dstd::Result<void>> run();
 };
 
@@ -949,7 +966,7 @@ dstd::Optional<int> ViewRun::probe_duql() {
     }
     const dstd::String plan = std::move(*explained);
     if (cli->explain) {
-        std::fputs(plan.c_str(), stdout);
+        cli::write_output(stdout, plan);
         return 0;
     }
     // Sides only feed the scan filter; their lines are indented or
@@ -1126,7 +1143,7 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run_distributed_aggregate(
         View merger = configure(View::from_files({}));
         if (fg_mode) {
             dataframe::DataFrame table = View::merge_flamegraph_partials(pv);
-            print_table(out_target, table);
+            print_table(*sink, table);
             stats.events_matched = table.num_rows();
         } else if (counters) {
             auto counted = merger.merge_counter_partials(pv, *sink);
@@ -1138,9 +1155,11 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run_distributed_aggregate(
             auto windowed_result = co_await windowed_table(std::move(*merged));
             if (!windowed_result) co_return windowed_result.error();
             const dataframe::DataFrame& table = *windowed_result;
-            print_table(out_target, table);
+            print_table(*sink, table);
             stats.events_matched = table.num_rows();
         }
+        if (auto finished = finish_output(); !finished)
+            co_return finished.error();
         co_return indexed;
     };
     dstd::Result<void> merged;
@@ -1239,10 +1258,23 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run_shard_set() {
         auto windowed_result = co_await windowed_table(std::move(*merged));
         if (!windowed_result) co_return windowed_result.error();
         const dataframe::DataFrame& table = *windowed_result;
-        print_table(out_target, table);
+        print_table(*sink, table);
         stats.events_matched = table.num_rows();
     }
-    co_return dstd::Result<void>{};
+    co_return finish_output();
+}
+
+dstd::Result<void> ViewRun::finish_output() {
+    int error = sink->finish();
+    if (out_file && std::fclose(out_file.release()) != 0 && error == 0)
+        error = errno;
+    // A reader that closed its pipe wants no more.
+    if (error == 0 || error == EPIPE) return {};
+    return common::make_error<"cannot write {}: {}">(
+        common::ErrorCode::Io,
+        final_output.empty() ? dstd::StringView("standard output")
+                             : final_output.str(),
+        dstd::internal::errno_text(error));
 }
 
 coro::CoroTask<dstd::Result<void>> ViewRun::run_local() {
@@ -1294,7 +1326,7 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run_local() {
         auto collected = co_await tree.collect();
         if (!collected) co_return collected.error();
         const dataframe::DataFrame& table = *collected;
-        print_table(out_target, table);
+        print_table(*sink, table);
         stats.events_matched = table.num_rows();
     } else if (mv_mode) {
         // Build-only terminal: compute the aggregation and persist it as a
@@ -1315,7 +1347,7 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run_local() {
             co_return records.error();
         }
         auto& tr = *records;
-        emit_index_records(out_target, tr.regular, tr.aggregated, tr.counters);
+        emit_index_records(*sink, tr.regular, tr.aggregated, tr.counters);
         stats.events_matched = static_cast<std::uint64_t>(
             tr.regular.num_rows() + tr.aggregated.num_rows() +
             tr.counters.num_rows());
@@ -1327,7 +1359,7 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run_local() {
         auto collected = co_await v.collect();
         if (!collected) co_return collected.error();
         const dataframe::DataFrame& table = *collected;
-        print_table(out_target, table);
+        print_table(*sink, table);
         stats.events_matched = table.num_rows();
         stats.events_scanned = scans->events_scanned.load();
         stats.chunks_scanned = scans->chunks_scanned.load();
@@ -1346,12 +1378,15 @@ coro::CoroTask<dstd::Result<void>> ViewRun::run_local() {
         if (!written) co_return written.error();
         stats = *written;
     } else {
+        // A scan that also builds the index goes on to its end.
+        if (!will_bootstrap)
+            v = v.cancel_when([out = sink] { return out->has_failed(); });
         auto exported = co_await v.sink_json(*sink);
         if (!exported) co_return exported.error();
         stats = *exported;
     }
 
-    if (out_file) std::fflush(out_file);
+    if (auto finished = finish_output(); !finished) co_return finished.error();
 
     if (verify && write_trace) {
         const auto verify_configure = [this](View b) {
@@ -1505,7 +1540,8 @@ static coro::CoroTask<int> run_view_body(const ViewArgParse* cli, ViewRun& run,
         co_return 1;
     }
 
-    if (!save_recipe.empty()) {
+    const bool is_root = cli->comm_args.world().rank() == 0;
+    if (!save_recipe.empty() && is_root) {
         auto saved = dstd::fs::write_file(save_recipe, run.view.to_json());
         if (!saved) {
             fatal(saved.error());
@@ -1599,18 +1635,17 @@ static coro::CoroTask<int> run_view_body(const ViewArgParse* cli, ViewRun& run,
 
     // The trace-writing path owns its output through the parallel writer; only
     // the FileSink path (stdout / plain non-merge export) opens a FILE here.
-    if (!run.final_output.empty() && !run.write_trace) {
-        run.out_file = std::fopen(run.final_output.c_str(), "w");
+    // Only rank 0 writes it, and the open of a late rank would empty it.
+    if (!run.final_output.empty() && !run.write_trace && is_root) {
+        run.out_file.reset(std::fopen(run.final_output.c_str(), "w"));
         if (!run.out_file) {
             DFTRACER_UTILS_LOG_ERROR("Failed to open output file: {}",
                                      run.final_output);
             co_return 1;
         }
     }
-    dstd::ScopedFile out_owner(
-        run.out_file);  // closes out_file on any exit; not stdout
-    run.out_target = run.out_file ? run.out_file : stdout;
-    FileSink sink(run.out_target);
+    const bool is_stdout = !run.out_file;
+    FileSink sink(is_stdout ? stdout : run.out_file.get());
     run.sink = &sink;
 
     stage = ViewStage::Running;
@@ -1620,18 +1655,14 @@ static coro::CoroTask<int> run_view_body(const ViewArgParse* cli, ViewRun& run,
             co_return co_await run.run();
         });
     if (!ran) {
-        DFTRACER_UTILS_LOG_ERROR("Run failed: {}", ran.error().c_str());
+        // cli_main gives the reason for standard output.
+        if (!is_stdout || !sink.has_failed())
+            DFTRACER_UTILS_LOG_ERROR("Run failed: {}", ran.error().c_str());
         co_return 1;
     }
 
     print_summary(run.view, run.files.size(), run.stats);
 
-    if (std::fflush(run.out_target) != 0 || std::ferror(run.out_target) != 0) {
-        DFTRACER_UTILS_LOG_ERROR(
-            "Failed to write the output to {}",
-            run.out_file ? run.final_output.str() : dstd::StringView("stdout"));
-        co_return 1;
-    }
     co_return run.verify_failed ? 1 : 0;
 }
 

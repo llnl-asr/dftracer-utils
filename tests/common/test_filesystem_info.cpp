@@ -224,11 +224,14 @@ TEST_CASE("a scratch session is of the process and folder that made it") {
     const pid_t pid = ::fork();
     REQUIRE(pid >= 0);
     if (pid == 0) {
+        ::alarm(20);
         session.reset();
         ::_exit(0);
     }
     int status = 0;
     REQUIRE(::waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
     CHECK(dstd::fs::exists(made).value());
     session.reset();
     CHECK_FALSE(dstd::fs::exists(made).value());

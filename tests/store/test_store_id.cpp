@@ -10,6 +10,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/store/store_id.h>
 #include <doctest/doctest.h>
+#include <file_faults.h>
 #include <sys/wait.h>
 #include <testing_utilities.h>
 #include <unistd.h>
@@ -17,6 +18,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <thread>
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::store::detail;
@@ -103,6 +105,133 @@ TEST_CASE("threads that make one store at once agree on one id") {
         check_one_store(dir.path(), ids[0]);
     }
 }
+
+TEST_CASE("no reader sees a part of a new store.id") {
+    int whole_count = 0;
+    for (int round = 0; round < 50; ++round) {
+        dftu_utils_test::ScopedTestDir dir("store_id_whole");
+        const dstd::Path file = dir.file("store.id");
+        std::atomic<bool> has_looked{false};
+        std::atomic<bool> ended{false};
+        int parts = 0;
+        dstd::Thread reader([&] {
+            while (!ended) {
+                const auto text = dstd::fs::read_file(dstd::PathView(file));
+                if (text)
+                    ++(text->size() == STORE_ID_DIGITS ? whole_count : parts);
+                has_looked = true;
+            }
+        });
+        while (!has_looked) std::this_thread::yield();
+        dstd::Vector<std::uint64_t> ids;
+        {
+#if DFTRACER_UTILS_TEST_PROBES
+            const dftu_utils_test::CutWrites cut;
+#endif
+            ids = race_in_threads(dir.path());
+        }
+        ended = true;
+        reader.join();
+        CHECK(parts == 0);
+        REQUIRE(ids[0] != 0);
+        for (const std::uint64_t id : ids) CHECK(id == ids[0]);
+        check_one_store(dir.path(), ids[0]);
+    }
+    CHECK(whole_count > 0);
+}
+
+#if DFTRACER_UTILS_TEST_PROBES
+namespace {
+
+/// The store.id that another process puts in place while this one makes its
+/// own.
+dstd::Path g_other_file;
+
+void put_other_id() {
+    REQUIRE(
+        dstd::fs::write_file(dstd::PathView(g_other_file), "00000000000000cd")
+            .has_value());
+}
+
+}  // namespace
+
+TEST_CASE("a creator that loses the race takes the id of the winner") {
+    using dftu_utils_test::FileCall;
+    using dftu_utils_test::FileFault;
+    // The other id comes before the write, or before the close.
+    for (const FileCall at : {FileCall::Write, FileCall::Close}) {
+        // The creation of the loser goes well, or fails too.
+        for (const FileFault fault : {FileFault::None, FileFault::Failed}) {
+            dftu_utils_test::ScopedTestDir dir("store_id_lost");
+            g_other_file = dir.file("store.id");
+            std::uint64_t id = 0;
+            {
+                dftu_utils_test::PlannedFault other(at, fault, 0, put_other_id);
+                id = ensure_id(dir.path());
+                CHECK(other.was_taken());
+            }
+            CHECK(id == 0xcd);
+            check_one_store(dir.path(), 0xcd);
+        }
+    }
+}
+
+TEST_CASE("a file system that cannot rename to a new name takes a link") {
+    using dftu_utils_test::FileCall;
+    using dftu_utils_test::FileFault;
+    for (const bool is_lost : {false, true}) {
+        CAPTURE(is_lost);
+        dftu_utils_test::ScopedTestDir dir("store_id_link");
+        g_other_file = dir.file("store.id");
+        dftu_utils_test::PlannedFault refused(FileCall::Rename,
+                                              FileFault::Unsupported, 0,
+                                              is_lost ? put_other_id : nullptr);
+        const std::uint64_t id = ensure_id(dir.path());
+        CHECK(refused.was_taken());
+        REQUIRE(id != 0);
+        CHECK((id == 0xcd) == is_lost);
+        check_one_store(dir.path(), id);
+    }
+}
+
+TEST_CASE("a store.id that cannot be written leaves nothing") {
+    using dftu_utils_test::FileCall;
+    using dftu_utils_test::FileFault;
+    for (const FileCall at :
+         {FileCall::Write, FileCall::Close, FileCall::Rename}) {
+        dftu_utils_test::ScopedTestDir dir("store_id_failed");
+        {
+            dftu_utils_test::PlannedFault failed(at, FileFault::Failed);
+            CHECK(ensure_id(dir.path()) == 0);
+            CHECK(failed.was_taken());
+        }
+        CHECK(names_in(dir.path()).empty());
+        const std::uint64_t id = ensure_id(dir.path());
+        REQUIRE(id != 0);
+        check_one_store(dir.path(), id);
+    }
+}
+
+TEST_CASE("a repair that cannot be written keeps the old store.id") {
+    using dftu_utils_test::FileCall;
+    using dftu_utils_test::FileFault;
+    for (const FileCall at :
+         {FileCall::Write, FileCall::Close, FileCall::Rename}) {
+        dftu_utils_test::ScopedTestDir dir("store_id_repair_failed");
+        const dstd::Path file = dir.file("store.id");
+        REQUIRE(dstd::fs::write_file(dstd::PathView(file), "no id"));
+        {
+            dftu_utils_test::PlannedFault failed(at, FileFault::Failed);
+            CHECK(ensure_id(dir.path()) == 0);
+            CHECK(failed.was_taken());
+        }
+        CHECK(names_in(dir.path()).size() == 1);
+        const auto text = dstd::fs::read_file(dstd::PathView(file));
+        REQUIRE(text.has_value());
+        CHECK(*text == "no id");
+    }
+}
+#endif
 
 TEST_CASE("processes and threads that make one store at once agree") {
     for (int round = 0; round < 5; ++round) {

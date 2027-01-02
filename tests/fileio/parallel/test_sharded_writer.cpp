@@ -13,6 +13,7 @@
 #include <fileio/parallel/writer_support.h>
 #include <small_files.h>
 #include <sys/stat.h>
+#include <testing_runtime.h>
 #include <unistd.h>
 
 #include <cstdio>
@@ -24,7 +25,9 @@ using namespace dftracer::utils::fileio::parallel;
 using writer_test::chunk;
 using writer_test::footer;
 using writer_test::header;
+using writer_test::long_text;
 using writer_test::run_writes;
+using writer_test::ShortWrites;
 using writer_test::sv;
 using writer_test::tmp_path;
 using writer_test::Write;
@@ -125,6 +128,31 @@ TEST_CASE("ShardedWriter - a chunk that fits in part is an error") {
     cleanup(shards);
 }
 
+TEST_CASE("ShardedWriter - every byte of short and interrupted writes lands") {
+    const dstd::Path base = tmp_path("test_sharded_shorts");
+    const dstd::String head = long_text(1500);
+    const dstd::String text = long_text(10 * ShortWrites::MOST + 1);
+    const Write writes[] = {header(sv(head)), chunk(0, sv(text)),
+                            chunk(1, sv(text)), footer(sv(head))};
+    dstd::Vector<dstd::Path> paths;
+    REQUIRE(run_writes(make_sharded_writer, base,
+                       {.workers = 2, .is_short = true, .paths = &paths},
+                       writes, "sharded_shorts") == 0);
+    CHECK(ShortWrites::cut > 20);
+    CHECK(ShortWrites::interrupted > 20);
+    REQUIRE(paths.size() == 2);
+    CHECK((dftu_utils_test::read_text(paths[0]) == head + text));
+    CHECK((dftu_utils_test::read_text(paths[1]) == text + head));
+
+    Runtime runtime(ShortWrites::config());
+    CHECK(dftu_utils_test::ok(
+              runtime.submit(merge_shards(base.c_str(), paths)).get()) == 0);
+    CHECK(ShortWrites::cut > 20);
+    CHECK(ShortWrites::interrupted > 20);
+    CHECK((dftu_utils_test::read_text(base) == head + text + text + head));
+    std::remove(base.c_str());
+}
+
 TEST_CASE("merge_shards - joins the shards in order") {
     dstd::Path base = tmp_path("test_merge");
     const Write writes[] = {chunk(0, sv("one")), chunk(1, sv("two")),
@@ -218,3 +246,27 @@ TEST_CASE("cleanup keeps a file with the same inode on another device") {
     remove_partial_output(recorded);
     CHECK(dstd::fs::exists(path.view()).value());
 }
+
+#if DFTRACER_UTILS_TEST_PROBES
+TEST_CASE("a failed close of a shard or of the merged file is an error") {
+    using dftu_utils_test::FileCall;
+    using dftu_utils_test::FileFault;
+    const Write writes[] = {chunk(0, sv("one")), chunk(1, sv("two"))};
+    writer_test::check_closes(make_sharded_writer, {.workers = 2}, writes);
+
+    for (const FileFault fault : {FileFault::Interrupted, FileFault::Failed}) {
+        CAPTURE(static_cast<int>(fault));
+        const dftu_utils_test::ScopedTestDir dir("merge_close");
+        const dstd::Vector<dstd::Path> shards{dstd::Path(dir.file("shard"))};
+        REQUIRE(dstd::fs::write_file(shards[0], "one").has_value());
+        Runtime runtime(ShortWrites::config());
+        // The first close is the one of the shard.
+        dftu_utils_test::PlannedFault close(FileCall::Close, fault, 1);
+        const int merged = dftu_utils_test::ok(
+            runtime.submit(merge_shards(dstd::Path(dir.file("out")), shards))
+                .get());
+        CHECK(close.was_taken());
+        CHECK((merged == 0) == (fault == FileFault::Interrupted));
+    }
+}
+#endif

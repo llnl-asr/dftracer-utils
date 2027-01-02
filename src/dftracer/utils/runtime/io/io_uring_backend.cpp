@@ -6,6 +6,7 @@
 #include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/common/str_format.h>
 #include <dftracer/utils/dstd/clock.h>
+#include <dftracer/utils/dstd/file_probe.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/memory/detail/heap.h>
@@ -1177,8 +1178,7 @@ std::size_t IoUringBackend::drain_worker(WorkerRing& worker) noexcept {
         ++reaped;
         auto& op = *static_cast<IoOp*>(data);
         DFTRACER_UTILS_TSAN_ACQUIRE(&op);
-        op.result = res;
-        op.complete(op);
+        finish(op, res);
         // After the complete, so a quiesce that reads zero sees its task.
         worker.in_flight.fetch_sub(1, std::memory_order_acq_rel);
     }
@@ -1498,11 +1498,37 @@ std::size_t IoUringBackend::reap() noexcept {
         } else {
             --in_ring_;
         }
-        op.result = result;
-        op.complete(op);
+        finish(op, result);
         pool_.end_tracked();
     }
     return reaped;
+}
+
+void IoUringBackend::finish(IoOp& op, std::int64_t result) noexcept {
+    const bool is_close =
+        op.kind == IoOpKind::Close || op.kind == IoOpKind::CloseSocket;
+    result = dstd::detail::probed(
+        is_close ? dstd::detail::FileCall::Close : dstd::detail::FileCall::IoOp,
+        0, [result](std::size_t) -> std::int64_t {
+            if (result >= 0) return result;
+            errno = static_cast<int>(-result);
+            return -1;
+        });
+    if (result < 0) {
+        result = -errno;
+        if (result == -EINTR) {
+            if (is_close) {
+                // An interrupted close still closed the file.
+                result = 0;
+            } else if (!can_wait_for_peer(op.kind)) {
+                submit(op);
+                flush();
+                return;
+            }
+        }
+    }
+    op.result = result;
+    op.complete(op);
 }
 
 void IoUringBackend::unlink_waiting(IoOp& op) noexcept {

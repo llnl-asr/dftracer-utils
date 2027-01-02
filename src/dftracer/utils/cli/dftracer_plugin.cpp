@@ -282,7 +282,7 @@ int report_plugin(dstd::PathView lib, dstd::PathView tests_dir, bool record) {
         // memory exit check reports what it left allocated.
     }
     std::printf("plugin unloaded\n");
-    std::fflush(stdout);
+    cli::flush_output(stdout);
     return code;
 }
 

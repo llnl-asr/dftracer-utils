@@ -13,7 +13,7 @@
 namespace dftracer::utils::store::detail {
 
 /// The file in a store directory that holds the id of the store, 16 hex
-/// digits. It is made once, with O_EXCL, by the process that creates the
+/// digits. It is made once, as a whole file, by the process that creates the
 /// directory or by the first writer of an older store, and no process removes
 /// it. The id names the marker `id-<id>.mark`, which a store handle stats to
 /// know that the directory is still the one it opened. A directory made again
@@ -45,10 +45,10 @@ struct StoreIdRead {
 };
 
 /// Reads store.id of the open directory `dir`. A file that holds the start
-/// of an id is one a creator is still writing, so the read waits for it,
-/// with a growing pause, until it is complete or a creator's time on this
-/// machine's clock has gone, and then reports it Invalid. A file that holds
-/// anything else is Invalid at once.
+/// of an id is one a creator of an older version is still writing, so the read
+/// waits for it, with a growing pause, until it is complete or a creator's time
+/// on this machine's clock has gone, and then reports it Invalid. A file that
+/// holds anything else is Invalid at once.
 StoreIdRead read_store_id(const dstd::File& dir);
 
 /// The marker file of `id` in the open directory `dir`, made when it is
@@ -58,7 +58,9 @@ bool ensure_marker_file(const dstd::File& dir, std::uint64_t id);
 
 /// The id of the store in the open directory `dir`, made first when the
 /// directory has none. Every caller of one directory gets the same id, also
-/// when they race. 0 when there is none and the caller cannot make it, as for
+/// when they race to make it. A caller that may find a store.id to repair
+/// holds the lifecycle lock of the store, because two repairs at once can give
+/// two ids. 0 when there is none and the caller cannot make it, as for
 /// a reader without write access or a system with no random bits. `seen`, when
 /// given, gets what the last read of store.id found. Every file is made in
 /// `dir` itself, so a rename of its path does not move the files to another

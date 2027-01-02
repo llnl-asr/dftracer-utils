@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <mutex>
 
 namespace dftracer::utils::dstd {
 
@@ -220,7 +221,10 @@ Expected<void, Error> File::close() noexcept {
     if (!is_open()) return {};
     const int fd = handle_;
     handle_ = INVALID_HANDLE;
-    if (internal::close_file(fd) != 0 && errno != EINTR) {
+    const ssize_t status =
+        detail::probed(detail::FileCall::Close, 0,
+                       [fd](std::size_t) { return internal::close_file(fd); });
+    if (status != 0 && errno != EINTR) {
         return Unexpected(internal::errno_error(errno, "close"));
     }
     return {};
@@ -244,10 +248,68 @@ bool take_disk_room(std::size_t bytes) noexcept {
     }
     return true;
 }
+
+struct FaultPlan {
+    /// The calls up to and with the one that takes the fault. The mutex guards
+    /// every change of a plan.
+    std::atomic<std::uint32_t> left{0};
+    detail::FileFault fault = detail::FileFault::None;
+    void (*before)() = nullptr;
+};
+std::mutex g_fault_mutex;
+FaultPlan g_fault_plans[static_cast<std::size_t>(detail::FileCall::IoOp) + 1];
+std::atomic<bool> g_cuts_writes{false};
+std::atomic<std::uint32_t> g_cut_calls{0};
+std::atomic<std::uint32_t> g_short_writes{0};
 }  // namespace
 
 void detail::set_disk_room(std::int64_t bytes) noexcept {
     g_disk_room.store(bytes, std::memory_order_relaxed);
+}
+
+void detail::plan_file_fault(FileCall call, FileFault fault, std::uint32_t skip,
+                             void (*before)()) noexcept {
+    FaultPlan& plan = g_fault_plans[static_cast<std::size_t>(call)];
+    const std::lock_guard<std::mutex> lock(g_fault_mutex);
+    plan.fault = fault;
+    plan.before = before;
+    plan.left.store(skip + 1);
+}
+
+bool detail::drop_file_fault(FileCall call) noexcept {
+    const std::lock_guard<std::mutex> lock(g_fault_mutex);
+    return g_fault_plans[static_cast<std::size_t>(call)].left.exchange(0) == 0;
+}
+
+std::uint32_t detail::cut_writes(bool is_on) noexcept {
+    if (is_on) g_short_writes.store(0);
+    g_cuts_writes.store(is_on);
+    return g_short_writes.load();
+}
+
+detail::FileFault detail::take_file_fault(FileCall call) noexcept {
+    FaultPlan& plan = g_fault_plans[static_cast<std::size_t>(call)];
+    if (plan.left.load() != 0) {
+        std::unique_lock<std::mutex> lock(g_fault_mutex);
+        if (plan.left.load() != 0 && plan.left.fetch_sub(1) == 1) {
+            const FileFault fault = plan.fault;
+            void (*const before)() = plan.before;
+            lock.unlock();
+            if (before != nullptr) before();
+            return fault;
+        }
+    }
+    if (call != FileCall::Write || !g_cuts_writes.load())
+        return FileFault::None;
+    switch (g_cut_calls.fetch_add(1) % 3) {
+        case 0:
+            return FileFault::Interrupted;
+        case 1:
+            g_short_writes.fetch_add(1);
+            return FileFault::Short;
+        default:
+            return FileFault::None;
+    }
 }
 #endif
 
@@ -287,7 +349,16 @@ Expected<std::size_t, Error> pwritev_skip(int handle, std::uint64_t offset,
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
         if (!take_disk_room(bytes)) return ssize_t{-1};
 #endif
-        return ::pwritev(handle, vecs, static_cast<int>(count), at);
+        return detail::probed(
+            detail::FileCall::Write, bytes, [&](std::size_t size) {
+                if (size == bytes)
+                    return ::pwritev(handle, vecs, static_cast<int>(count), at);
+                // Only a probe asks for less.
+                std::size_t i = 0;
+                while (vecs[i].iov_len == 0) ++i;
+                return ::pwrite(handle, vecs[i].iov_base,
+                                std::min(size, vecs[i].iov_len), at);
+            });
     });
 }
 
@@ -308,7 +379,10 @@ Expected<std::size_t, Error> File::write_at(std::uint64_t offset,
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
         if (!take_disk_room(data.size())) return ssize_t{-1};
 #endif
-        return ::pwrite(handle_, data.data(), data.size(), at);
+        return detail::probed(
+            detail::FileCall::Write, data.size(), [&](std::size_t size) {
+                return ::pwrite(handle_, data.data(), size, at);
+            });
     });
 }
 
@@ -367,7 +441,10 @@ Expected<std::size_t, Error> File::read_vectored_at(
 Expected<std::size_t, Error> File::append(ByteView data) const {
     ssize_t n = -1;
     do {
-        n = ::write(handle_, data.data(), data.size());
+        n = detail::probed(detail::FileCall::Write, data.size(),
+                           [&](std::size_t size) {
+                               return ::write(handle_, data.data(), size);
+                           });
     } while (n < 0 && errno == EINTR);
     if (n < 0) return Unexpected(internal::errno_error(errno, "write"));
     return static_cast<std::size_t>(n);
@@ -403,8 +480,9 @@ Expected<void, Error> File::remove_at(StringView name) const {
 Expected<void, Error> File::rename_at(StringView from, StringView to) const {
     const internal::PathCString c_from(from);
     const internal::PathCString c_to(to);
-    if (internal::rename_at(handle_, c_from.view(), handle_, c_to.view()) !=
-        0) {
+    const int status = internal::probed_rename(
+        internal::rename_at, handle_, c_from.view(), handle_, c_to.view());
+    if (status != 0) {
         return Unexpected(internal::errno_error(errno, from));
     }
     return {};

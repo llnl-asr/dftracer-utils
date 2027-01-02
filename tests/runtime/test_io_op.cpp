@@ -9,6 +9,7 @@
 #include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/scoped_socket.h>
@@ -25,6 +26,7 @@
 #include <dftracer/utils/runtime/scheduler/thread_pool_executor.h>
 #include <doctest/doctest.h>
 #include <fcntl.h>
+#include <file_faults.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/mman.h>
@@ -832,6 +834,107 @@ TEST_CASE("io op: work that a completion starts on a ring is counted") {
     thief.join();
     backend.detach_thread();
     CHECK(chain.stolen > 0);
+}
+
+namespace {
+
+struct RepeatedRead {
+    IoOp op;
+    runtime::io::IoBackend* backend = nullptr;
+    bool is_repeated = false;
+    char byte = 0;
+    Completion ended;
+};
+
+void repeat_read(IoOp& op) noexcept {
+    auto* read = static_cast<RepeatedRead*>(op.context);
+    if (read->is_repeated) {
+        read->is_repeated = false;
+        read->backend->submit(op);
+        read->backend->flush();
+        return;
+    }
+    read->ended.thread = dstd::Thread::current_id();
+    read->ended.done.store(true, std::memory_order_release);
+}
+
+}  // namespace
+
+TEST_CASE("io op: what the drain of another ring submits goes to the owner") {
+    if (!has_ring()) {
+        MESSAGE("skipped: needs the io_uring backend");
+        return;
+    }
+    RepeatedRead read;
+#if DFTRACER_UTILS_TEST_PROBES
+    dstd::Optional<dftu_utils_test::PlannedFault> fault;
+#endif
+    SUBCASE("a completion that submits again") { read.is_repeated = true; }
+#if DFTRACER_UTILS_TEST_PROBES
+    SUBCASE("an interrupted operation") {
+        fault.emplace(dftu_utils_test::FileCall::IoOp,
+                      dftu_utils_test::FileFault::Interrupted);
+    }
+#endif
+    runtime::io::IoUringBackend backend;
+    REQUIRE(backend.probe());
+    REQUIRE(backend.start().has_value());
+    int fds[2];
+    REQUIRE(::pipe(fds) == 0);
+    // Offset -1 reads at the file position, so each read waits for its byte.
+    read.backend = &backend;
+    read.op.kind = IoOpKind::Pread;
+    read.op.handle = fds[0];
+    read.op.buffer = &read.byte;
+    read.op.length = 1;
+    read.op.offset = -1;
+    read.op.complete = &repeat_read;
+    read.op.context = &read;
+
+    std::atomic<bool> is_waiting{false};
+    std::atomic<bool> is_drained{false};
+    dstd::Thread submitter([&] {
+        backend.attach_thread();
+        backend.submit(read.op);
+        backend.flush();
+        is_waiting.store(true, std::memory_order_release);
+        while (!is_drained.load(std::memory_order_acquire)) ::usleep(100);
+        backend.detach_thread();
+    });
+    while (!is_waiting.load(std::memory_order_acquire)) ::usleep(100);
+    CHECK(::write(fds[1], "a", 1) == 1);
+
+    dstd::Thread::Id thief_id{};
+    bool has_ended_early = true;
+    std::size_t reaped = 0;
+    ssize_t written = 0;
+    dstd::Thread thief([&] {
+        thief_id = dstd::Thread::current_id();
+        backend.attach_thread();
+        // Never reaps when the submitter got no ring of its own.
+        for (int i = 0; i < 100000 && reaped == 0; ++i) {
+            reaped = backend.poll(0);
+            if (reaped == 0) ::usleep(100);
+        }
+        is_drained.store(true, std::memory_order_release);
+        has_ended_early = read.ended.done.load(std::memory_order_acquire);
+        written = ::write(fds[1], "b", 1);
+        // Ends here what sits on the ring of this thread.
+        backend.detach_thread();
+    });
+    thief.join();
+    submitter.join();
+    CHECK(reaped == 1);
+    CHECK_FALSE(has_ended_early);
+    REQUIRE(written == 1);
+    while (backend.in_flight() != 0) ::usleep(100);
+    CHECK(read.ended.done.load(std::memory_order_acquire));
+    CHECK(read.ended.thread != thief_id);
+    CHECK(read.op.result == 1);
+    CHECK(read.byte == 'b');
+    backend.stop();
+    ::close(fds[0]);
+    ::close(fds[1]);
 }
 
 TEST_CASE("io op: a ring that lacks a feature does not pass the probe") {

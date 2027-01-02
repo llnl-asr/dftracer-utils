@@ -34,8 +34,10 @@
 #include <dftracer/utils/runtime/runtime.h>
 #include <disk_room.h>
 #include <doctest/doctest.h>
+#include <file_faults.h>
 #include <memory/fresh_process.h>
 #include <scoped_env.h>
+#include <signal.h>
 #include <small_files.h>
 #include <spill_folders.h>
 #include <sys/wait.h>
@@ -214,6 +216,27 @@ int fill_disk(const SpillDir& dir, Read&& read) {
         check_full(got.error(), dir);
         ++full_count;
     }
+}
+
+// Ends this process with `signal` once a sort gave its first rows, which it
+// reads from its run files.
+void end_in_a_sort(int signal) {
+    // doctest has a handler of its own.
+    ::signal(signal, SIG_DFL);
+    const DataFrame df = input();
+    const auto sort =
+        [&](LazyFrame plan) -> coro::CoroTask<dstd::Result<Morsels>> {
+        auto stream = plan.stream(MORSEL);
+        const auto first = co_await stream.next();
+        // No announcement, so the parent takes a kill by its timeout for no
+        // success.
+        if (!first || !*first || (*first)->num_rows() == 0) ::_exit(2);
+        fresh_process::announce();
+        ::kill(::getpid(), signal);
+        ::pause();
+        co_return Morsels();
+    };
+    run(sort(scan(df, BUDGET).sort_by("k"))).discard();
 }
 
 }  // namespace
@@ -616,11 +639,14 @@ TEST_CASE("a forked child leaves the run files of its parent") {
     const pid_t pid = ::fork();
     REQUIRE(pid >= 0);
     if (pid == 0) {
+        ::alarm(20);
         writer.reset();
         ::_exit(0);
     }
     int status = 0;
     REQUIRE(::waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
     CHECK(dstd::fs::exists(path).value());
     writer.reset();
     CHECK_FALSE(dstd::fs::exists(path).value());
@@ -685,6 +711,49 @@ TEST_CASE("a file size limit is an error and not the end of the process") {
         // one.
         const dftu_utils_test::SmallFiles small(64 << 10);
         CHECK(sorted_rows(ok(run(drain(plan)))) == want);
+    }
+}
+
+TEST_CASE("interrupted and short writes of a spill change no result") {
+    const DataFrame df = input();
+    for (const Step& step : STEPS) {
+        INFO("step " << step.name);
+        const SpillDir dir;
+        const auto want =
+            sorted_rows(ok(run(drain(step.plan(df, memory::NO_SPILL_BUDGET)))));
+        dftu_utils_test::CutWrites cut;
+        CHECK(sorted_rows(ok(run(drain(step.plan(df, BUDGET))))) == want);
+        CHECK(cut.end() > 0);
+        CHECK(dftu_utils_test::list_dir(dir.dir.path()).empty());
+    }
+}
+
+TEST_CASE("child: SIGTERM ends a sort" * doctest::skip()) {
+    end_in_a_sort(SIGTERM);
+}
+
+TEST_CASE("child: SIGKILL ends a sort" * doctest::skip()) {
+    end_in_a_sort(SIGKILL);
+}
+
+TEST_CASE("the next spill removes the files of a killed process") {
+    const DataFrame df = input();
+    const auto want = sorted_rows({&df, 1});
+    for (const bool is_kill : {false, true}) {
+        CAPTURE(is_kill);
+        const SpillDir dir;
+        const auto child = fresh_process::run(
+            is_kill ? "child: SIGKILL ends*" : "child: SIGTERM ends*", 60000);
+        REQUIRE(child.announced);
+        REQUIRE(WIFSIGNALED(child.status));
+        CHECK(WTERMSIG(child.status) == (is_kill ? SIGKILL : SIGTERM));
+        const auto left = dftu_utils_test::walk_dir(dir.dir.path());
+        CHECK(std::any_of(left.begin(), left.end(), [](const auto& entry) {
+            return entry.kind == dstd::fs::FileKind::File;
+        }));
+        const auto got = ok(run(drain(scan(df, BUDGET).sort_by("k"))));
+        CHECK(sorted_rows(got) == want);
+        CHECK(dftu_utils_test::list_dir(dir.dir.path()).empty());
     }
 }
 

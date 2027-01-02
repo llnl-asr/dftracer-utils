@@ -130,8 +130,9 @@ inline constexpr const char* MPI_CHUNK_BYTES_ENV =
     "DFTRACER_UTILS_COMM_MPI_CHUNK_BYTES";
 inline constexpr std::uint64_t MPI_CHUNK_BYTES = std::uint64_t{1} << 30;
 /// How long a stopping MPI context waits for native requests that no peer
-/// matched before it ends the job.
-inline constexpr std::uint64_t MPI_NATIVE_DRAIN_MS = 1000;
+/// matched before it ends the job. A rank on a busy machine can be seconds
+/// late.
+inline constexpr std::uint64_t MPI_NATIVE_DRAIN_MS = 5000;
 /// Test builds only: milliseconds a thread that made a communicator waits
 /// after it handed the result on, before it lets go of what it holds.
 inline constexpr const char* MPI_TEST_CREATE_LINGER_MS_ENV =

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/cli/common_cli.h>
 #include <dftracer/utils/cli/plugin_info.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/span.h>
@@ -69,8 +70,7 @@ dstd::String describe_plugin(const plugins::host::Plugins::PluginInfo& info) {
 
 void print_plugin_info(std::FILE* out,
                        const plugins::host::Plugins::PluginInfo& info) {
-    const dstd::String text = describe_plugin(info);
-    std::fwrite(text.data(), 1, text.size(), out);
+    write_output(out, describe_plugin(info));
 }
 
 }  // namespace dftracer::utils::cli

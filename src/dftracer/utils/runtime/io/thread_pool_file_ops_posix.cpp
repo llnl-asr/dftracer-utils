@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/file_lock.h>
+#include <dftracer/utils/dstd/file_probe.h>
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/rename.h>
 #include <dftracer/utils/runtime/io/io_sendfile.h>
@@ -121,9 +122,40 @@ std::int64_t look(const IoOp& op, int timeout_ms) noexcept {
     if (count <= 0) return count < 0 ? -errno : 0;
     return (pfd.revents & POLLNVAL) != 0 ? -EBADF : pfd.revents;
 }
-}  // namespace
 
-std::int64_t run_blocking(IoOp& op) noexcept {
+bool is_close(IoOpKind kind) noexcept {
+    return kind == IoOpKind::Close || kind == IoOpKind::CloseSocket;
+}
+
+// Whether an interrupted try may run again. A close still closed the file, a
+// function of the caller may not take a second call, and a server ends its wait
+// on a signal.
+bool can_retry(IoOpKind kind) noexcept {
+    switch (kind) {
+        case IoOpKind::Close:
+        case IoOpKind::CloseSocket:
+        case IoOpKind::Call:
+        case IoOpKind::Accept:
+        case IoOpKind::Recv:
+        case IoOpKind::Send:
+        case IoOpKind::Connect:
+        case IoOpKind::Sendmsg:
+        case IoOpKind::Sendv:
+        case IoOpKind::Recvmsg:
+            return false;
+        default:
+            return true;
+    }
+}
+
+// `result`, or -1 with errno set to the error in it.
+std::int64_t to_errno(std::int64_t result) noexcept {
+    if (result >= 0) return result;
+    errno = static_cast<int>(-result);
+    return -1;
+}
+
+std::int64_t run_once(IoOp& op) noexcept {
     std::int64_t result = 0;
     const auto length = [&op] {
         return std::min<std::size_t>(op.length, dstd::File::MAX_IO_BYTES);
@@ -142,8 +174,8 @@ std::int64_t run_blocking(IoOp& op) noexcept {
             result = ::pwrite(op.handle, op.buffer, length(), op.offset);
             break;
         case IoOpKind::Open:
-            result = system_open_flags(op.open);
-            if (result < 0) return result;
+            result = to_errno(system_open_flags(op.open));
+            if (result < 0) break;
             result =
                 store_descriptor(op, ::open(op.path, static_cast<int>(result),
                                             static_cast<mode_t>(op.open.mode)));
@@ -310,7 +342,8 @@ std::int64_t run_blocking(IoOp& op) noexcept {
             } while (result < 0 && errno == EINTR);
             break;
         case IoOpKind::PollAdd:
-            return look(op, -1);
+            result = to_errno(look(op, -1));
+            break;
 #ifdef __linux__
         case IoOpKind::Openat2:
             result = store_descriptor(
@@ -380,7 +413,8 @@ std::int64_t run_blocking(IoOp& op) noexcept {
                                  static_cast<int>(op.offset), op.epoll_events);
             break;
         case IoOpKind::EpollWait:
-            return look(op, -1);
+            result = to_errno(look(op, -1));
+            break;
 #else
         case IoOpKind::Openat2:
         case IoOpKind::Getxattr:
@@ -399,7 +433,27 @@ std::int64_t run_blocking(IoOp& op) noexcept {
             break;
 #endif
     }
-    return result < 0 ? -errno : result;
+    return result;
+}
+
+// One try of `op`, with the value for its result.
+std::int64_t run_try(IoOp& op) noexcept {
+    const bool closes = is_close(op.kind);
+    const std::int64_t result = dstd::detail::probed(
+        closes ? dstd::detail::FileCall::Close : dstd::detail::FileCall::IoOp,
+        0, [&op](std::size_t) { return run_once(op); });
+    if (result >= 0 || (closes && errno == EINTR))
+        return std::max<std::int64_t>(result, 0);
+    return -errno;
+}
+}  // namespace
+
+std::int64_t run_blocking(IoOp& op) noexcept {
+    std::int64_t result = 0;
+    do {
+        result = run_try(op);
+    } while (result == -EINTR && can_retry(op.kind));
+    return result;
 }
 
 namespace {
@@ -427,9 +481,10 @@ std::int64_t run_when_ready(IoOp& op, int fd, short events,
             return run_blocking(op);
         } else if (pool.begin_take(fd)) {
             const bool is_left = is_ready(fd, events, 0, is_read);
-            const std::int64_t result = is_left ? run_blocking(op) : 0;
+            const std::int64_t result = is_left ? run_try(op) : 0;
             pool.end_take(fd);
-            if (is_left) return result;
+            const bool is_again = result == -EINTR && can_retry(op.kind);
+            if (is_left && !is_again) return result;
         } else {
             ::poll(nullptr, 0, 1);
         }

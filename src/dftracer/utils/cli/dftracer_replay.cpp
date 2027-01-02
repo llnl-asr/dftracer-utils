@@ -554,4 +554,4 @@ int run(int argc, char** argv) {
 
 }  // namespace
 
-int main(int argc, char** argv) { return run(argc, argv); }
+int main(int argc, char** argv) { return cli::finish_stdout(run(argc, argv)); }

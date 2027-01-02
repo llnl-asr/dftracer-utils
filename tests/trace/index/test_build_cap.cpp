@@ -4,12 +4,17 @@
 // index that a build with no cap writes.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/cap_guard.h>
+#include <dftracer/utils/common/constants.h>
+#include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/named.h>
+#include <dftracer/utils/coro/scope.h>
+#include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dstd/dir.h>
 #include <dftracer/utils/dstd/error.h>
+#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/hash/splitmix64.h>
@@ -27,11 +32,16 @@
 #include <dftracer/utils/memory/pool.h>
 #include <dftracer/utils/memory/settings.h>
 #include <dftracer/utils/runtime/runtime.h>
+#include <dftracer/utils/trace/index/build/index_visitor.h>
 #include <dftracer/utils/trace/index/cap_room.h>
 #include <dftracer/utils/trace/index/file_charge.h>
+#include <dftracer/utils/trace/index/gzip/gzip_indexer.h>
 #include <dftracer/utils/trace/index/indexer.h>
 #include <dftracer/utils/trace/internal/utils.h>
+#include <dftracer/utils/trace/reader/internal/inflater.h>
 #include <dftracer/utils/trace/table/table_codec.h>
+#include <dftracer/utils/trace/views/live_view.h>
+#include <dftracer/utils/trace/views/view.h>
 #include <dftracer/utils/trace/writer/output_writer.h>
 #include <dftracer/utils/trace/writer/sink_plan.h>
 #include <doctest/doctest.h>
@@ -41,12 +51,16 @@
 #include <task_result.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
+#include <trace/gzip_member_helpers.h>
 #include <trace/index/trace_index_helpers.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <thread>
 #include <utility>
 
 using namespace dftracer::utils;
@@ -227,6 +241,99 @@ void check_room(std::size_t room, std::size_t budget_share, Body body) {
     CHECK(taken < KEPT_BACK);
 }
 
+// The artifacts of the gzip file at `path`, read whole or as `slice`.
+dstd::Result<gzip::GzipBuildArtifacts> read_members(
+    const dstd::Path& path, std::uint64_t checkpoint_size,
+    gzip::CheckpointIndexer::VisitorList visitors = {},
+    const gzip::GzipMemberSlice* slice = nullptr) {
+    dstd::Result<gzip::GzipBuildArtifacts> done = gzip::GzipBuildArtifacts{};
+    const auto read = [&](coro::Scope& scope) -> coro::CoroTask<void> {
+        done = co_await gzip::build_gzip_index_artifacts(
+            path, checkpoint_size, visitors, &scope, slice, 2);
+    };
+    ok(default_runtime().block_on(
+        coro::named("index_cap_members", coro::with_scope(read))));
+    return done;
+}
+
+// Leaves room for one member of 4 MiB from the start to the end of the first
+// text, which it holds until the builds asked for `asks` rooms, and then for
+// much longer than an ask waits. It gives `error` when it has one.
+class SlowFirstText : public build::IndexVisitor {
+   public:
+    SlowFirstText(std::uint64_t asks, dstd::Optional<dstd::Error> error)
+        : asks_(asks), error_(std::move(error)) {}
+
+    void begin(std::size_t) override {
+        auto& pool = memory::detail::current_pool();
+        const auto spare = pool.try_reserve(7 * MIB);
+        REQUIRE(spare);
+        for (std::size_t bytes = 16 * MIB; bytes >= MIB / 16; bytes /= 2)
+            while (auto more = pool.try_reserve(bytes))
+                held_.push_back(std::move(more));
+    }
+    coro::CoroTask<dstd::Result<void>> on_checkpoint(std::size_t) override {
+        co_return dstd::Result<void>{};
+    }
+    coro::CoroTask<dstd::Result<void>> on_chunk(dstd::StringView,
+                                                std::size_t) override {
+        if (std::exchange(is_first_, false)) {
+            for (int ms = 0; ms < 10000 && g_cap_asks.load() < asks_; ++ms)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            held_.clear();
+            if (error_) co_return *error_;
+        }
+        co_return dstd::Result<void>{};
+    }
+
+   private:
+    const std::uint64_t asks_;
+    dstd::Optional<dstd::Error> error_;
+    dstd::Vector<memory::Reservation> held_;
+    bool is_first_ = true;
+};
+
+// A gzip file with one member of `lines` lines, about `text_bytes` in all,
+// that the end of the file cuts inside one more line of 2 MiB.
+struct CutMember {
+    dstd::Path path;
+    std::uint64_t text_bytes = 0;
+    std::uint64_t lines = 0;
+    std::uint64_t file_bytes = 0;
+};
+
+CutMember write_cut_member(dstd::PathView dir, std::size_t text_bytes) {
+    CutMember made;
+    dstd::String text;
+    for (; text.size() < text_bytes; ++made.lines)
+        dstd::fmt_append<
+            "{\"id\":{},\"name\":\"read\",\"cat\":\"POSIX\",\"pid\":1,"
+            "\"tid\":1,\"ts\":{},\"dur\":1,\"ph\":\"X\"}\n">(text, made.lines,
+                                                             made.lines);
+    made.text_bytes = text.size();
+    // It repeats, so a worker holds the whole member before it has its text.
+    const dstd::String noise = gzip_member_helpers::hex_lines(4096, 1);
+    text += "{\"name\":\"";
+    while (text.size() < made.text_bytes + 2 * MIB)
+        for (const char c : noise)
+            if (c != '\n' && c != '"') text += c;
+    auto bytes = gzip_member_helpers::gzip_member(text);
+    bytes.resize(bytes.size() - 4096);
+    made.file_bytes = bytes.size();
+    made.path = dir / "cut.pfw.gz";
+    ok(dstd::fs::write_file(
+        made.path,
+        {reinterpret_cast<const char*>(bytes.data()), bytes.size()}));
+    return made;
+}
+
+dstd::Result<std::int64_t> count_rows(const trace::views::View& view) {
+    auto rows = view.collect().get();
+    if (!rows) return rows.error();
+    return rows->num_rows();
+}
+
 // Starts `name` in a process of its own with 4 workers.
 bool runs_alone(dstd::StringView name) {
     dftu_utils_test::ScopedEnv threads("DFTRACER_UTILS_THREADS", "4");
@@ -353,7 +460,11 @@ TEST_CASE("refused asks of an index build" * doctest::skip()) {
     const dstd::Path dir = temp.path() / "index";
     for (const bool is_cut : {false, true}) {
         CAPTURE(is_cut);
+        // The cut file is read in many ranges, some with no header to find.
+        dstd::Optional<dftu_utils_test::ScopedEnv> ranges;
         if (is_cut) {
+            ranges.emplace(common::constants::indexer::INDEX_RANGE_BYTES_ENV,
+                           "262144");
             const auto size = ok(dstd::fs::file_size(path));
             ok(dstd::fs::resize_file(path, size - size / 12));
         }
@@ -479,4 +590,196 @@ TEST_CASE("the index of a sink under a cap" * doctest::skip()) {
 
 TEST_CASE("a sink at a hard cap that just fits writes the whole index") {
     CHECK(runs_alone("the index of a sink under a cap"));
+}
+
+TEST_CASE("a range with no room while the one before is read" *
+          doctest::skip()) {
+    fresh_process::announce();
+    // Two members that each fill more than half of the room.
+    dstd::String text;
+    while (text.size() < 4 * MIB - 64)
+        text += "{\"id\":1,\"name\":\"read\",\"cat\":\"POSIX\",\"ph\":1}\n";
+    const auto member = gzip_member_helpers::gzip_member(text);
+    dstd::String bytes;
+    dstd::Vector<gzip::GzipMember> members;
+    for (int m = 0; m < 2; ++m) {
+        members.push_back({bytes.size(), member.size(),
+                           static_cast<std::uint32_t>(text.size())});
+        bytes.append(reinterpret_cast<const char*>(member.data()),
+                     member.size());
+    }
+    auto temp = dftu_utils_test::make_temp_dir("index-cap");
+    const dstd::Path path = temp.path() / "two.pfw.gz";
+    ok(dstd::fs::write_file(path, bytes));
+    gzip::GzipMemberSlice slice;
+    slice.members = &members;
+    slice.member_end = members.size();
+    ok(read_members(path, 16 * MIB));
+
+    Wait wait(50);
+    const dstd::Error stopped{common::ErrorCode::Io, "the visitor stopped"};
+    for (const bool is_stopped : {false, true}) {
+        CAPTURE(is_stopped);
+        SlowFirstText visitor(2, is_stopped
+                                     ? dstd::Optional<dstd::Error>(stopped)
+                                     : dstd::nullopt);
+        gzip::CheckpointIndexer::VisitorList visitors;
+        visitors.emplace_back(visitor);
+        CapGuard guard(cap_with(24 * MIB));
+        g_cap_asks = 0;
+        const auto built = read_members(path, 16 * MIB, visitors, &slice);
+        CHECK(g_cap_asks.load() > 2);
+        if (is_stopped) {
+            REQUIRE_FALSE(built);
+            CHECK(built.error().message() == stopped.message());
+            continue;
+        }
+        if (!built) FAIL(dstd::String(built.error().message()));
+        CHECK(built->members.size() == 2);
+        CHECK(built->total_uc_size == 2 * text.size());
+    }
+}
+
+TEST_CASE("a range with no room waits for its turn") {
+    CHECK(runs_alone("a range with no room while the one before is read"));
+}
+
+TEST_CASE("the index of a cut member" * doctest::skip()) {
+    fresh_process::announce();
+    for (const std::size_t text_bytes : {MIB, 9 * MIB}) {
+        CAPTURE(text_bytes);
+        auto temp = dftu_utils_test::make_temp_dir("index-cap");
+        const CutMember cut = write_cut_member(temp.path(), text_bytes);
+        dstd::Optional<Dump> first;
+        for (const bool has_limit : {false, true}) {
+            CAPTURE(has_limit);
+            dstd::Optional<ConfigGuard> guard;
+            if (has_limit)
+                guard.emplace(CapGuard::with(4096 * MIB, 4096 * MIB));
+            const auto read = ok(read_members(cut.path, 32 * MIB));
+            CHECK(read.truncated);
+            CHECK_FALSE(read.has_open_line);
+            CHECK(read.recovered_bytes == cut.text_bytes);
+            CHECK(read.total_uc_size == cut.text_bytes);
+            CHECK(read.total_lines == cut.lines);
+            REQUIRE(read.members.size() == 1);
+            const gzip::GzipMemberRecord& record = read.members[0];
+            CHECK(record.c_offset == 0);
+            CHECK(record.c_size == cut.file_bytes);
+            CHECK(record.uc_size == cut.text_bytes);
+            CHECK(record.first_line_num == 1);
+            CHECK(record.last_line_num == cut.lines);
+
+            const dstd::Path dir = temp.path() / "index";
+            ok(dstd::fs::remove_all(dir));
+            ok(build_index(cut.path, dir));
+            Dump dump = dftu_utils_test::dump_index(dir);
+            if (first)
+                CHECK(dump == *first);
+            else
+                first = std::move(dump);
+            CHECK(ok(count_rows(trace::views::View::from_file(
+                      cut.path, dir))) == static_cast<std::int64_t>(cut.lines));
+        }
+    }
+}
+
+TEST_CASE("the index of a cut member holds its whole lines") {
+    CHECK(runs_alone("the index of a cut member"));
+}
+
+TEST_CASE("the room of a read" * doctest::skip()) {
+    fresh_process::announce();
+    auto temp = dftu_utils_test::make_temp_dir("index-cap");
+    const dstd::Path path = write_trace(temp.path(), 5 * MIB);
+    const dstd::Path dir = temp.path() / "index";
+    ok(build_index(path, dir));
+    const auto view = [&] { return trace::views::View::from_file(path, dir); };
+    const std::int64_t rows = ok(count_rows(view()));
+
+    {
+        // The first buffer of a read, as large as the span it expects.
+        Wait wait(1);
+        const auto file = ok(dstd::File::open(path, dstd::OpenOptions{}));
+        trace::reader::internal::ReaderInflater inflater;
+        off_t offset = 0;
+        CapGuard guard(cap_with(2 * MIB));
+        const auto begun = ok(default_runtime().block_on(coro::named(
+            "index_cap_read",
+            [&]() -> coro::CoroTask<dstd::Result<dstd::String>> {
+                auto made = co_await inflater.initialize(file.native_handle(),
+                                                         offset, 0, 0, 8 * MIB);
+                co_return made ? dstd::String()
+                               : dstd::String(made.error().message());
+            }())));
+        CHECK(begun.find("no memory") != dstd::String::npos);
+    }
+
+    ConfigGuard guard(CapGuard::with(4096 * MIB, 4096 * MIB));
+    std::uint64_t ask = 0;
+    for (bool is_asked = true; is_asked; ++ask) {
+        CAPTURE(ask);
+        Refusal refusal(ask, NEVER);
+        const auto counted = count_rows(view());
+        is_asked = g_cap_asks.load() > ask;
+        CHECK(counted.has_value() == !is_asked);
+        if (counted)
+            CHECK(*counted == rows);
+        else
+            check_no_memory(counted.error());
+    }
+    MESSAGE("asks " << ask);
+    CHECK(ask > 1);
+}
+
+TEST_CASE("a read of a trace asks for its room") {
+    CHECK(runs_alone("the room of a read"));
+}
+
+TEST_CASE("a view whose index finds no room" * doctest::skip()) {
+    fresh_process::announce();
+    auto temp = dftu_utils_test::make_temp_dir("index-cap");
+    const dstd::Path path = write_trace(temp.path(), 12 * MIB);
+    const dstd::Path dir = temp.path() / "index";
+    Wait wait(1);
+    const auto refused = [&](auto read) {
+        CapGuard guard(cap_with(4 * MIB));
+        const auto done = read();
+        REQUIRE_FALSE(done);
+        check_no_memory(done.error());
+    };
+    const auto count = [&] {
+        return count_rows(trace::views::View::from_file(path, dir));
+    };
+    trace::views::LiveView live({path}, temp.path() / "live");
+    refused([&] { return live.snapshot(); });
+    // A view builds the index of a file before it reads when its folder holds
+    // others, and again when the file changed.
+    ok(build_index(trace_index_helpers::write_small_trace(temp.path(), 1),
+                   dir));
+    refused(count);
+    ok(build_index(path, dir));
+    write_trace(temp.path(), 13 * MIB);
+    refused(count);
+}
+
+TEST_CASE("a view whose index finds no room gives the memory error") {
+    CHECK(runs_alone("a view whose index finds no room"));
+}
+
+TEST_CASE("a file that no room of a hard cap fits" * doctest::skip()) {
+    fresh_process::announce();
+    Wait wait(1);
+    auto temp = dftu_utils_test::make_temp_dir("index-cap");
+    const dstd::Path path = write_trace(temp.path(), 12 * MIB);
+    CapGuard guard(cap_with(4 * MIB));
+    const auto done = build_index(path, temp.path() / "index");
+    REQUIRE_FALSE(done);
+    check_no_memory(done.error());
+    CHECK(dstd::StringView(done.error().message()).find("budget") ==
+          dstd::StringView::npos);
+}
+
+TEST_CASE("a file that a hard cap refuses does not name the budget") {
+    CHECK(runs_alone("a file that no room of a hard cap fits"));
 }

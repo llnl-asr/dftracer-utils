@@ -110,7 +110,6 @@ FileCharge::FileCharge(std::uint64_t cap, dstd::SharedPtr<FileCharge> parent,
                        Level level) noexcept
     : cap_(cap),
       ticket_(cap),
-      promised_bytes_(cap),
       parent_(std::move(parent)),
       level_(level),
       root_(parent_ ? parent_->root_ : this) {
@@ -120,7 +119,7 @@ FileCharge::FileCharge(std::uint64_t cap, dstd::SharedPtr<FileCharge> parent,
 
 std::uint64_t FileCharge::past_ticket(std::uint64_t bytes,
                                       std::uint64_t opened) const noexcept {
-    std::uint64_t used = sat_add(ticket_use(), open_bytes());
+    std::uint64_t used = sat_add(ticket_use(false), open_bytes());
     used -= std::min(used, opened);
     const std::uint64_t left =
         std::min(ticket_ > used ? ticket_ - used : 0,
@@ -128,14 +127,17 @@ std::uint64_t FileCharge::past_ticket(std::uint64_t bytes,
     return bytes > left ? bytes - left : 0;
 }
 
-std::uint64_t FileCharge::ticket_use() const noexcept {
-    std::uint64_t used = fast();
+std::uint64_t FileCharge::ticket_use(bool exact) const noexcept {
+    using memory::detail::PoolAccess;
+    std::uint64_t used = exact ? pool_exact() : pool_fast();
     if (const memory::Pool* pool = reader_.load(std::memory_order_acquire))
-        used = sat_add(
-            used,
-            non_negative(memory::detail::PoolAccess::flushed_bytes(*pool)));
+        used = sat_add(used,
+                       non_negative(exact ? PoolAccess::own_bytes(*pool)
+                                          : PoolAccess::flushed_bytes(*pool)));
     if (parent_)
-        used = sat_add(used, sat_add(parent_->pool_fast(), parent_->outside()));
+        used = sat_add(
+            used, sat_add(exact ? parent_->pool_exact() : parent_->pool_fast(),
+                          parent_->outside()));
     return used;
 }
 
@@ -154,7 +156,7 @@ void FileCharge::end_ticket() noexcept {
 
 bool FileCharge::settle_ticket() noexcept {
     std::lock_guard<std::mutex> lock(ticket_mutex_);
-    const std::uint64_t used = ticket_use();
+    const std::uint64_t used = ticket_use(true);
     const std::uint64_t left = ticket_ > used ? ticket_ - used : 0;
     const std::uint64_t promised = promised_.bytes();
     if (promised <= left) return false;

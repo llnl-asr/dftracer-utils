@@ -4,7 +4,10 @@
 
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/logging.h>
+#include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/dstd/bits.h>
+#include <dftracer/utils/dstd/buffer_room.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -17,7 +20,12 @@
 #include <dftracer/utils/fileio/compress/gzip_stream_inflater.h>
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
 #include <dftracer/utils/fileio/compress/zero_run.h>
+#include <dftracer/utils/memory/detail/heap.h>
+#include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/pool.h>
+#include <dftracer/utils/memory/settings.h>
 #include <dftracer/utils/runtime/io/io.h>
+#include <dftracer/utils/trace/index/cap_room.h>
 #include <dftracer/utils/trace/index/gzip/gzip_member_record.h>
 #include <dftracer/utils/trace/reader/internal/member_decode_cache.h>
 
@@ -26,6 +34,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <utility>
 
 namespace dftracer::utils::trace::reader::internal {
@@ -53,6 +62,10 @@ namespace dftracer::utils::trace::reader::internal {
  * whole lines. One the index (set_index_hint) does not call big is tried in a
  * buffer that stops at the bound, so the work lost is at most one bound per
  * big member.
+ *
+ * Under a hard memory limit each large buffer asks for its room. With none left
+ * it takes up to half of what the limit keeps back, and a read that finds none
+ * in time fails with OutOfMemory.
  *
  * A read that the system refuses fails with the system's cause, and damaged
  * data with common::ErrorCode::Compression. The end of the file is no error,
@@ -219,7 +232,7 @@ class ReaderInflater {
         first_read_ = 0;
         file_size_ = 0;
         exhausted_ = false;
-        failed_ = false;
+        failure_.reset();
     }
 
     bool is_at_end() const { return exhausted_ && member_pos_ >= member_size_; }
@@ -230,10 +243,76 @@ class ReaderInflater {
     static constexpr std::size_t INIT_OUT = 1u << 20;
     static constexpr std::size_t MIN_OUT = 4096;
     static constexpr std::size_t BOUND_DEFAULT = std::size_t{32} << 20;
+    static constexpr dstd::StringView GROW_STEP = "the text of a read";
+    static inline std::mutex kept_room_mutex_;
 
     static dstd::Error damaged() {
         return dstd::Error(common::ErrorCode::Compression,
                            "gzip decode failed");
+    }
+
+    // Whether `buffer` needs room under a hard limit to hold `size` bytes.
+    template <class Buffer>
+    static bool must_ask(const Buffer& buffer, std::size_t size) {
+        return size > buffer.capacity() && dstd::has_hard_limit();
+    }
+
+    // The error of this and each later decode of a stream that stops amid its
+    // text.
+    dstd::Error lose_text(dstd::Error cause) {
+        failure_ = cause;
+        return cause;
+    }
+
+    // Grows `buffer` to `size` bytes in the room that the hard limit keeps
+    // back, so a read goes on when other work holds the rest. Half of it stays
+    // for what cannot ask.
+    template <class Buffer>
+    static bool grow_in_kept_room(Buffer& buffer, std::size_t size) {
+#if DFTRACER_UTILS_TEST_PROBES
+        if (trace::index::refuse_ask()) return false;
+#endif
+        using dstd::bits::add_sat;
+        const std::size_t cap = memory::detail::hard_cap();
+        const std::size_t fallible = memory::detail::fallible_cap_for(cap);
+        // Readers that start together would each count the same free bytes.
+        std::lock_guard<std::mutex> lock(kept_room_mutex_);
+        const std::size_t used =
+            add_sat(memory::detail::backed_total(),
+                    memory::detail::Manager::get().root().reserved());
+        const std::size_t taken =
+            add_sat(size, size / memory::detail::LARGE_BLOCK_STEPS);
+        if (add_sat(used, taken) > fallible + (cap - fallible) / 2)
+            return false;
+        buffer.reserve(size);
+        return true;
+    }
+
+    // Grows `buffer` to `size` bytes, or to twice what it held so that it grows
+    // few times, when the hard limit has the room now.
+    template <class Buffer>
+    static bool try_grow(Buffer& buffer, std::size_t size) {
+        const std::size_t doubled = std::max(size, 2 * buffer.capacity());
+        for (const std::size_t bytes : {doubled, size}) {
+            memory::Reservation room;
+            if (!trace::index::admit_step(room, bytes, GROW_STEP)) continue;
+            buffer.reserve(bytes);
+            return true;
+        }
+        return grow_in_kept_room(buffer, size);
+    }
+
+    // try_grow() that waits for the room, or gives OutOfMemory.
+    template <class Buffer>
+    static coro::CoroTask<dstd::Result<void>> grow(Buffer& buffer,
+                                                   std::size_t size) {
+        if (try_grow(buffer, size)) co_return dstd::Result<void>{};
+        memory::Reservation room;
+        auto waiting = trace::index::wait_step(room, size, GROW_STEP);
+        auto waited = co_await std::move(waiting);
+        if (!waited) co_return waited;
+        buffer.reserve(size);
+        co_return dstd::Result<void>{};
     }
 
     coro::CoroTask<dstd::Result<void>> begin_at(int fd, off_t& offset,
@@ -257,6 +336,10 @@ class ReaderInflater {
                     : std::max({MIN_OUT, static_cast<std::size_t>(first_out),
                                 std::min(INIT_OUT, expected_out)});
             const std::size_t want = std::min(room, bound_);
+            if (must_ask(member_owned_, want)) {
+                auto grown = co_await grow(member_owned_, want);
+                if (!grown) co_return grown;
+            }
             if (member_owned_.size() < want) member_owned_.resize(want);
         }
         co_return dstd::Result<void>{};
@@ -300,6 +383,12 @@ class ReaderInflater {
         member_data_ = nullptr;
         member_shared_.reset();
 
+        // Before the text held is touched, so a call after a refusal goes on
+        // from it.
+        if (must_ask(member_owned_, INIT_OUT)) {
+            auto grown = co_await grow(member_owned_, INIT_OUT);
+            if (!grown) co_return grown;
+        }
         std::size_t filled = tail_.size();
         if (member_owned_.size() < INIT_OUT) member_owned_.resize(INIT_OUT);
         if (filled != 0)
@@ -315,6 +404,10 @@ class ReaderInflater {
             if (zs_.avail_in() == 0 && next_read_ < end) {
                 const std::size_t want = static_cast<std::size_t>(
                     std::min<std::uint64_t>(READ_CHUNK, end - next_read_));
+                if (must_ask(comp_, want)) {
+                    auto grown = co_await grow(comp_, want);
+                    if (!grown) co_return lose_text(grown.error());
+                }
                 if (comp_.size() < want) comp_.resize(want);
                 const ssize_t n = co_await dftracer::utils::runtime::io::pread(
                     fd, comp_.data(), want, next_read_);
@@ -337,6 +430,11 @@ class ReaderInflater {
             } else {
                 // Only a line longer than the window needs more space.
                 if (member_owned_.size() == filled) {
+                    if (must_ask(member_owned_, filled + INIT_OUT)) {
+                        auto grown =
+                            co_await grow(member_owned_, filled + INIT_OUT);
+                        if (!grown) co_return lose_text(grown.error());
+                    }
                     member_owned_.resize(filled + INIT_OUT);
                 }
                 space = member_owned_.size() - filled;
@@ -372,6 +470,10 @@ class ReaderInflater {
                 std::size_t keep = filled;
                 while (keep > 0 && member_owned_[keep - 1] != '\n') --keep;
                 if (keep > 0) {
+                    if (must_ask(tail_, filled - keep)) {
+                        auto grown = co_await grow(tail_, filled - keep);
+                        if (!grown) co_return lose_text(grown.error());
+                    }
                     tail_.assign(member_owned_.begin() + keep,
                                  member_owned_.begin() + filled);
                     filled = keep;
@@ -389,7 +491,7 @@ class ReaderInflater {
         }
         if (broken) {
             if (filled == 0) co_return damaged();
-            failed_ = true;
+            failure_ = damaged();
             end_stream();
             comp_.clear();
         } else if (ended) {
@@ -414,7 +516,7 @@ class ReaderInflater {
 
     coro::CoroTask<dstd::Result<void>> decode_next_member(int fd,
                                                           off_t& offset) {
-        if (failed_) co_return damaged();
+        if (failure_) co_return *failure_;
         if (stream_open_) co_return co_await decode_next_stream(fd, offset);
         if (hinted_ && std::binary_search(big_heads_.begin(), big_heads_.end(),
                                           comp_off_)) {
@@ -515,13 +617,24 @@ class ReaderInflater {
                     if (!started.has_value()) co_return started.error();
                     co_return co_await decode_next_stream(fd, offset);
                 }
-                member_owned_.resize(
-                    std::min(member_owned_.size() * 2, bound_));
+                const std::size_t want =
+                    std::min(member_owned_.size() * 2, bound_);
+                if (must_ask(member_owned_, want)) {
+                    auto grown = co_await grow(member_owned_, want);
+                    if (!grown) co_return grown;
+                }
+                member_owned_.resize(want);
                 continue;
             }
             if (next_read_ >= file_size_) {
                 // The last member was cut short: keep its complete lines.
+                // Their text fits the buffer that the decode did not overrun.
                 dstd::Vector<std::uint8_t> kept;
+                if (must_ask(kept, member_owned_.size() + 1)) {
+                    auto grown = co_await grow(kept, member_owned_.size() + 1);
+                    if (!grown) co_return grown;
+                    kept.resize(member_owned_.size() + 1);
+                }
                 auto keep = fileio::compress::decode_truncated_member(
                     comp_.data(), comp_.size(), kept);
                 if (!keep) co_return damaged();
@@ -571,6 +684,10 @@ class ReaderInflater {
         const std::size_t want = static_cast<std::size_t>(
             std::min<std::uint64_t>(step, file_size - next_read));
         const std::size_t old = comp.size();
+        if (must_ask(comp, old + want)) {
+            auto grown = co_await grow(comp, old + want);
+            if (!grown) co_return grown;
+        }
         comp.resize(old + want);
         const ssize_t n = co_await dftracer::utils::runtime::io::pread(
             fd, comp.data() + old, want, next_read);
@@ -608,7 +725,12 @@ class ReaderInflater {
         using Decoded = dstd::Optional<DecodedMember>;
         fileio::compress::GzipMemberDecompressor dec;
         dstd::Vector<unsigned char> comp;
-        dstd::Vector<std::uint8_t> out(INIT_OUT);
+        dstd::Vector<std::uint8_t> out;
+        if (must_ask(out, INIT_OUT)) {
+            auto grown = co_await grow(out, INIT_OUT);
+            if (!grown) co_return grown.error();
+        }
+        out.resize(INIT_OUT);
         std::uint64_t next_read = off;
         fileio::compress::DecompressResult res{};
 
@@ -621,7 +743,12 @@ class ReaderInflater {
             if (status == fileio::compress::GzipDecode::Ok) break;
             if (status == fileio::compress::GzipDecode::InsufficientSpace) {
                 if (out.size() >= max_out) co_return Decoded{};
-                out.resize(std::min(out.size() * 2, max_out));
+                const std::size_t want = std::min(out.size() * 2, max_out);
+                if (must_ask(out, want)) {
+                    auto grown = co_await grow(out, want);
+                    if (!grown) co_return grown.error();
+                }
+                out.resize(want);
                 continue;
             }
             if (next_read >= file_size) {
@@ -660,8 +787,9 @@ class ReaderInflater {
     std::uint64_t first_read_ = 0;
     std::uint64_t file_size_ = 0;
     bool exhausted_ = false;
-    // A stream hit damage after it had given text; the next decode fails.
-    bool failed_ = false;
+    // A stream met damage after it had given text, or found no room and lost
+    // what it had inflated; the next decode fails with it.
+    dstd::Optional<dstd::Error> failure_;
 
     fileio::compress::GzipStreamInflater zs_;
     dstd::Vector<unsigned char> tail_;

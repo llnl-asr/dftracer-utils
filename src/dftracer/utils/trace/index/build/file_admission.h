@@ -3,10 +3,10 @@
 #define DFTRACER_UTILS_TRACE_INDEX_BUILD_FILE_ADMISSION_H
 
 #include <dftracer/utils/common/constants.h>
-#include <dftracer/utils/common/error.h>
 #include <dftracer/utils/coro/async_event.h>
 #include <dftracer/utils/coro/async_semaphore.h>
 #include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/dstd/buffer_room.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/memory/budget.h>
@@ -151,9 +151,9 @@ class FileAdmission {
                                       PLAINTEXT_PER_COMPRESSED_BYTE;
     }
 
-    /// Stops the task when the executor shuts down first. Returns a
-    /// MemoryBudgetExceeded error when the hard cap has no room for the file
-    /// and no file is in flight.
+    /// Stops the task when the executor shuts down first. Returns an
+    /// OutOfMemory error when the hard cap has no room for the file and no file
+    /// is in flight. The budget refuses no file.
     coro::CoroTask<dstd::Result<Ticket>> admit(std::uint64_t plaintext) {
         Ticket ticket;
         if (!pool_) {
@@ -166,18 +166,14 @@ class FileAdmission {
             pool_cap_ /
                 common::constants::file_admission::ELASTIC_POOL_DIVISOR);
         const std::uint64_t want = std::min(est.total, hold_cap_);
-        bool is_in = false;
+        dstd::Result<void> taken;
         {
             auto turn = head_.permit();
             const auto held = co_await turn;
             auto taking = take(ticket, want);
-            is_in = co_await std::move(taking);
+            taken = co_await std::move(taking);
         }
-        if (!is_in) {
-            co_return common::make_error<
-                "a file does not fit the memory budget">(
-                common::ErrorCode::MemoryBudgetExceeded);
-        }
+        if (!taken) co_return taken.error();
         ticket.charge_ =
             dstd::make_shared<FileCharge>(ticket.res_.bytes(), build_charge_);
         ticket.charge_->hold(std::move(ticket.res_));
@@ -219,11 +215,13 @@ class FileAdmission {
    private:
     static constexpr std::size_t MAX_INFLATE_WAYS = 16;
 
-    // Puts @p bytes in @p ticket and counts the file in flight, or gives false
-    // when the hard cap refuses them. Only the holder of head_ calls it, so no
-    // other file comes in meanwhile.
-    coro::CoroTask<bool> take(Ticket& ticket, std::uint64_t bytes) {
+    // Puts @p bytes in @p ticket and counts the file in flight, or gives an
+    // error when the hard cap refuses them. Only the holder of head_ calls it,
+    // so no other file comes in meanwhile.
+    coro::CoroTask<dstd::Result<void>> take(Ticket& ticket,
+                                            std::uint64_t bytes) {
         using memory::detail::PoolAccess;
+        static constexpr dstd::StringView STEP = "a file";
         for (;;) {
             // Before the try, so a ticket that goes back after it ends the
             // wait below.
@@ -232,12 +230,12 @@ class FileAdmission {
             if (ticket.res_) break;
             // Past the whole cap.
             if (ticket.res_.status() == memory::Status::OverCap)
-                co_return false;
+                co_return dstd::no_memory(STEP, bytes);
             // Pairs with left(): who sees 0 sees the bytes given back too.
             if (in_flight_.load(std::memory_order_acquire) == 0) {
-                auto waiting = wait_for_cap(*pool_, bytes, cap_wait_, "a file");
+                auto waiting = wait_for_cap(*pool_, bytes, cap_wait_, STEP);
                 auto got = co_await std::move(waiting);
-                if (!got) co_return false;
+                if (!got) co_return got.error();
                 ticket.res_ = std::move(*got);
                 break;
             }
@@ -246,7 +244,7 @@ class FileAdmission {
         }
         ticket.owner_ = this;
         enter();
-        co_return true;
+        co_return dstd::Result<void>{};
     }
 
     memory::Pool* open(std::uint64_t budget, std::uint64_t sink_bytes) {

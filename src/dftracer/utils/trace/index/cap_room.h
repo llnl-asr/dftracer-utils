@@ -6,6 +6,7 @@
 #include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/coro/reserve_async.h>
 #include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/buffer_room.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/result.h>
@@ -23,16 +24,15 @@
 
 namespace dftracer::utils::trace::index {
 
-/// A step of the build asks for no less: a hard limit keeps some memory back
-/// for what is small.
+/// A step of a build or of a read asks for no less: a hard limit keeps some
+/// memory back for what is small.
 inline constexpr std::size_t UNASKED_BYTES = std::size_t{64} << 10;
 
 #if DFTRACER_UTILS_TEST_PROBES
-/// When not 0, how long an ask of the build waits for the hard limit. For
-/// tests.
+/// When not 0, how long an ask waits for the hard limit. For tests.
 inline std::atomic<std::int64_t> g_cap_wait_ms{0};
-/// Asks of the build for room under the hard limit, and those refused as if no
-/// room came: from g_cap_refuse_from on, and before g_cap_refuse_to. For tests.
+/// Asks for room under the hard limit, and those refused as if no room came:
+/// from g_cap_refuse_from on, and before g_cap_refuse_to. For tests.
 inline std::atomic<std::uint64_t> g_cap_asks{0};
 inline std::atomic<std::uint64_t> g_cap_refuse_from{
     std::numeric_limits<std::uint64_t>::max()};
@@ -45,7 +45,7 @@ inline bool refuse_ask() noexcept {
 }
 #endif
 
-/// How long a step of the build waits for room under the hard limit.
+/// How long a step waits for room under the hard limit.
 inline std::chrono::milliseconds cap_wait() noexcept {
 #if DFTRACER_UTILS_TEST_PROBES
     if (const std::int64_t ms = g_cap_wait_ms.load())
@@ -70,7 +70,7 @@ inline coro::CoroTask<dstd::Result<memory::Reservation>> wait_for_cap(
     co_return dstd::no_memory(step, bytes);
 }
 
-/// dstd::admit() for @p bytes of a step of the build, which skips a small one.
+/// dstd::admit() for @p bytes of a step, which skips a small one.
 inline dstd::Result<void> admit_step(memory::Reservation& room,
                                      std::size_t bytes, dstd::StringView step) {
     if (bytes <= UNASKED_BYTES || !dstd::has_hard_limit()) return {};
@@ -100,7 +100,8 @@ inline coro::CoroTask<dstd::Result<void>> wait_step(memory::Reservation& room,
 #endif
     auto waiting = wait_for_cap(
         memory::detail::current_pool(),
-        bytes + bytes / memory::detail::LARGE_BLOCK_STEPS, cap_wait(), step);
+        dstd::bits::add_sat(bytes, bytes / memory::detail::LARGE_BLOCK_STEPS),
+        cap_wait(), step);
     auto got = co_await std::move(waiting);
     if (!got) co_return got.error();
     room = std::move(*got);

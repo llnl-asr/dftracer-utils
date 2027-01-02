@@ -321,12 +321,19 @@ decode_member_at(int fd, dstd::PathView path, std::uint64_t c_off,
             if (dstd::has_hard_limit() &&
                 max_out != std::numeric_limits<std::size_t>::max())
                 co_return Consumed{};
-            dstd::Vector<std::uint8_t> cut;
+            // The text before the cut is no longer than `out`, or the decode
+            // above had asked for more space.
+            const std::size_t cut_size = out.size() + 1;
+            memory::Reservation room;
+            auto asked = co_await in.outbox->ask(room, cut_size);
+            if (!asked) co_return asked.error();
+            dstd::Vector<std::uint8_t> cut(cut_size);
+            room.release();
             auto keep = fileio::compress::decode_truncated_member(
                 in.cur(), in.avail(), cut);
             if (!keep) co_return Consumed{};
-            out.resize(cut.size());
-            std::memcpy(out.data(), cut.data(), cut.size());
+            out.resize(*keep);
+            std::memcpy(out.data(), cut.data(), *keep);
             out_size = *keep;
             truncated = true;
             const std::uint64_t used = in.avail();
@@ -549,6 +556,8 @@ static dftracer::utils::coro::CoroTask<dstd::Result<void>> stream_member(
     bool cut = false;
     std::uint64_t since_newline = 0;
     std::uint64_t since_restart = 0;
+    // The text sent since the last restart point, which no record holds yet.
+    std::uint64_t unrecorded = 0;
     // The last RESTART_WINDOW bytes of output already shipped, for the window
     // of a restart point whose piece holds less than that.
     dstd::String shipped_tail;
@@ -592,6 +601,7 @@ static dftracer::utils::coro::CoroTask<dstd::Result<void>> stream_member(
         since_newline = last > start ? data.size() - last
                                      : since_newline + (data.size() - start);
         msg.data_size = data.size() - start;
+        unrecorded = msg.restart ? 0 : unrecorded + msg.data_size;
         if (ship_bytes) {
             msg.data = take_text(buf, start, buffers);
             buf->reserve(SHIP_BYTES + OUT_STEP);
@@ -694,15 +704,16 @@ static dftracer::utils::coro::CoroTask<dstd::Result<void>> stream_member(
     if (cut) {
         std::size_t keep = piece.size();
         while (keep > 0 && piece[keep - 1] != '\n') --keep;
+        msg.truncated = true;
         if (keep == 0) {
-            msg.truncated = true;
-            msg.drop_tail = since_newline;
-            co_await producer.send(std::move(msg));
-            stop = true;
-            co_return dstd::Result<void>{};
+            msg.drop_tail = std::exchange(since_newline, 0);
+            if (unrecorded <= msg.drop_tail) {
+                co_await producer.send(std::move(msg));
+                stop = true;
+                co_return dstd::Result<void>{};
+            }
         }
         piece.resize(keep);
-        msg.truncated = true;
         in_bytes = file_size - c_off;
     } else {
         in_bytes = gz.total_in();
@@ -1189,9 +1200,14 @@ struct InflatePlan {
         return dstd::make_shared<dftracer::utils::coro::AsyncSemaphore>(
             byte_cap);
     }
+    // One permit that the dispatcher holds: a semaphore clamps what it gives
+    // and takes to its capacity, so one of 0 makes no one wait.
     static dstd::SharedPtr<dftracer::utils::coro::AsyncSemaphore>
     make_answers() {
-        return dstd::make_shared<dftracer::utils::coro::AsyncSemaphore>(0);
+        auto answers =
+            dstd::make_shared<dftracer::utils::coro::AsyncSemaphore>(1);
+        answers->try_acquire(1);
+        return answers;
     }
     dstd::SharedPtr<ParallelChan> channel(std::size_t r) const {
         return dftracer::utils::coro::make_channel<ParallelInflateMsg>(
@@ -1288,6 +1304,21 @@ class MemberLog {
                 room = std::move(*made);
             }
         }
+        memory::Reservation asked;
+        const auto past = [&] {
+            const std::uint64_t bytes = growth(restart, window.size());
+            return sink_.charge ? sink_.charge->past_ticket(bytes, room.bytes())
+                                : bytes;
+        };
+        if (!admit_step(sink_.charge, asked, past, STEP)) {
+            // Another unit can need the token that the allowance holds.
+            room.end();
+            auto wrote = co_await write_finished();
+            if (!wrote) co_return wrote;
+            auto waiting = wait_step(asked, past(), STEP);
+            auto waited = co_await std::move(waiting);
+            if (!waited) co_return waited;
+        }
         dstd::Optional<memory::detail::Scope> kept;
         if (sink_.pool != nullptr) kept.emplace(*sink_.pool);
         auto& members = out_->members;
@@ -1332,6 +1363,7 @@ class MemberLog {
 
    private:
     static constexpr std::size_t FIRST_RECORDS = 16;
+    static constexpr dstd::StringView STEP = "the member records of a file";
 
     // The capacity one more item grows a full vector to, 0 while it has room.
     static std::size_t next_capacity(std::size_t size, std::size_t capacity) {
@@ -1369,8 +1401,8 @@ class MemberLog {
         auto wrote = co_await write_finished();
         if (!wrote) co_return wrote.error();
         const std::uint64_t bytes = growth(restart, window);
-        co_return co_await trace::index::unit_room(
-            sink_.charge, bytes, "the member records of a file", nullptr);
+        co_return co_await trace::index::unit_room(sink_.charge, bytes, STEP,
+                                                   nullptr);
     }
 
     coro::CoroTask<dstd::Result<void>> write_finished() {

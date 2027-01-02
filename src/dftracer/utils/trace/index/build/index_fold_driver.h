@@ -1557,13 +1557,15 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
                 if ((c.roles[id] & target.role) == 0 ||
                     target.table->find(text) != NO_TEXT)
                     continue;
-                // One of the SHARDS of a table grows, with room for an uneven
+                // One shard of a table grows: its texts by a chunk twice the
+                // last one, and its lookup table, with room for an uneven
                 // spread of the strings.
+                const std::size_t held = target.table->allocated_bytes();
+                const std::size_t chunk = std::max(
+                    text.size(), std::min(dstd::StringIntern::CHUNK_BYTES,
+                                          2 * (held + text.size())));
                 memory::Reservation asked;
-                co_await ask(
-                    asked,
-                    target.table->allocated_bytes() / 16 + 2 * text.size(),
-                    COMMIT_STEP);
+                co_await ask(asked, chunk + held / 16, COMMIT_STEP);
                 if (error_) co_return;
                 target.table->get_or_insert(text);
             }
@@ -1761,7 +1763,8 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
                 co_await free_folds();
                 if (error_) co_return Start{};
                 auto waiting = wait_step(
-                    waited, parse_bytes(s.cut, bytes, nullptr), PIECE_STEP);
+                    waited, past_ticket(parse_bytes(s.cut, bytes, nullptr)),
+                    PIECE_STEP);
                 auto got = co_await std::move(waiting);
                 if (!got) error_ = got.error();
             }

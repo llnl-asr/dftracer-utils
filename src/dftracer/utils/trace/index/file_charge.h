@@ -264,8 +264,9 @@ class FileCharge {
     // use, here and in the build.
     bool room_for(std::uint64_t used, std::uint64_t bytes) const noexcept;
     std::uint64_t parent_fast() const noexcept;
-    // What the file, its reader and the pools its build shares use.
-    std::uint64_t ticket_use() const noexcept;
+    // What the file, its reader and the pools its build shares use, off by
+    // what the threads hold unflushed unless it is `exact`.
+    std::uint64_t ticket_use(bool exact) const noexcept;
     // What the files of a build published, at least 0.
     std::uint64_t files() const noexcept;
     std::uint64_t outside() const noexcept;
@@ -284,8 +285,7 @@ class FileCharge {
     std::mutex ticket_mutex_;
     memory::Reservation promised_;
     memory::detail::HeldCharge in_memory_;
-    // The bytes of promised_, or the cap of a file with no ticket.
-    std::atomic<std::uint64_t> promised_bytes_;
+    std::atomic<std::uint64_t> promised_bytes_{0};
     std::atomic<std::uint64_t> headroom_{0};
     const dstd::SharedPtr<FileCharge> parent_;
     const Level level_;

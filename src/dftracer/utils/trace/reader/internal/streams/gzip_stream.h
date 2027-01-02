@@ -263,6 +263,12 @@ class GzipStream : public StreamBase {
             return reader_error<ReaderErrorType::CompressionError,
                                 "gzip decode failed mid-stream at position {}">(
                 position);
+        if (cause.is(dstd::Condition::OutOfMemory))
+            return dstd::Unexpected<dstd::Error>(
+                dstd::Error::from_format<
+                    "Failed to read {} at position {}: {}">(
+                    dstd::Condition::OutOfMemory, current_gz_path_.str(),
+                    position, cause.message()));
         return reader_error<ReaderErrorType::FileIoError,
                             "Failed to read {} at position {}: {}">(
             current_gz_path_.str(), position, cause.message());

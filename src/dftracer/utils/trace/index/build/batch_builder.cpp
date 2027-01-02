@@ -881,6 +881,7 @@ static coro::CoroTask<void> parse_and_write_worker(
 static void fail_all(BatchWriteState& state, const dstd::Error& error) {
     for (std::size_t i = 0; i < state.file_count; ++i) {
         auto& result = (*state.results)[i];
+        result.success = false;
         result.file_path = (*state.prepared)[i].file_path;
         result.index_path = (*state.prepared)[i].index_path;
         result.error = error;

@@ -2,6 +2,7 @@
 #ifndef DFTRACER_UTILS_DSTD_TO_CHARS_H
 #define DFTRACER_UTILS_DSTD_TO_CHARS_H
 
+#include <dftracer/utils/dstd/cstring_view.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
 
@@ -17,6 +18,10 @@
 #include <string>
 #include <system_error>
 #include <type_traits>
+
+#ifdef __APPLE__
+#include <xlocale.h>
+#endif
 
 #if defined(__APPLE__) && (!defined(__MAC_OS_X_VERSION_MIN_REQUIRED) || \
                            __MAC_OS_X_VERSION_MIN_REQUIRED < 130300)
@@ -48,37 +53,162 @@ inline char* to_chars_nonfinite(char* first, char* last, double v) noexcept {
 
 namespace detail {
 
+/// snprintf of `v` as "%.*e", "%.*f" or "%.*g". Only Apple needs it outside of
+/// tests, and there a comma of the user's locale does not change the text.
+template <char Form>
+inline int print_double(char* text, std::size_t size, int digits,
+                        double v) noexcept {
+    static_assert(Form == 'e' || Form == 'f' || Form == 'g');
+#ifdef __APPLE__
+    return ::snprintf_l(text, size, LC_C_LOCALE,
+                        Form == 'e'   ? "%.*e"
+                        : Form == 'f' ? "%.*f"
+                                      : "%.*g",
+                        digits, v);
+#else
+    return std::snprintf(text, size,
+                         Form == 'e'   ? "%.*e"
+                         : Form == 'f' ? "%.*f"
+                                       : "%.*g",
+                         digits, v);
+#endif
+}
+
+/// strtod or strtof, on Apple without the user's locale. Sets `end`, if given,
+/// to the first byte that it did not read.
+template <class T>
+inline T read_float(CStringView text, char** end = nullptr) noexcept {
+#ifdef __APPLE__
+    if constexpr (std::is_same_v<T, double>)
+        return ::strtod_l(text.c_str(), end, LC_C_LOCALE);
+    else
+        return ::strtof_l(text.c_str(), end, LC_C_LOCALE);
+#else
+    if constexpr (std::is_same_v<T, double>)
+        return std::strtod(text.c_str(), end);
+    else
+        return std::strtof(text.c_str(), end);
+#endif
+}
+
+/// What std::to_chars gives for std::chars_format::scientific, without it: the
+/// fewest digits that read back as the finite `v`. Returns past-the-end pointer
+/// on success, nullptr when [first, last) is too short.
+template <class T>
+inline char* to_chars_scientific_by_printf(char* first, char* last,
+                                           T v) noexcept {
+    // "-1.7976931348623157e+308" and its end mark.
+    char text[25];
+    const auto reads_back_as_v = [&] { return read_float<T>(text) == v; };
+    char* const digit_first = text + (std::signbit(v) ? 1 : 0);
+    // A normal number that digits10 digits cannot tell from its neighbors needs
+    // more. A subnormal one can need fewer.
+    constexpr int MOST = std::numeric_limits<T>::max_digits10;
+    const bool is_subnormal = std::fabs(v) < std::numeric_limits<T>::min();
+    for (int digits = is_subnormal ? 1 : std::numeric_limits<T>::digits10;
+         digits <= MOST; ++digits) {
+        const int n = print_double<'e'>(text, sizeof(text), digits - 1,
+                                        static_cast<double>(v));
+        if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(text))
+            return nullptr;
+        char* const mark = static_cast<char*>(
+            std::memchr(text, 'e', static_cast<std::size_t>(n)));
+        // These digits are enough, and answer in any rounding mode.
+        bool reads_back = digits == MOST || reads_back_as_v();
+        if (!reads_back) {
+            // The numbers above a power of two are twice as far apart as those
+            // below, so the next text up can read back where the nearest does
+            // not.
+            char* digit = mark - 1;
+            while (digit > digit_first && *digit == '9') *digit-- = '0';
+            if (*digit >= '0' && *digit < '9') {
+                ++*digit;
+                reads_back = reads_back_as_v();
+            }
+        }
+        if (!reads_back) continue;
+        char* keep = mark;
+        if (digits > 1) {
+            while (keep[-1] == '0') --keep;
+            if (keep[-1] == '.') --keep;
+        }
+        const std::size_t kept = static_cast<std::size_t>(keep - text);
+        const std::size_t tail = static_cast<std::size_t>(text + n - mark);
+        if (kept + tail > static_cast<std::size_t>(last - first))
+            return nullptr;
+        std::memcpy(first, text, kept);
+        std::memcpy(first + kept, mark, tail);
+        return first + kept + tail;
+    }
+    return nullptr;
+}
+
+/// What std::to_chars with no format gives for the finite `v`, without it: the
+/// shorter of the fixed and the scientific form, fixed on a tie. Returns
+/// past-the-end pointer on success, nullptr when [first, last) is too short.
+template <class T>
+inline char* to_chars_by_printf(char* first, char* last, T v) noexcept {
+    char text[25];
+    char* const end =
+        to_chars_scientific_by_printf(text, text + sizeof(text) - 1, v);
+    if (end == nullptr) return nullptr;
+    *end = 0;
+    const std::size_t room = static_cast<std::size_t>(last - first);
+    const char* const lead = text + (std::signbit(v) ? 1 : 0);
+    const char* const mark = std::strchr(lead, 'e');
+    const int exponent = std::atoi(mark + 1);
+    const int digits =
+        static_cast<int>(mark - lead) - (mark - lead > 1 ? 1 : 0);
+    const bool is_whole = exponent >= digits - 1;
+    const int fixed = exponent < 0 ? digits + 1 - exponent
+                      : is_whole   ? exponent + 1
+                                   : digits + 1;
+    if (fixed > end - lead) {
+        const std::size_t size = static_cast<std::size_t>(end - text);
+        if (size > room) return nullptr;
+        std::memcpy(first, text, size);
+        return first + size;
+    }
+    if (static_cast<std::size_t>(lead - text) +
+            static_cast<std::size_t>(fixed) >
+        room)
+        return nullptr;
+    char* out = first;
+    if (lead != text) *out++ = '-';
+    if (is_whole) {
+        // All digits of the number, not zeros after the shortest ones.
+        char whole[25];
+        if (print_double<'f'>(whole, sizeof(whole), 0,
+                              std::fabs(static_cast<double>(v))) != fixed)
+            return nullptr;
+        std::memcpy(out, whole, static_cast<std::size_t>(fixed));
+        return out + fixed;
+    }
+    const char* digit = lead;
+    const auto next = [&] {
+        if (*digit == '.') ++digit;
+        return *digit++;
+    };
+    if (exponent < 0) {
+        *out++ = '0';
+    } else {
+        for (int i = 0; i <= exponent; ++i) *out++ = next();
+    }
+    *out++ = '.';
+    for (int i = -1; i > exponent; --i) *out++ = '0';
+    while (digit < mark) *out++ = next();
+    return out;
+}
+
 /// The shortest form of `v` that reads back as `v`, into [first, last). Returns
-/// past-the-end pointer on success, nullptr on overflow/error. Uses
-/// std::to_chars where available; falls back to snprintf("%.*g") from
-/// `MinDigits` to `MaxDigits` on platforms where libc++ availability-gates the
-/// floating-point overload.
-template <class T, int MinDigits, int MaxDigits>
+/// past-the-end pointer on success, nullptr when it does not fit.
+template <class T>
 inline char* to_chars_round_trip(char* first, char* last, T v) noexcept {
     if (last <= first) return nullptr;
     if (!std::isfinite(v))
         return to_chars_nonfinite(first, last, static_cast<double>(v));
 #ifdef DFTRACER_UTILS_FP_TO_CHARS_UNAVAILABLE
-    const std::size_t cap = static_cast<std::size_t>(last - first);
-    for (int digits = MinDigits; digits <= MaxDigits; ++digits) {
-        char buf[32];
-        const int n = std::snprintf(buf, sizeof(buf), "%.*g", digits,
-                                    static_cast<double>(v));
-        if (n <= 0 || static_cast<std::size_t>(n) >= cap) return nullptr;
-        bool exact = digits == MaxDigits;
-        if (!exact) {
-            if constexpr (std::is_same_v<T, double>) {
-                exact = std::strtod(buf, nullptr) == v;
-            } else {
-                exact = std::strtof(buf, nullptr) == v;
-            }
-        }
-        if (exact) {
-            std::memcpy(first, buf, static_cast<std::size_t>(n));
-            return first + n;
-        }
-    }
-    return nullptr;
+    return to_chars_by_printf(first, last, v);
 #else
     auto [p, ec] = std::to_chars(first, last, v);
     return ec == std::errc{} ? p : nullptr;
@@ -90,7 +220,7 @@ inline char* to_chars_round_trip(char* first, char* last, T v) noexcept {
 /// Format a double into [first, last), the shortest form that reads back as
 /// `v`. Returns past-the-end pointer on success, nullptr on overflow/error.
 inline char* to_chars_double(char* first, char* last, double v) noexcept {
-    return detail::to_chars_round_trip<double, 15, 17>(first, last, v);
+    return detail::to_chars_round_trip(first, last, v);
 }
 
 /// `v` in shortest round-trip form ("2.5", not "2.500000").
@@ -103,7 +233,7 @@ inline String double_text(double v) {
 /// Format a float into [first, last), the shortest form that reads back as
 /// `v`. Returns past-the-end pointer on success, nullptr on overflow/error.
 inline char* to_chars_float(char* first, char* last, float v) noexcept {
-    return detail::to_chars_round_trip<float, 6, 9>(first, last, v);
+    return detail::to_chars_round_trip(first, last, v);
 }
 
 /// `v` in shortest round-trip form for a float ("0.1", not "0.100000001").
@@ -167,7 +297,7 @@ inline std::from_chars_result from_chars_double(StringView text,
     }
     char* end = nullptr;
     errno = 0;
-    const double v = std::strtod(copy, &end);
+    const double v = detail::read_float<double>(copy, &end);
     if (end == copy) return {first, std::errc::invalid_argument};
     const char* const stop = first + (end - copy);
     if (errno == ERANGE && (v == 0 || std::isinf(v)))
@@ -229,9 +359,8 @@ inline char* to_chars_precision(char* first, char* last, double v,
         return to_chars_nonfinite(first, last, static_cast<double>(v));
 #ifdef DFTRACER_UTILS_FP_TO_CHARS_UNAVAILABLE
     const std::size_t cap = static_cast<std::size_t>(last - first);
-    const int n = std::snprintf(
-        first, cap, Format == std::chars_format::fixed ? "%.*f" : "%.*g",
-        precision, v);
+    constexpr char FORM = Format == std::chars_format::fixed ? 'f' : 'g';
+    const int n = print_double<FORM>(first, cap, precision, v);
     return n > 0 && static_cast<std::size_t>(n) < cap ? first + n : nullptr;
 #else
     auto [p, ec] = std::to_chars(first, last, v, Format, precision);
@@ -290,46 +419,7 @@ inline char* to_chars_scientific(char* first, char* last, double v) noexcept {
     if (last <= first) return nullptr;
     if (!std::isfinite(v)) return to_chars_nonfinite(first, last, v);
 #ifdef DFTRACER_UTILS_FP_TO_CHARS_UNAVAILABLE
-    // "-1.7976931348623157e+308" and its end mark.
-    char text[25];
-    char* const digit_first = text + (std::signbit(v) ? 1 : 0);
-    // A normal number that 15 digits cannot tell from its neighbors needs more.
-    // A subnormal one can need fewer.
-    const bool is_subnormal = std::fabs(v) < std::numeric_limits<double>::min();
-    for (int digits = is_subnormal ? 1 : 15; digits <= 17; ++digits) {
-        const int n = std::snprintf(text, sizeof(text), "%.*e", digits - 1, v);
-        if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(text))
-            return nullptr;
-        char* const mark = static_cast<char*>(
-            std::memchr(text, 'e', static_cast<std::size_t>(n)));
-        // 17 digits are enough, and answer in any rounding mode.
-        bool reads_back = digits == 17 || std::strtod(text, nullptr) == v;
-        if (!reads_back) {
-            // The numbers above a power of two are twice as far apart as those
-            // below, so the next text up can read back where the nearest does
-            // not.
-            char* digit = mark - 1;
-            while (digit > digit_first && *digit == '9') *digit-- = '0';
-            if (*digit >= '0' && *digit < '9') {
-                ++*digit;
-                reads_back = std::strtod(text, nullptr) == v;
-            }
-        }
-        if (!reads_back) continue;
-        char* keep = mark;
-        if (digits > 1) {
-            while (keep[-1] == '0') --keep;
-            if (keep[-1] == '.') --keep;
-        }
-        const std::size_t kept = static_cast<std::size_t>(keep - text);
-        const std::size_t tail = static_cast<std::size_t>(text + n - mark);
-        if (kept + tail > static_cast<std::size_t>(last - first))
-            return nullptr;
-        std::memcpy(first, text, kept);
-        std::memcpy(first + kept, mark, tail);
-        return first + kept + tail;
-    }
-    return nullptr;
+    return detail::to_chars_scientific_by_printf(first, last, v);
 #else
     auto [p, ec] = std::to_chars(first, last, v, std::chars_format::scientific);
     return ec == std::errc{} ? p : nullptr;

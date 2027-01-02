@@ -2210,7 +2210,7 @@ TEST_CASE("an aggregate run reader asks room for each group's state") {
         return true;
     };
     // The run holds one group, so its one blob is the file less its length.
-    const std::size_t len = run->end - sizeof(std::uint32_t);
+    const std::size_t len = run->end - sizeof(std::uint64_t);
     REQUIRE(len > 0);
     const std::size_t need = len * (1 + DYN_GROWTH) + fixed;
     CHECK_FALSE(open_under(need - 1));

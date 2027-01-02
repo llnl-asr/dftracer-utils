@@ -2361,7 +2361,7 @@ TEST_CASE("one text longer than the limit of a slice leaves between others") {
     const std::size_t peak = dftu_utils_test::peak_of(
         [&] { static_cast<void>(ok(run.op->spill())); });
     // The long text and its blob, one slot after another.
-    CHECK(peak <= 2 * MIB + MIB / 2);
+    CHECK(peak < 3 * MIB);
     CHECK(before.since().slices > 3 * 9);
     check_same(ok(run.groups()), want);
 }

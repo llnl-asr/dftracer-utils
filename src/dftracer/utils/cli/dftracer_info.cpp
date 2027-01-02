@@ -181,12 +181,6 @@ static void print_file_info(const MetadataCollectorUtilityOutput& info,
     std::printf("File: %s\n", info.file_path.c_str());
     std::printf("========================================\n");
 
-    if (!info.success) {
-        std::printf("  Status: ERROR - %s\n", info.error_message.c_str());
-        std::printf("\n");
-        return;
-    }
-
     std::printf("Basic Information:\n");
     std::printf("  Format: %s\n", common::get_format_name(info.format));
     std::printf("  Status: %s\n", "OK");

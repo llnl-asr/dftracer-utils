@@ -62,14 +62,15 @@ class Thread {
     }
 
     /// Like the constructor, but a thread that cannot be created, or whose
-    /// start block the heap refuses, is an error.
+    /// start block the heap refuses, is an error. The block may take the room
+    /// the hard cap keeps back, as the thread can be the one that frees memory.
     template <class Fn>
         requires std::is_invocable_v<std::decay_t<Fn>&>
     static Expected<Thread, Error> try_start(Fn&& fn, StringView name = {},
                                              std::size_t stack_size = 0) {
         using Body = std::decay_t<Fn>;
-        void* raw = memory::detail::try_allocate(sizeof(Start<Body>),
-                                                 alignof(Start<Body>));
+        void* raw = memory::detail::try_allocate_kept(sizeof(Start<Body>),
+                                                      alignof(Start<Body>));
         if (raw == nullptr) return Unexpected(make_error(ENOMEM));
         UniquePtr<Start<Body>> start(
             ::new (raw) Start<Body>(std::forward<Fn>(fn), name));

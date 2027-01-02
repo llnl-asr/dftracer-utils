@@ -629,7 +629,8 @@ TEST_SUITE("IndexBuildMemory") {
             const dstd::Path path = index_of(file, dir);
             schemas::dft::agg::AggregationConfig agg;
             agg.time_interval_us = 100'000;
-            auto run = dftu_utils_test::ok(build::start_aggregation(path, agg));
+            auto run =
+                dftu_utils_test::ok(build::start_aggregation(path, agg).get());
             const dstd::Path files[] = {file};
             auto result = build_batch_helpers::run_batch_build(
                 4, "test-build-memory", files, dir,
@@ -639,7 +640,7 @@ TEST_SUITE("IndexBuildMemory") {
                 });
             trace::index::build::g_value_table_turn_bytes = 0;
             REQUIRE(result.indexed == 1);
-            dftu_utils_test::ok(build::finish_aggregation(run, result));
+            dftu_utils_test::ok(build::finish_aggregation(run, result).get());
             return dstd::make_pair(
                 contents(path),
                 trace::index::build::g_value_table_turns.load() - turns);
@@ -980,8 +981,10 @@ TEST_SUITE("IndexBuildMemory") {
         auto build_with = [&](dstd::PathView dir, std::uint64_t budget,
                               std::size_t parallelism) {
             const auto path = index_of(files[0], dir);
-            auto run = dftu_utils_test::ok(build::start_aggregation(
-                path, schemas::dft::agg::standard_aggregation_config()));
+            auto run = dftu_utils_test::ok(
+                build::start_aggregation(
+                    path, schemas::dft::agg::standard_aggregation_config())
+                    .get());
             auto result = build_batch_helpers::run_batch_build(
                 4, "test-build-memory", files, dir,
                 [&](build::IndexBuildBatchConfig& config) {
@@ -990,7 +993,7 @@ TEST_SUITE("IndexBuildMemory") {
                     config.agg_fold_factory = std::move(run.factory);
                 });
             REQUIRE(result.indexed == 1);
-            dftu_utils_test::ok(build::finish_aggregation(run, result));
+            dftu_utils_test::ok(build::finish_aggregation(run, result).get());
             return path;
         };
         const auto plain =

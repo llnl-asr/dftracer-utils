@@ -555,7 +555,8 @@ trace::index::build::IndexBuildBatchResult run_batch_of(
                         trace::index::build::start_aggregation(
                             trace::internal::determine_index_path(file,
                                                                   index_dir),
-                            interval_config(INTERVAL_US)))
+                            interval_config(INTERVAL_US))
+                            .get())
                         .factory;
         });
 }
@@ -841,7 +842,7 @@ TEST_SUITE("AggPartialsStore") {
             auto old = *config;
             old.params_hash ^= 1;
             dftu_utils_test::ok(
-                schemas::dft::agg::tier::write_config(target, old));
+                schemas::dft::agg::tier::write_config(target, old).get());
 
             const auto snapshot = open_index(index_path);
             dstd::Vector<dstd::String> logical;
@@ -1044,7 +1045,7 @@ TEST_SUITE("AggPartialsStore") {
             const dstd::String logical = fileio::get_logical_path(file);
             const dstd::StringView names[] = {logical};
             dftu_utils_test::ok(
-                schemas::dft::agg::tier::clear_files(index, names));
+                schemas::dft::agg::tier::clear_files(index, names).get());
         }
         append_bytes_of(file, tail);
         build_with(file, index_dir, config);

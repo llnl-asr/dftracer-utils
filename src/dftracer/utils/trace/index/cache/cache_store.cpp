@@ -122,6 +122,15 @@ struct CacheRoots {
         });
     }
 
+    /// Drops the root that went unused longest when more than `kept` are here.
+    bool drop_past(std::size_t kept) {
+        Held dropped;
+        const ChangeLock lock(mutex, is_changing);
+        if (roots.size() <= kept) return false;
+        dropped.splice(dropped.end(), roots, std::prev(roots.end()));
+        return true;
+    }
+
     void clear(dstd::PathView root = {}) {
         Held dropped;
         if (root.empty()) {
@@ -209,17 +218,17 @@ dstd::SharedPtr<CacheStore> CacheStore::open(dstd::PathView path, Mode mode) {
         if (!held) {
             auto opened = store::Store::open(store_dir(path));
             if (!opened) return nullptr;
-            CacheRoots::Held dropped;
-            const ChangeLock lock(all.mutex, all.is_changing);
-            auto found = all.find(path);
-            if (found == all.roots.end()) {
-                all.roots.emplace_front(dstd::Path(path), std::move(*opened));
-                held = all.roots.front().second;
-                if (all.roots.size() > INDEX_ROOTS_RETAINED)
-                    dropped.splice(dropped.end(), all.roots,
-                                   std::prev(all.roots.end()));
-            } else {
+            {
+                const ChangeLock lock(all.mutex, all.is_changing);
+                auto found = all.find(path);
+                if (found == all.roots.end())
+                    found =
+                        all.roots.emplace(all.roots.begin(), dstd::Path(path),
+                                          std::move(*opened));
                 held = found->second;
+            }
+            all.drop_past(INDEX_ROOTS_RETAINED);
+            while (is_short_of_files() && all.drop_past(1)) {
             }
         }
         // The physical root and the marker decide, outside the map lock.

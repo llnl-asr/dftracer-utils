@@ -1161,7 +1161,9 @@ coro::CoroTask<dstd::Result<void>> Task::read_chunk(
     const std::uint64_t from = job.whole_file ? 0 : span.uc_offset;
     const std::uint64_t to =
         job.whole_file ? reader->max_bytes() : span.uc_offset + span.uc_size;
-    if (from >= to || span.first_line_num > span.last_line_num)
+    // The last line of a file may lack its newline, and no count has it.
+    const bool ends_file = to >= reader->max_bytes();
+    if (from >= to || (!ends_file && span.first_line_num > span.last_line_num))
         co_return dstd::Result<void>{};
     auto buf = dstd::make_shared<dstd::String>();
     if (!job.whole_file && span.opens_mid_line) {
@@ -1178,23 +1180,7 @@ coro::CoroTask<dstd::Result<void>> Task::read_chunk(
     FoldEvent event;
     std::size_t line_number = 0;
     std::uint64_t lines = 0;
-    auto used = buf->size();
-    while (!stream->done()) {
-        if (r_.cancelled()) co_return dstd::Result<void>{};
-        const auto occupied = used + simdjson::SIMDJSON_PADDING;
-        if (buf->size() <= occupied)
-            buf->resize(occupied + STREAM_BUFFER_BYTES);
-        auto read = co_await stream->read_async(buf->data() + used,
-                                                buf->size() - occupied);
-        if (!read) co_return read.error();
-        if (*read == 0) break;
-        const auto nl = dstd::StringView(buf->data() + used, *read).rfind('\n');
-        used += *read;
-        if (nl == dstd::StringView::npos) continue;
-
-        // A line belongs to the chunk that holds its newline. Only the
-        // unfinished suffix moves when the next part arrives.
-        const auto whole = used - *read + nl + 1;
+    const auto fold_lines = [&](std::size_t whole) {
         trace::strip_array_delimiters(buf->data(), whole);
         const char* counted = buf->data();
         trace::parse_buffer(
@@ -1231,8 +1217,32 @@ coro::CoroTask<dstd::Result<void>> Task::read_chunk(
             &stats.dropped_lines);
         lines += static_cast<std::uint64_t>(std::count(
             counted, static_cast<const char*>(buf->data()) + whole, '\n'));
+    };
+    auto used = buf->size();
+    while (!stream->done()) {
+        if (r_.cancelled()) co_return dstd::Result<void>{};
+        const auto occupied = used + simdjson::SIMDJSON_PADDING;
+        if (buf->size() <= occupied)
+            buf->resize(occupied + STREAM_BUFFER_BYTES);
+        auto read = co_await stream->read_async(buf->data() + used,
+                                                buf->size() - occupied);
+        if (!read) co_return read.error();
+        if (*read == 0) break;
+        const auto nl = dstd::StringView(buf->data() + used, *read).rfind('\n');
+        used += *read;
+        if (nl == dstd::StringView::npos) continue;
+
+        // A line belongs to the chunk that holds its newline. Only the
+        // unfinished suffix moves when the next part arrives.
+        const auto whole = used - *read + nl + 1;
+        fold_lines(whole);
         used -= whole;
         dstd::String::traits_type::move(buf->data(), buf->data() + whole, used);
+    }
+    if (ends_file && used > 0) {
+        buf->resize(used + 1 + simdjson::SIMDJSON_PADDING);
+        (*buf)[used] = '\n';
+        fold_lines(used + 1);
     }
     co_return dstd::Result<void>{};
 }

@@ -89,6 +89,12 @@ std::size_t heap_base() {
     return last;
 }
 
+// The cap `room` bytes past `base`, but never so low that the memory which
+// nothing can refuse, such as that of a thread that starts late, finds no room.
+std::size_t tight_cap(std::size_t base, std::size_t room) {
+    return std::max(base + room, cap_for(base));
+}
+
 std::atomic<int> g_active{0};
 std::atomic<int> g_max_active{0};
 
@@ -267,7 +273,7 @@ dstd::Pair<std::size_t, std::size_t> sweep(Op&& op, std::size_t start,
         const std::size_t base = heap_base();
         const std::uint64_t disk_runs = ops::group_columns_runs();
         dstd::Result<DataFrame> tight = [&] {
-            const CapGuard cap(base + room);
+            const CapGuard cap(tight_cap(base, room));
             return op();
         }();
         if (!tight) {
@@ -788,7 +794,7 @@ TEST_CASE("a lazy pivot of long text admits its copies") {
             CAPTURE(room);
             const std::size_t base = heap_base();
             dstd::Result<DataFrame> tight = [&] {
-                const CapGuard cap(base + room);
+                const CapGuard cap(tight_cap(base, room));
                 return run();
             }();
             if (!tight) {
@@ -909,7 +915,7 @@ TEST_CASE("a lazy pivot of sparse fixed lists and long text keys admits it") {
             CAPTURE(room);
             const std::size_t base = heap_base();
             dstd::Result<DataFrame> tight = [&] {
-                const CapGuard cap(base + room);
+                const CapGuard cap(tight_cap(base, room));
                 return run();
             }();
             if (!tight) {
@@ -1061,7 +1067,7 @@ TEST_CASE("a named percentile read back fits a small spare room") {
         const std::size_t base = heap_base();
         const std::uint64_t spills = lazy_internal::group_by_spills();
         dstd::Result<DataFrame> tight = [&] {
-            const CapGuard cap(base + room);
+            const CapGuard cap(tight_cap(base, room));
             return run();
         }();
         if (!tight) {
@@ -2286,7 +2292,7 @@ std::size_t first_room(Op&& op, dstd::Span<const double> want,
         const std::size_t base = heap_base();
         const std::uint64_t disk_runs = ops::group_columns_runs();
         dstd::Result<DataFrame> tight = [&] {
-            const CapGuard cap(base + room);
+            const CapGuard cap(tight_cap(base, room));
             return op();
         }();
         if (!tight) {
@@ -2366,7 +2372,7 @@ TEST_CASE("a packed group-by runs under the cap that admits its pages") {
         const std::size_t base = heap_base();
         const std::uint64_t runs = agg_packed_runs();
         dstd::Result<DataFrame> tight = [&] {
-            const CapGuard cap(base + room);
+            const CapGuard cap(tight_cap(base, room));
             return group();
         }();
         if (!tight) {

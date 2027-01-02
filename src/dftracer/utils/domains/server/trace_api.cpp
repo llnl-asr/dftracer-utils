@@ -25,8 +25,7 @@ using namespace dftracer::utils::trace;
 
 using namespace dftracer::utils::trace::views;
 
-static void append_file_flags(simdjson::builder::string_builder& b,
-                              const TraceIndex::FileInfo& f) {
+static void append_file_flags(JsonBuilder& b, const TraceIndex::FileInfo& f) {
     append_members(b, "path", f.path.str(), "has_bloom_data", f.has_bloom_data,
                    "has_checkpoint_index", f.has_checkpoint_index);
     if (f.error.empty()) return;
@@ -51,7 +50,7 @@ static coro::CoroTask<HttpResponse> handle_files(const HttpRequest& /*req*/,
     b.append_comma();
     b.append_key_value("count", static_cast<std::int64_t>(index.file_count()));
     b.end_object();
-    co_return HttpResponse::ok(json_string(b));
+    co_return HttpResponse::from_body(json_string(b));
 }
 
 // --- GET /api/files/info ---
@@ -80,7 +79,7 @@ static coro::CoroTask<HttpResponse> handle_file_info(const HttpRequest& /*req*/,
         static_cast<std::int64_t>(info->checkpoint_count), "uncompressed_size",
         static_cast<std::int64_t>(info->uncompressed_size));
     b.end_object();
-    co_return HttpResponse::ok(json_string(b));
+    co_return HttpResponse::from_body(json_string(b));
 }
 
 // --- GET /api/info ---
@@ -154,7 +153,7 @@ static coro::CoroTask<HttpResponse> handle_info(const HttpRequest& /*req*/,
     });
     b.end_array();
     b.end_object();
-    co_return HttpResponse::ok(json_string(b));
+    co_return HttpResponse::from_body(json_string(b));
 }
 
 void register_trace_api(Router& router, TraceIndex& index) {
@@ -233,7 +232,7 @@ void register_trace_api(Router& router, TraceIndex& index) {
             }
             b.end_object();
             b.end_object();
-            co_return HttpResponse::ok(json_string(b));
+            co_return HttpResponse::from_body(json_string(b));
         },
         RouteDoc{"Values of a source row set, by key: column `value` of the "
                  "rows whose column `key` is one of `keys`.",

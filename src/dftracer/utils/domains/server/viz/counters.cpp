@@ -11,12 +11,10 @@ using namespace dftracer::utils::trace;
 using namespace dftracer::utils::trace::views;
 using dftracer::utils::json::json_number;
 
-static dstd::String serialize_counters_body(dstd::Span<const double> read,
-                                            dstd::Span<const double> write,
-                                            dstd::Span<const double> ops,
-                                            double original_begin,
-                                            double original_end, int buckets,
-                                            double bucket_us, bool truncated) {
+static dstd::Result<dstd::String> serialize_counters_body(
+    dstd::Span<const double> read, dstd::Span<const double> write,
+    dstd::Span<const double> ops, double original_begin, double original_end,
+    int buckets, double bucket_us, bool truncated) {
     auto& b = scratch_json_builder();
     b.start_object();
     append_members(b, "begin", original_begin, "end", original_end, "buckets",
@@ -29,7 +27,7 @@ static dstd::String serialize_counters_body(dstd::Span<const double> read,
 
 // Re-aggregate the summary's finest counter buckets into `buckets` output
 // buckets over [begin_abs, end_abs] (absolute us).
-static dstd::String serve_counters_from_summary(
+static dstd::Result<dstd::String> serve_counters_from_summary(
     const VizSummary& s, const VizSummary::Level& level, double begin_abs,
     double end_abs, double original_begin, double original_end, int buckets,
     double bucket_us_out, TraceIndex::TimeMetric metric) {
@@ -100,7 +98,7 @@ coro::CoroTask<HttpResponse> handle_viz_counters(const HttpRequest& req,
         const VizSummary* s = *ensured;
         if (s != nullptr && s->t_end > s->t_begin) {
             if (const VizSummary::Level* level = s->level_for(bucket_us)) {
-                co_return HttpResponse::ok(serve_counters_from_summary(
+                co_return HttpResponse::from_body(serve_counters_from_summary(
                     *s, *level, begin, end, original_begin, original_end,
                     buckets, bucket_us, index.time_metric()));
             }
@@ -144,7 +142,7 @@ coro::CoroTask<HttpResponse> handle_viz_counters(const HttpRequest& req,
     CounterAcc total = std::move(r.value);
     if (total.ops.empty()) total.init(nb);
 
-    dstd::String body = serialize_counters_body(
+    auto body = serialize_counters_body(
         total.read_bytes, total.write_bytes, total.ops, original_begin,
         original_end, buckets,
         bucket_us *

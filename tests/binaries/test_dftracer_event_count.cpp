@@ -52,14 +52,10 @@ dstd::String event_line(int id, dstd::CStringView ph) {
            dstd::to_string(1000 + id) + R"(,"dur":5,"args":{"ret":1}})";
 }
 
-// Lines the index counts under the dftracer decoder: 4 X and 2 C, one X of
-// them a line the DOM parser refuses for a number too large for a double and an
-// invalid escape. It skips metadata, two cropped lines (one of them refused by
-// the DOM parser and cut after a nested "}"), the blank line, the
-// brackets and the last event, which has no trailing newline. With
-// `no_phase_line` the file has an object with no "ph", so schema detection
-// picks the path decoder, which counts every object line, metadata included:
-// 9 in all.
+// The index counts 5 X and 2 C: one X has a number that the DOM parser refuses
+// and one is the last line, with no newline. It skips metadata and two cropped
+// lines, one cut after a nested "}". `no_phase_line` adds an object with no
+// "ph", so the path decoder runs and counts every object, metadata too: 10.
 dstd::String mixed_fixture(bool no_phase_line) {
     dstd::String text = "[\n";
     text += event_line(1, "X") + "\n";
@@ -85,8 +81,8 @@ dstd::String mixed_fixture(bool no_phase_line) {
     return text;
 }
 
-constexpr int DFTRACER_UTILS_FIXTURE_EVENTS = 6;
-constexpr int PATH_FIXTURE_EVENTS = 9;
+constexpr int DFTRACER_UTILS_FIXTURE_EVENTS = 7;
+constexpr int PATH_FIXTURE_EVENTS = 10;
 
 bool dir_has_dftindex(dstd::PathView dir) {
     for (const auto& entry : dftu_utils_test::walk_dir(dir)) {

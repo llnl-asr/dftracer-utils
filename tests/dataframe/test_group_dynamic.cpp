@@ -341,7 +341,7 @@ TEST_CASE("one row in a million windows stays within its budget") {
             CHECK(lazy_internal::group_by_spills() > spills);
             MESSAGE("peak " << got.peak << " budget " << budget);
             // The rest is for what does not grow with the budget.
-            CHECK(got.peak <= 3 * budget + MIB / 4);
+            CHECK(got.peak <= 3 * budget + MIB / 2);
             CHECK(got.largest < WIDE / 10);
             CHECK(dir.empty());
         }

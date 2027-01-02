@@ -13,7 +13,6 @@
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
-#include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/map.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -322,6 +321,7 @@ bool ReplayEngine::admit(const Trace& trace, Lane& lane,
 
     if (config_.max_events > 0 &&
         admitted_.load(std::memory_order_relaxed) >= config_.max_events) {
+        result.filtered_events++;
         return false;
     }
 
@@ -333,6 +333,7 @@ bool ReplayEngine::admit(const Trace& trace, Lane& lane,
     if (config_.max_events > 0 &&
         admitted_.fetch_add(1, std::memory_order_relaxed) >=
             config_.max_events) {
+        result.filtered_events++;
         return false;
     }
 
@@ -758,23 +759,27 @@ ReplayResult ReplayEngine::replay_with_call_tree(dstd::PathView trace_directory,
             dstd::stable_sort(roots.begin(), roots.end(), by_start);
             for (auto& ch : children)
                 dstd::stable_sort(ch.begin(), ch.end(), by_start);
-            dstd::Function<void(std::int64_t, int)> dfs = [&](std::int64_t idx,
-                                                              int depth) {
-                if (config_.max_level >= 0 && depth > config_.max_level) {
+            // A stack on the heap: the depth is that of the trace.
+            dstd::Vector<dstd::Pair<std::int64_t, int>> open;
+            const auto push = [&open](dstd::Span<const std::int64_t> calls,
+                                      int depth) {
+                for (std::size_t i = calls.size(); i-- > 0;)
+                    open.emplace_back(calls[i], depth);
+            };
+            push(roots, 0);
+            while (!open.empty()) {
+                const auto [idx, depth] = open.back();
+                open.pop_back();
+                if (config_.respect_call_hierarchy)
+                    push(children[static_cast<std::size_t>(idx)], depth + 1);
+                if ((config_.max_level >= 0 && depth > config_.max_level) ||
+                    (config_.min_level >= 0 && depth < config_.min_level)) {
+                    result.total_events++;
                     result.filtered_events++;
-                    return;
-                }
-                if (config_.min_level >= 0 && depth < config_.min_level) {
-                    result.filtered_events++;
-                    return;
+                    continue;
                 }
                 replay_one_trace(events[static_cast<std::size_t>(idx)], lane);
-                if (config_.respect_call_hierarchy)
-                    for (std::int64_t c :
-                         children[static_cast<std::size_t>(idx)])
-                        dfs(c, depth + 1);
-            };
-            for (std::int64_t r : roots) dfs(r, 0);
+            }
         } else {
             for (std::int64_t i = 0; i < n; ++i)
                 replay_one_trace(events[static_cast<std::size_t>(i)], lane);

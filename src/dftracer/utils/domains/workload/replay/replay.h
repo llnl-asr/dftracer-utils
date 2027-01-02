@@ -109,6 +109,7 @@ struct ReplayConfig {
 struct ReplayResult {
     std::size_t total_events = 0;
     std::size_t executed_events = 0;
+    /// Left out by a filter, a level or max_events.
     std::size_t filtered_events = 0;
     std::size_t failed_events = 0;
     std::chrono::microseconds total_duration{0};

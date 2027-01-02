@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/input_stat.h>
+#include <dftracer/utils/coro/named.h>
 #include <dftracer/utils/dstd/hash/value_hash.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/span.h>
@@ -176,11 +177,14 @@ PyObject *Index_write_agg_config(IndexObject *self, PyObject *args) {
     const auto config =
         dftracer::utils::python::frame::agg_config_from_py(config_obj);
     if (!run_blocking([&] {
+            const auto stored =
+                trace::index::schemas::dft::agg::tier::make_config(config);
+            auto writing = trace::index::schemas::dft::agg::tier::write_config(
+                *self->index, stored);
             dftracer::utils::python::core::py_unwrap(
-                trace::index::schemas::dft::agg::tier::write_config(
-                    *self->index,
-                    trace::index::schemas::dft::agg::tier::make_config(
-                        config)));
+                dftracer::utils::python::runtime::get_default_runtime()
+                    ->block_on(
+                        coro::named("aggregation config", std::move(writing))));
         }))
         return nullptr;
     Py_RETURN_NONE;

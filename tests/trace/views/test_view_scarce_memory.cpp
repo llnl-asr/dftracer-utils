@@ -43,8 +43,9 @@ dstd::Path trace_path() {
 
 View open_view() { return View::from_file(trace_path(), {}); }
 
-// An indexed trace, read by @p test_case in a new process.
-void check_in_child(dstd::StringView test_case) {
+// A trace, with its index unless @p should_index is false, read by
+// @p test_case in a new process.
+void check_in_child(dstd::StringView test_case, bool should_index = true) {
     dftu_utils_test::TestEnvironment env;
     REQUIRE(env.is_valid());
     dstd::String text = "[\n";
@@ -56,11 +57,12 @@ void check_in_child(dstd::StringView test_case) {
             text, i, i % RARE_EVERY == 0 ? "rare" : "read", i * 10, i);
     const dstd::Path trace = env.dir() / "t.pfw.gz";
     dftu_utils_test::write_gz_trace(trace, text);
-    REQUIRE(dftu_utils_test::ok(View::from_file(trace, {})
-                                    .duql(R"(name == "rare")")
-                                    .collect()
-                                    .get())
-                .num_rows() == EVENTS / RARE_EVERY);
+    if (should_index)
+        REQUIRE(dftu_utils_test::ok(View::from_file(trace, {})
+                                        .duql(R"(name == "rare")")
+                                        .collect()
+                                        .get())
+                    .num_rows() == EVENTS / RARE_EVERY);
     ::setenv(TRACE_ENV, trace.c_str(), 1);
     const auto child = fresh_process::run(test_case, CHILD_TIMEOUT_MS);
     ::unsetenv(TRACE_ENV);
@@ -101,6 +103,20 @@ TEST_SUITE("scarce memory") {
     }
     TEST_CASE("a scan reads every line in the fatal room") {
         check_in_child("scanned rows with no fallible room");
+    }
+
+    TEST_CASE("first query with no fallible room" * doctest::skip()) {
+        fresh_process::announce();
+        const Scarce scarce;
+        const auto rows = open_view().duql("args.ret >= 0").collect().get();
+        if (rows)
+            CHECK(rows->num_rows() == EVENTS);
+        else
+            CHECK_MESSAGE(rows.error().is(dstd::Condition::OutOfMemory),
+                          rows.error().message());
+    }
+    TEST_CASE("a query that builds its index in no fallible room ends") {
+        check_in_child("first query with no fallible room", false);
     }
 
     TEST_CASE("counted events with no fallible room" * doctest::skip()) {

@@ -92,10 +92,12 @@ memory/test_lent_heap: a child of a fork uses the lent heaps of its parent
 memory/test_lent_heap: a fork in the middle of a trim leaves the child nothing to await
 memory/test_lent_heap: a refused request takes the room that another trim gives back
 memory/test_lent_heap: a request that waits finds a heap that is lent meanwhile
+memory/test_lent_heap: a request that waits meets a higher limit that is set meanwhile
 memory/test_lent_heap: an allocation or a free on a lent heap ends the process
 memory/test_lent_heap: the thread that trims a lent heap can fork
 memory/test_pool_threads: a forked child can use the slot of a close that the fork cut
 memory/test_pool_threads: a handle that ends in a forked child reports no leak there
+memory/test_pool_threads: a new thread takes no pool and no user from an ended or lost one
 memory/test_system_backend: a child forks again after a fork that copied a raised move flag
 memory/test_system_backend: a fork before the manager exists gives back lost credit
 memory/test_system_backend: a fork waits for a chunk draw in flight
@@ -263,6 +265,7 @@ trace/index/test_big_member_reads: an indexed stream reads and checks exactly on
 domains/server/test_cancel: connected peer with no data is not cancelled
 domains/server/test_cancel: token detects peer disconnect via socket probe
 domains/server/test_http_connection: Connection: close ends the connection after the first response
+domains/server/test_http_connection: a body is sent when a copy of it gets no memory
 domains/server/test_http_connection: a stream that cannot be sent ends the connection
 domains/server/test_http_connection: an answer larger than the socket buffer arrives whole
 domains/server/test_http_connection: pipelined keep-alive requests are served
@@ -308,6 +311,7 @@ dstd/test_file: punch_hole zeroes the range and keeps the file size
 dstd/test_file: stat of an open file matches the path stat
 dstd/test_file: temporary storage and buffered positional IO
 dstd/test_file: vectored writes cross the batch limit and keep file size on allocation
+domains/workload/replay/test_replay: DFTracer Replay - a failed read or write is a failed event
 fileio/test_gzip_line_writer: a merge that fails keeps a pipe or a link and removes a file
 fileio/test_gzip_line_writer: a write follows its directory to another name
 fileio/test_gzip_line_writer: a write that fails keeps a pipe or a link and removes a file

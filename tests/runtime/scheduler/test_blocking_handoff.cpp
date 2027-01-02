@@ -13,6 +13,8 @@
 #include <dftracer/utils/runtime/scheduler/thread_pool_executor.h>
 #include <dftracer/utils/runtime/spawn_detached.h>
 #include <doctest/doctest.h>
+#include <memory/fallible_full.h>
+#include <memory/fresh_process.h>
 #include <task_result.h>
 
 #include <atomic>
@@ -140,5 +142,22 @@ TEST_SUITE("BlockingHandoff") {
         REQUIRE(spawn_detached(rt.executor(), outer()));
         ended.get_future().wait();
         CHECK(inner_ran.load());
+    }
+
+    TEST_CASE("blocked worker with no fallible room" * doctest::skip()) {
+        fresh_process::announce();
+        Runtime rt(1);
+        REQUIRE(settle(static_cast<ThreadPoolExecutor*>(rt.executor()), 1));
+        const FallibleRefused refused(std::size_t{64} << 20);
+        REQUIRE(FallibleRefused::holds());
+        std::atomic<int> inner_done{0};
+        dftu_utils_test::ok(
+            rt.block_on(coro::named("outer", outer_task(rt, inner_done))));
+        CHECK(inner_done.load() == 1);
+    }
+    TEST_CASE("a blocked worker gets its stand-in from the kept room") {
+        const auto child =
+            fresh_process::run("blocked worker with no fallible room", 10000);
+        CHECK_MESSAGE(child.ok(), child.output);
     }
 }

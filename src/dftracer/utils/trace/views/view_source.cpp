@@ -252,6 +252,26 @@ dstd::Optional<Pushable> translate_str_pred(
     return dstd::nullopt;
 }
 
+// A JSON true or false is 1 or 0 in the column of an arg, and duql compares it
+// with no number. The ones for which `test`, over such a column, is `wanted`;
+// none for a field that is not an arg.
+template <class Test>
+dstd::Vector<duql::LiteralNode> bools_with(dstd::StringView field,
+                                           const detail::ViewPlan& plan,
+                                           bool wanted, const Test& test) {
+    dstd::Vector<duql::LiteralNode> out;
+    if (detail::row_key_source(field, detail::plan_by_path(plan)).kind !=
+        detail::RowKeySource::Kind::Arg)
+        return out;
+    static constexpr std::int64_t NUMBERS[] = {0, 1};
+    const dataframe::Series kept =
+        test(dataframe::Series::flat_i64(NUMBERS, std::size(NUMBERS)));
+    for (const std::int64_t number : NUMBERS)
+        if (((*kept.data<std::uint8_t>() >> number) & 1) == wanted)
+            out.push_back(duql::detail::literal(number == 1));
+    return out;
+}
+
 // A `col is_in values` leaf: exact for an integer or String value set.
 dstd::Optional<Pushable> translate_is_in(const dataframe::Expr& e,
                                          dstd::Span<const dstd::String> fnames,
@@ -266,6 +286,11 @@ dstd::Optional<Pushable> translate_is_in(const dataframe::Expr& e,
     if (dataframe::is_float_id(values.type())) return dstd::nullopt;
     auto items = trace::internal::literals_of(values);
     if (!items) return dstd::nullopt;
+    if (dataframe::is_numeric(values.type()))
+        for (auto& flag : bools_with(
+                 *field, plan, true,
+                 [&](const auto& numbers) { return numbers.is_in(values); }))
+            items->push_back(std::move(flag));
     return Pushable{
         trace::internal::in_list(*field, std::move(*items), negated), true};
 }
@@ -275,7 +300,8 @@ dstd::Optional<Pushable> translate_is_in(const dataframe::Expr& e,
 // arithmetic), which the engine applies itself.
 dstd::Optional<duql::Expr> translate_leaf(const dataframe::Expr& e,
                                           dstd::Span<const dstd::String> fnames,
-                                          const detail::ViewPlan& plan) {
+                                          const detail::ViewPlan& plan,
+                                          bool negated) {
     std::int32_t ci = -1;
     dataframe::CmpOp op{};
     dataframe::Scalar rhs;
@@ -284,8 +310,20 @@ dstd::Optional<duql::Expr> translate_leaf(const dataframe::Expr& e,
     if (!lit) return dstd::nullopt;
     const auto field = pushable_field(ci, fnames, plan);
     if (!field) return dstd::nullopt;
-    return duql::field_cmp(*field, trace::internal::compare_of(op),
-                           std::move(*lit));
+    duql::Expr leaf = duql::field_cmp(*field, trace::internal::compare_of(op),
+                                      std::move(*lit));
+    if (rhs.tag() == DFTU_SCALAR_TAG_STR) return leaf;
+    // The compare is unknown for a bool. A row passes on a true leaf, or under
+    // an odd number of NOTs on a false one, so only that answer is added.
+    auto flags = bools_with(*field, plan, !negated, [&](const auto& numbers) {
+        return numbers.compare(op, rhs);
+    });
+    if (flags.empty()) return leaf;
+    duql::Expr flagged =
+        trace::internal::in_list(*field, std::move(flags), false);
+    return negated
+               ? duql::all_of(std::move(leaf), duql::negate(std::move(flagged)))
+               : duql::any_of(std::move(leaf), std::move(flagged));
 }
 
 // The whole predicate tree, pushing as much of it as is sound:
@@ -332,7 +370,7 @@ dstd::Optional<Pushable> translate_pred(const dataframe::Expr& e,
 
     if (auto sp = translate_str_pred(e, fnames, plan)) return sp;
     if (auto in = translate_is_in(e, fnames, plan, negated)) return in;
-    dstd::Optional<duql::Expr> leaf = translate_leaf(e, fnames, plan);
+    dstd::Optional<duql::Expr> leaf = translate_leaf(e, fnames, plan, negated);
     if (!leaf) return dstd::nullopt;
     return Pushable{std::move(*leaf), true};
 }

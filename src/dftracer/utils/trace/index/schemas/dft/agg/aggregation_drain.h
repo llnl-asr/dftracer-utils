@@ -2,9 +2,10 @@
 #ifndef DFTRACER_UTILS_TRACE_INDEX_SCHEMAS_DFT_AGG_AGGREGATION_DRAIN_H
 #define DFTRACER_UTILS_TRACE_INDEX_SCHEMAS_DFT_AGG_AGGREGATION_DRAIN_H
 
+#include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/path.h>
-#include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/dstd/result.h>
+#include <dftracer/utils/dstd/span.h>
 
 #include <cstdint>
 #include <limits>
@@ -25,11 +26,11 @@ struct AggFoldOutput {
 };
 
 /// Widens the stored time bounds of `index` by the range of the events of
-/// `outputs`. Synchronous, so safe to call from a coroutine without suspending.
-/// The bounds already stored are read from a snapshot of `index`. An error when
-/// the index cannot be read or written.
-dstd::Result<void> merge_aggregation_folds(dstd::Vector<AggFoldOutput>& outputs,
-                                           const trace::index::Index& index);
+/// `outputs`. The bounds already stored are read from a snapshot of `index`. An
+/// error when the index cannot be read or written. Both arguments must outlive
+/// the task.
+coro::CoroTask<dstd::Result<void>> merge_aggregation_folds(
+    dstd::Span<const AggFoldOutput> outputs, const trace::index::Index& index);
 
 }  // namespace dftracer::utils::trace::index::schemas::dft::agg
 

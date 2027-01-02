@@ -6,6 +6,7 @@
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/pair.h>
+#include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -40,6 +41,8 @@ struct HttpResponse {
     static HttpResponse ok();
     static HttpResponse ok(dstd::String body,
                            dstd::String content_type = "application/json");
+    /// `body` as JSON, or from_error() of the error in its place.
+    static HttpResponse from_body(dstd::Result<dstd::String> body);
     static HttpResponse not_found();
     static HttpResponse forbidden(dstd::String msg);
     static HttpResponse bad_request(dstd::String msg);

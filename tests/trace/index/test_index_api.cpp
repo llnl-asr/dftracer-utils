@@ -1548,7 +1548,9 @@ TEST_CASE("agg meta is replaced and deleted in one record at a time") {
     config.percentiles = {0.5, 0.99};
 
     REQUIRE(run(trace::index::delete_agg_meta(*opened, "config")).has_value());
-    REQUIRE(schemas::dft::agg::tier::write_config(*opened, config).has_value());
+    REQUIRE(schemas::dft::agg::tier::write_config(*opened, config)
+                .get()
+                .has_value());
 
     auto read =
         take(schemas::dft::agg::tier::read_config(take(opened->snapshot())));
@@ -1563,7 +1565,9 @@ TEST_CASE("agg meta is replaced and deleted in one record at a time") {
 
     config.params_hash = 9;
     config.group_by_file = true;
-    REQUIRE(schemas::dft::agg::tier::write_config(*opened, config).has_value());
+    REQUIRE(schemas::dft::agg::tier::write_config(*opened, config)
+                .get()
+                .has_value());
     read = take(schemas::dft::agg::tier::read_config(take(opened->snapshot())));
     REQUIRE(read.has_value());
     CHECK(read->params_hash == 9);

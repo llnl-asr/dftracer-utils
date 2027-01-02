@@ -1081,28 +1081,31 @@ class RetainedRoots {
         // The stat of the check runs outside the lock.
         if (candidate && IndexAccess::is_current(*candidate)) return *candidate;
         dstd::Path real = real_root(root);
-        const ChangeLock lock(mutex_, is_changing_);
-        const auto known = find(root);
-        if (known != roots_.end()) {
-            if (!candidate || !IndexAccess::same(known->index, *candidate)) {
-                known->used.store(next_tick(), std::memory_order_relaxed);
-                return known->index;
+        dstd::Optional<Index> made;
+        {
+            const ChangeLock lock(mutex_, is_changing_);
+            const auto known = find(root);
+            if (known != roots_.end()) {
+                if (!candidate ||
+                    !IndexAccess::same(known->index, *candidate)) {
+                    known->used.store(next_tick(), std::memory_order_relaxed);
+                    return known->index;
+                }
+                // The directory was deleted or replaced, so the kept handle
+                // holds files that are gone.
+                dropped.splice(dropped.begin(), roots_, known);
             }
-            // The directory was deleted or replaced, so the kept handle holds
-            // files that are gone.
-            dropped.splice(dropped.begin(), roots_, known);
+            made = make();
+            roots_.emplace_front(root, std::move(real), *made, next_tick());
         }
-        Index made = make();
-        roots_.emplace_front(root, std::move(real), made, next_tick());
-        if (roots_.size() > INDEX_ROOTS_RETAINED) {
-            auto oldest = std::next(roots_.begin());
-            for (auto it = oldest; it != roots_.end(); ++it)
-                if (it->used.load(std::memory_order_relaxed) <
-                    oldest->used.load(std::memory_order_relaxed))
-                    oldest = it;
-            dropped.splice(dropped.begin(), roots_, oldest);
-        }
-        return made;
+        drop_past(INDEX_ROOTS_RETAINED);
+        // A root in use keeps its files: its handle is not the last one.
+        while (is_short_of_files())
+            if (!drop_past(1)) {
+                cache::clear_cache_roots();
+                break;
+            }
+        return *made;
     }
 
     void clear() {
@@ -1161,6 +1164,20 @@ class RetainedRoots {
         std::atomic<std::uint64_t> used;
     };
     using Held = dstd::List<Entry>;
+
+    /// Drops the root that went unused longest when more than `kept` are here.
+    bool drop_past(std::size_t kept) {
+        Held dropped;
+        const ChangeLock lock(mutex_, is_changing_);
+        if (roots_.size() <= kept) return false;
+        auto oldest = roots_.begin();
+        for (auto it = oldest; it != roots_.end(); ++it)
+            if (it->used.load(std::memory_order_relaxed) <
+                oldest->used.load(std::memory_order_relaxed))
+                oldest = it;
+        dropped.splice(dropped.begin(), roots_, oldest);
+        return true;
+    }
 
     static dstd::Path real_root(dstd::PathView root) {
         auto real = dstd::fs::weakly_canonical(root);

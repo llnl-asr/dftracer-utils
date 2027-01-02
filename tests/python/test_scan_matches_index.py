@@ -37,11 +37,11 @@ class Copies:
     """One trace read with no index, with a built one and with the index that
     the first query leaves."""
 
-    def __init__(self, tmp_path, records, schema=None):
+    def __init__(self, tmp_path, records, schema=None, save=write):
         self.schema = schema
         self.paths = {k: tmp_path / k / "t.pfw.gz" for k in ("none", "built", "touched")}
         for path in self.paths.values():
-            write(path, records)
+            save(path, records)
         build(self.paths["built"], schema)
 
     def ask(self, read):
@@ -280,6 +280,79 @@ def test_filter_after_the_file_grew(tmp_path, case):
     build(path)
     for text in ('args.b == "y5"', 'b in ["y5", "zz"]'):
         assert event_ids("events")(TraceViewer(str(path)), text) == [ODD], text
+
+
+def write_texts(path, texts, mode="wb"):
+    """One gzip member a text, which may end inside a line."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open(mode) as out:
+        for text in texts:
+            out.write(gzip.compress(text.encode()))
+
+
+def last_line_texts(form):
+    lines = [json.dumps(event(i)) for i in range(5)]
+    lines.append(json.dumps({**event(5), "name": "last", "dur": 90}))
+    text = "[\n" + "\n".join(lines)
+    return {
+        "one member": [text],
+        "two records": ["\n".join(lines[-2:])],
+        "one record": [lines[-1]],
+        "own member": [text.removesuffix(lines[-1]), lines[-1]],
+        "split line": [text[:-9], text[-9:]],
+        "empty member": [text, ""],
+        "bracket": [text + "\n]"],
+    }[form]
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        "one member",
+        "two records",
+        "one record",
+        "own member",
+        "split line",
+        "empty member",
+        "bracket",
+    ],
+)
+def test_a_last_line_with_no_newline_is_a_record(tmp_path, form):
+    texts = last_line_texts(form)
+    ids = [json.loads(s)["id"] for s in "".join(texts).splitlines() if s.startswith("{")]
+    copies = Copies(tmp_path, texts, save=write_texts)
+    wants = {
+        "select args.zid": [(i,) for i in ids],
+        'where name == "last" | select args.zid': [(5,)],
+        "where args.zid >= 5 | select args.zid": [(5,)],
+        "agg { n = count(), s = sum(dur) }": [(len(ids), 90 + 6 * (len(ids) - 1))],
+        "group name { n = count() }": sorted(
+            [("last", 1)] + [("r", len(ids) - 1)] * (len(ids) > 1)
+        ),
+        'where name == "last" | agg { n = count(), m = max(ts) }': [(1, 105)],
+    }
+    for query, want in wants.items():
+        got = copies.ask(lambda v, query=query: rows_of(v, query))
+        assert got == dict.fromkeys(copies.paths, want), query
+
+
+@pytest.mark.parametrize("built", [False, True])
+def test_a_last_line_that_gets_its_newline_later_is_there_once(tmp_path, built):
+    path = tmp_path / "t.pfw.gz"
+    lines = [json.dumps(event(i)) for i in range(9)]
+    for end, mode, text in (
+        (3, "wb", "\n".join(lines[:3])),
+        (6, "ab", "\n" + "\n".join(lines[3:6])),
+        (6, "ab", "\n"),
+        (9, "ab", "\n".join(lines[6:])),
+    ):
+        write_texts(path, [text], mode)
+        if built:
+            build(path)
+        for _ in range(2):
+            view = TraceViewer(str(path))
+            assert rows_of(view, "select args.zid") == [(i,) for i in range(end)]
+            assert rows_of(view, "agg { n = count() }") == [(end,)]
 
 
 def test_second_range_filters_the_first(tmp_path):

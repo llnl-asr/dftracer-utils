@@ -100,7 +100,13 @@ bool PosixExecutor::execute_close(const Trace& trace,
 
     auto it = open_files_.find(trace.fhash);
     if (it != open_files_.end()) {
+        const auto closed = it->second.file.close();
         open_files_.erase(it);
+        if (!closed) {
+            DFTRACER_UTILS_LOG_ERROR("Failed to close file with hash {}: {}",
+                                     trace.fhash, closed.error().format());
+            return false;
+        }
         DFTRACER_UTILS_LOG_DEBUG("Closed file with hash {}", trace.fhash);
     }
 
@@ -128,6 +134,7 @@ bool PosixExecutor::execute_read(const Trace& trace,
     DFTRACER_UTILS_LOG_DEBUG("Executing POSIX read (size: {})",
                              static_cast<long long>(trace.size));
 
+    bool ok = true;
     std::size_t n = 0;
     if (OpenFile* file = prepare_io(trace, config, n)) {
         OpenFile& open = *file;
@@ -137,14 +144,22 @@ bool PosixExecutor::execute_read(const Trace& trace,
         while (done < n) {
             const auto got =
                 open.file.read_at(open.position + done, out.subspan(done));
-            if (!got || *got == 0) break;
+            if (!got) {
+                DFTRACER_UTILS_LOG_ERROR(
+                    "Failed to read file with hash {} at offset {}: {}",
+                    trace.fhash, open.position + done, got.error().format());
+                ok = false;
+                break;
+            }
+            // The replayed file can be shorter than the traced one.
+            if (*got == 0) break;
             done += *got;
         }
         open.position += done;
         DFTRACER_UTILS_LOG_DEBUG("Read {} bytes", done);
     }
 
-    return true;
+    return ok;
 }
 
 bool PosixExecutor::execute_write(const Trace& trace,
@@ -152,6 +167,7 @@ bool PosixExecutor::execute_write(const Trace& trace,
     DFTRACER_UTILS_LOG_DEBUG("Executing POSIX write (size: {})",
                              static_cast<long long>(trace.size));
 
+    bool ok = true;
     std::size_t write_size = 0;
     if (OpenFile* file = prepare_io(trace, config, write_size)) {
         OpenFile& open = *file;
@@ -160,14 +176,21 @@ bool PosixExecutor::execute_write(const Trace& trace,
         while (done < write_size) {
             const auto put =
                 open.file.write_at(open.position + done, data.subspan(done));
-            if (!put || *put == 0) break;
+            if (!put || *put == 0) {
+                DFTRACER_UTILS_LOG_ERROR(
+                    "Failed to write file with hash {} at offset {}: {}",
+                    trace.fhash, open.position + done,
+                    put ? dstd::String("wrote 0 bytes") : put.error().format());
+                ok = false;
+                break;
+            }
             done += *put;
         }
         open.position += done;
         DFTRACER_UTILS_LOG_DEBUG("Wrote {} bytes", done);
     }
 
-    return true;
+    return ok;
 }
 
 bool PosixExecutor::execute_seek(const Trace& trace,

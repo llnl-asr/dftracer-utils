@@ -12,6 +12,7 @@
 #include <limits.h>
 #include <sys/stat.h>
 
+#include <cstddef>
 #include <cstring>
 
 namespace dftracer::utils::dstd::internal {
@@ -41,6 +42,13 @@ Span<const ByteView> skip_written(Span<const ByteView> data,
 /// Appends all that is left to read in @p fd to @p out. Returns 0, or the errno
 /// of the read that failed.
 int read_to_end(int fd, String& out);
+
+/// The files this process may have open at once; the largest count when the
+/// system sets no limit or does not say.
+std::size_t open_file_limit() noexcept;
+
+/// The files this process can still open, counted up to @p enough.
+std::size_t free_files(std::size_t enough) noexcept;
 
 fs::FileStat make_file_stat(const struct stat& info) noexcept;
 

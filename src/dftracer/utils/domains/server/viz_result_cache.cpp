@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <dftracer/utils/domains/server/answer_room.h>
 #include <dftracer/utils/domains/server/trace_index.h>
 #include <dftracer/utils/domains/server/viz_result_cache.h>
 #include <dftracer/utils/dstd/span.h>
@@ -7,6 +8,12 @@
 #include <utility>
 
 namespace dftracer::utils::domains::server {
+
+namespace {
+
+constexpr dstd::StringView COPY_STEP = "viz result cache";
+
+}  // namespace
 
 VizResultCache::VizResultCache(std::size_t max_bytes, TraceIndex* index)
     : index_(index),
@@ -30,6 +37,7 @@ dstd::Vector<dstd::Optional<dstd::String>> VizResultCache::get_many(
     dstd::Vector<std::size_t> missed_at;
     missed.reserve(keys.size());
     missed_at.reserve(keys.size());
+    dstd::Vector<dstd::SharedPtr<const dstd::String>> hits(keys.size());
     {
         std::lock_guard<std::mutex> lk(mu_);
         for (std::size_t i = 0; i < keys.size(); ++i) {
@@ -40,48 +48,57 @@ dstd::Vector<dstd::Optional<dstd::String>> VizResultCache::get_many(
                 continue;
             }
             order_.splice(order_.begin(), order_, it->second.pos);
-            out[i] = it->second.body;
+            hits[i] = it->second.body;
         }
     }
+    // With no lock held, since a copy can take memory from this cache.
+    for (std::size_t i = 0; i < hits.size(); ++i) {
+        if (!hits[i]) continue;
+        if (auto body = try_copy(*hits[i], COPY_STEP))
+            out[i] = std::move(*body);
+    }
     if (missed.empty() || index_ == nullptr) return out;
-    const auto stored = index_->load_viz_results(missed);
+    auto stored = index_->load_viz_results(missed);
     bool computed = false;
     for (std::size_t m = 0; m < stored.size(); ++m) {
         if (!stored[m]) {
             computed = true;
             continue;
         }
-        const dstd::String& body = *stored[m];
-        put_memory(missed[m], body);
-        out[missed_at[m]] = body;
+        if (auto body = try_copy(*stored[m], COPY_STEP))
+            put_memory(missed[m], std::move(*body));
+        out[missed_at[m]] = std::move(stored[m]);
     }
     if (computed) index_->note_viz_result_compute();
     return out;
 }
 
-void VizResultCache::put(dstd::String key, dstd::String body) {
-    put_memory(key, body);
+void VizResultCache::put(dstd::String key, dstd::StringView body) {
+    if (auto kept = try_copy(body, COPY_STEP))
+        put_memory(key, std::move(*kept));
     if (index_ == nullptr) return;
-    index_->store_viz_result(std::move(key), std::move(body));
+    if (auto written = try_copy(body, COPY_STEP))
+        index_->store_viz_result(std::move(key), std::move(*written));
 }
 
-void VizResultCache::put_memory(dstd::String key, dstd::String body) {
+void VizResultCache::put_memory(dstd::String key, dstd::String text) {
+    auto body = dstd::make_shared<const dstd::String>(std::move(text));
     std::lock_guard<std::mutex> lk(mu_);
     auto it = map_.find(key);
     if (it != map_.end()) {
-        bytes_ -= it->second.body.size();
+        bytes_ -= it->second.body->size();
         it->second.body = std::move(body);
-        bytes_ += it->second.body.size();
+        bytes_ += it->second.body->size();
         order_.splice(order_.begin(), order_, it->second.pos);
         evict(max_bytes_);
         return;
     }
-    if (body.size() > max_bytes_) return;  // would never fit
+    if (body->size() > max_bytes_) return;  // would never fit
     order_.push_front(key);
     Entry e;
     e.body = std::move(body);
     e.pos = order_.begin();
-    bytes_ += e.body.size();
+    bytes_ += e.body->size();
     map_.emplace(std::move(key), std::move(e));
     evict(max_bytes_);
 }
@@ -98,7 +115,7 @@ void VizResultCache::evict(std::size_t most) {
     while (bytes_ > most && !order_.empty()) {
         auto it = map_.find(order_.back());
         if (it != map_.end()) {
-            bytes_ -= it->second.body.size();
+            bytes_ -= it->second.body->size();
             map_.erase(it);
         }
         order_.pop_back();

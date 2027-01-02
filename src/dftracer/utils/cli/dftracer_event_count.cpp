@@ -139,7 +139,7 @@ class StreamCounter {
     // Whole lines go into work_ because parse_lines needs SIMDJSON_PADDING
     // after them and strip_array_delimiters writes in place.
     // A line the DOM parser refuses is read on demand, as in the index build.
-    // A last line with no newline is never parsed, as in the index build.
+    // A last line with no newline waits for one, which the caller adds.
     void feed(dstd::StringView chunk) {
         if (first_ == '\0') {
             const dstd::StringView text = common::detail::trim_ws(chunk);
@@ -294,6 +294,7 @@ coro::CoroTask<dstd::Result<std::size_t>> stream_count(dstd::Path path) {
             }
         }
     }
+    counter->feed("\n");
     if (counter->dropped_count() > 0)
         DFTRACER_UTILS_LOG_WARN("{}: {} line(s) could not be read in full",
                                 path.str(), counter->dropped_count());

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dataframe/cap_guard.h>
 #include <dftracer/utils/domains/server/http_connection.h>
 #include <dftracer/utils/domains/server/http_request.h>
 #include <dftracer/utils/domains/server/http_response.h>
@@ -16,7 +17,9 @@
 #include <testing_runtime.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <csignal>
+#include <cstddef>
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::domains::server;
@@ -143,6 +146,43 @@ TEST_CASE("two keep-alive requests in one write are both answered") {
     ::close(fds[0]);
     ::close(fds[1]);
     CHECK(count_of(out, "HTTP/1.1 200") == 2);
+}
+
+TEST_CASE("a body is sent when a copy of it gets no memory") {
+    constexpr std::size_t MIB = std::size_t{1} << 20;
+    constexpr std::size_t BODY = 16 * MIB;
+    int fds[2];
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+
+    Router router;
+    dstd::String body(BODY, 'b');
+    router.get("/big",
+               [&body](const HttpRequest&,
+                       const QueryParams&) -> coro::CoroTask<HttpResponse> {
+                   co_return HttpResponse::ok(std::move(body));
+               });
+    const dstd::StringView request =
+        "GET /big HTTP/1.1\r\nConnection: close\r\n\r\n";
+    REQUIRE(::write(fds[1], request.data(), request.size()) ==
+            static_cast<ssize_t>(request.size()));
+
+    std::size_t body_bytes = 0;
+    dstd::Thread client([&] {
+        char chunk[1 << 16];
+        ssize_t n;
+        while ((n = ::read(fds[1], chunk, sizeof(chunk))) > 0)
+            body_bytes +=
+                static_cast<std::size_t>(std::count(chunk, chunk + n, 'b'));
+    });
+    {
+        memory::detail::trim(memory::detail::Mode::All);
+        const CapGuard cap(cap_for(memory::detail::backed_total() + 4 * MIB));
+        dftu_utils_test::run_here(handle_connection(fds[0], router));
+    }
+    ::close(fds[0]);
+    client.join();
+    ::close(fds[1]);
+    CHECK(body_bytes == BODY);
 }
 
 TEST_CASE("a stream that cannot be sent ends the connection") {

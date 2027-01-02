@@ -18,6 +18,7 @@
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/duql/errc.h>
 #include <dftracer/utils/fileio/compress/libdeflate_gzip.h>
+#include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <domains/server/viz_serve.h>
@@ -229,4 +230,46 @@ TEST_SUITE("viz_errors") {
         CHECK(dstd::fmt<"{\"cancelled\":{}}">(false) ==
               R"({"cancelled":false})");
     }
+}
+
+namespace {
+
+// `count` events of 4 ms with `pad` bytes of text, on `lanes` threads.
+dstd::UniquePtr<Served> serve_padded(dstd::StringView name, int count,
+                                     int lanes, std::size_t pad) {
+    dstd::String trace = "[\n";
+    const dstd::String text(pad, 'x');
+    for (int i = 0; i < count; ++i)
+        dstd::fmt_append<
+            "{\"name\":\"read\",\"cat\":\"POSIX\",\"pid\":1,\"tid\":{},"
+            "\"ts\":{},\"dur\":4000,\"ph\":1,\"args\":{\"pad\":\"{}\"}}\n">(
+            trace, i % lanes, 1000 + i / lanes * 4000, text);
+    return viz_test::serve(name, trace, true);
+}
+
+constexpr std::size_t MIB = std::size_t{1} << 20;
+constexpr dstd::StringView ALL_EVENTS =
+    "/api/viz/events?begin=0&end=100000&summary=1&width=4000";
+// A pixel of 3000 us is wider than the summary's shortest listed event, so the
+// answer copies its events from that list.
+constexpr dstd::StringView WIDE_EVENTS =
+    "/api/viz/events?begin=0&end=3000000&summary=1&width=1000";
+
+}  // namespace
+
+TEST_CASE("events that get no memory are an error") {
+    auto s = serve_padded("viz_memory_events", 6000, 375, 16 << 10);
+    CHECK(get(*s, ALL_EVENTS).size() > 90 * MIB);
+    check_refused(*s, ALL_EVENTS, 96 * MIB, "events of the answer");
+    CHECK(get(*s, WIDE_EVENTS).size() > 90 * MIB);
+    check_refused(*s, WIDE_EVENTS, 64 * MIB, "wide events of the answer");
+}
+
+TEST_CASE("events that the heap rounds up get no memory") {
+    // Only there a text of 33 KiB takes a block of 64 KiB.
+    if (memory::config().backend != memory::Backend::PageHeap) return;
+    auto s = serve_padded("viz_memory_rounded", 2000, 125, 33 << 10);
+    CHECK(get(*s, WIDE_EVENTS).size() > 60 * MIB);
+    check_refused(*s, WIDE_EVENTS, 96 * MIB, "wide events of the answer");
+    check_refused(*s, ALL_EVENTS, 96 * MIB, "events of the answer");
 }

@@ -95,10 +95,9 @@ void tag_invoke(simdjson::serialize_tag, BuilderType& b, const StatRow& r) {
     b.end_object();
 }
 
-static dstd::String serialize_stats_body(std::uint64_t total_count,
-                                         double total_dur, double wall,
-                                         bool truncated,
-                                         dstd::Span<const StatRow> rows) {
+static dstd::Result<dstd::String> serialize_stats_body(
+    std::uint64_t total_count, double total_dur, double wall, bool truncated,
+    dstd::Span<const StatRow> rows) {
     auto& b = scratch_json_builder();
     b.start_object();
     append_members(b, "count", total_count, "total_dur", total_dur, "wall",
@@ -197,7 +196,7 @@ coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
                 total_dur += r.total;
             }
             scale_stat_durations(rows, total_dur, index.time_metric());
-            co_return HttpResponse::ok(serialize_stats_body(
+            co_return HttpResponse::from_body(serialize_stats_body(
                 total_count, total_dur, original_end - original_begin, false,
                 rows));
         }
@@ -408,7 +407,7 @@ coro::CoroTask<HttpResponse> handle_viz_stats(const HttpRequest& req,
     });
 
     scale_stat_durations(rows, total_dur, index.time_metric());
-    dstd::String body = serialize_stats_body(
+    auto body = serialize_stats_body(
         total_count, total_dur, original_end - original_begin, false, rows);
     co_return cached_ok(req, index, cache_key, std::move(body));
 }

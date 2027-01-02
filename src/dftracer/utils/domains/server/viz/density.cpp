@@ -119,7 +119,9 @@ coro::CoroTask<dstd::Result<void>> apply_file_agg_windows(
             b.end_array();
         }
         b.end_array();
-        body = json_string(b);
+        auto text = json_string(b);
+        if (!text) co_return text.error();
+        body = std::move(*text);
         if (!req.cancel_token.cancelled()) index.viz_cache().put(key, body);
     }
     simdjson::dom::parser parser;
@@ -177,7 +179,7 @@ void tag_invoke(simdjson::serialize_tag, BuilderType& b,
 
 // Serialize collected density blocks (+ optional individual events) into the
 // /viz/density response body. Shared by the live-scan and summary paths.
-static dstd::String serialize_density_body(
+static dstd::Result<dstd::String> serialize_density_body(
     dstd::Span<const dstd::String> big, const DensityMap& dens,
     double original_begin, double original_end, double threshold, int limit,
     bool truncated, bool ts_normalized, std::uint64_t display_global_min,
@@ -282,20 +284,18 @@ coro::CoroTask<dstd::Result<void>> append_app_spans(
     if (!ensured) co_return ensured.error();
     const VizSummary* s = *ensured;
     if (!s) co_return dstd::Result<void>{};
-    const PidTidFilter wanted(params);
-    for (const auto& sp : s->app_spans) {
-        if (!wanted.takes(sp.pid, sp.tid)) continue;
-        if (static_cast<double>(sp.end) > begin &&
-            static_cast<double>(sp.begin) < end)
-            out.push_back(sp.json);
-    }
-    co_return dstd::Result<void>{};
+    const auto hits =
+        spans_of_lane(s->app_spans, params, [&](const VizSummary::AppSpan& sp) {
+            return static_cast<double>(sp.end) > begin &&
+                   static_cast<double>(sp.begin) < end;
+        });
+    co_return copy_json(out, hits, "app spans of the answer");
 }
 
 // Re-aggregate one pyramid level's buckets over [begin_abs, end_abs] into
 // pixel-column density blocks. `begin_abs`/`end_abs` are absolute, in the
 // trace unit.
-static dstd::String serve_density_from_summary(
+static dstd::Result<dstd::String> serve_density_from_summary(
     const VizSummary& s, const VizSummary::Level& level,
     const QueryParams& params, double begin_abs, double end_abs,
     double original_begin, double original_end, double threshold,
@@ -612,11 +612,12 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
                         "viz: density threshold {:.0f} us served from level "
                         "{:.0f} us",
                         threshold, level->bucket_us);
-                    co_return HttpResponse::ok(serve_density_from_summary(
-                        *s, *level, params, begin, end, original_begin,
-                        original_end, threshold, global_min > 0,
-                        index.native_to_us(win->shown_min),
-                        index.time_metric()));
+                    co_return HttpResponse::from_body(
+                        serve_density_from_summary(
+                            *s, *level, params, begin, end, original_begin,
+                            original_end, threshold, global_min > 0,
+                            index.native_to_us(win->shown_min),
+                            index.time_metric()));
                 }
             }
         }
@@ -995,18 +996,19 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
     // Enclosers wide enough to be listed in the summary, found without the
     // scan back toward the start of the trace that finding them live takes.
     if (enc_summary != nullptr) {
-        const PidTidFilter wanted(params);
-        for (const auto& sp : enc_summary->long_events) {
-            if (!wanted.takes(sp.pid, sp.tid)) continue;
-            // Shorter enclosers are caught by the live scan above; serving them
-            // here too would double them (and the quota may have dropped some).
-            if (!long_event_in(sp, begin, begin, enc_threshold_native))
-                continue;
-            auto dur = static_cast<double>(sp.end - sp.begin);
-            if (dur > max_dur) max_dur = dur;
-            big.push_back(sp.json);
-            big_dur.push_back(dur);
+        // Shorter enclosers are caught by the live scan above; serving them
+        // here too would double them (and the quota may have dropped some).
+        const auto hits = spans_of_lane(
+            enc_summary->long_events, params,
+            [&](const VizSummary::AppSpan& sp) {
+                return long_event_in(sp, begin, begin, enc_threshold_native);
+            });
+        for (const auto* sp : hits) {
+            big_dur.push_back(static_cast<double>(sp->end - sp->begin));
+            max_dur = std::max(max_dur, big_dur.back());
         }
+        const auto copied = copy_json(big, hits, "wide events of the answer");
+        if (!copied) co_return HttpResponse::from_error(copied.error());
     }
 
     // Bound individual events by count. `threshold` is per-pixel time and is
@@ -1157,7 +1159,7 @@ coro::CoroTask<HttpResponse> handle_viz_density(const HttpRequest& req,
                                    index.time_metric());
     }
 
-    dstd::String body = serialize_density_body(
+    auto body = serialize_density_body(
         big, dens, original_begin, original_end, eff_threshold, limit,
         truncated, global_min > 0, index.native_to_us(win->shown_min), max_dur,
         index.time_metric(), &big_depth,

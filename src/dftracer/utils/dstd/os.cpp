@@ -3,10 +3,15 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/os_error.h>
+#include <fcntl.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <cstddef>
 #include <cstring>
+#include <limits>
 
 namespace dftracer::utils::dstd::internal {
 
@@ -87,6 +92,23 @@ Error errno_error(int error, StringView first, StringView second) {
     if (error == ENOMEM) return Error(OsError::OutOfMemory, text);
     if (error == EDQUOT) return Error(OsError::QuotaReached, text);
     return Error(condition_from_errno(error), text);
+}
+
+std::size_t open_file_limit() noexcept {
+    constexpr std::size_t MOST = std::numeric_limits<std::size_t>::max();
+    rlimit limit{};
+    if (::getrlimit(RLIMIT_NOFILE, &limit) != 0) return MOST;
+    return static_cast<std::size_t>(std::min<rlim_t>(limit.rlim_cur, MOST));
+}
+
+std::size_t free_files(std::size_t enough) noexcept {
+    constexpr std::size_t MOST = std::numeric_limits<int>::max();
+    std::size_t free = 0;
+    // A new file takes the lowest free number, so the high ones are free.
+    for (std::size_t fd = std::min(open_file_limit(), MOST);
+         fd > 0 && free < enough; --fd)
+        if (::fcntl(static_cast<int>(fd - 1), F_GETFD) == -1) ++free;
+    return free;
 }
 
 int read_to_end(int fd, String& out) {

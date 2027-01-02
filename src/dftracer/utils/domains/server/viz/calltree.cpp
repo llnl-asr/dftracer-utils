@@ -29,8 +29,10 @@ static dstd::Vector<dstd::String> parse_group_param(const QueryParams& params) {
 // calltree JSON: roll up the "all" root (group nodes are already rolled up by
 // the fold), scale native durations to us, and serialize the tree. A plain
 // function, so the arena stays out of the handler coroutine's frame.
-static dstd::String calltree_json_from_arena(dstd::String blob, double dur_us,
-                                             int limit, std::int64_t cap) {
+static dstd::Result<dstd::String> calltree_json_from_arena(dstd::String blob,
+                                                           double dur_us,
+                                                           int limit,
+                                                           std::int64_t cap) {
     dstd::Vector<FlameNode> arena = dataframe::deserialize_flame_arena(
         reinterpret_cast<const std::uint8_t*>(blob.data()), blob.size());
     if (arena.empty()) {
@@ -132,10 +134,8 @@ coro::CoroTask<HttpResponse> handle_viz_calltree(const HttpRequest& req,
         fields.by_path
             ? fields.duration_us
             : dftracer::utils::trace::time_metric_us_scale(index.time_metric());
-    dstd::String body =
-        calltree_json_from_arena(std::move(blob), dur_us, limit, cap);
-    index.viz_cache().put(cache_key, body);
-    co_return HttpResponse::ok(std::move(body));
+    auto body = calltree_json_from_arena(std::move(blob), dur_us, limit, cap);
+    co_return cached_ok(req, index, cache_key, std::move(body));
 }
 
 }  // namespace dftracer::utils::domains::server

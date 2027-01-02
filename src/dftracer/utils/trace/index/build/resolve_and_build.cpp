@@ -138,7 +138,8 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_once(
         result.stale_aggregation_roots.begin(),
         result.stale_aggregation_roots.end());
     for (const auto& root : stale_tiers) {
-        auto cleared = clear_aggregation(root);
+        auto clearing = clear_aggregation(root);
+        auto cleared = co_await std::move(clearing);
         if (!cleared) co_return cleared.error();
     }
     if (input.force_rebuild) {
@@ -155,7 +156,8 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_once(
             auto has_store = co_await std::move(checking);
             if (!has_store.has_value()) co_return has_store.error();
             if (!*has_store) continue;
-            auto cleared = clear_aggregation_files(root, files);
+            auto clearing = clear_aggregation_files(root, files);
+            auto cleared = co_await std::move(clearing);
             if (!cleared) co_return cleared.error();
         }
     }
@@ -496,8 +498,9 @@ coro::CoroTask<dstd::Result<ResolverResult>> resolve_and_build_index(
             auto target = trace::index::Index::open(
                 trace::index::normalize_index_root(root));
             if (!target) co_return target.error();
-            auto cleared =
+            auto clearing =
                 trace::index::schemas::dft::agg::tier::clear(*target);
+            auto cleared = co_await std::move(clearing);
             if (!cleared) co_return cleared.error();
         }
     }

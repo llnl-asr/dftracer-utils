@@ -5,13 +5,16 @@
 #include <dftracer/utils/domains/workload/replay/replay.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <doctest/doctest.h>
 #include <domains/workload/replay/gz_trace_writer.h>
+#include <sys/stat.h>
 #include <task_result.h>
 #include <testing_utilities.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <sstream>
@@ -457,4 +460,169 @@ TEST_CASE("DFTracer Replay - openat creates its file") {
     CHECK(result.executed_events == 1);
     CHECK(result.failed_events == 0);
     CHECK(dstd::fs::exists(dir / "out" / "replay_file_abc").value());
+}
+
+namespace {
+
+// `events` replayed with real I/O on the file of the hash "abc", which is
+// `dir`/out/replay_file_abc.
+template <std::size_t N>
+ReplayResult replay_io(const dstd::Path& dir,
+                       const dftu_utils_test::ReplayEvent (&events)[N],
+                       decltype(ReplayConfig::on_dispatch) on_dispatch = {}) {
+    return replay_events(dir / "trace.pfw.gz", events,
+                         [&](ReplayConfig& config) {
+                             config.dftracer_mode = false;
+                             config.output_directory = dir / "out";
+                             config.on_dispatch = std::move(on_dispatch);
+                         });
+}
+
+// Closes the open descriptor of `path` behind the back of its owner.
+bool close_descriptor_of(const dstd::Path& path) {
+    struct stat want{};
+    if (::stat(path.c_str(), &want) != 0) return false;
+    for (int fd = 3; fd < 1024; ++fd) {
+        struct stat have{};
+        if (::fstat(fd, &have) == 0 && have.st_dev == want.st_dev &&
+            have.st_ino == want.st_ino)
+            return ::close(fd) == 0;
+    }
+    return false;
+}
+
+// Each event is executed, failed or filtered.
+void check_totals(const ReplayResult& result) {
+    CHECK(result.total_events == result.executed_events + result.failed_events +
+                                     result.filtered_events);
+}
+
+}  // namespace
+
+TEST_CASE("DFTracer Replay - a failed read or write is a failed event") {
+    const dstd::TempDir dir =
+        dftu_utils_test::make_temp_dir("replay_failed_io");
+    REQUIRE(dstd::fs::create_directories(dir.path() / "out").has_value());
+    // A pipe opens for both ways and refuses every positional read and write.
+    const dstd::Path file = dir.path() / "out" / "replay_file_abc";
+    REQUIRE(::mkfifo(file.c_str(), 0600) == 0);
+    const dftu_utils_test::ReplayEvent events[] = {
+        {1, "open", "POSIX", 1000000, 10, R"({"fhash":"abc"})"},
+        {2, "read", "POSIX", 1000020, 10, R"({"fhash":"abc","size":100})"},
+        {3, "write", "POSIX", 1000040, 10, R"({"fhash":"abc","size":100})"},
+        {4, "close", "POSIX", 1000060, 10, R"({"fhash":"abc"})"}};
+    const ReplayResult result = replay_io(dir.path(), events);
+    CHECK(result.executed_events == 2);
+    CHECK(result.failed_events == 2);
+    REQUIRE(result.error_messages.size() == 2);
+    CHECK(result.error_messages[0] == "Failed to execute read with POSIX");
+    CHECK(result.error_messages[1] == "Failed to execute write with POSIX");
+    check_totals(result);
+}
+
+TEST_CASE("DFTracer Replay - a failed close is a failed event") {
+    const dstd::TempDir dir =
+        dftu_utils_test::make_temp_dir("replay_failed_close");
+    const dftu_utils_test::ReplayEvent events[] = {
+        {1, "open", "POSIX", 1000000, 10, R"({"fhash":"abc"})"},
+        {2, "close", "POSIX", 1000020, 10, R"({"fhash":"abc"})"}};
+    bool closed = false;
+    const ReplayResult result =
+        replay_io(dir.path(), events, [&](const Trace& trace, auto) {
+            if (trace.func_name == "close")
+                closed =
+                    close_descriptor_of(dir.path() / "out" / "replay_file_abc");
+        });
+    REQUIRE(closed);
+    CHECK(result.executed_events == 1);
+    CHECK(result.failed_events == 1);
+    check_totals(result);
+}
+
+TEST_CASE("DFTracer Replay - a read past the end of the file is executed") {
+    const dstd::TempDir dir = dftu_utils_test::make_temp_dir("replay_short");
+    const dftu_utils_test::ReplayEvent events[] = {
+        {1, "open", "POSIX", 1000000, 10, R"({"fhash":"abc"})"},
+        {2, "write", "POSIX", 1000020, 10, R"({"fhash":"abc","size":10})"},
+        {3, "read", "POSIX", 1000040, 10, R"({"fhash":"abc","size":100})"},
+        {4, "lseek", "POSIX", 1000060, 10, R"({"fhash":"abc","offset":4})"},
+        {5, "read", "POSIX", 1000080, 10, R"({"fhash":"abc","size":100})"},
+        {6, "write", "POSIX", 1000100, 10, R"({"fhash":"abc","size":10})"},
+        {7, "close", "POSIX", 1000120, 10, R"({"fhash":"abc"})"}};
+    const ReplayResult result = replay_io(dir.path(), events);
+    CHECK(result.executed_events == 7);
+    CHECK(result.failed_events == 0);
+    // The short read left the position at the end, 10, for the last write.
+    CHECK(dstd::fs::file_size(dir.path() / "out" / "replay_file_abc").value() ==
+          20);
+}
+
+TEST_CASE("DFTracer Replay - each event counts in one total") {
+    const dstd::TempDir dir = dftu_utils_test::make_temp_dir("replay_totals");
+    const dstd::Path trace = dir.path() / "trace.pfw.gz";
+    SUBCASE("events past max_events") {
+        const ReplayResult result =
+            replay_events(trace, reads(10),
+                          [](ReplayConfig& config) { config.max_events = 4; });
+        CHECK(result.total_events == 10);
+        CHECK(result.executed_events == 4);
+        check_totals(result);
+    }
+    SUBCASE("calls outside the levels") {
+        int ReplayConfig::* level = nullptr;
+        int limit = 0;
+        std::size_t executed = 0;
+        SUBCASE("below max_level") {
+            level = &ReplayConfig::max_level;
+            executed = 1;
+        }
+        SUBCASE("above min_level") {
+            level = &ReplayConfig::min_level;
+            limit = 1;
+            executed = 2;
+        }
+        const dftu_utils_test::ReplayEvent events[] = {
+            {1, "outer", "POSIX", 1000, 100, "{}"},
+            {2, "inner", "POSIX", 1010, 50, "{}"},
+            {3, "innermost", "POSIX", 1020, 10, "{}"}};
+        REQUIRE(dftu_utils_test::write_replay_trace(trace, events, true));
+        ReplayEngine engine(tuned_config([&](ReplayConfig& config) {
+            config.hierarchical_replay = true;
+            config.*level = limit;
+        }));
+        const ReplayResult result = engine.replay_with_call_tree(dir.path());
+        CHECK(result.total_events == 3);
+        CHECK(result.executed_events == executed);
+        CHECK(result.filtered_events == 3 - executed);
+        check_totals(result);
+    }
+}
+
+TEST_CASE("DFTracer Replay - a deep call tree replays in order") {
+    constexpr long DEPTH = 200000;
+    const dstd::TempDir dir = dftu_utils_test::make_temp_dir("replay_deep");
+    dstd::Vector<dftu_utils_test::ReplayEvent> events;
+    for (long i = 0; i < DEPTH; ++i)
+        events.push_back({static_cast<int>(i), "call", "POSIX", 1000 + i,
+                          2 * (DEPTH - i) + 10, "{}"});
+    // Two calls beside each other inside the deepest one.
+    for (const auto& [name, at] : {dstd::Pair<const char*, long>{"left", 0},
+                                   dstd::Pair<const char*, long>{"right", 4}})
+        events.push_back({0, name, "POSIX", 1000 + DEPTH + at, 2, "{}"});
+    REQUIRE(dftu_utils_test::write_replay_trace(dir.path() / "trace.pfw.gz",
+                                                events, true));
+    dstd::Vector<dstd::StringView> order;
+    ReplayEngine engine(tuned_config([&](ReplayConfig& config) {
+        config.hierarchical_replay = true;
+        config.no_sleep = true;
+        config.on_dispatch = [&](const Trace& trace, auto) {
+            order.push_back(trace.func_name);
+        };
+    }));
+    const ReplayResult result = engine.replay_with_call_tree(dir.path());
+    CHECK(result.tree_depth == DEPTH);
+    REQUIRE(order.size() == DEPTH + 2);
+    CHECK(order[DEPTH - 1] == "call");
+    CHECK(order[DEPTH] == "left");
+    CHECK(order[DEPTH + 1] == "right");
 }

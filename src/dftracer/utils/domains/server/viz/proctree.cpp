@@ -349,7 +349,7 @@ coro::CoroTask<HttpResponse> handle_viz_proctree(const HttpRequest& req,
     sb.start_object();
     sb.append_key_value("nodes", nodes);
     sb.end_object();
-    co_return HttpResponse::ok(json_string(sb));
+    co_return HttpResponse::from_body(json_string(sb));
 }
 
 }  // namespace dftracer::utils::domains::server

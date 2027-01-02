@@ -110,7 +110,8 @@ LazyFrame rebase(const LazyFrame& lf, dstd::SharedPtr<const Source> source);
 // concat appends is `widen_other` of it, which must list the same columns.
 // The plan a join reads is `widen_join` of it; a column that only the widened
 // plan names is meant to take the join suffix.
-// nullopt when an op reads whole rows or cannot be renumbered.
+// nullopt when an op can drop a column that it does not name, or cannot be
+// renumbered.
 dstd::Optional<LazyFrame> rebase_wider(
     const LazyFrame& lf, dstd::SharedPtr<const Source> source,
     dstd::FunctionRef<dstd::Optional<LazyFrame>(const LazyFrame&)> widen_other,

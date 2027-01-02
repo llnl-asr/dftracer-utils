@@ -903,9 +903,8 @@ dstd::Result<std::size_t> merge_shard_set(dstd::PathView root,
                 if (*shard_config) {
                     if (!config) {
                         config = *shard_config;
-                        auto written =
-                            trace::index::schemas::dft::agg::tier::write_config(
-                                out, *config);
+                        const auto written = co_await trace::index::schemas::
+                            dft::agg::tier::write_config(out, *config);
                         if (!written) co_return written.error();
                     } else if (config->params_hash !=
                                (*shard_config)->params_hash) {

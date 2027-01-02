@@ -623,8 +623,8 @@ coro::CoroTask<dstd::Result<dstd::Vector<ScanUnit>>> gather_units(
                 // Fail loudly: dropping the file would silently omit its
                 // events from the result.
                 if (!md.success) {
-                    errors[fi] = trace::index::store::index_failure(
-                        f.file_path, md.error_message);
+                    errors[fi] = trace::index::store::index_failure(f.file_path,
+                                                                    *md.error);
                     co_return;
                 }
                 // Each missing field is filled on its own, so a supplied

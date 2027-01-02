@@ -378,14 +378,8 @@ stored_aggregation_config(const trace::index::Snapshot& snapshot,
         common::ErrorCode::Aggregation, root);
 }
 
-// Brings every index the files read fresh through the resolver, which clears
-// a changed file's whole record. Only a file whose size, time, checkpoint size
-// or index format changed is rebuilt, with the schema it was indexed with, so
-// an unregistered schema stays an error instead of a silent re-index. A root
-// that does not exist yet holds no evidence, so its first build is left to
-// the first read. Concurrent callers may both rebuild one file; the index
-// writes serialize.
-dstd::Result<void> ensure_indexes_fresh(dstd::Span<const ViewFile> files) {
+// The files whose index is stale, grouped by what one build of them shares.
+struct StaleIndexes {
     struct Pending {
         dstd::String key;
         dstd::Path file;
@@ -403,6 +397,14 @@ dstd::Result<void> ensure_indexes_fresh(dstd::Span<const ViewFile> files) {
     dstd::Map<Group, dstd::Vector<Pending>> groups;
     dstd::Map<dstd::Path, trace::index::schemas::dft::agg::AggregationConfig>
         aggregation;
+};
+
+// Finds each file whose size, time, checkpoint size or index format changed. A
+// root that does not exist yet holds no evidence, so its first build is left
+// to the first read.
+dstd::Result<StaleIndexes> find_stale_indexes(
+    dstd::Span<const ViewFile> files) {
+    StaleIndexes stale;
     dstd::Vector<dstd::String> confirmed;
     {
         Snapshots snapshots;
@@ -470,41 +472,50 @@ dstd::Result<void> ensure_indexes_fresh(dstd::Span<const ViewFile> files) {
                                   recorded_schema->size());
                 }
             }
-            if (!aggregation.contains(f.index_path)) {
+            if (!stale.aggregation.contains(f.index_path)) {
                 auto kept =
                     stored_aggregation_config(*found.snapshot, f.index_path);
                 if (!kept) return kept.error();
-                aggregation.emplace(f.index_path, std::move(*kept));
+                stale.aggregation.emplace(f.index_path, std::move(*kept));
             }
-            groups[{f.index_path, f.checkpoint_size, std::move(schema)}]
+            stale.groups[{f.index_path, f.checkpoint_size, std::move(schema)}]
                 .push_back(
                     {std::move(key), f.file_path, found.file.has_value()});
         }
         for (auto& k : confirmed) confirmed_files().keys().insert(std::move(k));
     }
-    for (auto& [group, pending] : groups) {
+    return stale;
+}
+
+// Rebuilds the stale files through the resolver, which clears a changed file's
+// whole record. Each keeps the schema it was indexed with, so an unregistered
+// schema stays an error instead of a silent re-index. Concurrent callers may
+// both rebuild one file; the index writes serialize.
+coro::CoroTask<dstd::Result<void>> rebuild_indexes(StaleIndexes stale) {
+    for (auto& [group, pending] : stale.groups) {
         trace::index::build::ResolveAndBuildInput in;
         in.index_dir = group.root;
         in.checkpoint_size = group.checkpoint_size;
         in.schema = group.schema;
         in.require_checkpoints = true;
-        in.aggregation_config = aggregation.at(group.root);
+        in.aggregation_config = stale.aggregation.at(group.root);
         for (const auto& p : pending) in.files.push_back(p.file);
-        auto built = default_runtime().block_on(coro::named(
-            "view_index_freshness",
-            trace::index::build::resolve_and_build_index(std::move(in))));
-        if (!built) return built.error();
+        auto building =
+            trace::index::build::resolve_and_build_index(std::move(in));
+        auto built = co_await std::move(building);
+        if (!built) co_return built.error();
         const trace::index::build::ResolverResult& result = *built;
         if (!result.failures.empty()) {
             const auto& failure = result.failures.front();
             const bool was_indexed = std::any_of(
-                pending.begin(), pending.end(), [&](const Pending& p) {
+                pending.begin(), pending.end(),
+                [&](const StaleIndexes::Pending& p) {
                     return p.is_indexed && p.file == failure.file_path;
                 });
             if (!was_indexed)
-                return trace::index::store::index_failure(failure.file_path,
-                                                          failure.message);
-            return common::make_error<
+                co_return trace::index::store::index_failure(failure.file_path,
+                                                             failure.message);
+            co_return common::make_error<
                 "index of {} is stale and its rebuild failed: {}">(
                 common::ErrorCode::Io, failure.file_path, failure.message);
         }
@@ -519,7 +530,7 @@ dstd::Result<void> ensure_indexes_fresh(dstd::Span<const ViewFile> files) {
             confirmed_files().keys().insert(std::move(p.key));
         }
     }
-    return {};
+    co_return dstd::Result<void>{};
 }
 
 }  // namespace
@@ -541,9 +552,8 @@ dstd::Result<void> check_readers(dstd::Span<const ViewFile> files) {
     return {};
 }
 
-}  // namespace
-
-ScanPlan from_files(dstd::Vector<ViewFile> files) {
+// The plan of `files`, and in `stale` the indexes to rebuild before its use.
+ScanPlan plan_files(dstd::Vector<ViewFile> files, StaleIndexes& stale) {
     for (auto& f : files)
         if (f.index_path.empty())
             f.index_path = internal::determine_index_path(f.file_path);
@@ -590,11 +600,23 @@ ScanPlan from_files(dstd::Vector<ViewFile> files) {
         !checked)
         return failed_plan(dstd::make_shared<detail::ViewPlan>(),
                            checked.error());
-    auto fresh = ensure_indexes_fresh(files);
+    auto found = find_stale_indexes(files);
     auto plan = dstd::make_shared<detail::ViewPlan>();
     plan->files = std::move(files);
-    if (!fresh) return failed_plan(plan, fresh.error());
+    if (!found) return failed_plan(plan, found.error());
+    stale = std::move(*found);
     return plan;
+}
+
+}  // namespace
+
+ScanPlan from_files(dstd::Vector<ViewFile> files) {
+    StaleIndexes stale;
+    ScanPlan plan = plan_files(std::move(files), stale);
+    if (stale.groups.empty()) return plan;
+    const auto fresh = default_runtime().block_on(
+        coro::named("view_index_freshness", rebuild_indexes(std::move(stale))));
+    return fresh ? plan : failed_plan(plan, fresh.error());
 }
 
 ScanPlan from_file(dstd::Path file_path, dstd::Path index_path) {
@@ -660,7 +682,11 @@ coro::CoroTask<ScanPlan> from_inputs(dstd::Vector<dstd::String> inputs,
         vf.format = format;
         files.push_back(std::move(vf));
     }
-    co_return from_files(std::move(files));
+    StaleIndexes stale;
+    ScanPlan plan = plan_files(std::move(files), stale);
+    auto rebuilding = rebuild_indexes(std::move(stale));
+    const auto fresh = co_await std::move(rebuilding);
+    co_return fresh ? plan : failed_plan(plan, fresh.error());
 }
 
 coro::CoroTask<ScanPlan> from_directory(dstd::Path dir, dstd::Path index_dir,

@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
-#include <dftracer/utils/coro/named.h>
+#include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/big_endian.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
-#include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/schemas/dft/agg/agg_store.h>
 #include <dftracer/utils/trace/index/store/layout.h>
 #include <dftracer/utils/trace/index/tables.h>
@@ -25,29 +24,6 @@ constexpr std::uint8_t FLAG_STATISTICS = 1U << 3;
 constexpr std::uint8_t FLAG_PERCENTILES = 1U << 4;
 // An earlier record has only the first bit and no settings after the flags.
 constexpr std::uint8_t FLAG_SETTINGS = 1U << 7;
-
-/// Publishes one index-wide record. Blocking, so a caller inside a coroutine
-/// does not have to await it.
-dstd::Result<void> publish_meta(const Index& index, dstd::StringView name,
-                                dstd::StringView value) {
-    dstd::Expected<void, dstd::Error> published;
-    auto ran = default_runtime().block_on(
-        coro::named("aggregation meta", [&]() -> coro::CoroTask<void> {
-            published = co_await put_agg_meta(index, name, value);
-        }()));
-    if (!ran) return ran.error();
-    return published;
-}
-
-dstd::Result<void> drop_meta(const Index& index, dstd::StringView name) {
-    dstd::Expected<void, dstd::Error> dropped;
-    auto ran = default_runtime().block_on(
-        coro::named("aggregation meta drop", [&]() -> coro::CoroTask<void> {
-            dropped = co_await delete_agg_meta(index, name);
-        }()));
-    if (!ran) return ran.error();
-    return dropped;
-}
 
 }  // namespace
 
@@ -186,10 +162,11 @@ dstd::Result<dstd::String> encode_config(const Config& config) {
     return value;
 }
 
-dstd::Result<void> write_config(const Index& index, const Config& config) {
-    auto value = encode_config(config);
-    if (!value) return value.error();
-    return publish_meta(index, CONFIG_NAME, *value);
+coro::CoroTask<dstd::Result<void>> write_config(const Index& index,
+                                                const Config& config) {
+    const auto value = encode_config(config);
+    if (!value) co_return value.error();
+    co_return co_await put_agg_meta(index, CONFIG_NAME, *value);
 }
 
 dstd::Expected<dstd::Optional<TimeBounds>, dstd::Error> read_time_bounds(
@@ -220,38 +197,33 @@ dstd::Expected<dstd::Optional<dstd::String>, dstd::Error> joined_time_bounds(
          std::max(bounds[0]->max_bucket, bounds[1]->max_bucket)}));
 }
 
-dstd::Result<void> write_time_bounds(const Index& index, TimeBounds bounds) {
-    return publish_meta(index, TIME_BOUNDS_NAME, encode_time_bounds(bounds));
+coro::CoroTask<dstd::Result<void>> write_time_bounds(const Index& index,
+                                                     TimeBounds bounds) {
+    const dstd::String value = encode_time_bounds(bounds);
+    co_return co_await put_agg_meta(index, TIME_BOUNDS_NAME, value);
 }
 
-dstd::Result<void> clear_files(const Index& index,
-                               dstd::Span<const dstd::StringView> paths) {
-    dstd::Expected<void, dstd::Error> dropped;
-    auto ran = default_runtime().block_on(
-        coro::named("aggregation files clear", [&]() -> coro::CoroTask<void> {
-            dropped = co_await remove_extension(
-                index, trace::index::store::layout::Ext::Agg, paths);
-        }()));
-    if (!ran) return ran.error();
-    return dropped;
+coro::CoroTask<dstd::Result<void>> clear_files(
+    const Index& index, dstd::Span<const dstd::StringView> paths) {
+    return remove_extension(index, trace::index::store::layout::Ext::Agg,
+                            paths);
 }
 
-dstd::Result<void> clear(const Index& index) {
+coro::CoroTask<dstd::Result<void>> clear(const Index& index) {
     auto snapshot = index.snapshot();
-    if (!snapshot) return snapshot.error();
+    if (!snapshot) co_return snapshot.error();
     auto files = snapshot->files();
-    if (!files) return files.error();
+    if (!files) co_return files.error();
     dstd::Vector<dstd::StringView> paths;
     paths.reserve(files->size());
     for (const FileRef& file : *files) paths.push_back(file.path());
-    auto dropped = clear_files(
-        index, dstd::Span<const dstd::StringView>(paths.data(), paths.size()));
-    if (!dropped) return dropped;
+    const auto dropped = co_await clear_files(index, paths);
+    if (!dropped) co_return dropped.error();
     for (const dstd::StringView name : META_NAMES) {
-        auto gone = drop_meta(index, name);
-        if (!gone) return gone;
+        const auto gone = co_await delete_agg_meta(index, name);
+        if (!gone) co_return gone.error();
     }
-    return {};
+    co_return dstd::Result<void>{};
 }
 
 }  // namespace dftracer::utils::trace::index::schemas::dft::agg::tier

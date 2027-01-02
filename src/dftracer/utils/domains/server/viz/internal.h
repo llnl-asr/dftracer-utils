@@ -5,17 +5,21 @@
 // Helpers shared across the viz_api modules (handlers + summary builder).
 // Internal to the server; not installed.
 
+#include <dftracer/utils/domains/server/answer_room.h>
 #include <dftracer/utils/domains/server/http_request.h>
+#include <dftracer/utils/domains/server/json_builder.h>
 #include <dftracer/utils/domains/server/trace_index.h>
 #include <dftracer/utils/domains/server/viz/record_event.h>
 #include <dftracer/utils/domains/server/viz/scan.h>
 #include <dftracer/utils/domains/server/viz_summary.h>
+#include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/json/json_value.h>
 #include <dftracer/utils/json/value.h>
+#include <dftracer/utils/memory/pool.h>
 #include <dftracer/utils/trace/io_call.h>
 #include <dftracer/utils/trace/views/view.h>
 #include <dftracer/utils/trace/views/view_definition.h>
@@ -225,6 +229,33 @@ void keep_widest(dstd::Vector<const VizSummary::AppSpan*>& spans,
         });
     for (std::size_t i = KEEP; i < spans.size(); ++i) on_dropped(*spans[i]);
     spans.resize(KEEP);
+}
+
+/// The spans of `listed` in the lane that `params` name, and for which `keep`
+/// is true.
+template <class Keep>
+dstd::Vector<const VizSummary::AppSpan*> spans_of_lane(
+    dstd::Span<const VizSummary::AppSpan> listed, const QueryParams& params,
+    Keep&& keep) {
+    const PidTidFilter wanted(params);
+    dstd::Vector<const VizSummary::AppSpan*> out;
+    for (const auto& span : listed) {
+        if (wanted.takes(span.pid, span.tid) && keep(span))
+            out.push_back(&span);
+    }
+    return out;
+}
+
+/// Adds the text of each of `spans` to `out`, or gives OutOfMemory.
+inline dstd::Result<void> copy_json(
+    dstd::Vector<dstd::String>& out,
+    dstd::Span<const VizSummary::AppSpan* const> spans, dstd::StringView step) {
+    auto added = grow(out, spans.size(), step);
+    for (const auto* span : spans) {
+        if (!added) break;
+        added = add_copy(out, span->json, step);
+    }
+    return added;
 }
 
 // viz_events_view over the plain window [begin, end], with no extra predicate.

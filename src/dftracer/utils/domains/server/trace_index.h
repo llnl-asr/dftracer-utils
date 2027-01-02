@@ -151,7 +151,7 @@ class TraceIndex {
 
     /// The stored viz results of `request_keys`, in order, from one store
     /// read. Nothing for a key the store holds no copy of, or a copy of
-    /// another fingerprint.
+    /// another fingerprint or one that gets no memory.
     dstd::Vector<dstd::Optional<dstd::String>> load_viz_results(
         dstd::Span<const dstd::String> request_keys);
     /// Hands a viz result to a store write this index owns and returns: no

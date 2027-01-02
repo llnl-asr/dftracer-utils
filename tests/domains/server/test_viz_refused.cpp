@@ -24,6 +24,7 @@
 #include <dftracer/utils/trace/index/record_schema.h>
 #include <doctest/doctest.h>
 #include <domains/server/viz_serve.h>
+#include <nested_calls.h>
 #include <refused_lines.h>
 #include <simdjson.h>
 #include <task_result.h>
@@ -297,6 +298,19 @@ fields:
         CHECK(uris.size() == dftu_utils_test::REFUSED_KINDS);
         for (int k = 0; k < dftu_utils_test::REFUSED_KINDS; ++k)
             CHECK(uris.count("/u" + dstd::to_string(k)) == 1);
+    }
+
+    TEST_CASE("the call tree keeps calls nested 200000 deep") {
+        constexpr int DEPTH = 200000;
+        auto s = serve("viz_deep_calls", dftu_utils_test::nested_calls(DEPTH));
+        const dstd::String body =
+            get(*s, "/api/viz/calltree?begin=0&end=1000000&ts_normalize=0");
+        CHECK(count_of(body, R"("name":"call")") == DEPTH);
+        CHECK(count_of(body,
+                       R"("total":2.0,"self":2.0,"count":1,"children":[]})") ==
+              1);
+        CHECK(body.ends_with("]}]}]}}"));
+        CHECK(count_of(body, "]}") == DEPTH + 1);
     }
 
     TEST_CASE("the stats keep a record nested 100000 deep") {

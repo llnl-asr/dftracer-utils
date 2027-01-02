@@ -1679,15 +1679,19 @@ class InMemoryCursor : public Cursor {
         auto room = room_beside(&none, slices);
         if (!room) return no_slice_room(slices);
         cols.reserve(columns.size());
+        // The copy of a struct with no fields takes no bytes.
+        bool has_copies = false;
         std::size_t need = 0;
         for (const Series& c : columns) {
             dftu_series* view = dftu_series_slice(c.handle(), off_, len);
-            if (!view)
+            if (!view) {
+                has_copies = true;
                 need = add_sat(need, spill::range_gather_bytes(c, off_, len));
+            }
             cols.push_back(view ? Series(view) : Series());
         }
         room.reset();
-        if (need == 0) return {};
+        if (!has_copies) return {};
         // The take's row index, built once for every copied column.
         need = add_sat(need, dstd::bits::mul_sat(static_cast<std::size_t>(len),
                                                  sizeof(std::int64_t)));

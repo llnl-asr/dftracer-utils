@@ -776,7 +776,7 @@ void thread_exit(void* arg) {
     flush_remote(*h);
     drain_inbox(*h);
     purge_heap(*h, now_ms(), 0, UNLIMITED);
-    attrib_set_scope(h->attrib, GENERAL_POOL_ID);
+    attrib_leave(h->attrib);
     t_heap = nullptr;
     t_page_attrib = nullptr;
     // Inside the GivingBack, so who sees the lower count sees that as well.
@@ -811,6 +811,7 @@ void after_fork_child() noexcept {
         h->lending.store(Lending::Own, std::memory_order_relaxed);
         h->remote_count = 0;
         h->chain_count = 0;
+        attrib_leave(h->attrib);
         push_free_heap(h);
     }
 }
@@ -1620,6 +1621,7 @@ template <class Attempt>
             owned = g_owned_heaps.load(std::memory_order_acquire);
         },
         [&] {
+            CapSnapshot::raise();
             got = attempt();
             return got != nullptr || last_refused() != Refused::Cap;
         },

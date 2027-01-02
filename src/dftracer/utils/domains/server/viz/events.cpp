@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dataframe/batch_ops.h>
+#include <dftracer/utils/domains/server/answer_room.h>
 #include <dftracer/utils/domains/server/router.h>
 #include <dftracer/utils/domains/server/viz/handlers.h>
 #include <dftracer/utils/domains/server/viz/internal.h>
 #include <dftracer/utils/domains/server/viz/summary_build.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/duql/errc.h>
+#include <dftracer/utils/memory/pool.h>
 
 #include <cmath>
 
@@ -21,12 +24,10 @@ using dftracer::utils::json::json_number;
 // events plus metadata into the Chrome Trace Event Format body. `global_min` is
 // the de-normalization base (already 0 unless normalization is active);
 // `display_global_min` is the value reported in the metadata. Pure/synchronous.
-static dstd::String build_viz_events_body(dstd::Vector<dstd::String>& events,
-                                          std::uint64_t global_min,
-                                          double meta_begin, double meta_end,
-                                          int limit, bool truncated,
-                                          std::uint64_t display_global_min,
-                                          TraceIndex::TimeMetric metric) {
+static dstd::Result<dstd::String> build_viz_events_body(
+    dstd::Vector<dstd::String>& events, std::uint64_t global_min,
+    double meta_begin, double meta_end, int limit, bool truncated,
+    std::uint64_t display_global_min, TraceIndex::TimeMetric metric) {
     // Even without an offset, a non-US trace still needs ts/dur scaled to us.
     if (global_min > 0 || metric != TraceIndex::TimeMetric::Us) {
         for (auto& event : events) {
@@ -119,27 +120,25 @@ coro::CoroTask<HttpResponse> handle_viz_events(const HttpRequest& req,
         const double least = fields.by_path ? min_dur : std::floor(min_dur);
         if (s != nullptr && s->long_threshold_us > 0 &&
             least >= s->long_threshold_us) {
-            const PidTidFilter wanted(params);
-            dstd::Vector<const VizSummary::AppSpan*> hits;
-            for (const auto& ev : s->long_events) {
-                if (!wanted.takes(ev.pid, ev.tid)) continue;
-                if (!long_event_in(ev, begin, end, least)) continue;
-                hits.push_back(&ev);
-            }
+            auto hits = spans_of_lane(
+                s->long_events, params, [&](const VizSummary::AppSpan& ev) {
+                    return long_event_in(ev, begin, end, least);
+                });
             // Keep the widest: a shallow zoom can match more of the list than
             // any response should carry.
             keep_widest(hits, [](const VizSummary::AppSpan&) {});
             dstd::Vector<dstd::String> collected;
-            collected.reserve(hits.size());
-            for (const auto* ev : hits) collected.push_back(ev->json);
+            const auto copied =
+                copy_json(collected, hits, "wide events of the answer");
+            if (!copied) co_return HttpResponse::from_error(copied.error());
             const auto app_spans = co_await append_app_spans(
                 collected, index, begin, end, params, fields);
             if (!app_spans)
                 co_return HttpResponse::from_error(app_spans.error());
-            dstd::String body = build_viz_events_body(
+            auto body = build_viz_events_body(
                 collected, global_min, original_begin, original_end, limit,
                 false, index.native_to_us(win->shown_min), index.time_metric());
-            co_return HttpResponse::ok(body);
+            co_return HttpResponse::from_body(std::move(body));
         }
     }
 
@@ -149,24 +148,39 @@ coro::CoroTask<HttpResponse> handle_viz_events(const HttpRequest& req,
 
     struct EvAcc {
         dstd::Vector<dstd::String> events;
+        dstd::Optional<dstd::Error> refusal;  // ends the collection
+
+        bool keep(dstd::Result<void> result) {
+            if (result) return true;
+            refusal = std::move(result.error());
+            dstd::Vector<dstd::String>().swap(events);
+            return false;
+        }
     };
+    static constexpr dstd::StringView STEP = "events of the answer";
     views::View v = viz_events_view(req, params, view, fields, target_files,
                                     scan_begin, end);
     auto mapped = co_await v.map_batches<EvAcc>(
         [&fields](EvAcc& a, dstd::Span<const dstd::StringView> events) {
-            a.events.reserve(a.events.size() + events.size());
             fields.for_each_event(
-                events, HashUse::Read,
-                [&a](const ReadEvent& ev) { a.events.emplace_back(ev.text); });
+                events, HashUse::Read, [&a](const ReadEvent& ev) {
+                    if (!a.refusal) a.keep(add_copy(a.events, ev.text, STEP));
+                });
         },
         [](EvAcc&& x, EvAcc&& y) {
-            x.events.reserve(x.events.size() + y.events.size());
-            for (auto& s : y.events) x.events.emplace_back(std::move(s));
+            if (x.refusal) return std::move(x);
+            if (y.refusal) return std::move(y);
+            if (!x.keep(grow(x.events, y.events.size(), STEP)))
+                return std::move(x);
+            for (auto& s : y.events) x.events.push_back(std::move(s));
             return std::move(x);
         },
         slots, limit > 0 ? static_cast<std::uint64_t>(limit) : 0);
     if (!mapped) co_return HttpResponse::from_error(mapped.error());
     auto& scan = *mapped;
+
+    if (scan.value.refusal)
+        co_return HttpResponse::from_error(*scan.value.refusal);
 
     bool truncated = scan.stats.truncated;
     dstd::Vector<dstd::String> collected_events = std::move(scan.value.events);
@@ -179,18 +193,17 @@ coro::CoroTask<HttpResponse> handle_viz_events(const HttpRequest& req,
         collected_events, index, begin, end, params, fields);
     if (!app_spans) co_return HttpResponse::from_error(app_spans.error());
 
-    dstd::String body = build_viz_events_body(
+    auto body = build_viz_events_body(
         collected_events, global_min, original_begin, original_end, limit,
         truncated, index.native_to_us(win->shown_min), index.time_metric());
-    co_return HttpResponse::ok(body);
+    co_return HttpResponse::from_body(std::move(body));
 }
 
 namespace {
 
 // A cell as JSON. A `time` cell is a duration: native units scaled to us, or
 // `scale` microseconds per unit for a path schema's duration field.
-void append_cell(simdjson::builder::string_builder& b,
-                 const dataframe::Series& col, std::int64_t r,
+void append_cell(JsonBuilder& b, const dataframe::Series& col, std::int64_t r,
                  const TraceIndex& index, bool time, double scale) {
     using dataframe::TypeId;
     if (col.is_null(r)) {
@@ -275,7 +288,9 @@ coro::CoroTask<HttpResponse> handle_viz_untimed(const HttpRequest& req,
         b.start_object();
         b.escape_and_append_with_quotes("events");
         b.append_colon();
-        b.append_raw(dstd::fmt<"[{}]">(page));
+        b.start_array();
+        b.append_raw(page);
+        b.end_array();
         b.append_comma();
         append_members(b, "count", count, "offset", offset, "limit", limit);
         b.end_object();
@@ -312,7 +327,7 @@ coro::CoroTask<HttpResponse> handle_viz_untimed(const HttpRequest& req,
             page.assign(text_rows.substr(pos + 1, end - pos - 1));
             std::replace(page.begin(), page.end(), '\n', ',');
         }
-        co_return HttpResponse::ok(respond(page, count));
+        co_return HttpResponse::from_body(respond(page, count));
     }
     if (hits[1]) co_return HttpResponse::ok(std::move(*hits[1]));
 
@@ -359,12 +374,11 @@ coro::CoroTask<HttpResponse> handle_viz_untimed(const HttpRequest& req,
         auto joined = co_await dataframe::join_chunks(std::move(part));
         if (!joined) co_return HttpResponse::from_error(joined.error());
         const dataframe::DataFrame rows = std::move(*joined);
-        // The builder is per thread: no co_await until its text is out.
-        auto& rb = scratch_json_builder();
         for (std::int64_t r = 0; r < rows.num_rows(); ++r, ++count) {
             const bool in_page = count >= first && count < last;
             if (!whole && !in_page) continue;
-            const std::size_t at = json_view(rb).size();
+            // The builder is per thread: no co_await until its text is out.
+            auto& rb = scratch_json_builder();
             rb.start_object();
             for (std::size_t c = 0; c < rows.names.size(); ++c) {
                 if (c > 0) rb.append_comma();
@@ -385,31 +399,35 @@ coro::CoroTask<HttpResponse> handle_viz_untimed(const HttpRequest& req,
                 rb.append_raw(R"(,"cat":null,"ph":1)");
             }
             rb.end_object();
-            const dstd::StringView row = json_view(rb).substr(at);
+            const auto row = json_view(rb);
+            if (!row) co_return HttpResponse::from_error(row.error());
+            const std::size_t more = row->size() + 1;
             if (whole) {
-                all_rows += '\n';
-                all_rows += row;
-                if (all_rows.size() > UNTIMED_TEXT_BYTES) {
-                    whole = false;
-                    dstd::String().swap(all_rows);
+                whole = grow(all_rows, more, "untimed rows").has_value();
+                if (whole) {
+                    all_rows += '\n';
+                    all_rows += *row;
+                    whole = all_rows.size() <= UNTIMED_TEXT_BYTES;
                 }
+                if (!whole) dstd::String().swap(all_rows);
             }
             if (in_page) {
+                auto grown = grow(page, more, "untimed page");
+                if (!grown) co_return HttpResponse::from_error(grown.error());
                 if (!page.empty()) page += ',';
-                page += row;
+                page += *row;
             }
         }
     }
-    dstd::String body = respond(page, count);
-    if (!req.cancel_token.cancelled()) {
-        if (whole) {
-            const dstd::String all = dstd::fmt<"{}{}">(count, all_rows);
-            index.viz_cache().put(all_key, all);
-        } else {
-            index.viz_cache().put(page_key, body);
-        }
+    auto body = respond(page, count);
+    if (!whole) co_return cached_ok(req, index, page_key, std::move(body));
+    const dstd::String head = dstd::to_string(count);
+    if (!req.cancel_token.cancelled() &&
+        grow(all_rows, head.size(), "untimed rows")) {
+        all_rows.insert(0, head);
+        index.viz_cache().put(all_key, all_rows);
     }
-    co_return HttpResponse::ok(std::move(body));
+    co_return HttpResponse::from_body(std::move(body));
 }
 
 }  // namespace dftracer::utils::domains::server

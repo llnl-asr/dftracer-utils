@@ -92,8 +92,7 @@ coro::CoroTask<HttpResponse> handle_viz_histogram(const HttpRequest& req,
         sb.append_comma();
         sb.append_key_value("truncated", truncated);
         sb.end_object();
-        dstd::String body = json_string(sb);
-        co_return cached_ok(req, index, cache_key, std::move(body));
+        co_return cached_ok(req, index, cache_key, json_string(sb));
     }
 
     std::size_t n = all.size();
@@ -139,8 +138,7 @@ coro::CoroTask<HttpResponse> handle_viz_histogram(const HttpRequest& req,
     }
     sb.append_key_value("buckets", buckets);
     sb.end_object();
-    dstd::String body = json_string(sb);
-    co_return cached_ok(req, index, cache_key, std::move(body));
+    co_return cached_ok(req, index, cache_key, json_string(sb));
 }
 
 }  // namespace dftracer::utils::domains::server

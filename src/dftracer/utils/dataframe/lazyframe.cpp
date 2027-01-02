@@ -11675,14 +11675,16 @@ bool join_grows_bytes(JoinHow how) {
     return how != JoinHow::Semi && how != JoinHow::Anti;
 }
 
+// Whether a frame op keeps the input rows and columns and only adds columns.
+bool keeps_input(const FrameOp& f) {
+    return f.name == GROUP_TRANSFORM_OP || f.name == WINDOW_OP ||
+           f.name == COLUMN_OP;
+}
+
 // Whether an op can make more rows or bytes than it reads. A plan with one runs
 // through the streaming path, where its output follows the budget.
 bool may_expand(const LazyOp& op) {
-    // A group transform, a window and a column op keep the input rows and add
-    // columns of them.
-    if (const auto* f = std::get_if<FrameOp>(&op.node))
-        return f->name != GROUP_TRANSFORM_OP && f->name != WINDOW_OP &&
-               f->name != COLUMN_OP;
+    if (const auto* f = std::get_if<FrameOp>(&op.node)) return !keeps_input(*f);
     // Overlapping windows put a row in up to period / every of them.
     if (const auto* g = std::get_if<GroupByDynamicOp>(&op.node))
         return g->period > g->every;
@@ -13163,17 +13165,25 @@ dstd::Optional<LazyFrame> rebase_wider(
     const LazyFrame& lf, dstd::SharedPtr<const Source> source,
     dstd::FunctionRef<dstd::Optional<LazyFrame>(const LazyFrame&)> widen_other,
     dstd::FunctionRef<dstd::Optional<LazyFrame>(const LazyFrame&)> widen_join) {
-    const auto names_of = [](const Source& s) {
+    const auto names_of = [](const Schema& s) {
         dstd::Vector<dstd::String> names;
-        for (const Field& f : s.schema().fields) names.push_back(f.name);
+        names.reserve(s.fields.size() + 1);
+        for (const Field& f : s.fields) names.push_back(f.name);
         return names;
     };
-    dstd::Vector<dstd::String> was = names_of(PlanAccess::source(lf));
-    dstd::Vector<dstd::String> now = names_of(*source);
+    // The input of the op at hand, in `lf` and in the wider plan.
+    Schema was_fields = PlanAccess::source(lf).schema();
+    Schema now_fields = source->schema();
     const auto& ops = PlanAccess::ops(lf);
     dstd::Vector<dstd::SharedPtr<const LazyOp>> out;
     out.reserve(ops.size());
     for (const auto& op : ops) {
+        if (!out.empty()) {
+            was_fields = out_types(*ops[out.size() - 1], std::move(was_fields));
+            now_fields = out_types(*out.back(), std::move(now_fields));
+        }
+        dstd::Vector<dstd::String> was = names_of(was_fields);
+        const dstd::Vector<dstd::String> now = names_of(now_fields);
         // Past an op that names its output, such as a select, the two plans
         // have the same columns and the ops stay as they are.
         // A join still asks for its right plan to be widened.
@@ -13217,11 +13227,7 @@ dstd::Optional<LazyFrame> rebase_wider(
             if (!wider_right) return dstd::nullopt;
             JoinOp next = *j;
             if (!set_right(next, std::move(*wider_right))) return dstd::nullopt;
-            next.left_fields = dstd::make_shared<JoinSchema>(
-                PlanAccess::make(source, out, PlanAccess::memory_budget(lf),
-                                 PlanAccess::index_decl(lf))
-                    .output_schema()
-                    .fields);
+            next.left_fields = dstd::make_shared<JoinSchema>(now_fields.fields);
             out.push_back(dstd::make_shared<LazyOp>(LazyOp{std::move(next)}));
         } else if (const auto* c = std::get_if<ConcatOp>(&node)) {
             dstd::Optional<LazyFrame> other = widen_other(
@@ -13234,24 +13240,6 @@ dstd::Optional<LazyFrame> rebase_wider(
                 next.casts.emplace_back(static_cast<std::size_t>(at), type);
             }
             out.push_back(dstd::make_shared<LazyOp>(LazyOp{std::move(next)}));
-        } else if (const auto* o = std::get_if<FrameOp>(&node)) {
-            // A window gives its input back and appends columns, so the new
-            // ones are in its output too. The names tell that of no other op.
-            if (o->name != WINDOW_OP || o->out_names.size() < was.size() ||
-                !std::equal(was.begin(), was.end(), o->out_names.begin()))
-                return dstd::nullopt;
-            FrameOp next = *o;
-            next.out_names = now;
-            for (std::size_t i = was.size(); i < o->out_names.size(); ++i) {
-                if (col_index(now, o->out_names[i]) >= 0) return dstd::nullopt;
-                next.out_names.push_back(o->out_names[i]);
-            }
-            next.in_fields =
-                PlanAccess::make(source, out, PlanAccess::memory_budget(lf),
-                                 PlanAccess::index_decl(lf))
-                    .output_schema()
-                    .fields;
-            out.push_back(dstd::make_shared<LazyOp>(LazyOp{std::move(next)}));
         } else if (const auto* s = std::get_if<SelectOp>(&node);
                    s && col_index(s->names, REST_COLUMN) >= 0) {
             // A new column was one of the rest.
@@ -13262,16 +13250,25 @@ dstd::Optional<LazyFrame> rebase_wider(
                         next.names.begin() + col_index(next.names, REST_COLUMN),
                         name);
             out.push_back(dstd::make_shared<LazyOp>(LazyOp{std::move(next)}));
-        } else if (holds_any<SelectOp, DropOp, RenameColumnsOp, SortByOp,
-                             SortByMultiOp, TopkOp, SliceOp, TailOp, SampleOp,
-                             ReverseOp, TakeOp, FilterMaskOp, HeadByOp,
-                             UniqueOp, FrontOp>(node)) {
+        } else if (holds_any<SelectOp, UnpivotOp>(node)) {
             out.push_back(op);
         } else {
-            return dstd::nullopt;
+            // The new columns were a part of the rest column, so an op that
+            // keeps that one keeps them too.
+            const auto* frame = std::get_if<FrameOp>(&node);
+            was.push_back(dstd::String(REST_COLUMN));
+            if ((frame && !keeps_input(*frame)) ||
+                rest_rule(*op, was) == RestRule::Omits)
+                return dstd::nullopt;
+            auto next = replayed_op(op, was_fields, now_fields);
+            if (!next) return dstd::nullopt;
+            dstd::Vector<dstd::String> gives = out_schema(**next, now);
+            dstd::sort(gives.begin(), gives.end());
+            if (gives.empty() ||
+                std::adjacent_find(gives.begin(), gives.end()) != gives.end())
+                return dstd::nullopt;
+            out.push_back(std::move(*next));
         }
-        was = out_schema(*op, std::move(was));
-        now = out_schema(*out.back(), std::move(now));
     }
     return PlanAccess::with_error_of(
         PlanAccess::make(std::move(source), std::move(out),

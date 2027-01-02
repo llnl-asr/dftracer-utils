@@ -372,7 +372,9 @@ static coro::CoroTask<int> run_index(const IndexArgParse* cli) {
     cli::warn_if_memory_tight(required_bytes);
 
     for (const auto& root : stale_tiers) {
-        auto cleared = clear_aggregation(root);
+        const auto cleared = cli::run_on_pool(
+            "DFTracer Tier Clear", cli->runtime_args,
+            [&](coro::Scope&) { return clear_aggregation(root); });
         if (!cleared) co_return cli::report_error(cleared.error());
     }
     if (force_rebuild) {
@@ -386,7 +388,10 @@ static coro::CoroTask<int> run_index(const IndexArgParse* cli) {
             if (!*exists) continue;
             dstd::Vector<dstd::Path> files;
             for (auto i : positions) files.push_back(input_files[i]);
-            auto cleared = clear_aggregation_files(root, files);
+            const auto cleared = cli::run_on_pool(
+                "DFTracer Tier Clear", cli->runtime_args, [&](coro::Scope&) {
+                    return clear_aggregation_files(root, files);
+                });
             if (!cleared) co_return cli::report_error(cleared.error());
         }
     }

@@ -19,9 +19,9 @@
 namespace dftracer::utils::dataframe {
 
 /// One node of the folded tree. `total` is inclusive time; `self` is total
-/// minus the time attributed to nested children. `kids` maps a child name to
-/// its arena index (keyed by a view into that child's owned `name`), so a fold
-/// finds-or-creates in O(1); `children` preserves the child index list.
+/// minus the time attributed to nested children. `kids` maps a child name,
+/// which it owns, to its arena index, so a fold finds-or-creates in O(1);
+/// `children` preserves the child index list.
 struct FlameNode {
     dstd::String name;
     double total = 0;
@@ -31,24 +31,32 @@ struct FlameNode {
     dstd::Vector<std::uint32_t> children;
 };
 
+namespace flame_detail {
+
+/// The arena index of the child `name` of `parent`, made when it is not there.
+inline std::uint32_t child_of(dstd::Vector<FlameNode>& arena,
+                              std::uint32_t parent, dstd::StringView name) {
+    const auto it = arena[parent].kids.find(name);
+    if (it != arena[parent].kids.end()) return it->second;
+    const auto made = static_cast<std::uint32_t>(arena.size());
+    arena.emplace_back();
+    arena[made].name.assign(name);
+    arena[parent].kids.emplace(name, made);
+    arena[parent].children.push_back(made);
+    return made;
+}
+
+}  // namespace flame_detail
+
 /// Fold one event (`name`, `dur`) as a child of `parent` in `arena`: find or
 /// create the name-path child, add its stats, and return its arena index (the
 /// handle a containment_walk pushes for the event's nested children). Node 0 is
-/// the caller's root sentinel, so its self is left untouched.
+/// the caller's root sentinel, so its self is left untouched. `name` is not
+/// text of `arena`.
 inline std::uint32_t fold_flame_node(dstd::Vector<FlameNode>& arena,
                                      dstd::StringView name, double dur,
                                      std::uint32_t parent) {
-    std::uint32_t mi;
-    auto it = arena[parent].kids.find(name);
-    if (it == arena[parent].kids.end()) {
-        mi = static_cast<std::uint32_t>(arena.size());
-        arena.emplace_back();
-        arena[mi].name.assign(name);
-        arena[parent].kids.emplace(arena[mi].name, mi);
-        arena[parent].children.push_back(mi);
-    } else {
-        mi = it->second;
-    }
+    const std::uint32_t mi = flame_detail::child_of(arena, parent, name);
     arena[mi].total += dur;
     arena[mi].self += dur;
     arena[mi].count += 1;
@@ -57,26 +65,35 @@ inline std::uint32_t fold_flame_node(dstd::Vector<FlameNode>& arena,
 }
 
 /// Merge partial tree `src` (subtree `si`) into `dst` (node `di`), summing
-/// stats per name-path. `src` node names stay alive for the whole merge.
+/// stats per name-path. New nodes are numbered depth first, each child before
+/// its next sibling. `src` node names stay alive for the whole merge.
 inline void merge_flame_arena(dstd::Vector<FlameNode>& dst, std::uint32_t di,
                               dstd::Span<const FlameNode> src,
                               std::uint32_t si) {
-    dst[di].total += src[si].total;
-    dst[di].self += src[si].self;
-    dst[di].count += src[si].count;
-    for (std::uint32_t sc : src[si].children) {
-        std::uint32_t dc;
-        auto it = dst[di].kids.find(src[sc].name);
-        if (it == dst[di].kids.end()) {
-            dc = static_cast<std::uint32_t>(dst.size());
-            dst.emplace_back();
-            dst[dc].name = src[sc].name;
-            dst[di].kids.emplace(dst[dc].name, dc);
-            dst[di].children.push_back(dc);
+    struct Waiting {
+        std::uint32_t parent;  // in `dst`
+        std::uint32_t node;    // in `src`
+    };
+    // A stack on the heap: a trace can nest deeper than a thread's stack holds.
+    dstd::Vector<Waiting> waiting;
+    for (std::uint32_t d = di, s = si;;) {
+        const FlameNode& from = src[s];
+        FlameNode& to = dst[d];
+        to.total += from.total;
+        to.self += from.self;
+        to.count += from.count;
+        for (std::size_t c = from.children.size(); c > 1; --c)
+            waiting.push_back({d, from.children[c - 1]});
+        if (!from.children.empty()) {
+            s = from.children[0];
+        } else if (!waiting.empty()) {
+            d = waiting.back().parent;
+            s = waiting.back().node;
+            waiting.pop_back();
         } else {
-            dc = it->second;
+            return;
         }
-        merge_flame_arena(dst, dc, src, sc);
+        d = flame_detail::child_of(dst, d, src[s].name);
     }
 }
 
@@ -122,7 +139,8 @@ inline dstd::Vector<std::uint8_t> serialize_flame_arena(
 
 /// Inverse of serialize_flame_arena. Returns an arena mergeable via
 /// merge_flame_arena (kids left empty; the merge does not read src.kids). An
-/// empty/short blob yields an empty arena.
+/// empty/short blob, or one with a child that does not come after its parent,
+/// yields an empty arena.
 inline dstd::Vector<FlameNode> deserialize_flame_arena(const std::uint8_t* data,
                                                        std::size_t len) {
     dstd::Vector<FlameNode> arena;
@@ -141,8 +159,11 @@ inline dstd::Vector<FlameNode> deserialize_flame_arena(const std::uint8_t* data,
         nd.count = flame_detail::get<std::uint64_t>(p, end);
         const std::uint32_t nc = flame_detail::get<std::uint32_t>(p, end);
         nd.children.reserve(nc);
-        for (std::uint32_t c = 0; c < nc; ++c)
-            nd.children.push_back(flame_detail::get<std::uint32_t>(p, end));
+        for (std::uint32_t c = 0; c < nc; ++c) {
+            const auto child = flame_detail::get<std::uint32_t>(p, end);
+            if (child <= i || child >= n) return {};
+            nd.children.push_back(child);
+        }
     }
     return arena;
 }

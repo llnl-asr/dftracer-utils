@@ -426,12 +426,14 @@ TEST_SUITE("rest column") {
         REQUIRE(wider.has_value());
         CHECK(wider->schema() == Names{"a", "b", "x", "y", "c"});
         check_same(run(*wider), run(over_rest));
-        // drop_nulls reads every column, so the plan does not move.
-        CHECK_FALSE(dataframe::detail::rebase_wider(
-                        rest_scan().drop_nulls(),
-                        dstd::make_shared<PartsSource>(parts(), true, false),
-                        refuse_other, keep_other)
-                        .has_value());
+        // drop_nulls reads the undeclared columns in both plans.
+        const LazyFrame no_nulls = rest_scan().drop_nulls();
+        const auto wider_no_nulls = dataframe::detail::rebase_wider(
+            no_nulls, dstd::make_shared<PartsSource>(parts(), true, false),
+            refuse_other, keep_other);
+        REQUIRE(wider_no_nulls.has_value());
+        CHECK(wider_no_nulls->schema() == Names{"a", "b", "x", "y"});
+        check_same(run(*wider_no_nulls), run(no_nulls));
     }
 
     TEST_CASE("a window and a select of the rest move onto a wider source") {

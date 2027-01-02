@@ -4,6 +4,8 @@
 
 #include <dftracer/utils/common/archive_format.h>
 #include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/dstd/error.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/trace/index/gzip/checkpoint_indexer_factory.h>
@@ -91,7 +93,8 @@ struct MetadataCollectorUtilityOutput {
     std::uint64_t checkpoint_size = 0;
     std::size_t checkpoint_count = 0;
     common::ArchiveFormat format = common::ArchiveFormat::Unknown;
-    dstd::String error_message;
+    /// Set when success is false.
+    dstd::Optional<dstd::Error> error;
     std::size_t event_hash = 0;
 
     MetadataCollectorUtilityOutput() = default;

@@ -3,6 +3,7 @@
 #define DFTRACER_UTILS_TRACE_INDEX_SCHEMAS_DFT_AGG_AGG_STORE_H
 
 #include <dftracer/utils/common/error.h>
+#include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dstd/big_endian.h>
 #include <dftracer/utils/dstd/expected.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -83,9 +84,10 @@ dstd::Expected<bool, dstd::Error> has_config_record(const Snapshot& snapshot);
 dstd::Result<dstd::String> encode_config(const Config& config);
 /// nullopt for bytes that encode_config() did not make.
 dstd::Optional<Config> decode_config(dstd::StringView value);
-/// Replaces the index-wide config, blocking until it is published. Fails as
-/// encode_config() does.
-dstd::Result<void> write_config(const Index& index, const Config& config);
+/// Replaces the index-wide config. Fails as encode_config() does. Both
+/// arguments must outlive the task.
+coro::CoroTask<dstd::Result<void>> write_config(const Index& index,
+                                                const Config& config);
 
 /// nullopt when the index holds no time bounds, or ones in another format.
 dstd::Expected<dstd::Optional<TimeBounds>, dstd::Error> read_time_bounds(
@@ -94,19 +96,20 @@ dstd::Expected<dstd::Optional<TimeBounds>, dstd::Error> read_time_bounds(
 /// hold bounds of one aggregation config.
 dstd::Expected<dstd::Optional<dstd::String>, dstd::Error> joined_time_bounds(
     const Snapshot& a, const Snapshot& b);
-/// Replaces the index-wide time bounds, blocking until they are published.
-dstd::Result<void> write_time_bounds(const Index& index, TimeBounds bounds);
+/// Replaces the index-wide time bounds. `index` must outlive the task.
+coro::CoroTask<dstd::Result<void>> write_time_bounds(const Index& index,
+                                                     TimeBounds bounds);
 
 /// Removes every record of the aggregation tier from `index`, the config and
-/// the time bounds included. Blocking.
-dstd::Result<void> clear(const Index& index);
+/// the time bounds included. `index` must outlive the task.
+coro::CoroTask<dstd::Result<void>> clear(const Index& index);
 
 /// Removes the aggregation records of the files in `paths`, their logical
 /// paths, and nothing else: the records of other files, the config and the
-/// time bounds stay. A path with no records is skipped. Blocking; the views
-/// need only outlive the call.
-dstd::Result<void> clear_files(const Index& index,
-                               dstd::Span<const dstd::StringView> paths);
+/// time bounds stay. A path with no records is skipped. `index` and the views
+/// must outlive the task.
+coro::CoroTask<dstd::Result<void>> clear_files(
+    const Index& index, dstd::Span<const dstd::StringView> paths);
 
 }  // namespace dftracer::utils::trace::index::schemas::dft::agg::tier
 

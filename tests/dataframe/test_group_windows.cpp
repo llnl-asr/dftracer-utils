@@ -432,7 +432,7 @@ TEST_CASE("a cap that refuses the flat copy still groups the views") {
         const std::uint64_t stops = probe.stopped_lanes.load();
         const std::uint64_t halvings = probe.halvings.load();
         const std::uint64_t left = left_memory();
-        const std::size_t cap = heap_base() + room;
+        const std::size_t cap = cap_with(room);
         const Threads pool(finished % 2 ? 1 : 8);
         dstd::Result<DataFrame> got = [&] {
             const CapGuard guard(cap);

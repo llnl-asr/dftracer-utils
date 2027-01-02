@@ -401,6 +401,7 @@ TEST_SUITE("Indexer") {
         REQUIRE(trace::index::build::clear_aggregation_files(
                     trace::internal::determine_index_path(a, options.index_dir),
                     names_of({a}))
+                    .get()
                     .has_value());
         CHECK_FALSE(has_agg(a));
         CHECK(has_agg(b));

@@ -1,12 +1,24 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/trace/index/store/root_layout.h>
 
+#include <algorithm>
+#include <cstddef>
+
 namespace dftracer::utils::trace::index {
+
+bool is_short_of_files() noexcept {
+    // For the files that the queries at work open beside the idle roots.
+    constexpr std::size_t ENOUGH = 128;
+    const std::size_t enough =
+        std::min(dstd::internal::open_file_limit() / 2, ENOUGH);
+    return dstd::internal::free_files(enough) < enough;
+}
 
 dstd::Path store_dir(dstd::PathView root) { return root / STORE_DIR; }
 

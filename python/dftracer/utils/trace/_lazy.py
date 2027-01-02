@@ -233,8 +233,9 @@ class LazyOps(_ext.TraceViewer):
         outer: bool = False,
     ) -> LazyFrame:
         """:meth:`DataFrame.interval` over the two plans. Both sides are sorted
-        and merged under the plan's budget, holding the ranges open at the
-        current point and leaving in morsels within the budget."""
+        and merged under the plan's budget. The ranges open at the current point
+        go to disk when they pass a quarter of it, and the rows leave in morsels
+        within the budget."""
         return self.lazy().interval(other, point, lo, hi, by, outer)
 
     def unpivot(self, id_vars: list[str], value_vars: list[str]) -> LazyFrame:

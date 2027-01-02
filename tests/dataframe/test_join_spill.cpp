@@ -2222,19 +2222,24 @@ TEST_SUITE("join spill") {
             test_types::frame({"k"}, Series::flat_i64(keys.data(), KEYS));
         // Bytes on the heap beside a promise for them are there two times. The
         // thread can stop between the reads, and must not mix the bytes of one
-        // key with the promise for the next.
-        constexpr std::uint64_t READS_NS = 1'000'000;
+        // key with the promise for the next, so a slow read is done again.
+        struct Read {
+            std::uint64_t took = dstd::steady_now_ns();
+            std::size_t before = memory::detail::admitted_reservations();
+            std::size_t live = dftu_utils_test::live();
+            std::size_t after = memory::detail::admitted_reservations();
+            Read() { took = dstd::steady_now_ns() - took; }
+        };
         const auto taken = [] {
-            for (;;) {
-                const std::uint64_t start = dstd::steady_now_ns();
-                const std::size_t before =
-                    memory::detail::admitted_reservations();
-                const std::size_t live = dftu_utils_test::live();
-                const std::size_t after =
-                    memory::detail::admitted_reservations();
-                if (dstd::steady_now_ns() - start < READS_NS)
-                    return live + std::min(before, after);
-            }
+            static const std::uint64_t most = [] {
+                std::uint64_t least = Read().took;
+                for (int i = 0; i < 16; ++i)
+                    least = std::min(least, Read().took);
+                return std::max<std::uint64_t>(8 * least, 1'000'000);
+            }();
+            Read read;
+            while (read.took > most) read = Read();
+            return read.live + std::min(read.before, read.after);
         };
         for (const std::size_t large : {1, 3}) {
             CAPTURE(large);

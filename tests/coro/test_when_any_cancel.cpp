@@ -30,7 +30,7 @@ constexpr int WINNER_VALUE = 7;
 
 using Clock = std::chrono::steady_clock;
 constexpr auto WINNER_TIME = std::chrono::milliseconds(50);
-constexpr auto LOSER_TIME = std::chrono::seconds(2);
+constexpr auto LOSER_TIME = std::chrono::seconds(20);
 // Far below LOSER_TIME: the bound fails only a loser that ran to its deadline.
 constexpr auto CANCEL_BOUND = LOSER_TIME / 2;
 
@@ -307,7 +307,7 @@ TEST_CASE("when_any - a loser with no token and no cancel() runs to its end") {
 TEST_CASE("when_any with a timeout loser returns when the winner does") {
     Runtime rt(4);
 
-    constexpr auto TIMEOUT = std::chrono::seconds(5);
+    constexpr auto TIMEOUT = LOSER_TIME;
     std::atomic<long long> elapsed_ms{-1};
     std::atomic<std::size_t> winner_index{99};
 

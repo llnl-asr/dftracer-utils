@@ -15,6 +15,7 @@ import pytest
 _WIDE = """
 import numpy as np
 from dftracer.utils import DataFrame, col
+from dftracer.utils import dftracer_utils_ext as ext
 n, wide = 600_000, 60
 try:
     base = DataFrame({"k": np.arange(n) % 50, "v": np.arange(n, dtype=np.float64) % 1009})
@@ -27,9 +28,11 @@ except MemoryError as e:
 else:
     k = np.arange(n) % 50
     x = np.arange(n, dtype=np.float64) % 1009
-    want = [float(x[k == g].sum()) for g in range(50) if g != 7]
-    assert r["k"].to_list() == [g for g in range(50) if g != 7]
-    assert all(r[f"sum_v{i}"].to_list() == want for i in range(wide))
+    want = {g: float(x[k == g].sum()) for g in range(50) if g != 7}
+    keys = r["k"].to_list()
+    # Groups that went to disk come back in another order.
+    assert (sorted(keys) if ext._group_by_spills() else keys) == list(want)
+    assert all(r[f"sum_v{i}"].to_list() == [want[g] for g in keys] for i in range(wide))
     print("OK")
 """
 

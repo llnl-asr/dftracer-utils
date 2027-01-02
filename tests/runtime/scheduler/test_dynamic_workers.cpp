@@ -132,7 +132,7 @@ std::size_t peak_under_backlog(Runtime& rt, ThreadPoolExecutor* exec,
                                std::atomic<int>* done, int n) {
     std::atomic<bool> go{false};
     for (int i = 0; i < n; ++i) rt.submit(gated(&go, done));
-    auto deadline = dstd::steady_now() + std::chrono::seconds(10);
+    auto deadline = dstd::steady_now() + std::chrono::seconds(60);
     std::size_t peak = exec->live_workers();
     while (peak <= 1 && dstd::steady_now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -181,10 +181,10 @@ coro::CoroTask<void> take_credit(ThreadPoolExecutor* exec,
 }
 #endif
 
-// Whether `done` gives true within 10 seconds.
+// Whether `done` gives true within a minute.
 template <typename Done>
 bool soon(Done done) {
-    const auto limit = dstd::steady_now() + std::chrono::seconds(10);
+    const auto limit = dstd::steady_now() + std::chrono::seconds(60);
     while (!done() && dstd::steady_now() < limit)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     return done();
@@ -209,7 +209,7 @@ TEST_SUITE("DynamicWorkers") {
         REQUIRE(held.load() != 0);
         // The worker's next idle park, before its wait. The bound only ends a
         // hang.
-        const auto limit = dstd::steady_now() + std::chrono::seconds(30);
+        const auto limit = dstd::steady_now() + std::chrono::seconds(60);
         while (exec->idle_parks() == parks.load(std::memory_order_acquire) &&
                dstd::steady_now() < limit)
             std::this_thread::yield();
@@ -289,7 +289,7 @@ TEST_SUITE("DynamicWorkers") {
         std::atomic<int> arrived{0};
         auto meet = [](std::atomic<int>& count) -> coro::CoroTask<bool> {
             count.fetch_add(1, std::memory_order_acq_rel);
-            const auto limit = dstd::steady_now() + std::chrono::seconds(10);
+            const auto limit = dstd::steady_now() + std::chrono::seconds(60);
             while (count.load(std::memory_order_acquire) < 2 &&
                    dstd::steady_now() < limit) {
                 std::this_thread::yield();
@@ -325,7 +325,7 @@ TEST_SUITE("DynamicWorkers") {
         CHECK(done.load() == N);
 
         // Idle now: the monitor idle-retires back down to the floor.
-        auto deadline = dstd::steady_now() + std::chrono::seconds(3);
+        auto deadline = dstd::steady_now() + std::chrono::seconds(60);
         while (exec->live_workers() > 1 && dstd::steady_now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
@@ -367,7 +367,7 @@ TEST_SUITE("DynamicWorkers") {
             rt.submit(hold_half(&started, &go, &done, &kept[i]));
         // Each task holds its worker until all have started, so every worker,
         // the ones kept as well as the retired ones, ends with idle pages.
-        const auto limit = dstd::steady_now() + std::chrono::seconds(10);
+        const auto limit = dstd::steady_now() + std::chrono::seconds(60);
         while (started.load(std::memory_order_acquire) < WORKERS &&
                dstd::steady_now() < limit)
             std::this_thread::yield();
@@ -407,7 +407,7 @@ TEST_SUITE("DynamicWorkers") {
     // request at a full cap waits for that.
     TEST_CASE("a request at a full cap takes the idle pages of workers") {
         if (memory::config().backend != memory::Backend::PageHeap) return;
-        constexpr int LIMIT_MS = 60'000;
+        constexpr int LIMIT_MS = 300'000;
         for (const char* held : {"idle pages of 4 parked workers",
                                  "idle pages of 96 parked workers",
                                  "idle pages of 4 busy workers"}) {
@@ -421,7 +421,7 @@ TEST_SUITE("DynamicWorkers") {
         coro::AsyncEvent event;
         TaskHandle waiter;
         auto setter = rt.submit(block_then_set(&rt, &event, &waiter));
-        const auto limit = dstd::steady_now() + std::chrono::seconds(10);
+        const auto limit = dstd::steady_now() + std::chrono::seconds(60);
         while (!setter.done() && dstd::steady_now() < limit)
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         REQUIRE(setter.done());

@@ -374,7 +374,7 @@ with Runtime(threads=1) as runtime:
     subprocess.run(
         [sys.executable, "-c", child, *paths],
         check=True,
-        timeout=60,
+        timeout=300,
         env={**os.environ, "DFTRACER_UTILS_THREADS": "1"},
     )
 
@@ -707,7 +707,7 @@ except ValueError as error:
 print(json.dumps(result))
 """
     output = subprocess.check_output(
-        [sys.executable, "-c", child, path, str(width), str(scale)], timeout=15
+        [sys.executable, "-c", child, path, str(width), str(scale)], timeout=300
     )
     got = json.loads(output)
     if expected is None:
@@ -799,6 +799,6 @@ if pid == 0:
 assert os.waitpid(pid, 0)[1] == 0
 """
     run = subprocess.run(
-        [sys.executable, "-c", child, path], check=True, timeout=60, capture_output=True
+        [sys.executable, "-c", child, path], check=True, timeout=300, capture_output=True
     )
     assert b"handle belongs to the parent" not in run.stderr

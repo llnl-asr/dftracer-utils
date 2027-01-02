@@ -550,7 +550,7 @@ TEST_SUITE("trace.writer.output_writer") {
         // Root removes them all the same.
         if (::geteuid() == 0) return;
         const auto child = fresh_process::run(
-            "a dropped write in a folder that is locked", 60000);
+            "a dropped write in a folder that is locked", 300000);
         CHECK(child.ok());
         CHECK(dstd::StringView(child.output).find("cannot remove") !=
               dstd::StringView::npos);

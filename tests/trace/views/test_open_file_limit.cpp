@@ -29,7 +29,7 @@ constexpr int FOLDERS = 60;
 constexpr int EVENTS = 20;
 constexpr std::int64_t TOTAL = FOLDERS * EVENTS;
 constexpr int ENOUGH_FILES = 2048;
-constexpr int CHILD_TIMEOUT_MS = 120000;
+constexpr int CHILD_TIMEOUT_MS = 300000;
 constexpr const char* ROOT_ENV = "DFTRACER_UTILS_TEST_TRACE_ROOT";
 constexpr const char* LIMIT_ENV = "DFTRACER_UTILS_TEST_OPEN_FILES";
 

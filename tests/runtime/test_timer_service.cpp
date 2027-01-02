@@ -62,7 +62,7 @@ TEST_CASE("each timer registered on an idle timer thread fires") {
                 cv.notify_one();
             });
             std::unique_lock lock(m);
-            if (!cv.wait_for(lock, std::chrono::seconds(2),
+            if (!cv.wait_for(lock, std::chrono::seconds(30),
                              [&] { return fired; }))
                 break;
             ++fired_rounds;

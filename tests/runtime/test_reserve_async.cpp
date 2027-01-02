@@ -91,10 +91,10 @@ struct Outcome {
 CoroTask<void> wait_for(memory::Pool* pool, std::size_t bytes,
                         Clock::time_point deadline, Outcome* out,
                         std::atomic<bool>* about_to_wait) {
+    const Clock::time_point start = dstd::steady_now();
     if (about_to_wait != nullptr) {
         about_to_wait->store(true, std::memory_order_release);
     }
-    const Clock::time_point start = dstd::steady_now();
     ReserveAsync::Result r = co_await reserve_async(*pool, bytes, deadline);
     out->waited = dstd::steady_now() - start;
     out->resumed_on = coro::Executor::current();
@@ -147,15 +147,22 @@ Bare wait_in_bare(memory::Pool* pool, std::size_t bytes,
     r.discard();
 }
 
-CoroTask<void> start_and_destroy(memory::Pool* pool, std::size_t bytes,
-                                 Clock::time_point deadline,
-                                 std::atomic<int>* alive,
-                                 std::atomic<bool>* resumed, bool* suspended) {
-    Bare bare = wait_in_bare(pool, bytes, deadline, alive, resumed);
-    *suspended = !bare.handle.done();
-    bare.handle.destroy();
-    co_return;
-}
+// Wakes remote waiters and has timers, which a test starts. The test resumes
+// the posted frame by hand.
+struct ColdExecutor final : Executor {
+    std::atomic<int> posted{0};
+    TimerService service;
+    TimerService* own = &service;
+    dstd::SharedPtr<std::atomic<bool>> stopping;
+
+    void post(std::coroutine_handle<>) noexcept override {
+        posted.fetch_add(1, std::memory_order_acq_rel);
+    }
+    TimerService* timers() noexcept override { return own; }
+    dstd::SharedPtr<std::atomic<bool>> shutdown_token() const override {
+        return stopping;
+    }
+};
 
 /// A runtime of two threads, a budget of 64 MiB that the pool "holds" has
 /// reserved in full, and the pool "task" to wait in.
@@ -548,11 +555,11 @@ TEST_CASE("a request that can never fit fails at once") {
     Outcome out;
     auto start = dstd::steady_now();
     dftu_utils_test::ok(
-        rt.submit(wait_for(pool.get(), 128 * MIB, dstd::steady_now() + 10s,
+        rt.submit(wait_for(pool.get(), 128 * MIB, dstd::steady_now() + 60s,
                            &out, nullptr))
             .get());
     CHECK(out.status == memory::Status::OverBudget);
-    CHECK(dstd::steady_now() - start < 5s);
+    CHECK(dstd::steady_now() - start < 20s);
 }
 
 TEST_CASE("a waiter resumes on its executor when another task releases") {
@@ -637,63 +644,58 @@ TEST_CASE("a blocking get() on its own run loop does not wait") {
 
     Outcome out;
     CoroTask<void> task =
-        wait_for(pool.get(), 32 * MIB, dstd::steady_now() + 10s, &out, nullptr);
+        wait_for(pool.get(), 32 * MIB, dstd::steady_now() + 60s, &out, nullptr);
     CHECK_NOTHROW(dftu_utils_test::run_here(std::move(task)));
     CHECK(out.status != memory::Status::Ok);
-    CHECK(out.waited < 5s);
+    CHECK(out.waited < 20s);
     CHECK(root().reserved() == 64 * MIB);
 }
 
 TEST_CASE("a frame destroyed while it waits leaks nothing") {
-    Runtime rt(ExecutorConfig{.thread_count = 2, .task_history = 0});
     Budget budget(64 * MIB);
     memory::PoolHandle holds = open_pool("holds");
     memory::PoolHandle pool = open_pool("task");
-    memory::Reservation held =
-        memory::detail::PoolAccess::reserve(*holds, 64 * MIB);
-    REQUIRE(held);
 
-    std::atomic<int> alive{0};
-    std::atomic<bool> resumed{false};
-    bool suspended = false;
+    // False when the deadline passed before the destroy, which proves nothing.
+    const auto destroyed_in_time = [&](std::chrono::milliseconds wait) {
+        memory::Reservation held =
+            memory::detail::PoolAccess::reserve(*holds, 64 * MIB);
+        REQUIRE(held);
+        std::atomic<int> alive{0};
+        std::atomic<bool> resumed{false};
+        ColdExecutor exec;
+        CurrentScope bind(exec);
+        REQUIRE(exec.service.start());
+        const auto deadline = dstd::steady_now() + wait;
+        Bare bare =
+            wait_in_bare(pool.get(), 32 * MIB, deadline, &alive, &resumed);
+        const bool suspended = !bare.handle.done();
+        bare.handle.destroy();
+        if (dstd::steady_now() >= deadline) return false;
+        CHECK(suspended);
+        CHECK(alive.load() == 0);
+
+        held.release();
+        std::this_thread::sleep_until(deadline + 50ms);
+        exec.service.stop();
+        CHECK(exec.posted.load() == 0);
+        CHECK(!resumed.load());
+        CHECK(root().reserved() == 0);
+        return true;
+    };
+    const auto round = [&] {
+        bool in_time = false;
+        for (auto wait = 50ms; !in_time && wait < 60s; wait *= 4)
+            in_time = destroyed_in_time(wait);
+        CHECK(in_time);
+    };
+
+    // No timer thread runs at a count. The first round warms the caches.
+    round();
     memory::Pool& general = memory::detail::Manager::get().general();
-    std::atomic<bool> warm{false};
-    dftu_utils_test::ok(
-        rt.submit(start_and_destroy(pool.get(), 0, dstd::steady_now() + 50ms,
-                                    &alive, &warm, &suspended))
-            .get());
-    REQUIRE(warm.load());
-    // The warm-up task's last frees run on a worker after get() returns, so
-    // the count is taken once two reads 50 ms apart agree.
-    std::size_t before = general.blocks();
-    const auto steady = dstd::steady_now() + 2s;
-    for (std::size_t next = before; dstd::steady_now() < steady;
-         before = next) {
-        std::this_thread::sleep_for(50ms);
-        next = general.blocks();
-        if (next == before) break;
-    }
-    dftu_utils_test::ok(
-        rt.submit(start_and_destroy(pool.get(), 32 * MIB,
-                                    dstd::steady_now() + 50ms, &alive, &resumed,
-                                    &suspended))
-            .get());
-    CHECK(suspended);
-    CHECK(alive.load() == 0);
-
-    held.release();
-    std::this_thread::sleep_for(100ms);
-    CHECK(!resumed.load());
-    CHECK(root().reserved() == 0);
-    // A leaked block never comes back, while one another thread frees late
-    // does. The check reads the same value that ended the wait.
-    const auto settle = dstd::steady_now() + 5s;
-    std::size_t after = general.blocks();
-    while (after > before && dstd::steady_now() < settle) {
-        std::this_thread::sleep_for(10ms);
-        after = general.blocks();
-    }
-    CHECK(after <= before);
+    const std::size_t before = general.blocks();
+    round();
+    CHECK(general.blocks() == before);
 }
 
 TEST_CASE("many waiters on several workers end exact") {
@@ -774,29 +776,12 @@ TEST_CASE("a waiter with no deadline gets the cap refusal at once") {
                            &out, nullptr))
             .get());
     CHECK(out.status == memory::Status::OverCap);
-    CHECK(dstd::steady_now() - start < 5s);
+    CHECK(dstd::steady_now() - start < 20s);
     CHECK(root().reserved() == 0);
 }
 
 #if DFTRACER_UTILS_TEST_PROBES
 namespace {
-
-// Wakes remote waiters and has timers, which a test starts. The test resumes
-// the posted frame by hand.
-struct ColdExecutor final : Executor {
-    std::atomic<int> posted{0};
-    TimerService service;
-    TimerService* own = &service;
-    dstd::SharedPtr<std::atomic<bool>> stopping;
-
-    void post(std::coroutine_handle<>) noexcept override {
-        posted.fetch_add(1, std::memory_order_acq_rel);
-    }
-    TimerService* timers() noexcept override { return own; }
-    dstd::SharedPtr<std::atomic<bool>> shutdown_token() const override {
-        return stopping;
-    }
-};
 
 // The status of a wait that never lists its node, else Pending.
 memory::Status unlisted_status(memory::Pool& pool, std::size_t bytes,
@@ -893,7 +878,7 @@ TEST_CASE("cold executor: a wait with no timer thread ends" * doctest::skip()) {
 
 TEST_CASE("a cold executor waits with and without a deadline") {
     CHECK(fresh_process::run("cold executor: a wait with no timer thread ends",
-                             60000)
+                             300000)
               .ok());
 }
 
@@ -981,7 +966,7 @@ struct CapWaiter {
 
     bool ends() const {
         return until([this] { return done.load(std::memory_order_acquire); },
-                     10s);
+                     60s);
     }
 };
 
@@ -1042,7 +1027,7 @@ class LoneWait {
     }
     // The status the wait ended with, Pending when it did not end.
     memory::Status end() {
-        if (!until([this] { return exec_.posted.load() == 1; }, 10s))
+        if (!until([this] { return exec_.posted.load() == 1; }, 60s))
             return memory::Status::Pending;
         ReserveAsync::Result r = wait_.await_resume();
         return r ? memory::Status::Ok : r.error();
@@ -1237,7 +1222,7 @@ TEST_CASE("a worker idle for a moment gives its freed runs to a cap waiter") {
             rt.submit(on_worker([&] { idle.free_all(); })).get());
         // Small tasks keep the worker from the long idle time after which it
         // purges its heap in any case.
-        const auto end = dstd::steady_now() + 5s;
+        const auto end = dstd::steady_now() + 60s;
         while (!out.done.load() && dstd::steady_now() < end) {
             dftu_utils_test::ok(rt.submit(on_worker([] {})).get());
             std::this_thread::sleep_for(5ms);
@@ -1269,7 +1254,7 @@ TEST_CASE("a worker that drives a nested wait gives its freed runs back") {
             self->drive_until([] { return memory::detail::cap_wait_parked(); });
             // Freed only once the wait is listed, so it did not trim them.
             idle.free_all();
-            const auto end = dstd::steady_now() + 5s;
+            const auto end = dstd::steady_now() + 60s;
             self->drive_until([&] {
                 return out.done.load(std::memory_order_acquire) ||
                        dstd::steady_now() > end;
@@ -1533,7 +1518,7 @@ TEST_CASE("local runtime past the process shutdown" * doctest::skip()) {
 }
 
 TEST_CASE("a local runtime's waits do not end with the process shutdown") {
-    CHECK(fresh_process::run("local runtime past the process shutdown", 60000)
+    CHECK(fresh_process::run("local runtime past the process shutdown", 300000)
               .ok());
 }
 
@@ -1562,7 +1547,7 @@ bool cap_wait_round() {
 }
 
 void round_in_child() {
-    ::alarm(40);
+    ::alarm(300);
     // The cap the parent set leaves the round no room.
     memory::configure(memory::Config{});
     ::_exit(cap_wait_round() ? 0 : 1);

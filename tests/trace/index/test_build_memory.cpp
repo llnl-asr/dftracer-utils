@@ -319,7 +319,7 @@ TEST_SUITE("IndexBuildMemory") {
                                     std::chrono::milliseconds(200)));
         first = {};
         CHECK(cap_wait::until([&] { return admitted.load() != 0; },
-                              std::chrono::seconds(10)));
+                              std::chrono::seconds(60)));
         CHECK(admitted.load() == 1);
         dftu_utils_test::ok(task.get());
     }
@@ -343,7 +343,7 @@ TEST_SUITE("IndexBuildMemory") {
             const cap_wait::CapRoom cap(MIB);
             task = rt.submit(admit_one(&admission, MIB, &admitted));
             CHECK(cap_wait::until([&] { return admitted.load() != 0; },
-                                  std::chrono::seconds(5)));
+                                  std::chrono::seconds(60)));
             CHECK(admitted.load() == -1);
             CHECK(admission.max_in_flight() == 0);
         }

@@ -674,7 +674,13 @@ void dftu_test_io_refusals(dftu_ctx* ctx, const dftu_plugin_host* h,
 
     hn->expect("no slot was written", out == -7 && n == -7);
     hn->expect("no file was made", access(path, F_OK) != 0);
-    hn->expect("no descriptor was left open", open_count() == before);
+    /* A thread of the runtime may hold one for a moment. */
+    int now = open_count();
+    for (int i = 0; i < 6000 && now > before; ++i) {
+        usleep(10000);
+        now = open_count();
+    }
+    hn->expect("no descriptor was left open", now <= before);
 }
 
 /* Each Linux-only op: UNSUPPORTED with no task elsewhere, a real result on

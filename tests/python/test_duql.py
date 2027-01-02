@@ -1294,7 +1294,7 @@ for program in ("select args.l", "derive z = 1 | select args.l"):
         [sys.executable, "-c", code, str(broken), *folders],
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=300,
     )
     assert done.returncode == 0, done.stderr
     assert done.stdout.split() == ["True"] * 2, done.stdout
@@ -1433,7 +1433,7 @@ for budget in (0, 1 << 20):
         shutil.copytree(folder, folder + "b")
     env = dict(os.environ, DFTRACER_UTILS_THREADS=threads)
     done = subprocess.run(
-        [sys.executable, "-c", code, *folders], env=env, capture_output=True, text=True, timeout=120
+        [sys.executable, "-c", code, *folders], env=env, capture_output=True, text=True, timeout=300
     )
     assert done.returncode == 0, done.stderr
 

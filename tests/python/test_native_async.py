@@ -45,6 +45,26 @@ def _os_thread_count() -> int:
     return len(out.stdout.strip().splitlines()) - 1
 
 
+@pytest.fixture
+def pool_of_4():
+    """The pool grows up to one thread per processor, so a small one keeps the count still."""
+    before = Runtime().threads
+    Runtime(threads=4)
+    yield
+    Runtime(threads=before)
+
+
+def _settled_thread_count() -> int:
+    """The count after the threads of a larger pool ended, some each 250 ms."""
+    count = _os_thread_count()
+    for _ in range(60):
+        time.sleep(1)
+        last, count = count, _os_thread_count()
+        if count == last:
+            break
+    return count
+
+
 def _slow_lazy():
     """A resident plan of many sorts, long enough for a cancel to land."""
     lf = _big_frame(1_000_000).lazy()
@@ -243,7 +263,7 @@ class TestCancel:
         assert handle.get().num_rows == 10
 
 
-def _run_script(body: str, timeout: float = 120.0):
+def _run_script(body: str, timeout: float = 300.0):
     proc = subprocess.run(
         [sys.executable, "-I", "-c", _SCRIPT_HEAD + body],
         capture_output=True,
@@ -290,7 +310,7 @@ def slow_callback(handle):
     print("callback-finished")
 
 h.add_done_callback(slow_callback)
-started.wait(30)
+started.wait(60)
 """
         )
         assert "callback-finished" in proc.stdout
@@ -321,7 +341,7 @@ class TestDoneCallback:
             fired.set()
 
         handle.add_done_callback(on_done)
-        assert fired.wait(30)
+        assert fired.wait(60)
         handle.get()
         time.sleep(0.05)
         assert seen == [handle]
@@ -339,7 +359,7 @@ class TestDoneCallback:
             seen = []
             fired = threading.Event()
             native.add_done_callback(lambda h: (seen.append(h), fired.set()))
-            assert fired.wait(30)
+            assert fired.wait(60)
             assert seen == [native]
 
     @pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
@@ -370,7 +390,7 @@ def _pending_cycle(called):
     return weakref.ref(holder)
 
 
-def _wait_freed(ref, timeout: float = 10.0) -> bool:
+def _wait_freed(ref, timeout: float = 60.0) -> bool:
     deadline = time.monotonic() + timeout
     while ref() is not None and time.monotonic() < deadline:
         gc.collect()
@@ -397,14 +417,14 @@ class TestHandleCycles:
         assert not called.is_set()
         holder.handle.cancel()
         del holder
-        assert called.wait(30)
+        assert called.wait(60)
         assert _wait_freed(ref)
 
     def test_cycle_through_the_callback_is_freed_once_the_task_ends(self):
         called = threading.Event()
         ref = _pending_cycle(called)
         ref().handle.cancel()
-        assert called.wait(30)
+        assert called.wait(60)
         assert ref() is None or ref().finished
         assert _wait_freed(ref)
 
@@ -414,7 +434,7 @@ class TestHandleCycles:
             called = threading.Event()
             ref = _pending_cycle(called)
             ref().handle.cancel()
-            assert called.wait(30)
+            assert called.wait(60)
             refs.append(ref)
         assert all(_wait_freed(ref) for ref in refs)
 
@@ -440,38 +460,31 @@ class TestAwait:
         assert first.to_arrow().equals(a.collect().to_arrow())
         assert second.to_arrow().equals(b.collect().to_arrow())
 
-    def test_many_awaits_start_no_threads(self):
-        # The pool may grow under many queued tasks; awaiting them must add no
-        # thread of its own beyond that growth.
+    @pytest.mark.serial
+    def test_many_awaits_start_no_threads(self, pool_of_4):
         count = 40 if UNDER_VALGRIND else 200
         frame = _big_frame(valgrind_scale(500_000)).lazy().sort_by("a").sort_by("b")
         frame.collect_async().get()
-        before = _os_thread_count()
-        plain = [frame.collect_async() for _ in range(count)]
-        time.sleep(0.05)
-        pool_growth = _os_thread_count() - before
-        for handle in plain:
-            handle.get()
-        before = _os_thread_count()
-        peak = [before]
+        before = _settled_thread_count()
 
         async def run():
             gathered = asyncio.gather(*[frame.collect_async() for _ in range(count)])
             await asyncio.sleep(0)
-            peak[0] = _os_thread_count()
-            return await gathered
+            peak = _os_thread_count()
+            assert len(await gathered) == count
+            return peak
 
-        assert len(asyncio.run(run())) == count
-        assert peak[0] - before <= max(pool_growth, 0) + 8
+        assert asyncio.run(run()) - before <= 8
 
-    def test_group_by_fork_join_adds_few_threads(self):
+    @pytest.mark.serial
+    def test_group_by_fork_join_adds_few_threads(self, pool_of_4):
         # Every kernel forks through the runtime, so a worker that waited for
         # its fork without running a chunk made the pool add a thread for it.
         rows = 20_000
         frame = DataFrame.from_dict({"k": [i % 7 for i in range(rows)], "v": list(range(rows))})
         lf = frame.lazy().group_by("k", "count", "sum:v").sort_by("k")
         lf.collect_async().get()
-        before = _os_thread_count()
+        before = _settled_thread_count()
         handles = [lf.collect_async() for _ in range(200)]
         peak = _os_thread_count()
         for handle in handles:

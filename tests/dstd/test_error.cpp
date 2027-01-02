@@ -209,7 +209,7 @@ TEST_CASE("errors with no room for their text" * doctest::skip()) {
 
 TEST_CASE("an error whose text cannot be stored names its condition") {
     const auto child =
-        fresh_process::run("errors with no room for their text", 60000);
+        fresh_process::run("errors with no room for their text", 300000);
     CHECK_MESSAGE(child.ok(), child.output);
 }
 
@@ -250,7 +250,7 @@ void check_on_each_heap(dstd::StringView test_case) {
             ::setenv("DFTRACER_UTILS_MEMORY_BACKEND", backend, 1);
             ::setenv("DFTRACER_UTILS_MEMORY_DEBUG", debug, 1);
             ::setenv("DFTRACER_UTILS_MEMORY_EXIT_CHECK", "0", 1);
-            CHECK(fresh_process::run(test_case, 60000).ok());
+            CHECK(fresh_process::run(test_case, 300000).ok());
             ::unsetenv("DFTRACER_UTILS_MEMORY_BACKEND");
             ::unsetenv("DFTRACER_UTILS_MEMORY_DEBUG");
             ::unsetenv("DFTRACER_UTILS_MEMORY_EXIT_CHECK");

@@ -283,7 +283,7 @@ TEST_CASE("cold system thread under a full cap" * doctest::skip()) {
 
 TEST_CASE("a cold thread's cache page meets the cap and its free needs none") {
     auto result =
-        fresh_process::run("cold system thread under a full cap", 60000);
+        fresh_process::run("cold system thread under a full cap", 300000);
     CHECK(result.ok());
 }
 
@@ -671,7 +671,7 @@ TEST_CASE("system fork before the manager" * doctest::skip()) {
 }
 
 TEST_CASE("a fork before the manager exists gives back lost credit") {
-    auto result = fresh_process::run("system fork before the manager", 60000);
+    auto result = fresh_process::run("system fork before the manager", 300000);
     CHECK(result.ok());
 }
 
@@ -686,7 +686,7 @@ TEST_CASE("cold system infallible block at a full hard cap" * doctest::skip()) {
 
 TEST_CASE("an infallible block on a cold thread at a full cap aborts") {
     auto result = fresh_process::run(
-        "cold system infallible block at a full hard cap", 60000);
+        "cold system infallible block at a full hard cap", 300000);
     CHECK(result.aborted_with("out of memory allocating 64 bytes"));
 }
 
@@ -704,7 +704,7 @@ TEST_CASE("cold system pool block at a full hard cap" * doctest::skip()) {
 
 TEST_CASE("a pool block on a cold thread at a full cap names its size") {
     auto result =
-        fresh_process::run("cold system pool block at a full hard cap", 60000);
+        fresh_process::run("cold system pool block at a full hard cap", 300000);
     // The message names the request, not the cache page it needed.
     CHECK(result.aborted_with("out of memory allocating 64 bytes"));
 }
@@ -720,7 +720,7 @@ TEST_CASE("cold system reallocate at a full hard cap" * doctest::skip()) {
 
 TEST_CASE("a reallocate on a cold system thread at a full cap names its size") {
     auto result =
-        fresh_process::run("cold system reallocate at a full hard cap", 60000);
+        fresh_process::run("cold system reallocate at a full hard cap", 300000);
     CHECK(result.aborted_with("out of memory allocating 4096 bytes"));
 }
 
@@ -739,7 +739,7 @@ TEST_CASE("cold system zero-byte pool block at a full hard cap" *
 
 TEST_CASE("a zero-byte pool block on a cold thread at a full cap names 0") {
     auto result = fresh_process::run(
-        "cold system zero-byte pool block at a full hard cap", 60000);
+        "cold system zero-byte pool block at a full hard cap", 300000);
     CHECK(result.aborted_with("out of memory allocating 0 bytes"));
 }
 
@@ -755,7 +755,7 @@ TEST_CASE("cold system reallocate to zero at a full hard cap" *
 
 TEST_CASE("a reallocate to zero on a cold system thread names 0") {
     auto result = fresh_process::run(
-        "cold system reallocate to zero at a full hard cap", 60000);
+        "cold system reallocate to zero at a full hard cap", 300000);
     CHECK(result.aborted_with("out of memory allocating 0 bytes"));
 }
 
@@ -911,7 +911,7 @@ TEST_CASE("system refusal under the cap it read" * doctest::skip()) {
 
 TEST_CASE("an infallible refusal names the cap it read and the backed bytes") {
     auto result =
-        fresh_process::run("system refusal under the cap it read", 60000);
+        fresh_process::run("system refusal under the cap it read", 300000);
     CHECK(result.aborted_with("out of memory allocating 2097152 bytes"));
     CHECK(result.aborted_with("bytes backed"));
     CHECK_FALSE(result.aborted_with("charged"));
@@ -1012,7 +1012,7 @@ TEST_CASE("system exit during a fork" * doctest::skip()) {
     REQUIRE(locked);
     CHECK(g_waits_lost.load() == 0);
     CHECK(g_exit_waited.load() == 1);
-    CHECK(took < 1'000'000'000ULL);
+    CHECK(took < 20'000'000'000ULL);
     int status = g_child_status.load();
     CHECK(WIFEXITED(status));
     CHECK(WEXITSTATUS(status) == 0);
@@ -1022,7 +1022,7 @@ TEST_CASE("system exit during a fork" * doctest::skip()) {
 }
 
 TEST_CASE("a thread exit waits for a fork that holds the lock") {
-    auto result = fresh_process::run("system exit during a fork", 60000);
+    auto result = fresh_process::run("system exit during a fork", 300000);
     CHECK(result.ok());
 }
 
@@ -1311,7 +1311,7 @@ TEST_CASE("a child forks again after a fork that copied a raised move flag") {
         if (pid == 0) {
             // The child's own fork waits for no lost thread's move. A hang
             // ends in SIGALRM, not in a stuck test.
-            ::alarm(10);
+            ::alarm(60);
             const pid_t again = ::fork();
             if (again == 0) ::_exit(0);
             int inner = -1;

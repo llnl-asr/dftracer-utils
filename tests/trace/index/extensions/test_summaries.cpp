@@ -255,7 +255,7 @@ TEST_SUITE("summaries") {
 
     TEST_CASE("counts are read in the fatal room") {
         const auto child =
-            fresh_process::run("counts with no fallible room", 60000);
+            fresh_process::run("counts with no fallible room", 300000);
         CHECK_MESSAGE(child.ok(), child.output);
     }
 
@@ -361,7 +361,7 @@ TEST_SUITE("summaries") {
 
     TEST_CASE("a forged size of counts asks for no memory") {
         const auto child =
-            fresh_process::run("counts of a forged size under a limit", 60000);
+            fresh_process::run("counts of a forged size under a limit", 300000);
         CHECK_MESSAGE(child.ok(), child.output);
     }
 

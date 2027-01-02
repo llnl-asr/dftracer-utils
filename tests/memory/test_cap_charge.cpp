@@ -506,7 +506,7 @@ TEST_CASE("cold infallible block at a full hard cap" * doctest::skip()) {
 
 TEST_CASE("an infallible block on a cold thread at a full hard cap aborts") {
     auto result =
-        fresh_process::run("cold infallible block at a full hard cap", 60000);
+        fresh_process::run("cold infallible block at a full hard cap", 300000);
     // The message names the request, not the heap page it needed.
     CHECK(result.aborted_with("out of memory allocating 64 bytes"));
 }
@@ -522,7 +522,7 @@ TEST_CASE("cold reallocate at a full hard cap" * doctest::skip()) {
 
 TEST_CASE("a reallocate on a cold thread at a full hard cap names its size") {
     auto result =
-        fresh_process::run("cold reallocate at a full hard cap", 60000);
+        fresh_process::run("cold reallocate at a full hard cap", 300000);
     CHECK(result.aborted_with("out of memory allocating 4096 bytes"));
 }
 
@@ -569,7 +569,7 @@ TEST_CASE("cold debug thread fallible requests" * doctest::skip()) {
 TEST_CASE("a fallible request on a cold debug thread gets null") {
     ::setenv(constants::DEBUG_ENV, "1", 1);
     auto result =
-        fresh_process::run("cold debug thread fallible requests", 60000);
+        fresh_process::run("cold debug thread fallible requests", 300000);
     ::unsetenv(constants::DEBUG_ENV);
     CHECK(result.ok());
 }
@@ -587,7 +587,7 @@ TEST_CASE("cold debug reallocate at a full hard cap" * doctest::skip()) {
 TEST_CASE("a debug reallocate on a cold thread at a full cap names its size") {
     ::setenv(constants::DEBUG_ENV, "1", 1);
     auto result =
-        fresh_process::run("cold debug reallocate at a full hard cap", 60000);
+        fresh_process::run("cold debug reallocate at a full hard cap", 300000);
     ::unsetenv(constants::DEBUG_ENV);
     CHECK(result.aborted_with("out of memory allocating 4096 bytes"));
 }
@@ -606,7 +606,7 @@ TEST_CASE("cold debug reallocate to zero at a full hard cap" *
 TEST_CASE("a debug reallocate to zero on a cold thread names 0") {
     ::setenv(constants::DEBUG_ENV, "1", 1);
     auto result = fresh_process::run(
-        "cold debug reallocate to zero at a full hard cap", 60000);
+        "cold debug reallocate to zero at a full hard cap", 300000);
     ::unsetenv(constants::DEBUG_ENV);
     CHECK(result.aborted_with("out of memory allocating 0 bytes"));
 }
@@ -622,7 +622,7 @@ TEST_CASE("cold zero-byte pool block at a full hard cap" * doctest::skip()) {
 
 TEST_CASE("a zero-byte pool block on a cold page heap thread names 0") {
     auto result = fresh_process::run(
-        "cold zero-byte pool block at a full hard cap", 60000);
+        "cold zero-byte pool block at a full hard cap", 300000);
     CHECK(result.aborted_with("out of memory allocating 0 bytes"));
 }
 
@@ -924,7 +924,7 @@ TEST_CASE("default cap before configure" * doctest::skip()) {
 }
 
 TEST_CASE("the default cap is in force before any configure") {
-    CHECK(fresh_process::run("default cap before configure", 60000).ok());
+    CHECK(fresh_process::run("default cap before configure", 300000).ok());
 }
 
 TEST_CASE("cap off kept by save and restore" * doctest::skip()) {
@@ -952,7 +952,7 @@ TEST_CASE("cap off kept by save and restore" * doctest::skip()) {
 }
 
 TEST_CASE("a cap turned off stays off after a save and restore") {
-    CHECK(fresh_process::run("cap off kept by save and restore", 60000).ok());
+    CHECK(fresh_process::run("cap off kept by save and restore", 300000).ok());
 }
 
 #if defined(DFTRACER_UTILS_TEST_PROBES) && DFTRACER_UTILS_TEST_PROBES
@@ -1042,7 +1042,7 @@ TEST_CASE("fatal map failure after a cap refusal" * doctest::skip()) {
 
 TEST_CASE("an abort after a cap refusal names only its own cause") {
     auto result =
-        fresh_process::run("fatal map failure after a cap refusal", 60000);
+        fresh_process::run("fatal map failure after a cap refusal", 300000);
     CHECK(result.aborted_with("out of memory allocating 41943047 bytes\n"));
     CHECK_FALSE(result.aborted_with(constants::HARD_LIMIT_ENV));
 }
@@ -1482,8 +1482,8 @@ TEST_CASE("cap resolve beside a paused resolver" * doctest::skip()) {
 }
 
 TEST_CASE("no reader or fork child sees the cap off while it resolves") {
-    CHECK(
-        fresh_process::run("cap resolve beside a paused resolver", 60000).ok());
+    CHECK(fresh_process::run("cap resolve beside a paused resolver", 300000)
+              .ok());
 }
 
 TEST_CASE("a waiter and a direct reservation never both take the last room") {
@@ -2433,13 +2433,13 @@ TEST_CASE("warm span header and run under one cap: lowered" * doctest::skip()) {
 
 TEST_CASE("a warm heap's span header and run meet one cap: raised") {
     auto result = fresh_process::run(
-        "warm span header and run under one cap: raised", 60000);
+        "warm span header and run under one cap: raised", 300000);
     CHECK(result.ok());
 }
 
 TEST_CASE("a warm heap's span header and run meet one cap: lowered") {
     auto result = fresh_process::run(
-        "warm span header and run under one cap: lowered", 60000);
+        "warm span header and run under one cap: lowered", 300000);
     CHECK(result.ok());
 }
 
@@ -3020,7 +3020,7 @@ Pool* g_fork_pool = nullptr;
 // Runs in a child forked while another thread held g_fork_pool's lock.
 void reserve_after_fork() {
     // A lock the fork kept would hang the child; the alarm ends it instead.
-    ::alarm(20);
+    ::alarm(60);
     Reservation r = g_fork_pool->try_reserve(2 * MIB);
     if (!r) ::_exit(3);
     r.release();
@@ -3083,7 +3083,7 @@ TEST_CASE("first use fork" * doctest::skip()) {
 }
 
 TEST_CASE("a fork at the first use leaves the child free to reserve") {
-    CHECK(fresh_process::run("first use fork", 60000).ok());
+    CHECK(fresh_process::run("first use fork", 300000).ok());
 }
 
 // Every slot is an open pool but one, a closed pool with nothing left, so the
@@ -3169,7 +3169,7 @@ TEST_CASE("two reapers of one slot" * doctest::skip()) {
 }
 
 TEST_CASE("two reapers racing for one closed slot leave one winner") {
-    CHECK(fresh_process::run("two reapers of one slot", 120000).ok());
+    CHECK(fresh_process::run("two reapers of one slot", 300000).ok());
 }
 
 thread_local bool t_stale = false;
@@ -3211,7 +3211,7 @@ TEST_CASE("a stale reaper of a reused slot" * doctest::skip()) {
 }
 
 TEST_CASE("a reaper never takes a later pool of the slot it checked") {
-    CHECK(fresh_process::run("a stale reaper of a reused slot", 120000).ok());
+    CHECK(fresh_process::run("a stale reaper of a reused slot", 300000).ok());
 }
 
 // A cap waiter with nothing reserved: a held block of 16 MiB leaves 8 MiB.
@@ -3655,7 +3655,7 @@ Pool* g_child_waits = nullptr;
 
 // In a forked child: a wait of @p bytes as it is after its push.
 ReserveWait* push_in_child(std::size_t bytes, Status want) {
-    ::alarm(20);
+    ::alarm(60);
     if (cap_wait_parked()) ::_exit(3);
     static std::atomic<bool> resumed{false};
     ReserveWait* node = ReserveWait::create(*g_child_waits, bytes,
@@ -3923,7 +3923,7 @@ TEST_CASE("first settings read beside a change" * doctest::skip()) {
 
 TEST_CASE("the first settings read takes both values from one state") {
     CHECK(
-        fresh_process::run("first settings read beside a change", 60000).ok());
+        fresh_process::run("first settings read beside a change", 300000).ok());
 }
 
 TEST_CASE("a fork in a change to the automatic budget keeps it automatic") {
@@ -4477,7 +4477,7 @@ TEST_CASE("cached span that a purge held" * doctest::skip()) {
 
 TEST_CASE("a request takes the cached span that a purge held") {
     // In a new process no other empty span is cached.
-    CHECK(fresh_process::run("cached span that a purge held", 60000).ok());
+    CHECK(fresh_process::run("cached span that a purge held", 300000).ok());
 }
 
 TEST_CASE("a purged run that another thread takes at once is counted once") {
@@ -4591,7 +4591,7 @@ TEST_CASE("give-backs beside one attempt" * doctest::skip()) {
 
 TEST_CASE("a give-back that starts or ends inside one attempt is seen") {
     // In a new process no heap of an ended thread is free.
-    CHECK(fresh_process::run("give-backs beside one attempt", 60000).ok());
+    CHECK(fresh_process::run("give-backs beside one attempt", 300000).ok());
 }
 
 // Ends the process at a wait: the request must be refused without one.
@@ -4718,7 +4718,7 @@ TEST_CASE("a purge that never ends does not hold a request for ever") {
         ::_exit(3);
     });
     CHECK(aborted(status));
-    CHECK(dstd::steady_now_ns() - start < 15'000'000'000ULL);
+    CHECK(dstd::steady_now_ns() - start < 20'000'000'000ULL);
 }
 
 std::atomic<int> g_waits{0};

@@ -461,7 +461,7 @@ TEST_CASE("a terminal gets text and no bytes of a blob") {
     CHECK(code_of(run_with_stdout({"read", c.dfa, "plot"}, screen)) == 1);
     CHECK(code_of(run_with_stdout({"read", c.dfa, "why"}, screen)) == 0);
     pollfd ready{terminal, POLLIN, 0};
-    REQUIRE(::poll(&ready, 1, 5000) == 1);
+    REQUIRE(::poll(&ready, 1, 60000) == 1);
     char seen[16] = {};
     CHECK(::read(terminal, seen, sizeof seen - 1) == 4);
     CHECK(dstd::StringView(seen) == "slow");

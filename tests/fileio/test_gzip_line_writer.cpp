@@ -63,7 +63,7 @@ dstd::Vector<GzipLineWriter::Producer> make_producers(GzipLineWriter& writer,
 }
 
 void wait_until_held(const std::atomic<bool>& held) {
-    const auto deadline = dstd::steady_now() + std::chrono::seconds(10);
+    const auto deadline = dstd::steady_now() + std::chrono::seconds(60);
     while (!held && dstd::steady_now() < deadline)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
@@ -1080,7 +1080,7 @@ StopRun write_until_stopped(dstd::PathView path, GzipWriterOptions options,
         };
         auto waiting = scope.spawn_future(
             coro::with_stop_token(writing(), source.token()));
-        const auto deadline = dstd::steady_now() + std::chrono::seconds(10);
+        const auto deadline = dstd::steady_now() + std::chrono::seconds(60);
         while ((!has_output(path) || (close_after && !closing)) &&
                dstd::steady_now() < deadline)
             co_await coro::sleep(std::chrono::milliseconds(5));
@@ -1133,7 +1133,7 @@ TEST_CASE("GzipLineWriter - a fold error held across a stop still cleans up") {
             return {};
         }
         held = true;
-        const auto deadline = dstd::steady_now() + std::chrono::seconds(20);
+        const auto deadline = dstd::steady_now() + std::chrono::seconds(120);
         while (!release && dstd::steady_now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         failed = true;
@@ -1319,7 +1319,7 @@ TEST_CASE("GzipLineWriter - a stop during close ends the task stopped") {
     std::atomic<bool> held{false}, release{false};
     o.fold = [&](const MemberRef&, dstd::StringView) -> dstd::Result<void> {
         held = true;
-        const auto deadline = dstd::steady_now() + std::chrono::seconds(20);
+        const auto deadline = dstd::steady_now() + std::chrono::seconds(120);
         while (!release && dstd::steady_now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         return {};

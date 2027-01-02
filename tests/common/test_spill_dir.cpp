@@ -339,13 +339,13 @@ TEST_CASE("an empty spill folder of the working directory goes at the end") {
     const dftu_utils_test::ScopedEnv work("DFTU_TEST_WORK", d.path());
     const auto run = [] {
         return fresh_process::run("child: spill in the working directory*",
-                                  60000)
+                                  300000)
             .ok();
     };
     REQUIRE(run());
     CHECK_FALSE(dstd::fs::exists(hidden).value());
     CHECK(dstd::fs::exists(d.path()).value());
-    REQUIRE(fresh_process::run("child: a kept file outlives*", 60000).ok());
+    REQUIRE(fresh_process::run("child: a kept file outlives*", 300000).ok());
     CHECK_FALSE(dstd::fs::exists(hidden).value());
     // Another process still has a query there.
     REQUIRE(dstd::fs::create_directories(hidden / "query").has_value());
@@ -363,7 +363,7 @@ TEST_CASE("an empty spill folder of the working directory goes at the end") {
     // So does a folder that the variable names.
     const dftu_utils_test::ScopedEnv env(common::constants::SPILL_DIR_ENV,
                                          hidden);
-    REQUIRE(fresh_process::run("child: spill and exit", 60000).ok());
+    REQUIRE(fresh_process::run("child: spill and exit", 300000).ok());
     CHECK(dstd::fs::exists(hidden).value());
 }
 
@@ -662,7 +662,7 @@ TEST_CASE("a forked child spills and counts from zero") {
     const pid_t pid = ::fork();
     REQUIRE(pid >= 0);
     if (pid == 0) {
-        ::alarm(20);
+        ::alarm(60);
         const bool is_fresh = common::spill_bytes().written == 0 &&
                               common::spill_bytes().live == live;
         auto own = common::SpillFile::create();
@@ -686,7 +686,7 @@ TEST_CASE("a forked child leaves the directory of its parent") {
     const pid_t pid = ::fork();
     REQUIRE(pid >= 0);
     if (pid == 0) {
-        ::alarm(20);
+        ::alarm(60);
         common::ScopedSpillSubdir moved = std::move(*sub);
         {
             const common::ScopedSpillSubdir gone = std::move(moved);
@@ -1011,7 +1011,7 @@ TEST_CASE("a child forked while the free space is read can spill") {
     while (!g_in_read.load()) std::this_thread::yield();
     const pid_t pid = ::fork();
     if (pid == 0) {
-        ::alarm(20);
+        ::alarm(60);
         // The reader owns no byte yet, so nobody in the child would give it
         // back.
         if (common::spill_bytes().live != live) ::_exit(2);
@@ -1084,7 +1084,7 @@ TEST_CASE("child: the gauge of the spill bytes" * doctest::skip()) {
 // library must be free to set up first.
 TEST_CASE("the gauge of the spill bytes starts with the first spill") {
     CHECK(
-        fresh_process::run("child: the gauge of the spill bytes", 60000).ok());
+        fresh_process::run("child: the gauge of the spill bytes", 300000).ok());
 }
 
 TEST_CASE("the sweep removes dead directories of this host only") {

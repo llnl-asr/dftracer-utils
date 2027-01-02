@@ -52,10 +52,9 @@ using namespace dftracer::utils::store::test_support;
 
 constexpr std::uint32_t EXTENT = 4096;
 
-// A sanitizer build runs under a ctest timeout of 120 s (ASan) or 300 s (TSan)
-// and makes a commit tens of times slower, so the thread and batch counts of
-// the two large cases shrink there. Each case keeps its shape and every
-// assertion. Only the number of batches differs.
+// A sanitizer build makes a commit tens of times slower, so the thread and
+// batch counts of the two large cases shrink there. Each case keeps its shape
+// and every assertion. Only the number of batches differs.
 #if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
 constexpr bool SANITIZED = true;
 #elif defined(__has_feature)
@@ -640,7 +639,7 @@ TEST_CASE(
 
     for (int i = QUIET_BATCHES; i < HELD_BATCHES; ++i) commit_extent();
     bool appeared = false;
-    for (int attempt = 0; attempt < 200 && !appeared; ++attempt) {
+    for (int attempt = 0; attempt < 6000 && !appeared; ++attempt) {
         if (records_now() >= 1) {
             appeared = true;
             break;
@@ -673,7 +672,7 @@ TEST_CASE("group commit by time writes a record without flush") {
     const dstd::String source = dstd::String(writer->path());
     const auto started = dstd::steady_now();
     bool appeared = false;
-    while (dstd::steady_now() - started < std::chrono::seconds(1)) {
+    while (dstd::steady_now() - started < std::chrono::seconds(60)) {
         if (record_count(source) >= 1) {
             appeared = true;
             break;

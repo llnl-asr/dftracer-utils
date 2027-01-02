@@ -526,7 +526,7 @@ TEST_CASE("pools closed while a count moves" * doctest::skip()) {
 }
 
 TEST_CASE("a pool closed while a count moves keeps and reports a live block") {
-    CHECK(fresh_process::run("pools closed while a count moves", 120000).ok());
+    CHECK(fresh_process::run("pools closed while a count moves", 300000).ok());
 }
 
 TEST_CASE("a pool that closes keeps its slot until its report is done") {
@@ -668,7 +668,7 @@ TEST_CASE("slots taken again during a read" * doctest::skip()) {
 }
 
 TEST_CASE("the statistics keep to the pools there were when they began") {
-    CHECK(fresh_process::run("slots taken again during a read", 60000).ok());
+    CHECK(fresh_process::run("slots taken again during a read", 300000).ok());
 }
 
 TEST_CASE("a forked child can use the slot of a close that the fork cut") {
@@ -826,7 +826,7 @@ TEST_CASE("a pool closed beside its last child" * doctest::skip()) {
 
 TEST_CASE("a pool closed beside its last child gives both slots back") {
     CHECK(
-        fresh_process::run("a pool closed beside its last child", 120000).ok());
+        fresh_process::run("a pool closed beside its last child", 300000).ok());
 }
 
 // Blocks freed on another thread leave a charge in the cache of each thread.

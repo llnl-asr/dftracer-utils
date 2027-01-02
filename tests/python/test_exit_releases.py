@@ -85,7 +85,7 @@ def test_exit_with_a_running_task_that_drops_python_objects(script, threads, tmp
         [sys.executable, "-I", "-c", _PRELUDE + script, str(tmp_path / "gate.pfw.gz")],
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=300,
     )
     assert r.returncode == 0, r.stderr
     assert r.stdout.split() == ["running"], r.stdout
@@ -128,7 +128,7 @@ def build():
 
 
 threading.Thread(target=build, daemon=True).start()
-assert reached.wait(30)
+assert reached.wait(60)
 """
 
 
@@ -158,7 +158,7 @@ def test_exit_with_a_running_index_build_that_reports_progress(
                 + [str(tmp_path / f"index{count}_{calls}"), str(calls), pause, *map(str, traces)],
                 capture_output=True,
                 text=True,
-                timeout=60,
+                timeout=300,
             )
             assert r.returncode == 0, r.stderr
             seen += r.stdout.split()
@@ -203,7 +203,7 @@ def test_a_sub_interpreter_does_not_hide_that_a_worker_has_no_gil():
         env=env,
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=300,
     )
     assert r.returncode == 0, r.stderr
     assert r.stdout.split() == ["ok"]
@@ -247,7 +247,7 @@ print(os.waitstatus_to_exitcode(status), sum(len(chunk) for chunk in stream))
 
 def test_a_child_forked_while_a_callback_runs_exits():
     done = subprocess.run(
-        [sys.executable, "-c", _FORK_DURING_CALLBACK], capture_output=True, text=True, timeout=120
+        [sys.executable, "-c", _FORK_DURING_CALLBACK], capture_output=True, text=True, timeout=300
     )
     assert done.returncode == 0, done.stderr
     assert done.stdout.split() == ["0", "2"]

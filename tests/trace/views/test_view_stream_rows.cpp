@@ -300,10 +300,10 @@ dataframe::DataFrame with_unit_1_late(F&& collect) {
             ++g_sealed_units;
         } else if (unit.seq == 1) {
             g_is_unit_held = true;
-            if (wait_at_most_5s([] { return g_sealed_units >= OTHER_UNITS; }))
+            if (wait_until_done([] { return g_sealed_units >= OTHER_UNITS; }))
                 g_was_unit_late = true;
         } else if (unit.seq == 0) {
-            wait_at_most_5s([] { return g_is_unit_held.load(); });
+            wait_until_done([] { return g_is_unit_held.load(); });
         }
     };
     const auto reset =
@@ -406,7 +406,7 @@ TEST_SUITE("trace scan - streaming row query") {
                                               bool sealed) {
             if (sealed || ++started != 1) return;
             coro::BlockingRegion wait;
-            for (int i = 0; i < 2000 && started < 2; ++i) ::usleep(1000);
+            for (int i = 0; i < 60000 && started < 2; ++i) ::usleep(1000);
             overlapped = started >= 2;
         };
         const auto reset =
@@ -603,7 +603,7 @@ TEST_SUITE("trace scan - streaming row query") {
                 } else if (sealed) {
                     if (unit.seq > 0) ++g_sealed_units;
                 } else if (unit.seq == 0 &&
-                           wait_at_most_5s([] { return g_sealed_units > 0; })) {
+                           wait_until_done([] { return g_sealed_units > 0; })) {
                     g_was_unit_late = true;
                 }
             };
@@ -651,7 +651,7 @@ TEST_SUITE("trace scan - streaming row query") {
                 if (sealed)
                     ++g_sealed_units;
                 else if (unit.seq == 0 &&
-                         wait_at_most_5s([] { return g_sealed_units > 0; })) {
+                         wait_until_done([] { return g_sealed_units > 0; })) {
                     g_was_unit_late = true;
                     has_stopped = is_to_stop.load();
                 }

@@ -82,7 +82,7 @@ TEST_CASE("a child of a fork can add a hook while threads of its parent did") {
     for (int i = 0; i < 200 && status == 0; ++i) {
         const pid_t pid = ::fork();
         if (pid == 0) {
-            ::alarm(10);
+            ::alarm(60);
             ::_exit(add() ? 1 : 0);
         }
         if (pid < 0 || ::waitpid(pid, &status, 0) != pid) status = -1;

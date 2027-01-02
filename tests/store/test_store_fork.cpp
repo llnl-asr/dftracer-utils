@@ -399,7 +399,7 @@ TEST_CASE("a child skips an inherited handle at close and when it drops it") {
     // A task of the parent may still hold the closed store at a fork, but not
     // for long.
     bool given_back = false;
-    for (int i = 0; i < 100 && !given_back; ++i) {
+    for (int i = 0; i < 3000 && !given_back; ++i) {
         if (i > 0) std::this_thread::sleep_for(std::chrono::milliseconds(20));
         const pid_t pid = fork_process();
         REQUIRE(pid >= 0);

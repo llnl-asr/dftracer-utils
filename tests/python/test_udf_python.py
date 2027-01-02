@@ -754,7 +754,7 @@ entered = threading.Event()
 @dft.udf(batch=True, returns=np.float64)
 def block(x):
     entered.set()
-    gate.wait(30)
+    gate.wait(60)
     return x
 
 df = DataFrame.from_arrow(pa.table({"x": [float(i) for i in range(2000)]}))
@@ -767,15 +767,15 @@ def run():
 threads = [threading.Thread(target=run) for _ in range(2)]
 for t in threads:
     t.start()
-assert entered.wait(30)
+assert entered.wait(60)
 time.sleep(0.3)
 stopper = threading.Thread(target=ext.udf_lane_shutdown)
 stopper.start()
 time.sleep(0.3)
 gate.set()
-stopper.join(30)
+stopper.join(60)
 for t in threads:
-    t.join(30)
+    t.join(60)
 assert not any(t.is_alive() for t in threads)
 assert errors and all("cancel" in e for e in errors), errors
 print("ok")
@@ -823,7 +823,7 @@ print("ok")
 """
 
 
-def _run(script, timeout=120):
+def _run(script, timeout=300):
     return subprocess.run(
         [sys.executable, "-I", "-c", textwrap.dedent(script)],
         capture_output=True,

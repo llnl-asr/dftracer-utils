@@ -184,7 +184,7 @@ def test_dask_build_delete_and_rebuild():
 # return from a progress callback, so a call that keeps the GIL never ends.
 _CLOSE_DURING_PROGRESS = """
 import faulthandler, os, shutil, sys, threading, time
-faulthandler.dump_traceback_later(60, exit=True)
+faulthandler.dump_traceback_later(300, exit=True)
 import dftracer.utils.dftracer_utils_ext as ext
 from dftracer.utils.store import Store
 
@@ -227,7 +227,7 @@ inside, calling = threading.Event(), threading.Event()
 
 def progress(done, total):
     inside.set()
-    calling.wait(30)
+    calling.wait(60)
     time.sleep(0.3)
 
 
@@ -237,7 +237,7 @@ builder = threading.Thread(
     kwargs={"progress": progress},
 )
 builder.start()
-assert inside.wait(30)
+assert inside.wait(60)
 calling.set()
 try:
     calls[how]()
@@ -271,7 +271,7 @@ def test_closing_a_store_lets_a_progress_callback_run(how, tmp_path):
         env={**os.environ, "DFTRACER_UTILS_THREADS": "1"},
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=600,
     )
     assert run.returncode == 0, run.stderr
 

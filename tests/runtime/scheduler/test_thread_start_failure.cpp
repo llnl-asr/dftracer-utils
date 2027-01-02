@@ -35,7 +35,7 @@ coro::CoroTask<void> block_until(std::atomic<bool>* flag,
                                  std::atomic<bool>* seen) {
     {
         coro::BlockingRegion region;
-        const auto until = dstd::steady_now() + std::chrono::seconds(5);
+        const auto until = dstd::steady_now() + std::chrono::seconds(60);
         while (!flag->load(std::memory_order_acquire) &&
                dstd::steady_now() < until)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));

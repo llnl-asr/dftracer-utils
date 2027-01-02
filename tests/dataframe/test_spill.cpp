@@ -1369,7 +1369,7 @@ TEST_SUITE("spill errors") {
         rt.submit(open_task(), "open");
         rt.submit(other_task(), "other");
 
-        const auto deadline = dstd::steady_now() + std::chrono::seconds(5);
+        const auto deadline = dstd::steady_now() + std::chrono::seconds(60);
         while (!other_ran.load() && dstd::steady_now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         const bool ran_while_blocked = other_ran.load() && !opened.load();

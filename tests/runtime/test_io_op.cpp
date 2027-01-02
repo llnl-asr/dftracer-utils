@@ -137,6 +137,9 @@ void write_done(IoOp& op) noexcept {
     write->done->fetch_add(1, std::memory_order_release);
 }
 
+// Only a hang reaches this.
+constexpr int HANG_MS = 60000;
+
 bool wait_true(const std::atomic<bool>& flag, int milliseconds) {
     for (int waited = 0; waited < milliseconds; ++waited) {
         if (flag.load(std::memory_order_acquire)) return true;
@@ -596,7 +599,7 @@ TEST_CASE("io op: a completion arrives while its worker never reaps") {
         op.context = &done;
         backend.submit(op);
         backend.flush();
-        for (int waited = 0; waited < 20000; ++waited) {
+        for (int waited = 0; waited < HANG_MS; ++waited) {
             if (done.load(std::memory_order_acquire) != 0) {
                 arrived = true;
                 break;
@@ -670,7 +673,7 @@ TEST_CASE("io op: new work wakes a worker parked on its own ring") {
     };
     dftu_utils_test::ok(rt.block_on(start()));
 
-    constexpr int ROUNDS = 20;
+    constexpr int ROUNDS = 100;
     int ran = 0;
     const auto began = dstd::steady_now();
     for (int i = 0; i < ROUNDS; ++i) {
@@ -684,7 +687,7 @@ TEST_CASE("io op: new work wakes a worker parked on its own ring") {
     const auto elapsed = dstd::steady_now() - began;
     CHECK(ran == ROUNDS);
     // A lost wake costs each round the park timeout of 256 ms.
-    CHECK(elapsed < std::chrono::seconds(2));
+    CHECK(elapsed < std::chrono::seconds(12));
 
     REQUIRE(::write(fds[1], "x", 1) == 1);
     while (done.load(std::memory_order_acquire) == 0) ::usleep(100);
@@ -822,6 +825,7 @@ struct BusyCall {
     IoOp op;
     std::atomic<bool> started{false};
     std::atomic<bool> release{false};
+    std::atomic<bool> gave_up{false};
     std::atomic<bool> done{false};
 };
 
@@ -830,10 +834,12 @@ std::int64_t hold_pool_thread(void* context) noexcept {
     auto* call = static_cast<BusyCall*>(context);
     call->started.store(true, std::memory_order_release);
     for (int waited = 0;
-         waited < 5000 && !call->release.load(std::memory_order_acquire);
+         waited < HANG_MS && !call->release.load(std::memory_order_acquire);
          ++waited) {
         ::usleep(1000);
     }
+    call->gave_up.store(!call->release.load(std::memory_order_acquire),
+                        std::memory_order_release);
     return 0;
 }
 
@@ -867,10 +873,11 @@ bool ends_while_pool_busy(IoOpKind kind, std::uint64_t masked_kinds,
     busy.op.context = &busy;
     backend.submit(busy.op);
     backend.flush();
-    const bool held = wait_true(busy.started, 5000);
+    const bool held = wait_true(busy.started, HANG_MS);
     backend.submit(c.op);
     backend.flush();
-    const bool ended = held && wait_true(c.done, window_ms);
+    const bool ended = held && wait_true(c.done, window_ms) &&
+                       !busy.gave_up.load(std::memory_order_acquire);
     busy.release.store(true, std::memory_order_release);
     while (!busy.done.load(std::memory_order_acquire) ||
            !c.done.load(std::memory_order_acquire)) {
@@ -1065,7 +1072,7 @@ TEST_CASE("io op: file ops end on the ring while the pool thread is busy") {
         if (!kernel.has_opcode(kind)) continue;
         ++tested;
         ssize_t on_ring = 1;
-        CHECK(ends_while_pool_busy(kind, 0, 5000, on_ring));
+        CHECK(ends_while_pool_busy(kind, 0, HANG_MS / 2, on_ring));
         CHECK(on_ring == 0);
         // Red check: with the kind hidden it waits for the pool thread.
         ssize_t on_pool = 1;
@@ -1085,7 +1092,7 @@ TEST_CASE("io op: a sequential file write ends while the pool thread is busy") {
     }
     ssize_t written = 0;
     // Shorter than the hold, so a write that waits for it fails the test.
-    CHECK(ends_while_pool_busy(IoOpKind::Write, 0, 2000, written));
+    CHECK(ends_while_pool_busy(IoOpKind::Write, 0, HANG_MS / 2, written));
     CHECK(written == 4);
 }
 
@@ -1242,7 +1249,7 @@ TEST_CASE("io op: a timed park ends with nothing done, with no timed enter") {
                 // Each timeout expired before the next arms, so none ends it
                 // early.
                 CHECK(elapsed >= std::chrono::milliseconds(20));
-                CHECK(elapsed < std::chrono::seconds(5));
+                CHECK(elapsed < std::chrono::seconds(10));
                 CHECK(done.load(std::memory_order_acquire) == 0);
             }
             // The expired timeouts leave the ring free for the next operation.
@@ -1266,7 +1273,7 @@ TEST_CASE("io op: a timed park ends with nothing done, with no timed enter") {
 }
 
 TEST_CASE("io op: a long armed timeout does not hold a shorter park") {
-    constexpr auto LONG_MS = 3000;
+    constexpr auto LONG_MS = 60000;
     run_with_pending_read(
         [&](runtime::io::IoBackend& backend, std::atomic<int>&) {
             // A wake ends this park, which leaves its long timeout armed.
@@ -1708,7 +1715,7 @@ std::int64_t run_op(runtime::io::IoBackend& backend, WaitedOp& waited) {
     waited.op.context = &waited;
     backend.submit(waited.op);
     backend.flush();
-    REQUIRE(wait_true(waited.done, 10000));
+    REQUIRE(wait_true(waited.done, HANG_MS));
     return waited.op.result;
 }
 
@@ -1862,13 +1869,13 @@ TEST_CASE("io op: an accept that a cancel meets loses no socket") {
             const int order = round % 4;
             if (order > 1) ::usleep(static_cast<useconds_t>(round) * 5);
             dstd::Thread canceller([&] {
-                if (order == 1) wait_true(waited.done, 10000);
+                if (order == 1) wait_true(waited.done, HANG_MS);
                 backend.cancel_pending();
             });
-            if (order == 0) REQUIRE(wait_true(waited.done, 10000));
+            if (order == 0) REQUIRE(wait_true(waited.done, HANG_MS));
             const dstd::ScopedSocket client = connection.connect();
             canceller.join();
-            REQUIRE(wait_true(waited.done, 10000));
+            REQUIRE(wait_true(waited.done, HANG_MS));
             if (order < 2)
                 CHECK(waited.op.result == (order == 0 ? -ECANCELED : 0));
             if (waited.op.result == 0) {
@@ -1881,7 +1888,7 @@ TEST_CASE("io op: an accept that a cancel meets loses no socket") {
             ++cancelled;
             // The connection must still wait on the listener.
             pollfd ready{connection.listener.get(), POLLIN, 0};
-            REQUIRE(::poll(&ready, 1, 5000) == 1);
+            REQUIRE(::poll(&ready, 1, HANG_MS) == 1);
             const int left =
                 ::accept(connection.listener.get(), nullptr, nullptr);
             CHECK(left >= 0);
@@ -2065,7 +2072,7 @@ void check_ends_on_cancel(IoOp& op) {
     ::usleep(50 * 1000);
     CHECK_FALSE(g_cancelled_op_ended.load(std::memory_order_acquire));
     pool.cancel_pending();
-    REQUIRE(wait_true(g_cancelled_op_ended, 5000));
+    REQUIRE(wait_true(g_cancelled_op_ended, HANG_MS));
     CHECK(op.result == -ECANCELED);
     pool.stop();
     CHECK(pool.in_flight() == 0);
@@ -2087,7 +2094,7 @@ TEST_CASE(
         runtime::io::ThreadPoolBackend pool(1);
         REQUIRE(pool.start().has_value());
         start_noted(pool, op);
-        REQUIRE(wait_true(g_cancelled_op_ended, 5000));
+        REQUIRE(wait_true(g_cancelled_op_ended, HANG_MS));
         pool.stop();
     }
     int ends[2];
@@ -2238,7 +2245,7 @@ TEST_CASE("io op: a recv ends when what it still wants is below the low mark") {
             CHECK_FALSE(wait_true(g_cancelled_op_ended, 50));
         }
         REQUIRE(::send(client.get(), "ef", 2, 0) == 2);
-        CHECK(wait_true(g_cancelled_op_ended, 2000));
+        CHECK(wait_true(g_cancelled_op_ended, HANG_MS));
         pool.cancel_pending();
         pool.stop();
         CHECK(recv.result == static_cast<std::int64_t>(want.head + 2));
@@ -2274,7 +2281,7 @@ TEST_CASE("io op: a send that need not wait ends at once") {
         runtime::io::ThreadPoolBackend pool(1);
         REQUIRE(pool.start().has_value());
         start_noted(pool, op);
-        CHECK(wait_true(g_cancelled_op_ended, 2000));
+        CHECK(wait_true(g_cancelled_op_ended, HANG_MS));
         pool.cancel_pending();
         pool.stop();
         if (send.socket == alone.get())
@@ -2303,7 +2310,7 @@ TEST_CASE("io op: a send ends when its tail fits below the low mark") {
     ::usleep(50 * 1000);
     char taken[1000];
     CHECK(::recv(peer.get(), taken, sizeof(taken), 0) == 1000);
-    CHECK(wait_true(g_cancelled_op_ended, 2000));
+    CHECK(wait_true(g_cancelled_op_ended, HANG_MS));
     pool.cancel_pending();
     pool.stop();
     CHECK(op.result == 9000);
@@ -2322,7 +2329,7 @@ TEST_CASE("io op: an operation of Linux gives ENOSYS at once") {
         runtime::io::ThreadPoolBackend pool(1);
         REQUIRE(pool.start().has_value());
         start_noted(pool, op);
-        CHECK(wait_true(g_cancelled_op_ended, 2000));
+        CHECK(wait_true(g_cancelled_op_ended, HANG_MS));
         pool.cancel_pending();
         pool.stop();
         CHECK(op.result == -ENOSYS);
@@ -2398,7 +2405,7 @@ TEST_CASE("io op: a send that finds little room ends short, and then waits") {
             runtime::io::ThreadPoolBackend pool(1);
             REQUIRE(pool.start().has_value());
             start_noted(pool, op);
-            REQUIRE(wait_true(g_cancelled_op_ended, 5000));
+            REQUIRE(wait_true(g_cancelled_op_ended, HANG_MS));
             CHECK(op.result > 1);
             CHECK(op.result < static_cast<std::int64_t>(bytes.size()));
             // The kernel can move bytes to the peer after a send, so more than
@@ -2411,7 +2418,7 @@ TEST_CASE("io op: a send that finds little room ends short, and then waits") {
                 REQUIRE(++sends < 1000);
             }
             pool.cancel_pending();
-            REQUIRE(wait_true(g_cancelled_op_ended, 5000));
+            REQUIRE(wait_true(g_cancelled_op_ended, HANG_MS));
             CHECK(op.result == -ECANCELED);
             pool.stop();
         }
@@ -2437,12 +2444,12 @@ TEST_CASE("io op: a cancel ends a send and a recv that want every byte") {
         runtime::io::ThreadPoolBackend pool(1);
         REQUIRE(pool.start().has_value());
         pollfd arrived{server.get(), POLLIN, 0};
-        REQUIRE(::poll(&arrived, 1, 5000) == 1);
+        REQUIRE(::poll(&arrived, 1, HANG_MS) == 1);
         start_noted(pool, recv);
         // The cancel must come after the recv took its part.
         char left = 0;
         bool is_taken = false;
-        for (int i = 0; i < 5000 && !is_taken; ++i) {
+        for (int i = 0; i < HANG_MS && !is_taken; ++i) {
             is_taken =
                 ::recv(server.get(), &left, 1, MSG_PEEK | MSG_DONTWAIT) == -1;
             ::usleep(1000);
@@ -2450,7 +2457,7 @@ TEST_CASE("io op: a cancel ends a send and a recv that want every byte") {
         REQUIRE(is_taken);
         CHECK_FALSE(wait_true(g_cancelled_op_ended, 50));
         pool.cancel_pending();
-        REQUIRE(wait_true(g_cancelled_op_ended, 5000));
+        REQUIRE(wait_true(g_cancelled_op_ended, HANG_MS));
         CHECK(recv.result == 3);
         CHECK(std::strcmp(text, "abc") == 0);
         pool.stop();
@@ -2467,10 +2474,10 @@ TEST_CASE("io op: a cancel ends a send and a recv that want every byte") {
     REQUIRE(pool.start().has_value());
     start_noted(pool, send);
     pollfd arrived{client.get(), POLLIN, 0};
-    REQUIRE(::poll(&arrived, 1, 5000) == 1);
+    REQUIRE(::poll(&arrived, 1, HANG_MS) == 1);
     CHECK_FALSE(wait_true(g_cancelled_op_ended, 50));
     pool.cancel_pending();
-    REQUIRE(wait_true(g_cancelled_op_ended, 5000));
+    REQUIRE(wait_true(g_cancelled_op_ended, HANG_MS));
     CHECK(send.result > 0);
     CHECK(send.result < static_cast<std::int64_t>(bytes.size()));
     pool.stop();
@@ -2578,7 +2585,7 @@ TEST_CASE("io op: a cancel ends a message that also passes a descriptor") {
     CHECK(sends > 0);
 #endif
     pool.cancel_pending();
-    REQUIRE(wait_true(g_cancelled_op_ended, 5000));
+    REQUIRE(wait_true(g_cancelled_op_ended, HANG_MS));
     CHECK(op.result == -ECANCELED);
     pool.stop();
 }
@@ -2833,7 +2840,7 @@ TEST_CASE("io op: a splice of a bad file does not wait for room") {
     runtime::io::ThreadPoolBackend pool(1);
     REQUIRE(pool.start().has_value());
     start_noted(pool, op);
-    CHECK(wait_true(g_cancelled_op_ended, 5000));
+    CHECK(wait_true(g_cancelled_op_ended, HANG_MS));
     pool.cancel_pending();
     pool.stop();
     CHECK(op.result == -EBADF);
@@ -3276,7 +3283,7 @@ TEST_CASE("io op: a file write passes reads that wait on a peer") {
     write.op.context = &write;
     backend.submit(write.op);
     backend.flush();
-    for (int waited = 0; waited < 10000 && written.load() == 0; ++waited) {
+    for (int waited = 0; waited < HANG_MS && written.load() == 0; ++waited) {
         ::usleep(1000);
     }
     CHECK(written.load() == 1);

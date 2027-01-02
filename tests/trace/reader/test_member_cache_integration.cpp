@@ -128,7 +128,7 @@ TEST_SUITE("member_cache_integration") {
                     stream_reader->read(0, end, data.data(), 4096)) == 4096);
         const pid_t child = ::fork();
         if (child == 0) {
-            ::alarm(dftu_utils_test::SLOW_BUILD ? 120 : 30);
+            ::alarm(dftu_utils_test::SLOW_BUILD ? 120 : 60);
             if (trace::reader::internal::global_member_decode_cache())
                 dftu_utils_test::exit_forked_child(2);
             const auto next =

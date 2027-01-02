@@ -187,7 +187,7 @@ TEST_SUITE("libdeflate_gzip") {
 
     TEST_CASE("a member and a stream decode in the fatal room") {
         const auto child =
-            fresh_process::run("decoders with no fallible room", 60000);
+            fresh_process::run("decoders with no fallible room", 300000);
         CHECK_MESSAGE(child.ok(), child.output);
     }
 

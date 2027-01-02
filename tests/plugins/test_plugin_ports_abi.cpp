@@ -388,7 +388,7 @@ struct WaitForBackground {
         handle.get();
         // The hub lives until the plan is torn down, so the woken receive must
         // end before this callback returns.
-        for (int i = 0; i < 500 && !g_bg_done.load(); ++i) {
+        for (int i = 0; i < 6000 && !g_bg_done.load(); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
     }
@@ -1102,7 +1102,7 @@ TEST_SUITE("plugin ports: scan end and batch callbacks") {
         dftu_utils_test::ok(rt.submit(std::move(task), "ports-attach").wait());
         rt.shutdown();
 
-        for (int i = 0; i < 500 && !g_bg_done.load(); ++i) {
+        for (int i = 0; i < 6000 && !g_bg_done.load(); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         const bool woke = g_bg_done.load();

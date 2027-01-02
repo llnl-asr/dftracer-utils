@@ -281,7 +281,7 @@ dstd::String probe_in_fresh_process(dstd::StringView root,
     ::setenv("DFTRACER_UTILS_STORE_PROBE_TRACE", StoreRun::text(trace).c_str(),
              1);
     const fresh_process::Result ran = fresh_process::run(
-        "store: probes a namespace in a fresh process", 60000);
+        "store: probes a namespace in a fresh process", 300000);
     const char* const output = ran.output.c_str();
     CHECK_MESSAGE(std::strstr(output, "ERROR") == nullptr,
                   "the probe process failed: ", output);

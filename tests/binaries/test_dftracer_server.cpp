@@ -123,7 +123,7 @@ bool can_bind_local_tcp_socket() {
 }
 
 /// Wait until port is listening or timeout expires.
-bool wait_for_port(int port, int timeout_s = 10) {
+bool wait_for_port(int port, int timeout_s = 60) {
     auto deadline = dstd::steady_now() +
                     std::chrono::seconds(timeout_s * valgrind_timeout_scale());
     while (dstd::steady_now() < deadline) {
@@ -253,7 +253,7 @@ dstd::String extract_body(dstd::String response) {
 }
 
 /// Wait until the HTTP handler responds, not just the TCP port.
-bool wait_for_http(int port, int timeout_s = 30) {
+bool wait_for_http(int port, int timeout_s = 60) {
     auto deadline = dstd::steady_now() +
                     std::chrono::seconds(timeout_s * valgrind_timeout_scale());
     while (dstd::steady_now() < deadline) {
@@ -447,7 +447,7 @@ struct ServerProcess {
 
         // The server indexes its trace directory before binding, which can
         // take long on a loaded runner.
-        return wait_for_port(port, 60) && wait_for_http(port, 30);
+        return wait_for_port(port) && wait_for_http(port);
     }
 
     void stop() {

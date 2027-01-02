@@ -470,7 +470,7 @@ TEST_SUITE("store extent codec") {
 
     TEST_CASE("pages and metadata decode in the fatal room") {
         const auto child = fresh_process::run(
-            "pages and metadata with no fallible room", 60000);
+            "pages and metadata with no fallible room", 300000);
         CHECK_MESSAGE(child.ok(), child.output);
     }
 
@@ -505,7 +505,7 @@ TEST_SUITE("store extent codec") {
 
     TEST_CASE("a thread compresses again after a refused context") {
         const auto child =
-            fresh_process::run("compression refused once", 60000);
+            fresh_process::run("compression refused once", 300000);
         CHECK_MESSAGE(child.ok(), child.output);
     }
 

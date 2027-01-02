@@ -5,6 +5,16 @@
 
 need_test_deps()
 need_zlib()
+
+# Coverage counts, sanitizers and WebAssembly make a test several times slower.
+set(slow_build FALSE)
+if(DFTRACER_UTILS_COVERAGE
+   OR EMSCRIPTEN
+   OR DFTRACER_UTILS_ENABLE_ASAN
+   OR DFTRACER_UTILS_ENABLE_TSAN
+   OR DFTRACER_UTILS_ENABLE_UBSAN)
+  set(slow_build TRUE)
+endif()
 if(EMSCRIPTEN)
   # Emscripten builds its own zlib when a target asks for the port.
   add_library(ZLIB::ZLIB INTERFACE IMPORTED)
@@ -921,35 +931,19 @@ foreach(test_file ${TEST_CPP_SOURCES})
   add_test(NAME ${bin_exec} COMMAND ${target_name})
 
   # Default timeout for all tests (safety net against hangs in CI)
-  set(default_test_timeout 120)
-  # A coverage build is barely optimized and counts every branch, so the heavy
-  # store, index and reader tests take several times their usual time.
-  # WebAssembly in Node is slow too.
-  if(DFTRACER_UTILS_COVERAGE OR EMSCRIPTEN)
-    set(default_test_timeout 900)
-  endif()
-  if(DFTRACER_UTILS_ENABLE_TSAN OR DFTRACER_UTILS_ENABLE_ASAN)
+  set(default_test_timeout 600)
+  if(slow_build)
     set(default_test_timeout 1800)
   endif()
 
   set_tests_properties(${bin_exec} PROPERTIES TIMEOUT ${default_test_timeout})
 
   # These thread-heavy tests contend heavily when run together on low-core CI.
-  # Give them extra timeout and serialize via a shared lock.
+  # Serialize them via a shared lock.
   if(bin_exec STREQUAL "runtime/test_runtime"
      OR bin_exec STREQUAL "coro/test_channel"
      OR bin_exec STREQUAL "coro/test_channel_queue")
-    set(heavy_thread_timeout 180)
-    if(DFTRACER_UTILS_ENABLE_TSAN OR DFTRACER_UTILS_COVERAGE
-       OR DFTRACER_UTILS_ENABLE_ASAN OR EMSCRIPTEN)
-      set(heavy_thread_timeout 600)
-    endif()
-    if(DFTRACER_UTILS_ENABLE_TSAN)
-      set(heavy_thread_timeout 1800)
-    endif()
-    set_tests_properties(${bin_exec} PROPERTIES
-                                           TIMEOUT ${heavy_thread_timeout}
-                                           RESOURCE_LOCK heavy_threading)
+    set_tests_properties(${bin_exec} PROPERTIES RESOURCE_LOCK heavy_threading)
   endif()
 
   # Builds a dozen indexes. Each commit ends in a full fsync (F_FULLFSYNC on
@@ -973,9 +967,12 @@ foreach(test_file ${TEST_CPP_SOURCES})
     set_tests_properties(${bin_exec} PROPERTIES RUN_SERIAL TRUE)
   endif()
 
-  # Measures how fast a parked worker wakes, which other tests slow down, and
-  # has 96 workers give back pages while a request waits for them.
+  # Measure how fast a parked worker wakes or count the threads, which other
+  # tests disturb. The last one has 96 workers give back pages while a request
+  # waits for them.
   if(bin_exec STREQUAL "runtime/test_executor_wakeups"
+     OR bin_exec STREQUAL "runtime/test_io_op"
+     OR bin_exec STREQUAL "runtime/test_io_thread_pool"
      OR bin_exec STREQUAL "runtime/scheduler/test_dynamic_workers")
     set_tests_properties(${bin_exec} PROPERTIES RUN_SERIAL TRUE)
   endif()
@@ -986,21 +983,13 @@ foreach(test_file ${TEST_CPP_SOURCES})
     set_tests_properties(${bin_exec} PROPERTIES RUN_SERIAL TRUE)
   endif()
 
-  # test_big_member_reads inflates several large gzip members and can pass the
-  # default limit on a small CI runner under the full suite. test_catalog and
-  # test_build_memory can too, and more so under coverage or ASan.
+  # test_big_member_reads inflates several large gzip members, which is slow on
+  # a small CI runner under the full suite. So are test_catalog and
+  # test_build_memory.
   if(bin_exec STREQUAL "trace/index/test_big_member_reads"
      OR bin_exec STREQUAL "trace/index/test_catalog"
      OR bin_exec STREQUAL "trace/index/test_build_memory")
-    set(slow_serial_timeout 300)
-    if(DFTRACER_UTILS_COVERAGE OR DFTRACER_UTILS_ENABLE_ASAN OR EMSCRIPTEN)
-      set(slow_serial_timeout 900)
-    endif()
-    if(DFTRACER_UTILS_ENABLE_TSAN OR DFTRACER_UTILS_ENABLE_ASAN)
-      set(slow_serial_timeout 1800)
-    endif()
-    set_tests_properties(${bin_exec} PROPERTIES TIMEOUT ${slow_serial_timeout}
-                                                RUN_SERIAL TRUE)
+    set_tests_properties(${bin_exec} PROPERTIES RUN_SERIAL TRUE)
   endif()
 
   # The allocator counts its allocations only in debug mode, which is fixed
@@ -1023,7 +1012,7 @@ foreach(test_file ${TEST_CPP_SOURCES})
     target_compile_definitions(${target_name} PRIVATE
       DFTRACER_UTILS_TEST_INTERPOSE_PATH="$<TARGET_FILE:input_syscalls_interpose>"
       DFTRACER_UTILS_TEST_BIN_DIR="$<TARGET_FILE_DIR:dftracer_index>")
-    set_tests_properties(${bin_exec} PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE)
+    set_tests_properties(${bin_exec} PROPERTIES RUN_SERIAL TRUE)
   endif()
 
   # On the system backend every block meets the cap, so the memory of a wait
@@ -1069,23 +1058,6 @@ foreach(test_file ${TEST_CPP_SOURCES})
     target_compile_definitions(${target_name} PRIVATE
       DFTRACER_UTILS_TEST_INDEX_BINARY="$<TARGET_FILE:dftracer_index>")
   endif()
-
-  # Robustness test generates large (128 MB) gzip files. Coverage
-  # instrumentation makes it significantly slower, and TSan more so. The prune
-  # oracle reads its corpus once per query and time range.
-  # The prefilter fuzz scans 300 random queries four ways.
-  if(bin_exec STREQUAL "trace/reader/test_reader_robustness"
-     OR bin_exec STREQUAL "trace/index/test_prune_oracle"
-     OR bin_exec STREQUAL "trace/index/test_prefilter_fuzz")
-    set(robustness_timeout 600)
-    if(DFTRACER_UTILS_COVERAGE)
-      set(robustness_timeout 1800)
-    endif()
-    if(DFTRACER_UTILS_ENABLE_TSAN)
-      set(robustness_timeout 1800)
-    endif()
-    set_tests_properties(${bin_exec} PROPERTIES TIMEOUT ${robustness_timeout})
-  endif()
 endforeach()
 
 # The server tool, not a library, compiles the route document.
@@ -1105,12 +1077,6 @@ target_add_rpath(store_publish_fence_helper)
 set_target_properties(store_publish_fence_helper PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/store"
   OUTPUT_NAME publish_fence_helper)
-# The publish fence test runs many forced-order cases, each with its own
-# processes; a Debug build needs more than the default timeout.
-if(NOT DFTRACER_UTILS_COVERAGE AND NOT DFTRACER_UTILS_ENABLE_TSAN
-   AND NOT DFTRACER_UTILS_ENABLE_ASAN)
-  set_tests_properties(store/test_publish_fence PROPERTIES TIMEOUT 600)
-endif()
 foreach(fence_test store_test_publish_fence trace_index_test_index_fence)
   add_dependencies(${fence_test} store_publish_fence_helper)
   target_compile_definitions(${fence_test} PRIVATE
@@ -1343,7 +1309,7 @@ if(DFTRACER_UTILS_ENABLE_MPI AND DFTRACER_UTILS_BUILD_SHARED)
                COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} ${np}
                        ${MPIEXEC_PREFLAGS} $<TARGET_FILE:${mpi_target}>)
       set_tests_properties(
-        ${mpi_test}_np${np} PROPERTIES TIMEOUT 300 ENVIRONMENT
+        ${mpi_test}_np${np} PROPERTIES TIMEOUT 600 ENVIRONMENT
                                        "DFTU_TEST_NP=${np}")
     endforeach()
   endforeach()
@@ -1356,7 +1322,7 @@ if(DFTRACER_UTILS_ENABLE_MPI AND DFTRACER_UTILS_BUILD_SHARED)
                      $<TARGET_FILE:comm_mpi_test_mpi_collectives> "-tc=sixty splits*")
     set_tests_properties(
       comm/mpi/create_linger_np2
-      PROPERTIES TIMEOUT 300 ENVIRONMENT
+      PROPERTIES TIMEOUT 600 ENVIRONMENT
                  "DFTU_TEST_NP=2;DFTRACER_UTILS_COMM_MPI_TEST_CREATE_LINGER_MS=300;DFTRACER_UTILS_MEMORY_EXIT_CHECK=1")
   endif()
 
@@ -1420,7 +1386,7 @@ if(DFTRACER_UTILS_ENABLE_MPI AND DFTRACER_UTILS_BUILD_SHARED)
              COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2
                      ${MPIEXEC_PREFLAGS} $<TARGET_FILE:comm_mpi_exit_probe>
                      ${mode})
-    set_tests_properties(comm/mpi/exit_probe_${mode}_np2 PROPERTIES TIMEOUT 120)
+    set_tests_properties(comm/mpi/exit_probe_${mode}_np2 PROPERTIES TIMEOUT 600)
   endforeach()
   if(DFTRACER_UTILS_TEST_PROBES)
     # The completion thread still holds the split when the exit hook stops the
@@ -1430,7 +1396,7 @@ if(DFTRACER_UTILS_ENABLE_MPI AND DFTRACER_UTILS_BUILD_SHARED)
                      ${MPIEXEC_PREFLAGS} $<TARGET_FILE:comm_mpi_exit_probe> split)
     set_tests_properties(
       comm/mpi/exit_probe_split_np2
-      PROPERTIES TIMEOUT 120 ENVIRONMENT
+      PROPERTIES TIMEOUT 600 ENVIRONMENT
                  "DFTRACER_UTILS_COMM_MPI_TEST_DELIVER_LINGER_MS=300;DFTRACER_UTILS_MEMORY_EXIT_CHECK=1")
   endif()
   # leak and exit end the process with the communicator alive on purpose, so
@@ -1510,16 +1476,9 @@ foreach(test_file ${TEST_BINARY_SOURCES})
   # Integration tests need more time (server startup + HTTP requests), and
   # each spawns the tool binaries under coverage instrumentation, so the whole
   # group runs several times slower inside a fully parallel ctest than alone.
-  set(integration_test_timeout 300)
-  if(DFTRACER_UTILS_ENABLE_TSAN)
+  set(integration_test_timeout 600)
+  if(slow_build)
     set(integration_test_timeout 1800)
-  endif()
-  # MPI tests spawn mpiexec several times per test case and each child runs
-  # under ASan, which is much slower than release. The default 120s is not
-  # enough.
-  if(bin_exec STREQUAL "binaries/test_dftracer_view_mpi"
-     OR bin_exec STREQUAL "binaries/test_dftracer_genesis_gen_dist_mpi")
-    set(integration_test_timeout 600)
   endif()
   set_tests_properties(${test_names} PROPERTIES TIMEOUT ${integration_test_timeout})
 
@@ -1609,13 +1568,13 @@ endif()
 foreach(example comm_basics comm_fault)
   if(TARGET ${example})
     add_test(NAME examples/comm/${example} COMMAND $<TARGET_FILE:${example}>)
-    set_tests_properties(examples/comm/${example} PROPERTIES TIMEOUT 120)
+    set_tests_properties(examples/comm/${example} PROPERTIES TIMEOUT 600)
   endif()
 endforeach()
 if(TARGET comm_rank_report)
   add_test(NAME examples/comm/comm_rank_report
            COMMAND $<TARGET_FILE:comm_rank_report> local)
-  set_tests_properties(examples/comm/comm_rank_report PROPERTIES TIMEOUT 120)
+  set_tests_properties(examples/comm/comm_rank_report PROPERTIES TIMEOUT 600)
 endif()
 
 # +++++++++++++++++++++++++++++++++++++++++
@@ -1663,7 +1622,7 @@ if(TARGET dftracer_plugin)
       NAME examples/plugins/${example}
       COMMAND $<TARGET_FILE:dftracer_plugin> check $<TARGET_FILE:${plugin}>
               ${golden_args})
-    set_tests_properties(examples/plugins/${example} PROPERTIES TIMEOUT 300)
+    set_tests_properties(examples/plugins/${example} PROPERTIES TIMEOUT 600)
   endforeach()
 endif()
 

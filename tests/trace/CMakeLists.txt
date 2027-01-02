@@ -178,8 +178,7 @@ foreach(test_file ${TRACE_TEST_SOURCES})
   # coverage.
   if(bin_exec MATCHES "^views/test_(view_duql|recorded_queries)$")
     set(duql_timeout 600)
-    if(DFTRACER_UTILS_COVERAGE OR DFTRACER_UTILS_ENABLE_TSAN
-       OR DFTRACER_UTILS_ENABLE_ASAN)
+    if(slow_build)
       set(duql_timeout 1800)
     endif()
     set_tests_properties(trace/${bin_exec} PROPERTIES TIMEOUT ${duql_timeout})
@@ -211,6 +210,9 @@ set_tests_properties(trace/views/test_agg_transform_memory
                      trace/views/test_view_partials
                      trace/views/test_view_partials_budget
                      PROPERTIES RUN_SERIAL TRUE)
+if(TEST trace/test_bootstrap_peak)
+  set_tests_properties(trace/test_bootstrap_peak PROPERTIES RUN_SERIAL TRUE)
+endif()
 
 # With more workers than units, every unit is claimed before narrow() lands.
 add_test(NAME trace/views/test_dynamic_prune_t224

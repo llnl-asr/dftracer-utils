@@ -333,8 +333,12 @@ TEST_CASE("a child process leaves the lock of its parent alone") {
     CHECK(text_at(lock) == text);
     age(lock, 3600);
     const std::uint64_t old = dstd::fs::stat(lock)->mtime_ns;
-    std::this_thread::sleep_for(milliseconds(200));
-    CHECK(dstd::fs::stat(lock)->mtime_ns > old + 1'000'000'000);
+    const auto has_sign = [&] {
+        return dstd::fs::stat(lock)->mtime_ns > old + 1'000'000'000;
+    };
+    for (int i = 0; i < 6000 && !has_sign(); ++i)
+        std::this_thread::sleep_for(milliseconds(10));
+    CHECK(has_sign());
     held->release();
     CHECK(!*dstd::fs::exists(lock));
 }
@@ -501,13 +505,14 @@ TEST_CASE("a waiter goes on while the holder of the lock changes") {
         CHECK(got.error().is_code(ArtifactError::Busy));
         return milliseconds((dstd::steady_now_ns() - start) / 1'000'000);
     };
-    // Four times as long as one holder may take.
-    CHECK(waited(milliseconds(400), milliseconds(1600)) >= milliseconds(1600));
+    // Three times as long as one holder may take.
+    CHECK(waited(milliseconds(1500), milliseconds(4500)) >= milliseconds(4500));
     is_done.store(true);
     holders.join();
     const milliseconds alone = waited(milliseconds(200), milliseconds(60'000));
     CHECK(alone >= milliseconds(200));
-    CHECK(alone < milliseconds(20'000));
+    // Less than the default wait of 30 s.
+    CHECK(alone < milliseconds(25'000));
 }
 
 TEST_CASE("a holder shows that it lives") {
@@ -515,7 +520,7 @@ TEST_CASE("a holder shows that it lives") {
     const dstd::Path path = dir.file("a.dfa");
     const dstd::Path lock = dir.file("a.dfa.lock");
     const auto take = [&](milliseconds wait) {
-        return LockFile::take(path, wait, milliseconds(20'000),
+        return LockFile::take(path, wait, milliseconds(60'000),
                               milliseconds(20));
     };
     auto first = take(milliseconds(0));
@@ -529,11 +534,11 @@ TEST_CASE("a holder shows that it lives") {
           doctest::Approx(static_cast<double>(dstd::system_now_ns() / 1000))
               .epsilon(1e-6));
     dstd::Thread waiter([&] {
-        const auto got = take(milliseconds(400));
+        const auto got = take(milliseconds(1500));
         CHECK(got.has_value());
     });
     // Longer than a waiter waits for a lock that shows no life.
-    std::this_thread::sleep_for(milliseconds(1200));
+    std::this_thread::sleep_for(milliseconds(2500));
     CHECK(*dstd::fs::exists(lock));
     moved.reset();
     waiter.join();
@@ -560,13 +565,14 @@ TEST_CASE("a lock that nobody may read") {
                 ::chmod(lock.c_str(), is_every || ++count % 2 == 0 ? 0 : 0600);
             return {};
         });
-        return LockFile::take(path, milliseconds(300), milliseconds(4000));
+        return LockFile::take(path, milliseconds(300), milliseconds(60'000));
     }();
     REQUIRE(::chmod(lock.c_str(), 0) == 0);
     const std::uint64_t waited = dstd::steady_now_ns() - start;
     REQUIRE(!got.has_value());
     CHECK(got.error().is_code(ArtifactError::Busy));
-    CHECK(waited < 3'500'000'000);
+    // Less than the default wait of 30 s.
+    CHECK(waited < 25'000'000'000);
     for (const bool is_lost : {false, true}) {
         CAPTURE(is_lost);
         // With no answer, only a look tells who has the lock.

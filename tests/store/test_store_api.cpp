@@ -207,7 +207,7 @@ TEST_SUITE("store api") {
 
     TEST_CASE("a store opens and reads a page in the fatal room") {
         const auto child =
-            fresh_process::run("a stored page with no fallible room", 60000);
+            fresh_process::run("a stored page with no fallible room", 300000);
         CHECK_MESSAGE(child.ok(), child.output);
     }
 
@@ -915,7 +915,7 @@ TEST_SUITE("store api") {
         put_all(store, ns, scope, rows);
         dstd::Optional<dstd::String> seen =
             get_value(store, ns, scope, "k1000");
-        const auto deadline = dstd::steady_now() + std::chrono::seconds(5);
+        const auto deadline = dstd::steady_now() + std::chrono::seconds(60);
         while (!seen && dstd::steady_now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             seen = get_value(store, ns, scope, "k1000");

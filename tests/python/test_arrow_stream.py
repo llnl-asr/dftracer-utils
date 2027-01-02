@@ -115,7 +115,7 @@ def test_a_stream_consumer_that_holds_the_gil_does_not_deadlock():
         [sys.executable, "-c", _HOLD_GIL_SCRIPT],
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=300,
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "99989"

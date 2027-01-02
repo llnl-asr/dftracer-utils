@@ -572,3 +572,19 @@ def plan_runs(plan, snap, batches):
     out.append(("async", snap(lambda: plan.collect_async().get())))
     out.append(("collect_all", snap(lambda: collect_all([plan])[0])))
     return out
+
+
+def cap_like_12(cap, workers):
+    """The cap that leaves data the room `cap` leaves it with 12 processors."""
+
+    def room(cap, processors):
+        # The heaps the engine expects, of the processors or of the workers.
+        heaps = max(processors + 2, workers + 3)
+        return cap - min(max(cap // 8, heaps * (320 << 10)), 64 << 20)
+
+    want = room(cap, 12)
+    here = os.cpu_count() or 1
+    # Each step leaves at most an eighth of the distance.
+    for _ in range(16):
+        cap += want - room(cap, here)
+    return cap

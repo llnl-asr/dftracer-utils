@@ -193,9 +193,9 @@ TEST_SUITE("plugin task ABI") {
             std::atomic<bool> go{false};
             dstd::Thread canceller([&] {
                 while (!go.load()) std::this_thread::yield();
-                for (int spin = i % 64; spin > 0; --spin) {
-                    std::this_thread::yield();
-                }
+                // No yield: on a busy machine it gives a whole time slice away.
+                for (int spin = (i % 64) * 512; spin > 0; --spin)
+                    go.load(std::memory_order_seq_cst);
                 svc->cancel(nullptr, t);
                 svc->release(nullptr, t);
             });

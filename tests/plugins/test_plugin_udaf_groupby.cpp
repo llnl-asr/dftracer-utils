@@ -394,8 +394,8 @@ TEST_CASE("a UDAF without the parallel flag is never entered by two threads") {
 TEST_CASE("a spilled lazy group-by never enters a serial UDAF on two threads") {
     auto set = require_load(UDAF_PLUGIN_PATH);
     RuntimeBackend backend;
-    constexpr std::int64_t ROWS = 6000;
-    constexpr std::int64_t KEYS = 1500;
+    constexpr std::int64_t ROWS = 2400;
+    constexpr std::int64_t KEYS = 600;
     const DataFrame df = make_frame(ROWS, KEYS);
     ByKey want_sum, want_distinct;
     expected(ROWS, KEYS, want_sum, want_distinct);

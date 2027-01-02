@@ -141,6 +141,17 @@ def test_no_library_ships_twice(wheel):
     assert not twice, f"{Path(wheel).name} holds a library more than once: {twice}"
 
 
+def test_the_extension_has_no_test_probe():
+    found = {}
+    for wheel in WHEELS:
+        with zipfile.ZipFile(wheel) as zf:
+            for name in zf.namelist():
+                if re.search(r"/dftracer_utils_ext[^/]*\.(so|pyd)$", name):
+                    found[name] = b"_plain_blocks_start" in zf.read(name)
+    assert found, "no extension in the wheels"
+    assert not any(found.values()), found
+
+
 def test_no_development_artifacts(wheel_names):
     wheel, names = wheel_names
     leaked = [

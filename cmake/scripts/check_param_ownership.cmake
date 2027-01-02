@@ -43,10 +43,13 @@ set(_dirs src include tests benchmarks examples)
 set(_skip include/dftracer/utils/dstd/vendor)
 
 set(_program [=[
-BEGIN { TYPE_RE = "(::)?([A-Za-z_][A-Za-z0-9_]*::)*(Vector|vector|String|string|char)" }
+BEGIN {
+  TYPE_RE = "(::)?([A-Za-z_][A-Za-z0-9_]*::)*(Vector|vector|String|string|char)"
+  TABLE_RE = "dftu_[A-Za-z0-9_]*[ \t\n*&]+[A-Za-z_][A-Za-z0-9_]*[ \t\n]*(\\[[^]]*\\])?[ \t\n]*[=;{]"
+}
 function strip(s,    p1, p2, rest, q) {
-  gsub(/"([^"\\]|\\.)*"/, "\"\"", s)
-  gsub(/'([^'\\]|\\.)'/, "' '", s)
+  if (index(s, "\"")) gsub(/"([^"\\]|\\.)*"/, "\"\"", s)
+  if (index(s, "'")) gsub(/'([^'\\]|\\.)'/, "' '", s)
   if (inblock) {
     q = index(s, "*/")
     if (q == 0) return ""
@@ -139,8 +142,11 @@ function site(T, s, e, exempt_file,    m, kind, p, c, q, depth, n, i, opener, j,
   if (w ~ /^(if|while|for|switch|catch|sizeof|alignof|decltype|typeid|static_assert|requires)$/) return 0
   sub(/.*::/, "", w)
   if (w ~ /^(ByteView|MutableByteView|CStringView|PathView)$/) return 0
-  if (kind == "c" && (exempt_file || w ~ /^dftu_/ || w == "main" || (w in stored))) return 0
-  return 1
+  if (kind == "s") return 1
+  if (exempt_file || w ~ /^dftu_/ || w == "main") return 0
+  # Few files get here, and the list takes long to make.
+  if (!has_stored) { find_stored(); has_stored = 1 }
+  return !(w in stored)
 }
 # A table type that fixes the signature of the functions in its slots: a vtable
 # (`*_vt`), a host service table (`dftu_svc_*`, `dftu_plugin_host`, `dftu_io`)
@@ -226,6 +232,23 @@ function take_element(T, elem) {
   sub(/^&[ \t\n]*/, "", elem)
   if (elem ~ /^[A-Za-z_][A-Za-z0-9_:]*$/) store_name(T, elem)
 }
+# The first pass: the names declared with a table type.
+function find_tables(    T, k, rest, tail, ty, id) {
+  T = ""
+  for (k = 1; k <= nlines; k++) T = T L[k] "\n"
+  rest = T
+  while (match(rest, TABLE_RE)) {
+    tail = substr(rest, RSTART, RLENGTH)
+    rest = substr(rest, RSTART + RLENGTH)
+    ty = tail
+    sub(/[^A-Za-z0-9_].*$/, "", ty)
+    if (!is_table_type(ty)) continue
+    id = tail
+    sub(/^dftu_[A-Za-z0-9_]*[ \t\n*&]+/, "", id)
+    sub(/[^A-Za-z0-9_].*$/, "", id)
+    table_objs[id] = 1
+  }
+}
 # Fills stored[] with the names of functions that a table fixes the signature
 # of: a direct element of the initializer of a table object, or the right side
 # of `table.slot = f;`. table_objs[] holds the names declared with a table type
@@ -245,7 +268,7 @@ function find_stored(    T, TC, k, rest, i, c, id, after, pos, tail, ty, pp, ski
     if (!skip_at) TC = TC L[k] "\n"
   }
   rest = T
-  while (match(rest, /dftu_[A-Za-z0-9_]*[ \t\n*&]+[A-Za-z_][A-Za-z0-9_]*[ \t\n]*(\[[^]]*\])?[ \t\n]*[=;{]/)) {
+  while (match(rest, TABLE_RE)) {
     tail = substr(rest, RSTART, RLENGTH)
     pos = RSTART + RLENGTH
     ty = tail
@@ -279,8 +302,11 @@ function find_stored(    T, TC, k, rest, i, c, id, after, pos, tail, ty, pp, ski
 }
 function flush_file(    n, a, k, lo, hi, ctx, base, line, col, rest, off, s, e, count, i, rel, exempt, sites, nsites, kn) {
   if (cur == "") return
-  find_stored()
-  if (!pass2) return
+  if (!pass2) {
+    if (has_dftu) find_tables()
+    return
+  }
+  has_stored = 0
   rel = substr(cur, length(root) + 1)
   exempt = extern_c || rel ~ /(^|\/)(c_api[^\/]*|[^\/]*abi[^\/]*|io_uring_wrapper\.h)$/ || rel ~ /(^|\/)(plugins\/abi|python|vendor)\//
   count = 0
@@ -321,9 +347,11 @@ FNR == 1 {
   nlines = 0
   inblock = 0
   extern_c = 0
+  has_dftu = 0
 }
 {
   if ($0 ~ /^[ \t]*extern[ \t]+"C"/) extern_c = 1
+  if (index($0, "dftu_")) has_dftu = 1
   L[++nlines] = strip($0)
 }
 END {
@@ -464,7 +492,8 @@ if(SELF_TEST)
     message(FATAL_ERROR "param_ownership self test: a trampoline was reported:\n${_out}")
   endif()
 
-  file(WRITE "${_file}" "class X { dftu_plugin_host host_; };\n")
+  string(REPEAT "    // text\n" 8 _comment)
+  file(WRITE "${_file}" "class X {\n  dftu_plugin_host\n${_comment}    host_;\n};\n")
   file(WRITE "${_other}"
        "const void* cb(void* h, const char* id);\n"
        "void init() { host_.get_service = cb; }\n"

@@ -11,7 +11,7 @@ import sys
 
 import pytest
 
-from .common import PEAK_SOURCE
+from .common import PEAK_SOURCE, cap_like_12
 
 _JOIN = """
 import numpy as np
@@ -135,7 +135,8 @@ def _run(script, *args, mib=0, threads="4"):
     env = dict(os.environ, DFTRACER_UTILS_THREADS=threads)
     env.pop("DFTRACER_UTILS_MEM_HARD_LIMIT", None)
     if mib:
-        env["DFTRACER_UTILS_MEM_HARD_LIMIT"] = str(mib << 20)
+        cap = max(mib << 20, cap_like_12(mib << 20, int(threads)))
+        env["DFTRACER_UTILS_MEM_HARD_LIMIT"] = str(cap)
     done = subprocess.run(
         [sys.executable, "-I", "-c", script, *map(str, args)],
         capture_output=True,

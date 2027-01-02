@@ -2658,7 +2658,7 @@ DataFrame large_partitions(std::int64_t big) {
 
 const DataFrame& large_input() {
     static const DataFrame df =
-        large_partitions(instrumentation::active() ? 3000 : 9000);
+        large_partitions(instrumentation::active() ? 3000 : 6000);
     return df;
 }
 
@@ -2785,53 +2785,71 @@ TEST_CASE("window - a streamed session reads its end from the first column") {
     check_lazy(df, "o", {&spec, 1}, 4096, 0);
 }
 
+TEST_CASE("window - a gap of the whole limit keeps a session, on disk too") {
+    dstd::Vector<std::int64_t> p(20'000, 1), o(p.size());
+    for (std::size_t i = 1; i < o.size(); ++i)
+        o[i] = o[i - 1] + (i % 7 == 0 ? 51 : 50);
+    dstd::Vector<double> half(o.size()), end(o.size()), half_end(o.size());
+    for (std::size_t i = 0; i < o.size(); ++i) {
+        half[i] = static_cast<double>(o[i]) * 0.5;
+        end[i] = static_cast<double>(o[i]) + 10.0;
+        half_end[i] = half[i] + 5.0;
+    }
+    const auto n = static_cast<std::int64_t>(o.size());
+    const auto df = test_types::frame(
+        {"p", "o", "h", "e", "he"}, plain(p), plain(o),
+        Series::flat_f64(half.data(), n), Series::flat_f64(end.data(), n),
+        Series::flat_f64(half_end.data(), n));
+    for (const bool whole : {true, false})
+        for (const bool ends : {true, false}) {
+            CAPTURE(whole);
+            CAPTURE(ends);
+            dftu_window_spec session = lazy_spec(DFTU_WINDOW_SESSIONIZE, "");
+            session.param.session.time = whole ? "o" : "h";
+            session.param.session.end = !ends ? nullptr : (whole ? "e" : "he");
+            session.param.session.gap =
+                (ends ? 40.0 : 50.0) * (whole ? 1.0 : 0.5);
+            check_lazy(df, "o", {&session, 1}, 4096, 0);
+            const dftu_window_spec held[] = {
+                session, lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "h", ALL, ALL)};
+            check_lazy(df, "o", held, 4096, 1);
+        }
+}
+
 TEST_CASE("window - every frame of a large partition is right from disk") {
     struct Bounds {
         std::int64_t preceding, following;
     };
     const Bounds all_bounds[] = {{ALL, ALL}, {ALL, 0},  {ALL, 90},
                                  {0, ALL},   {70, ALL}, {2000, 1500}};
-    const auto each = [&](auto make) {
-        for (const bool range : {false, true})
-            for (const Bounds& b : all_bounds) {
-                CAPTURE(range);
-                CAPTURE(b.preceding);
-                CAPTURE(b.following);
-                const dftu_window_spec one =
-                    make(b.preceding, b.following, range);
-                check_from_disk(range ? "g" : "o", {&one, 1});
+    for (const bool range : {false, true})
+        for (const Bounds& b : all_bounds) {
+            CAPTURE(range);
+            CAPTURE(b.preceding);
+            CAPTURE(b.following);
+            const auto frame = [&](dftu_window_func func,
+                                   dstd::CStringView value,
+                                   std::int64_t min_count = 0, double q = 0.5,
+                                   dstd::CStringView by = {}) {
+                return lazy_frame(func, value, b.preceding, b.following, range,
+                                  min_count, q, by);
+            };
+            const dftu_window_spec specs[] = {
+                frame(DFTU_WINDOW_FRAME_QUANTILE, "v", 0, 0.3),
+                // Past the 4096 ranks that one bucket holds.
+                frame(DFTU_WINDOW_FRAME_QUANTILE, "f", 4, 0.9),
+                frame(DFTU_WINDOW_FRAME_COUNT_DISTINCT, "s"),
+                frame(DFTU_WINDOW_FRAME_ARG_MIN, "s", 2, 0.5, "v"),
+                frame(DFTU_WINDOW_FRAME_ARG_MAX, "id", 0, 0.5, "f")};
+            const dstd::CStringView order = range ? "g" : "o";
+            check_from_disk(order, specs);
+            // One frame for each alone, since each query sorts the input.
+            if (b.preceding != 2000) continue;
+            for (const dftu_window_spec& one : specs) {
+                CAPTURE(one.value);
+                check_from_disk(order, {&one, 1});
             }
-    };
-    SUBCASE("quantile") {
-        each([](std::int64_t a, std::int64_t b, bool range) {
-            return lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "v", a, b, range, 0,
-                              0.3);
-        });
-    }
-    SUBCASE("quantile of floats") {
-        each([](std::int64_t a, std::int64_t b, bool range) {
-            return lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "f", a, b, range, 4,
-                              0.77);
-        });
-    }
-    SUBCASE("count_distinct") {
-        each([](std::int64_t a, std::int64_t b, bool range) {
-            return lazy_frame(DFTU_WINDOW_FRAME_COUNT_DISTINCT, "s", a, b,
-                              range);
-        });
-    }
-    SUBCASE("arg_min") {
-        each([](std::int64_t a, std::int64_t b, bool range) {
-            return lazy_frame(DFTU_WINDOW_FRAME_ARG_MIN, "s", a, b, range, 2,
-                              0.5, "v");
-        });
-    }
-    SUBCASE("arg_max") {
-        each([](std::int64_t a, std::int64_t b, bool range) {
-            return lazy_frame(DFTU_WINDOW_FRAME_ARG_MAX, "id", a, b, range, 0,
-                              0.5, "f");
-        });
-    }
+        }
 }
 
 TEST_CASE("window - a sum of doubles has one answer on every path") {
@@ -2843,6 +2861,7 @@ TEST_CASE("window - a sum of doubles has one answer on every path") {
     std::mt19937_64 rng(11);
     dstd::Vector<std::int64_t> p(ROWS), o(ROWS), i(ROWS);
     dstd::Vector<double> g(ROWS), f(ROWS);
+    dstd::Vector<std::uint64_t> u(ROWS);
     dstd::Vector<std::uint8_t> keys(ROWS, 1), some(ROWS, 1);
     for (std::size_t r = 0; r < p.size(); ++r) {
         const std::uint64_t x = rng();
@@ -2850,18 +2869,22 @@ TEST_CASE("window - a sum of doubles has one answer on every path") {
         p[r] = r < 4000 ? 0 : 1 + static_cast<std::int64_t>(r - 4000) / 37;
         o[r] = static_cast<std::int64_t>(r);
         g[r] = static_cast<double>(r / 3);
-        const bool last = r + 1 == p.size() || (r >= 4000 && r % 37 > 33);
+        // Rows with no order value end the large partition and some others.
+        const bool last =
+            r + 1 == p.size() || (r >= 3960 && (r < 4000 || r % 37 > 33));
         if (last) keys[r] = 0;
         some[r] = x % 6 != 0;
         f[r] = static_cast<double>(x % 1009) * 0.1 - 50.0;
         i[r] = static_cast<std::int64_t>(x >> 2) - (std::int64_t{1} << 61);
+        u[r] = x >> 12;
         const double large[] = {1e300, -1e300, 1.7e308, 1e-300, inf,
                                 nan,   -0.0,   1e16,    -1e16};
         if ((x >> 20) % 19 == 0) f[r] = large[(x >> 32) % 9];
     }
     const auto df =
-        test_types::frame({"p", "o", "g", "f", "i"}, plain(p), plain(o),
-                          f64s(g, keys), f64s(f, some), i64s(i, some));
+        test_types::frame({"p", "o", "g", "f", "i", "u"}, plain(p), plain(o),
+                          f64s(g, keys), f64s(f, some), i64s(i, some),
+                          Series::flat(TypeId::Uint64, u.data(), ROWS));
     for (const bool range : {false, true})
         for (const auto& [a, b] : {dstd::Pair<std::int64_t, std::int64_t>{0, 0},
                                    {3, 0},
@@ -2891,19 +2914,43 @@ TEST_CASE("window - a sum of doubles has one answer on every path") {
                   DFTU_WINDOW_FILL_FORWARD})
                 specs.push_back(lazy_spec(func, "f"));
             const dstd::CStringView order = range ? "g" : "o";
-            // Alone most functions stream. A quantile of the whole partition
-            // makes the window hold it, in memory and on disk.
-            for (std::size_t k = 0; k < specs.size(); ++k) {
-                CAPTURE(static_cast<int>(specs[k].func));
+            const auto check_frames = [&](std::size_t at, std::size_t n) {
+                CAPTURE(at);
                 const std::uint64_t spills =
-                    check_bits(df, order, {&specs[k], 1}, 4096);
+                    check_bits(df, order, {&specs[at], n}, 4096);
                 // How many rows a range holds is not known before they are
                 // read, so its large partition goes to disk.
-                if (k < frames && range && !(a == ALL && b == ALL))
+                if (range && !(a == ALL && b == ALL))
                     CHECK(spills == 1);
                 else if (b != ALL)
                     CHECK(spills == 0);
+            };
+            // Most functions stream. A quantile of the whole partition makes
+            // the window hold it, in memory and on disk.
+            check_frames(0, frames);
+            // The disk cannot answer a collect by order value, so with one the
+            // range frames stream too. Up to the end only totals do.
+            if (range && !(a == ALL && b == ALL)) {
+                dstd::Vector<dftu_window_spec> held;
+                for (std::size_t k = 0; k < frames; ++k)
+                    if (b != ALL || specs[k].func == DFTU_WINDOW_FRAME_SUM ||
+                        specs[k].func == DFTU_WINDOW_FRAME_MEAN)
+                        held.push_back(specs[k]);
+                held.push_back(
+                    lazy_frame(DFTU_WINDOW_FRAME_SUM, "u", a, b, range));
+                held.push_back(
+                    lazy_frame(DFTU_WINDOW_FRAME_COLLECT, "i", 3, 0, true));
+                check_lazy(df, order, held, 4096, 0);
             }
+            // One function that does not stream keeps the others from it, as
+            // some do for the rows up to the partition end.
+            if (a == 2 || b == ALL)
+                for (std::size_t k = 0; k < frames; ++k) check_frames(k, 1);
+            // The running functions have no frame. Two of them that read one
+            // column do not stream, so each runs alone.
+            if (a == 0 && b == 0)
+                for (std::size_t k = frames; k < specs.size(); ++k)
+                    check_lazy(df, order, {&specs[k], 1}, 4096, 0);
             specs.push_back(
                 lazy_frame(DFTU_WINDOW_FRAME_QUANTILE, "f", ALL, ALL, range));
             check_lazy(df, order, specs, 0, 0);

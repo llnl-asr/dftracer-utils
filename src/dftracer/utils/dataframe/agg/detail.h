@@ -12,6 +12,7 @@
 #include <dftracer/utils/dataframe/series.h>
 #include <dftracer/utils/dataframe/sketch.h>
 #include <dftracer/utils/dataframe/udaf_states.h>
+#include <dftracer/utils/dstd/bits.h>
 #include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/function_ref.h>
 #include <dftracer/utils/dstd/hash/hash_combine.h>
@@ -25,8 +26,11 @@
 #include <dftracer/utils/dstd/transparent_string_hash.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/config.h>
+#include <dftracer/utils/memory/heap_page.h>
+#include <dftracer/utils/memory/pool.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -113,6 +117,9 @@ std::uint64_t read_bits(const Series& c, std::int64_t i, FieldStatDomain d);
 bool is_bytes_key_type(TypeId t);
 /// Whether a value column of type `t` is text (the field's `field_is_str`).
 bool is_text_field_type(TypeId t);
+
+/// The type of the value column of field `fi`, Unknown for none.
+DataType field_data_type(const AggState& st, int fi);
 /// Whether an integer column has a value whose top bit is set: a negative one,
 /// or a UInt64 past INT64_MAX.
 bool int_top_bit(const Series& c);
@@ -123,6 +130,9 @@ dstd::Optional<TypeId> meet_int_types(bool has_negative, bool is_past_i64);
 
 /// Reorder the groups of `st` so group i becomes old group perm[i].
 void agg_permute_groups(AggState& st, dstd::Span<const std::int64_t> perm);
+/// The most bytes that @ref agg_sort_groups takes beside `st`. `loose` is what
+/// the UDAF states of `st` allocated.
+std::size_t agg_permute_bytes(const AggState& st, std::size_t loose);
 
 /// `st` with its groups in first-row order (the order they were first
 /// seen in a frame accumulated in parallel); untouched when they already
@@ -134,11 +144,25 @@ AggStatePtr agg_in_first_seen_order(AggStatePtr st);
 /// itself.
 DataFrame agg_finalize_values(const AggState& st);
 
+/// A state of the specs of `st` that has seen no row and shares the bindings of
+/// its UDAFs, so that these are not bound again.
+AggStatePtr agg_new_like(const AggState& st);
+
 /// Moves the first `n` groups of `st` out to a state of their own, which is
 /// for a finalize or a serialize and not for a fold. The other groups stay
 /// where they are and are numbered from 0 in the order they had; no cell of
 /// them is copied but a UDAF state, which can only be combined into a new one.
 AggStatePtr agg_take_front(AggState& st, std::size_t n);
+/// What @ref agg_take_front takes for some, but not all, of the groups.
+struct FrontBytes {
+    /// The arrays of the state that leaves.
+    std::size_t cells = 0;
+    /// The most bytes at one time, `cells` included.
+    std::size_t peak = 0;
+};
+/// `loose` is as for @ref agg_permute_bytes.
+FrontBytes agg_front_bytes(const AggState& st, std::size_t n,
+                           std::size_t loose);
 
 /// A state of the one group `g` of `st` that holds only the values [begin, end)
 /// that the exact-quantile `slot` keeps, for a group too large to copy whole.
@@ -148,6 +172,16 @@ AggStatePtr agg_take_front(AggState& st, std::size_t n);
 AggStatePtr agg_extract_slice(const AggState& st, std::int64_t g,
                               std::size_t slot, std::size_t begin,
                               std::size_t end, bool rest);
+
+/// The compact blob of `piece`, as @ref agg_serialize makes it. `held` is the
+/// room that the caller has for the piece, its blob and `in_use` bytes more,
+/// such as those that the UDAF states of the piece allocated. Only what that
+/// lacks is asked.
+dstd::String agg_serialize_piece(const AggState& piece, std::size_t held,
+                                 std::size_t in_use);
+
+/// The bytes of the blob of `st`, without the states of its UDAFs.
+std::size_t agg_blob_bytes(const AggState& st, bool compact);
 
 /// The next kept values of a group, ascending with NaN last, valid until the
 /// next call; empty at the end.
@@ -182,43 +216,345 @@ inline constexpr std::size_t KEY_CELL_BYTES = sizeof(dstd::String) + 1;
 /// invalid header needs room for both signs.
 bool sketch_may_have_negative_bins(dstd::StringView encoded,
                                    dstd::String& scratch);
-/// Extra bytes when a sketch with few keys writes every bin between them.
-std::size_t agg_sketch_spill_bytes(const AggState& st);
+/// What the sketches of group `g` take in a blob on top of what they hold: one
+/// with few keys writes every bin between them.
+std::size_t agg_sketch_spill_bytes(const AggState& st, std::size_t g);
+
+/// The sketches of one spec that groups hold, or what rows bring to them.
+struct AggSketchUse {
+    void add(const DDSketch& sketch);
+    void add(const AggSketchUse& more);
+    /// Values of which no one knows more than their number.
+    static AggSketchUse unknown();
+
+    bool operator==(const AggSketchUse&) const = default;
+
+    /// The sketches, or those that rows can start, and the most in one group
+    /// that rows feed.
+    std::size_t count = 0;
+    std::size_t each = 1;
+    /// Those with an array of bins, or with bins that no one knows.
+    std::size_t opened = 0;
+    /// The values in the others, and the most in one, or those of the rows.
+    std::uint64_t values = 0;
+    std::uint64_t longest = 0;
+    std::size_t held = 0;
+    /// The bucket keys of the magnitudes, none when the first is larger.
+    int least = std::numeric_limits<int>::max();
+    int most = std::numeric_limits<int>::min();
+    /// Whether some values are below zero or not finite.
+    bool has_extra = false;
+};
+/// The same for each spec with a sketch, and for all dyn sketches as the last.
+struct AggSketches {
+    void add(const AggSketches& more);
+    bool operator==(const AggSketches&) const = default;
+
+    dstd::Vector<AggSketchUse> slots;
+    /// What @ref agg_sketch_spill_bytes has for all groups of a state, and the
+    /// most for one.
+    std::uint64_t spread = 0;
+    std::uint64_t most_spread = 0;
+};
+/// It reads the groups one time and keeps the answer until the state changes.
+/// One thread at a time may ask for a state.
+const AggSketches& agg_sketches(const AggState& st);
+/// The most bytes that the sketches of `into` gain when they take in `more`,
+/// the rows of a fold or the sketches of other states.
+std::size_t agg_sketch_bytes(const AggSketches& into, const AggSketches& more);
+/// The most that the sketches of one group hold once it has all of `more`, or
+/// their part of a blob when that is more.
+std::size_t agg_started_sketch_bytes(const AggSketches& into,
+                                     const AggSketches& more);
 
 /// The part of agg_approx_bytes in the arrays that have cells for each group
 /// and in the tables that find the keys, spare capacity included.
 std::size_t agg_cell_bytes(const AggState& st);
 
+/// What a state holds that is of no one group.
+std::size_t agg_fixed_bytes(const AggState& st);
+
 /// The part of agg_approx_bytes in the values that lists and sets keep, which
 /// grows with the rows and not with the groups alone.
 std::size_t agg_item_bytes(const AggState& st);
 
-/// The bytes that the texts of `groups`, their keys and their first and last
-/// values, hold outside their cells.
-std::size_t agg_text_bytes(const AggState& st,
-                           dstd::Span<const std::int64_t> groups);
+/// The part of agg_approx_bytes in the table of the dyn names.
+std::size_t agg_name_bytes(const AggState& st);
+
+/// The bytes that one group holds outside its cells, but for the memory that
+/// its UDAF states allocate.
+struct AggInner {
+    /// The values that the exact quantiles keep.
+    std::size_t values = 0;
+    std::size_t rest = 0;
+};
+AggInner agg_inner_bytes(const AggState& st, std::size_t g);
+/// A bound of the bytes that a group of `st` holds so: the longest cell of each
+/// array. One pass over the arrays finds it.
+std::uint64_t agg_longest_inner(const AggState& st);
+/// Whether a group of `st` can hold such bytes.
+bool agg_has_inner(const AggState& st);
+/// How many times the output of @ref agg_finalize is there at most: written in
+/// parts and then joined, or with its flat copy.
+inline constexpr std::size_t FINALIZE_COPIES = 2;
+/// What that takes for `groups` groups with a column for each key and spec, of
+/// which many can read one cell. They hold `inner` bytes outside their cells.
+std::size_t agg_output_bytes(std::size_t specs, std::size_t keys,
+                             std::size_t groups, std::size_t inner);
+
+/// The full cells that take the place of the light ones of `st` in
+/// @ref settled.
+std::size_t agg_full_cell_bytes(const AggState& st);
+
+/// What @ref agg_finalize takes for some groups of a state, which are added one
+/// by one.
+class AggOutputBytes {
+   public:
+    /// The key columns have the names `keys`, and the groups get the dyn
+    /// columns of `layout`. `loose` is as for @ref agg_permute_bytes.
+    explicit AggOutputBytes(const AggState& st,
+                            dstd::Span<const dstd::String> keys = {},
+                            const AggDynLayout* layout = nullptr,
+                            std::size_t loose = 0);
+
+    void add(std::size_t g) {
+        ++groups_;
+        if (is_fixed_) return;
+        const Cells more = cells_of(g);
+        cells_.add(more);
+        most_.raise(more);
+    }
+    void add_all();
+
+    std::size_t bytes() const { return bytes_of(groups_, cells_, loose_); }
+    /// The same for any one of them alone, at most.
+    std::size_t largest_bytes() const { return bytes_of(1, most_, 0); }
+    /// The part that the columns, keys and kept values of a group-by do not
+    /// show: the histograms and what the UDAFs give.
+    std::size_t unseen() const {
+        return dstd::bits::add_sat(
+            cells_.hists,
+            dstd::bits::mul_sat(FINALIZE_COPIES,
+                                dstd::bits::mul_sat(groups_, udaf_each_)));
+    }
+    /// The most for one group while its cell of a column is made: its bins, or
+    /// a copy of the values that it keeps.
+    std::size_t scratch() const { return cells_.scratch(); }
+
+   private:
+    // What the cells of some groups give.
+    struct Cells {
+        std::size_t scratch() const { return std::max(bins, values); }
+        void add(const Cells& more);
+        void raise(const Cells& to);
+
+        std::size_t texts = 0;
+        // What is there one time: the zeros of null keys, and the texts that
+        // are copied before they are a column, one column at a time. The
+        // longest of each group is no less than those of one column.
+        std::size_t once = 0;
+        std::size_t hists = 0;
+        std::size_t bins = 0;
+        std::size_t values = 0;
+    };
+    Cells cells_of(std::size_t g) const;
+    std::size_t bytes_of(std::size_t groups, const Cells& cells,
+                         std::size_t loose) const;
+
+    const AggState& st_;
+    std::size_t columns_;
+    // The names of the columns, and one more that is joined.
+    std::size_t names_ = 0;
+    std::size_t loose_;
+    // For each group: the results of its UDAFs with no fixed width, and the
+    // full form of its light cells.
+    std::size_t udaf_each_ = 0;
+    std::size_t settle_each_ = 0;
+
+    std::size_t groups_ = 0;
+    Cells cells_;
+    // The most of one group for each member.
+    Cells most_;
+    // Whether each group takes the same.
+    bool is_fixed_;
+};
+/// Whether a UDAF of `st` can allocate memory of its own for a group.
+bool agg_udaf_allocates(const AggState& st);
+/// Whether a group of `st` can keep a value in place of a longer one.
+bool agg_replaces(const AggState& st);
+
+/// The hash of the key of group `g`, by which @ref agg_split_groups cuts. Equal
+/// keys have one hash in every form that the key can have.
+std::uint64_t agg_group_hash(const AggState& st, std::size_t g);
+
+/// A block that is at least one page of the heap has whole pages.
+constexpr std::size_t whole_pages(std::size_t bytes) {
+    if (bytes < memory::detail::HEAP_PAGE_SIZE ||
+        bytes > SIZE_MAX - memory::detail::HEAP_PAGE_SIZE)
+        return bytes;
+    return dstd::bits::align_up(bytes, memory::detail::HEAP_PAGE_SIZE);
+}
+
+/// The most bytes that a block of `bytes` takes in the heap, whose large sizes
+/// are an eighth apart.
+inline std::size_t heap_block_bytes(std::size_t bytes) {
+    constexpr std::size_t HEADER = 64;
+    return dstd::bits::add_sat(bytes, bytes / 8 + HEADER);
+}
+
+/// What the live states of one operator hold in `pool`, where every state of
+/// it is made and nothing else.
+struct StateBytes {
+    using States = dstd::Span<const AggStatePtr>;
+
+    std::uint64_t held = 0;
+    /// What is of no one group: the states with their specs, and the arrays
+    /// with a cell for each group, spare capacity included.
+    std::uint64_t cells = 0;
+    /// The most bytes of one group outside its cells at the last walk, or a
+    /// little more when that is small.
+    std::uint64_t widest = 0;
+    /// The same with at most `limit` bytes of its values for exact quantiles.
+    std::uint64_t piece = 0;
+    /// As in @ref AggSketches, for all states.
+    std::uint64_t spread = 0;
+    std::uint64_t most_spread = 0;
+    /// The most that one group gained since the last walk.
+    std::uint64_t grown = 0;
+    /// The bytes that UDAF states allocated, at the last walk. No array says
+    /// whose they are, so each group counts them all.
+    std::uint64_t loose = 0;
+    /// Whether a value can take the place of a longer one, so that the pool
+    /// does not show what a group gained.
+    bool replaces = false;
+
+    /// What the states in `pool` hold.
+    static std::uint64_t in(const memory::Pool& pool);
+    std::uint64_t inner() const { return dstd::bits::sub_sat(held, cells); }
+    /// The same with what the groups take in a blob on top.
+    std::uint64_t blob_inner() const {
+        return dstd::bits::add_sat(inner(), spread);
+    }
+    /// The most bytes that a group holds outside its cells.
+    std::uint64_t most_inner() const { return bound_of(widest); }
+    /// The same in a blob, with the values for exact quantiles cut as in
+    /// `piece`.
+    std::uint64_t most_piece() const {
+        return dstd::bits::add_sat(bound_of(piece), most_spread);
+    }
+    /// Reads the pool. It walks the groups only when one can be larger than
+    /// `limit` and they can have gained much since the last time. `live` has
+    /// all states of the pool with groups. `gain` is the most that one group
+    /// got since then, which counts for a state that @ref agg_replaces alone.
+    void read(const memory::Pool& pool, States live, std::uint64_t limit,
+              std::uint64_t gain = 0);
+    void walk(const memory::Pool& pool, States live, std::uint64_t limit);
+    /// The same, but when no group is larger than `limit` it takes a bound that
+    /// is much faster to find.
+    void count(const memory::Pool& pool, States live, std::uint64_t limit);
+    /// Call it after a merge of states that a read counted, with the bytes
+    /// that they held outside their cells: one group can have got them all.
+    void merged(std::uint64_t bytes) {
+        grown = dstd::bits::add_sat(grown, bytes);
+    }
+
+   private:
+    void count_spread(States live);
+    // An array that is full grows for one more value. The pool shows that in
+    // whole blocks, but not beside a value that got shorter.
+    std::uint64_t bound_of(std::uint64_t at_walk) const {
+        const std::uint64_t most = dstd::bits::add_sat<std::uint64_t>(
+            heap_block_bytes(at_walk), grown);
+        return std::min(
+            inner(),
+            dstd::bits::add_sat(most, replaces && grown != 0 ? at_walk : 0));
+    }
+};
 
 /// The bytes a fresh state of `specs` holds before its first group: the state
 /// itself, its spec and slot arrays and the table of each UDAF spec.
 std::size_t agg_empty_bytes(dstd::Span<const AggSpec> specs);
 
-/// The part of agg_group_bytes in objects a group holds a spec, such as a
-/// sketch, a set, a map or a list, before they hold any value; 0 for specs
-/// that keep only numbers.
-std::size_t agg_group_object_bytes(dstd::Span<const AggSpec> specs);
+/// What agg_empty_bytes and agg_group_bytes give, from one state that is made
+/// for it, so that a caller who prices each batch asks one time.
+struct AggSpecBytes {
+    std::size_t empty = 0;
+    std::size_t group = 0;
+    /// What a group takes in the light form, or its blob when that is more. The
+    /// same as `group` for specs with no such form.
+    std::size_t light = 0;
+    /// The part of `group` in objects a group holds a spec, such as a sketch, a
+    /// set, a map or a list, before they hold any value; 0 for specs that keep
+    /// only numbers.
+    std::size_t objects = 0;
+};
+AggSpecBytes agg_spec_bytes(dstd::Span<const AggSpec> specs);
 
-/// The part of @ref agg_group_bytes in the state tables of the UDAF specs,
-/// which a state makes at its first accumulate.
-std::size_t agg_udaf_group_bytes(dstd::Span<const AggSpec> specs);
+/// What the arrays of the lists and sets of the groups take on top when they
+/// grow one time.
+struct AggListGrowth {
+    /// Class `c` has the arrays with room for 2^(c-1) values up to twice that,
+    /// the last one also those with more, and class 0 the full ones.
+    static constexpr std::size_t CLASSES = 16;
+    std::array<std::size_t, CLASSES> all{};
+    std::array<std::size_t, CLASSES> most{};
+    /// The longest array, which is there twice while it moves.
+    std::size_t moved = 0;
+    /// The arrays of one group.
+    std::size_t each = 0;
 
-/// Heap bound per group, or per input row of a fresh fold, for the numeric
-/// sketch columns in @p values.
-std::size_t agg_numeric_sketch_bytes(const AggState& st,
-                                     dstd::Span<const Series* const> values,
-                                     bool per_row);
+    bool operator==(const AggListGrowth&) const = default;
+    /// The most when `values` values, or fewer, go to lists of `groups` groups.
+    std::size_t bytes(std::size_t groups, std::size_t values) const;
+};
+/// It keeps the answer as @ref agg_sketches does.
+const AggListGrowth& agg_list_growth(const AggState& into);
+#if DFTRACER_UTILS_TEST_PROBES
+/// Ends the process when `st` changed and has an answer from before.
+void agg_check_kept(const AggState& st);
+#endif
+/// The most bytes that `into` takes on top of what it holds when `groups`
+/// groups get values, `values` in all for one list, and `fresh` of them are
+/// new. `lists` is its @ref agg_list_growth. It holds `inner` bytes outside its
+/// cells and at most `widest` of them in one group. What the rows themselves
+/// bring is not in it.
+std::size_t agg_growth_bytes(const AggState& into, const AggListGrowth& lists,
+                             std::uint64_t inner, std::uint64_t widest,
+                             std::size_t fresh, std::size_t groups,
+                             std::size_t values);
 
-/// The bytes a group's growing sketches of `specs` take when their stores hold
-/// all their bins: 0 for specs that keep no growing sketch.
+/// The most entries of the table that finds dense keys with no hash, and those
+/// that it has when a fold reads `rows` rows.
+inline constexpr std::uint64_t MOST_DIRECT = std::uint64_t{1} << 26;
+constexpr std::uint64_t direct_limit(std::int64_t rows) {
+    return std::min(static_cast<std::uint64_t>(rows) * 4 + 1024, MOST_DIRECT);
+}
+/// What that table takes when `rows` rows with one integer key from `least` to
+/// `most` go into `into`.
+std::size_t agg_direct_bytes(const AggState& into, std::int64_t least,
+                             std::int64_t most, std::int64_t rows);
+
+/// The columns that one fold reads, as @ref agg_accumulate takes them, and the
+/// name, which is borrowed, and the type of each dyn input.
+struct AggBatch {
+    dstd::Vector<const Series*> keys;
+    dstd::Vector<const Series*> values;
+    dstd::Vector<dstd::Pair<dstd::StringView, TypeId>> dyn;
+};
+
+/// The most bytes that `st` takes to change to the form that folds of `batches`
+/// need: a key or a value that meets another type, or light cells that become
+/// full ones. 0 when the forms are the same.
+std::size_t agg_rewrite_bytes(const AggState& st,
+                              dstd::Span<const AggBatch> batches);
+/// The same for light cells that become full ones.
+std::size_t agg_settle_bytes(const AggState& st);
+/// The same for a merge of `parts` in any order: each of them takes the widest
+/// form, and all but the first are copied for it.
+std::size_t agg_rewrite_bytes(dstd::Span<const AggState* const> parts);
+
+/// The most that the sketches of a group of `specs` hold once it has the rows
+/// of `values`, or any rows for a column that is not there.
 std::size_t agg_full_sketch_bytes(dstd::Span<const AggSpec> specs,
                                   dstd::Span<const Series* const> values = {});
 
@@ -247,6 +583,17 @@ struct AggWindowProbe {
     std::atomic<bool> any_state{false};
 };
 AggWindowProbe& agg_window_probe();
+
+/// Limits of size that a test lowers; 0 for the real one.
+struct AggSizeProbe {
+    /// The values of one list in a stored state.
+    std::atomic<std::uint64_t> list{0};
+    /// The values of all lists of one result column.
+    std::atomic<std::uint64_t> list_column{0};
+    /// The bytes of one group in a run of an AggSpiller.
+    std::atomic<std::uint64_t> run_group{0};
+};
+AggSizeProbe& agg_size_probe();
 #endif
 
 /// How many group-bys the packed driver folded since the process began. For
@@ -265,6 +612,21 @@ std::size_t agg_packed_pages();
 /// arrays keep up to twice the groups they hold, and they grow one at a time,
 /// so only one also holds its old copy.
 inline constexpr std::size_t AGG_GROWTH_COPIES = 2;
+/// A power of two that no magnitude in a column of 64-bit integers passes, at
+/// most twice the largest one, and 0 for each other type: a sum of narrower
+/// ones takes 2^31 rows for one wrap.
+double agg_int_peak(const Series& column);
+/// The most that one wrap takes: the entries and the buckets of a table double,
+/// beside the old ones.
+inline constexpr std::size_t WRAP_BYTES =
+    (AGG_GROWTH_COPIES + 1) *
+    (sizeof(dstd::Pair<std::uint64_t, std::int64_t>) + 16);
+/// The most that the wraps of the integer sums in the light cells of `into` add
+/// once it has `groups` groups, when no row gave more than its share of
+/// `magnitude`, the sum of the magnitudes of all cells. Each entry of
+/// light_carry has seen 2^63 of that.
+std::size_t agg_wrap_bytes(const AggState& into, double magnitude,
+                           std::size_t groups);
 
 /// The readout of a co-moment op (Corr, CovarPop, CovarSamp, RegrSlope,
 /// RegrIntercept, RegrR2) from one group's co-moments.
@@ -403,33 +765,44 @@ class PartForms {
     /// Gives the keys, fields and value texts of `st`, some of the merged
     /// groups, the form in which one state of all parts holds them.
     [[nodiscard]] dstd::Result<void> meet(AggState& st) const;
+    /// The most bytes that @ref meet takes beside `st`, 0 when it changes none.
+    std::size_t meet_bytes(const AggState& st) const;
 
    private:
     // A bit for each kind of value a key or a field held.
     using Held = std::uint32_t;
-    struct Kind {
-        TypeId type;
-        bool is_json;
-        bool operator==(const Kind&) const = default;
-    };
-
-    static void put_kind(dstd::Vector<dstd::Vector<Kind>>& kinds,
-                         std::size_t at, Kind kind);
+    static void put_kind(dstd::Vector<dstd::Vector<DataType>>& kinds,
+                         std::size_t at, const DataType& kind);
     static void put_unit(dstd::Vector<dstd::Vector<DataType>>& units,
                          std::size_t at, const DataType& type);
     template <class Slot>
     static Held ints_held(const AggState& st, Slot slot);
-    template <class Slot>
-    static void meet_ints(Held held, AggState& st, Slot slot);
+    // Calls `on_key` and `on_field` for each key and field of `st` that one
+    // state holds in another form, and `on_raw` for each value column.
+    template <class OnKey, class OnField, class OnRaw>
+    dstd::Result<void> each_form(const AggState& st, OnKey&& on_key,
+                                 OnField&& on_field, OnRaw&& on_raw) const;
     void put_key(std::size_t k, Held held);
     void put_raw(std::size_t vc, RawForm form, bool is_read);
+    static void put_blank(dstd::Vector<DataType>& types, std::size_t at,
+                          const DataType& type);
+    void put_bits(std::size_t slot, TypeId type, std::uint8_t sign);
+    dstd::Optional<DataType> set_type(std::size_t slot, RawForm form) const;
+    RawForm set_form(const AggState& st, std::size_t slot) const;
 
     Meet meet_;
     dstd::Vector<Held> keys_;
     dstd::Vector<Held> fields_;
-    // The types that each key and each field had.
-    dstd::Vector<dstd::Vector<Kind>> key_kinds_;
-    dstd::Vector<dstd::Vector<Kind>> field_kinds_;
+    // The types that each key, each field and the elements of each typed set
+    // had with a value, in the order they came.
+    dstd::Vector<dstd::Vector<DataType>> key_kinds_;
+    dstd::Vector<dstd::Vector<DataType>> field_kinds_;
+    dstd::Vector<dstd::Vector<DataType>> set_kinds_;
+    // The type of the first part with no value of each, for a column that has
+    // none anywhere.
+    dstd::Vector<DataType> key_blanks_;
+    dstd::Vector<DataType> field_blanks_;
+    dstd::Vector<DataType> set_blanks_;
     // The type of the first part with a value of each key and value column,
     // and that of a part whose raw values mean something else.
     dstd::Vector<dstd::Vector<DataType>> key_units_;
@@ -437,6 +810,11 @@ class PartForms {
     // For each value column the form its texts meet in, and whether a field
     // reads its numbers.
     dstd::Vector<dstd::Pair<RawForm, bool>> raw_;
+    // Whether the integer items of lists in each set fit an Int64, and whether
+    // they fit a Uint64.
+    dstd::Vector<dstd::Pair<bool, bool>> set_fits_;
+    // The type and the sign flags of each bitwise slot.
+    dstd::Vector<dstd::Pair<TypeId, std::uint8_t>> bits_;
 };
 
 /// Default sketch width when AggSpec::param does not set one.
@@ -607,8 +985,38 @@ inline bool arg_beats(ArgDir dir, OrderKey by, std::int64_t row, OrderKey cur,
 /// either way.
 enum class ListKind { Sorted = 0, Top = 1, Bottom = 2 };
 
+/// Puts `text` in the place of `old`, whose room stays only while the text
+/// fills half of it.
+inline void replace_text(dstd::String& old, dstd::StringView text) {
+    if (text.size() <= old.capacity() && text.size() >= old.capacity() / 2) {
+        old.assign(text);
+        return;
+    }
+    dstd::String fresh(text);
+    old.swap(fresh);
+}
+
 using ListItem = dstd::Pair<OrderKey, dstd::String>;
 using ListItems = dstd::Vector<ListItem>;
+
+/// A list that a group keeps doubles until it has room for this many values,
+/// and then grows by a quarter, as most of a state can be such lists.
+inline constexpr std::size_t LIST_DOUBLES_TO = 16;
+/// The room that such a list gets for `need` values when it has less. That is
+/// all of its heap pages, so that the pool shows each time that it grows.
+template <class T>
+constexpr std::size_t list_room(std::size_t room, std::size_t need) {
+    const std::size_t grown = room < LIST_DOUBLES_TO
+                                  ? std::max<std::size_t>(2 * room, 1)
+                                  : room + room / 4;
+    return whole_pages(std::max(need, grown) * sizeof(T)) / sizeof(T);
+}
+template <class T>
+void grow_list(dstd::Vector<T>& list, std::size_t more) {
+    const std::size_t need = list.size() + more;
+    if (need > list.capacity())
+        list.reserve(list_room<T>(list.capacity(), need));
+}
 
 inline ArgDir list_dir(ListKind kind) {
     return kind == ListKind::Top ? ArgDir::Max : ArgDir::Min;
@@ -703,6 +1111,14 @@ inline constexpr std::size_t MIN_DYN_CELL_BYTES = 7;
 /// The growth of a blob read back that may hold any dyn cell.
 inline constexpr std::size_t DYN_GROWTH =
     std::max(DYN_SKETCH_GROWTH, sizeof(DynCell) / MIN_DYN_CELL_BYTES + 1);
+
+/// The most bytes that `blob` bytes of a state take while it is read back, the
+/// blob itself with them. `group` is what a group takes with empty cells.
+inline std::size_t agg_read_bytes(std::size_t blob, std::size_t growth,
+                                  std::size_t groups, std::size_t group) {
+    return dstd::bits::add_sat(dstd::bits::mul_sat(blob, 1 + growth),
+                               dstd::bits::mul_sat(groups, group));
+}
 
 /// The domain is this call's column's, which can differ between batches.
 struct DynSlot {
@@ -804,6 +1220,15 @@ class AggState : public dstd::HeapObject {
     dstd::Vector<dstd::String> field_timezone;
     std::size_t nf = 0;
     bool inited = false;
+
+    /// The answers of @ref agg_sketches and @ref agg_list_growth. Whoever
+    /// changes what a group holds calls changed().
+    mutable dstd::Optional<AggSketches> kept_sketches;
+    mutable dstd::Optional<AggListGrowth> kept_lists;
+    void changed() {
+        kept_sketches.reset();
+        kept_lists.reset();
+    }
 
     // Composite key over N columns: each column keeps its own type (Int64
     // stays Int64, String stays String) - `key_is_bytes[k]` selects which of
@@ -912,7 +1337,6 @@ class AggState : public dstd::HeapObject {
     // the min of a signed field, the max of an unsigned one.
     bool light_hides_top(std::size_t f) const {
         const std::uint8_t m = light_mask[f];
-        if ((m & (LIGHT_SUM | LIGHT_MIN | LIGHT_MAX)) == 0) return false;
         switch (field_domain[f]) {
             case FieldStatDomain::I64:
                 return (m & LIGHT_MIN) == 0;
@@ -922,6 +1346,55 @@ class AggState : public dstd::HeapObject {
                 return false;
         }
         return false;
+    }
+    /// Whether `op` reads no more of a field stat than its count: what else it
+    /// needs of the values is in arrays of its own.
+    static bool reads_count_alone(AggOp op) {
+        using enum AggOp;
+        static_assert(AGG_OP_LAST == BitwiseXor,
+                      "name a new op here if it reads more than the count");
+        switch (op) {
+            case Sum:
+            case Min:
+            case Max:
+            case Mean:
+            case Var:
+            case Std:
+            case Skew:
+            case Kurt:
+            case SumSq:
+            case SkewUnbiased:
+            case KurtUnbiased:
+            case Pct:
+            case Hist:
+                return false;
+            default:
+                return true;
+        }
+    }
+    /// Whether every reducer reads only what a light row keeps: a count, sum,
+    /// mean, min or max, and a variance or standard deviation through the
+    /// moment words.
+    bool has_light_form() const {
+        return !has_sketch &&
+               std::all_of(specs.begin(), specs.end(), [](const AggSpec& sp) {
+                   return reads_count_alone(sp.op) || sp.op == AggOp::Sum ||
+                          sp.op == AggOp::Mean || sp.op == AggOp::Min ||
+                          sp.op == AggOp::Max || sp.op == AggOp::Var ||
+                          sp.op == AggOp::Std;
+               });
+    }
+    /// Whether a light cell of field `fld` keeps all of `f`.
+    bool light_holds(std::size_t fld, const FieldStat& f) const {
+        return f.n == 0 ||
+               (!f.wide && !f.no_spread && f.domain == field_domain[fld]);
+    }
+    /// Whether no reducer reads more of a field than its count.
+    bool only_counts() const {
+        return nf != 0 &&
+               std::all_of(specs.begin(), specs.end(), [](const AggSpec& sp) {
+                   return reads_count_alone(sp.op);
+               });
     }
     // The cell layout from the specs; the state must hold no group yet.
     void init_light() {
@@ -1950,6 +2423,16 @@ class AggState : public dstd::HeapObject {
     // rows), reserved once the first group arrives, so the per-group arrays
     // are allocated once and not regrown (and freed) as the groups come in.
     std::size_t groups_hint = 0;
+    /// The most groups that a state which gets no rows can hold, or 0 when that
+    /// is not known.
+    std::size_t most_groups = 0;
+    /// The groups that the arrays get room for when `groups` do not fit, with
+    /// `most_groups` known: never much more than twice as many as there are.
+    std::size_t grown_groups(std::size_t groups) const {
+        std::size_t room = most_groups;
+        while (room / 2 >= groups) room /= 2;
+        return std::max(room, groups);
+    }
     /// Rows a caller folds in several calls, so the direct table is sized as
     /// for one call over all of them. Zero: the rows of each call.
     std::int64_t rows_hint = 0;
@@ -1961,7 +2444,7 @@ class AggState : public dstd::HeapObject {
     void reserve_groups(std::size_t h) {
         next_in_bucket.reserve(h);
         key_buckets.reserve(h);
-        reserve_slots(h, memory::explicit_hard_cap() != 0);
+        reserve_slots(h, most_groups != 0 || memory::explicit_hard_cap() != 0);
     }
     /// The per-group arrays, less those that look a key up.
     void reserve_slots(std::size_t h, bool all) {
@@ -2117,6 +2600,13 @@ class AggState : public dstd::HeapObject {
                                                 : (row[0] >> fld) & 1;
     }
 
+    /// Counts a value of field `fld`, of which the light form keeps no more.
+    void light_add_count(std::size_t g, std::size_t fld) {
+        std::uint64_t* row = light.data() + g * light_stride;
+        if (fld < 64) row[0] |= std::uint64_t{1} << fld;
+        if ((light_mask[fld] & LIGHT_N) != 0) ++row[light_off[fld]];
+    }
+
     /// The word of light `cell` (LIGHT_SUM, LIGHT_MIN or LIGHT_MAX) of field
     /// `fld` in group `g`, which is 0 where the group holds no value. The
     /// field must keep that cell.
@@ -2270,6 +2760,8 @@ class AggState : public dstd::HeapObject {
         if (groups_hint != 0 && ngroups() == 0) {
             reserve_groups(groups_hint);
             groups_hint = 0;
+        } else if (most_groups != 0 && counts.size() == counts.capacity()) {
+            reserve_groups(grown_groups(counts.size() + 1));
         }
         [[maybe_unused]] auto [it, fresh] =
             key_buckets.try_emplace(static_cast<std::uint64_t>(h), -1);
@@ -2573,13 +3065,13 @@ class AggState : public dstd::HeapObject {
                     (fl_first_idx[d] < 0 || ofi < fl_first_idx[d])) {
                     fl_first_idx[d] = ofi;
                     fl_first[d] = other.fl_first[s];
-                    fl_first_s[d] = other.fl_first_s[s];
+                    replace_text(fl_first_s[d], other.fl_first_s[s]);
                 }
                 const std::int64_t oli = other.fl_last_idx[s];
                 if (oli > fl_last_idx[d]) {
                     fl_last_idx[d] = oli;
                     fl_last[d] = other.fl_last[s];
-                    fl_last_s[d] = other.fl_last_s[s];
+                    replace_text(fl_last_s[d], other.fl_last_s[s]);
                 }
             }
         }
@@ -2609,8 +3101,9 @@ class AggState : public dstd::HeapObject {
                 arg_has[da + slot] = other.arg_has[sa + slot];
                 arg_row[da + slot] = other.arg_row[sa + slot];
                 for (int ri : reprs)
-                    arg_repr[dr + static_cast<std::size_t>(ri)] =
-                        other.arg_repr[sr + static_cast<std::size_t>(ri)];
+                    replace_text(
+                        arg_repr[dr + static_cast<std::size_t>(ri)],
+                        other.arg_repr[sr + static_cast<std::size_t>(ri)]);
             }
         }
         if (has_apos) {
@@ -2654,6 +3147,7 @@ class AggState : public dstd::HeapObject {
             for (std::size_t slot = 0; slot < n_qv; ++slot) {
                 dstd::Vector<double>& dst = qv[dq + slot];
                 const dstd::Vector<double>& src = other.qv[sq + slot];
+                grow_list(dst, src.size());
                 dst.insert(dst.end(), src.begin(), src.end());
             }
         }
@@ -2680,8 +3174,11 @@ class AggState : public dstd::HeapObject {
                 ListItems& dst = lst[dl + slot];
                 const ListItems& src = other.lst[sl2 + slot];
                 if (src.empty()) continue;
+                grow_list(dst, src.size());
                 dst.insert(dst.end(), src.begin(), src.end());
-                list_bound(dst, lst_kind[slot], lst_k[slot]);
+                // The readout sorts a list that is not too long.
+                if (lst_k[slot] > 0 && dst.size() > lst_k[slot])
+                    list_bound(dst, lst_kind[slot], lst_k[slot]);
             }
         }
         if (has_ss) {

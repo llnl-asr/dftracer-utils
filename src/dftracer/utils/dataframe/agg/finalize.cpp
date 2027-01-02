@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <set>
 #include <string>
 #include <utility>
@@ -118,7 +119,8 @@ Series temporal_column(const DataType& t, dstd::Span<const std::int64_t> v,
                          v.data(), n, validity);
 }
 
-// The value column of field `fi` as agg_output_type sees it.
+}  // namespace
+
 DataType field_data_type(const AggState& st, int fi) {
     if (fi < 0) return scalar(TypeId::Unknown);
     const std::size_t i = static_cast<std::size_t>(fi);
@@ -133,8 +135,11 @@ DataType field_data_type(const AggState& st, int fi) {
     if (id == TypeId::Timestamp)
         dt.set_timezone(i < st.field_timezone.size() ? st.field_timezone[i]
                                                      : dstd::String());
+    dt.set_json(i < st.field_json.size() && st.field_json[i] != 0);
     return dt;
 }
+
+namespace {
 
 // A FixedSizeBinary/Decimal128/Decimal256 group key column: each group's
 // value is already `key_byte_width` raw bytes in skey_cols. dftu_series_
@@ -202,9 +207,25 @@ Series set_text_column(const AggState& st, std::size_t s, std::int64_t ng) {
     return std::move(out).finish();
 }
 
+// Whether the 32-bit offsets of the list column of spec `s` can count `items`
+// values. Else the error is in `st`, and any column takes the place.
+bool list_fits(const AggState& st, std::size_t s, std::size_t items) {
+    std::uint64_t most = std::numeric_limits<std::int32_t>::max();
+#if DFTRACER_UTILS_TEST_PROBES
+    if (const std::uint64_t set = agg_size_probe().list_column) most = set;
+#endif
+    if (items <= most) return true;
+    st.udaf_note(dstd::Error::from_format<
+                 "group_by: the lists of column '{}' hold {} values, more than "
+                 "the {} of one column">(dstd::Condition::InvalidArgument,
+                                         st.specs[s].out, items, most));
+    return false;
+}
+
 // One list<string> column from a per-group vector of already-ordered reprs,
 // the text written once into the child column.
-Series strings_list(dstd::Span<const dstd::Vector<dstd::String>> rows) {
+Series strings_list(const AggState& st, std::size_t s,
+                    dstd::Span<const dstd::Vector<dstd::String>> rows) {
     dstd::Vector<std::int32_t> off;
     off.reserve(rows.size() + 1);
     off.push_back(0);
@@ -215,6 +236,8 @@ Series strings_list(dstd::Span<const dstd::Vector<dstd::String>> rows) {
         for (const dstd::String& v : row) total += v.size();
         off.push_back(static_cast<std::int32_t>(items));
     }
+    if (!list_fits(st, s, items))
+        return Series::nulls(TypeId::String, st.ngroups());
     TextWriter text(TypeId::String, items, total);
     for (const dstd::Vector<dstd::String>& row : rows)
         for (const dstd::String& v : row) {
@@ -364,6 +387,8 @@ Series set_list_column(const AggState& st, std::size_t spec, std::int64_t ng) {
         n += static_cast<std::int64_t>(sorted.size());
         off.push_back(static_cast<std::int32_t>(n));
     }
+    if (!list_fits(st, spec, static_cast<std::size_t>(n)))
+        return Series::nulls(TypeId::String, ng);
     const DataType elem =
         slot >= 0 && static_cast<std::size_t>(slot) < st.set_elem_type.size()
             ? st.set_elem_type[static_cast<std::size_t>(slot)]
@@ -554,6 +579,12 @@ static DataFrame finalize_columns(const AggState& st_in,
         const FieldStatDomain dom =
             fi >= 0 ? st.field_domain[static_cast<std::size_t>(fi)]
                     : FieldStatDomain::I64;
+        // Puts nulls in the place of a list column of too many values.
+        const auto refused = [&](std::size_t items) {
+            if (list_fits(st, s, items)) return false;
+            out.columns.push_back(Series::nulls(TypeId::String, ng));
+            return true;
+        };
         // The validity of a column that needs every value of its field, empty
         // when no group lost its spread.
         auto spread_validity = [&]() -> dstd::Vector<std::uint8_t> {
@@ -606,6 +637,7 @@ static DataFrame finalize_columns(const AggState& st_in,
                 }
                 off.push_back(static_cast<std::int32_t>(lo.size()));
             }
+            if (refused(lo.size())) continue;
             const std::int64_t nb = static_cast<std::int64_t>(lo.size());
             dstd::Vector<Series> fields;
             fields.push_back(Series::flat(TypeId::Float64, lo.data(), nb));
@@ -837,7 +869,7 @@ static DataFrame finalize_columns(const AggState& st_in,
                 for (const auto& [h, val] : st.kmv[ks]) row.push_back(val);
                 std::sort(row.begin(), row.end());
             }
-            out.columns.push_back(strings_list(rows));
+            out.columns.push_back(strings_list(st, s, rows));
         } else if (sp.op == AggOp::ListSorted || sp.op == AggOp::TopK ||
                    sp.op == AggOp::BottomK) {
             const int slot = st.spec_lst[s];
@@ -853,7 +885,7 @@ static DataFrame finalize_columns(const AggState& st_in,
                 row.reserve(items.size());
                 for (auto& [by, repr] : items) row.push_back(std::move(repr));
             }
-            out.columns.push_back(strings_list(rows));
+            out.columns.push_back(strings_list(st, s, rows));
         } else if (sp.op == AggOp::ApproxTopK) {
             // list<struct{value, count}>, heaviest first, value breaking ties.
             const int slot = st.spec_ss[s];
@@ -880,6 +912,7 @@ static DataFrame finalize_columns(const AggState& st_in,
                 }
                 off.push_back(static_cast<std::int32_t>(vals.size()));
             }
+            if (refused(vals.size())) continue;
             const std::int64_t nv = static_cast<std::int64_t>(vals.size());
             dstd::Vector<Series> fields;
             fields.push_back(text_column<dstd::String>(TypeId::String, vals));

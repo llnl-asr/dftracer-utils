@@ -348,7 +348,8 @@ _EAGER_SHAPES = {
 }
 
 
-# In memory each of these needs over 64 MiB.
+# In memory each of these needs over 64 MiB, but `sorted` fits in 32 MiB on one
+# thread and in 48 MiB on eight.
 @pytest.mark.parametrize("threads", ["1", "8"])
 @pytest.mark.parametrize(
     ("shape", "mib"),
@@ -363,7 +364,8 @@ def test_an_eager_group_by_past_the_hard_cap_gives_the_answer(shape, mib, thread
         return
     got, spills = last.rsplit(" ", 1)
     assert got == free
-    if shape != "sorted" or mib < 64:
+    fits = shape == "sorted" and mib >= (32 if threads == "1" else 48)
+    if not fits:
         assert spills == "1"
 
 
@@ -590,7 +592,8 @@ def test_a_write_past_the_hard_cap_gives_the_file_or_a_memory_error(shape):
 
 # A sort that somebody reads later holds the memory that a sort in a callback
 # needs. The callback has the only Python lane, so the reader goes on just when
-# the wait lets the GIL go.
+# the wait lets the GIL go. The budget of the callback is less than its rows, so
+# its sort goes to disk and needs room to merge.
 _WAIT_IN_CALLBACK = """
 import threading
 import time
@@ -613,7 +616,7 @@ started = threading.Event()
 
 @dft.udf(batch=True, returns=np.int64)
 def with_query(x):
-    plan = wide.lazy().memory_budget(64 * MIB).filter(col("k") >= 0).sort("k")
+    plan = wide.lazy().memory_budget(16 * MIB).filter(col("k") >= 0).sort("k")
     start = time.monotonic()
     started.set()
     ends.append([k for block in plan.stream(1024) for k in block["k"].to_list()])

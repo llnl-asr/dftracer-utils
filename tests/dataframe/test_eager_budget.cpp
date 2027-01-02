@@ -8,6 +8,7 @@
 #include <dataframe/cap_guard.h>
 #include <dataframe/disk_room.h>
 #include <dataframe/frame_values.h>
+#include <dataframe/heap_room.h>
 #include <dataframe/peak_sampler.h>
 #include <dataframe/spill_slot.h>
 #include <dataframe/total_udaf.h>
@@ -675,6 +676,35 @@ TEST_CASE("a group by of rows too wide to sample goes to disk") {
     const std::uint64_t runs = ops::group_columns_runs();
     check_same(ok(df.group_by(keys, aggs)), want);
     CHECK(ops::group_columns_runs() == runs + 1);
+}
+
+TEST_CASE("a group by with no folder for its files gives rows or an error") {
+    const DataFrame df = input(200'000, 200'000);
+    const dstd::Vector<GroupAgg> aggs{agg(Agg::Sum, "v", "sum")};
+    const DataFrame want = ok(df.group_by(Names{"k"}, aggs));
+    const SpillDir dir;
+    // A file stands where the folder should be.
+    const dstd::Path taken = dir.dir.path() / "taken";
+    ok(dstd::fs::write_file(taken, "x"));
+    const dftu_utils_test::ScopedEnv none("DFTRACER_UTILS_SPILL_DIR",
+                                          (taken / "spill").c_str());
+    check_same(ok(df.group_by(Names{"k"}, aggs)), want);
+    bool has_rows = false;
+    bool has_error = false;
+    for (std::size_t room = 2 * MIB; room <= 128 * MIB; room *= 2) {
+        CAPTURE(room);
+        const CapGuard guard(cap_with(room));
+        const auto got = df.group_by(Names{"k"}, aggs);
+        if (got) {
+            check_same(*got, want);
+            has_rows = true;
+        } else {
+            CHECK(!got.error().message().empty());
+            has_error = true;
+        }
+    }
+    CHECK(has_rows);
+    if (memory::config().backend != memory::Backend::System) CHECK(has_error);
 }
 
 #if DFTRACER_UTILS_TEST_PROBES

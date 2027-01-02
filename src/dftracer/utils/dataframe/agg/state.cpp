@@ -71,15 +71,18 @@ TypeId bw_type_meet(TypeId a, TypeId b, std::uint8_t& sign) {
 
 dstd::Error bw_refusal(AggOp op);
 
-// Slot `slot` of `st` meets a part of type `t` with sign flags `sign`. A
-// negative value and one past INT64_MAX meet as floats, which no bitwise op
+// A negative value and one past INT64_MAX meet as floats, which no bitwise op
 // takes.
+bool bw_clash(std::uint8_t sign) {
+    return (sign & (BW_NEG | BW_BIG)) == (BW_NEG | BW_BIG);
+}
+
+// Slot `slot` of `st` meets a part of type `t` with sign flags `sign`.
 void bw_meet(AggState& st, std::size_t slot, TypeId t, std::uint8_t sign) {
     std::uint8_t& s = st.bw_sign[slot];
     s |= sign;
     st.bw_type[slot] = bw_type_meet(st.bw_type[slot], t, s);
-    if ((s & (BW_NEG | BW_BIG)) == (BW_NEG | BW_BIG))
-        st.udaf_note(bw_refusal(st.bw_op[slot]));
+    if (bw_clash(s)) st.udaf_note(bw_refusal(st.bw_op[slot]));
 }
 
 dstd::Error bw_refusal(AggOp op) {
@@ -195,6 +198,12 @@ void fs_add(FieldStat& fs, const Series& c, std::int64_t i, FieldStatDomain d) {
         default:
             fs.add(read_i64(c, i));
     }
+}
+
+// Whether a value of an integer column has the top bit of its domain.
+bool has_top_bit(const Series& c, std::int64_t i, FieldStatDomain d) {
+    if (d == FieldStatDomain::I64) return read_i64(c, i) < 0;
+    return d == FieldStatDomain::U64 && read_u64(c, i) >> 63 != 0;
 }
 
 // Generic string form of a cell, for ArgMax's repr and SetUnion's values:
@@ -348,11 +357,18 @@ AggStatePtr agg_new(dstd::Vector<AggSpec> specs, dstd::Vector<AggDynSpec> dyn) {
     return s;
 }
 
+AggStatePtr agg_new_like(const AggState& st) {
+    AggStatePtr out = agg_new(st.specs, st.dyn_specs);
+    if (st.has_udaf) out->udaf_adopt(st);
+    return out;
+}
+
 void agg_open_global_group(AggState& st) {
-    if (st.nkeys == 0 && st.ngroups() == 0)
-        st.find_or_add_group([](std::size_t) { return std::int64_t{0}; },
-                             [](std::size_t) { return dstd::StringView{}; },
-                             [](std::size_t) { return false; });
+    if (st.nkeys != 0 || st.ngroups() != 0) return;
+    st.changed();
+    st.find_or_add_group([](std::size_t) { return std::int64_t{0}; },
+                         [](std::size_t) { return dstd::StringView{}; },
+                         [](std::size_t) { return false; });
 }
 
 dstd::Result<void> agg_accumulate(AggState& st,
@@ -991,26 +1007,15 @@ std::int64_t slow_group_words(AggState& st, dstd::Span<const PlainKey> k,
         [](std::size_t) { return false; });
 }
 
-// Every reducer is a count, sum, mean, min, max or one of `Others`.
-template <AggOp... Others>
-bool has_light_ops(const AggState& st) {
+// Every reducer is a count, sum, mean, min, max or a sketch.
+bool light_reducers(const AggState& st) {
     for (const AggSpec& sp : st.specs)
         if (sp.op != AggOp::Count && sp.op != AggOp::CountValid &&
             sp.op != AggOp::Sum && sp.op != AggOp::Mean &&
-            sp.op != AggOp::Min && sp.op != AggOp::Max &&
-            ((sp.op != Others) && ...))
+            sp.op != AggOp::Min && sp.op != AggOp::Max && sp.op != AggOp::Pct &&
+            sp.op != AggOp::Hist)
             return false;
     return true;
-}
-
-bool light_reducers(const AggState& st) {
-    return has_light_ops<AggOp::Pct, AggOp::Hist>(st);
-}
-
-// Every reducer reads only what a light row keeps: count, sum, mean, min and
-// max, and a variance or standard deviation through the moment words.
-bool light_cells(const AggState& st) {
-    return has_light_ops<AggOp::Var, AggOp::Std>(st);
 }
 
 // The tables of one summed column as a row loop reads them: the loop takes
@@ -1071,8 +1076,7 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
     const std::size_t nf = st.nf;
     // The higher moments are computed only when a reducer reads them; with
     // none, a fresh state takes the light accumulators.
-    if (light_cells(st) && st.ngroups() == 0 && st.fstats.empty() &&
-        !st.has_sketch) {
+    if (st.has_light_form() && st.ngroups() == 0 && st.fstats.empty()) {
         st.light_on = true;
         st.init_light();
     }
@@ -1141,13 +1145,8 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
     bool all_fixed = nk >= 1 && nk <= 3;
     for (const PlainKey& kk : k) all_fixed &= !kk.is_str;
     const bool any_float = any_float_key(k);
-    constexpr std::uint64_t MOST_SPAN = std::uint64_t{1} << 26;
     const std::uint64_t limit =
-        std::min(static_cast<std::uint64_t>(
-                     std::max<std::int64_t>(end - begin, st.rows_hint)) *
-                         4 +
-                     1024,
-                 MOST_SPAN);
+        direct_limit(std::max<std::int64_t>(end - begin, st.rows_hint));
     if (all_fixed && st.direct_refused <= limit && end > begin) {
         std::uint64_t lo[3], hi[3];
         bool any = false;
@@ -1201,7 +1200,7 @@ bool accumulate_plain(AggState& st, dstd::Span<const Series* const> keys,
             bool fits = true;
             for (std::size_t j = 0; j < nk && fits; ++j) {
                 const std::uint64_t w = hi[j] - lo[j] + 1;
-                fits = w != 0 && total <= MOST_SPAN / w;
+                fits = w != 0 && total <= MOST_DIRECT / w;
                 total *= w;
             }
             if (fits && total <= limit) {
@@ -2329,6 +2328,13 @@ TypeId int_of(FieldStatDomain d) {
     return d == FieldStatDomain::U64 ? TypeId::Uint64 : TypeId::Int64;
 }
 
+// Integer key k of `st`, whose cells have 64 bits, where it meets keys of the
+// other width `t`: the type of the result must hold both.
+void widen_int_key(AggState& st, std::size_t k, TypeId t) {
+    if (st.key_type[k] != t && int_type(st.key_type[k]) && int_type(t))
+        st.key_type[k] = int_of(st.key_domain[k]);
+}
+
 }  // namespace
 
 template <class T>
@@ -2440,35 +2446,27 @@ void size_key_forms(AggState& st) {
     st.key_decimal_scale.resize(st.nkeys);
 }
 
-// Key k of `st` in the form a column of `c`'s type gives it.
-dstd::Result<void> set_key_form(AggState& st, std::size_t k, const Series& c) {
-    const TypeId kt = c.type();
-    if (!is_group_key_type(kt))
+// Key k of `st` in the form a column of type `t` gives it.
+dstd::Result<void> set_key_form(AggState& st, std::size_t k,
+                                const DataType& t) {
+    if (!is_group_key_type(t.id))
         return common::make_error<
             "group_by: key column type '{}' is not supported as a group key "
             "(no int64/double domain to hash it in)">(
-            common::ErrorCode::InvalidArgument, type_name(kt));
-    st.key_is_bytes[k] = is_bytes_key_type(kt) ? 1 : 0;
-    st.key_domain[k] = col_domain(kt);
-    st.key_type[k] = kt;
-    st.key_json[k] = c.is_json() ? 1 : 0;
-    st.key_time_unit[k] = TimeUnit{};
-    st.key_timezone[k].clear();
+            common::ErrorCode::InvalidArgument, type_name(t.id));
+    st.key_is_bytes[k] = is_bytes_key_type(t.id) ? 1 : 0;
+    st.key_domain[k] = col_domain(t.id);
+    st.key_type[k] = t.id;
+    st.key_json[k] = t.is_json() ? 1 : 0;
+    st.key_time_unit[k] = is_timed_type(t.id) ? t.time_unit() : TimeUnit{};
+    st.key_timezone[k] = dstd::String(t.timezone());
     st.key_byte_width[k] = 0;
-    st.key_decimal_precision[k] = 0;
-    st.key_decimal_scale[k] = 0;
-    if (is_timed_type(kt)) {
-        const DataType dt = c.data_type();
-        st.key_time_unit[k] = dt.time_unit();
-        st.key_timezone[k] = dt.timezone();
-    } else if (kt == TypeId::FixedSizeBinary || kt == TypeId::Decimal128 ||
-               kt == TypeId::Decimal256) {
-        const DataType dt = c.data_type();
+    if (t.id == TypeId::FixedSizeBinary || t.id == TypeId::Decimal128 ||
+        t.id == TypeId::Decimal256)
         st.key_byte_width[k] = static_cast<std::int32_t>(
-            byte_width(kt, dt.fixed_size()).value_or(0));
-        st.key_decimal_precision[k] = dt.decimal_precision();
-        st.key_decimal_scale[k] = dt.decimal_scale();
-    }
+            byte_width(t.id, t.fixed_size()).value_or(0));
+    st.key_decimal_precision[k] = t.decimal_precision();
+    st.key_decimal_scale[k] = t.decimal_scale();
     return {};
 }
 
@@ -2515,21 +2513,16 @@ dstd::Result<void> string_field_ops(const AggState& st, std::size_t fj) {
     return {};
 }
 
-// Field fj of `st` in the form a value column of `c`'s type gives it.
-void set_field_form(AggState& st, std::size_t fj, const Series& c) {
-    const TypeId t = c.type();
-    st.field_domain[fj] = col_domain(t);
-    st.field_type[fj] = t;
-    st.field_time_unit[fj] = TimeUnit::Micro;
-    st.field_timezone[fj].clear();
-    if (is_timed_type(t)) {
-        const DataType dt = c.data_type();
-        st.field_time_unit[fj] = dt.time_unit();
-        st.field_timezone[fj] = dt.timezone();
-    }
-    st.field_is_str[fj] = is_text_field_type(t) ? 1 : 0;
+// Field fj of `st` in the form a value column of type `t` gives it.
+void set_field_form(AggState& st, std::size_t fj, const DataType& t) {
+    const bool is_timed = is_timed_type(t.id);
+    st.field_domain[fj] = col_domain(t.id);
+    st.field_type[fj] = t.id;
+    st.field_time_unit[fj] = is_timed ? t.time_unit() : TimeUnit::Micro;
+    st.field_timezone[fj] = dstd::String(t.timezone());
+    st.field_is_str[fj] = is_text_field_type(t.id) ? 1 : 0;
     if (st.field_json.size() < st.nf) st.field_json.resize(st.nf, 0);
-    st.field_json[fj] = c.is_json() ? 1 : 0;
+    st.field_json[fj] = t.is_json() ? 1 : 0;
 }
 
 bool json_field(const AggState& st, std::size_t fj) {
@@ -2620,7 +2613,9 @@ bool same_unit(const DataType& a, const DataType& b) {
     if (a.id != b.id) return !has_unit(a.id) && !has_unit(b.id);
     return a.time_unit() == b.time_unit() &&
            a.timezone_id() == b.timezone_id() &&
-           a.decimal_scale() == b.decimal_scale();
+           a.decimal_scale() == b.decimal_scale() &&
+           (a.id != TypeId::FixedSizeBinary ||
+            a.fixed_size() == b.fixed_size());
 }
 
 // The type of key k of `st`, as far as the raw values depend on it.
@@ -2630,13 +2625,15 @@ DataType key_unit(const AggState& st, std::size_t k) {
     if (k < st.key_timezone.size()) t.set_timezone(st.key_timezone[k]);
     if (k < st.key_decimal_scale.size())
         t.set_decimal(st.key_decimal_precision[k], st.key_decimal_scale[k]);
+    if (k < st.key_byte_width.size()) t.set_fixed_size(st.key_byte_width[k]);
     t.set_json(json_key(st, k));
     return t;
 }
 
 bool same_key_form(const AggState& a, std::size_t k, const DataType& t) {
     return a.key_type[k] == t.id && json_key(a, k) == t.is_json() &&
-           (!has_unit(t.id) || same_unit(key_unit(a, k), t));
+           ((!has_unit(t.id) && t.id != TypeId::FixedSizeBinary) ||
+            same_unit(key_unit(a, k), t));
 }
 
 bool same_field_form(const AggState& a, const AggState& b, std::size_t fj) {
@@ -2780,14 +2777,25 @@ dstd::StringView raw_form_name(RawForm form) {
     return form == RawForm::Text ? "text" : "JSON values";
 }
 
+// Whether raw values of form `from` are made again for form `to`.
+bool raw_changes(RawForm from, RawForm to) {
+    return from != to && from != RawForm::Unknown &&
+           !(raw_int(from) && raw_int(to));
+}
+
+void set_elem_type(AggState& st, std::size_t slot, const DataType& type) {
+    st.set_elem_type[slot] = type;
+    for (std::size_t s = 0; s < st.specs.size(); ++s)
+        if (st.spec_set[s] == static_cast<int>(slot) && set_typed(st.specs[s]))
+            st.specs[s].param = 1.0 + static_cast<double>(type.id);
+}
+
 // The texts of value column `vc` in every state that reads it as text, in
 // form `to`.
 dstd::Result<void> raw_to(AggState& st, std::size_t vc, RawForm to) {
     const RawForm from = st.raw_form[vc];
     st.raw_form[vc] = to;
-    if (from == to || from == RawForm::Unknown ||
-        (raw_int(from) && raw_int(to)))
-        return {};
+    if (!raw_changes(from, to)) return {};
     const auto col = static_cast<std::int32_t>(vc);
     dstd::Vector<dstd::StringView> vs;
     // The texts `text_of` reads from the items of `cell`, in form `to`.
@@ -2817,15 +2825,8 @@ dstd::Result<void> raw_to(AggState& st, std::size_t vc, RawForm to) {
         });
     // A typed set lists its elements in the type they meet in.
     const TypeId elem = to == RawForm::Float ? TypeId::Float64 : TypeId::String;
-    for (std::size_t slot = 0; slot < st.n_set; ++slot) {
-        if (st.set_val_col[slot] != col) continue;
-        st.set_elem_type[slot] = DataType{};
-        st.set_elem_type[slot].id = elem;
-        for (std::size_t sp = 0; sp < st.specs.size(); ++sp)
-            if (st.spec_set[sp] == static_cast<int>(slot) &&
-                set_typed(st.specs[sp]))
-                st.specs[sp].param = 1.0 + static_cast<double>(elem);
-    }
+    for (std::size_t slot = 0; slot < st.n_set; ++slot)
+        if (st.set_val_col[slot] == col) set_elem_type(st, slot, scalar(elem));
     // The k smallest hashes of a full sketch say nothing of the smallest
     // hashes under other texts.
     dstd::Vector<bool> counts(st.n_kmv, false);
@@ -3024,15 +3025,18 @@ dstd::Result<void> unit_clash(dstd::StringView what, std::size_t at, TypeId a,
                               TypeId b) {
     return common::make_error<
         "group_by: {} column {} is {} in one part and {} (or another unit, "
-        "zone or scale) in another">(common::ErrorCode::InvalidArgument, what,
-                                     at, type_name(a), type_name(b));
+        "zone, scale or width) in another">(common::ErrorCode::InvalidArgument,
+                                            what, at, type_name(a),
+                                            type_name(b));
 }
 
 // Whether key k of `st` holds values that cannot sit beside those of `t`.
 bool key_unit_clash(const AggState& st, std::size_t k, const DataType& t) {
     if (st.key_type[k] == TypeId::Unknown || t.id == TypeId::Unknown)
         return false;
-    return (has_unit(st.key_type[k]) || has_unit(t.id)) &&
+    const bool is_sized = st.key_type[k] == TypeId::FixedSizeBinary &&
+                          t.id == TypeId::FixedSizeBinary;
+    return (is_sized || has_unit(st.key_type[k]) || has_unit(t.id)) &&
            !same_unit(key_unit(st, k), t) && !key_blank(st, k);
 }
 
@@ -3155,12 +3159,14 @@ dstd::Result<void> meet_set_items(AggState& st, std::size_t s,
         same_unit(held, now)) {
         const FieldStatDomain dom = col_domain(now.id);
         if (!int_type(now.id) || dom == col_domain(held.id)) return {};
+        const bool is_blank = set_blank(st, slot);
         const auto past_held = [&](std::int64_t i) {
-            return dom == FieldStatDomain::U64 ? read_u64(read, i) >> 63 != 0
-                                               : read_i64(read, i) < 0;
+            return is_blank ||
+                   (dom == FieldStatDomain::U64 ? read_u64(read, i) >> 63 != 0
+                                                : read_i64(read, i) < 0);
         };
         if (!any_set_item(values, items, begin, end, past_held)) return {};
-        fits = set_fits(st, slot, dom);
+        fits = is_blank || set_fits(st, slot, dom);
     } else {
         if (!any_set_item(values, items, begin, end,
                           [](std::int64_t) { return true; }))
@@ -3201,16 +3207,20 @@ dstd::Result<void> meet_sets(AggState& into,
         if (a == b || set_blank(other, slot)) continue;
         const bool ints = int_type(a.id) && int_type(b.id);
         if (ints
-                ? col_domain(a.id) == col_domain(b.id) ||
-                      set_fits(other, slot, col_domain(a.id))
+                ? col_domain(a.id) == col_domain(b.id)
                 : !has_unit(a.id) && set_text_type(a.id) == set_text_type(b.id))
             continue;
-        const bool fits =
-            std::all_of(held.begin(), held.end(), [&](const AggState* st) {
-                return ints ? set_fits(*st, slot, col_domain(b.id))
-                            : set_blank(*st, slot);
-            });
-        if (!fits)
+        const auto all_held = [&](const auto& is) {
+            return std::all_of(held.begin(), held.end(),
+                               [&](const AggState* st) { return is(*st); });
+        };
+        const bool is_blank =
+            all_held([&](const AggState& st) { return set_blank(st, slot); });
+        if (!is_blank && ints && set_fits(other, slot, col_domain(a.id)))
+            continue;
+        if (!is_blank && !(ints && all_held([&](const AggState& st) {
+                               return set_fits(st, slot, col_domain(b.id));
+                           })))
             return common::make_error<
                 "agg_merge: set_union '{}' holds {} in one partial and {} (or "
                 "another unit, zone or scale) in the other">(
@@ -3286,7 +3296,8 @@ dstd::Result<void> widen_to_batch(AggState& st,
             continue;
         if (key_blank(st, k)) {
             size_key_forms(st);
-            if (dstd::Result<void> r = set_key_form(st, k, c); !r) return r;
+            if (dstd::Result<void> r = set_key_form(st, k, c.data_type()); !r)
+                return r;
             reform_blank_key(st, k);
             continue;
         }
@@ -3294,12 +3305,16 @@ dstd::Result<void> widen_to_batch(AggState& st,
         if (w == Widen::Float && int_type(st.key_type[k]) && int_type(t)) {
             const FieldStatDomain d = meet_batch_ints(st, KeySlot{k}, c);
             if (d != FieldStatDomain::F64) {
+                widen_int_key(st, k, t);
                 if (d != col_domain(t))
                     put(wide_keys, keys, k, c.cast(int_of(d)));
                 continue;
             }
         }
-        if (w == Widen::None) continue;
+        if (w == Widen::None) {
+            widen_int_key(st, k, t);
+            continue;
+        }
         if (dstd::Result<void> r = widen_key(st, k, w, t); !r) return r;
         if (json_key(st, k)) {
             dstd::Result<Series> text = to_json_series(c);
@@ -3320,13 +3335,14 @@ dstd::Result<void> widen_to_batch(AggState& st,
             continue;
         if (field_blank(st, fj)) {
             st.settle_light();
-            set_field_form(st, fj, c);
+            set_field_form(st, fj, c.data_type());
             if (dstd::Result<void> r = string_field_ops(st, fj); !r) return r;
             continue;
         }
         bool_field_meets(st, fj, t);
         if (t == TypeId::Bool && number_type(st.field_type[fj]) &&
             st.field_domain[fj] == FieldStatDomain::F64) {
+            field_to_f64(st, fj);
             put(wide_values, values, vc, c.cast(TypeId::Float64));
             continue;
         }
@@ -3384,14 +3400,14 @@ dstd::Result<void> widen_pair(AggState& a, AggState& b) {
         if (same_key_form(a, k, key_unit(b, k))) continue;
         const bool a_blank = key_blank(a, k);
         const bool b_blank = key_blank(b, k);
-        if (a_blank != b_blank) {
-            if (a_blank)
-                take_key_form(a, b, k);
-            else
+        if (a_blank || b_blank) {
+            if (b_blank)
                 take_key_form(b, a, k);
+            else
+                take_key_form(a, b, k);
             continue;
         }
-        if (a_blank || !key_typed(a, k) || !key_typed(b, k)) continue;
+        if (!key_typed(a, k) || !key_typed(b, k)) continue;
         const Widen wa = key_widen(a, k, b.key_type[k], json_key(b, k));
         const Widen wb = key_widen(b, k, a.key_type[k], json_key(a, k));
         if (wa == Widen::Clash || wb == Widen::Clash)
@@ -3401,10 +3417,13 @@ dstd::Result<void> widen_pair(AggState& a, AggState& b) {
             if (dstd::Result<void> r = key_to_json(b, k); !r) return r;
             continue;
         }
-        if (wa != Widen::Float && wb != Widen::Float) continue;
-        if (int_type(a.key_type[k]) && int_type(b.key_type[k]) &&
-            meet_pair_ints(a, b, KeySlot{k}))
+        if ((wa != Widen::Float && wb != Widen::Float) ||
+            (int_type(a.key_type[k]) && int_type(b.key_type[k]) &&
+             meet_pair_ints(a, b, KeySlot{k}))) {
+            widen_int_key(a, k, b.key_type[k]);
+            widen_int_key(b, k, a.key_type[k]);
             continue;
+        }
         if (dstd::Result<void> r = key_to_f64(a, k); !r) return r;
         if (dstd::Result<void> r = key_to_f64(b, k); !r) return r;
     }
@@ -3692,11 +3711,28 @@ void PartForms::put_raw(std::size_t vc, RawForm form, bool is_read) {
     raw_[vc].second |= is_read;
 }
 
-void PartForms::put_kind(dstd::Vector<dstd::Vector<Kind>>& kinds,
-                         std::size_t at, Kind kind) {
+void PartForms::put_kind(dstd::Vector<dstd::Vector<DataType>>& kinds,
+                         std::size_t at, const DataType& kind) {
     if (kinds.size() <= at) kinds.resize(at + 1);
-    if (std::find(kinds[at].begin(), kinds[at].end(), kind) == kinds[at].end())
+    if (std::none_of(
+            kinds[at].begin(), kinds[at].end(), [&](const DataType& seen) {
+                return seen.id == kind.id && seen.is_json() == kind.is_json() &&
+                       same_unit(seen, kind);
+            }))
         kinds[at].push_back(kind);
+}
+
+void PartForms::put_blank(dstd::Vector<DataType>& types, std::size_t at,
+                          const DataType& type) {
+    if (types.size() <= at) types.resize(at + 1);
+    if (types[at].id == TypeId::Unknown) types[at] = type;
+}
+
+void PartForms::put_bits(std::size_t slot, TypeId type, std::uint8_t sign) {
+    if (bits_.size() <= slot) bits_.resize(slot + 1, {TypeId::Unknown, 0});
+    auto& [held, flags] = bits_[slot];
+    flags |= sign;
+    held = bw_type_meet(held, type, flags);
 }
 
 void PartForms::put_unit(dstd::Vector<dstd::Vector<DataType>>& units,
@@ -3708,25 +3744,55 @@ void PartForms::put_unit(dstd::Vector<dstd::Vector<DataType>>& units,
         seen.push_back(type);
 }
 
+// The type of the elements of set slot `slot` in one state of all parts, none
+// when no state holds them. `form` is that of the texts of its column.
+dstd::Optional<DataType> PartForms::set_type(std::size_t slot,
+                                             RawForm form) const {
+    if (slot >= set_kinds_.size() || set_kinds_[slot].empty())
+        return slot < set_blanks_.size() ? set_blanks_[slot] : DataType{};
+    const dstd::Vector<DataType>& kinds = set_kinds_[slot];
+    const DataType& front = kinds.front();
+    if (kinds.size() == 1) return front;
+    if (form == RawForm::Float) return scalar(TypeId::Float64);
+    if (form == RawForm::Json) return scalar(TypeId::String);
+    const auto all = [&](const auto& is) {
+        return std::all_of(kinds.begin(), kinds.end(), is);
+    };
+    if (!all([](const DataType& t) { return int_type(t.id); }))
+        return all([&](const DataType& t) {
+            return set_text_type(t.id) == set_text_type(front.id) &&
+                   same_unit(t, front);
+        })
+                   ? dstd::Optional<DataType>(front)
+                   : dstd::nullopt;
+    const auto fits = [&](const DataType& t) {
+        return col_domain(t.id) == FieldStatDomain::U64
+                   ? form != RawForm::IntNeg && set_fits_[slot].second
+                   : form != RawForm::IntBig && set_fits_[slot].first;
+    };
+    const auto at = std::find_if(kinds.begin(), kinds.end(), fits);
+    if (at == kinds.end()) return dstd::nullopt;
+    return *at;
+}
+
 dstd::Result<void> PartForms::check_types(const AggState& st) const {
     // The first two kinds of a key or a field that one state refuses to hold.
-    const auto clash = [](dstd::Span<const Kind> kinds, auto is_text,
-                          bool meets_text) -> const Kind* {
+    const auto clash = [](dstd::Span<const DataType> kinds, auto is_text,
+                          bool meets_text) -> const DataType* {
         for (std::size_t b = 1; b < kinds.size(); ++b)
             for (std::size_t a = 0; a < b; ++a) {
-                const Kind &x = kinds[a], &y = kinds[b];
-                if (is_text(x.type) == is_text(y.type) &&
-                    x.is_json == y.is_json)
+                const DataType &x = kinds[a], &y = kinds[b];
+                if (is_text(x.id) == is_text(y.id) &&
+                    x.is_json() == y.is_json())
                     continue;
-                if (!meets_text || !has_json_text(x.type) ||
-                    !has_json_text(y.type))
+                if (!meets_text || !has_json_text(x.id) || !has_json_text(y.id))
                     return &y;
             }
         return nullptr;
     };
     for (std::size_t k = 0; k < key_kinds_.size(); ++k)
-        if (const Kind* c = clash(key_kinds_[k], is_bytes_key_type, true))
-            return key_clash(key_kinds_[k].front().type, k, c->type);
+        if (const DataType* c = clash(key_kinds_[k], is_bytes_key_type, true))
+            return key_clash(key_kinds_[k].front().id, k, c->id);
     const auto is_text = [](TypeId t) {
         const TypeId n = narrow_varwidth_type(t);
         return n == TypeId::String || n == TypeId::Binary;
@@ -3734,15 +3800,30 @@ dstd::Result<void> PartForms::check_types(const AggState& st) const {
     for (std::size_t fj = 0; fj < field_kinds_.size(); ++fj)
         if (clash(field_kinds_[fj], is_text, text_field_ops(st, fj)))
             return field_clash(st, fj);
-    for (std::size_t k = 0; k < key_units_.size(); ++k)
-        if (key_units_[k].size() > 1)
-            return unit_clash("key", k, key_units_[k][0].id,
-                              key_units_[k][1].id);
-    for (std::size_t vc = 0; vc < value_units_.size(); ++vc)
-        if (value_units_[vc].size() > 1)
-            return unit_clash("value", vc, value_units_[vc][0].id,
-                              value_units_[vc][1].id);
+    const auto one_unit = [](dstd::StringView what,
+                             const auto& units) -> dstd::Result<void> {
+        for (std::size_t at = 0; at < units.size(); ++at)
+            if (units[at].size() > 1)
+                return unit_clash(what, at, units[at][0].id, units[at][1].id);
+        return {};
+    };
+    if (dstd::Result<void> r = one_unit("key", key_units_); !r) return r;
+    if (dstd::Result<void> r = one_unit("value", value_units_); !r) return r;
+    for (std::size_t slot = 0; slot < set_kinds_.size(); ++slot)
+        if (!set_type(slot, set_form(st, slot)))
+            return common::make_error<
+                "group_by: a set_union of value column {} holds {} in one part "
+                "and {} (or another unit, zone or scale) in another">(
+                common::ErrorCode::InvalidArgument, st.set_val_col[slot],
+                type_name(set_kinds_[slot].front().id),
+                type_name(set_kinds_[slot].back().id));
+    for (std::size_t slot = 0; slot < bits_.size(); ++slot)
+        if (bw_clash(bits_[slot].second)) return bw_refusal(st.bw_op[slot]);
     return {};
+}
+
+RawForm PartForms::set_form(const AggState& st, std::size_t slot) const {
+    return raw_[static_cast<std::size_t>(st.set_val_col[slot])].first;
 }
 
 void PartForms::add(const AggState& st) {
@@ -3750,10 +3831,13 @@ void PartForms::add(const AggState& st) {
         if (std::ranges::any_of(st.nkey_cols[k],
                                 [](std::uint8_t null) { return null != 0; }))
             put_key(k, HeldNull);
-        if (key_blank(st, k)) continue;
+        if (key_blank(st, k)) {
+            put_blank(key_blanks_, k, key_unit(st, k));
+            continue;
+        }
         const TypeId t = st.key_type[k];
         if (key_typed(st, k)) {
-            put_kind(key_kinds_, k, {t, json_key(st, k)});
+            put_kind(key_kinds_, k, key_unit(st, k));
             put_unit(key_units_, k, key_unit(st, k));
         }
         if (st.key_is_bytes[k] != 0) {
@@ -3790,10 +3874,13 @@ void PartForms::add(const AggState& st) {
     const std::size_t fields = st.field_type.size();
     if (fields_.size() < fields) fields_.resize(fields, 0);
     for (std::size_t fj = 0; fj < fields; ++fj) {
-        if (field_blank(st, fj)) continue;
-        const TypeId t = st.field_type[fj];
-        if (t != TypeId::Unknown)
-            put_kind(field_kinds_, fj, {t, json_field(st, fj)});
+        const DataType type = field_data_type(st, static_cast<int>(fj));
+        if (field_blank(st, fj)) {
+            put_blank(field_blanks_, fj, type);
+            continue;
+        }
+        const TypeId t = type.id;
+        if (t != TypeId::Unknown) put_kind(field_kinds_, fj, type);
         fields_[fj] |= ints_held(st, FieldSlot{fj}) |
                        (json_field(st, fj)                          ? HeldJson
                         : t != TypeId::Unknown && !has_json_text(t) ? HeldOther
@@ -3806,6 +3893,25 @@ void PartForms::add(const AggState& st) {
         put_raw(vc, st.raw_form[vc], field_reads(st, vc));
     for (std::size_t vc = 0; vc < st.value_type.size(); ++vc)
         put_unit(value_units_, vc, st.value_type[vc]);
+    for (std::size_t slot = 0; slot < st.bw_type.size(); ++slot)
+        put_bits(slot, st.bw_type[slot], st.bw_sign[slot]);
+    if (set_fits_.size() < st.n_set) set_fits_.resize(st.n_set, {true, true});
+    for (std::size_t s = 0; s < st.specs.size(); ++s) {
+        if (st.spec_set[s] < 0 || !set_typed(st.specs[s])) continue;
+        const auto slot = static_cast<std::size_t>(st.spec_set[s]);
+        const DataType& type = st.set_elem_type[slot];
+        if (set_blank(st, slot)) {
+            put_blank(set_blanks_, slot, type);
+            continue;
+        }
+        put_kind(set_kinds_, slot, type);
+        // The form of the texts says it, but not for the items of lists.
+        if (!int_type(type.id) || set_form(st, slot) != RawForm::Other)
+            continue;
+        auto& [in_i64, in_u64] = set_fits_[slot];
+        in_i64 = in_i64 && set_fits(st, slot, FieldStatDomain::I64);
+        in_u64 = in_u64 && set_fits(st, slot, FieldStatDomain::U64);
+    }
 }
 
 void PartForms::add(std::size_t k, const Series& c) {
@@ -3821,51 +3927,128 @@ void PartForms::add(const PartForms& other) {
         fields_[fj] |= other.fields_[fj];
     for (std::size_t vc = 0; vc < other.raw_.size(); ++vc)
         put_raw(vc, other.raw_[vc].first, other.raw_[vc].second);
-    for (std::size_t k = 0; k < other.key_kinds_.size(); ++k)
-        for (const Kind kind : other.key_kinds_[k])
-            put_kind(key_kinds_, k, kind);
-    for (std::size_t fj = 0; fj < other.field_kinds_.size(); ++fj)
-        for (const Kind kind : other.field_kinds_[fj])
-            put_kind(field_kinds_, fj, kind);
-    for (std::size_t k = 0; k < other.key_units_.size(); ++k)
-        for (const DataType& type : other.key_units_[k])
-            put_unit(key_units_, k, type);
-    for (std::size_t vc = 0; vc < other.value_units_.size(); ++vc)
-        for (const DataType& type : other.value_units_[vc])
-            put_unit(value_units_, vc, type);
+    const auto add_all = [](auto& mine, const auto& theirs, auto put) {
+        for (std::size_t at = 0; at < theirs.size(); ++at)
+            for (const DataType& type : theirs[at]) put(mine, at, type);
+    };
+    add_all(key_kinds_, other.key_kinds_, put_kind);
+    add_all(field_kinds_, other.field_kinds_, put_kind);
+    add_all(set_kinds_, other.set_kinds_, put_kind);
+    add_all(key_units_, other.key_units_, put_unit);
+    add_all(value_units_, other.value_units_, put_unit);
+    const auto add_blanks = [](auto& mine, const auto& theirs) {
+        for (std::size_t at = 0; at < theirs.size(); ++at)
+            put_blank(mine, at, theirs[at]);
+    };
+    add_blanks(key_blanks_, other.key_blanks_);
+    add_blanks(field_blanks_, other.field_blanks_);
+    add_blanks(set_blanks_, other.set_blanks_);
+    for (std::size_t slot = 0; slot < other.bits_.size(); ++slot)
+        put_bits(slot, other.bits_[slot].first, other.bits_[slot].second);
+    if (set_fits_.size() < other.set_fits_.size())
+        set_fits_.resize(other.set_fits_.size(), {true, true});
+    for (std::size_t slot = 0; slot < other.set_fits_.size(); ++slot) {
+        set_fits_[slot].first &= other.set_fits_[slot].first;
+        set_fits_[slot].second &= other.set_fits_[slot].second;
+    }
 }
 
-template <class Slot>
-void PartForms::meet_ints(Held held, AggState& st, Slot slot) {
-    if ((held & HeldU64) == 0 || (held & (HeldI64 | HeldBool)) == 0 ||
-        !slot.holds_int(st))
-        return;
-    const FieldStatDomain d =
-        int_meet((held & HeldNegative) != 0, (held & HeldPastI64) != 0);
-    if (d != FieldStatDomain::F64 && slot.domain(st) != d) slot.to_int(st, d);
+namespace {
+
+// The type in which one state holds the values of all `kinds`, those of the
+// parts in the order they came, which are `held`.
+DataType one_type(dstd::Span<const DataType> kinds, std::uint32_t held) {
+    const auto has = [&](std::uint32_t bits) { return (held & bits) != 0; };
+    const Widen form = held_form(held);
+    if (form == Widen::Json) return scalar(TypeId::String).set_json(true);
+    if (form == Widen::Float) return scalar(TypeId::Float64);
+    if (kinds.size() == 1 ||
+        std::none_of(kinds.begin(), kinds.end(),
+                     [](const DataType& t) { return number_type(t.id); }))
+        return kinds.front();
+    if (has(HeldReal)) return scalar(TypeId::Float64);
+    if (!has(HeldU64)) return scalar(TypeId::Int64);
+    if (!has(HeldI64)) return scalar(TypeId::Uint64);
+    return scalar(int_of(int_meet(has(HeldNegative), has(HeldPastI64))));
 }
 
-dstd::Result<void> PartForms::meet(AggState& st) const {
+// What a key or a field does to hold its cells as another type.
+enum class Reform : std::uint8_t {
+    None,
+    Blank,  // no cell holds a value
+    Label,  // the cells stand
+    Int,
+    Float,
+    Json,
+};
+
+// The cells are numbers of domain `from`, or texts, and become values of `to`.
+Reform reform_to(bool is_text, FieldStatDomain from, const DataType& to) {
+    if (to.is_json()) return Reform::Json;
+    if (is_text)
+        return is_text_field_type(to.id) ? Reform::Label : Reform::None;
+    if (!number_type(to.id)) return Reform::None;
+    if (col_domain(to.id) == from) return Reform::Label;
+    return is_float_id(to.id) ? Reform::Float : Reform::Int;
+}
+
+Reform key_reform(const AggState& st, std::size_t k, const DataType& to) {
+    if (same_key_form(st, k, to)) return Reform::None;
+    if (key_blank(st, k)) return Reform::Blank;
+    const TypeId t = st.key_type[k];
+    if (!key_typed(st, k) || (is_bytes_key_type(t) && !is_text_field_type(t)))
+        return Reform::None;
+    return reform_to(st.key_is_bytes[k] != 0, st.key_domain[k], to);
+}
+
+Reform field_reform(const AggState& st, std::size_t fj, const DataType& to) {
+    const DataType now = field_data_type(st, static_cast<int>(fj));
+    if (now.id == to.id && now.is_json() == to.is_json() && same_unit(now, to))
+        return Reform::None;
+    if (field_blank(st, fj)) return Reform::Blank;
+    return reform_to(st.field_is_str[fj] != 0, st.field_domain[fj], to);
+}
+
+}  // namespace
+
+template <class OnKey, class OnField, class OnRaw>
+dstd::Result<void> PartForms::each_form(const AggState& st, OnKey&& on_key,
+                                        OnField&& on_field,
+                                        OnRaw&& on_raw) const {
+    // Unknown when no part had a type.
+    const auto type_of = [](const auto& kinds, const auto& blanks,
+                            std::size_t at, Held held) {
+        if (at < kinds.size() && !kinds[at].empty())
+            return one_type(kinds[at], held);
+        return at < blanks.size() ? blanks[at] : DataType{};
+    };
+    const auto tell = [](auto& on, std::size_t at, Reform how,
+                         const DataType& to) -> dstd::Result<void> {
+        if (how == Reform::None) return {};
+        return on(at, how, to);
+    };
     for (std::size_t k = 0; k < std::min(st.nkeys, keys_.size()); ++k) {
-        const Held held = keys_[k];
-        if (key_blank(st, k) || !key_typed(st, k) || (held & HeldOther) != 0)
-            continue;
-        const Widen form = held_form(held);
-        if (form == Widen::None) meet_ints(held, st, KeySlot{k});
-        if (dstd::Result<void> r = widen_key(st, k, form, st.key_type[k]); !r)
+        if ((keys_[k] & HeldSeeded) != 0) continue;
+        const DataType to = type_of(key_kinds_, key_blanks_, k, keys_[k]);
+        if (to.id == TypeId::Unknown) continue;
+        if (dstd::Result<void> r = tell(on_key, k, key_reform(st, k, to), to);
+            !r)
             return r;
     }
     for (std::size_t fj = 0;
          fj < std::min(st.field_type.size(), fields_.size()); ++fj) {
-        const Held held = fields_[fj];
-        const bool is_plain = (held & (HELD_NUMBERS | HeldBool)) != 0;
-        if (((held & HeldJson) != 0 || ((held & HeldText) != 0 && is_plain)) &&
-            text_field_ops(st, fj)) {
-            field_to_json(st, fj);
+        Held held = fields_[fj];
+        // Beside numbers a Bool counts as 0 and 1.
+        if ((held & HeldBool) != 0 && (held & HELD_NUMBERS) != 0)
+            held = (held & ~static_cast<Held>(HeldBool)) | HeldI64;
+        const DataType to = type_of(field_kinds_, field_blanks_, fj, held);
+        if (to.id == TypeId::Unknown ||
+            (to.is_json() && !text_field_ops(st, fj)))
             continue;
-        }
-        if ((held & HELD_NUMBERS) != 0) bool_field_meets(st, fj, TypeId::Int64);
-        meet_ints(held, st, FieldSlot{fj});
+        if (dstd::Result<void> r =
+                tell(on_field, fj, field_reform(st, fj, to), to);
+            !r)
+            return r;
     }
     for (std::size_t vc = 0; vc < std::min(st.raw_form.size(), raw_.size());
          ++vc) {
@@ -3873,8 +4056,73 @@ dstd::Result<void> PartForms::meet(AggState& st) const {
         if (form == RawForm::None || form == RawForm::Unknown ||
             form == RawForm::Other || (form == RawForm::Json && is_read))
             continue;
-        if (dstd::Result<void> r = raw_to(st, vc, form); !r) return r;
+        if (dstd::Result<void> r = on_raw(vc, form); !r) return r;
     }
+    return {};
+}
+
+dstd::Result<void> PartForms::meet(AggState& st) const {
+    st.changed();
+    dstd::Result<void> done = each_form(
+        st,
+        [&](std::size_t k, Reform how,
+            const DataType& to) -> dstd::Result<void> {
+            switch (how) {
+                case Reform::None:
+                    break;
+                case Reform::Blank:
+                    size_key_forms(st);
+                    if (auto set = set_key_form(st, k, to); !set) return set;
+                    reform_blank_key(st, k);
+                    break;
+                case Reform::Label:
+                    st.key_type[k] = to.id;
+                    break;
+                case Reform::Int:
+                    key_to_int(st, k, col_domain(to.id));
+                    break;
+                case Reform::Float:
+                    return key_to_f64(st, k);
+                case Reform::Json:
+                    return key_to_json(st, k);
+            }
+            return {};
+        },
+        [&](std::size_t fj, Reform how,
+            const DataType& to) -> dstd::Result<void> {
+            switch (how) {
+                case Reform::None:
+                    break;
+                case Reform::Blank:
+                    st.settle_light();
+                    set_field_form(st, fj, to);
+                    return string_field_ops(st, fj);
+                case Reform::Label:
+                    st.field_type[fj] = to.id;
+                    break;
+                case Reform::Int:
+                    field_to_int(st, fj, col_domain(to.id));
+                    st.field_type[fj] = to.id;
+                    break;
+                case Reform::Float:
+                    field_to_f64(st, fj);
+                    break;
+                case Reform::Json:
+                    field_to_json(st, fj);
+                    break;
+            }
+            return {};
+        },
+        [&](std::size_t vc, RawForm form) { return raw_to(st, vc, form); });
+    if (!done) return done;
+    for (std::size_t slot = 0; slot < bits_.size(); ++slot) {
+        st.bw_type[slot] = bits_[slot].first;
+        st.bw_sign[slot] = bits_[slot].second;
+    }
+    for (std::size_t slot = 0; slot < st.n_set; ++slot)
+        if (const auto type = set_type(slot, set_form(st, slot));
+            type && type->id != TypeId::Unknown)
+            set_elem_type(st, slot, *type);
     return {};
 }
 
@@ -3980,11 +4228,335 @@ dstd::Result<Series> flat_copy(const Series& c) {
 
 }  // namespace
 
+namespace {
+
+// What a state takes beside itself while it changes its form.
+class RewriteBytes {
+   public:
+    explicit RewriteBytes(const AggState& st)
+        : st_(st), groups_(static_cast<std::size_t>(st.ngroups())) {}
+
+    // The keys are found through a new table.
+    void key(std::size_t k, bool json) {
+        add(groups_ * KEY_INDEX_BYTES);
+        if (!json) return;
+        // The old texts as a column, the JSON column and its texts as keys.
+        add(groups_ * (sizeof(dstd::StringView) + 2 * sizeof(std::int64_t)));
+        if (st_.key_is_bytes[k] != 0) {
+            std::size_t plain = 0, escaped = 0;
+            for (const dstd::String& v : st_.skey_cols[k]) {
+                const std::size_t size = json::escaped_json_size(v);
+                plain += v.size();
+                escaped += size;
+                add(sizeof(dstd::String) + heap_block_bytes(size));
+            }
+            add(heap_block_bytes(plain));
+            add(heap_block_bytes(escaped));
+            return;
+        }
+        add(groups_ * TWO_NUMBERS);
+        // NaN keys as null, and groups that then share a key join.
+        if (st_.key_domain[k] == FieldStatDomain::F64) {
+            settle();
+            add(agg_cell_bytes(st_));
+        }
+    }
+    void blank_key() {
+        add(groups_ * (KEY_INDEX_BYTES + sizeof(dstd::String)));
+    }
+    void field(std::size_t fj, bool json) {
+        settle();
+        if (!json || !st_.has_fl) return;
+        for (std::size_t i = fj; i < st_.fl_first_s.size(); i += st_.nf) {
+            text(st_.fl_first_s[i]);
+            text(st_.fl_last_s[i]);
+        }
+    }
+    // The texts of value column `vc` are made again, a cell at a time.
+    void raw(std::int32_t vc) {
+        const auto one = [&](const auto& v) {
+            add(sizeof(dstd::StringView) + NODE_BYTES);
+            text(v);
+        };
+        each_cell_of(st_.set_val_col, vc, st_.sets,
+                     [&](std::size_t, const auto& set) {
+                         for (const auto& v : set) one(v);
+                     });
+        each_cell_of(st_.kmv_val_col, vc, st_.kmv,
+                     [&](std::size_t, const auto& map) {
+                         for (const auto& [h, v] : map) one(v);
+                     });
+        each_cell_of(st_.ss_val_col, vc, st_.ss_counters,
+                     [&](std::size_t, const auto& map) {
+                         for (const auto& [v, c] : map) one(v);
+                     });
+        each_cell_of(st_.lst_val_col, vc, st_.lst,
+                     [&](std::size_t, const auto& items) {
+                         for (const auto& [by, v] : items) one(v);
+                     });
+        each_cell_of(st_.arg_val_col, vc, st_.arg_repr,
+                     [&](std::size_t, const auto& v) { one(v); });
+    }
+    // Light cells become full ones, and the first full cell of a new row then
+    // doubles their array.
+    void settle() {
+        if (settles_) return;
+        settles_ = true;
+        add(3 * agg_full_cell_bytes(st_));
+        if (!st_.has_dyn || !st_.dyn_light_on) return;
+        for (const DynLightCells& cells : st_.dyn_light)
+            add(sizeof(dstd::Vector<DynCell>) +
+                2 * sizeof(DynCell) *
+                    (cells.words.size() / st_.dyn_light_stride + 1));
+    }
+    std::size_t bytes() const { return bytes_; }
+
+   private:
+    static constexpr std::size_t KEY_INDEX_BYTES = 128;
+    // Two texts of a number, each on the heap.
+    static constexpr std::size_t TWO_NUMBERS = 2 * 32;
+    // The links of a set or map item and its hash or count.
+    static constexpr std::size_t NODE_BYTES = 8 * sizeof(void*);
+
+    void add(std::size_t bytes) { bytes_ = dstd::bits::add_sat(bytes_, bytes); }
+    // `v` as JSON or as a wider number, in the new cell and where it is made.
+    void text(dstd::StringView v) {
+        add(2 * (sizeof(dstd::String) + json::escaped_json_size(v) +
+                 TWO_NUMBERS / 2));
+    }
+
+    const AggState& st_;
+    std::size_t groups_;
+    std::size_t bytes_ = 0;
+    bool settles_ = false;
+};
+
+}  // namespace
+
+std::size_t agg_rewrite_bytes(const AggState& st,
+                              dstd::Span<const AggBatch> batches) {
+    if (!st.inited || st.ngroups() == 0) return 0;
+    RewriteBytes total(st);
+    const auto blank = [](const Series& c) {
+        return c.type() == TypeId::Unknown || c.null_count() == c.length();
+    };
+    // What each column needs is counted one time for all batches.
+    for (std::size_t k = 0; k < st.nkeys; ++k) {
+        bool changes = false, json = false;
+        for (const AggBatch& b : batches) {
+            const Series& c = *b.keys[k];
+            if (same_key_form(st, k, c.data_type()) || blank(c)) continue;
+            const Widen w = key_widen(st, k, c.type(), c.is_json());
+            json = json || w == Widen::Json;
+            changes = changes || json || w == Widen::Float || key_blank(st, k);
+        }
+        if (changes) total.key(k, json);
+    }
+    for (std::size_t fj = 0; fj < st.nf; ++fj) {
+        const std::int32_t vc = st.field_vc[fj];
+        bool changes = false, json = false;
+        for (const AggBatch& b : batches) {
+            const Series& c = *b.values[static_cast<std::size_t>(vc)];
+            const TypeId t = agg_decimal_as_f64(st.specs, vc, c.type())
+                                 ? TypeId::Float64
+                                 : c.type();
+            const bool other = c.is_json() != json_field(st, fj);
+            if ((t == st.field_type[fj] && !other &&
+                 same_field_unit(st, fj, c)) ||
+                blank(c))
+                continue;
+            const Widen w = field_widen(st, fj, t);
+            json = json || other || w == Widen::Clash;
+            changes =
+                changes || json || w != Widen::None || field_blank(st, fj);
+        }
+        if (changes) total.field(fj, json);
+    }
+    for (std::size_t vc = 0; vc < st.raw_form.size(); ++vc) {
+        const RawForm form = st.raw_form[vc];
+        if (form == RawForm::None || form == RawForm::Unknown) continue;
+        const bool changes =
+            std::any_of(batches.begin(), batches.end(), [&](const AggBatch& b) {
+                const Series& c = *b.values[vc];
+                if (blank(c)) return false;
+                const RawForm w = raw_meet(form, raw_form_of(c));
+                return w != form && !(raw_int(w) && raw_int(form));
+            });
+        if (changes) total.raw(static_cast<std::int32_t>(vc));
+    }
+    dstd::Vector<PlainKey> k;
+    dstd::Vector<Plain8> v;
+    const auto stays_light = [&](const AggBatch& b) {
+        return plain_shape(st, b.keys, b.values, 0, 0, k, v);
+    };
+    if (st.light_on && !st.only_counts() &&
+        !std::all_of(batches.begin(), batches.end(), stays_light))
+        total.settle();
+    if (st.has_dyn && st.dyn_light_on)
+        for (const AggBatch& b : batches)
+            for (const auto& [name, type] : b.dyn) {
+                const auto it = st.dyn_ids.find(name);
+                if (it != st.dyn_ids.end() &&
+                    st.dyn_domain[it->second] != col_domain(type))
+                    total.settle();
+            }
+    return total.bytes();
+}
+
+std::size_t agg_settle_bytes(const AggState& st) {
+    RewriteBytes total(st);
+    total.settle();
+    return total.bytes();
+}
+
+std::size_t PartForms::meet_bytes(const AggState& st) const {
+    if (st.ngroups() == 0) return 0;
+    RewriteBytes total(st);
+    const auto walked = each_form(
+        st,
+        [&](std::size_t k, Reform how, const DataType&) -> dstd::Result<void> {
+            if (how == Reform::Blank)
+                total.blank_key();
+            else if (how != Reform::Label)
+                total.key(k, how == Reform::Json);
+            return {};
+        },
+        [&](std::size_t fj, Reform how, const DataType&) -> dstd::Result<void> {
+            if (how != Reform::Label) total.field(fj, how == Reform::Json);
+            return {};
+        },
+        [&](std::size_t vc, RawForm form) -> dstd::Result<void> {
+            if (raw_changes(st.raw_form[vc], form))
+                total.raw(static_cast<std::int32_t>(vc));
+            return {};
+        });
+    walked.discard();
+    return total.bytes();
+}
+
+namespace {
+
+// The blob of a state and the state that is read back from it.
+std::size_t stored_copy_bytes(const AggState& st) {
+    using dstd::bits::add_sat;
+    using dstd::bits::mul_sat;
+    const auto groups = static_cast<std::size_t>(st.ngroups());
+    const std::size_t group =
+        agg_group_bytes(st.specs) + GROUP_KEY_BYTES + KEY_CELL_BYTES * st.nkeys;
+    std::size_t blob = add_sat(agg_empty_bytes(st.specs), agg_name_bytes(st));
+    blob = add_sat(blob, mul_sat(groups, group));
+    for (std::size_t g = 0; g < groups; ++g) {
+        const AggInner in = agg_inner_bytes(st, g);
+        blob = add_sat(blob, in.rest + in.values);
+        blob = add_sat(blob, agg_sketch_spill_bytes(st, g));
+    }
+    return agg_read_bytes(blob, st.has_dyn ? DYN_GROWTH : DESERIALIZE_GROWTH,
+                          groups, group);
+}
+
+// Whether a merge of `live` leaves the light dyn cells: a name has two types.
+bool dyn_settles(dstd::Span<const AggState* const> live) {
+    const AggState& a = *live.front();
+    if (!a.has_dyn) return false;
+    if (std::any_of(live.begin() + 1, live.end(), [&](const AggState* b) {
+            return a.dyn_light_on != b->dyn_light_on;
+        }))
+        return true;
+    if (!a.dyn_light_on) return false;
+    dstd::HashMap<dstd::StringView, FieldStatDomain> seen;
+    for (const AggState* st : live)
+        for (const auto& [name, id] : st->dyn_ids)
+            if (seen.emplace(name, st->dyn_domain[id]).first->second !=
+                st->dyn_domain[id])
+                return true;
+    return false;
+}
+
+}  // namespace
+
+std::size_t agg_rewrite_bytes(dstd::Span<const AggState* const> parts) {
+    dstd::Vector<const AggState*> live;
+    for (const AggState* st : parts)
+        if (st->inited && st->ngroups() != 0) live.push_back(st);
+    if (live.size() < 2) return 0;
+    const AggState& a = *live.front();
+    const auto any = [&](const auto& is) {
+        return std::any_of(live.begin() + 1, live.end(),
+                           [&](const AggState* b) { return is(*b); });
+    };
+    dstd::Vector<RewriteBytes> all;
+    all.reserve(live.size());
+    double float_bound = 0.0;
+    for (const AggState* st : live) {
+        all.emplace_back(*st);
+        float_bound += st->float_bound;
+    }
+    // The first state that has a form at all, as each other one takes that.
+    const auto first_with = [&](const auto& is_blank) -> const AggState& {
+        const auto it =
+            std::find_if(live.begin(), live.end(),
+                         [&](const AggState* b) { return !is_blank(*b); });
+        return it == live.end() ? a : **it;
+    };
+    const bool changes =
+        any([&](const AggState& b) { return !same_forms(a, b); });
+    if (changes) {
+        for (std::size_t k = 0; k < a.nkeys; ++k) {
+            if (!any([&](const AggState& b) {
+                    return seeded_key_differs(a, b, k) ||
+                           !same_key_form(a, k, key_unit(b, k));
+                }))
+                continue;
+            const AggState& to =
+                first_with([&](const AggState& b) { return key_blank(b, k); });
+            const bool json = any([&](const AggState& b) {
+                return seeded_key_differs(to, b, k) ||
+                       key_widen(to, k, b.key_type[k], json_key(b, k)) ==
+                           Widen::Json;
+            });
+            for (RewriteBytes& one : all) one.key(k, json);
+        }
+        for (std::size_t fj = 0; fj < a.field_type.size(); ++fj) {
+            if (!any([&](const AggState& b) {
+                    return !same_field_form(a, b, fj);
+                }))
+                continue;
+            const AggState& to = first_with(
+                [&](const AggState& b) { return field_blank(b, fj); });
+            const bool json = any([&](const AggState& b) {
+                return json_field(to, fj) != json_field(b, fj) ||
+                       field_widen(to, fj, b.field_type[fj]) == Widen::Clash;
+            });
+            for (RewriteBytes& one : all) one.field(fj, json);
+        }
+        for (std::size_t vc = 0; vc < a.raw_form.size(); ++vc)
+            if (any([&](const AggState& b) {
+                    return a.raw_form[vc] != b.raw_form[vc];
+                }))
+                for (RewriteBytes& one : all)
+                    one.raw(static_cast<std::int32_t>(vc));
+    }
+    if (any([&](const AggState& b) {
+            return (a.light_on || b.light_on) && !a.light_matches(b);
+        }) ||
+        dyn_settles(live) || float_bound >= std::numeric_limits<double>::max())
+        for (RewriteBytes& one : all) one.settle();
+    std::size_t bytes = 0;
+    for (const RewriteBytes& one : all)
+        bytes = dstd::bits::add_sat(bytes, one.bytes());
+    if (!changes) return bytes;
+    for (const AggState* st : live)
+        if (st != &a)
+            bytes = dstd::bits::add_sat(bytes, stored_copy_bytes(*st));
+    return bytes;
+}
+
 dstd::Result<void> agg_accumulate(AggState& st,
                                   dstd::Span<const Series* const> keys,
                                   dstd::Span<const Series* const> values,
                                   dstd::Span<const AggDynInput> dyn_in,
                                   std::int64_t begin, std::int64_t end) {
+    st.changed();
     if (!st.init_error.empty())
         return common::make_error(common::ErrorCode::InvalidArgument,
                                   st.init_error);
@@ -4092,7 +4664,9 @@ dstd::Result<void> agg_accumulate(AggState& st,
         st.skey_cols.resize(st.nkeys);
         st.nkey_cols.resize(st.nkeys);
         for (std::size_t k = 0; k < st.nkeys; ++k)
-            if (dstd::Result<void> r = set_key_form(st, k, *keys[k]); !r)
+            if (dstd::Result<void> r =
+                    set_key_form(st, k, keys[k]->data_type());
+                !r)
                 return r;
         st.field_domain.resize(st.nf);
         st.field_type.assign(st.nf, TypeId::Unknown);
@@ -4103,8 +4677,8 @@ dstd::Result<void> agg_accumulate(AggState& st,
         // first/last text; a numeric reducer over it would read the zeroed
         // moments and report a number where none exists.
         for (std::size_t fj = 0; fj < st.nf; ++fj) {
-            set_field_form(st, fj,
-                           *values[static_cast<std::size_t>(st.field_vc[fj])]);
+            const auto vc = static_cast<std::size_t>(st.field_vc[fj]);
+            set_field_form(st, fj, values[vc]->data_type());
             if (dstd::Result<void> r = string_field_ops(st, fj); !r) return r;
         }
         for (std::size_t vc = 0; vc < st.raw_form.size() && vc < values.size();
@@ -4221,7 +4795,12 @@ dstd::Result<void> agg_accumulate(AggState& st,
     // per cell.
     if (accumulate_plain(st, keys, values, begin, end))
         return dstd::Result<void>();
-    st.settle_light();
+    if (!st.only_counts()) {
+        st.settle_light();
+    } else if (st.ngroups() == 0 && !st.light_on) {
+        st.light_on = true;
+        st.init_light();
+    }
     std::size_t separator_group = static_cast<std::size_t>(-1);
 
     // Precompute DDSketch bucket keys for each sketch field in one SIMD pass
@@ -4252,6 +4831,16 @@ dstd::Result<void> agg_accumulate(AggState& st,
         }
     }
 
+    // Calls `each(slot, column)` for each slot whose column, one of `cols`, has
+    // a value in this row.
+    const auto each_cell = [&](dstd::Span<const std::int32_t> cols,
+                               std::int64_t row, auto&& each) {
+        for (std::size_t slot = 0; slot < cols.size(); ++slot) {
+            const Series& vc = *values[static_cast<std::size_t>(cols[slot])];
+            if (!vc.is_null(row)) each(slot, vc);
+        }
+    };
+
     const bool any_order = st.row_ids || st.rows_back;
     for (std::int64_t i = begin; i < end; ++i) {
         std::int64_t g = st.group_of(keys, i);
@@ -4266,10 +4855,16 @@ dstd::Result<void> agg_accumulate(AggState& st,
             const Series* vc =
                 values[static_cast<std::size_t>(st.field_vc[fj])];
             if (vc->is_null(i)) continue;
-            if (!st.field_is_str[fj])
+            if (st.light_on) {
+                st.light_add_count(static_cast<std::size_t>(g), fj);
+                if (!st.field_is_str[fj] && st.light_top[fj] == 0 &&
+                    has_top_bit(*vc, i, st.field_domain[fj]))
+                    st.light_top[fj] = 1;
+            } else if (!st.field_is_str[fj]) {
                 fs_add(st.fstats[base + fj], *vc, i, st.field_domain[fj]);
-            else
+            } else {
                 st.fstats[base + fj].n++;
+            }
             if (st.has_sketch && st.field_sketch[fj] >= 0) {
                 const std::size_t sk =
                     static_cast<std::size_t>(st.field_sketch[fj]);
@@ -4282,7 +4877,7 @@ dstd::Result<void> agg_accumulate(AggState& st,
                 if (st.fl_first_idx[sl] < 0 || row < st.fl_first_idx[sl]) {
                     st.fl_first_idx[sl] = row;
                     if (st.field_is_str[fj])
-                        st.fl_first_s[sl] = dstd::String(vc->string_at(i));
+                        replace_text(st.fl_first_s[sl], vc->string_at(i));
                     else
                         st.fl_first[sl] =
                             read_bits(*vc, i, st.field_domain[fj]);
@@ -4290,7 +4885,7 @@ dstd::Result<void> agg_accumulate(AggState& st,
                 if (row > st.fl_last_idx[sl]) {
                     st.fl_last_idx[sl] = row;
                     if (st.field_is_str[fj])
-                        st.fl_last_s[sl] = dstd::String(vc->string_at(i));
+                        replace_text(st.fl_last_s[sl], vc->string_at(i));
                     else
                         st.fl_last[sl] = read_bits(*vc, i, st.field_domain[fj]);
                 }
@@ -4330,9 +4925,11 @@ dstd::Result<void> agg_accumulate(AggState& st,
                 st.arg_by[as] = by.bits;
                 st.arg_has[as] = by.kind;
                 st.arg_row[as] = row;
-                for (int ri : reprs)
-                    st.arg_repr[rbase + static_cast<std::size_t>(ri)] =
-                        repr_of(ri);
+                for (int ri : reprs) {
+                    dstd::String text = repr_of(ri);
+                    st.arg_repr[rbase + static_cast<std::size_t>(ri)].swap(
+                        text);
+                }
             }
         }
         if (st.has_apos) {
@@ -4378,64 +4975,58 @@ dstd::Result<void> agg_accumulate(AggState& st,
         }
         if (st.has_bitor) {
             const std::size_t bbase = static_cast<std::size_t>(g) * st.n_bitor;
-            for (std::size_t slot = 0; slot < st.n_bitor; ++slot) {
-                const Series* vc =
-                    values[static_cast<std::size_t>(st.bitor_val_col[slot])];
-                if (vc->is_null(i)) continue;
-                st.bitor_acc[bbase + slot] |=
-                    read_u64_exact(*vc, i, col_domain(vc->type()));
-            }
+            each_cell(st.bitor_val_col, i,
+                      [&](std::size_t slot, const Series& vc) {
+                          st.bitor_acc[bbase + slot] |=
+                              read_u64_exact(vc, i, col_domain(vc.type()));
+                      });
         }
         if (st.has_prod) {
             const std::size_t pbase = static_cast<std::size_t>(g) * st.n_prod;
-            for (std::size_t slot = 0; slot < st.n_prod; ++slot) {
-                const Series* vc =
-                    values[static_cast<std::size_t>(st.prod_val_col[slot])];
-                if (vc->is_null(i)) continue;
-                st.prod_acc[pbase + slot] *=
-                    read_as_double(*vc, i, col_domain(vc->type()));
-            }
+            each_cell(st.prod_val_col, i,
+                      [&](std::size_t slot, const Series& vc) {
+                          st.prod_acc[pbase + slot] *=
+                              read_as_double(vc, i, col_domain(vc.type()));
+                      });
         }
         if (st.has_qv) {
             const std::size_t qbase = static_cast<std::size_t>(g) * st.n_qv;
-            for (std::size_t slot = 0; slot < st.n_qv; ++slot) {
-                const Series* vc =
-                    values[static_cast<std::size_t>(st.qv_val_col[slot])];
-                if (vc->is_null(i)) continue;
-                st.qv[qbase + slot].push_back(
-                    read_as_double(*vc, i, col_domain(vc->type())));
-            }
+            each_cell(st.qv_val_col, i,
+                      [&](std::size_t slot, const Series& vc) {
+                          dstd::Vector<double>& kept = st.qv[qbase + slot];
+                          grow_list(kept, 1);
+                          kept.push_back(
+                              read_as_double(vc, i, col_domain(vc.type())));
+                      });
         }
         if (st.has_msk) {
             const std::size_t mbase = static_cast<std::size_t>(g) * st.n_msk;
-            for (std::size_t slot = 0; slot < st.n_msk; ++slot) {
-                const Series* vc =
-                    values[static_cast<std::size_t>(st.msk_val_col[slot])];
-                if (vc->is_null(i)) continue;
-                if (!dstd::base64_decode_into(vc->string_at(i), sketch_bytes))
-                    continue;
-                const MergeSketch one = MergeSketch::deserialize(
-                    reinterpret_cast<const std::uint8_t*>(sketch_bytes.data()),
-                    sketch_bytes.size());
-                merge_default_accuracy(st.msk[mbase + slot], one);
-            }
+            each_cell(st.msk_val_col, i,
+                      [&](std::size_t slot, const Series& vc) {
+                          if (!dstd::base64_decode_into(vc.string_at(i),
+                                                        sketch_bytes))
+                              return;
+                          const MergeSketch one = MergeSketch::deserialize(
+                              reinterpret_cast<const std::uint8_t*>(
+                                  sketch_bytes.data()),
+                              sketch_bytes.size());
+                          merge_default_accuracy(st.msk[mbase + slot], one);
+                      });
         }
         if (st.has_kmv) {
             const std::size_t kbase = static_cast<std::size_t>(g) * st.n_kmv;
-            for (std::size_t slot = 0; slot < st.n_kmv; ++slot) {
-                const Series* vc =
-                    values[static_cast<std::size_t>(st.kmv_val_col[slot])];
-                if (vc->is_null(i)) continue;
-                dstd::String v = distinct_repr(*vc, i);
-                KmvMap& m = st.kmv[kbase + slot];
-                const std::uint64_t h = kmv_hash(v);
-                // Past the k-th smallest hash the element cannot enter, so the
-                // common case costs one compare and no allocation.
-                if (m.size() >= st.kmv_k[slot] && h >= m.rbegin()->first)
-                    continue;
-                m.try_emplace(h, std::move(v));
-                kmv_trim(m, st.kmv_k[slot]);
-            }
+            each_cell(
+                st.kmv_val_col, i, [&](std::size_t slot, const Series& vc) {
+                    dstd::String v = distinct_repr(vc, i);
+                    KmvMap& m = st.kmv[kbase + slot];
+                    const std::uint64_t h = kmv_hash(v);
+                    // Past the k-th smallest hash the element cannot enter, so
+                    // the common case costs one compare and no allocation.
+                    if (m.size() >= st.kmv_k[slot] && h >= m.rbegin()->first)
+                        return;
+                    m.try_emplace(h, std::move(v));
+                    kmv_trim(m, st.kmv_k[slot]);
+                });
         }
         if (st.has_lst) {
             const std::size_t lbase = static_cast<std::size_t>(g) * st.n_lst;
@@ -4450,6 +5041,7 @@ dstd::Result<void> agg_accumulate(AggState& st,
                 ListItems& items = st.lst[lbase + slot];
                 const ListKind kind = st.lst_kind[slot];
                 if (st.lst_k[slot] == 0 || items.size() < st.lst_k[slot]) {
+                    grow_list(items, 1);
                     items.emplace_back(by, cell_repr(*vc, i));
                     continue;
                 }
@@ -4460,18 +5052,18 @@ dstd::Result<void> agg_accumulate(AggState& st,
                     });
                 if (key_order(list_dir(kind), by, last->first) > 0) continue;
                 ListItem item(by, cell_repr(*vc, i));
-                if (list_item_less(kind, item, *last)) *last = std::move(item);
+                if (!list_item_less(kind, item, *last)) continue;
+                last->first = item.first;
+                last->second.swap(item.second);
             }
         }
         if (st.has_ss) {
             const std::size_t sbase = static_cast<std::size_t>(g) * st.n_ss;
-            for (std::size_t slot = 0; slot < st.n_ss; ++slot) {
-                const Series* vc =
-                    values[static_cast<std::size_t>(st.ss_val_col[slot])];
-                if (vc->is_null(i)) continue;
-                space_saving_offer(st.ss_counters[sbase + slot], st.ss_k[slot],
-                                   distinct_repr(*vc, i), 1);
-            }
+            each_cell(
+                st.ss_val_col, i, [&](std::size_t slot, const Series& vc) {
+                    space_saving_offer(st.ss_counters[sbase + slot],
+                                       st.ss_k[slot], distinct_repr(vc, i), 1);
+                });
         }
         if (st.has_co) {
             const std::size_t cbase = static_cast<std::size_t>(g) * st.n_co;
@@ -4713,6 +5305,7 @@ dstd::Result<void> check_field_types(const AggState& into,
 // `widened`.
 void merge_from(AggState& into, const AggState& other,
                 dstd::Span<const std::int64_t> order, bool widened) {
+    into.changed();
     if (!widened)
         into.float_bound = std::min(std::numeric_limits<double>::max(),
                                     into.float_bound + other.float_bound);
@@ -4740,7 +5333,12 @@ void merge_from(AggState& into, const AggState& other,
         // `other` is never widened: a copy of it is, when the two differ.
         if (!widened && !same_forms(into, other)) {
             dstd::Result<AggStatePtr> copy =
-                agg_deserialize(agg_serialize(other), false, &other);
+                [&]() -> dstd::Result<AggStatePtr> {
+                const dstd::String blob = agg_serialize(other);
+                if (other.udaf_error)
+                    return dstd::Unexpected(*other.udaf_error);
+                return agg_deserialize(blob, false, &other);
+            }();
             if (!copy) {
                 into.udaf_note(std::move(copy.error()));
                 return;
@@ -4950,6 +5548,7 @@ void agg_accumulate_packed(AggState& st, dstd::Span<const Series* const> keys,
                            const AggPacked& shape, const AggPages& rows) {
     if (!st.inited && !agg_accumulate(st, keys, values, 0, 0))
         dstd::fatal("agg_accumulate_packed: the columns were rejected");
+    st.changed();
     dstd::Vector<PlainKey> k;
     dstd::Vector<Plain8> v;
     if (!plain_shape(st, keys, values, 0, 0, k, v))
@@ -5035,6 +5634,7 @@ AggStatePtr agg_merge_many(dstd::Vector<AggStatePtr>& partials) {
     for (const AggStatePtr& p : partials)
         if (p) float_bound += p->float_bound;
     AggStatePtr base = std::move(partials[widest]);
+    base->changed();
     base->float_bound =
         std::min(std::numeric_limits<double>::max(), float_bound);
     for (const AggStatePtr& p : partials) {

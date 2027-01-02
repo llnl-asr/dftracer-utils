@@ -1176,6 +1176,46 @@ TEST_SUITE("View") {
         }
     }
 
+    TEST_CASE("View - partials that saw no row add no group to a merge") {
+        TestEnvironment env(200);
+        REQUIRE(env.is_valid());
+        const dstd::Path gz = write_agg_trace(env);
+        const View all =
+            View::from_file(dstd::Path(gz), determine_index_path(gz));
+        const View none = all.filter(Query::from_string("ts < 0").value());
+        const auto by = [](const View& v, dstd::Vector<GroupKey> keys) {
+            return v.group_by(std::move(keys))
+                .agg({{AggOp::Count, "", "n"}, {AggOp::Sum, "dur", "s"}});
+        };
+        const auto partial = [](const View& v) {
+            return dftu_utils_test::ok(v.aggregate_partial().collect().get());
+        };
+        for (const GroupKey& key :
+             {GroupKey::name(), GroupKey::pid(), GroupKey::of_arg("level")}) {
+            const View some = by(all, {key});
+            const View empty = by(none, {key});
+            const dstd::String full = partial(some);
+            const dstd::String bare = partial(empty);
+            const dataframe::DataFrame nothing =
+                dftu_utils_test::ok(empty.merge_partials(
+                    test_view_common::partial_views(bare, bare)));
+            CHECK(nothing.num_rows() == 0);
+            const dataframe::DataFrame want = dftu_utils_test::ok(
+                some.merge_partials(test_view_common::partial_views(full)));
+            REQUIRE(want.num_rows() > 0);
+            const dataframe::DataFrame got =
+                dftu_utils_test::ok(some.merge_partials(
+                    test_view_common::partial_views(bare, full, bare)));
+            frames_equal(got, want, {dstd::String(want.names.front())});
+        }
+        const View whole = by(none, {});
+        const dstd::String bare = partial(whole);
+        const dataframe::DataFrame one = dftu_utils_test::ok(
+            whole.merge_partials(test_view_common::partial_views(bare, bare)));
+        REQUIRE(one.num_rows() == 1);
+        CHECK(one.column("n").data<std::int64_t>()[0] == 0);
+    }
+
     TEST_CASE(
         "View - counter AggState partial merge matches a single-scan export") {
         TestEnvironment env(200);

@@ -459,7 +459,7 @@ TEST_CASE("a cap that refuses the flat copy still groups the views") {
     MESSAGE("finished " << finished << " refused " << refused << " stopped "
                         << stopped << " halved " << halved);
     // Few rows leave the lanes little room next to their first pages.
-    CHECK(finished > (instrumentation::active() ? 0 : 1));
+    CHECK(finished > (SANITIZED ? 0 : 1));
     CHECK(refused > 0);
     CHECK(stopped > 0);
     CHECK(halved > 0);

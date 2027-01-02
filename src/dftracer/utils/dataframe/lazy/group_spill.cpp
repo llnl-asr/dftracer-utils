@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-#include <dftracer/utils/dataframe/exec/run.h>
+#include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/ops/group_by.h>
 #include <dftracer/utils/dstd/memory.h>
@@ -10,37 +10,13 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <utility>
 
 namespace dftracer::utils::dataframe {
 
 using namespace lazy_internal;
 
 namespace {
-
-// The rows of `in` as `op` reads them, so a group-by whose state grows fast per
-// row (many dyn names) is checked against its budget before one morsel has
-// outgrown it.
-class SlicedRows : public Cursor {
-   public:
-    SlicedRows(Cursor& in, ops::GroupByOp& op) : in_(in), op_(op) {}
-
-    coro::CoroTask<MorselResult> next(std::int64_t max_rows) override {
-        auto fill_task = feed_.fill(in_, max_rows);
-        const auto fill_ok = co_await std::move(fill_task).or_fail();
-        // With no row, the group-by binds to the types of its input.
-        if (!fill_ok) co_return MorselResult(feed_.take_typed());
-        auto m = op_.read(std::min(max_rows, feed_.remaining()),
-                          [&](std::int64_t n) { return feed_.try_peek(n); });
-        if (!m) co_return m.error();
-        feed_.skip(m->rows);
-        co_return MorselResult(std::move(*m));
-    }
-
-   private:
-    Cursor& in_;
-    ops::GroupByOp& op_;
-    MorselFeed feed_;
-};
 
 // The rows of a group-by, folded by ops::GroupByOp on the first pull and given
 // at most max_rows at a time.
@@ -55,14 +31,22 @@ class GroupByCursor : public EndingCursor {
     }
 
     std::uint64_t resident_bytes() const override {
-        return op_ ? op_->resident_bytes() : 0;
+        // The rows pulled since the last fold are not in the memory yet.
+        const std::uint64_t held =
+            op_ ? op_->held_bytes() + op_->row_bytes() : 0;
+        return std::max(memory_ ? memory_->bytes() : 0, held);
     }
 
    protected:
     coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
         while (chunks_.empty()) {
             if (!op_) co_return MorselResult(dstd::nullopt);
-            auto piece = op_->finish_next(max_rows);
+            auto making = memory_->run([&](bool has_waited) {
+                return op_->make_piece(max_rows, has_waited);
+            });
+            auto made = co_await std::move(making);
+            if (!made) co_return made.error();
+            auto piece = op_->take_piece();
             if (!piece || !*piece) op_.reset();
             if (!piece) co_return piece.error();
             if (!*piece) co_return MorselResult(dstd::nullopt);
@@ -79,6 +63,7 @@ class GroupByCursor : public EndingCursor {
     void close() override {
         in_.reset();
         op_.reset();
+        memory_.reset();
         chunks_ = ResultChunks();
     }
 
@@ -86,22 +71,31 @@ class GroupByCursor : public EndingCursor {
     coro::CoroTask<dstd::Result<void>> build(std::int64_t max_rows) override {
         {
             memory::detail::Scope scope{run_};
-            auto op = ops::GroupByOp::bind(std::move(spec_), budget_, max_rows);
+            memory_ = dstd::make_shared<ops::GroupMemory>(budget_, true);
+            auto op = ops::GroupByOp::bind(std::move(spec_), budget_, memory_);
             if (!op) co_return op.error();
             op_ = std::move(*op);
         }
-        SlicedRows sliced(*in_, *op_);
-        auto running =
-            exec::run_sink(sliced, *op_, max_rows, MAX_ACCUMULATE_BATCH);
-        auto ran = co_await std::move(running);
+        bool more = true;
+        while (more) {
+            auto pulling = in_->next(max_rows);
+            auto m = co_await std::move(pulling).or_fail();
+            more = m.has_value();
+            if (more && op_->take(std::move(*m))) continue;
+            auto folding = memory_->run(
+                [&](bool has_waited) { return op_->advance(has_waited); });
+            auto folded = co_await std::move(folding);
+            if (!folded) co_return folded;
+        }
         in_.reset();
-        co_return ran;
+        co_return dstd::Result<void>{};
     }
 
     dstd::UniquePtr<Cursor> in_;
     ops::GroupBySpec spec_;
     std::uint64_t budget_;
     memory::Pool& run_ = memory::detail::current_pool();
+    dstd::SharedPtr<ops::GroupMemory> memory_;
     dstd::UniquePtr<ops::GroupByOp> op_;
     dstd::Optional<dstd::Vector<dstd::String>> out_names_;
     ResultChunks chunks_;

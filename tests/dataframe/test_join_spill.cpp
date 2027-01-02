@@ -2976,7 +2976,9 @@ TEST_SUITE("join spill") {
             const std::uint64_t slice_count = probe.sliced_groups;
             {
                 const CapGuard cap(cap_with(512 * MIB));
+                probe.piece_limit = 256;
                 check(2048);
+                probe.piece_limit = 0;
             }
             CHECK(probe.sliced_groups > slice_count);
             const std::uint64_t run_count = probe.sorted_runs;

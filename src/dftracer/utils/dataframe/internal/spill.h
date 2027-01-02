@@ -18,10 +18,17 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/pool.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
+
+namespace dftracer::utils::dataframe {
+struct AggSketches;
+struct AggSpecBytes;
+}  // namespace dftracer::utils::dataframe
 
 // On-disk spill for bounded-memory pipeline breakers. Serializes FLAT columns
 // to a temp file and reads them back through the same Cursor pull interface, so
@@ -66,9 +73,10 @@ std::size_t max_row_bytes(const Series& c);
 /// these rows hold, in any layout.
 std::size_t range_gather_bytes(const Series& c, std::int64_t first,
                                std::int64_t count);
-/// What making the rows [first, first + count) of the nested column `c`, which
-/// is not chunked, FLAT allocates. A selection counts the rows that it picks,
-/// in any order and as often as it picks them.
+/// What making the rows [first, first + count) of the nested column `c` FLAT
+/// allocates. A selection counts the rows that it picks, in any order and as
+/// often as it picks them. Chunks are gathered one by one, and then joined when
+/// the rows span more than one.
 std::size_t nested_gather_bytes(const Series& c, std::int64_t first,
                                 std::int64_t count);
 /// Child indexes built for one missing row of a fixed-size list or struct.
@@ -85,6 +93,30 @@ std::size_t null_rows_bytes(const Series& like, std::size_t rows);
 /// The most `c` made a column of the type of `like` allocates: a null and a
 /// field that `c` lacks have the width they get there.
 std::size_t cast_bytes(const Series& c, const Series& like);
+/// The rows of a column that a price counts: all of them, or of a longer column
+/// `count` rows from `first` on. No price of a part makes a copy.
+struct RowSpan {
+    std::int64_t first = 0;
+    std::int64_t count = std::numeric_limits<std::int64_t>::max();
+
+    bool is_part(const Series& c) const { return count < c.length(); }
+    std::int64_t start(const Series& c) const { return is_part(c) ? first : 0; }
+    std::size_t rows(const Series& c) const {
+        return static_cast<std::size_t>(std::min(count, c.length()));
+    }
+    /// What they take made FLAT.
+    std::size_t flat_bytes(const Series& c) const;
+    /// The most that one of them takes.
+    std::size_t max_row_bytes(const Series& c) const;
+};
+/// What those rows of `values` bring to the sketches of a state like `state`:
+/// they start `fresh` groups and are in `fed` groups, each with `dyn_names` dyn
+/// cells. The rows of a batch that go into one state add up before
+/// @ref agg_sketch_bytes, as the bins of a group open for all of them together.
+AggSketches sketches_of(const AggState& state,
+                        dstd::Span<const Series* const> values,
+                        std::size_t fresh, std::size_t fed = 0,
+                        std::size_t dyn_names = 0, const RowSpan& of = {});
 /// The most a fresh state of the shape of `state` grows to when it folds
 /// `rows` rows of `keys` and `values` with `dyn_names` dyn columns whose names
 /// take `dyn_name_bytes`: the state's empty arrays, the name table it interns,
@@ -95,6 +127,28 @@ std::size_t fold_bytes(const AggState& state, std::int64_t rows,
                        dstd::Span<const Series* const> keys,
                        dstd::Span<const Series* const> values,
                        std::size_t dyn_names, std::size_t dyn_name_bytes);
+/// The same for rows that open no more than `groups` groups, with `each` as
+/// agg_spec_bytes gives it for the specs. With `has_cells` it leaves out the
+/// cells of the groups, which @ref agg_growth_bytes has for a state that holds
+/// some. The bins of the sketches are not in it: see @ref sketches_of.
+std::size_t fold_bytes(const AggState& state, const AggSpecBytes& each,
+                       std::int64_t rows, std::int64_t groups,
+                       dstd::Span<const Series* const> keys,
+                       dstd::Span<const Series* const> values,
+                       std::size_t dyn_names, std::size_t dyn_name_bytes,
+                       const RowSpan& of = {}, bool has_cells = false);
+/// The most that one group gains outside its cells, or in a blob, when such a
+/// fold goes into a state that holds groups, but for an array that doubles and
+/// the bins of its sketches, which @ref agg_started_sketch_bytes has.
+std::size_t group_gain_bytes(const AggState& state, std::int64_t rows,
+                             dstd::Span<const Series* const> keys,
+                             dstd::Span<const Series* const> values,
+                             std::size_t dyn_names, const RowSpan& of = {});
+/// The same for all groups of the fold together.
+std::size_t groups_gain_bytes(const AggState& state, std::int64_t rows,
+                              dstd::Span<const Series* const> keys,
+                              dstd::Span<const Series* const> values,
+                              std::size_t dyn_names);
 using BufferExtents = dstd::HashMap<const void*, std::size_t, dstd::PtrHash>;
 /// Bytes each part adds, including growth of shared buffers.
 std::size_t new_buffer_bytes(dstd::Span<const Series> cols,

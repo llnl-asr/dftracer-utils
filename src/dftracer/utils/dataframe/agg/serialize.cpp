@@ -2,11 +2,15 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/internal/decimal_arith.h>
+#include <dftracer/utils/dataframe/internal/holder.h>
+#include <dftracer/utils/dstd/bits.h>
+#include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -23,9 +27,15 @@ constexpr std::uint8_t HAS_WIDE = 0x40;
 // Set when some values of the stat are known only by their totals.
 constexpr std::uint8_t NO_SPREAD = 0x20;
 
-template <class T>
-void put(dstd::String& s, T v) {
-    s.append(reinterpret_cast<const char*>(&v), sizeof(T));
+// Takes the place of the blob in a first pass that only adds up its bytes.
+struct ByteCount {
+    std::size_t bytes = 0;
+    void append(dstd::StringView b) { bytes += b.size(); }
+};
+
+template <class T, class Out>
+void put(Out& s, T v) {
+    s.append(dstd::StringView(reinterpret_cast<const char*>(&v), sizeof(T)));
 }
 // A FieldStat is written field by field, never as a raw copy, which would write
 // the padding after `domain`. Its twelve 8-byte fields are the words below, in
@@ -73,7 +83,8 @@ void stat_from_words(const std::uint64_t (&w)[STAT_WORDS], FieldStat& f) {
     f.cm4 = word_double(w[11]);
 }
 
-void put_head(dstd::String& s, const FieldStat& f) {
+template <class Out>
+void put_head(Out& s, const FieldStat& f) {
     put(s, static_cast<std::uint8_t>(static_cast<std::uint8_t>(f.domain) |
                                      (f.ecarry ? HAS_ECARRY : 0) |
                                      (f.wide ? HAS_WIDE : 0) |
@@ -82,7 +93,8 @@ void put_head(dstd::String& s, const FieldStat& f) {
 }
 
 // The layout of a stored blob: the first four words, the head, the other eight.
-void put_full(dstd::String& s, const FieldStat& f) {
+template <class Out>
+void put_full(Out& s, const FieldStat& f) {
     std::uint64_t w[STAT_WORDS];
     stat_words(f, w);
     for (std::size_t i = 0; i < 4; ++i) put(s, w[i]);
@@ -92,57 +104,86 @@ void put_full(dstd::String& s, const FieldStat& f) {
 
 // The head, a 16-bit mask of the nonzero words and only those words: most
 // states leave the higher moments at zero.
-void put_compact(dstd::String& s, const FieldStat& f) {
+template <class Out>
+void put_compact(Out& s, const FieldStat& f) {
     put_head(s, f);
     std::uint64_t w[STAT_WORDS];
     stat_words(f, w);
+    // One append, as a state has a stat for each group and field.
     std::uint16_t mask = 0;
-    for (std::size_t i = 0; i < STAT_WORDS; ++i)
-        if (w[i]) mask = static_cast<std::uint16_t>(mask | (1u << i));
-    put(s, mask);
-    for (std::size_t i = 0; i < STAT_WORDS; ++i)
-        if (w[i]) put(s, w[i]);
+    char out[sizeof mask + sizeof w];
+    std::size_t size = sizeof mask;
+    for (std::size_t i = 0; i < STAT_WORDS; ++i) {
+        if (w[i] == 0) continue;
+        mask = static_cast<std::uint16_t>(mask | (1u << i));
+        std::memcpy(out + size, &w[i], sizeof w[i]);
+        size += sizeof w[i];
+    }
+    std::memcpy(out, &mask, sizeof mask);
+    s.append(dstd::StringView(out, size));
 }
 
-void put_stat(dstd::String& s, const FieldStat& f, bool compact) {
+template <class Out>
+void put_stat(Out& s, const FieldStat& f, bool compact) {
     if (compact)
         put_compact(s, f);
     else
         put_full(s, f);
 }
-void put_bytes(dstd::String& s, dstd::StringView b) {
+template <class Out>
+void put_bytes(Out& s, dstd::StringView b) {
     put(s, static_cast<std::uint64_t>(b.size()));
     s.append(b);
 }
 // Set in the item count of a list whose items each store their key's kind.
 constexpr std::uint32_t LIST_HAS_KINDS = std::uint32_t{1} << 31;
 
-void put_flag(dstd::String& s, bool b) {
+template <class Out>
+void put_flag(Out& s, bool b) {
     put(s, static_cast<std::uint8_t>(b ? 1 : 0));
 }
 // Every element as `W`.
-template <class W, class V>
-void put_all(dstd::String& s, const V& v) {
+template <class W, class Out, class V>
+void put_all(Out& s, const V& v) {
     for (const auto& x : v) put(s, static_cast<W>(x));
 }
-template <class V>
-void put_all_bytes(dstd::String& s, const V& v) {
+template <class Out, class V>
+void put_all_bytes(Out& s, const V& v) {
     for (const auto& x : v) put_bytes(s, x);
 }
 // The first `n` elements as `W`, `fallback` past the end of `v`.
-template <class W, class V, class D>
-void put_padded(dstd::String& s, std::size_t n, const V& v, D fallback) {
+template <class W, class Out, class V, class D>
+void put_padded(Out& s, std::size_t n, const V& v, D fallback) {
     for (std::size_t k = 0; k < n; ++k)
         put(s, static_cast<W>(k < v.size() ? v[k] : fallback));
 }
-void put_sketch(dstd::String& s, const DDSketch& sketch) {
-    const auto n = static_cast<std::uint32_t>(sketch.serialized_size());
-    put(s, n);
-    const auto at = s.size();
+// Makes room for `n` more bytes and gives it to `write`.
+template <class F>
+void put_raw(dstd::String& s, std::size_t n, F&& write) {
+    const std::size_t at = s.size();
     s.resize(at + n);
-    sketch.write_to(reinterpret_cast<std::uint8_t*>(s.data() + at));
+    write(reinterpret_cast<std::uint8_t*>(s.data() + at));
 }
-void put_dyn_names(dstd::String& s, const AggState& st) {
+template <class F>
+void put_raw(ByteCount& s, std::size_t n, F&&) {
+    s.bytes += n;
+}
+template <class Out>
+void put_sketch(Out& s, const DDSketch& sk) {
+    const std::size_t n = sk.serialized_size();
+    put(s, static_cast<std::uint32_t>(n));
+    put_raw(s, n, [&](std::uint8_t* to) { sk.write_to(to); });
+}
+void put_members(dstd::String& s, const AggState::StringSet& set) {
+    dstd::Vector<dstd::StringView> sorted(set.begin(), set.end());
+    std::sort(sorted.begin(), sorted.end());
+    put_all_bytes(s, sorted);
+}
+void put_members(ByteCount& s, const AggState::StringSet& set) {
+    put_all_bytes(s, set);
+}
+template <class Out>
+void put_dyn_names(Out& s, const AggState& st) {
     put(s, static_cast<std::uint32_t>(st.dyn_names.size()));
     for (std::size_t i = 0; i < st.dyn_names.size(); ++i) {
         put_bytes(s, st.dyn_name(static_cast<std::uint32_t>(i)));
@@ -293,14 +334,90 @@ constexpr int QUANTILE_FORM_SHIFT = 8;
 constexpr char DYN_FULL_MAGIC[4] = {'D', 'F', 'T', 'F'};
 constexpr char DYN_LIGHT_MAGIC[4] = {'D', 'F', 'T', 'E'};
 
-dstd::String agg_serialize(const AggState& st, bool compact) {
-    dstd::String s;
-    if (compact) {
-        // A spill asks room for a blob of its state's size, and a blob that
-        // doubles past one long value would take far more.
-        s.reserve(agg_approx_bytes(st) + agg_sketch_spill_bytes(st));
-        s.append(COMPACT_MAGIC, sizeof(COMPACT_MAGIC));
+namespace {
+
+dstd::Result<void> check_lists(const AggState& st) {
+    std::uint64_t most = LIST_HAS_KINDS - 1;
+#if DFTRACER_UTILS_TEST_PROBES
+    if (const std::uint64_t set = agg_size_probe().list) most = set;
+#endif
+    for (const ListItems& items : st.lst)
+        if (items.size() > most)
+            return dstd::Unexpected(dstd::Error::from_format<
+                                    "group_by: a list of one group holds {} "
+                                    "values, more than the {} that a stored "
+                                    "state can hold">(
+                dstd::Condition::InvalidArgument, items.size(), most));
+    return {};
+}
+
+struct UdafSizes {
+    // The bytes of each state, slot after slot.
+    dstd::Vector<std::uint64_t> each;
+    // The most that one state makes before it hands its bytes over.
+    std::uint64_t scratch = 0;
+};
+
+// The sum of the sizes leaves room for the rest of a blob.
+dstd::Result<UdafSizes> udaf_sizes(const AggState& st) {
+    if (dstd::Result<void> synced = st.udaf_sync(); !synced)
+        return dstd::Unexpected(std::move(synced.error()));
+    constexpr std::uint64_t MOST = std::numeric_limits<std::int64_t>::max();
+    std::uint64_t total = 0;
+    UdafSizes sizes;
+    for (std::size_t i = 0; i < st.udafs.size(); ++i) {
+        if (!st.udafs[i].binding) continue;
+        dstd::Result<UdafStates*> table = st.udaf_table(i);
+        if (!table) return dstd::Unexpected(std::move(table.error()));
+        const bool is_copied = !st.udafs[i].record->is_pod();
+        for (std::int64_t g = 0; g < st.ngroups(); ++g) {
+            const auto size = (*table)->serialized_bytes(g);
+            if (!size) return dstd::Unexpected(size.error());
+            total = dstd::bits::add_sat(total, *size);
+            if (total > MOST)
+                return dstd::Unexpected(dstd::Error::from_format<
+                                        "group_by: the udaf states of a stored "
+                                        "state take more than {} bytes">(
+                    dstd::Condition::InvalidArgument, MOST));
+            sizes.each.push_back(*size);
+            if (is_copied) sizes.scratch = std::max(sizes.scratch, *size);
+        }
     }
+    return sizes;
+}
+
+// `sizes` are those of udaf_sizes().
+template <class Out>
+dstd::Result<void> put_udafs(Out& s, const AggState& st,
+                             dstd::Span<const std::uint64_t> sizes) {
+    std::size_t at = 0;
+    for (std::size_t i = 0; i < st.udafs.size(); ++i) {
+        const AggState::UdafSlot& slot = st.udafs[i];
+        put_flag(s, static_cast<bool>(slot.binding));
+        if (!slot.binding) continue;
+        put(s, static_cast<std::uint32_t>(slot.arg_types.size()));
+        put_all<std::uint8_t>(s, slot.arg_types);
+        const dstd::Result<UdafStates*> table = st.udaf_table(i);
+        if (!table) return dstd::Unexpected(table.error());
+        for (std::int64_t g = 0; g < st.ngroups(); ++g) {
+            const std::uint64_t size = sizes[at++];
+            put(s, size);
+            dstd::Result<void> done;
+            put_raw(s, size, [&](std::uint8_t* to) {
+                done =
+                    (*table)->serialize(g, dstd::Span<std::uint8_t>(to, size));
+            });
+            if (!done) return done;
+        }
+    }
+    return {};
+}
+
+// All of a blob but the states of its UDAFs, which come last.
+template <class Out>
+void put_state(Out& s, const AggState& st, bool compact) {
+    if (compact)
+        s.append(dstd::StringView(COMPACT_MAGIC, sizeof(COMPACT_MAGIC)));
     put(s, static_cast<std::uint32_t>(st.specs.size()));
     put(s, static_cast<std::uint32_t>(st.nkeys));
     put_all<std::uint8_t>(s, st.key_is_bytes);
@@ -370,8 +487,8 @@ dstd::String agg_serialize(const AggState& st, bool compact) {
         put_all_bytes(s, st.fl_first_s);
         put_all_bytes(s, st.fl_last_s);
     }
-    for (const auto& sketch : st.sketches) put_sketch(s, sketch);
-    for (const auto& sketch : st.msk) put_sketch(s, sketch);
+    for (const DDSketch& sk : st.sketches) put_sketch(s, sk);
+    for (const DDSketch& sk : st.msk) put_sketch(s, sk);
     put_flag(s, st.has_arg);
     if (st.has_arg) {
         put_all<std::uint64_t>(s, st.arg_by);
@@ -391,9 +508,7 @@ dstd::String agg_serialize(const AggState& st, bool compact) {
         }
         for (const AggState::StringSet& gset : st.sets) {
             put(s, static_cast<std::uint32_t>(gset.size()));
-            dstd::Vector<dstd::StringView> sorted(gset.begin(), gset.end());
-            std::sort(sorted.begin(), sorted.end());
-            for (const dstd::StringView v : sorted) put_bytes(s, v);
+            put_members(s, gset);
         }
     }
     put_flag(s, st.has_occ);
@@ -422,7 +537,8 @@ dstd::String agg_serialize(const AggState& st, bool compact) {
         // Tag, name table once (name and domain), then each group's cells by
         // id.
         if (st.dyn_light_on) {
-            s.append(DYN_LIGHT_MAGIC, sizeof(DYN_LIGHT_MAGIC));
+            s.append(
+                dstd::StringView(DYN_LIGHT_MAGIC, sizeof(DYN_LIGHT_MAGIC)));
             put_dyn_names(s, st);
             // The record the words are read with, so a reader whose mask rules
             // differ from the writer's fails here.
@@ -440,7 +556,7 @@ dstd::String agg_serialize(const AggState& st, bool compact) {
                 }
             }
         } else {
-            s.append(DYN_FULL_MAGIC, sizeof(DYN_FULL_MAGIC));
+            s.append(dstd::StringView(DYN_FULL_MAGIC, sizeof(DYN_FULL_MAGIC)));
             put_dyn_names(s, st);
             for (std::int64_t g = 0; g < ng; ++g) {
                 const dstd::Vector<DynCell>& cells =
@@ -538,37 +654,74 @@ dstd::String agg_serialize(const AggState& st, bool compact) {
             put(s, c.cxy);
         }
     }
+}
+
+// The blob of `st`. `held` is the room that the caller has for the state and
+// its blob together, or 0, and `in_use` bytes of it are taken.
+dstd::String serialize_state(const AggState& st, bool compact, std::size_t held,
+                             std::size_t in_use) {
+    dstd::String s;
+    // An error stays in the state for agg_check, and the blob is empty.
+    if (dstd::Result<void> fits = check_lists(st); !fits) {
+        st.udaf_note(std::move(fits.error()));
+        return s;
+    }
+    ByteCount count;
+    put_state(count, st, compact);
+    UdafSizes sizes;
+    dstd::Optional<memory::Reservation> room;
     if (st.has_udaf) {
-        // A UDAF that fails leaves the error in the state, and the blob short
-        // of its states: agg_check tells the caller.
-        if (dstd::Result<void> synced = st.udaf_sync(); !synced) {
-            st.udaf_note(std::move(synced.error()));
+        auto each = udaf_sizes(st);
+        if (!each) {
+            st.udaf_note(std::move(each.error()));
             return s;
         }
-        dstd::String bytes;
-        for (std::size_t i = 0; i < st.udafs.size(); ++i) {
-            const AggState::UdafSlot& slot = st.udafs[i];
-            put_flag(s, static_cast<bool>(slot.binding));
-            if (!slot.binding) continue;
-            put(s, static_cast<std::uint32_t>(slot.arg_types.size()));
-            put_all<std::uint8_t>(s, slot.arg_types);
-            dstd::Result<UdafStates*> table = st.udaf_table(i);
-            if (!table) {
-                st.udaf_note(std::move(table.error()));
-                return s;
-            }
-            for (std::int64_t g = 0; g < ng; ++g) {
-                bytes.clear();
-                if (dstd::Result<void> done = (*table)->serialize(g, bytes);
-                    !done) {
-                    st.udaf_note(std::move(done.error()));
-                    return s;
-                }
-                put_bytes(s, bytes);
-            }
+        sizes = std::move(*each);
+        const std::size_t others = count.bytes;
+        if (auto counted = put_udafs(count, st, sizes.each); !counted) {
+            st.udaf_note(std::move(counted.error()));
+            return s;
+        }
+        // A UDAF can write far more than the state holds.
+        const std::size_t before =
+            held == 0
+                ? 0
+                : dstd::bits::add_sat(in_use, agg_approx_bytes(st) + others);
+        const std::size_t made = dstd::bits::add_sat<std::size_t>(
+            count.bytes - others, sizes.scratch);
+        room = room_past(held, dstd::bits::add_sat(before, made));
+        if (!room) {
+            st.udaf_note(dstd::Error::from_format<
+                         "group_by: no memory for {} bytes of stored udaf "
+                         "states">(dstd::Condition::OutOfMemory, made));
+            return s;
         }
     }
+    s.reserve(count.bytes);
+    put_state(s, st, compact);
+    if (st.has_udaf)
+        if (auto wrote = put_udafs(s, st, sizes.each); !wrote) {
+            st.udaf_note(std::move(wrote.error()));
+            return dstd::String();
+        }
     return s;
+}
+
+}  // namespace
+
+std::size_t agg_blob_bytes(const AggState& st, bool compact) {
+    ByteCount count;
+    put_state(count, st, compact);
+    return count.bytes;
+}
+
+dstd::String agg_serialize(const AggState& st, bool compact) {
+    return serialize_state(st, compact, 0, 0);
+}
+
+dstd::String agg_serialize_piece(const AggState& piece, std::size_t held,
+                                 std::size_t in_use) {
+    return serialize_state(piece, true, held, in_use);
 }
 
 // A unit above Nano is a corrupt blob: the reader goes bad, as for a short
@@ -625,7 +778,6 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
             "format");
     if (marked) r.p += sizeof(COMPACT_MAGIC);
     AggStatePtr st(new AggState());
-    st->float_bound = std::numeric_limits<double>::max();
     const std::uint32_t ns = r.get<std::uint32_t>();
     const std::uint32_t nkeys = r.get<std::uint32_t>();
     st->nkeys = nkeys;
@@ -745,10 +897,33 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
     if (!r.resized(st->counts, static_cast<std::size_t>(ng)))
         return corrupt_blob();
     r.get_all<std::uint64_t>(st->counts);
-    if (!r.resized(st->fstats, static_cast<std::size_t>(ng) * nf))
-        return corrupt_blob();
-    for (std::size_t i = 0; i < st->fstats.size(); ++i)
-        st->fstats[i] = r.get_stat(compact);
+    if (!r.count(groups * nf)) return corrupt_blob();
+    if (st->has_light_form()) {
+        st->light_on = true;
+        st->init_light();
+        st->light.resize(groups * st->light_stride);
+    } else {
+        st->fstats.resize(groups * nf);
+    }
+    constexpr double MOST = std::numeric_limits<double>::max();
+    for (std::size_t g = 0; g < groups; ++g)
+        for (std::size_t fj = 0; fj < nf; ++fj) {
+            const FieldStat f = r.get_stat(compact);
+            if (f.domain == FieldStatDomain::F64) {
+                const bool is_known = !f.wide && std::isfinite(f.sum);
+                st->float_bound = std::max(st->float_bound,
+                                           is_known ? std::fabs(f.sum) : MOST);
+            }
+            if (st->light_on && !st->light_holds(fj, f)) st->settle_light();
+            if (!st->light_on) {
+                st->fstats[g * nf + fj] = f;
+            } else if (f.n != 0) {
+                st->light_store(g, fj, f, 0, nullptr);
+                const std::int64_t top =
+                    f.domain == FieldStatDomain::I64 ? f.emin : f.emax;
+                if (top < 0 && st->light_hides_top(fj)) st->light_top[fj] = 1;
+            }
+        }
     if (st->has_fl) {
         const std::size_t sz = static_cast<std::size_t>(ng) * nf;
         if (!r.all_resized(sz, st->fl_first, st->fl_last, st->fl_first_idx,
@@ -846,6 +1021,7 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
     // checked against them once they are read.
     st->has_dyn = r.get<std::uint8_t>() != 0;
     if (st->has_dyn) {
+        st->float_bound = MOST;
         const std::uint32_t nd = r.get<std::uint32_t>();
         if (nd == 0) return corrupt_blob();
         if (!r.resized(st->dyn_specs, nd)) return corrupt_blob();
@@ -1019,6 +1195,7 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
         for (std::size_t i = 0; i < sz; ++i) {
             const std::uint64_t cnt = r.get<std::uint64_t>();
             if (cnt > r.left() / sizeof(double)) return corrupt_blob();
+            grow_list(st->qv[i], static_cast<std::size_t>(cnt));
             st->qv[i].resize(static_cast<std::size_t>(cnt));
             for (double& v : st->qv[i]) v = r.get<double>();
         }
@@ -1045,7 +1222,7 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
             const bool has_kinds = (head & LIST_HAS_KINDS) != 0;
             const std::uint32_t cnt = head & ~LIST_HAS_KINDS;
             if (!r.count(cnt)) return corrupt_blob();
-            st->lst[i].reserve(cnt);
+            grow_list(st->lst[i], cnt);
             for (std::uint32_t j = 0; j < cnt; ++j) {
                 OrderKey by{r.get<std::uint64_t>(), 1};
                 if (has_kinds) by.kind = r.get<std::uint8_t>();
@@ -1127,7 +1304,9 @@ dstd::Result<AggStatePtr> agg_deserialize(dstd::StringView blob, bool compact,
         }
     }
     if (r.bad || r.p != r.end) return corrupt_blob();
-    st->inited = true;
+    // With no key column and no group the state saw no batch, and the first one
+    // gives it its keys.
+    st->inited = nkeys != 0 || ng != 0;
     return st;
 }
 

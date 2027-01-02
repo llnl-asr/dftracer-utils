@@ -741,6 +741,19 @@ TEST_CASE("a reader leaves no memory in its pool") {
     CHECK(pool->live() == 0);
 }
 
+TEST_CASE("the first file of a folder leaves no memory in its pool") {
+    const SpillRoot root;
+    auto pool = memory::detail::current_pool().child("first file");
+    REQUIRE(pool);
+    {
+        const memory::detail::Scope scope{*pool};
+        const auto file = SpillFile::create(Name::Kept).value();
+        REQUIRE(add(*file, 0).has_value());
+        CHECK(pool->live() > 0);
+    }
+    CHECK(pool->live() == 0);
+}
+
 TEST_CASE("the copies of a reader need one handle for a part") {
     const SpillRoot root;
     const dstd::SharedPtr<SpillFile> file =

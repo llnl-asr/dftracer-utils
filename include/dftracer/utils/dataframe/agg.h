@@ -246,9 +246,9 @@ struct AggDynSpec {
 /// One dyn value column fed to accumulate, named by its discovered argument.
 /// The column set may differ per batch; a group's dyn set is the union of the
 /// names seen for it, and an absent name is simply not accumulated
-/// (present-count semantics). `col` is borrowed for the accumulate call only.
+/// (present-count semantics). Both are borrowed for the accumulate call only.
 struct AggDynInput {
-    dstd::String name;
+    dstd::StringView name;
     const Series* col;
 };
 

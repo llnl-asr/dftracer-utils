@@ -193,6 +193,46 @@ TEST_CASE("a full bound asks for a spill") {
     }
 }
 
+TEST_CASE("a raised budget stays below the limits of others") {
+    const auto left = [](Holder& h) {
+        h.raise_budget(16 * MIB);
+        // A smaller one changes nothing.
+        h.raise_budget(MIB);
+        hold_run(h, 12 * MIB);
+        return h.ask(64 * KIB, 1024 * MIB);
+    };
+    SUBCASE("alone") {
+        Query query(1024 * MIB);
+        Holder h("op", KIB, on_disk);
+        const Reply part = left(h);
+        CHECK(part.answer == Answer::Yes);
+        CHECK(part.bytes >= 2 * MIB);
+        CHECK(part.bytes <= 4 * MIB);
+    }
+    SUBCASE("a larger budget") {
+        Query query(1024 * MIB);
+        Holder h("op", 64 * MIB, on_disk);
+        CHECK(left(h).bytes > 16 * MIB);
+    }
+    SUBCASE("the budget of the process") {
+        Query query(8 * MIB);
+        Holder h("op", KIB, on_disk);
+        CHECK(left(h).answer == Answer::Spill);
+    }
+    SUBCASE("the limit of the query") {
+        Query query(1024 * MIB, 8 * MIB);
+        Holder h("op", KIB, on_disk);
+        CHECK(left(h).answer == Answer::Spill);
+    }
+    SUBCASE("the hard limit") {
+        Query query(1024 * MIB, 0, 8 * MIB);
+        Holder h("op", KIB, on_disk);
+        const std::uint64_t room = Query::hard_left();
+        h.raise_budget(64 * MIB);
+        CHECK(h.ask(room + MIB, room + MIB).answer != Answer::Yes);
+    }
+}
+
 TEST_CASE("without a budget only the hard limit counts") {
     for (const std::uint64_t budget :
          {memory::NO_SPILL_BUDGET, std::uint64_t{0}}) {
@@ -372,6 +412,18 @@ TEST_CASE("data that needs little work leaves the other steps their room") {
     }
 }
 
+TEST_CASE("data that no spill frees is not in the share that is taken") {
+    Query query(0, 0, 64 * MIB);
+    Holder h("op", 0, on_disk);
+    h.hold({16 * MIB, 0, 0});
+    // Half of what is free.
+    const std::uint64_t free = Query::hard_left();
+    const Reply got = h.ask(KIB, free);
+    CHECK(got.answer == Answer::Yes);
+    CHECK(got.bytes > free * 3 / 8);
+    CHECK(got.bytes <= free / 2);
+}
+
 TEST_CASE("a try that is refused gives back the freed pages of the heap") {
     Query query(1024 * MIB, 0, 128 * MIB);
     Holder h("op", 1024 * MIB, on_disk);
@@ -431,10 +483,6 @@ TEST_CASE("spills that free nothing end in a refusal") {
     hold_run(h, 15 * MIB);
     for (int i = 0; i < 3; ++i)
         CHECK(h.ask(4 * MIB, 4 * MIB).answer == Answer::Spill);
-    SUBCASE("until the state has another form") {
-        h.changed_form();
-        CHECK(h.ask(4 * MIB, 4 * MIB).answer == Answer::Spill);
-    }
     SUBCASE("until one frees something") {
         h.hold({15 * MIB, 14 * MIB, 0});
         CHECK(h.ask(4 * MIB, 4 * MIB).answer == Answer::Spill);

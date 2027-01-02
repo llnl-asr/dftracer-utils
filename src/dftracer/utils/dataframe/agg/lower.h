@@ -50,8 +50,9 @@ dstd::Vector<std::int32_t> agg_float_sum_columns(
 
 /// How much a fold of `rows` rows of `column` can add to the magnitude of a
 /// float sum or mean cell: its largest finite cell times `rows`; 0 for a column
-/// that is not Float64. A group-by whose folds add up to less than the largest
-/// double has no partial sum that overflows, and no direct fold into a state.
+/// that is not Float64. The largest double where the sum has to be made in two
+/// parts (@ref agg_wide_values), long before it can pass that double: a plain
+/// sum near it loses the small cells that are left once the large ones cancel.
 double agg_float_sum_growth(const Series& column, std::int64_t rows);
 
 /// The bytes a fold takes to make one part of the Float64 `column` (@ref
@@ -68,9 +69,9 @@ double agg_float_sum_growth(dstd::Span<const std::int32_t> columns,
 double agg_dyn_sum_growth(dstd::Span<const AggDynInput> dyn, std::int64_t rows);
 
 /// `values` with each Float64 column of `columns` replaced by one part of its
-/// cells, so a fold of `rows` rows of the parts cannot pass the largest
-/// double: the low part holds the cells under a limit and the high part the
-/// others, scaled by 2^-64. A null stays null. `values` of `owned` points at
+/// cells, so a fold of the parts cannot pass the largest double: the low part
+/// holds the cells under a fixed limit and the high part the others, scaled by
+/// 2^-64. A null stays null. `values` of `owned` points at
 /// the parts made, and `scaled` lists the entries of `columns` that were
 /// replaced: the only ones whose sums a patch (@ref agg_patch_wide) may take
 /// from the parts. Under a hard cap the copies are asked first, and the
@@ -83,14 +84,14 @@ struct AggWideValues {
 };
 dstd::Result<void> agg_wide_values(dstd::Span<const std::int32_t> columns,
                                    dstd::Span<const Series* const> values,
-                                   std::int64_t rows, bool high, bool asked,
-                                   AggWideValues& out);
+                                   bool high, bool asked, AggWideValues& out);
 
 /// Makes the float sums of `into`, a partial that folded a morsel, right for
 /// a morsel whose sum can pass the largest double: for each field that a Sum or
 /// Mean reads over `columns`, the sum becomes the one of `low` and the scaled
 /// part the one of `high`, both partials of the same morsel's parts (@ref
-/// agg_wide_values), found by key. `columns` and `dyn_names` hold only what
+/// agg_wide_values), found by key. The two hold the sums and means of `into`
+/// and need no other aggregate. `columns` and `dyn_names` hold only what
 /// the parts replaced (AggWideValues::scaled): a column left as it was gives
 /// the same sum in both parts, which a patch would count twice. The float
 /// cells of the dyn names `dyn_names` are patched the same way. The other
@@ -104,8 +105,8 @@ void agg_patch_wide(AggState& into, const AggState& low, const AggState& high,
 /// float sums can pass the largest double alone: one fold of the cells fixes
 /// the counts, minimums and maximums, and a fold of each of two parts of the
 /// float columns, also of the dyn inputs, fixes the sums (@ref
-/// agg_wide_values, @ref agg_patch_wide). Under a hard cap the OutOfMemory
-/// error comes back when the parts do not fit.
+/// agg_wide_values, @ref agg_patch_wide). A UDAF sees each row one time. Under
+/// a hard cap the OutOfMemory error comes back when the parts do not fit.
 dstd::Result<void> agg_fold_wide(AggState& st,
                                  dstd::Span<const Series* const> keys,
                                  dstd::Span<const Series* const> values,

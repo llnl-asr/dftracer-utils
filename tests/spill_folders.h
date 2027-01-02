@@ -9,6 +9,7 @@
 #include <dftracer/utils/common/spill_dir_internal.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
+#include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/temp_dir.h>
 #include <doctest/doctest.h>
@@ -66,6 +67,8 @@ class SpillFolders {
 
     Folder first;
     Folder second;
+    // Runs when a file is made, before its first write.
+    dftracer::utils::dstd::Function<void()> on_create;
 
    private:
     static Folder& of(dftracer::utils::dstd::PathView dir) {
@@ -95,6 +98,7 @@ class SpillFolders {
         switch (step) {
             case Step::Create:
                 ++folder.creates;
+                if (self_->on_create) self_->on_create();
                 return folder.create_error.load();
             case Step::Cut:
                 return folder.cut_error.load();

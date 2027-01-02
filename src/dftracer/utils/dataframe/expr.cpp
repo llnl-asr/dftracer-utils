@@ -4352,29 +4352,9 @@ std::size_t count_of(std::int64_t v) {
     return v > 0 ? static_cast<std::size_t>(v) : 0;
 }
 
-// What making the rows [b, b + len) of the nested column `c` flat allocates,
-// with the index of their child rows: chunks are gathered one by one, and then
-// joined when the rows span more than one.
-std::size_t nested_bytes(const Series& c, std::int64_t b, std::int64_t len) {
-    const dftu_series& h = *c.handle();
-    if (!h.is_chunked()) return spill::nested_gather_bytes(c, b, len);
-    const auto* starts = reinterpret_cast<const std::int64_t*>(h.data.data());
-    std::size_t total = 0;
-    std::size_t spanned = 0;
-    for (std::size_t k = 0; k < h.nested.size(); ++k) {
-        const std::int64_t lo = std::max(b, starts[k]);
-        const std::int64_t hi = std::min(b + len, starts[k + 1]);
-        if (hi <= lo) continue;
-        const Series part{dftu_series_share(h.nested[k].series.get())};
-        total = add_bytes(total, nested_bytes(part, lo - starts[k], hi - lo));
-        ++spanned;
-    }
-    return spanned > 1 ? mul_bytes(total, 2) : total;
-}
-
 // What making the rows [b, b + len) of `c`, which is not flat, flat allocates.
 std::size_t gathered_bytes(const Series& c, std::int64_t b, std::int64_t len) {
-    return is_nested(c.type()) ? nested_bytes(c, b, len)
+    return is_nested(c.type()) ? spill::nested_gather_bytes(c, b, len)
                                : rows_bytes(c, b, len);
 }
 

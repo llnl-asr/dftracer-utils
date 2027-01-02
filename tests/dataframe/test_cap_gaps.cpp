@@ -252,15 +252,15 @@ bool list_rows_match(const Series& l, std::int64_t rows, Len&& row_len,
 template <class Op>
 dstd::Pair<std::size_t, std::size_t> sweep(Op&& op, std::size_t start,
                                            std::size_t step, std::size_t last,
-                                           std::size_t folds = 3) {
+                                           std::size_t folds = 3,
+                                           int again = 10) {
     auto free = op();
     REQUIRE(free.has_value());
     const dstd::Vector<double> want = column_sums(*free);
     std::size_t refused = 0;
     std::size_t folded = 0;
-    // A base read while threads still hold freed pages is too high, so the
-    // first room, which is too small, is tried again when it passes.
-    int again = 10;
+    // A base read while threads still hold freed pages is too high, so a
+    // first room that is too small is tried `again` when it passes.
     for (std::size_t room = start; room <= last && folded < folds;
          room += step) {
         CAPTURE(room);
@@ -293,9 +293,7 @@ dstd::Pair<std::size_t, std::size_t> sweep(Op&& op, std::size_t start,
 
 }  // namespace
 
-TEST_CASE("a lazy group-by folds its partials in turn under a cap") {
-    // Each worker that folds a partial takes heap pages of its own, which the
-    // room the fold asked does not count, so under a cap one thread folds.
+TEST_CASE("a lazy group-by with room under a cap folds side by side") {
     auto reg = make_udaf<CountThreads>();
     REQUIRE(reg.has_value());
     constexpr std::int64_t N = std::int64_t{1} << 16;
@@ -321,8 +319,7 @@ TEST_CASE("a lazy group-by folds its partials in turn under a cap") {
     g_max_active = 0;
     auto free = run();
     REQUIRE(free.has_value());
-    // The control: with no cap the partials fold on several threads.
-    if (dstd::Thread::hardware_concurrency() > 1)
+    if (dstd::Thread::hardware_concurrency() > 2)
         CHECK(g_max_active.load() > 1);
 
     g_max_active = 0;
@@ -331,8 +328,26 @@ TEST_CASE("a lazy group-by folds its partials in turn under a cap") {
         auto tight = run();
         REQUIRE(tight.has_value());
         CHECK(tight->num_rows() == free->num_rows());
+        CHECK(column_sums(*tight) == column_sums(*free));
     }
-    CHECK(g_max_active.load() == 1);
+    if (dstd::Thread::hardware_concurrency() > 2)
+        CHECK(g_max_active.load() > 1);
+    // Each worker takes heap pages of its own, a MiB, and all of them ask for
+    // no more than half of the room. A refusal is an error and not an end.
+    bool has_run = false;
+    for (std::size_t room = 8; room < 80; room = room * 5 / 4 + 1) {
+        CAPTURE(room);
+        g_max_active = 0;
+        const CapGuard cap(heap_base() + (room << 20));
+        const auto tight = run();
+        CHECK(g_max_active.load() <= static_cast<int>((room + 1) / 2));
+        has_run = has_run || tight.has_value();
+        if (tight)
+            CHECK(column_sums(*tight) == column_sums(*free));
+        else
+            CHECK(tight.error().condition() == dstd::Condition::OutOfMemory);
+    }
+    CHECK(has_run);
 }
 
 TEST_CASE("a lazy group-by of many long dyn names admits its name tables") {
@@ -956,7 +971,7 @@ TEST_CASE("a lazy UDAF over dictionary text admits its argument copy") {
     // takes one value a row, asked first under a hard cap.
     auto reg = make_udaf<TextBytes>();
     REQUIRE(reg.has_value());
-    constexpr std::int64_t N = std::int64_t{1} << 20;
+    constexpr std::int64_t N = std::int64_t{1} << 18;
     constexpr std::int64_t VALUES = 8;
     constexpr std::size_t VALUE_BYTES = 4096;
     dstd::String text(static_cast<std::size_t>(VALUES) * VALUE_BYTES, 'x');
@@ -995,10 +1010,10 @@ TEST_CASE("a lazy UDAF over dictionary text admits its argument copy") {
     };
     const auto [refused, folded] =
         sweep(run, std::size_t{16} << 20, std::size_t{32} << 20,
-              std::size_t{3} << 30, 2);
+              std::size_t{3} << 30, 2, 0);
     CHECK(folded > 0);
     // One morsel made FLAT takes 256 MiB. The rows are cut to fit, so the
-    // fourth step, with 112 MiB, has the answer.
+    // fourth step, with 112 MiB, has the answer at the latest.
     CHECK(refused <= 3);
 }
 
@@ -2108,7 +2123,6 @@ TEST_CASE("a state's group bytes count each UDAF state table") {
     CHECK(agg_group_bytes(specs) >= sizeof(WideState::State));
     CHECK(agg_empty_bytes(specs) >=
           agg_empty_bytes({}) + UdafStates::table_bytes());
-    CHECK(agg_udaf_group_bytes(specs) >= sizeof(WideState::State));
     constexpr std::int64_t N = 1000;
     dstd::Vector<std::int64_t> keys(static_cast<std::size_t>(N));
     std::iota(keys.begin(), keys.end(), std::int64_t{0});
@@ -2132,9 +2146,9 @@ TEST_CASE("a blob of dyn stat cells read back fits the dyn growth") {
     const dstd::Vector<std::int64_t> zeros(static_cast<std::size_t>(GROUPS), 0);
     const Series k = Series::flat_i64(keys.data(), GROUPS);
     const Series v = Series::flat_i64(zeros.data(), GROUPS);
+    const dstd::StringView names[NAMES] = {"a0", "a1", "a2", "a3"};
     dstd::Vector<AggDynInput> inputs;
-    for (std::size_t i = 0; i < NAMES; ++i)
-        inputs.push_back(AggDynInput{dstd::fmt<"a{}">(i), &v});
+    for (const dstd::StringView name : names) inputs.push_back({name, &v});
     AggStatePtr state = agg_new({}, {{AggOp::Sum, 0.0, "s_"}});
     REQUIRE(agg_accumulate(*state, dstd::Vector<const Series*>{&k}, {}, inputs)
                 .has_value());

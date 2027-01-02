@@ -8,6 +8,7 @@
 #include <dataframe/builders_types.h>
 #include <dataframe/frame_parts_cursor.h>
 #include <dataframe/frame_values.h>
+#include <dataframe/group_by_runs.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg_expr.h>
 #include <dftracer/utils/dataframe/agg_spill.h>
@@ -127,14 +128,14 @@ dstd::Result<DataFrame> grouped(dstd::Span<const Series> keys, bool spill) {
     set.out = "set";
     spec.aggs.push_back(std::move(set));
     auto op = ok(ops::GroupByOp::bind(std::move(spec),
-                                      spill ? std::uint64_t{1} << 20 : 0, N));
+                                      spill ? std::uint64_t{1} << 20 : 0));
     std::int64_t base = 0;
     for (const Series& key : keys) {
         Morsel m;
         m.rows = key.length();
         m.columns.push_back(key.share());
         m.columns.push_back(ones());
-        if (auto took = op->sink({&m, 1}, {&base, 1}); !took)
+        if (auto took = group_runs::fold_rows(*op, {&m, 1}, {&base, 1}); !took)
             return took.error();
         base += m.rows;
         if (!spill) continue;
@@ -570,15 +571,15 @@ TEST_CASE("an aggregate on disk refuses the types that one state refuses") {
         first.column = "x";
         first.out = "v";
         spec.aggs.push_back(std::move(first));
-        auto op = ok(ops::GroupByOp::bind(
-            std::move(spec), spill ? std::uint64_t{1} << 20 : 0, 1));
+        auto op = ok(ops::GroupByOp::bind(std::move(spec),
+                                          spill ? std::uint64_t{1} << 20 : 0));
         for (std::int64_t p = 0; p < std::ssize(parts); ++p) {
             Morsel m;
             m.rows = 1;
             m.columns.push_back(kind(parts[static_cast<std::size_t>(p)]));
             m.columns.push_back(Series::flat_i64(&p, 1));
             if (!as_key) std::swap(m.columns[0], m.columns[1]);
-            if (auto took = op->sink({&m, 1}, {&p, 1}); !took)
+            if (auto took = group_runs::fold_rows(*op, {&m, 1}, {&p, 1}); !took)
                 return dstd::String(took.error().message());
             if (!spill) continue;
             if (auto wrote = op->spill(); !wrote.has_value())
@@ -808,8 +809,8 @@ TEST_CASE("the text of a number does not depend on where its parts meet") {
             a.out = dstd::to_string(spec.aggs.size());
             spec.aggs.push_back(std::move(a));
         }
-        auto op = ok(ops::GroupByOp::bind(
-            std::move(spec), spill ? std::uint64_t{1} << 20 : 0, N));
+        auto op = ok(ops::GroupByOp::bind(std::move(spec),
+                                          spill ? std::uint64_t{1} << 20 : 0));
         for (const std::size_t part : order) {
             // Each part has keys of its own, at a base of its own.
             dstd::Vector<std::int64_t> keys;
@@ -820,7 +821,7 @@ TEST_CASE("the text of a number does not depend on where its parts meet") {
             m.columns.push_back(Series::flat_i64(keys.data(), N));
             m.columns.push_back(values[part].share());
             const std::int64_t base = static_cast<std::int64_t>(part) * N;
-            ok(op->sink({&m, 1}, {&base, 1}));
+            ok(group_runs::fold_rows(*op, {&m, 1}, {&base, 1}));
             if (spill) REQUIRE(op->spill().has_value());
         }
         dstd::Vector<DataFrame> parts;

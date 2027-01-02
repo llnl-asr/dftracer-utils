@@ -3,7 +3,6 @@
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/memory_config.h>
 #include <dftracer/utils/common/platform_compat.h>  // hardware_concurrency
-#include <dftracer/utils/coro/executor.h>           // BlockingRegion
 #include <dftracer/utils/dataframe/agg/computed.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/batch_ops.h>     // concat, take
@@ -31,7 +30,6 @@
 #include <dftracer/utils/dataframe/ops/group_by.h>
 #include <dftracer/utils/dataframe/parallel.h>        // parallel_for
 #include <dftracer/utils/dstd/bits.h>
-#include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/concurrent_queue.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/fmt.h>
@@ -48,14 +46,11 @@
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/detail/manager.h>
-#include <dftracer/utils/memory/detail/pool_access.h>
 #include <dftracer/utils/memory/pool.h>
-#include <dftracer/utils/memory/settings.h>  // fallible_cap_for
 
 #include <algorithm>
 #include <atomic>
 #include <bit>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -98,6 +93,11 @@ std::size_t agg_packed_pages() {
 #if DFTRACER_UTILS_TEST_PROBES
 AggWindowProbe& agg_window_probe() {
     static AggWindowProbe probe;
+    return probe;
+}
+
+AggSizeProbe& agg_size_probe() {
+    static AggSizeProbe probe;
     return probe;
 }
 #endif
@@ -223,6 +223,15 @@ std::size_t widest_offset_gap(const dftu_series& h) {
     return most;
 }
 
+// The longest of rows `at` of a FLAT or VIEW text column.
+template <typename Idx>
+std::size_t longest_of(const TextRows& leaf, const Idx* at, std::int64_t n) {
+    std::size_t most = 0;
+    for (std::int64_t i = 0; i < n; ++i)
+        most = std::max(most, leaf.at(static_cast<std::int64_t>(at[i])));
+    return most;
+}
+
 // The longest value of a text column: the most one row expands to.
 std::size_t longest_text(const dftu_series& h) {
     if (h.encoding == Encoding::Chunked) {
@@ -237,6 +246,18 @@ std::size_t longest_text(const dftu_series& h) {
         for (std::int64_t r = 0; t.ok && r < t.length; ++r)
             most = std::max(most, t.at(r));
         return t.ok ? most : h.data.size();
+    }
+    // A few rows of a long column read their own values alone.
+    if (h.child() && h.data.block() && h.length < h.child()->length) {
+        const TextRows leaf = text_rows(*h.child());
+        if (leaf.ok && h.encoding == Encoding::Selection)
+            return longest_of(
+                leaf, reinterpret_cast<const std::int64_t*>(h.data.data()),
+                h.length);
+        if (leaf.ok && h.encoding == Encoding::Dictionary)
+            return longest_of(
+                leaf, reinterpret_cast<const std::int32_t*>(h.data.data()),
+                h.length);
     }
     if (h.encoding == Encoding::Dictionary ||
         h.encoding == Encoding::Selection || !h.offsets.block())
@@ -388,7 +409,7 @@ std::size_t gather_bytes(const Series& c, bool key) {
 // first and counts that copy itself.
 std::size_t decimal_cast_bytes(dstd::Span<const AggSpec> specs,
                                dstd::Span<const Series* const> values,
-                               bool gathered) {
+                               bool gathered, const spill::RowSpan& of = {}) {
     using dstd::bits::add_sat;
     std::size_t out = 0;
     for (std::size_t i = 0; i < values.size(); ++i) {
@@ -396,12 +417,11 @@ std::size_t decimal_cast_bytes(dstd::Span<const AggSpec> specs,
         if (c == nullptr ||
             !agg_decimal_as_f64(specs, static_cast<std::int32_t>(i), c->type()))
             continue;
-        out = add_sat(out,
-                      dstd::bits::mul_sat(static_cast<std::size_t>(c->length()),
-                                          sizeof(double) + 1));
+        out =
+            add_sat(out, dstd::bits::mul_sat(of.rows(*c), sizeof(double) + 1));
         if (gathered ? c->encoding() == Encoding::Chunked
                      : c->encoding() != Encoding::Flat)
-            out = add_sat(out, gather_bytes(*c, false));
+            out = add_sat(out, of.flat_bytes(*c));
     }
     return out;
 }
@@ -1388,60 +1408,24 @@ KeyKind key_kind(const AggState& st, std::size_t k) {
 
 constexpr std::size_t GROUP_BOOK_BYTES = 4 * sizeof(std::int64_t);
 
-// A group's output cells: a column a spec and a key, written in parts and
-// then joined.
-std::size_t output_group_bytes(std::size_t specs, std::size_t keys) {
-    return ops::FINALIZE_COPIES * sizeof(std::int64_t) * (specs + keys);
-}
-
 // Each piece finishes one group of one spec at a time. Histogram columns
-// stay live across pieces, but only simultaneous pieces need scratch.
+// stay live across pieces, but only simultaneous pieces need scratch. `output`
+// has the text of each spec.
 dstd::Result<memory::Reservation> admit_finish(
     dstd::Span<const AggStatePtr> states, std::size_t output,
     std::size_t order = 0, std::size_t minimum = 0) {
     if (!memory::explicit_hard_cap()) return memory::Reservation{};
     using dstd::bits::add_sat;
     using dstd::bits::mul_sat;
-    std::size_t largest = 0, total = 0, bins = 0, variable = 0;
+    std::size_t largest = 0, total = 0;
     for (const auto& part : states) {
         if (!part || !part->ngroups()) continue;
-        const AggState& st = *part;
-        std::size_t scratch = 0;
-        for (const auto& values : st.qv)
-            scratch = std::max(scratch, mul_sat(values.size(), sizeof(double)));
-        for (const auto& deltas : st.occ_deltas)
-            scratch = std::max(
-                scratch,
-                mul_sat(deltas.size(),
-                        sizeof(dstd::Pair<std::uint64_t, std::int64_t>)));
-        for (const auto& u : st.udafs) {
-            if (u.binding && !byte_width(u.binding->result_type().id)) {
-                variable = add_sat(variable, st.udaf_bytes());
-                break;
-            }
-        }
-        for (std::size_t s = 0; st.has_sketch && s < st.nspecs(); ++s) {
-            const int fi = st.spec_field[s];
-            if (st.specs[s].op != AggOp::Hist || fi < 0) continue;
-            const auto slot = static_cast<std::size_t>(
-                st.field_sketch[static_cast<std::size_t>(fi)]);
-            // bins() grows one temporary vector, including zero, both
-            // infinities and NaN.
-            constexpr std::size_t BIN_BUFFER =
-                (2 * DDSketch::MAX_BINS + 4) * 3 * sizeof(HistogramBin);
-            const auto room = admit_tables(BIN_BUFFER);
-            if (!room) return room.error();
-            scratch = std::max(scratch, BIN_BUFFER);
-            for (std::size_t i = slot; i < st.sketches.size(); i += st.n_sketch)
-                bins = add_sat(bins, st.sketches[i].bins().size());
-        }
-        largest = std::max(largest, scratch);
-        total = add_sat(total, scratch);
+        AggOutputBytes more(*part);
+        more.add_all();
+        output = add_sat(output, more.unseen());
+        largest = std::max(largest, more.scratch());
+        total = add_sat(total, more.scratch());
     }
-    output = add_sat(output, mul_sat(ops::FINALIZE_COPIES, variable));
-    // Three growing arrays and the flat columns copied from them.
-    output = add_sat(
-        output, mul_sat(bins, (AGG_GROWTH_COPIES + 1) * sizeof(HistogramBin)));
     const auto scratch = std::min(total, mul_sat(largest, parallel_threads()));
     return admit_tables(
         add_sat(order, std::max(minimum, add_sat(output, scratch))));
@@ -1515,7 +1499,11 @@ dstd::Result<dstd::Optional<DataFrame>> finalize_in_place(
     const auto groups = static_cast<std::size_t>(G);
     auto sort_room = admit_finish(
         {&states[live[0]], 1}, 0, mul_sat(groups, GROUP_BOOK_BYTES),
-        capped ? mul_sat(ops::FINALIZE_COPIES, agg_approx_bytes(s0)) : 0);
+        capped ? std::max(mul_sat(FINALIZE_COPIES, agg_approx_bytes(s0)),
+                          agg_output_bytes(
+                              s0.nspecs(), 0,
+                              static_cast<std::size_t>(s0.ngroups()), 0))
+               : 0);
     if (!sort_room) return sort_room.error();
     const dstd::Vector<TypeId> key_types(
         s0.key_type.begin(),
@@ -1615,9 +1603,9 @@ dstd::Result<dstd::Optional<DataFrame>> finalize_in_place(
     // Without a key column the two copies leave no room for the
     // temporary values that are copied into each piece.
     const auto extra = drop_keys ? sizeof(double) : 0;
-    const std::size_t need =
-        add_sat(text, mul_sat(groups + words,
-                              output_group_bytes(ncols, kinds.size()) + extra));
+    const std::size_t need = add_sat(
+        text, add_sat(agg_output_bytes(ncols, kinds.size(), groups + words, 0),
+                      mul_sat(groups + words, extra)));
     const auto output_room = admit_finish(
         dstd::Span<const AggStatePtr>(states).subspan(live[0] + 1), need);
     if (!output_room) return output_room.error();
@@ -1916,7 +1904,8 @@ struct KeyProbe {
 // The hash of a null key cell.
 constexpr std::uint64_t NULL_KEY = dftracer::utils::dstd::hash::GOLDEN_RATIO;
 
-std::size_t text_key_bytes(dstd::Span<const Series* const> keys);
+std::size_t text_key_bytes(dstd::Span<const Series* const> keys,
+                           const spill::RowSpan& of = {});
 
 // The groups the first `rows` rows of flat keys show, counted from the keys'
 // hashes in a table of the hashes: no state, and no value read.
@@ -2068,7 +2057,7 @@ struct RoomPlan {
     // largest size_t.
     std::size_t groups_most = std::numeric_limits<std::size_t>::max();
     std::size_t table_group = 0;
-    std::size_t output_group = 0;
+    std::size_t spec_count = 0;
     // A fresh state's own bytes, with the table of each UDAF spec.
     std::size_t state = 0;
     std::size_t key_text = 0;
@@ -2078,8 +2067,8 @@ struct RoomPlan {
     std::size_t output(std::size_t count) const {
         using dstd::bits::add_sat;
         using dstd::bits::mul_sat;
-        return add_sat(mul_sat(count, output_group),
-                       mul_sat(ops::FINALIZE_COPIES, add_sat(key_text, kept)));
+        return agg_output_bytes(spec_count, keys, count,
+                                add_sat(key_text, kept));
     }
 
     // The groups a route holds: a group a row unless the keys bound them, as
@@ -3425,10 +3414,15 @@ std::size_t key_values_most(const Series& k, std::int64_t n) {
 
 // The bytes of the keys that are not fixed width, whole: an upper bound on
 // what their first rows copy out.
-std::size_t text_key_bytes(dstd::Span<const Series* const> keys) {
+std::size_t text_key_bytes(dstd::Span<const Series* const> keys,
+                           const spill::RowSpan& of) {
     std::size_t bytes = 0;
     for (const Series* k : keys) {
         if (!k || byte_width(k->type())) continue;
+        if (of.is_part(*k)) {
+            bytes = dstd::bits::add_sat(bytes, of.flat_bytes(*k));
+            continue;
+        }
         // One key's groups copy each distinct value once: at most the text a
         // FLAT column holds, or a dictionary's values. Next to other keys a
         // value can head many groups, so a row's own text bounds it, as it
@@ -3489,25 +3483,60 @@ std::size_t repr_row_bytes(const Series& v) {
 // slot, at the set's lowest load.
 constexpr std::size_t KEPT_ENTRY_BYTES = 64;
 
-// What a set union of a list keeps: each element, as text; a chunked list
-// counts each part.
-std::size_t list_element_bytes(const Series& v) {
-    const dftu_series& h = *v.handle();
+// What a set union keeps of `count` rows of a list from `first` on: each
+// element, as text.
+std::size_t list_element_bytes(const dftu_series& h, std::int64_t first,
+                               std::int64_t count) {
+    using dstd::bits::add_sat;
+    if ((h.type != TypeId::List && h.type != TypeId::LargeList) || count <= 0)
+        return 0;
+    std::size_t bytes = 0;
     if (h.encoding == Encoding::Chunked) {
-        std::size_t bytes = 0;
-        for (const dftu_nested& part : h.nested)
-            if (part.series)
-                bytes += list_element_bytes(
-                    Series{dftu_series_share(part.series.get())});
+        const auto* starts =
+            reinterpret_cast<const std::int64_t*>(h.data.data());
+        const auto* end = starts + h.nested.size();
+        const std::int64_t stop = first + count;
+        for (auto k = static_cast<std::size_t>(
+                 std::upper_bound(starts, end, first) - starts - 1);
+             k < h.nested.size() && starts[k] < stop; ++k) {
+            const std::int64_t lo = std::max(first, starts[k]);
+            bytes = add_sat(
+                bytes, list_element_bytes(*h.nested[k].series, lo - starts[k],
+                                          std::min(stop, starts[k + 1]) - lo));
+        }
         return bytes;
     }
-    const TypeId t = v.type();
-    if ((t != TypeId::List && t != TypeId::LargeList) || !v.is_flat()) return 0;
-    const Series elems = v.child(0);
-    return dstd::bits::add_sat(
-        byte_text(elems.type()) ? gather_bytes(elems, false) : 0,
-        static_cast<std::size_t>(elems.length()) *
-            (repr_row_bytes(elems) + KEPT_ENTRY_BYTES));
+    if (h.encoding == Encoding::Selection && h.child()) {
+        const auto* at =
+            reinterpret_cast<const std::int64_t*>(h.data.data()) + first;
+        for (std::int64_t i = 0, end = 0; i < count; i = end) {
+            for (end = i + 1; end < count && at[end] == at[end - 1] + 1;) ++end;
+            // A null row is -1, before the run that starts at row 0.
+            const std::int64_t nulls = at[i] < 0 ? 1 : 0;
+            bytes = add_sat(bytes, list_element_bytes(*h.child(), at[i] + nulls,
+                                                      end - i - nulls));
+        }
+        return bytes;
+    }
+    if (!h.child()) return 0;
+    const Series all{dftu_series_share(h.child().get())};
+    std::int64_t lo = 0;
+    std::int64_t hi = all.length();
+    if (h.encoding == Encoding::Flat) {
+        const auto lists = nested_whole(h);
+        if (!lists) return 0;
+        lo = lists->values_of(first).lo;
+        hi = lists->values_of(first + count - 1).hi;
+    }
+    const Series some = all.slice(lo, hi - lo);
+    const Series& items = some.valid() ? some : all;
+    bytes = add_sat(byte_text(items.type()) ? gather_bytes(items, false) : 0,
+                    static_cast<std::size_t>(hi - lo) *
+                        (repr_row_bytes(items) + KEPT_ENTRY_BYTES));
+    // A Constant repeats its one row.
+    return h.encoding == Encoding::Flat
+               ? bytes
+               : dstd::bits::mul_sat(bytes, static_cast<std::size_t>(count));
 }
 
 // The values a group keeps a copy of: first and last keep a text value; the
@@ -3515,7 +3544,8 @@ std::size_t list_element_bytes(const Series& v) {
 // in an entry of its own. Each spec writes its own output, so two specs of one
 // column and op count twice.
 std::size_t kept_value_bytes(dstd::Span<const AggSpec> specs,
-                             dstd::Span<const Series* const> values) {
+                             dstd::Span<const Series* const> values,
+                             const spill::RowSpan& of = {}) {
     std::size_t bytes = 0;
     for (const AggSpec& sp : specs) {
         // A UDAF reads its arguments FLAT, so a column in another layout is
@@ -3526,8 +3556,7 @@ std::size_t kept_value_bytes(dstd::Span<const AggSpec> specs,
                     continue;
                 const Series* arg = values[static_cast<std::size_t>(a)];
                 if (arg && arg->encoding() != Encoding::Flat)
-                    bytes =
-                        dstd::bits::add_sat(bytes, gather_bytes(*arg, false));
+                    bytes = dstd::bits::add_sat(bytes, of.flat_bytes(*arg));
             }
             continue;
         }
@@ -3536,9 +3565,8 @@ std::size_t kept_value_bytes(dstd::Span<const AggSpec> specs,
             continue;
         const Series* v = values[static_cast<std::size_t>(sp.value_col)];
         if (!v) continue;
-        const auto rows = static_cast<std::size_t>(v->length());
-        const std::size_t text =
-            byte_text(v->type()) ? gather_bytes(*v, false) : 0;
+        const std::size_t rows = of.rows(*v);
+        const std::size_t text = byte_text(v->type()) ? of.flat_bytes(*v) : 0;
         if (sp.op == AggOp::First || sp.op == AggOp::Last) {
             bytes = dstd::bits::add_sat(bytes, text);
         } else if (agg_uses_raw_value(sp.op)) {
@@ -3547,7 +3575,8 @@ std::size_t kept_value_bytes(dstd::Span<const AggSpec> specs,
                 dstd::bits::add_sat(
                     dstd::bits::add_sat(
                         text, rows * (repr_row_bytes(*v) + KEPT_ENTRY_BYTES)),
-                    list_element_bytes(*v)));
+                    list_element_bytes(*v->handle(), of.start(*v),
+                                       static_cast<std::int64_t>(rows))));
         }
     }
     return bytes;
@@ -3626,7 +3655,7 @@ dstd::Result<RoomPlan> RoomPlan::with_specs(
     if (!made) return made.error();
     RoomPlan out = *this;
     out.table_group = table_group_bytes(specs, keys, values);
-    out.output_group = output_group_bytes(specs.size(), keys);
+    out.spec_count = specs.size();
     out.state = agg_empty_bytes(specs);
     out.kept = dstd::bits::add_sat(kept_value_bytes(specs, values), *made);
     return out;
@@ -3712,7 +3741,8 @@ std::size_t by_ids_room(std::size_t rows, std::size_t groups,
     constexpr std::size_t TABLE_CELL_BYTES =
         2 * sizeof(std::int64_t) + sizeof(CoStat);
     return add_sat(
-        mul_sat(groups, output_group_bytes(own_specs, keys) + GROUP_BOOK_BYTES),
+        add_sat(agg_output_bytes(own_specs, keys, groups, 0),
+                mul_sat(groups, GROUP_BOOK_BYTES)),
         add_sat(mul_sat(rows, 2 * sizeof(double)),
                 mul_sat(mul_sat(chunks + 1, groups), TABLE_CELL_BYTES)));
 }
@@ -4418,13 +4448,13 @@ dstd::Result<DataFrame> group_agg_by_window(
         keys, values, dstd::Vector<AggSpec>(specs.begin(), specs.end()),
         nullptr, true);
     if (!state) return state.error();
-    // The output, and the copy a column of it may be joined from.
-    const dstd::Result<memory::Reservation> room = admit_finish(
-        {&*state, 1}, 0, 0,
-        memory::explicit_hard_cap() == 0
-            ? 0
-            : dstd::bits::mul_sat(agg_approx_bytes(**state), std::size_t{2}));
-    if (!room) return room.error();
+    dstd::Result<memory::Reservation> room{memory::Reservation{}};
+    if (memory::explicit_hard_cap() != 0) {
+        AggOutputBytes output(**state, key_names);
+        output.add_all();
+        room = admit_tables(output.bytes());
+        if (!room) return room.error();
+    }
     DataFrame out = agg_finalize(**state, key_names);
     if (dstd::Result<void> checked = agg_check(**state); !checked)
         return checked.error();
@@ -4685,12 +4715,33 @@ double finite_peak(const dftu_series& v) {
     return peak;
 }
 
-// A cell at or over this magnitude goes to the scaled part, so that the cells
-// under it add up to less than the largest double, `rows` of them at most.
-double split_limit(std::int64_t rows) {
-    return std::numeric_limits<double>::max() /
-           (2.0 * static_cast<double>(std::max<std::int64_t>(rows, 1)));
+// The bits that the magnitudes of a column of 64-bit integers have. A null cell
+// can count too.
+template <class T>
+std::uint64_t int_bits(const dftu_series& v) {
+    std::uint64_t bits = 0;
+    if (v.is_chunked()) {
+        for (const dftu_nested& c : v.nested) bits |= int_bits<T>(*c.series);
+        return bits;
+    }
+    const ColumnCells<T> rows(v);
+    return rows.read([&](auto at) {
+        for (std::int64_t i = 0; i < v.length; ++i)
+            bits |= static_cast<std::uint64_t>(at(i));
+        if (std::is_unsigned_v<T> || bits >> 63 == 0) return bits;
+        // The bits of a negative value are those of its complement.
+        bits = 0;
+        for (std::int64_t i = 0; i < v.length; ++i)
+            bits |= static_cast<std::uint64_t>(at(i) ^ (at(i) >> 63));
+        return bits;
+    });
 }
+
+// A cell at or over this magnitude goes to the scaled part. No count of rows
+// takes the sum of the cells under it past the largest double, and the limit is
+// one for all folds, so a sum does not depend on where its rows were parted.
+constexpr double SPLIT_LIMIT =
+    std::numeric_limits<double>::max() * SUM_SCALE_DOWN;
 
 dstd::Unexpected<dstd::Error> split_out_of_memory(std::size_t bytes) {
     return dstd::Unexpected(
@@ -4708,12 +4759,11 @@ Series own_f64(dstd::Vector<double> cells, const std::uint8_t* validity) {
                                  validity);
 }
 
-// One part of a Float64 column: the cells under `limit` in magnitude (and
+// One part of a Float64 column: the cells under SPLIT_LIMIT in magnitude (and
 // NaN) with the others 0, or, for `high`, the others scaled by 2**-64 with
 // the rest 0. A null stays null. Under a hard cap the part is asked first, but
 // for one `asked` before.
-dstd::Result<Series> wide_part(const Series& v, double limit, bool high,
-                               bool asked) {
+dstd::Result<Series> wide_part(const Series& v, bool high, bool asked) {
     const std::int64_t n = v.length();
     const auto rows = static_cast<std::size_t>(n);
     memory::Reservation room;
@@ -4738,7 +4788,7 @@ dstd::Result<Series> wide_part(const Series& v, double limit, bool high,
     double* to = cells.data();
     auto split = [&](std::int64_t b, std::int64_t e) {
         for (std::int64_t i = b; i < e; ++i) {
-            const bool big = std::fabs(x[i]) >= limit;
+            const bool big = std::fabs(x[i]) >= SPLIT_LIMIT;
             to[i] =
                 high ? (big ? x[i] * SUM_SCALE_DOWN : 0.0) : (big ? 0.0 : x[i]);
         }
@@ -4822,11 +4872,10 @@ dstd::Result<void> repair_float_sums(DataFrame& out, std::size_t key_count,
             made[col] = std::move(**got);
         }
         const Series& v = values[col] != nullptr ? *values[col] : *made[col];
-        const double limit = split_limit(v.length());
         const dstd::Vector<const FloatSum*>& redo = readers[c];
         dstd::Vector<DataFrame> parts;
         for (int pass = 0; pass < 2; ++pass) {
-            dstd::Result<Series> part = wide_part(v, limit, pass == 1, false);
+            dstd::Result<Series> part = wide_part(v, pass == 1, false);
             if (!part) return part.error();
             dstd::Vector<const Series*> values2(values.begin(), values.end());
             values2[col] = &*part;
@@ -4963,10 +5012,30 @@ std::size_t agg_wide_part_bytes(const Series& column) {
            (column.is_flat() ? 1u : 2u);
 }
 
+double agg_int_peak(const Series& column) {
+    if (!column.valid() || byte_width(column.type()) != sizeof(std::int64_t))
+        return 0.0;
+    switch (col_domain(column.type())) {
+        case FieldStatDomain::I64:
+            return std::ldexp(1.0,
+                              static_cast<int>(std::bit_width(
+                                  int_bits<std::int64_t>(*column.handle()))));
+        case FieldStatDomain::U64:
+            return std::ldexp(1.0,
+                              static_cast<int>(std::bit_width(
+                                  int_bits<std::uint64_t>(*column.handle()))));
+        case FieldStatDomain::F64:
+            return 0.0;
+    }
+    return 0.0;
+}
+
 double agg_float_sum_growth(const Series& column, std::int64_t rows) {
     if (rows <= 0 || !column.valid() || column.type() != TypeId::Float64)
         return 0.0;
-    return finite_peak(*column.handle()) * static_cast<double>(rows);
+    const double growth =
+        finite_peak(*column.handle()) * static_cast<double>(rows);
+    return growth < SPLIT_LIMIT ? growth : std::numeric_limits<double>::max();
 }
 
 double agg_float_sum_growth(dstd::Span<const std::int32_t> columns,
@@ -4983,17 +5052,15 @@ double agg_float_sum_growth(dstd::Span<const std::int32_t> columns,
 
 dstd::Result<void> agg_wide_values(dstd::Span<const std::int32_t> columns,
                                    dstd::Span<const Series* const> values,
-                                   std::int64_t rows, bool high, bool asked,
-                                   AggWideValues& out) {
+                                   bool high, bool asked, AggWideValues& out) {
     out.owned.clear();
     out.owned.reserve(columns.size());
     out.scaled.clear();
     out.values.assign(values.begin(), values.end());
-    const double limit = split_limit(rows);
     for (const std::int32_t c : columns) {
         if (!is_f64_column(values, c)) continue;
         dstd::Result<Series> part =
-            wide_part(*values[static_cast<std::size_t>(c)], limit, high, asked);
+            wide_part(*values[static_cast<std::size_t>(c)], high, asked);
         if (!part) return part.error();
         out.owned.push_back(std::move(*part));
         out.values[static_cast<std::size_t>(c)] = &out.owned.back();
@@ -5020,12 +5087,24 @@ dstd::Result<void> fold_into(AggState& into,
     return agg_accumulate(into, keys, values, dyn, 0, rows);
 }
 
-AggStatePtr partial_of(const AggState& st) {
-    AggStatePtr part = agg_new(st.specs, st.dyn_specs);
+// `part`, which holds no group, ready for the rows that `st` takes now.
+AggStatePtr for_rows_of(const AggState& st, AggStatePtr part) {
     part->row_base = st.row_base;
     part->row_ids = st.row_ids;
     part->parts_asked = st.parts_asked;
     return part;
+}
+
+// A state of the sums and means of `st` alone.
+AggStatePtr sums_of(const AggState& st) {
+    const auto sums = [](const auto& specs) {
+        auto out = specs;
+        std::erase_if(out, [](const auto& sp) {
+            return sp.op != AggOp::Sum && sp.op != AggOp::Mean;
+        });
+        return out;
+    };
+    return for_rows_of(st, agg_new(sums(st.specs), sums(st.dyn_specs)));
 }
 
 }  // namespace
@@ -5059,8 +5138,8 @@ dstd::Result<void> agg_fold_wide(AggState& st,
     dstd::Vector<dstd::StringView> scaled_names;
     for (int high = 0; high < 2; ++high) {
         AggWideValues wide;
-        auto made = agg_wide_values(columns, values, rows, high != 0,
-                                    st.parts_asked, wide);
+        auto made =
+            agg_wide_values(columns, values, high != 0, st.parts_asked, wide);
         if (!made) return made;
         AggWideValues dyn_wide;
         dstd::Vector<AggDynInput> inputs(dyn.begin(), dyn.end());
@@ -5071,8 +5150,8 @@ dstd::Result<void> agg_fold_wide(AggState& st,
                 at.push_back(static_cast<std::int32_t>(cols.size()));
                 cols.push_back(d.col);
             }
-            auto dyn_made = agg_wide_values(at, cols, rows, high != 0,
-                                            st.parts_asked, dyn_wide);
+            auto dyn_made =
+                agg_wide_values(at, cols, high != 0, st.parts_asked, dyn_wide);
             if (!dyn_made) return dyn_made;
             for (std::size_t i = 0; i < inputs.size(); ++i)
                 inputs[i].col = dyn_wide.values[i];
@@ -5080,13 +5159,13 @@ dstd::Result<void> agg_fold_wide(AggState& st,
         if (high == 0) {
             scaled = wide.scaled;
             for (const std::int32_t i : dyn_wide.scaled) {
-                const dstd::String& name =
+                const dstd::StringView name =
                     dyn[static_cast<std::size_t>(i)].name;
                 scaled_names.push_back(
                     dstd::StringView(name.data(), name.size()));
             }
         }
-        parts[high] = partial_of(st);
+        parts[high] = sums_of(st);
         auto folded = fold_into(*parts[high], keys, wide.values, inputs, rows);
         if (!folded) return folded;
     }
@@ -5113,7 +5192,7 @@ dstd::Result<void> agg_accumulate_exact(AggState& st,
         st.float_bound += growth;
         return {};
     }
-    AggStatePtr part = partial_of(st);
+    AggStatePtr part = for_rows_of(st, agg_new_like(st));
     auto folded = growth >= LIMIT
                       ? agg_fold_wide(*part, keys, values, dyn, rows)
                       : fold_into(*part, keys, values, dyn, rows);
@@ -5144,38 +5223,6 @@ dstd::Result<DataFrame> group_agg_in_memory(
         no_growth, no_columns);
     if (!fixed) return fixed.error();
     return out;
-}
-
-// Whether a run through disk has room to start under the hard cap. The pages an
-// earlier step freed stay with the pool's threads until each was idle for a
-// while, so when they hold the room, this waits for them.
-static bool room_for_disk_run() {
-    // The lists and the empty states of a run are made with no way to fail,
-    // each at worst on a heap page of its own.
-    constexpr std::size_t LEAST = std::size_t{1} << 20;
-    // A run with this much seldom has to stop for more.
-    constexpr std::size_t EASY = std::size_t{8} << 20;
-    // Two idle waits of a thread, and some.
-    constexpr std::chrono::milliseconds LONGEST{600};
-    constexpr std::chrono::milliseconds STEP{20};
-    const auto fits = [](std::size_t bytes) {
-        return static_cast<bool>(memory::detail::PoolAccess::reserve(
-            memory::detail::current_pool(), bytes));
-    };
-    const std::size_t limit =
-        memory::detail::fallible_cap_for(memory::explicit_hard_cap());
-    const auto end = dstd::steady_now() + LONGEST;
-    while (true) {
-        if (fits(EASY)) return true;
-        const std::size_t live = memory::detail::Manager::get().stats().live;
-        const bool least = fits(LEAST);
-        // Wait only for room that the freed pages can give.
-        if ((least && live + EASY > limit) || live + LEAST > limit ||
-            dstd::steady_now() >= end)
-            return least;
-        const coro::BlockingRegion blocking;
-        std::this_thread::sleep_for(STEP);
-    }
 }
 
 namespace {
@@ -5333,7 +5380,6 @@ dstd::Result<DataFrame> group_agg_within_cap(
 #if DFTRACER_UTILS_TEST_PROBES
     if (ops::group_by_probe().no_disk.load()) return out;
 #endif
-    if (!room_for_disk_run()) return out;
     // The operator keeps a sum that passes the largest double on the way, so
     // its result takes no float repair, which reads the groups in row order.
     return keep_key_types(
@@ -5612,6 +5658,19 @@ std::size_t max_row_bytes(const Series& c) {
     return max_row_bytes(*c.handle());
 }
 
+std::size_t RowSpan::flat_bytes(const Series& c) const {
+    if (!is_part(c)) return gather_bytes(c, false);
+    return is_nested(c.type()) ? nested_gather_bytes(c, first, count)
+                               : range_gather_bytes(c, first, count);
+}
+
+std::size_t RowSpan::max_row_bytes(const Series& c) const {
+    const std::size_t most = spill::max_row_bytes(c);
+    if (!is_part(c)) return most;
+    return std::min(most, dstd::bits::add_sat(flat_bytes(c),
+                                              rows(c) * sizeof(std::int64_t)));
+}
+
 namespace {
 // The FLAT size of every value below `h`, each child joined whole.
 std::size_t children_flat_bytes(const dftu_series& h) {
@@ -5711,6 +5770,23 @@ std::size_t range_gather_bytes(const Series& c, std::int64_t first,
 
 std::size_t nested_gather_bytes(const Series& c, std::int64_t first,
                                 std::int64_t count) {
+    const dftu_series& h = *c.handle();
+    if (h.is_chunked()) {
+        const auto* starts =
+            reinterpret_cast<const std::int64_t*>(h.data.data());
+        std::size_t total = 0;
+        std::size_t spanned = 0;
+        for (std::size_t k = 0; k < h.nested.size(); ++k) {
+            const std::int64_t lo = std::max(first, starts[k]);
+            const std::int64_t hi = std::min(first + count, starts[k + 1]);
+            if (hi <= lo) continue;
+            const Series part{dftu_series_share(h.nested[k].series.get())};
+            total = dstd::bits::add_sat(
+                total, nested_gather_bytes(part, lo - starts[k], hi - lo));
+            ++spanned;
+        }
+        return spanned > 1 ? dstd::bits::mul_sat(total, std::size_t{2}) : total;
+    }
     return gathers_with_base(&c)
                ? picked_nested_bytes(*c.handle(), first, count)
                : range_gather_bytes(c, first, count);
@@ -5778,25 +5854,247 @@ std::size_t cast_bytes(const AggState& state,
     return decimal_cast_bytes(state.specs, values, false);
 }
 
+namespace {
+// A group's key copy, and a first or last's two copies of a kept value, each
+// rounded up to the heap's size classes.
+constexpr std::size_t KEY_COPIES = 2;
+constexpr std::size_t KEPT_COPIES = 4;
+
+// Raises the keys of `use` by those of the values in rows [first, end) of `v`,
+// whose cells are of type T.
+template <class T>
+void add_keys(AggSketchUse& use, const dftu_series& v, std::int64_t first,
+              std::int64_t end) {
+    const ColumnCells<T> rows(v);
+    const bool has_nulls = rows.maybe_null();
+    // The bits of two magnitudes compare as the magnitudes do, and a loop over
+    // whole numbers takes several cells at a time.
+    constexpr std::uint64_t NO_CELL = std::numeric_limits<std::uint64_t>::max();
+    constexpr std::uint64_t MAGNITUDE = NO_CELL >> 1;
+    constexpr auto INFINITE =
+        std::bit_cast<std::uint64_t>(std::numeric_limits<double>::infinity());
+    std::uint64_t below_least = NO_CELL;
+    std::uint64_t most_bits = 0;
+    std::uint64_t extra = 0;
+    rows.read([&](auto at) {
+        for (std::int64_t i = first; i < end; ++i) {
+            if (has_nulls && !rows.valid(i)) continue;
+            const auto bits =
+                std::bit_cast<std::uint64_t>(static_cast<double>(at(i)));
+            const std::uint64_t size = bits & MAGNITUDE;
+            const bool is_finite = size < INFINITE;
+            extra |= static_cast<std::uint64_t>(!is_finite) |
+                     static_cast<std::uint64_t>(bits > MAGNITUDE + 1);
+            // One less, so that a zero is the largest and never the least.
+            below_least = std::min(below_least, is_finite ? size - 1 : NO_CELL);
+            most_bits = std::max(most_bits, is_finite ? size : 0);
+        }
+    });
+    use.has_extra |= extra != 0;
+    if (most_bits == 0) return;
+    const auto least = std::bit_cast<double>(below_least + 1);
+    const auto most = std::bit_cast<double>(most_bits);
+    if (least < std::numeric_limits<double>::min())
+        return use.add(AggSketchUse::unknown());
+    // The vector logarithm can give the key beside the right one.
+    static const double LOG_GAMMA = DDSketch{}.log_gamma();
+    const auto key = [](double size) {
+        return static_cast<int>(std::ceil(std::log(size) / LOG_GAMMA));
+    };
+    use.least = std::min(use.least, key(least) - 1);
+    use.most = std::max(use.most, key(most) + 1);
+}
+
+void add_keys(AggSketchUse& use, const dftu_series& v, std::int64_t first,
+              std::int64_t end) {
+    if (v.is_chunked()) {
+        for (const dftu_nested& c : v.nested) {
+            const std::int64_t rows = c.series->length;
+            if (first < rows && end > 0)
+                add_keys(use, *c.series, std::max<std::int64_t>(first, 0),
+                         std::min(end, rows));
+            first -= rows;
+            end -= rows;
+        }
+        return;
+    }
+    switch (physical_type(v.type)) {
+        case TypeId::Int8:
+            return add_keys<std::int8_t>(use, v, first, end);
+        case TypeId::Int16:
+            return add_keys<std::int16_t>(use, v, first, end);
+        case TypeId::Int32:
+            return add_keys<std::int32_t>(use, v, first, end);
+        case TypeId::Int64:
+            return add_keys<std::int64_t>(use, v, first, end);
+        case TypeId::Uint8:
+            return add_keys<std::uint8_t>(use, v, first, end);
+        case TypeId::Uint16:
+            return add_keys<std::uint16_t>(use, v, first, end);
+        case TypeId::Uint32:
+            return add_keys<std::uint32_t>(use, v, first, end);
+        case TypeId::Uint64:
+            return add_keys<std::uint64_t>(use, v, first, end);
+        case TypeId::Float32:
+            return add_keys<float>(use, v, first, end);
+        case TypeId::Float64:
+            return add_keys<double>(use, v, first, end);
+        default:
+            use.add(AggSketchUse::unknown());
+    }
+}
+
+// Whether a stored sketch in those rows of `v` can hold more than positive
+// numbers.
+bool has_extra_sketch(const Series& v, std::int64_t first, std::int64_t end) {
+    if (!v.is_flat() ||
+        (v.type() != TypeId::String && v.type() != TypeId::LargeString))
+        return true;
+    dstd::String scratch;
+    for (std::int64_t i = first; i < end; ++i)
+        if (!v.is_null(i) &&
+            sketch_may_have_negative_bins(v.string_at(i), scratch))
+            return true;
+    return false;
+}
+
+// What `groups` groups that get all the rows gain outside their cells: one of
+// them, or as many as there are rows.
+std::size_t gain_bytes(const AggState& state, std::int64_t rows,
+                       dstd::Span<const Series* const> keys,
+                       dstd::Span<const Series* const> values,
+                       std::size_t dyn_names, const RowSpan& of,
+                       std::size_t groups) {
+    using dstd::bits::add_sat;
+    using dstd::bits::mul_sat;
+    std::size_t key = 0;
+    if (groups > 1) key = text_key_bytes(keys, of);
+    for (const Series* k : keys)
+        if (groups == 1 && k && !byte_width(k->type()))
+            key = add_sat(key, of.max_row_bytes(*k));
+    std::size_t text = 0;
+    for (const AggSpec& sp : state.specs) {
+        const bool one =
+            groups == 1 && (sp.op == AggOp::First || sp.op == AggOp::Last ||
+                            sp.op == AggOp::ArgMax || sp.op == AggOp::ArgMin);
+        const auto at = static_cast<std::size_t>(sp.value_col);
+        const Series* v =
+            sp.value_col >= 0 && at < values.size() ? values[at] : nullptr;
+        // Such a group keeps one row, and the others the text of all.
+        text = add_sat(
+            text, one && v ? of.max_row_bytes(*v) + repr_row_bytes(*v)
+                           : kept_value_bytes(dstd::Span<const AggSpec>(&sp, 1),
+                                              values, of));
+    }
+    const std::size_t kept =
+        mul_sat(static_cast<std::size_t>(rows),
+                AGG_GROWTH_COPIES * state.n_qv * sizeof(double));
+    std::size_t name = 0;
+    if (state.has_dyn) {
+        name = AGG_GROWTH_COPIES * sizeof(DynCell);
+        if (state.dyn_has_sketch)
+            name += AGG_GROWTH_COPIES * sizeof(DynSketchCell);
+    }
+    return add_sat(
+        add_sat(mul_sat(key, KEY_COPIES), mul_sat(text, KEPT_COPIES)),
+        add_sat(kept, mul_sat(groups, mul_sat(dyn_names, name))));
+}
+}  // namespace
+
+AggSketches sketches_of(const AggState& state,
+                        dstd::Span<const Series* const> values,
+                        std::size_t fresh, std::size_t fed,
+                        std::size_t dyn_names, const RowSpan& of) {
+    constexpr std::uint64_t ANY = std::numeric_limits<std::uint64_t>::max();
+    AggSketches out;
+    const std::size_t stored = state.n_sketch;
+    if (stored + state.n_msk == 0 && !state.dyn_has_sketch) return out;
+    out.slots.resize(stored + state.n_msk + (state.dyn_has_sketch ? 1 : 0));
+    const auto column = [&](std::int32_t at) {
+        const auto i = static_cast<std::size_t>(at);
+        const Series* v = i < values.size() ? values[i] : nullptr;
+        return v && v->valid() ? v : nullptr;
+    };
+    for (std::size_t f = 0; f < state.field_sketch.size(); ++f) {
+        if (state.field_sketch[f] < 0) continue;
+        AggSketchUse& use =
+            out.slots[static_cast<std::size_t>(state.field_sketch[f])];
+        use.count = fresh;
+        if (const Series* v = column(state.field_vc[f])) {
+            const std::int64_t first = of.start(*v);
+            use.values = of.rows(*v);
+            add_keys(use, *v->handle(), first,
+                     first + static_cast<std::int64_t>(use.values));
+        } else {
+            use.add(AggSketchUse::unknown());
+            use.values = ANY;
+        }
+    }
+    for (std::size_t i = 0; i < state.n_msk; ++i) {
+        AggSketchUse& use = out.slots[stored + i];
+        // A row has a whole sketch, which can open the bins of both signs.
+        use = AggSketchUse::unknown();
+        use.count = fresh;
+        use.opened = std::numeric_limits<std::size_t>::max();
+        if (const Series* v = column(state.msk_val_col[i])) {
+            const std::int64_t first = of.start(*v);
+            use.opened = of.rows(*v);
+            use.has_extra = has_extra_sketch(
+                *v, first, first + static_cast<std::int64_t>(use.opened));
+        }
+    }
+    if (state.dyn_has_sketch && dyn_names != 0) {
+        AggSketchUse& use = out.slots.back();
+        use = AggSketchUse::unknown();
+        use.count = dstd::bits::mul_sat(fed, dyn_names);
+        use.each = dyn_names;
+        use.values = ANY;
+    }
+    return out;
+}
+
+std::size_t group_gain_bytes(const AggState& state, std::int64_t rows,
+                             dstd::Span<const Series* const> keys,
+                             dstd::Span<const Series* const> values,
+                             std::size_t dyn_names, const RowSpan& of) {
+    return gain_bytes(state, rows, keys, values, dyn_names, of, 1);
+}
+
+std::size_t groups_gain_bytes(const AggState& state, std::int64_t rows,
+                              dstd::Span<const Series* const> keys,
+                              dstd::Span<const Series* const> values,
+                              std::size_t dyn_names) {
+    return gain_bytes(state, rows, keys, values, dyn_names, {},
+                      static_cast<std::size_t>(rows));
+}
+
 std::size_t fold_bytes(const AggState& state, std::int64_t rows,
                        dstd::Span<const Series* const> keys,
                        dstd::Span<const Series* const> values,
                        std::size_t dyn_names, std::size_t dyn_name_bytes) {
+    const auto most = static_cast<std::size_t>(rows);
+    return dstd::bits::add_sat(
+        fold_bytes(state, agg_spec_bytes(state.specs), rows, rows, keys, values,
+                   dyn_names, dyn_name_bytes),
+        agg_sketch_bytes(agg_sketches(state),
+                         sketches_of(state, values, most, most, dyn_names)));
+}
+
+std::size_t fold_bytes(const AggState& state, const AggSpecBytes& each,
+                       std::int64_t rows, std::int64_t groups,
+                       dstd::Span<const Series* const> keys,
+                       dstd::Span<const Series* const> values,
+                       std::size_t dyn_names, std::size_t dyn_name_bytes,
+                       const RowSpan& of, bool has_cells) {
     using dstd::bits::add_sat;
     using dstd::bits::mul_sat;
-    // A group's key copy, and a first or last's two copies of a kept value,
-    // each rounded up to the heap's size classes.
-    constexpr std::size_t KEY_COPIES = 2;
-    constexpr std::size_t KEPT_COPIES = 4;
-    // A merged blob or a dynamic value may carry either sign. A fresh
-    // numeric fold can bound its stores by the input rows.
-    const std::size_t full_sketch =
-        add_sat(mul_sat(state.n_msk + (state.dyn_has_sketch ? dyn_names : 0),
-                        DDSketch::MAX_HEAP_BYTES),
-                agg_numeric_sketch_bytes(state, values, true));
-    std::size_t group = agg_group_bytes(state.specs) +
-                        agg_group_object_bytes(state.specs) + GROUP_KEY_BYTES +
-                        KEY_CELL_BYTES * keys.size();
+    std::size_t group = each.objects;
+    if (!has_cells) {
+        group += each.group + GROUP_KEY_BYTES + KEY_CELL_BYTES * keys.size();
+        if (state.has_dyn)
+            group += sizeof(dstd::Vector<DynCell>) + sizeof(DynLightCells) +
+                     sizeof(dstd::Vector<DynSketchCell>);
+    }
     // A dyn name holds a cell a group, and a sketch cell beside it for a
     // named percentile.
     if (state.has_dyn)
@@ -5804,34 +6102,36 @@ std::size_t fold_bytes(const AggState& state, std::int64_t rows,
             group,
             mul_sat(dyn_names, sizeof(DynCell) + (state.dyn_has_sketch
                                                       ? sizeof(DynSketchCell)
-                                                      : std::size_t{0})) +
-                sizeof(dstd::Vector<DynCell>) +
-                sizeof(dstd::Vector<DynSketchCell>));
+                                                      : std::size_t{0})));
     std::size_t text = add_sat(
-        add_sat(mul_sat(text_key_bytes(keys), KEY_COPIES),
-                mul_sat(kept_value_bytes(state.specs, values), KEPT_COPIES)),
-        decimal_cast_bytes(state.specs, values, false));
-    // A fresh state's arrays, and the name table it interns: each name is
-    // kept twice, in the list and as the index key, beside its id, domain
-    // and cell lists, in arrays that grow as the groups' do.
-    std::size_t base = agg_empty_bytes(state.specs);
+        add_sat(
+            mul_sat(text_key_bytes(keys, of), KEY_COPIES),
+            mul_sat(kept_value_bytes(state.specs, values, of), KEPT_COPIES)),
+        decimal_cast_bytes(state.specs, values, false, of));
+    // The name table that the state interns: each name is kept twice, in the
+    // list and as the index key, beside its id, domain and cell lists, in
+    // arrays that grow as the groups' do.
     if (state.has_dyn) {
         constexpr std::size_t NAME_ENTRY =
             sizeof(dstd::String) + sizeof(FieldStatDomain) +
             sizeof(dstd::Pair<dstd::String, std::uint32_t>) +
             sizeof(std::uint32_t) + sizeof(dstd::Vector<DynCell>) +
             sizeof(DynLightCells) + sizeof(dstd::Vector<DynSketchCell>);
-        base = add_sat(
-            base,
+        text = add_sat(
+            text,
             add_sat(
                 mul_sat(dyn_names, mul_sat(NAME_ENTRY, AGG_GROWTH_COPIES)),
                 mul_sat(add_sat(dyn_name_bytes, dyn_names), std::size_t{2})));
     }
-    text = add_sat(text, base);
-    return add_sat(
-        mul_sat(static_cast<std::size_t>(rows),
-                add_sat(mul_sat(group, AGG_GROWTH_COPIES), full_sketch)),
-        text);
+    // A row in a group that is there brings its values for the quantiles and
+    // the two ends of its time, each with a link and a bucket.
+    constexpr std::size_t END = 4 * sizeof(std::uint64_t);
+    const std::size_t row = state.n_qv * sizeof(double) + state.n_occ * 2 * END;
+    const auto fresh = static_cast<std::size_t>(groups);
+    return add_sat(add_sat(mul_sat(fresh, mul_sat(group, AGG_GROWTH_COPIES)),
+                           mul_sat(static_cast<std::size_t>(rows),
+                                   mul_sat(row, AGG_GROWTH_COPIES))),
+                   has_cells ? text : add_sat(text, each.empty));
 }
 }  // namespace spill
 

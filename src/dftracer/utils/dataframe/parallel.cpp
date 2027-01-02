@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/dataframe/parallel.h>
+#include <dftracer/utils/memory/detail/manager.h>
 
 #include <atomic>
 
@@ -32,6 +33,24 @@ std::size_t parallel_threads() {
     return n == 0 ? 1 : n;
 }
 
+namespace {
+
+struct ScopedBody {
+    void (*body)(void*, std::int64_t, std::int64_t);
+    void* ctx;
+    memory::Pool& pool;
+    void* user;
+};
+
+// A backend of plain threads knows nothing of the pool of its caller.
+void run_scoped(void* ctx, std::int64_t begin, std::int64_t end) {
+    const ScopedBody& in = *static_cast<const ScopedBody*>(ctx);
+    const memory::detail::Scope scope(in.pool, in.user);
+    in.body(in.ctx, begin, end);
+}
+
+}  // namespace
+
 namespace detail {
 void parallel_for_dispatch(std::int64_t n, std::int64_t grain,
                            void (*body)(void*, std::int64_t, std::int64_t),
@@ -42,7 +61,9 @@ void parallel_for_dispatch(std::int64_t n, std::int64_t grain,
         body(body_ctx, 0, n);
         return;
     }
-    fn(g_ctx, n, grain, body, body_ctx);
+    ScopedBody scoped{body, body_ctx, memory::detail::current_pool(),
+                      memory::detail::task_user()};
+    fn(g_ctx, n, grain, &run_scoped, &scoped);
 }
 
 SerialScope::SerialScope(bool on) : prev(SERIAL_HERE) {

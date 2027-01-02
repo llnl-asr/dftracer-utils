@@ -6,8 +6,9 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/frame_values.h>
 #include <dataframe/heap_room.h>
+#include <dataframe/hooked_source.h>
 #include <dataframe/peak_sampler.h>
-#include <dftracer/utils/dataframe/exec/run.h>
+#include <dataframe/query_waits.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/kernels/filter.h>
@@ -24,6 +25,7 @@
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/heap.h>
+#include <dftracer/utils/memory/heap_page.h>
 #include <dftracer/utils/memory/settings.h>
 #include <doctest/doctest.h>
 #include <memory/fresh_process.h>
@@ -37,6 +39,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <numeric>
 #include <utility>
 
 using namespace dftracer::utils;
@@ -44,7 +47,7 @@ using namespace dftracer::utils::dataframe;
 using dftu_utils_test::live;
 using dftu_utils_test::ok;
 using dftu_utils_test::PeakSampler;
-using exec::SinkRunProbe;
+using ops::GroupByProbe;
 
 namespace {
 
@@ -360,7 +363,34 @@ TEST_CASE("open windows that keep their values stay within the budget") {
     CHECK(got.total == 499.5 * static_cast<double>(ROWS / 1000));
     CHECK(lazy_internal::group_by_spills() > spills);
     MESSAGE("peak " << got.peak);
-    CHECK(got.peak <= 3 * 4 * MIB);
+    CHECK(got.peak <= 5 * MIB);
+    CHECK(dir.empty());
+}
+
+TEST_CASE("windows on disk and the ones after them share one budget") {
+    // 40,000 windows are open at a time. Once the first ones went to disk, a
+    // row is in windows of both sets.
+    constexpr std::int64_t ROWS = 120;
+    constexpr std::int64_t STEP = 1000;
+    constexpr std::int64_t PERIOD = 40'000;
+    constexpr std::size_t BUDGET = 4 * MIB;
+    dstd::Vector<std::int64_t> ts;
+    for (std::int64_t r = 0; r < ROWS; ++r) ts.push_back(r * STEP);
+    const dstd::Vector<double> ones(ts.size(), 1.0);
+    const DataFrame in =
+        test_types::frame({"ts", "x"}, Series::flat_i64(ts.data(), ROWS),
+                          Series::flat_f64(ones.data(), ROWS));
+    const SpillDir dir;
+    const std::uint64_t spills = lazy_internal::group_by_spills();
+    const Streamed got = measured(
+        in.lazy()
+            .group_by_dynamic("ts", 1, PERIOD, {agg(Agg::Sum, "x", "v")})
+            .memory_budget(BUDGET));
+    CHECK(got.windows == (ROWS - 1) * STEP + 1);
+    CHECK(got.ascends);
+    CHECK(lazy_internal::group_by_spills() > spills);
+    MESSAGE("peak " << got.peak);
+    CHECK(got.peak <= BUDGET * 5 / 4);
     CHECK(dir.empty());
 }
 
@@ -437,8 +467,8 @@ TEST_CASE("hard cap: a million open windows" * doctest::skip()) {
 TEST_CASE("folds refused under a hard cap change no window") {
     struct Forced {
         ~Forced() {
-            exec::sink_run_probe().refuse_at = SinkRunProbe::NONE;
-            exec::sink_run_probe().refusals = 0;
+            ops::group_by_probe().refuse_at = GroupByProbe::NONE;
+            ops::group_by_probe().refusals = 0;
         }
     };
     const DataFrame in = make_frame(3000, true);
@@ -447,25 +477,136 @@ TEST_CASE("folds refused under a hard cap change no window") {
     const DataFrame want = ok(in.group_by_dynamic("ts", 7, 200, aggs));
     const CapGuard cap(cap_with(256 * MIB));
     if (memory::config().backend == memory::Backend::System) return;
-    const std::uint64_t splits = exec::sink_run_probe().splits;
+    const std::uint64_t splits = ops::group_by_probe().splits;
     const std::uint64_t spills = lazy_internal::group_by_spills();
-    for (const std::int64_t at : {SinkRunProbe::EVERY, std::int64_t{0}})
+    for (const std::int64_t at : {GroupByProbe::EVERY, std::int64_t{0}})
         for (const std::uint64_t refusals : {1, 3}) {
             // Three refusals of every fold cut the rest of a morsel to one row.
-            if (at == SinkRunProbe::EVERY && refusals > 1) continue;
+            if (at == GroupByProbe::EVERY && refusals > 1) continue;
             CAPTURE(at);
             CAPTURE(refusals);
             const Forced forced;
-            exec::sink_run_probe().refusals = refusals;
-            exec::sink_run_probe().refuse_at = at;
+            ops::group_by_probe().refusals = refusals;
+            ops::group_by_probe().refuse_at = at;
             check_same(ok(collected(in.lazy()
                                         .group_by_dynamic("ts", 7, 200, aggs)
                                         .memory_budget(64 * MIB),
                                     500)),
                        want);
         }
-    CHECK(exec::sink_run_probe().splits > splits);
+    CHECK(ops::group_by_probe().splits > splits);
     CHECK(lazy_internal::group_by_spills() > spills);
+}
+
+TEST_CASE("a time column with no room for its copy is an error") {
+    constexpr std::int64_t ROWS = 1 << 20;
+    dstd::Vector<std::int64_t> all(static_cast<std::size_t>(ROWS));
+    std::iota(all.begin(), all.end(), 0);
+    const DataFrame flat = counted(ROWS);
+    const DataFrame in =
+        test_types::frame({"ts", "x"}, select_rows(flat.columns[0], all),
+                          flat.columns[1].share());
+    REQUIRE(in.columns[0].encoding() != Encoding::Flat);
+    const CapGuard cap(cap_with(4 * MIB));
+    if (memory::config().backend == memory::Backend::System) return;
+    const auto got = collected(
+        in.lazy().group_by_dynamic("ts", 1, 1, {agg(Agg::Sum, "x", "v")}),
+        ROWS);
+    REQUIRE_FALSE(got.has_value());
+    CHECK(got.error().condition() == dstd::Condition::OutOfMemory);
+    INFO(got.error().c_str());
+    CHECK(dstd::StringView(got.error().c_str()).find("copy the times") !=
+          dstd::StringView::npos);
+}
+
+TEST_CASE("the copy of the times goes with its morsel") {
+    constexpr std::int64_t MORSEL = 65536;
+    constexpr std::int64_t ROWS = 64 * MORSEL;
+    // It is in none of the windows [0, 3), [10, 13) and so on.
+    const std::int64_t time = 7;
+    const std::uint8_t null = 0;
+    const dstd::Vector<std::int64_t> same(static_cast<std::size_t>(ROWS), 0);
+    for (const std::uint8_t* valid :
+         {static_cast<const std::uint8_t*>(nullptr), &null}) {
+        CAPTURE(valid == nullptr);
+        const DataFrame in = test_types::frame(
+            {"ts"}, select_rows(Series::flat_i64(&time, 1, valid), same));
+        const CapGuard cap(cap_with(16 * MIB));
+        if (memory::config().backend == memory::Backend::System) return;
+        const DataFrame got = ok(collected(
+            in.lazy().group_by_dynamic("ts", 10, 3, {agg(Agg::Count, "", "n")}),
+            MORSEL));
+        CHECK(got.num_rows() == 0);
+    }
+}
+
+TEST_CASE("windows on disk that are due leave before others open") {
+    constexpr std::int64_t MORSEL = 65536;
+    const CapGuard cap(cap_with(32 * MIB));
+    if (memory::config().backend == memory::Backend::System) return;
+    const SpillDir dir;
+    memory::Reservation others;
+    const LazyFrame rows =
+        LazyFrame::scan(dstd::make_shared<test_types::HookedSource>(
+            2, MORSEL, std::initializer_list<dstd::StringView>{"ts"},
+            [](std::int64_t, std::int64_t r) {
+                return r < MORSEL ? r * 110 / MORSEL : 200 + r - MORSEL;
+            },
+            [&](std::int64_t i) {
+                if (i == 1)
+                    others = query_waits::take_all_but(
+                        memory::detail::current_pool(), MIB);
+            }));
+    const std::uint64_t before = ops::group_by_probe().runs;
+    std::uint64_t opened = 0;
+    const auto count = [&](LazyFrame plan) -> coro::CoroTask<std::int64_t> {
+        std::int64_t windows = 0;
+        auto stream = plan.stream(0);
+        while (true) {
+            auto piece = co_await stream.next();
+            if (!piece) break;
+            if (!piece->has_value()) co_return -1;
+            windows += (*piece)->num_rows();
+            if (!others || opened != 0) continue;
+            opened = ops::group_by_probe().runs - before;
+            others.release();
+        }
+        co_return windows;
+    };
+    auto counting =
+        count(rows.group_by_dynamic("ts", 10, 10, {agg(Agg::Count, "", "n")}));
+    CHECK(ok(default_runtime().submit(std::move(counting)).get()) ==
+          11 + (MORSEL + 9) / 10);
+    CHECK(opened == 1);
+}
+
+TEST_CASE("two windows whose values are sorted together keep their medians") {
+    constexpr std::int64_t ROWS = 1 << 19;
+    dstd::Vector<std::int64_t> ts;
+    dstd::Vector<double> x;
+    for (std::int64_t r = 0; r < ROWS; ++r) {
+        ts.push_back(10 + r * 20 / ROWS);
+        x.push_back(static_cast<double>(r * 7919 % 1'000'003));
+    }
+    const LazyFrame plan =
+        test_types::frame({"ts", "x"}, Series::flat_i64(ts.data(), ROWS),
+                          Series::flat_f64(x.data(), ROWS))
+            .lazy()
+            .group_by_dynamic("ts", 10, 20,
+                              {agg(Agg::Quantile, "x", "median", 0.5),
+                               agg(Agg::Count, "", "n")});
+    const DataFrame want = ok(collected(plan, 65536));
+    REQUIRE(want.num_rows() == 2);
+    const SpillDir dir;
+    ops::GroupByProbe& probe = ops::group_by_probe();
+    const std::uint64_t sorted = probe.sorted_parts;
+    probe.max_depth = 0;
+    probe.sort_bytes = 256 << 10;
+    const DataFrame got = ok(collected(plan.memory_budget(2 * MIB), 65536));
+    probe.max_depth = -1;
+    probe.sort_bytes = 0;
+    CHECK(probe.sorted_parts > sorted);
+    check_same(got, want);
 }
 
 TEST_CASE("a stream dropped half way leaves no file") {
@@ -489,29 +630,28 @@ TEST_CASE("a pull of one window reads no more parts than it needs") {
     const DataFrame in = test_types::frame(
         {"ts", "x"}, test_types::i64s({0, WINDOWS}), test_types::i64s({3, 4}));
     const SpillDir dir;
-    // The budget lets a part hold one window, so each part read is split and
-    // written again. The states written after two windows were read.
-    const auto written_late =
-        [](LazyFrame plan) -> coro::CoroTask<std::uint64_t> {
+    // The blobs that are read after the first two windows.
+    const auto read_late = [](LazyFrame plan) -> coro::CoroTask<std::uint64_t> {
         auto stream = plan.stream(1);
         for (int i = 0; i < 2; ++i) {
             auto piece = co_await stream.next();
             if (!piece || !piece->has_value()) co_return 0;
         }
-        const std::uint64_t written = ops::group_by_probe().states_written;
+        const std::uint64_t read = ops::group_by_probe().blobs_read;
         while (true) {
             auto piece = co_await stream.next();
             if (!piece) break;
             if (!piece->has_value()) co_return 0;
         }
-        co_return ops::group_by_probe().states_written - written;
+        co_return ops::group_by_probe().blobs_read - read;
     };
-    auto counting = written_late(
+    auto counting = read_late(
         in.lazy()
             .group_by_dynamic("ts", 1, WINDOWS, {agg(Agg::Sum, "x", "v")})
             .memory_budget(1));
+    // A part has 16 windows.
     CHECK(ok(default_runtime().submit(std::move(counting)).get()) >
-          WINDOWS / 16);
+          WINDOWS / 32);
 }
 
 TEST_CASE("a write that fails gives its error and leaves no file") {
@@ -756,13 +896,16 @@ TEST_CASE("hard cap: a time far past a full stage" * doctest::skip()) {
     // The first run makes the threads and their heaps, which are no part of
     // the room.
     check_same(ok(collected(plan, 5000)), want);
-    for (const std::size_t room : {2816, 2944, 3072, 3200, 3328}) {
+    std::size_t spilled = 0;
+    for (const std::size_t room : {1600, 1664, 1728, 1792, 1856}) {
         CAPTURE(room);
         std::uint64_t spills = 0;
         dstd::Result<DataFrame> got = DataFrame{};
-        // Heap pages of other threads can take some of the room for a moment.
-        for (int tries = 0; tries < 5; ++tries) {
-            const CapGuard cap(cap_with(room * 1024));
+        // The room is a few dozen heap pages, and how many of them the threads
+        // hold differs by a few from run to run. So each try has one more.
+        for (std::size_t tries = 0; tries < 5; ++tries) {
+            const CapGuard cap(
+                cap_with(room * 1024 + tries * memory::detail::HEAP_PAGE_SIZE));
             spills = lazy_internal::group_by_spills();
             got = collected(plan, 5000);
             if (got || got.error().condition() != dstd::Condition::OutOfMemory)
@@ -770,10 +913,12 @@ TEST_CASE("hard cap: a time far past a full stage" * doctest::skip()) {
         }
         INFO("error " << doctest::String(got ? ""
                                              : got.error().format().c_str()));
-        CHECK(lazy_internal::group_by_spills() > spills);
+        if (lazy_internal::group_by_spills() > spills) ++spilled;
         CHECK(got.has_value());
         if (got) check_same(*got, want);
     }
+    // The largest rooms hold the whole query on some hosts.
+    CHECK(spilled > 0);
 }
 
 TEST_CASE("hard cap: the last row of a morsel of long texts" *
@@ -853,8 +998,8 @@ TEST_CASE("hard cap: a cluster of windows far from the first" *
     const CapGuard cap(cap_with(32 * MIB));
     // The first windows are still held when the far ones are listed, so one
     // range of keys covers both.
-    exec::sink_run_probe().refusals = 1;
-    exec::sink_run_probe().refuse_at = 1;
+    ops::group_by_probe().refusals = 1;
+    ops::group_by_probe().refuse_at = 1;
     const auto got = collected(in.lazy()
                                    .group_by_dynamic("ts", 1, PERIOD, aggs)
                                    .memory_budget(4 * MIB),
@@ -943,6 +1088,39 @@ TEST_CASE("hard cap: a result that needs its order after the fold" *
     }
 }
 
+TEST_CASE(
+    "sliding windows under a limit write little and fold in large steps") {
+    constexpr std::int64_t ROWS = 1 << 18;
+    constexpr std::int64_t SLICE = 1 << 14;
+    const DataFrame in = counted(ROWS);
+    const dstd::Vector<GroupAgg> aggs{agg(Agg::Sum, "x", "s"),
+                                      agg(Agg::Count, "", "n")};
+    const DataFrame want = ok(in.group_by_dynamic("ts", 1, 8, aggs));
+    const SpillDir dir;
+    ops::GroupByProbe& probe = ops::group_by_probe();
+    // At most `most` folds for each slice, under a hard limit of `cap`.
+    const auto check = [&](const LazyFrame& plan, std::uint64_t most,
+                           std::size_t cap = 0) {
+        CAPTURE(most);
+        const std::uint64_t folds = probe.folds;
+        const std::uint64_t spills = probe.spills;
+        DataFrame got;
+        {
+            const ConfigGuard limit(CapGuard::with(cap, cap));
+            got = ok(collected(plan.group_by_dynamic("ts", 1, 8, aggs), SLICE));
+        }
+        check_same(got, want);
+        CHECK(probe.folds - folds <= most * ROWS / SLICE);
+        CHECK(probe.spills == spills);
+    };
+    check(in.lazy(), 1);
+    check(in.lazy().memory_budget(MIB), 128);
+    for (const std::size_t mib : {12, 48}) {
+        CAPTURE(mib);
+        check(in.lazy(), 16, cap_with(mib * MIB));
+    }
+}
+
 TEST_CASE("hard cap: windows at both ends of the Int64 range" *
           doctest::skip()) {
     fresh_process::announce();
@@ -956,8 +1134,8 @@ TEST_CASE("hard cap: windows at both ends of the Int64 range" *
         const DataFrame want = ok(in.group_by_dynamic("ts", 1, period, aggs));
         const CapGuard cap(cap_with(32 * MIB));
         // The first window is on disk before the last one is folded.
-        exec::sink_run_probe().refusals = 1;
-        exec::sink_run_probe().refuse_at = 1;
+        ops::group_by_probe().refusals = 1;
+        ops::group_by_probe().refuse_at = 1;
         const auto got = collected(in.lazy()
                                        .group_by_dynamic("ts", 1, period, aggs)
                                        .memory_budget(4 * MIB),

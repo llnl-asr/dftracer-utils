@@ -116,8 +116,11 @@ void copy_members(AggState& dst, const AggState& src, std::size_t stride,
 }
 
 void agg_permute_groups(AggState& st, dstd::Span<const std::int64_t> perm) {
+    st.changed();
     const std::int64_t ng = st.ngroups();
     dstd::Vector<std::int64_t> heads;
+    // A cycle that moves has two groups at least.
+    heads.reserve(static_cast<std::size_t>(ng / 2));
     {
         dstd::Vector<bool> seen(static_cast<std::size_t>(ng), false);
         for (std::int64_t g = 0; g < ng; ++g) {
@@ -199,7 +202,8 @@ AggStatePtr empty_like(const AggState& st) {
     out->dyn_light_on = st.dyn_light_on;
     out->adopt_keys(st);
     out->adopt_forms(st);
-    out->inited = true;
+    // The global group of no key can be there before the first batch.
+    out->inited = st.inited || st.ngroups() != 0;
     return out;
 }
 
@@ -285,6 +289,7 @@ AggStatePtr agg_extract_groups(const AggState& st,
 }
 
 AggStatePtr agg_take_front(AggState& st, std::size_t n) {
+    st.changed();
     const auto groups = static_cast<std::size_t>(st.ngroups());
     AggStatePtr out = empty_like(st);
     adopt_light(*out, st);
@@ -447,6 +452,7 @@ void agg_seed_group(AggState& st, dstd::Span<const dstd::String> str_keys,
                     dstd::Span<const std::uint8_t> null_keys,
                     std::uint64_t count,
                     dstd::Span<const AggSeedValue> values) {
+    st.changed();
     if (!st.inited) agg_seed_begin(st, str_keys.size());
     for (const AggSpec& sp : st.specs)
         if (!agg_op_seedable(sp.op))

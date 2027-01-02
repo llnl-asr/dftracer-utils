@@ -544,6 +544,8 @@ dstd::Vector<ListedEntry> list_dir(dstd::PathView dir) {
     auto entries = handle->entries();
     if (!entries) return out;
     for (const auto& e : *entries) {
+        // NFS keeps a removed file that is still open under such a name.
+        if (dstd::StringView(e.name).starts_with(".nfs")) continue;
         ListedEntry item;
         item.path = dstd::Path(dir) / e.name;
         auto st = handle->stat(e.name);

@@ -61,6 +61,14 @@ TEST_CASE("popcount_bytes counts whole words and the tail") {
     }
 }
 
+TEST_CASE("sums, products and differences stop at the ends of the type") {
+    constexpr std::uint64_t MOST = ~std::uint64_t{0};
+    CHECK(dstd::bits::add_sat(MOST, std::uint64_t{1}) == MOST);
+    CHECK(dstd::bits::mul_sat(MOST, std::uint64_t{2}) == MOST);
+    CHECK(dstd::bits::sub_sat(std::uint64_t{1}, MOST) == 0);
+    CHECK(dstd::bits::sub_sat(MOST, std::uint64_t{1}) == MOST - 1);
+}
+
 // prims.h keeps its own copy of the SplitMix64 numbers, so plugins need no
 // dstd header; the two must agree.
 TEST_CASE("dftu_mix64 of the plugin ABI is dstd splitmix64") {

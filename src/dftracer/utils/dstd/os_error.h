@@ -46,14 +46,15 @@ inline bool is_out_of_resources(const Error& error) noexcept {
     return is_os_exhausted(error) || error.is(Condition::OutOfMemory);
 }
 
-/// An error with the text `S` filled with `a...`. It has the code of @p cause
-/// when @ref is_out_of_resources holds for it, and @p otherwise when not.
+/// An error with the text `S` filled with `a...`. It keeps the condition, and
+/// the @ref OsError if any, of a @p cause for which @ref is_out_of_resources
+/// holds or that is a full disk or quota. Else its code is @p otherwise.
 template <FixedString S, ErrorEnum E, class... A>
 Error reword_error(const Error& cause, E otherwise, const A&... a) noexcept {
-    if (is_os_exhausted(cause))
+    if (is_os_exhausted(cause) || cause.is_code(OsError::QuotaReached))
         return Error::from_format<S>(static_cast<OsError>(cause.code()), a...);
-    if (cause.is(Condition::OutOfMemory))
-        return Error::from_format<S>(Condition::OutOfMemory, a...);
+    if (cause.is(Condition::OutOfMemory) || cause.is(Condition::NoSpace))
+        return Error::from_format<S>(cause.condition(), a...);
     return Error::from_format<S>(otherwise, a...);
 }
 

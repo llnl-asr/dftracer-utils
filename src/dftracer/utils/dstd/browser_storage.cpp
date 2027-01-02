@@ -318,6 +318,7 @@ class StorageFile : public wasmfs::DataFile {
         storage_.run([&](auto ctx) {
             _wasmfs_opfs_set_size_access(ctx.ctx, access_, size, &err);
         });
+        err = write_error(err);
         is_written_ = was_open;
         if (!was_open) {
             const int closed = close_access();
@@ -346,7 +347,7 @@ class StorageFile : public wasmfs::DataFile {
                 _wasmfs_opfs_write_access(access_, buf, io_size(len), offset);
         });
         is_written_ = true;
-        return count;
+        return write_error(count);
     }
 
     int flush() override {
@@ -356,7 +357,13 @@ class StorageFile : public wasmfs::DataFile {
         storage_.run([&](auto ctx) {
             _wasmfs_opfs_flush_access(ctx.ctx, access_, &err);
         });
-        return err;
+        return write_error(err);
+    }
+
+    // WasmFS drops the reason of the browser. An open file refuses a write only
+    // when the storage is full.
+    static int write_error(int result) {
+        return result == -EIO ? -ENOSPC : result;
     }
 
     // One call moves less than 2 GiB, because it returns an int.
@@ -603,7 +610,10 @@ Expected<void, Error> mount_browser_storage(PathView at) {
         case StorageState::Missing:
             return fail(ENOTSUP);
         case StorageState::Held:
-            return fail(EBUSY);
+            return Unexpected(
+                Error::from_format<"mount_browser_storage -> {}: another "
+                                   "program holds the storage">(
+                    Condition::Timeout, at.str()));
         case StorageState::Failed:
             return fail(EIO);
     }

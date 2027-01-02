@@ -61,6 +61,12 @@ Serve
 
       Drive the /api/viz routes for your own plots.
 
+   .. grid-item-card:: Query a trace in a web page
+      :link: serving/browser
+      :link-type: doc
+
+      Run duql inside the browser with the JavaScript package, with no server.
+
    .. grid-item-card:: Explore in the web viewer
       :link: ../trace-viewer
       :link-type: doc
@@ -77,4 +83,5 @@ Serve
    runtime/memory-budget
    serving/http-server
    serving/viz-api
+   serving/browser
    ../trace-viewer

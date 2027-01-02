@@ -96,7 +96,7 @@ void count_discarded(void* context) {
 /// inject a short write, one -EINTR or one zero result.
 class FaultBackend : public runtime::io::ThreadPoolBackend {
    public:
-    enum class Fault { None, ShortWrite, EintrOnce, ZeroOnce };
+    enum class Fault { None, ShortWrite, EintrOnce, ZeroOnce, NoSpace };
 
     explicit FaultBackend(Fault fault)
         : runtime::io::ThreadPoolBackend(1, 0),
@@ -156,6 +156,9 @@ class FaultBackend : public runtime::io::ThreadPoolBackend {
                     zero_pending_.exchange(false)
                         ? static_cast<ssize_t>(0)
                         : pwrite_some(op.handle, buf, op.length, op.offset);
+                break;
+            case Fault::NoSpace:
+                result = static_cast<ssize_t>(-ENOSPC);
                 break;
         }
         completions_.fetch_add(1, std::memory_order_acq_rel);
@@ -689,6 +692,18 @@ TEST_CASE("store open extent: a zero write result latches an Io error") {
 
     append_segment(rig.writer, 1, make_segment(5, 128), 1, 1);
     check_idle_error(rig.writer, rig.collector);
+}
+
+TEST_CASE("store open extent: a full disk keeps its reason") {
+    FaultBackend backend(FaultBackend::Fault::NoSpace);
+    WriterRig rig(1, EIGHT_KIB, &backend);
+
+    append_segment(rig.writer, 1, make_segment(5, 128), 1, 1);
+    REQUIRE(rig.writer.seal_all().has_value());
+    const auto idle = rig.writer.wait_idle();
+    REQUIRE_FALSE(idle.has_value());
+    CHECK(idle.error().is(dstd::Condition::NoSpace));
+    CHECK(idle.error().message().ends_with(std::strerror(ENOSPC)));
 }
 
 TEST_CASE("store open extent: an extent write needs the backend flush") {

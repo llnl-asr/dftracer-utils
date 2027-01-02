@@ -3,7 +3,10 @@
 """Native calls raise the typed DFTUtils*Error classes, not bare ValueError or
 RuntimeError."""
 
+import gzip
 import os
+import subprocess
+import sys
 
 import pytest
 
@@ -101,15 +104,14 @@ def test_missing_gz_path_raises_indexer_class(tmp_path):
         ext.CheckpointIndexer(str(tmp_path / "missing.pfw.gz"), str(tmp_path / "missing.idx"))
 
 
-def test_batch_index_of_a_non_gzip_file_raises_base_class(tmp_path):
+def test_batch_index_of_a_non_gzip_file_raises_value_class(tmp_path):
     bad = tmp_path / "bad.pfw.gz"
     bad.write_bytes(b"not gzip")
-    with pytest.raises(DFTUtilsError, match="not gz") as info:
+    with pytest.raises(DFTUtilsValueError, match="not gz"):
         ext.build_index_batch(
             files=[str(bad)],
             index_dir=str(tmp_path / "idx"),
         )
-    assert type(info.value) is DFTUtilsError
 
 
 def test_missing_trace_raises_not_found_class(tmp_path):
@@ -123,3 +125,37 @@ def test_unreadable_trace_raises_io_class(tmp_path):
     bad.write_bytes(b"not gzip")
     with pytest.raises(DFTUtilsIOError):
         dft.trace.TraceViewer([str(bad)]).agg("count").collect()
+
+
+def _index_natively(way, trace, index):
+    if way == "batch":
+        return ext.build_index_batch(files=[trace], index_dir=index)
+    indexer = ext.CheckpointIndexer(trace, os.path.join(index, "x.idx"), build_bloom=True)
+    return indexer.build() if way == "build" else indexer.build_async().get()
+
+
+@pytest.mark.parametrize("way", ["batch", "build", "build_async"])
+def test_an_index_build_with_no_room_raises_memory_error(tmp_path, way):
+    trace = tmp_path / "names.pfw.gz"
+    with gzip.open(trace, "wt", compresslevel=1) as out:
+        for i in range(200000):
+            out.write(
+                f'{{"id":{i},"name":"{"n" * 160}{i}","cat":"C","pid":1,"tid":1,'
+                f'"ph":"X","ts":{i},"dur":1}}\n'
+            )
+    program = (
+        "import sys; sys.path.insert(0, sys.argv.pop(1))\n"
+        "from test_errors_typed import _index_natively\n"
+        "try: _index_natively(*sys.argv[1:])\n"
+        "except MemoryError as error: print(error)\n"
+    )
+    index = tmp_path / "index"
+    index.mkdir()
+    done = subprocess.run(
+        [sys.executable, "-c", program, os.path.dirname(__file__), way, str(trace), str(index)],
+        env={**os.environ, "DFTRACER_UTILS_MEM_BUDGET": "4MiB"},
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 0, done.stderr
+    assert "past its budget" in done.stdout

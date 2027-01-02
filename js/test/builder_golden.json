@@ -1,0 +1,234 @@
+[
+  {
+    "built": "from data | where ((name == \"read\") and (dur > 1000)) | group pid { n = count() } | sort -n | take 10",
+    "text": "from data | where name == \"read\" and dur > 1000 | group pid { n = count() } | sort -n | take 10"
+  },
+  {
+    "built": "where dur > 5 and name == 'a|b'",
+    "text": "where dur > 5 and name == 'a|b'"
+  },
+  {
+    "built": "where ((((((a == null) or (b == true)) or (c == -5)) or (d == 1.5)) or (e == \"x\\\"y\")) or (f == 1152921504606846976))",
+    "text": "where a == null or b == true or c == -5 or d == 1.5 or e == 'x\"y' or f == 1152921504606846976"
+  },
+  {
+    "built": "where (((ts between 1s and 5s) and (dur > 250ms)) and (name == $n))",
+    "text": "where ts between 1s and 5s and dur > 250ms and name == $n"
+  },
+  {
+    "built": "where (((((((5 - 3) == 2) and ((-x) < 10us)) and (((a // 2) % 3) == ((1.5 * 2) / 4))) and (((a ?? b) + 1) >= 2.5ns)) and ((1 + y) <= 2)) and (z != 0))",
+    "text": "where 5 - 3 == 2 and -x < 10us and a // 2 % 3 == 1.5 * 2 / 4 and (a ?? b) + 1 >= 2.5ns and 1 + y <= 2 and z != 0"
+  },
+  {
+    "built": "where (((((-a) ?? 2) == (b ?? (-2))) and (((-3) ?? c) == (-7 % 3))) and ((-(-d)) == 1))",
+    "text": "where ((-a) ?? 2) == (b ?? (-2)) and ((-3) ?? c) == (-7) % 3 and (-(-d)) == 1"
+  },
+  {
+    "built": "where dur > 1 # keep long\n | take 1",
+    "text": "where dur > 1 | take 1"
+  },
+  {
+    "built": "select `odd key`.x, a.*.b",
+    "text": "select `odd key`.x, a.*.b"
+  },
+  {
+    "built": "where (((a ~* \"x\") and ((a !~ \"^x\") or (b ~ \"y\"))) and (c !~* p))",
+    "text": "where a ~* \"x\" and (a !~ \"^x\" or b ~ \"y\") and c !~* p"
+  },
+  {
+    "built": "where ((name in $names) and (path not ilike $q escape \"!\"))",
+    "text": "where name in $names and path not ilike $q escape \"!\""
+  },
+  {
+    "built": "where ((x in [1, 2, 3]) and (y not in [\"a\", \"b\"]))",
+    "text": "where x in [1, 2, 3] and y not in [\"a\", \"b\"]"
+  },
+  {
+    "built": "where ((\"io\" in cat) and (\"x\" not in any(tags)))",
+    "text": "where \"io\" in cat and \"x\" not in any(tags)"
+  },
+  {
+    "built": "where ((((name like \"%Send%\") and (name not ilike \"%a_b%\" escape \"\\\\\")) and (n ilike \"x\")) and (n not like \"y\"))",
+    "text": "where name like \"%Send%\" and name not ilike \"%a_b%\" escape \"\\\\\" and n ilike \"x\" and n not like \"y\""
+  },
+  {
+    "built": "where (((((x is null) or (y is not missing)) or (z is not null)) or (w is missing)) or (not (v == 1)))",
+    "text": "where x is null or y is not missing or z is not null or w is missing or not v == 1"
+  },
+  {
+    "built": "where ((ts not between 1 and 2) and (any(tags) == \"y\"))",
+    "text": "where ts not between 1 and 2 and any(tags) == \"y\""
+  },
+  {
+    "built": "where ((((run -> runs.app) == \"laghos\") and ((k -> files(fhash).path) == \"a\")) and (((-1) -> files(id).size) > 0))",
+    "text": "where run -> runs.app == \"laghos\" and k -> files(fhash).path == \"a\" and (-1) -> files(id).size > 0"
+  },
+  {
+    "built": "derive e = myplug.entropy(x, bins = 8), q = quantile(dur, 0.5), l = [1, 2], s = \"text\"",
+    "text": "derive e = myplug.entropy(x, bins = 8), q = quantile(dur, 0.5), l = [1, 2], s = \"text\""
+  },
+  {
+    "built": "where ((date_part(ts, \"hour\") == 3) and (as_time(x, \"ms\") > 1s)) | derive s = to_seconds(ts), b = bin(ts, 1s), f = format_time(ts, \"%F\")",
+    "text": "where date_part(ts, \"hour\") == 3 and as_time(x, \"ms\") > 1s | derive s = to_seconds(ts), b = bin(ts, 1s), f = format_time(ts, \"%F\")"
+  },
+  {
+    "built": "where ((a, b) in [(1, 2), (3, 4)])",
+    "text": "where (a, b) in [(1, 2), (3, 4)]"
+  },
+  {
+    "built": "where (fd in (from data | where (name == \"open\") | select fd)) | derive n = (from data | where (run == ^.run) | agg { c = count() })",
+    "text": "where fd in (from data | where name == \"open\" | select fd) | derive n = (from data | where run == ^.run | agg { c = count() })"
+  },
+  {
+    "built": "where (fd not in (from data | select fd))",
+    "text": "where fd not in (from data | select fd)"
+  },
+  {
+    "built": "select name, d = (dur * 2), ts | drop args.x, cat | rename n = name, p = args.path",
+    "text": "select name, d = dur * 2, ts | drop args.x, cat | rename n = name, p = args.path"
+  },
+  {
+    "built": "distinct | distinct pid, tid",
+    "text": "distinct | distinct pid, tid"
+  },
+  {
+    "built": "derive s = case((dur > 500), \"slow\", \"fast\"), t = case(ok, 1, bad, 2, null)",
+    "text": "derive s = case { dur > 500 => \"slow\", else => \"fast\" }, t = case { ok => 1, bad => 2 }"
+  },
+  {
+    "built": "group { n = count() } | agg { n = count(), s = sum(dur) }",
+    "text": "group { n = count() } | agg { n = count(), s = sum(dur) }"
+  },
+  {
+    "built": "group h = lower(host), pid { d = count_distinct(name) }",
+    "text": "group h = lower(host), pid { d = count_distinct(name) }"
+  },
+  {
+    "built": "window pid sort ts { a = (sum(dur) over 3 rows), b = (mean(dur) over 1s), d = (max(dur) over $w) }",
+    "text": "window pid sort ts { a = sum(dur) over 3 rows, b = mean(dur) over 1s, d = max(dur) over $w }"
+  },
+  {
+    "built": "window pid, name sort ts { n = row_number(), gap = (ts - lag(ts)) } | window sort -ts { r = rank() }",
+    "text": "window pid, name sort ts { n = row_number(), gap = ts - lag(ts) } | window sort -ts { r = rank() }"
+  },
+  {
+    "built": "pivot name in [\"a\", \"b\"] { s = sum(dur) } | pivot name { s = sum(dur) }",
+    "text": "pivot name in [\"a\", \"b\"] { s = sum(dur) } | pivot name { s = sum(dur) }"
+  },
+  {
+    "built": "pivot lower(name) in [\"a\"] { n = count() }",
+    "text": "pivot lower(name) in [\"a\"] { n = count() }"
+  },
+  {
+    "built": "where ((all(sizes, (. > 0)) and any(grid, (.[0] == 1))) and any(events, (.name == ^.name)))",
+    "text": "where all(sizes, . > 0) and any(grid, .[0] == 1) and any(events, .name == ^.name)"
+  },
+  {
+    "built": "unpivot a, b as k, v",
+    "text": "unpivot a, b as k, v"
+  },
+  {
+    "built": "distinct c = cat, d = (dur // 10) | pivot k in [\"a\" as x, \"b\" as y] { n = count() } | take 3..$b",
+    "text": "distinct c = cat, d = dur // 10 | pivot k in [\"a\" as x, \"b\" as y] { n = count() } | take 3..$b"
+  },
+  {
+    "built": "sort -dur nulls last, name nulls first, -ts",
+    "text": "sort -dur nulls last, name nulls first, -ts"
+  },
+  {
+    "built": "take 3 by pid sort -dur | take $k",
+    "text": "take 3 by pid sort -dur | take $k"
+  },
+  {
+    "built": "skip 5 | sample 10% seed 7 | sample 100",
+    "text": "skip 5 | sample 10% seed 7 | sample 100"
+  },
+  {
+    "built": "expand tags as t with_index i keep_empty | expand xs",
+    "text": "expand tags as t with_index i keep_empty | expand xs"
+  },
+  {
+    "built": "parse name ~ \"(?<op>\\\\w+)\" | parse args.fname ~ \"a\\\"b\\\\d\" | parse p ~ $re | derive r = regex_replace(name, \"/+\", \"/\")",
+    "text": "parse name ~ \"(?<op>\\\\w+)\" | parse args.fname ~ \"a\\\"b\\\\d\" | parse p ~ $re | derive r = regex_replace(name, \"/+\", \"/\")"
+  },
+  {
+    "built": "lookup files on fhash into f | lookup files on fhash == fh, pid",
+    "text": "lookup files on fhash into f | lookup files on fhash == fh, pid"
+  },
+  {
+    "built": "lookup samples on pid asof ts == t nearest within 5ms | lookup samples on pid asof ts forward within 7.5",
+    "text": "lookup samples on pid asof ts == t nearest within 5ms | lookup samples on pid asof ts forward within 7.5"
+  },
+  {
+    "built": "lookup files on fhash inner | lookup files on fhash anti | lookup files on fhash inner into f",
+    "text": "lookup files on fhash inner | lookup files on fhash anti | lookup files on fhash inner into f"
+  },
+  {
+    "built": "lookup (from files | take 3) on pid anti",
+    "text": "lookup (from files | take 3) on pid anti"
+  },
+  {
+    "built": "lookup (from s) on pid asof ts",
+    "text": "lookup (from s) on pid asof ts"
+  },
+  {
+    "built": "lookup spans on pid overlap into m",
+    "text": "lookup spans on pid overlap into m"
+  },
+  {
+    "built": "union (from b | where (x == 1)) | union runs",
+    "text": "union (from b | where x == 1) | union runs"
+  },
+  {
+    "built": "call myplug.table(x, n = 3)",
+    "text": "call myplug.table(x, n = 3)"
+  },
+  {
+    "built": "time_range 1s .. 5s overlap | call_tree | bucket 1s fill | bucket 2s",
+    "text": "time_range 1s .. 5s overlap | call_tree | bucket 1s fill | bucket 2s"
+  },
+  {
+    "built": "bucket 5s every 1s at 500ms | bucket 1ms every $e fill linear from 0 to 6ms as b | bucket $w fill forward",
+    "text": "bucket 5s every 1s at 500ms | bucket 1ms every $e fill linear from 0 to 6ms as b | bucket $w fill forward"
+  },
+  {
+    "built": "time_range $t0 .. ($t0 + 10s) | time_range 1s .. | time_range .. 5s overlap | sample $n seed $s",
+    "text": "time_range $t0 .. $t0 + 10s | time_range 1s .. | time_range .. 5s overlap | sample $n seed $s"
+  },
+  {
+    "built": "session pid gap 5ms max 1s as s | session gap 1ms",
+    "text": "session pid gap 5ms max 1s as s | session gap 1ms"
+  },
+  {
+    "built": "let big = from data | where (dur > 100);\ndef slow(x) = ((x > 5));\nfrom big | where slow(dur)",
+    "text": "let big = from data | where dur > 100;\ndef slow(x) = x > 5;\nfrom big | where slow(dur)"
+  },
+  {
+    "built": "def io_rate(d) = where (cat == \"POSIX\") | bucket d | agg { b = sum(size) };\ndef pos = where (size > 0);\ndef m(g) = (sort(g));\nfrom data | io_rate(1ms) | pos() | sort b",
+    "text": "def io_rate(d) = where cat == \"POSIX\" | bucket d | agg { b = sum(size) };\ndef pos = where size > 0;\ndef m(g) = (sort(g));\nfrom data | io_rate(1ms) | pos() | sort b"
+  },
+  {
+    "built": "where (((xs[i] == xs[2]) and (xs[-1] > 0)) and (a.b[(i - 1)] > 0))",
+    "text": "where xs[i] == xs[2] and xs[-1] > 0 and a.b[i - 1] > 0"
+  },
+  {
+    "built": "where (x == \"a\\\"b'c\")",
+    "text": "where x == \"a\\\"b'c\""
+  },
+  {
+    "built": "where (x == \"ends\\\\\")",
+    "text": "where x == \"ends\\\\\""
+  },
+  {
+    "built": "where (x == \"tab\\tnew\\nline\")",
+    "text": "where x == \"tab\\tnew\\nline\""
+  },
+  {
+    "built": "where (x == \"\\u0001\\u007f\")",
+    "text": "where x == \"\\u0001\""
+  },
+  {
+    "built": "where (x == \"é 😀\")",
+    "text": "where x == \"é 😀\""
+  }
+]

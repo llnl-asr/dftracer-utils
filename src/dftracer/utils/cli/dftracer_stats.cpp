@@ -1175,7 +1175,7 @@ static coro::CoroTask<AggregateStatsResult> run_aggregate_stats(
     const bool needs_per_file_results = config_ptr->json_output;
     dstd::HashMap<dstd::StringView, dstd::StringView> why_failed;
     for (const auto& failure : failures)
-        why_failed.emplace(failure.file_path.str(), failure.message);
+        why_failed.emplace(failure.file_path.str(), failure.error.message());
     std::atomic<std::size_t> successful{0};
     std::atomic<std::size_t> failed{0};
 
@@ -1327,7 +1327,7 @@ static coro::CoroTask<dstd::Result<int>> run_stats(const StatsArgParse* args) {
             if (!resolved) co_return resolved.error();
             for (const auto& failure : resolved->failures)
                 DFTRACER_UTILS_LOG_ERROR("Error: {}: {}", failure.file_path,
-                                         failure.message);
+                                         failure.error.message());
             inputs = std::move(*resolved);
         }
     }

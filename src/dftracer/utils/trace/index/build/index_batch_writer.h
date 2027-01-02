@@ -5,6 +5,7 @@
 #include <dftracer/utils/common/logging.h>
 #include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/dstd/error.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
@@ -69,13 +70,13 @@ struct ParsedIndexJob : FileFolds {
     bool success = true;
     /// Write only the bloom fold's tier; see IndexBuildBatchConfig::tier_only.
     bool tier_only = false;
-    /// The text of the first failure, for a person: never the status.
-    dstd::String error_message;
+    /// The first failure.
+    dstd::Error error;
 
-    /// Keeps @p error as the failure of the job.
-    void fail(const dstd::Error& error) {
+    /// Keeps @p why as the failure of the job.
+    void fail(const dstd::Error& why) {
         success = false;
-        error_message = dstd::String(error.message());
+        error = why;
     }
 };
 
@@ -165,7 +166,7 @@ inline bool fill_index_job(trace::index::FileBuild& build, ParsedIndexJob& job,
     if (job.success) return true;
     DFTRACER_UTILS_LOG_ERROR(
         "Failed to write index for {}: {}; file dropped from index",
-        job.file_path, job.error_message);
+        job.file_path, job.error.message());
     return false;
 }
 

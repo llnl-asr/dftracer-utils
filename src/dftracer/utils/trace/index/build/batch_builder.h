@@ -78,7 +78,8 @@ struct IndexBuildResult {
     bool needs_member_walk = false;
     /// Added new members to the index of the file, without a full rebuild.
     bool was_appended = false;
-    dstd::String error_message;
+    /// Why it failed.
+    dstd::Error error;
     /// Set when the whole index failed, so each file of its root did.
     dstd::Optional<dstd::Error> index_error;
 };

@@ -46,7 +46,13 @@ from shared import HERE, STOP, delete_old, out, say
 # main() takes `tart` for the jobs of a Mac.
 machines = lxd
 
-PYTHON_PATHS = ("python/", "tests/python/", "pyproject.toml", "scripts/run_python_tests.py")
+PYTHON_PATHS = (
+    "python/",
+    "tests/python/",
+    "pyproject.toml",
+    "scripts/run_python_tests.py",
+    "js/test/builder_golden.json",
+)
 PYTHON_CODE = ("src/dftracer/utils/python/", "src/dftracer/utils/dataframe/")
 RISKY = re.compile(
     r"^((include|src)/dftracer/utils|tests)/((memory|coro|runtime|store|fileio)/"
@@ -55,8 +61,8 @@ RISKY = re.compile(
     r"|^scripts/ci/(start_sccache|jobs/(common|sanitizer|test))\.sh$"
 )
 WASM = re.compile(
-    r"^(tests/wasm|cmake)/|^CMakePresets\.json$|/memory/heap|/common/platform_compat\.h$"
-    r"|/dstd/(bits|int128|rename|file_lock)\.|/dataframe/exec/parts\.h$"
+    r"^(tests/wasm|cmake|js|src/dftracer/utils/wasm)/|^CMakePresets\.json$|/memory/heap|/common/platform_compat\.h$"
+    r"|/dstd/(bits|int128|rename|file_lock|browser_storage)\.|/dataframe/exec/parts\.h$"
     r"|^\.github/workflows/wasm\.yml$"
     r"|^scripts/ci/(install_emsdk|start_sccache|jobs/(common|wasm))\.sh$"
 )
@@ -251,10 +257,12 @@ def add_runner_files(machine: str, job: Job, log: Path, commit: str) -> None:
 
 
 def summarize(log: Path) -> str:
-    """The counts of ctest and pytest, and the first tests that failed."""
+    """The counts of ctest, pytest and node, and the first tests that failed."""
     text = log.read_text(errors="replace")
     found = re.findall(r"^\d+% tests passed(?:, \d+ tests failed)? out of \d+", text, re.M)
     found += re.findall(r"^=+ (\d+ (?:passed|failed|error|skipped).*?) in [\d.]+s", text, re.M)
+    for passed, failed in re.findall(r"^\S+ pass (\d+)\n\S+ fail (\d+)$", text, re.M):
+        found.append(f"{failed} failed, {passed} passed")
     found += re.findall(r"^written by the tests: .*", text, re.M)
     # The list at the end of ctest. It names a skipped test in the same way.
     failed = re.findall(r"^\s*\d+ - (\S+) \((?!Skipped|Disabled)[^)]*\)", text, re.M)

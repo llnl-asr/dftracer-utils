@@ -50,6 +50,8 @@ TEST_CASE("an index step after a key that ends in a backslash keeps it") {
     CHECK(path == "e\\\\[0]");
     CHECK(common::decode_column_key(path, true) == "e\\.0");
     CHECK(common::column_key_end(path) == 3);
+    common::append_column_index(path, -1);
+    CHECK(path == "e\\\\[0][-1]");
     dstd::String scratch;
     CHECK(common::column_key_view(path, 3, scratch) == "e\\");
     CHECK(common::column_key_view("a\\[0\\]b", scratch) == "a[0]b");

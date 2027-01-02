@@ -53,7 +53,9 @@ inline dstd::Unexpected<dstd::Error> open_error(dstd::PathView path,
 /// True when the bytes could not be read, so they are not known to be
 /// damaged.
 inline bool is_read_failure(const dstd::Error& error) {
-    return error.is(dstd::Condition::Io) || dstd::is_out_of_resources(error);
+    return error.is(dstd::Condition::Io) ||
+           error.is(dstd::Condition::NoSpace) ||
+           dstd::is_out_of_resources(error);
 }
 
 inline dstd::ByteView bytes_of(dstd::Span<const std::uint8_t> bytes) {

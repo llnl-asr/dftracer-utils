@@ -7,7 +7,8 @@
 #
 # The deps directory holds the dependency installs the wheels use, so the
 # build links the same libraries as the wheels. The wasm package
-# has static libraries only and needs emsdk_env.sh.
+# has static libraries only and needs emsdk_env.sh. With it comes the package
+# of js/ for npm, next to the tarball and with -js in place of -wasm.
 
 set -euo pipefail
 
@@ -41,3 +42,21 @@ cmake --install "${build}"
 tar -czf "${out}" -C "${prefix}" .
 "${root}/scripts/ci/check_package.sh" "${out}" "${variants}" "$kind"
 echo "packed ${out} ($(du -h "${out}" | cut -f1))"
+
+if [ "$kind" = wasm ]; then
+	cmake --build "${build}" --target dftracer_utils_js
+	stage="${build}/js-package"
+	rm -rf "${stage}"
+	mkdir -p "${stage}"
+	npm --prefix "${root}/js" ci
+	npm --prefix "${root}/js" run build -- --outDir "${stage}/dist"
+	cp "${build}"/js/engine.{js,wasm} "${stage}/dist/"
+	cp "${root}"/js/{package.json,README.md} "${root}"/{LICENSE,NOTICE,THIRD-PARTY-NOTICES.md} "${stage}/"
+	cd "${stage}"
+	# npm wants 1.2.3-dev.4 for 1.2.3.dev4.
+	npm pkg set version="$(bash "${root}/scripts/ci/version.sh" | sed -E 's/\.dev/-dev./')"
+	npm pkg delete scripts devDependencies engines
+	js="${out%-wasm.tar.gz}-js.tar.gz"
+	mv "$(npm pack --silent)" "${js}"
+	echo "packed ${js} ($(du -h "${js}" | cut -f1))"
+fi

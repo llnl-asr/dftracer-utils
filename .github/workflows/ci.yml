@@ -79,6 +79,7 @@ jobs:
               - 'VERSION'
               - 'setup.py'
               - 'docs/source/_ext_stub.py'
+              - 'js/test/builder_golden.json'
             web:
               - 'web/**'
               - '.github/workflows/ci.yml'
@@ -92,6 +93,8 @@ jobs:
               - 'scripts/ci/{start_sccache,jobs/{common,sanitizer,test}}.sh'
             wasm:
               - 'tests/wasm/**'
+              - 'js/**'
+              - 'src/dftracer/utils/wasm/**'
               - 'cmake/**'
               - 'CMakePresets.json'
               - '{include/dftracer/utils,src/dftracer/utils}/memory/{heap,wasm_malloc}*'

@@ -99,6 +99,7 @@ sdist.exclude = [
   "/tests",
   "/examples",
   "/benchmarks",
+  "/js",
   "*.DS_Store",
   ".github",
   ".gitignore",

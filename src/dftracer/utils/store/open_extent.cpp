@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/coro/completion_latch.h>
 #include <dftracer/utils/coro/executor.h>
-#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/memory.h>
+#include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/raw_buffer.h>
 #include <dftracer/utils/dstd/span.h>
@@ -404,8 +404,8 @@ void ExtentWriter::latch_error(int error_number) {
 }
 
 dstd::Error ExtentWriter::error() const {
-    return dstd::Error::from_format<"store extent write failed with errno {}">(
-        dstd::Condition::Io, latched_errno_.load(std::memory_order_acquire));
+    return dstd::internal::errno_error(
+        latched_errno_.load(std::memory_order_acquire), "store extent write");
 }
 
 void ExtentWriter::begin_write() {
@@ -498,7 +498,7 @@ void ExtentWriter::start_extent_write(OpenExtent* extent) {
     dstd::Vector<SegmentSpan> spans;
     spans.reserve(extent->segments.size());
     const auto reject = [this, extent] {
-        latch_error(EINVAL);
+        latch_error(EIO);
         discard(extent);
         retire(extent);
         release_in_flight();

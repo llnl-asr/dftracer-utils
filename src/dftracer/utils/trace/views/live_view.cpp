@@ -7,6 +7,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -157,10 +158,12 @@ dstd::Result<dstd::Vector<LiveView::PinnedFile>> LiveView::refresh() {
         if (!resolved) return resolved.error();
         built = std::move(*resolved);
     }
-    if (!built.failures.empty())
-        return common::make_error<"index of {}: {}">(
-            common::ErrorCode::Io, built.failures.front().file_path.str(),
-            built.failures.front().message);
+    if (!built.failures.empty()) {
+        const auto& failure = built.failures.front();
+        return dstd::reword_error<"index of {}: {}">(
+            failure.error, common::ErrorCode::Io, failure.file_path.str(),
+            failure.error.message());
+    }
 
     // The build reads the file again, so a size from before it can be behind
     // what the index holds.

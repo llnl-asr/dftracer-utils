@@ -168,8 +168,10 @@ void check_column_walks(dstd::StringView args) {
     DFTracerEvent::parse_ondemand(parser, od);
     const DFTracerEvent* const events[] = {&dom, &od};
     for (const DFTracerEvent* ev : events) {
+        dstd::Set<dstd::String> members;
         ev->args.for_each_member(
-            [&](dstd::StringView k, ArgsValueProxy) { keys.emplace_back(k); });
+            [&](dstd::StringView k, ArgsValueProxy) { members.emplace(k); });
+        keys.insert(keys.end(), members.begin(), members.end());
         for (const dstd::String& key : keys) {
             CAPTURE(key);
             simdjson::dom::element want;
@@ -178,7 +180,7 @@ void check_column_walks(dstd::StringView args) {
                 walk(ref_root, split_key(key), 0, want, reached) &&
                 !want.is_object() && !want.is_array();
             const ArgsValueProxy got = ev->args[key];
-            const bool held = ev->args.raw().find(key) != ev->args.raw().end();
+            const bool held = members.contains(key);
             CHECK(held == scalar);
             if (!scalar || !held) continue;
             if (want.is_null())

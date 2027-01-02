@@ -132,7 +132,9 @@ class ArgsMap {
     // INVARIANT: only insert a view from key_intern().intern(); a transient
     // string_view would dangle.
     using Map = dftracer::utils::dstd::InternedStringViewMap<ArgsValue>;
-    Map data_;
+    // Made by the first insert: even an empty map owns a block of memory, and
+    // most scans make an event for each line and never fill its args.
+    dstd::Optional<Map> data_;
     bool valid_ = false;
 
     static dftracer::utils::dstd::StringIntern& key_intern() {
@@ -150,38 +152,38 @@ class ArgsMap {
 
     void insert(dstd::StringView key, ArgsValue value) {
         // Store the interned view directly (permanent storage); no key copy.
-        data_.emplace(key_intern().intern(key), std::move(value));
+        if (!data_) data_.emplace();
+        data_->emplace(key_intern().intern(key), std::move(value));
     }
 
     void clear() {
-        data_.clear();
+        if (data_) data_->clear();
         valid_ = false;
     }
 
     ArgsValueProxy operator[](dstd::StringView key) const {
-        if (!valid_) return ArgsValueProxy{};
-        auto it = data_.find(key);
-        return it != data_.end() ? ArgsValueProxy{&it->second}
-                                 : ArgsValueProxy{};
+        if (!valid_ || !data_) return ArgsValueProxy{};
+        auto it = data_->find(key);
+        return it != data_->end() ? ArgsValueProxy{&it->second}
+                                  : ArgsValueProxy{};
     }
 
     ArgsValueProxy at(dstd::StringView key) const { return (*this)[key]; }
 
     template <typename Fn>
     void for_each_member(Fn&& fn) const {
-        if (!valid_) return;
-        for (const auto& [k, v] : data_) {
+        if (!valid_ || !data_) return;
+        for (const auto& [k, v] : *data_) {
             fn(dstd::StringView(k), ArgsValueProxy{&v});
         }
     }
-
-    const Map& raw() const { return data_; }
 
     /// Hands each key and its value, to move from, to `fn`, then clears the
     /// map as @ref clear does.
     template <typename Fn>
     void drain(Fn&& fn) {
-        for (auto& [k, v] : data_) fn(dstd::StringView(k), v);
+        if (data_)
+            for (auto& [k, v] : *data_) fn(dstd::StringView(k), v);
         clear();
     }
 };

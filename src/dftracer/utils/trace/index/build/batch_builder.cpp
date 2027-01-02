@@ -13,6 +13,7 @@
 #include <dftracer/utils/dstd/fs.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/os_error.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/span.h>
@@ -215,14 +216,15 @@ static coro::CoroTask<void> commit_group(
     auto result = co_await group.commit();
     for (const auto& failure : result.failures) {
         (*results)[failure.tag].success = false;
-        (*results)[failure.tag].error_message = failure.message;
-        if (failure.is_conflict) {
+        (*results)[failure.tag].error = failure.error;
+        // A build from a new snapshot can succeed.
+        if (trace::index::is_conflict(failure.error)) {
             (*jobs)[failure.tag]->has_conflict = true;
             continue;
         }
         DFTRACER_UTILS_LOG_ERROR(
             "Failed to write index for {}: {}; file dropped from index",
-            failure.path, failure.message);
+            failure.path, failure.error.message());
     }
     writer->metrics->files_written.fetch_add(result.published,
                                              std::memory_order_relaxed);
@@ -269,15 +271,15 @@ static coro::CoroTask<void> parse_and_write_worker(
             dstd::fs::FileStat input_stat;
             FileAdmission::Ticket ticket;
             bool admitted = false;
-            dstd::String admit_error;
-            dstd::String open_error;
+            dstd::Optional<dstd::Error> admit_error;
+            dstd::Error open_error;
             if (!costs_ptr->empty()) {
                 auto got = co_await admission->files.admit(
                     FileAdmission::plaintext_estimate(0, (*costs_ptr)[idx]));
                 if (got)
                     ticket = std::move(*got);
                 else
-                    admit_error = dstd::String(got.error().message());
+                    admit_error = got.error();
                 admitted = true;
             }
             if (!input_fd) {
@@ -289,7 +291,7 @@ static coro::CoroTask<void> parse_and_write_worker(
                     input_fd =
                         dstd::make_shared<dstd::File>(std::move(*opened));
                 else
-                    open_error = dstd::String(opened.error().message());
+                    open_error = opened.error();
             }
             const int fd = input_fd ? input_fd->native_handle() : -1;
             ssize_t stat_result = -1;
@@ -306,7 +308,7 @@ static coro::CoroTask<void> parse_and_write_worker(
                 if (got)
                     ticket = std::move(*got);
                 else
-                    admit_error = dstd::String(got.error().message());
+                    admit_error = got.error();
             }
             IndexBuildResult result;
             result.file_path = pf.file_path;
@@ -328,13 +330,14 @@ static coro::CoroTask<void> parse_and_write_worker(
             trace::index::gzip::GzipMemberSlice member_slice;
             dstd::Optional<trace::index::FileRef> appended_file;
             do {
-                if (!admit_error.empty()) {
-                    result.error_message = admit_error;
+                if (admit_error) {
+                    result.error = *admit_error;
                     break;
                 }
                 if (fd < 0) {
-                    result.error_message = dstd::fmt<"cannot open {}: {}">(
-                        pf.file_path, open_error);
+                    result.error = dstd::reword_error<"cannot open {}: {}">(
+                        open_error, common::ErrorCode::Io, pf.file_path,
+                        open_error.message());
                     break;
                 }
                 const trace::index::RecordSchema* schema_found = nullptr;
@@ -380,8 +383,7 @@ static coro::CoroTask<void> parse_and_write_worker(
                 const auto found_known =
                     writer->snapshot->file(pf.logical_path);
                 if (!found_known) {
-                    result.error_message =
-                        dstd::String(found_known.error().message());
+                    result.error = found_known.error();
                     break;
                 }
                 const auto& known = *found_known;
@@ -407,8 +409,7 @@ static coro::CoroTask<void> parse_and_write_worker(
                     auto meta =
                         trace::index::file_metadata(*writer->snapshot, *known);
                     if (!meta) {
-                        result.error_message =
-                            dstd::String(meta.error().message());
+                        result.error = meta.error();
                         break;
                     }
                     stored = std::move(*meta);
@@ -430,8 +431,7 @@ static coro::CoroTask<void> parse_and_write_worker(
                             appends = found.error();
                         }
                         if (!appends.has_value()) {
-                            result.error_message =
-                                dstd::String(appends.error().message());
+                            result.error = appends.error();
                             break;
                         }
                         is_appending = *appends;
@@ -445,8 +445,7 @@ static coro::CoroTask<void> parse_and_write_worker(
                         fd, from, pf.file_size, admission->walk_members);
                     const auto found = co_await std::move(finding);
                     if (!found) {
-                        result.error_message =
-                            dstd::String(found.error().message());
+                        result.error = found.error();
                         break;
                     }
                     if (*found < pf.file_size && !admission->whole_members) {
@@ -465,8 +464,7 @@ static coro::CoroTask<void> parse_and_write_worker(
                             pf.file_size, starts_with_known());
                         const auto compared = co_await std::move(comparing);
                         if (!compared) {
-                            result.error_message =
-                                dstd::String(compared.error().message());
+                            result.error = compared.error();
                             break;
                         }
                         if (*compared == WholeMembers::Keep) {
@@ -489,8 +487,7 @@ static coro::CoroTask<void> parse_and_write_worker(
                     fileio::calculate_file_hash(*input_fd, pf.file_size);
                 job.identity = pf;
                 if (auto found = find_schema(); !found) {
-                    result.error_message =
-                        dstd::String(found.error().message());
+                    result.error = found.error();
                     break;
                 }
                 const trace::index::RecordSchema& schema = *schema_found;
@@ -506,8 +503,7 @@ static coro::CoroTask<void> parse_and_write_worker(
                               pf.file_size, pf.file_hash};
                 auto started = writer->index->build(pf.logical_path, source);
                 if (!started) {
-                    result.error_message =
-                        dstd::String(started.error().message());
+                    result.error = started.error();
                 } else {
                     build.emplace(std::move(*started));
                     trace::index::charge_to(*build, ticket.charge());
@@ -576,8 +572,7 @@ static coro::CoroTask<void> parse_and_write_worker(
                                 auto continued = job.agg_fold->continue_file(
                                     *writer->snapshot, *known);
                                 if (!continued) {
-                                    result.error_message = dstd::String(
-                                        continued.error().message());
+                                    result.error = continued.error();
                                     break;
                                 }
                             }
@@ -645,11 +640,11 @@ static coro::CoroTask<void> parse_and_write_worker(
                                   trace::index::gzip::is_refused(arts.error());
                     if (not_whole) {
                         result.needs_member_walk = !admission->walk_members;
-                        result.error_message =
-                            "a new gzip member of the file is not whole";
+                        result.error = dstd::Error(
+                            common::ErrorCode::Io,
+                            "a new gzip member of the file is not whole");
                     } else if (!arts) {
-                        result.error_message =
-                            dstd::String(arts.error().message());
+                        result.error = arts.error();
                     } else {
                         if (is_appending) {
                             for (auto& m : arts->members) {
@@ -857,7 +852,7 @@ static coro::CoroTask<void> parse_and_write_worker(
                 }
                 if (!write_job.success) {
                     (*results_ptr)[idx].success = false;
-                    (*results_ptr)[idx].error_message = write_job.error_message;
+                    (*results_ptr)[idx].error = write_job.error;
                 }
             }
             writer->metrics->write_ns.fetch_add(
@@ -884,7 +879,7 @@ static void fail_all(BatchWriteState& state, const dstd::Error& error) {
         result.success = false;
         result.file_path = (*state.prepared)[i].file_path;
         result.index_path = (*state.prepared)[i].index_path;
-        result.error_message = dstd::String(error.message());
+        result.error = error;
     }
 }
 
@@ -1246,7 +1241,7 @@ static dstd::Result<void> settle_conflicts(BatchWriteState& state) {
         auto& result = (*state.results)[i];
         result.success = true;
         result.was_skipped = true;
-        result.error_message.clear();
+        result.error = {};
     }
     return {};
 }
@@ -1298,7 +1293,7 @@ static IndexBuildBatchResult failed_root(dstd::Vector<dstd::Path> files,
         auto& result = out.results[i];
         result.file_path = std::move(files[i]);
         result.index_path = dstd::Path(root);
-        result.error_message = dstd::String(error.message());
+        result.error = error;
         result.index_error = error;
     }
     return out;

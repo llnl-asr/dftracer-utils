@@ -196,7 +196,7 @@ coro::CoroTask<dstd::Result<void>> resolve_and_build(
     }
     for (const auto& failure : result.failures) {
         DFTRACER_UTILS_LOG_WARN("Could not index {}: {}", failure.file_path,
-                                failure.message);
+                                failure.error.message());
     }
     co_return dstd::Result<void>();
 }

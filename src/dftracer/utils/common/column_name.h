@@ -5,6 +5,7 @@
 #include <dftracer/utils/dstd/string.h>
 
 #include <cstddef>
+#include <cstdint>
 
 namespace dftracer::utils::common {
 
@@ -48,7 +49,7 @@ dstd::StringView column_key_view(dstd::StringView path, std::size_t end,
 ///
 /// A key that ends in a backslash gets that run doubled first, so the step
 /// does not read as an escaped bracket.
-void append_column_index(dstd::String& out, std::size_t index);
+void append_column_index(dstd::String& out, std::int64_t index);
 
 /// @brief The size of the first key of a column path: up to its first `.` or
 /// bare `[`, with an escaped bracket kept inside the key.

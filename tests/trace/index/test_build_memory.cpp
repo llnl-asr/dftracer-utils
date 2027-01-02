@@ -111,7 +111,7 @@ trace::index::build::IndexBuildBatchResult run_build(
             config.bloom_config.path_budget = path_budget;
         });
     for (const auto& file : out.results)
-        if (!file.success) MESSAGE("build failed: " << file.error_message);
+        if (!file.success) MESSAGE("build failed: " << file.error.message());
     return out;
 }
 
@@ -492,9 +492,9 @@ TEST_SUITE("IndexBuildMemory") {
         CHECK(built.indexed == 0);
         CHECK(built.failed == 1);
         REQUIRE(built.results.size() == 1);
-        INFO(built.results[0].error_message);
-        CHECK(dstd::StringView(built.results[0].error_message)
-                  .find("past its budget") != dstd::StringView::npos);
+        INFO(built.results[0].error.message());
+        CHECK(built.results[0].error.message().find("past its budget") !=
+              dstd::StringView::npos);
         for (const auto& record : contents(index_of(file, dir))) {
             CAPTURE(record.name);
             for (const char* family : {"bloom", "zonemap", "stats", "agg"})
@@ -905,7 +905,7 @@ TEST_SUITE("IndexBuildMemory") {
         const auto built = run_build(files, env.dir() / "idx", 8 * MIB, 0, 1);
         CHECK(built.indexed == 0);
         REQUIRE(built.results.size() == 1);
-        CHECK(built.results[0].error_message.find("a carried line") !=
+        CHECK(built.results[0].error.message().find("a carried line") !=
               dstd::String::npos);
         INFO("charge peak ", event_cost::g_charge_peak.load());
         CHECK(event_cost::g_charge_peak.load() < LINE_BYTES);
@@ -1259,8 +1259,8 @@ TEST_SUITE("IndexBuildMemory") {
         CHECK(failed.indexed == 0);
         REQUIRE(failed.results.size() == 1);
         CHECK_FALSE(failed.results[0].success);
-        CHECK(dstd::StringView(failed.results[0].error_message)
-                  .find("the put of the member records failed") !=
+        CHECK(failed.results[0].error.message().find(
+                  "the put of the member records failed") !=
               dstd::StringView::npos);
         REQUIRE(run_build({file}, dir, 256 * MIB).indexed == 1);
         REQUIRE(run_build({file}, env.dir() / "clean", memory::NO_SPILL_BUDGET)
@@ -1421,8 +1421,9 @@ TEST_SUITE("IndexBuildMemory") {
         CHECK(built.indexed == 0);
         REQUIRE(built.results.size() == 1);
         CHECK_FALSE(built.results[0].success);
-        CHECK(built.results[0].error_message.find("released what it could") !=
-              dstd::String::npos);
+        CHECK(built.results[0].error.message().find("released what it could") !=
+              dstd::StringView::npos);
+        CHECK(built.results[0].error.is(dstd::Condition::OutOfMemory));
         for (const auto& record :
              contents(index_of(files[0], env.dir() / "held"))) {
             CAPTURE(record.name);
@@ -1449,11 +1450,10 @@ TEST_SUITE("IndexBuildMemory") {
             auto build = dftu_utils_test::index_take(
                 opened.build("file", SourceStat{1, 2, 3}));
             build::ParsedIndexJob job;
-            job.success = false;
-            job.error_message = "the first error";
+            job.fail({dstd::Condition::Io, "the first error"});
             CHECK_FALSE(build::fill_index_job(build, job, &charge));
             CHECK_FALSE(job.success);
-            CHECK(job.error_message == "the first error");
+            CHECK(job.error.message() == "the first error");
         }
         charge.measure(nullptr);
     }
@@ -1479,7 +1479,7 @@ TEST_SUITE("IndexBuildMemory") {
         CHECK(built.indexed == 0);
         REQUIRE(built.results.size() == 1);
         CHECK_FALSE(built.results[0].success);
-        CHECK(built.results[0].error_message.find("the final write") !=
+        CHECK(built.results[0].error.message().find("the final write") !=
               dstd::String::npos);
         for (const auto& record :
              contents(index_of(files[0], env.dir() / "late"))) {

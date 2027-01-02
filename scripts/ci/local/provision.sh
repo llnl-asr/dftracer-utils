@@ -53,3 +53,10 @@ tar -xJf "$node" -C /usr/local --strip-components=1 --no-same-owner
 rm "$node" sum
 
 install -d -o runner -g runner /home/runner/work/dftracer-utils
+
+# The folders that Tart shares. LXD has its own way.
+if [[ "$(uname -m)" == aarch64 ]]; then
+  mkdir -p /mnt/shared
+  echo 'com.apple.virtio-fs.automount /mnt/shared virtiofs defaults,nofail 0 0' >>/etc/fstab
+  ln -sfn /mnt/shared /home/runner/shared
+fi

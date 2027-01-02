@@ -16,6 +16,8 @@ def load(name):
     # scripts/ci on sys.path would hide the PyPI package `packaging`.
     if name != "github_api" and "github_api" not in sys.modules:
         sys.modules["github_api"] = load("github_api")
+    if name.startswith("local/") and str(FOLDER / "local") not in sys.path:
+        sys.path.append(str(FOLDER / "local"))
     spec = importlib.util.spec_from_file_location(f"{name}_script", FOLDER / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module

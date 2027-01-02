@@ -76,7 +76,6 @@ from .test_random_queries import (  # noqa: E402
     QUICK,
     SECONDS,
     SEED,
-    assert_reached,
     search,
     shapes,
     spill_dir,  # noqa: F401
@@ -1193,8 +1192,8 @@ def test_random_expressions(spill_dir: Path) -> None:  # noqa: F811
     search(lambda data, op: ask_expression(data, op, seen, spill_dir), focuses, 2)
     assert_met(seen, [*OPS])
     if not QUICK:
-        search(lambda data, op: ask_expression(data, op, seen, spill_dir), [*OPS], 2)
-    assert_reached(seen, ["depth 3", "depth 4", "filter", "series", "budget", "stream", "table"])
+        names = ["depth 3", "depth 4", "filter", "series", "budget", "stream", "table"]
+        search(lambda data, op: ask_expression(data, op, seen, spill_dir), [*OPS], 2, seen, names)
 
 
 @dataclass(frozen=True)
@@ -1524,8 +1523,8 @@ def test_random_groups(spill_dir: Path) -> None:  # noqa: F811
     search(lambda data, op: ask_groups(data, op, seen, spill_dir), full, 2)
     assert_met(seen, [*MORE_AGGS, *PAIRS, "by key", "by time"])
     if not QUICK:
-        search(lambda data, op: ask_groups(data, op, seen, spill_dir), focuses, 2)
-    assert_reached(seen, ["compared", "budget", "stream", "table"])
+        names = ["compared", "budget", "stream", "table"]
+        search(lambda data, op: ask_groups(data, op, seen, spill_dir), focuses, 2, seen, names)
 
 
 def folds(op: str, cells: list[Any], other: list[Any], q: float, back: bool = False) -> list[Any]:
@@ -1802,10 +1801,15 @@ def ask_window(data: Any, focus: str, seen: Counter[str], folder: Path) -> None:
 def test_random_large_windows(spill_dir: Path) -> None:  # noqa: F811
     seen: Counter[str] = Counter()
     full = [name + AMPLE for name in (*PLACED, *FRAME_OPS, *([] if QUICK else FRAME_OPS))]
-    search(lambda data, op: ask_window(data, op, seen, spill_dir), full, 2 if QUICK else 4)
     reach = ["start to end", "start to near", "near to end", "near to near", "spilled"]
     reach.append("a sum past int64")
-    assert_reached(seen, [*PLACED, *FRAME_OPS, *reach])
+    search(
+        lambda data, op: ask_window(data, op, seen, spill_dir),
+        full,
+        2 if QUICK else 4,
+        seen,
+        [*PLACED, *FRAME_OPS, *reach],
+    )
 
 
 LABELS = ("k", "j", "__index_level_0__")
@@ -2114,14 +2118,15 @@ def ask_labels(data: Any, focus: str, seen: Counter[str], folder: Path) -> None:
 
 def test_random_labels(spill_dir: Path) -> None:  # noqa: F811
     seen: Counter[str] = Counter()
+    rows = ["head", "tail", "take", "sort_values", "dropna", "reverse", "filter", "drop_duplicates"]
+    rows += ["ffill", "bfill", "nearest", "limit 1", "limit 2"]
     search(
         lambda data, op: ask_labels(data, op, seen, spill_dir),
         [*LABELLED, "rows of labels"],
         20 if QUICK else 80,
+        seen,
+        [*LABELLED, *rows, "right of repeated labels", "frame", "series"],
     )
-    rows = ["head", "tail", "take", "sort_values", "dropna", "reverse", "filter", "drop_duplicates"]
-    rows += ["ffill", "bfill", "nearest", "limit 1", "limit 2"]
-    assert_reached(seen, [*LABELLED, *rows, "right of repeated labels", "frame", "series"])
 
 
 def held_in(cells: list[Any]) -> list[Any]:
@@ -2303,8 +2308,8 @@ def test_random_columns(spill_dir: Path) -> None:  # noqa: F811
     assert_met(seen, [*REDUCED])
     if not QUICK:
         search(lambda data, op: ask_column(data, op, seen, spill_dir), [*REDUCED], 12)
-        search(lambda data, op: ask_column(data, op, seen, spill_dir), MANY, 2)
-    assert_reached(seen, [*MANY, "frame"])
+        names = [*MANY, "frame"]
+        search(lambda data, op: ask_column(data, op, seen, spill_dir), MANY, 2, seen, names)
 
 
 def test_the_open_answers_refuse_a_wrong_one() -> None:

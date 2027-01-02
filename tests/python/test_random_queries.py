@@ -144,9 +144,16 @@ def spill_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]
     Runtime(threads=threads)
 
 
-def search(test: Callable[[Any, str], None], rounds: list[str], examples: int) -> None:
-    """Run ``test`` over drawn data: one fixed seed, or new ones for a time. Many short
-    rounds, as Hypothesis repeats much of what it drew before in one long round."""
+def search(
+    test: Callable[[Any, str], None],
+    rounds: list[str],
+    examples: int,
+    seen: Counter[str] | None = None,
+    names: Iterable[str] = (),
+) -> None:
+    """Run ``test`` over drawn data: fixed seeds until ``names`` came up, or new ones for a
+    time. Many short rounds, as Hypothesis repeats much of what it drew before in one long
+    round."""
     if SECONDS:
         # Python can crash when it dumps the stack of a thread that runs, as pytest asks
         # after faulthandler_timeout.
@@ -171,7 +178,10 @@ def search(test: Callable[[Any, str], None], rounds: list[str], examples: int) -
             if SECONDS and time.monotonic() >= deadline:
                 return
         if not SECONDS:
-            return
+            # One seed draws other data in each version of Hypothesis and Python.
+            if at == 4 or not missed(seen or Counter(), names):
+                assert_reached(seen or Counter(), names)
+                return
         at += 1
 
 
@@ -197,11 +207,13 @@ def shapes(query: Query) -> Iterator[str]:
                 yield from ["null block first"] * null[0] + ["null block last"] * null[-1]
 
 
+def missed(seen: Counter[str], names: Iterable[str]) -> list[str]:
+    """The names that never came up; only the fixed seeds promise them."""
+    return [] if SEED or SECONDS or QUICK else [n for n in names if not seen[n]]
+
+
 def assert_reached(seen: Counter[str], names: Iterable[str]) -> None:
-    """Every name came up; only the fixed seed promises that."""
-    if not SEED and not SECONDS and not QUICK:
-        missed = [n for n in names if not seen[n]]
-        assert not missed, f"never drawn: {missed}"
+    assert not missed(seen, names), f"never drawn: {missed(seen, names)}"
 
 
 def ask_table(data: Any, focus: str, seen: Counter[str], spill_dir: Path) -> None:
@@ -253,8 +265,6 @@ def test_random_queries(spill_dir: Path) -> None:
         lambda data, focus: ask_table(data, focus, seen, spill_dir),
         BAG + ["joined", "close", "changing"] * 5,
         7 if QUICK else 20,
-    )
-    assert_reached(
         seen,
         [*STEPS, *AGGS, *SCANS, *ROLLS, *ARROW, *(f"form {f}" for f in FORMS), *FRAMES]
         + ["table", "table, no index", "eager", "stream", "1 threads", "2 threads", "16 threads"]
@@ -315,14 +325,12 @@ def ask_trace(data: Any, theme: str, seen: Counter[str], spill_dir: Path) -> Non
 def test_random_trace_queries(spill_dir: Path) -> None:
     seen: Counter[str] = Counter()
 
+    ways = ["duql", "frame", "scan", "fresh", "warm", "indexed", "grown", "grown, scanned"]
+    odd = ["ordinary", *ODD["string"], *ODD["int"], "beside an arg"]
     search(
         lambda data, theme: ask_trace(data, theme, seen, spill_dir),
         ["", "built-in", "made", "", "lists", "built-in", "metadata", "dotted", "lists"] * 5,
         4 if QUICK else 12,
-    )
-    ways = ["duql", "frame", "scan", "fresh", "warm", "indexed", "grown", "grown, scanned"]
-    odd = ["ordinary", *ODD["string"], *ODD["int"], "beside an arg"]
-    assert_reached(
         seen,
         [*ways, "beside", "some rows", "index skipped chunks", *ORDINARY, *odd]
         + [

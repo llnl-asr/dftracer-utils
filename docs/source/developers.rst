@@ -368,12 +368,35 @@ Each job takes up to 50 GB of disk while it runs, and a job waits until the host
 The compiler cache keeps up to 30 GB.
 A run takes the commit and leaves out the changes of the work tree.
 ``full`` leaves out the two coverage jobs, which run by name.
-Nothing here covers macOS, ARM, the wheels, the package, Valgrind or the lint, naming, plugin ABI and web checks.
+Nothing here covers the wheels, the package, Valgrind or the lint, naming, plugin ABI and web checks.
 The machines save no core dumps, so use ``shell`` and ``gdb`` to look at a crash.
+
+After a push, ``scripts/ci/local/run.sh show`` puts the results of the commit on GitHub, next to its own checks:
+
+.. code-block:: bash
+
+   scripts/ci/local/run.sh show                      # or with --commit
+
+Each job but ``repeat`` becomes a check such as ``local/cpp-gcc12``, with its time, its test counts and the tests that failed.
+GitHub still runs its own jobs, and a new commit starts with no local checks.
+It needs the `GitHub CLI <https://cli.github.com>`_ with a login that may push.
 
 Ctrl-C stops a run and deletes its machines.
 After a lost connection the run goes on, and its logs stay in ``runs/`` for 7 days.
 All jobs write to one cache folder, so run only commits that you trust.
+
+A Mac with an Apple chip runs the C++ jobs of macOS and Linux ARM, in `Tart <https://tart.run>`_ machines:
+
+.. code-block:: bash
+
+   brew install cirruslabs/cli/tart
+   export DFTRACER_UTILS_CI_HOME=/Volumes/data/dftu-ci  # 150 GB free, for the machines too
+   mkdir -p "$DFTRACER_UTILS_CI_HOME"
+   scripts/ci/local/run.sh mac                       # or macos-cpp or arm-cpp alone
+   scripts/ci/local/run.sh repeat coro/test_monitor --system macos-26
+
+It writes a lot to that disk, so the C++ tests that write most are left out.
+Each job prints how much its tests wrote.
 
 Valgrind and gcc 12
 ~~~~~~~~~~~~~~~~~~~

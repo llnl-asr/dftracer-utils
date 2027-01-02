@@ -81,7 +81,7 @@ dftu.series.ewm_mean: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 view_o
 dftu.series.ewm_std: int=0 few_ints=0 float_nulls=0 bool=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
 dftu.series.clip: int=0 few_ints=0 float_nulls=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
 dftu.series.is_between: int=0 few_ints=0 float_nulls=0 time=0 view=0 view_of_view=0 chunked=0 indexed=0 half=0
-dftu.series.slice: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+dftu.series.slice: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
 dftu.series.materialize: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
 dftu.series.take: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
 dftu.series.sample: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 view_of_view=0 text_view=0 chunked=0 chunked_text=0 dictionary=0 list=0 text_list=0 fixed_list=0 struct=0 indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
@@ -429,7 +429,7 @@ Series.item: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=
 Series._item_unlabelled: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 half=0 chunked_text_nulls=0 one_long_text=0
 Series.share: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
 Series.index_names: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
-Series.slice: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
+Series.slice: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
 Series.is_null_at: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
 Series.num_children: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
 Series.is_sorted: int=0 few_ints=0 float_nulls=0 text=0 few_texts=0 long_text=0 bool=0 time=0 view=0 text_view=0 chunked=0 dictionary=0 list=0 text_list=0 struct=0 indexed=0 time_indexed=0 half=0 chunked_text_nulls=0 one_long_text=0
@@ -608,7 +608,7 @@ public.Series.take: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 ti
 public.Series.to_frame: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
 public.Series.transform: int=0 float_nulls=0 bool=0 indexed=0 time_indexed=0
 public.Series.truediv: int=0 float_nulls=0 bool=0 indexed=0 time_indexed=0
-public.Series.truncate: int=0 float_nulls=0 text=0 bool=0 time=0 time_indexed=0
+public.Series.truncate: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 time_indexed=0
 public.Series.update: int=0 float_nulls=0 text=0 bool=0 time=0 list=0 indexed=0 time_indexed=0
 public.Series.value_counts: int=0 float_nulls=0 text=0 bool=0 time=0 indexed=0 time_indexed=0
 public.Series.var: int=0 float_nulls=0 bool=0 time=0 indexed=0 time_indexed=0

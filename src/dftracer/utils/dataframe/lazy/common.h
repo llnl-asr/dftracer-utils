@@ -265,8 +265,9 @@ inline bool slices_in_place(const dftu_series& s) {
             return static_cast<bool>(s.data.block());
         case Encoding::Flat:
             if (text) return static_cast<bool>(s.offsets.block());
-            return byte_width(s.type, s.fixed_size()).value_or(0) != 0 &&
-                   static_cast<bool>(s.data.block());
+            if (const auto width = byte_width(s.type, s.fixed_size()))
+                return *width == 0 || s.data.block();
+            return false;
         default:
             return false;
     }
@@ -301,11 +302,12 @@ inline std::size_t slice_body_bytes(const dftu_series& s, std::int64_t off,
     if (s.is_chunked()) {
         const auto* starts =
             reinterpret_cast<const std::int64_t*>(s.data.data());
+        const auto chunks = s.chunks_of(off, len);
         std::size_t total =
-            s.nested.size() * sizeof(dstd::SharedPtr<dftu_series>);
+            (chunks.end - chunks.begin) * sizeof(dstd::SharedPtr<dftu_series>);
         std::size_t parts = 0;
         const dftu_series* only = nullptr;
-        for (std::size_t k = 0; k < s.nested.size(); ++k) {
+        for (std::size_t k = chunks.begin; k < chunks.end; ++k) {
             const std::int64_t lo = std::max(off, starts[k]);
             const std::int64_t hi = std::min(off + len, starts[k + 1]);
             if (hi <= lo) continue;

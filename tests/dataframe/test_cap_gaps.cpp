@@ -1394,7 +1394,8 @@ TEST_CASE("an in-memory slice counts each chunk and label level it repacks") {
     constexpr std::int64_t PART = 64;
     constexpr std::size_t SERIES = sizeof(dftu_series);
     constexpr std::size_t SHARE = lazy_internal::SHARE_BLOCK_BYTES;
-    constexpr std::size_t PARTS = 2 * sizeof(dstd::SharedPtr<dftu_series>);
+    constexpr std::size_t ONE_PART = sizeof(dstd::SharedPtr<dftu_series>);
+    constexpr std::size_t PARTS = 2 * ONE_PART;
     const dstd::Vector<std::uint8_t> bits(PART / 8, 0x55);
     const dstd::Vector<std::int64_t> v(static_cast<std::size_t>(PART), 1);
     dstd::Vector<dstd::SharedPtr<dftu_series>> parts;
@@ -1412,7 +1413,9 @@ TEST_CASE("an in-memory slice counts each chunk and label level it repacks") {
     // A byte-aligned window inside one chunk shares its bits, and the one
     // chunk is copied out.
     CHECK(lazy_internal::slice_repack_bytes(*chunked.handle(), 8, 16) ==
-          PARTS + 2 * SERIES + SHARE);
+          ONE_PART + 2 * SERIES + SHARE);
+    // No rows need no list of chunks.
+    CHECK(lazy_internal::slice_repack_bytes(*chunked.handle(), 8, 0) == SERIES);
     // A labeled slice builds a new label list, and a label level with nulls
     // repacks its null bitmap with the column.
     Series labeled = Series::flat_i64(v.data(), PART);
@@ -1441,7 +1444,7 @@ TEST_CASE("an in-memory slice counts each chunk and label level it repacks") {
     }
     const Series labeled_chunks{make_chunked(std::move(labeled_parts))};
     CHECK(lazy_internal::slice_repack_bytes(*labeled_chunks.handle(), 3, 16) ==
-          PARTS + 2 * SERIES + SHARE);
+          ONE_PART + 2 * SERIES + SHARE);
 }
 
 TEST_CASE("an in-memory slice counts nothing for a column a take copies") {
@@ -1490,6 +1493,13 @@ TEST_CASE("a slice of a nested column counts its offsets and bitmaps only") {
         offs, Series::flat(TypeId::Bool, bits.data(), PART, bits.data()));
     CHECK(price(bools, 3, 16) ==
           NESTED + CHILD + 17 * sizeof(std::int32_t) + 2 * 2);
+    // Items of no bytes have no buffer, and a slice shares that too.
+    const Series empty_items = Series::list(
+        offs,
+        test_types::make_fixed_size_binary(
+            dstd::Vector<dstd::String>(static_cast<std::size_t>(PART)), 0));
+    CHECK(price(empty_items, 3, 16) ==
+          NESTED + CHILD + 17 * sizeof(std::int32_t));
     dstd::Vector<Series> fields;
     fields.push_back(ints.share());
     const Series row = Series::structs({"i"}, std::move(fields));

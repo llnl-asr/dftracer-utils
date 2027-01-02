@@ -141,14 +141,29 @@ struct dftu_series : dftracer::utils::dstd::HeapObject {
                    dftracer::utils::dataframe::Encoding::Flat &&
                (length == 0 || data.block());
     }
+    /// CHUNKED: the number of the chunk holding row `i`.
+    std::size_t chunk_index(std::int64_t i) const {
+        const auto* starts = reinterpret_cast<const std::int64_t*>(data.data());
+        return static_cast<std::size_t>(
+            std::upper_bound(starts, starts + nested.size() + 1, i) - starts -
+            1);
+    }
     /// CHUNKED: the chunk holding row `i`; `local` gets the row inside it.
     const dftu_series& chunk_at(std::int64_t i, std::int64_t& local) const {
         const auto* starts = reinterpret_cast<const std::int64_t*>(data.data());
-        const std::size_t k = static_cast<std::size_t>(
-            std::upper_bound(starts, starts + nested.size() + 1, i) - starts -
-            1);
+        const std::size_t k = chunk_index(i);
         local = i - starts[k];
         return *nested[k].series;
+    }
+    struct ChunkRange {
+        std::size_t begin = 0;
+        std::size_t end = 0;
+    };
+    /// CHUNKED: the chunks from that of row `first` to that of the last of `n`
+    /// rows, which the column has. None for no rows.
+    ChunkRange chunks_of(std::int64_t first, std::int64_t n) const {
+        if (n <= 0) return {};
+        return {chunk_index(first), chunk_index(first + n - 1) + 1};
     }
     /// CHUNKED: `fn(chunk, first)` for each chunk and the row it starts at,
     /// up to one that gives false. Whether none did.

@@ -1659,17 +1659,21 @@ static bool is_long_run(std::int64_t rows, std::int64_t n) {
 static void add_child_rows(const dftu_series& c, std::int64_t first,
                            std::int64_t n, std::int64_t& shown,
                            std::int64_t& held) {
+    if (!is_nested(c.type)) return;
     if (c.is_chunked()) {
-        c.every_chunk([&](const dftu_series* chunk, std::int64_t start) {
-            const std::int64_t lo = std::max(first, start);
-            const std::int64_t hi = std::min(first + n, start + chunk->length);
+        const auto* starts =
+            reinterpret_cast<const std::int64_t*>(c.data.data());
+        const auto chunks = c.chunks_of(first, n);
+        for (std::size_t k = chunks.begin; k < chunks.end; ++k) {
+            const std::int64_t lo = std::max(first, starts[k]);
+            const std::int64_t hi = std::min(first + n, starts[k + 1]);
             if (lo < hi)
-                add_child_rows(*chunk, lo - start, hi - lo, shown, held);
-            return true;
-        });
+                add_child_rows(*c.nested[k].series, lo - starts[k], hi - lo,
+                               shown, held);
+        }
         return;
     }
-    if (c.encoding != Encoding::Flat || !is_nested(c.type)) return;
+    if (c.encoding != Encoding::Flat) return;
     const auto rows = child_rows_of(c, first, n);
     // A slice keeps nothing of a child that shows no rows.
     if (!rows || rows->lo == rows->hi) return;

@@ -960,9 +960,10 @@ Result<bool> slice_children(const dftu_series& col, std::int64_t offset,
     return true;
 }
 
-// No rows of `col`, sharing nothing but its dictionary. Invalid for a layout
-// with no slice.
+// No rows of `col`, which has no chunks, sharing nothing but its dictionary.
+// Invalid for a layout with no slice.
 Result<Series> slice_of_none(const dftu_series& col) {
+    if (col.encoding == Encoding::Constant) return Series{};
     Series made{new dftu_series()};
     dftu_series& out = *made.handle();
     dftracer::utils::dataframe::adopt_type_from(out, col);
@@ -984,11 +985,8 @@ Result<Series> slice_of_none(const dftu_series& col) {
             out.blobs = dftracer::utils::dstd::make_shared<
                 dftracer::utils::dstd::Vector<BufferView>>();
             break;
-        case Encoding::Selection:
-        case Encoding::Dictionary:
-            break;
         default:
-            return Series{};
+            break;
     }
     if (col.has_dictionary()) {
         out.nested = col.nested;
@@ -1016,8 +1014,9 @@ Result<Series> slice_unnamed(const dftu_series* col, std::int64_t offset,
         dftracer::utils::dstd::Vector<
             dftracer::utils::dstd::SharedPtr<dftu_series>>
             parts;
-        parts.reserve(col->nested.size());
-        for (std::size_t k = 0; k < col->nested.size(); ++k) {
+        const auto chunks = col->chunks_of(offset, len);
+        parts.reserve(chunks.end - chunks.begin);
+        for (std::size_t k = chunks.begin; k < chunks.end; ++k) {
             const std::int64_t lo = std::max(offset, starts[k]);
             const std::int64_t hi = std::min(offset + len, starts[k + 1]);
             if (hi <= lo) continue;

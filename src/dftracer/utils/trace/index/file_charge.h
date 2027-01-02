@@ -9,17 +9,16 @@
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/result.h>
 #include <dftracer/utils/dstd/string.h>
+#include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/pool.h>
 
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 #include <utility>
-
-namespace dftracer::utils::memory {
-class Pool;
-}  // namespace dftracer::utils::memory
 
 namespace dftracer::utils::trace::index {
 
@@ -224,6 +223,24 @@ class FileCharge {
     std::uint64_t open_bytes() const noexcept {
         return open_.load(std::memory_order_relaxed);
     }
+    /// A file: the pool its reader allocates in, or null once that pool goes.
+    /// Only past_ticket() reads it.
+    void read_in(memory::Pool* pool) noexcept {
+        reader_.store(pool, std::memory_order_release);
+    }
+    /// A file: keeps @p ticket, the bytes it was admitted with, until
+    /// end_ticket().
+    void hold(memory::Reservation ticket) noexcept;
+    void end_ticket() noexcept;
+    /// Takes the bytes of the ticket that are in memory out of what the hard
+    /// limit counts as promised, as it counts them as backed too. Returns
+    /// whether there were some. Thread safe.
+    bool settle_ticket() noexcept;
+    /// The part of @p bytes more that the bytes the file was admitted with do
+    /// not hold, next to what the file, its reader and the pools its build
+    /// shares use. @p opened is the part of @p bytes that is an open allowance.
+    std::uint64_t past_ticket(std::uint64_t bytes,
+                              std::uint64_t opened = 0) const noexcept;
     /// The most an exact read saw.
     std::uint64_t peak() const noexcept {
         return peak_.load(std::memory_order_relaxed);
@@ -247,6 +264,9 @@ class FileCharge {
     // use, here and in the build.
     bool room_for(std::uint64_t used, std::uint64_t bytes) const noexcept;
     std::uint64_t parent_fast() const noexcept;
+    // What the file, its reader and the pools its build shares use, off by
+    // what the threads hold unflushed unless it is `exact`.
+    std::uint64_t ticket_use(bool exact) const noexcept;
     // What the files of a build published, at least 0.
     std::uint64_t files() const noexcept;
     std::uint64_t outside() const noexcept;
@@ -260,6 +280,12 @@ class FileCharge {
     void close(std::uint64_t bytes, bool token) noexcept;
 
     std::atomic<std::uint64_t> cap_;
+    // The cap at the start, which the ticket reserves.
+    const std::uint64_t ticket_;
+    std::mutex ticket_mutex_;
+    memory::Reservation promised_;
+    memory::detail::HeldCharge in_memory_;
+    std::atomic<std::uint64_t> promised_bytes_{0};
     std::atomic<std::uint64_t> headroom_{0};
     const dstd::SharedPtr<FileCharge> parent_;
     const Level level_;
@@ -277,6 +303,7 @@ class FileCharge {
     std::uint64_t (*idle_bytes_)(void*) = nullptr;
     void* idle_owner_ = nullptr;
     Relief* relief_ = nullptr;
+    std::atomic<memory::Pool*> reader_{nullptr};
     std::atomic<std::uint64_t> open_{0};
     std::atomic<std::uint64_t> peak_{0};
     std::atomic<std::uint64_t> threads_{1};

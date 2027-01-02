@@ -342,11 +342,6 @@ dstd::Result<void> export_fixed_size_list(const dftu_series& col,
     return export_child(h, array, col);
 }
 
-bool is_dict_encoded(const dftu_series& col) {
-    return (col.encoding == Encoding::Selection && col.arrow_dictionary) ||
-           col.encoding == Encoding::Dictionary;
-}
-
 // A SELECTION the engine made (a filter, a take) exports its rows gathered.
 bool exports_gathered(const dftu_series& col) {
     return col.encoding == Encoding::Selection && !col.arrow_dictionary;
@@ -387,7 +382,7 @@ dstd::Result<void> export_array(const dftu_series& col, ArrowArray* array) {
         DFTRACER_UTILS_TRY(const Series rows, try_gathered(col));
         return export_array(*rows.handle(), array);
     }
-    if (is_dict_encoded(col)) return export_dict(col, array);
+    if (col.has_dictionary()) return export_dict(col, array);
     if (col.type == TypeId::Struct) return export_struct(col, array);
     if (is_list_like(col.type) || col.type == TypeId::LargeList)
         return export_list(col, array);
@@ -434,7 +429,7 @@ void set_json_extension(ArrowSchema* schema) {
 void set_type_in_place(const dftu_series& col, ArrowSchema* schema) {
     if (exports_gathered(col)) {
         set_type_in_place(*gathered(col).handle(), schema);
-    } else if (is_dict_encoded(col)) {
+    } else if (col.has_dictionary()) {
         // SELECTION indices are int64; DICTIONARY codes are int32.
         ArrowSchemaSetType(schema, col.encoding == Encoding::Selection
                                        ? NANOARROW_TYPE_INT64
@@ -630,7 +625,7 @@ dstd::Result<Series> conform_column(const Series& col,
     const bool want_selection =
         want_dict && std::strcmp(target.format, "l") == 0;
     const bool decode =
-        is_dict_encoded(c) &&
+        c.has_dictionary() &&
         (!want_dict || (c.encoding == Encoding::Selection && !want_selection));
     // Encode only into dictionary values of this column's own type, so a
     // column of another type stays as it is for the caller's check.
@@ -648,7 +643,7 @@ dstd::Result<Series> conform_column(const Series& col,
                 return false;
         }
     };
-    const bool encode = !is_dict_encoded(c) && want_dict &&
+    const bool encode = !c.has_dictionary() && want_dict &&
                         is_text_column(c.type) && !c.json() &&
                         own_values(target.dictionary->format);
     if (decode || encode) {
@@ -664,7 +659,7 @@ dstd::Result<Series> conform_column(const Series& col,
                 "layout">(common::ErrorCode::InvalidArgument);
         return conform_column(changed, target, by_name);
     }
-    if (want_dict != is_dict_encoded(c)) return col.share();
+    if (want_dict != c.has_dictionary()) return col.share();
     if (target.dictionary != nullptr) {
         dstd::Result<Series> values =
             conform_column(Series{dftu_series_share(c.child().get())},
@@ -1293,11 +1288,11 @@ void for_held_rows(const dftu_series& col, dstd::Span<const std::uint8_t> held,
             if (!dataframe::own_valid(col, i)) continue;
             const std::int64_t begin = first_child(i);
             use(i, begin,
-                is_dict_encoded(col) ? begin + 1
+                col.has_dictionary() ? begin + 1
                                      : std::min(first_child(i + 1), rows));
         }
     };
-    if (is_dict_encoded(col))
+    if (col.has_dictionary())
         return each([&](std::int64_t i) { return code_at(col, i); });
     if (col.has_fields()) return each([](std::int64_t i) { return i; });
     if (col.type == TypeId::FixedSizeList)
@@ -1533,7 +1528,7 @@ dstd::Result<void> check_json(dftu_series& cells, dstd::StringView label,
 // null. `first_row` is the row of the whole input that is row 0 of the column.
 dstd::Result<void> check_cells(dftu_series& col, dstd::StringView label,
                                const Holder* above, std::int64_t first_row) {
-    if (is_dict_encoded(col)) {
+    if (col.has_dictionary()) {
         if (!dftu_dictionary_codes_in_range(col)) {
             if (above != nullptr) {
                 DFTRACER_UTILS_TRY(const RowFlags reached,

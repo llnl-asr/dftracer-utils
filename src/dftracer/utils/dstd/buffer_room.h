@@ -13,6 +13,7 @@
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
 #include <dftracer/utils/memory/pool.h>
+#include <dftracer/utils/memory/settings.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -56,6 +57,31 @@ inline Result<void> admit(memory::Reservation& room, std::size_t bytes,
         bits::add_sat(bytes, bytes / memory::detail::LARGE_BLOCK_STEPS);
     if (!detail::fits(room, rounded)) return no_memory(step, rounded);
     return {};
+}
+
+/// Makes `buffer` hold `count` items in the room that a reservation of the
+/// caller keeps for them. A refusal leaves `buffer` as it was: memory that
+/// nobody asked for took that room.
+template <class Buffer>
+Result<void> reserve_granted(Buffer& buffer, std::size_t count) {
+    const memory::detail::GrantedScope granted;
+    if constexpr (requires { buffer.try_reserve(count); })
+        return buffer.try_reserve(count);
+    else
+        return try_reserve(buffer, count);
+}
+
+/// Like reserve_granted(), for a caller that got no room: it asks for up to
+/// half of what the hard limit keeps back.
+template <class Buffer>
+Result<void> reserve_kept(Buffer& buffer, std::size_t count, StringView step) {
+    const std::size_t bytes =
+        bits::mul_sat(count, sizeof(typename Buffer::value_type));
+    const auto room = memory::detail::PoolAccess::try_reserve_kept(
+        memory::detail::current_pool(),
+        bits::add_sat(bytes, bytes / memory::detail::LARGE_BLOCK_STEPS));
+    if (!room) return no_memory(step, bytes);
+    return reserve_granted(buffer, count);
 }
 
 /// An array of `count` items that are not initialized, or OutOfMemory.

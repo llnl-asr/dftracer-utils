@@ -11,6 +11,7 @@
 #include <dataframe/hooked_source.h>
 #include <dataframe/query_waits.h>
 #include <dftracer/utils/common/memory_config.h>
+#include <dftracer/utils/common/spill_dir.h>
 #include <dftracer/utils/coro/async_event.h>
 #include <dftracer/utils/coro/async_generator.h>
 #include <dftracer/utils/coro/executor.h>
@@ -19,6 +20,7 @@
 #include <dftracer/utils/dataframe/internal/holder.h>
 #include <dftracer/utils/dataframe/internal/query_run.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
+#include <dftracer/utils/dataframe/ops/group_by.h>
 #include <dftracer/utils/dataframe/udf.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/function.h>
@@ -37,6 +39,7 @@
 #include <memory/fresh_process.h>
 #include <memory/stopped_at.h>
 #include <runtime/cap_wait.h>
+#include <spill_folders.h>
 #include <task_result.h>
 #include <testing_runtime.h>
 
@@ -741,6 +744,91 @@ TEST_CASE("windows that wait leave their one worker to the others") {
 
 namespace {
 
+// Where the queries of a test wait until the last of them is there.
+struct Meeting {
+    explicit Meeting(int of) : missing(of) {}
+    // A runtime of one worker can start another one while the first waits.
+    std::atomic<int> missing;
+    coro::AsyncEvent all{};
+    dstd::Function<void()> then;
+};
+
+// The number of rows of `plan`, whose rows are those of scan_rows(), or -1 when
+// one is wrong or came twice. It comes to `meeting` with its first rows.
+coro::CoroTask<dstd::Result<std::int64_t>> count_rows(LazyFrame plan,
+                                                      Meeting* meeting) {
+    dstd::Vector<std::uint8_t> has_come(static_cast<std::size_t>(ROWS), 0);
+    std::int64_t count = 0;
+    auto stream = plan.stream(MORSEL);
+    while (true) {
+        auto part = co_await stream.next();
+        if (!part) co_return count;
+        if (!*part) co_return part->error();
+        const DataFrame& rows = **part;
+        const Series k = rows.columns[0].materialize();
+        const Series v = rows.columns[1].materialize();
+        for (std::int64_t i = 0; i < rows.num_rows(); ++i) {
+            const std::int64_t key = k.data<std::int64_t>()[i];
+            if (key_of(v.data<std::int64_t>()[i]) != key ||
+                std::exchange(has_come[static_cast<std::size_t>(key)], 1) != 0)
+                co_return std::int64_t{-1};
+        }
+        count += rows.num_rows();
+        if (Meeting* const at = std::exchange(meeting, nullptr)) {
+            if (at->missing.fetch_sub(1) == 1) {
+                at->then();
+                at->all.set();
+            }
+            auto meeting_end = at->all.wait();
+            co_await meeting_end;
+        }
+    }
+}
+
+}  // namespace
+
+TEST_CASE("two joins on disk with one worker both end when memory is short") {
+    const Times times(times_of(300));
+    const CapGuard cap(cap_with(256 * MIB));
+    // Bytes of no query, so there is nobody to stop for them.
+    Grabber grabber(memory::detail::Manager::get().root());
+    const auto joined = [] {
+        return scan_rows(nullptr)
+            .memory_budget(8 * MIB)
+            .join(scan_rows(nullptr), {"k"}, JoinHow::Inner)
+            .select({"k", "v"});
+    };
+    // Both have a part of their rows in memory then.
+    Meeting meeting(2);
+    meeting.then = [&] { grabber.start(); };
+    const std::size_t before = wait_count();
+    const std::uint64_t written = common::spill_bytes().written;
+    Runtime rt(1);
+    const auto start = dstd::steady_now();
+    auto first = rt.submit(count_rows(joined(), &meeting));
+    auto second = rt.submit(count_rows(joined(), &meeting));
+    const bool has_waited = has_begun(before);
+    // It keeps all but what the two still have.
+    grabber.stop();
+    for (auto* task : {&first, &second}) {
+        const auto got = task->get();
+        if (got) {
+            CHECK(*got == ROWS);
+        } else {
+            CAPTURE(got.error().c_str());
+            CHECK(got.error().is(dstd::Condition::OutOfMemory));
+        }
+    }
+    CHECK(dstd::steady_now() - start < MOST_WAIT);
+    CHECK(has_waited);
+    CHECK(common::spill_bytes().written > written);
+    grabber.give_back();
+    auto again = rt.submit(count_rows(joined(), nullptr));
+    CHECK(dftu_utils_test::ok(again.get()) == ROWS);
+}
+
+namespace {
+
 // A query that holds all memory but `room`, gives a part of it back once and
 // reads on until end(). An ask to stop ends it with an error.
 class Giver {
@@ -910,8 +998,10 @@ class AskedPause {
         has_some_.count_down();
         may_go_.wait();
     }
-    // Whether `large` ends as stopped once it goes on.
-    bool ends(TypedTaskHandle<dstd::Result<DataFrame>>& large) {
+    // Whether `large` ends as stopped once it goes on. Another query asks for
+    // that after `part` milliseconds.
+    bool ends(TypedTaskHandle<dstd::Result<DataFrame>>& large,
+              int part = 3000) {
         const auto let_go = [&] {
             may_go_.open();
             large.wait().discard();
@@ -924,7 +1014,7 @@ class AskedPause {
         Query b(2 * MIB);
         const memory::Reservation rest =
             take_all_but(memory::detail::Manager::get().root(), 8 * MIB);
-        auto task = rt.submit(wait_in(&b, 32 * MIB, times_of(3000)));
+        auto task = rt.submit(wait_in(&b, 32 * MIB, times_of(part)));
         const auto end_task = dstd::defer([&] {
             let_go();
             task.wait().discard();
@@ -972,6 +1062,27 @@ TEST_CASE("a stopped query ends before it reads the rest of its input") {
         CHECK(asked.ends(large));
         CHECK(last_read.load() == 2);
     }
+}
+
+TEST_CASE("a stopped query ends in the middle of the sort of a group") {
+    const CapGuard cap(cap_with(256 * MIB));
+    dftu_utils_test::SpillFolders folders;
+    AskedPause asked;
+    ops::GroupByProbe& probe = ops::group_by_probe();
+    const std::uint64_t sorted = probe.sorted_parts.load();
+    const std::uint64_t ended = probe.sorted_runs.load();
+    std::atomic<int> made{0};
+    folders.on_create = [&] {
+        if (probe.sorted_parts.load() != sorted && ++made == 1) asked.pause();
+    };
+    auto large = run(scan_rows({}, 1).memory_budget(MIB).group_by(
+        dstd::Vector<dstd::String>{},
+        dstd::Vector<GroupAgg>{GroupAgg{Agg::Busy, "k", "busy", 0.0, "v"}}));
+    CHECK(asked.ends(large, 100));
+    CHECK(probe.sorted_parts.load() == sorted + 1);
+    CHECK(probe.sorted_runs.load() == ended);
+    for (const auto* folder : {&folders.first, &folders.second})
+        CHECK(dftu_utils_test::list_dir(folder->path).empty());
 }
 
 namespace {

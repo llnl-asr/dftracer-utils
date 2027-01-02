@@ -5,6 +5,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 
+#include <dataframe/cap_guard.h>
 #include <dataframe/frame_parts_cursor.h>
 #include <dataframe/morsel_stream.h>
 #include <dataframe/native_sample.h>
@@ -14,6 +15,7 @@
 #include <dataframe/refuse_steps.h>
 #include <dataframe/selection_over.h>
 #include <dftracer/utils/common/constants.h>
+#include <dftracer/utils/common/spill_dir.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/frame_ops.h>
@@ -602,6 +604,48 @@ TEST_CASE("a refused request of a join of any kind gives its error") {
         refuse_steps(
             [&] { return left.join(right.slice(0, 3), none, JoinHow::Cross); },
             RefuseNth::Which::One, "join") > 0);
+}
+
+TEST_CASE("a refused request of a lookup that spills gives its error") {
+    constexpr std::int64_t N = 400;
+    const DataFrame left = table_of(texts(N));
+    const DataFrame right = test_types::frame(
+        {"id", "more"}, left.columns[0].slice(0, N / 2), texts(N / 2));
+    const dstd::String on[] = {dstd::String("id")};
+    // The index fits and the rows do not.
+    const ConfigGuard guard(CapGuard::with(0, 24 << 10));
+    const std::uint64_t written = common::spill_bytes().written;
+    CHECK(refuse_steps([&] { return left.join(right, on, JoinHow::Lookup); },
+                       RefuseNth::Which::One, "join") > 0);
+    CHECK(common::spill_bytes().written > written);
+}
+
+TEST_CASE("a refused copy of a side with unknown types gives its error") {
+    constexpr std::int64_t N = 40;
+    const DataFrame base = test_types::frame({"id", "v"}, ints(N), few_ints(N));
+    const auto side = [](const DataFrame& rows) {
+        return LazyFrame::scan(dstd::make_shared<test_types::UntypedSource>(
+            dstd::Span<const DataFrame>(&rows, 1), 2));
+    };
+    for (const Kind& kind : KINDS) {
+        CAPTURE(kind.name);
+        const Series v = kind.make(N);
+        // A FLAT column is kept as it is.
+        if (v.is_flat()) continue;
+        const DataFrame variant =
+            test_types::frame({"id", "v"}, ints(N), v.share());
+        const LazyFrame plan =
+            side(base).compare_agg(side(variant), 1).memory_budget(1 << 30);
+        const auto run = [&] {
+            auto out = default_runtime().submit(plan.collect(N)).get();
+            default_runtime().wait_all();
+            return out;
+        };
+        // What a first run keeps for the later ones is not of the plan.
+        dftu_utils_test::ok(run());
+        check_no_ending([&] { dftu_utils_test::ok(run()); });
+        CHECK(refuse_steps(run) > 0);
+    }
 }
 
 TEST_CASE("a build side goes on after it had no room for another key type") {

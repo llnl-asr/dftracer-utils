@@ -4,7 +4,6 @@
 #include <dftracer/utils/coro/async_semaphore.h>
 #include <dftracer/utils/coro/channel.h>
 #include <dftracer/utils/coro/scope.h>
-#include <dftracer/utils/dstd/buffer_room.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -17,11 +16,13 @@
 #include <dftracer/utils/dstd/string_intern.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/memory/budget.h>
+#include <dftracer/utils/memory/pool.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <dftracer/utils/trace/index/build/file_admission.h>
 #include <dftracer/utils/trace/index/build/file_group.h>
 #include <dftracer/utils/trace/index/build/index_batch_writer.h>
 #include <dftracer/utils/trace/index/build/index_fold_driver.h>
+#include <dftracer/utils/trace/index/cap_room.h>
 #include <dftracer/utils/trace/index/extensions/bloom_fold.h>
 #include <dftracer/utils/trace/index/extensions/extension_registry.h>
 #include <dftracer/utils/trace/index/extensions/rowset_fold.h>
@@ -59,6 +60,12 @@ std::uint64_t count_lines(dstd::StringView text) {
         ++lines;
     }
     return lines;
+}
+
+// The whole lines of `text` up to the first line end at or after `size` bytes.
+dstd::StringView first_lines(dstd::StringView text, std::size_t size) {
+    const std::size_t end = text.find('\n', size);
+    return end == dstd::StringView::npos ? text : text.substr(0, end + 1);
 }
 
 }  // namespace
@@ -219,6 +226,8 @@ struct StageEnd {
     }
 };
 
+constexpr dstd::StringView MEMBERS_STEP = "index of a write, members";
+
 // Steps the driver with what the writer sends, in the order it sent it, until
 // the file is finished or the channel closes. After an error it keeps
 // receiving, so the writer never waits on a stage that stopped, and the budget
@@ -250,8 +259,12 @@ coro::CoroTask<void> feed_stage(WriteFeed::File* file) {
             // file parse at once; only the end of the file waits for them.
             auto closing = file->driver->on_checkpoint(file->fed_bytes.size());
             step = co_await std::move(closing);
-            file->fed_bytes.push_back(file->member_bytes);
-            file->fed_lines.push_back(file->member_lines);
+            if (step) step = dstd::grow(file->fed_bytes, 1, MEMBERS_STEP);
+            if (step) step = dstd::grow(file->fed_lines, 1, MEMBERS_STEP);
+            if (step) {
+                file->fed_bytes.push_back(file->member_bytes);
+                file->fed_lines.push_back(file->member_lines);
+            }
             file->member_bytes = 0;
             file->member_lines = 0;
         } else {
@@ -312,20 +325,37 @@ void ensure_stage(WriteFeed::File& file, coro::Scope& scope) {
 coro::CoroTask<dstd::Result<void>> WriteFeed::lines(File& file,
                                                     dstd::StringView text,
                                                     coro::Scope& scope) {
-    if (text.empty()) co_return dstd::Result<void>{};
-    if (file.failed.load(std::memory_order_acquire)) co_return *file.error;
-    ensure_stage(file, scope);
-    auto permitting = file.budget->permit(text.size());
-    auto held = co_await permitting;
-    auto message = dstd::make_unique<StageMessage>();
-    if (auto grown =
-            dstd::grow(message->text, text.size(), "index of a write, lines");
-        !grown)
-        co_return grown;
-    message->text.assign(text);
-    message->held.emplace(std::move(held));
-    auto sending = file.producer->send(std::move(message));
-    co_await sending;
+    static constexpr dstd::StringView STEP = "index of a write, lines";
+    while (!text.empty()) {
+        if (file.failed.load(std::memory_order_acquire)) co_return *file.error;
+        ensure_stage(file, scope);
+        dstd::StringView head = text;
+        auto permitting = file.budget->permit(head.size());
+        auto held = co_await permitting;
+        memory::Reservation room;
+        // The stage can be behind by many small texts, so each one asks.
+        while (!admit_step(room, head.size(), STEP, 0)) {
+            const dstd::StringView half = first_lines(head, head.size() / 2);
+            if (head.size() > build::IndexFoldDriver::MIN_PARSE_PIECE_BYTES &&
+                half.size() < head.size()) {
+                head = half;
+                continue;
+            }
+            // The stage gives room back as it steps, and waits no longer than
+            // this does when it finds none.
+            auto waiting = wait_step(room, head.size(), STEP, 0);
+            auto waited = co_await std::move(waiting);
+            if (!waited) co_return waited;
+            break;
+        }
+        auto message = dstd::make_unique<StageMessage>();
+        message->text.assign(head);
+        room.release();
+        message->held.emplace(std::move(held));
+        auto sending = file.producer->send(std::move(message));
+        co_await sending;
+        text = text.substr(head.size());
+    }
     co_return dstd::Result<void>{};
 }
 
@@ -365,6 +395,8 @@ dstd::Result<void> WriteFeed::finish(File& file,
             file.fed_bytes.size());
     gzip::GzipBuildArtifacts a;
     a.checkpoint_size = impl_->options.checkpoint_size;
+    if (auto room = dstd::grow(a.members, members.size(), MEMBERS_STEP); !room)
+        return room;
     std::uint64_t compressed = 0;
     for (std::size_t i = 0; i < members.size(); ++i) {
         const FedMember& m = members[i];

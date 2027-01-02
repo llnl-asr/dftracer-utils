@@ -1394,7 +1394,8 @@ TEST_CASE("an in-memory slice counts each chunk and label level it repacks") {
     constexpr std::int64_t PART = 64;
     constexpr std::size_t SERIES = sizeof(dftu_series);
     constexpr std::size_t SHARE = lazy_internal::SHARE_BLOCK_BYTES;
-    constexpr std::size_t PARTS = 2 * sizeof(dstd::SharedPtr<dftu_series>);
+    constexpr std::size_t ONE_PART = sizeof(dstd::SharedPtr<dftu_series>);
+    constexpr std::size_t PARTS = 2 * ONE_PART;
     const dstd::Vector<std::uint8_t> bits(PART / 8, 0x55);
     const dstd::Vector<std::int64_t> v(static_cast<std::size_t>(PART), 1);
     dstd::Vector<dstd::SharedPtr<dftu_series>> parts;
@@ -1412,7 +1413,9 @@ TEST_CASE("an in-memory slice counts each chunk and label level it repacks") {
     // A byte-aligned window inside one chunk shares its bits, and the one
     // chunk is copied out.
     CHECK(lazy_internal::slice_repack_bytes(*chunked.handle(), 8, 16) ==
-          PARTS + 2 * SERIES + SHARE);
+          ONE_PART + 2 * SERIES + SHARE);
+    // No rows need no list of chunks.
+    CHECK(lazy_internal::slice_repack_bytes(*chunked.handle(), 8, 0) == SERIES);
     // A labeled slice builds a new label list, and a label level with nulls
     // repacks its null bitmap with the column.
     Series labeled = Series::flat_i64(v.data(), PART);
@@ -1441,27 +1444,112 @@ TEST_CASE("an in-memory slice counts each chunk and label level it repacks") {
     }
     const Series labeled_chunks{make_chunked(std::move(labeled_parts))};
     CHECK(lazy_internal::slice_repack_bytes(*labeled_chunks.handle(), 3, 16) ==
-          PARTS + 2 * SERIES + SHARE);
+          ONE_PART + 2 * SERIES + SHARE);
 }
 
 TEST_CASE("an in-memory slice counts nothing for a column a take copies") {
-    // A list does not slice in place, so its slice allocates nothing. A chunk
-    // slice that gives up at a list part holds only the parts before it.
+    // A constant does not slice in place, so its slice allocates nothing. A
+    // chunk slice that gives up at a constant part holds only the parts before
+    // it.
     constexpr std::int64_t PART = 64;
     const dstd::Vector<std::int64_t> v(static_cast<std::size_t>(PART), 1);
-    dstd::Vector<std::int32_t> offs(static_cast<std::size_t>(PART) + 1);
-    for (std::int64_t r = 0; r <= PART; ++r)
-        offs[static_cast<std::size_t>(r)] = static_cast<std::int32_t>(r);
-    const Series list = Series::list(offs, Series::flat_i64(v.data(), PART));
-    REQUIRE(list.type() == TypeId::List);
-    CHECK(lazy_internal::slice_repack_bytes(*list.handle(), 3, 16) == 0);
+    Series constant = Series::flat_i64(v.data(), 1);
+    constant.handle()->encoding = Encoding::Constant;
+    constant.handle()->length = PART;
+    CHECK(lazy_internal::slice_repack_bytes(*constant.handle(), 3, 16) == 0);
     dstd::Vector<dstd::SharedPtr<dftu_series>> parts;
     parts.push_back(adopt_series(Series::flat_i64(v.data(), PART).release()));
-    parts.push_back(adopt_series(list.share().release()));
+    parts.push_back(adopt_series(constant.share().release()));
     const Series mixed{make_chunked(std::move(parts))};
     CHECK(lazy_internal::slice_repack_bytes(*mixed.handle(), 3, 100) ==
           2 * sizeof(dstd::SharedPtr<dftu_series>) + sizeof(dftu_series) +
               lazy_internal::SHARE_BLOCK_BYTES);
+}
+
+TEST_CASE("a slice of a nested column counts its offsets and bitmaps only") {
+    constexpr std::int64_t PART = 64;
+    constexpr std::size_t CHILD =
+        sizeof(dftu_series) + lazy_internal::SHARE_BLOCK_BYTES;
+    constexpr std::size_t NESTED = sizeof(dftu_series) + sizeof(dftu_nested);
+    const dstd::Vector<std::uint8_t> bits(PART / 8, 0x55);
+    const dstd::Vector<std::int64_t> v(static_cast<std::size_t>(PART), 1);
+    dstd::Vector<std::int32_t> offs(static_cast<std::size_t>(PART) + 1);
+    for (std::int64_t r = 0; r <= PART; ++r)
+        offs[static_cast<std::size_t>(r)] = static_cast<std::int32_t>(r);
+    const auto price = [](const Series& c, std::int64_t off, std::int64_t len) {
+        Morsel m;
+        m.rows = c.length();
+        m.columns.push_back(c.share());
+        const std::size_t bytes =
+            lazy_internal::slice_repack_bytes(*c.handle(), off, len);
+        CHECK(*lazy_internal::slice_copy_bytes(m, len, off) == bytes);
+        return bytes;
+    };
+    const Series ints = Series::list(offs, Series::flat_i64(v.data(), PART));
+    CHECK(price(ints, 3, 16) == NESTED + CHILD + 17 * sizeof(std::int32_t));
+    // The offsets of the first rows start at 0 already, so they are shared.
+    CHECK(price(ints, 0, 16) == NESTED + CHILD);
+    const Series bools = Series::list(
+        offs, Series::flat(TypeId::Bool, bits.data(), PART, bits.data()));
+    CHECK(price(bools, 3, 16) ==
+          NESTED + CHILD + 17 * sizeof(std::int32_t) + 2 * 2);
+    // Items of no bytes have no buffer, and a slice shares that too.
+    const Series empty_items = Series::list(
+        offs,
+        test_types::make_fixed_size_binary(
+            dstd::Vector<dstd::String>(static_cast<std::size_t>(PART)), 0));
+    CHECK(price(empty_items, 3, 16) ==
+          NESTED + CHILD + 17 * sizeof(std::int32_t));
+    dstd::Vector<Series> fields;
+    fields.push_back(ints.share());
+    const Series row = Series::structs({"i"}, std::move(fields));
+    CHECK(price(row, 3, 16) == NESTED + 1 + 2 * CHILD + sizeof(dftu_nested) +
+                                   17 * sizeof(std::int32_t));
+    // No rows take a new column for each level, and one offset for each list.
+    const auto none = [](const Series& c) {
+        return lazy_internal::slice_repack_bytes(*c.handle(), 3, 0);
+    };
+    CHECK(none(ints) == NESTED + CHILD + sizeof(std::int32_t));
+    CHECK(none(row) ==
+          NESTED + 1 + 2 * CHILD + sizeof(dftu_nested) + sizeof(std::int32_t));
+    // A child shown whole is cut when its own offsets do not start at 0.
+    const Series late = Series::list(dstd::Vector<std::int32_t>{1, 3},
+                                     Series::flat_i64(v.data(), PART));
+    const Series outer =
+        Series::list(dstd::Vector<std::int32_t>{0, 1}, late.share());
+    CHECK(price(outer, 0, 1) ==
+          NESTED + 2 * CHILD + sizeof(dftu_nested) + 2 * sizeof(std::int32_t));
+}
+
+TEST_CASE("a slice of a list column fits where its items do not") {
+    constexpr std::int64_t ROWS = 1024;
+    constexpr std::size_t TEXT = 4096;
+    constexpr std::size_t ROOM = std::size_t{1} << 20;
+    const dstd::Vector<dstd::String> texts(static_cast<std::size_t>(ROWS),
+                                           dstd::String(TEXT, 'x'));
+    dstd::Vector<std::int32_t> offs(static_cast<std::size_t>(ROWS) + 1);
+    std::iota(offs.begin(), offs.end(), 0);
+    const Series list = Series::list(offs, Series::strings(texts));
+    for (const bool in_chunks : {false, true}) {
+        CAPTURE(in_chunks);
+        Morsel m;
+        m.rows = in_chunks ? 2 * ROWS : ROWS;
+        if (in_chunks) {
+            dstd::Vector<dstd::SharedPtr<dftu_series>> parts;
+            for (int k = 0; k < 2; ++k)
+                parts.push_back(adopt_series(list.share().release()));
+            m.columns.emplace_back(make_chunked(std::move(parts)));
+        } else {
+            m.columns.push_back(list.share());
+        }
+        const CapGuard cap(cap_for(heap_base() + ROOM));
+        const auto got = lazy_internal::try_slice_morsel(m, 1, ROWS / 2);
+        REQUIRE(got.has_value());
+        const Series& rows = got->columns.front();
+        CHECK(rows.length() == ROWS / 2);
+        CHECK(rows.child(0).length() == ROWS / 2);
+        CHECK(rows.child(0).string_at(0).size() == TEXT);
+    }
 }
 
 TEST_CASE("a capped in-memory scan asks room for its slices") {
@@ -2122,7 +2210,7 @@ TEST_CASE("an aggregate run reader asks room for each group's state") {
         return true;
     };
     // The run holds one group, so its one blob is the file less its length.
-    const std::size_t len = run->end - sizeof(std::uint32_t);
+    const std::size_t len = run->end - sizeof(std::uint64_t);
     REQUIRE(len > 0);
     const std::size_t need = len * (1 + DYN_GROWTH) + fixed;
     CHECK_FALSE(open_under(need - 1));

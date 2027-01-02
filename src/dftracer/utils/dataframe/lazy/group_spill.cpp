@@ -41,7 +41,7 @@ class GroupByCursor : public EndingCursor {
     coro::CoroTask<MorselResult> pull(std::int64_t max_rows) override {
         while (chunks_.empty()) {
             if (!op_) co_return MorselResult(dstd::nullopt);
-            auto making = memory_->run([&](bool has_waited) {
+            auto making = memory_->loop().run([&](bool has_waited) {
                 return op_->make_piece(max_rows, has_waited);
             });
             auto made = co_await std::move(making);
@@ -82,7 +82,7 @@ class GroupByCursor : public EndingCursor {
             auto m = co_await std::move(pulling).or_fail();
             more = m.has_value();
             if (more && op_->take(std::move(*m))) continue;
-            auto folding = memory_->run(
+            auto folding = memory_->loop().run(
                 [&](bool has_waited) { return op_->advance(has_waited); });
             auto folded = co_await std::move(folding);
             if (!folded) co_return folded;

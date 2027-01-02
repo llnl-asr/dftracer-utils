@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: MIT
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
+#include <dftracer/utils/dataframe/exec/eager.h>
 #include <dftracer/utils/dataframe/exec/parts.h>
-#include <dftracer/utils/dataframe/internal/budget_share.h>
 #include <dftracer/utils/dataframe/internal/cell_ops.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
 #include <dftracer/utils/dataframe/internal/float_key.h>
 #include <dftracer/utils/dataframe/internal/frame_index.h>
+#include <dftracer/utils/dataframe/internal/holder.h>
 #include <dftracer/utils/dataframe/internal/key_view.h>
 #include <dftracer/utils/dataframe/internal/nested_view.h>
 #include <dftracer/utils/dataframe/internal/null_row.h>
@@ -21,6 +22,7 @@
 #include <dftracer/utils/dataframe/kernels/cast.h>
 #include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/lazy/common.h>
+#include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/query/vectorize.h>
 #include <dftracer/utils/dstd/bits.h>
@@ -35,8 +37,6 @@
 #include <dftracer/utils/dstd/try_reserve.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/budget.h>
-#include <dftracer/utils/memory/config.h>
-#include <dftracer/utils/memory/detail/manager.h>
 
 #include <algorithm>
 #include <atomic>
@@ -53,6 +53,9 @@
 #include <utility>
 
 namespace dftracer::utils::dataframe {
+
+using dstd::bits::add_sat;
+using dstd::bits::mul_sat;
 
 namespace {
 
@@ -110,16 +113,11 @@ bool has_value_key(const Series& key) {
     }
 }
 
-// A key column as KeyView reads it: FLAT, or text VIEW kept as it is (a
-// frame filter's view of one too).
-bool reads_flat(const Series& c) {
-    return c.encoding() == Encoding::Flat ||
-           (c.encoding() == Encoding::View && is_string_column(*c.handle()));
-}
-
+// A key column as KeyView reads it. Text VIEW stays as it is, also that of a
+// frame filter.
 dstd::Result<Series> flat(const Series& in) {
     DFTRACER_UTILS_TRY(const Series c, try_view_rows(in));
-    if (reads_flat(c)) return c.share();
+    if (reads_in_place(c)) return c.share();
     return try_materialize(*c.handle());
 }
 
@@ -136,53 +134,26 @@ dstd::SharedString shared_name(dstd::StringView name) {
     return dstd::SharedString{name};
 }
 
+// How the index reads a right key for left keys of type `left`. The value keys
+// of a lookup and a nest meet two types of numbers.
+KeyForm form_beside(const DataType& left, const Series& right, JoinHow how) {
+    if (narrow_varwidth_type(left.id) == TypeId::String &&
+        narrow_varwidth_type(right.type()) == TypeId::String)
+        return right.is_json() && !left.is_json() ? KeyForm::Text
+                                                  : KeyForm::Own;
+    const bool are_numbers = left.id == TypeId::Float64 &&
+                             is_wide_int(right.type()) && !left.is_untyped() &&
+                             !right.data_type().is_untyped();
+    return are_numbers && !by_value(how) ? KeyForm::Double : KeyForm::Own;
+}
+
 std::size_t index_bytes(JoinIndex index, std::size_t rows) {
     return index.slots ? index.slots * sizeof(std::int64_t)
                        : FirstRows::bytes_for(rows);
 }
 
-JoinIndex choose_index(dstd::Span<const DataFrame> parts,
-                       dstd::Span<const dstd::String> keys, bool nulls_equal,
-                       std::size_t rows) {
-    if (nulls_equal || keys.size() != 1 || rows == 0) return {};
-    const auto limit = dstd::bits::add_sat<std::size_t>(
-        dstd::bits::mul_sat<std::size_t>(rows, 4), 1024);
-    std::uint64_t lo = ~std::uint64_t{0}, hi = 0;
-    TypeId type = TypeId::Unknown;
-    for (const DataFrame& part : parts) {
-        const auto at = index_of<dstd::SharedString>(part.names, keys[0]);
-        if (at < 0) return {};
-        const Series& key = part.columns[static_cast<std::size_t>(at)];
-        if (type == TypeId::Unknown) type = key.type();
-        if (key.type() != type ||
-            (type != TypeId::Int64 && type != TypeId::Uint64))
-            return {};
-        const dftu_series& h = *key.handle();
-        const auto* data = key.data<std::uint64_t>();
-        for (std::int64_t i = 0; i < h.length; ++i) {
-            std::uint64_t value;
-            if (data) {
-                if (!own_valid(h, i)) continue;
-                value = data[i];
-            } else {
-                dstd::StringView bytes;
-                if (!key_at(&h, i, sizeof(value), false, bytes)) continue;
-                std::memcpy(&value, bytes.data(), sizeof(value));
-            }
-            lo = std::min(lo, value);
-            hi = std::max(hi, value);
-        }
-        // Compared before one is added: the bits of -1 and 0 span 2^64.
-        if (hi >= lo && hi - lo >= limit) return {};
-    }
-    if (hi < lo) return {};
-    return {lo, static_cast<std::size_t>(hi - lo + 1)};
-}
-
 bool can_skip_hashes(JoinIndex index, JoinHow how) {
-    // Under a hard cap the direct table can still fall back to a hash map.
-    return index.slots == 1 && how != JoinHow::Lookup &&
-           memory::explicit_hard_cap() == 0;
+    return index.slots == 1 && how != JoinHow::Lookup;
 }
 
 std::size_t build_row_bytes(std::size_t rows, JoinHow how, JoinIndex index) {
@@ -394,6 +365,24 @@ struct RowSizer {
             total += cell_bytes(*o.column, r).value_or(o.null_bytes);
         return total;
     }
+    // Each of the rows from `first` on.
+    void list(std::int64_t first, dstd::Span<std::size_t> out) const {
+        const bool is_plain = lists.empty() && others.empty() &&
+                              std::ranges::all_of(text, [](const KeyView& k) {
+                                  return k.kind == KeyView::Str32;
+                              });
+        if (!is_plain) {
+            for (std::size_t i = 0; i < out.size(); ++i)
+                out[i] = at(first + static_cast<std::int64_t>(i));
+            return;
+        }
+        std::ranges::fill(out, fixed);
+        for (const KeyView& k : text) {
+            const std::int32_t* const off = k.off32 + first;
+            for (std::size_t i = 0; i < out.size(); ++i)
+                out[i] += static_cast<std::size_t>(off[i + 1] - off[i]);
+        }
+    }
     // The rows [first, last), or nothing when that takes a look at each one.
     dstd::Optional<std::size_t> run_bytes(std::int64_t first,
                                           std::int64_t last) const {
@@ -441,9 +430,10 @@ struct RowSizer {
 };
 
 // One side of a join output, sized by how it leaves: `copied` when some rows
-// leave, or `shared` when all do, in order. A slice copies the nested columns
-// only. A shared FLAT column takes nothing, and one in another layout takes
-// what the reader of the output makes FLAT.
+// leave, or `shared` when all do, in order. A nested column counts as a copy
+// also in a slice, which may need new offsets and bits. A shared FLAT column
+// takes nothing, and one in another layout takes what the reader of the output
+// makes FLAT.
 struct SideSizer {
     RowSizer copied;
     RowSizer shared;
@@ -576,22 +566,29 @@ Fit fit_pairs(const RowSizer& left, const RowSizer& right, LeftAt left_at,
     return out;
 }
 
-// Asks `bytes` of the run's pool under the hard cap the caller set, and holds
-// them in `room`. True when there is no such cap.
-bool admit(memory::Reservation& room, std::size_t bytes) {
-    if (memory::explicit_hard_cap() == 0) return true;
+// Asks for `bytes` beside `promise` and holds them in `room`, in place of what
+// it had. True when this join asks for nothing.
+bool take_room(memory::Reservation& room, const memory::Reservation* promise,
+               std::size_t bytes) {
+    if (!asks_room(promise)) return true;
     room.release();
-    room = memory::detail::current_pool().try_reserve(bytes);
-    return static_cast<bool>(room);
+    if (promise && bytes <= promise->bytes()) return true;
+    auto taken = room_beside(promise, bytes);
+    if (!taken) return false;
+    room = std::move(*taken);
+    return true;
 }
 
-// The bytes one output may gather: `bytes`, or less under a hard cap the caller
-// set.
-std::uint64_t capped_share(std::uint64_t bytes) {
-    const std::size_t cap = memory::explicit_hard_cap();
-    return cap == 0 || bytes == memory::NO_SPILL_BUDGET
-               ? bytes
-               : std::min<std::uint64_t>(bytes, cap / share::OUTPUT);
+// What the 32-bit offsets of a list column can count.
+constexpr std::size_t MOST_LIST_ITEMS =
+    std::numeric_limits<std::int32_t>::max();
+
+// The items that the lists of one nest batch hold at most.
+std::size_t most_list_items() {
+#if DFTRACER_UTILS_TEST_PROBES
+    if (const std::size_t set = g_join_most_items.load()) return set;
+#endif
+    return MOST_LIST_ITEMS;
 }
 
 // The pairs to list at most after a probe that gave `gave`: twice that, so
@@ -713,13 +710,15 @@ bool offsets_differ(const dftu_series& h, const DataType& type,
 // shared. `name` is the column that an error names.
 dstd::Result<Series> with_offsets_of(const Series& c, const DataType& type,
                                      dstd::StringView name,
+                                     const memory::Reservation* promise,
                                      bool map_entries = false) {
-    const bool capped = memory::explicit_hard_cap() != 0;
+    const bool asks = asks_room(promise);
+    memory::Reservation room;
     Series out = c.share();
     if (same_offset_family(c.type(), type.id)) {
-        auto room =
-            join_room(capped ? offset_cast_bytes(*c.handle(), type.id) : 0);
-        if (!room) return room.error();
+        const std::size_t need =
+            asks ? offset_cast_bytes(*c.handle(), type.id) : 0;
+        if (!take_room(room, promise, need)) return no_room(need);
         DFTRACER_UTILS_TRY(out, try_cast(c, type.id));
         if (!out.valid())
             return invalid_argument<
@@ -727,14 +726,16 @@ dstd::Result<Series> with_offsets_of(const Series& c, const DataType& type,
                 "cast that column to {}">(name, type_name(type.id),
                                           type_name(c.type()));
     }
+    room.release();
     if (!offsets_differ(*out.handle(), type, map_entries)) return out;
     if (!holds_fields(*out.handle())) {
-        auto room = join_room(capped ? spill::flat_bytes(out) : 0);
-        if (!room) return room.error();
+        const std::size_t need = asks ? spill::flat_bytes(out) : 0;
+        if (!take_room(room, promise, need)) return no_room(need);
         DFTRACER_UTILS_TRY(out, try_materialize(*out.handle()));
         if (!out.valid() || !holds_fields(*out.handle()))
             return invalid_argument<
                 "join: column '{}' cannot take the offsets of its type">(name);
+        room.release();
     }
     const bool map = type.id == TypeId::Map;
     DeclaredTypes declared = parts_of(type, map_entries);
@@ -742,8 +743,9 @@ dstd::Result<Series> with_offsets_of(const Series& c, const DataType& type,
         const DataType* want = declared.next(field.name);
         if (want == nullptr || !offsets_differ(*field.series, *want, map))
             continue;
-        auto typed = with_offsets_of(
-            Series{dftu_series_share(field.series.get())}, *want, name, map);
+        auto typed =
+            with_offsets_of(Series{dftu_series_share(field.series.get())},
+                            *want, name, promise, map);
         if (!typed) return typed.error();
         field.series = adopt_series(typed->release());
     }
@@ -802,21 +804,13 @@ dstd::Result<RowsByKey> rows_by_key(dstd::Span<const Series> keys,
     return out;
 }
 
-// Whether a merge of `parts` keeps the one dictionary under column `c` of each,
-// so that only the codes copy.
-bool shares_dictionary(dstd::Span<const DataFrame> parts, std::size_t c) {
-    const auto entries_of = [&](const DataFrame& f) -> const dftu_series* {
-        if (c >= f.columns.size() || f.names[c] != parts.front().names[c])
-            return nullptr;
-        const dftu_series& h = *f.columns[c].handle();
-        const bool joins = h.encoding == Encoding::Dictionary && !h.json();
-        return joins && is_string_column(h) ? h.child().get() : nullptr;
-    };
-    const dftu_series* const one = entries_of(parts.front());
-    return one && std::ranges::all_of(parts, [&](const DataFrame& f) {
-               const dftu_series* const other = entries_of(f);
-               return other && keeps_dictionary(*one, *other);
-           });
+// The entries of text column `c` when a merge can keep them, so that only the
+// codes copy.
+const dftu_series* entries_of(const DataFrame& f, std::size_t c) {
+    if (c >= f.columns.size()) return nullptr;
+    const dftu_series& h = *f.columns[c].handle();
+    const bool joins = h.encoding == Encoding::Dictionary && !h.json();
+    return joins && is_string_column(h) ? h.child().get() : nullptr;
 }
 
 dstd::Vector<Field> fields_of(const DataFrame& f) {
@@ -833,16 +827,12 @@ dstd::Vector<Field> fields_of(const DataFrame& f) {
 #if DFTRACER_UTILS_TEST_PROBES
 std::atomic<std::uint64_t> g_join_pairs_listed{0};
 std::atomic<std::uint64_t> g_join_list_bytes{0};
+std::atomic<std::size_t> g_join_most_items{0};
 #endif
 
-dstd::Result<memory::Reservation> join_room(std::size_t bytes) {
-    memory::Reservation room;
-    if (!admit(room, bytes)) return no_room(bytes);
-    return room;
-}
-
 dstd::Result<void> match_offsets(DataFrame& frame,
-                                 dstd::Span<const Field> fields) {
+                                 dstd::Span<const Field> fields,
+                                 const memory::Reservation* promise) {
     DeclaredTypes declared(fields, true);
     for (std::size_t c = 0; c < frame.columns.size(); ++c) {
         const dstd::StringView name = frame.names[c].view();
@@ -850,7 +840,7 @@ dstd::Result<void> match_offsets(DataFrame& frame,
         if (want == nullptr ||
             !offsets_differ(*frame.columns[c].handle(), *want))
             continue;
-        auto typed = with_offsets_of(frame.columns[c], *want, name);
+        auto typed = with_offsets_of(frame.columns[c], *want, name, promise);
         if (!typed) return typed.error();
         frame.columns[c] = std::move(*typed);
     }
@@ -874,8 +864,7 @@ RowBytes::RowBytes(dstd::Span<const Series> columns, std::int64_t rows,
     if (!sizer.varies()) return;
     size_rows_ = [sizer = std::move(sizer)](std::int64_t first,
                                             dstd::Span<std::size_t> out) {
-        for (std::size_t i = 0; i < out.size(); ++i)
-            out[i] = sizer.at(first + static_cast<std::int64_t>(i));
+        sizer.list(first, out);
     };
 }
 
@@ -933,98 +922,171 @@ bool valid_join_how(JoinHow how) noexcept {
     return false;
 }
 
-std::size_t join_build_peak(dstd::Span<const DataFrame> parts,
-                            std::size_t column_bytes,
-                            dstd::Span<const Field> left_fields,
-                            dstd::Span<const dstd::String> left_on,
-                            dstd::Span<const dstd::String> right_on,
-                            JoinHow how, bool nulls_equal, JoinIndex& index) {
-    using dstd::bits::add_sat;
-    using dstd::bits::mul_sat;
-    std::size_t rows = 0;
-    std::size_t copies = 0;
-    std::size_t views = 0;
-    std::size_t merge = 0;
-    bool has_value_index = false;
-    bool has_typed_overlap = false;
-    std::size_t value_keys = 0;
+void JoinBuildPrice::add_merge(const DataFrame& part) {
     // The merge collects the codes and their validity, then copies them.
     constexpr std::size_t CODE_BYTES = 2 * sizeof(std::int32_t) + 1;
-    dstd::Vector<bool> keeps_codes;
-    for (std::size_t c = 0; parts.size() > 1 && c < parts[0].columns.size();
-         ++c)
-        keeps_codes.push_back(shares_dictionary(parts, c));
-    for (const DataFrame& part : parts) {
-        const auto n = static_cast<std::size_t>(part.num_rows());
-        rows = add_sat(rows, n);
-        if (parts.size() > 1) {
-            for (std::size_t i = 0; i < part.columns.size(); ++i) {
-                const Series& c = part.columns[i];
-                if (is_string_column(*c.handle()) &&
-                    c.encoding() != Encoding::Dictionary &&
-                    fits_view(*c.handle()))
-                    views = add_sat(views, mul_sat(n, VIEW_BYTES));
-                else if (i < keeps_codes.size() && keeps_codes[i])
-                    merge = add_sat(merge, mul_sat(n, CODE_BYTES));
-                else
-                    // The parts can share the column that a selection picks
-                    // from, and the merge copies only the picked rows.
-                    merge = add_sat(merge, c.encoding() == Encoding::Selection
+    const auto n = static_cast<std::size_t>(part.num_rows());
+    merges_.resize(std::max(merges_.size(), part.columns.size()));
+    for (std::size_t i = 0; i < merges_.size(); ++i) {
+        Merge& merge = merges_[i];
+        if (merge.keeps_codes) {
+            const dftu_series* const entries = entries_of(part, i);
+            merge.keeps_codes =
+                entries && part.names[i] == first_->names[i] &&
+                keeps_dictionary(*entries_of(*first_, i), *entries);
+        }
+        if (i >= part.columns.size()) continue;
+        const Series& c = part.columns[i];
+        if (is_string_column(*c.handle()) &&
+            c.encoding() != Encoding::Dictionary && fits_view(*c.handle())) {
+            views_ = add_sat(views_, mul_sat(n, VIEW_BYTES));
+            continue;
+        }
+        merge.codes = add_sat(merge.codes, mul_sat(n, CODE_BYTES));
+        // The parts can share the column that a selection picks from, and the
+        // merge copies only the picked rows.
+        merge.bytes = add_sat(merge.bytes, c.encoding() == Encoding::Selection
                                                ? spill::flat_bytes(c)
                                                : spill::columns_bytes({&c, 1}));
-            }
-        }
-        for (std::size_t k = 0; k < right_on.size(); ++k) {
-            const auto at =
-                index_of<dstd::SharedString>(part.names, right_on[k]);
-            if (at < 0) continue;
-            const Series& key = part.columns[static_cast<std::size_t>(at)];
-            const auto& h = *key.handle();
-            const bool is_view = h.encoding == Encoding::Selection &&
-                                 !h.validity.block() && h.child() &&
-                                 h.child()->encoding == Encoding::View;
-            const bool needs_flat = !is_view && !reads_flat(key);
-            const auto flat =
-                needs_flat || by_value(how) ? spill::flat_bytes(key) : 0;
-            if (needs_flat) copies = add_sat(copies, flat);
-            if (is_view && parts.size() == 1)
-                copies = add_sat(copies, mul_sat(n, VIEW_BYTES));
-            if (!by_value(how)) continue;
-            const auto left = std::find_if(
-                left_fields.begin(), left_fields.end(), [&](const Field& f) {
-                    return k < left_on.size() && f.name == left_on[k];
-                });
-            has_value_index = has_value_index || left == left_fields.end() ||
-                              is_float(key.type()) ||
-                              narrow_varwidth_type(left->type.id) !=
-                                  narrow_varwidth_type(key.type());
-            has_typed_overlap = has_typed_overlap || !has_value_key(key);
-            value_keys = add_sat(value_keys, flat);
-        }
     }
-    if (!rows) return column_bytes;
-    index = choose_index(parts, right_on, nulls_equal, rows);
-    const std::size_t table = index_bytes(index, rows);
-    std::size_t peak = add_sat(build_row_bytes(rows, how, index), table);
-    if (has_value_index) {
+}
+
+void JoinKeySpan::add(const DataFrame& part,
+                      dstd::Span<const dstd::String> keys) {
+    // More rows than can fill an index by value.
+    constexpr std::uint64_t MOST_SPAN = std::uint64_t{1} << 48;
+    if (!is_dense_) return;
+    is_dense_ = false;
+    if (keys.size() != 1) return;
+    const auto at = index_of<dstd::SharedString>(part.names, keys[0]);
+    if (at < 0) return;
+    const Series& key = part.columns[static_cast<std::size_t>(at)];
+    if (type_ == TypeId::Unknown) type_ = key.type();
+    if (key.type() != type_ ||
+        (type_ != TypeId::Int64 && type_ != TypeId::Uint64))
+        return;
+    const dftu_series& h = *key.handle();
+    const auto* data = key.data<std::uint64_t>();
+    std::uint64_t lo = least_, hi = most_;
+    for (std::int64_t i = 0; i < h.length; ++i) {
+        std::uint64_t value;
+        if (data) {
+            if (!own_valid(h, i)) continue;
+            value = data[i];
+        } else {
+            dstd::StringView bytes;
+            if (!key_at(&h, i, sizeof(value), false, bytes)) continue;
+            std::memcpy(&value, bytes.data(), sizeof(value));
+        }
+        lo = std::min(lo, value);
+        hi = std::max(hi, value);
+    }
+    least_ = lo;
+    most_ = hi;
+    is_dense_ = hi < lo || hi - lo < MOST_SPAN;
+}
+
+JoinIndex JoinKeySpan::index(std::size_t rows) const {
+    if (!is_dense_ || most_ < least_) return {};
+    // Compared before one is added: the bits of -1 and 0 span 2^64.
+    const std::uint64_t span = most_ - least_;
+    if (span >= add_sat<std::size_t>(mul_sat<std::size_t>(rows, 4), 1024))
+        return {};
+    return {least_, static_cast<std::size_t>(span + 1)};
+}
+
+void JoinBuildPrice::add(const DataFrame& part) {
+    const auto n = static_cast<std::size_t>(part.num_rows());
+    rows_ = add_sat(rows_, n);
+    if (++part_count_ == 1) {
+        first_ = part.share();
+    } else {
+        if (part_count_ == 2) {
+            for (std::size_t c = 0; c < first_->columns.size(); ++c)
+                merges_.push_back(
+                    {.keeps_codes = entries_of(*first_, c) != nullptr});
+            add_merge(*first_);
+        }
+        add_merge(part);
+    }
+    if (!nulls_equal_) span_.add(part, right_on_);
+    for (std::size_t k = 0; k < right_on_.size(); ++k) {
+        const auto at = index_of<dstd::SharedString>(part.names, right_on_[k]);
+        if (at < 0) continue;
+        const Series& key = part.columns[static_cast<std::size_t>(at)];
+        const auto& h = *key.handle();
+        const bool is_view = h.encoding == Encoding::Selection &&
+                             !h.validity.block() && h.child() &&
+                             h.child()->encoding == Encoding::View;
+        const bool needs_flat = !is_view && !reads_in_place(key);
+        const auto left = std::find_if(
+            left_fields_.begin(), left_fields_.end(), [&](const Field& f) {
+                return k < left_on_.size() && f.name == left_on_[k];
+            });
+        const KeyForm form = left == left_fields_.end()
+                                 ? KeyForm::Own
+                                 : form_beside(left->type, key, how_);
+        const auto flat = needs_flat || by_value(how_) || form == KeyForm::Text
+                              ? spill::flat_bytes(key)
+                              : 0;
+        if (needs_flat) copies_ = add_sat(copies_, flat);
+        if (is_view) lone_views_ = add_sat(lone_views_, mul_sat(n, VIEW_BYTES));
+        has_second_index_ = has_second_index_ || form != KeyForm::Own;
+        if (form == KeyForm::Text) second_keys_ = add_sat(second_keys_, flat);
+        if (form == KeyForm::Double)
+            second_keys_ = add_sat(second_keys_, mul_sat(n, sizeof(double)));
+        if (!by_value(how_)) continue;
+        has_value_index_ = has_value_index_ || left == left_fields_.end() ||
+                           is_float(key.type()) ||
+                           narrow_varwidth_type(left->type.id) !=
+                               narrow_varwidth_type(key.type());
+        has_typed_overlap_ = has_typed_overlap_ || !has_value_key(key);
+        value_keys_ = add_sat(value_keys_, flat);
+    }
+}
+
+std::size_t JoinBuildPrice::kept_bytes() const {
+    if (rows_ == 0) return 0;
+    const JoinIndex index = span_.index(rows_);
+    const std::size_t copies =
+        part_count_ == 1 ? add_sat(copies_, lone_views_) : copies_;
+    const std::size_t table = index_bytes(index, rows_);
+    std::size_t peak = add_sat(build_row_bytes(rows_, how_, index), table);
+    if (has_value_index_) {
         const std::size_t map =
             dstd::hash_map_bytes<dstd::String, dstd::Vector<std::int64_t>>(
-                rows);
+                rows_);
         // Each value group owns its row list. The typed index can stay
         // beside it for keys that have no value representation.
-        const std::size_t lists = mul_sat(rows, 2 * sizeof(std::int64_t));
-        std::size_t values = add_sat(add_sat(map, lists), value_keys);
-        if (has_typed_overlap)
+        const std::size_t lists = mul_sat(rows_, 2 * sizeof(std::int64_t));
+        std::size_t values = add_sat(add_sat(map, lists), value_keys_);
+        if (has_typed_overlap_)
             values = add_sat(
-                values, add_sat(table, mul_sat(rows, sizeof(std::int64_t))));
-        if (how == JoinHow::Lookup)
-            values = add_sat(values, mul_sat(rows, (has_typed_overlap ? 2 : 1) *
-                                                       sizeof(std::int64_t)));
+                values, add_sat(table, mul_sat(rows_, sizeof(std::int64_t))));
+        if (how_ == JoinHow::Lookup)
+            values =
+                add_sat(values, mul_sat(rows_, (has_typed_overlap_ ? 2 : 1) *
+                                                   sizeof(std::int64_t)));
         peak = std::max(peak, values);
     }
+    // Each key is made FLAT again before it takes its form.
+    if (has_second_index_)
+        peak = add_sat(
+            add_sat(peak, add_sat(second_keys_, copies)),
+            add_sat(build_row_bytes(rows_, how_, {}), index_bytes({}, rows_)));
+    return add_sat(copies, peak);
+}
+
+std::size_t JoinBuildPrice::peak(std::size_t column_bytes) const {
+    std::size_t merged = 0;
+    for (const Merge& merge : merges_) {
+        const std::size_t bytes = merge.keeps_codes ? merge.codes : merge.bytes;
+        merged =
+            frees_columns_ ? std::max(merged, bytes) : add_sat(merged, bytes);
+    }
     // Text views keep the buffers. Fixed-width copies replace their inputs.
-    return add_sat(add_sat(column_bytes, views),
-                   std::max(merge, add_sat(copies, peak)));
+    return add_sat(add_sat(column_bytes, views_),
+                   std::max(merged, kept_bytes()));
 }
 
 dstd::Result<void> check_join_key(TypeId type) {
@@ -1034,12 +1096,11 @@ dstd::Result<void> check_join_key(TypeId type) {
         type_name(type));
 }
 
-dstd::Result<HashJoin> HashJoin::make(DataFrame right,
-                                      dstd::Vector<dstd::String> left_on,
-                                      dstd::Vector<dstd::String> right_on,
-                                      JoinHow how, dstd::String suffix,
-                                      bool nulls_equal,
-                                      dstd::Optional<JoinIndex> index) {
+dstd::Result<void> HashJoin::check(const DataFrame& right,
+                                   dstd::Span<const dstd::String> left_on,
+                                   dstd::Span<const dstd::String> right_on,
+                                   JoinHow how, dstd::StringView suffix,
+                                   bool nulls_equal) {
     if (!valid_join_how(how))
         return invalid_argument<"join: unknown join kind {}">(
             static_cast<int>(how));
@@ -1050,15 +1111,11 @@ dstd::Result<HashJoin> HashJoin::make(DataFrame right,
             how == JoinHow::Cross    ? "cross"
             : how == JoinHow::Lookup ? "lookup"
                                      : "nest");
-    if (how == JoinHow::Cross) {
-        left_on.clear();
-        right_on.clear();
-    } else {
-        if (left_on.empty()) return invalid_argument<"join: no key columns">();
-        if (left_on.size() != right_on.size())
-            return invalid_argument<
-                "join: left_on and right_on differ in length">();
-    }
+    if (how == JoinHow::Cross) return {};
+    if (left_on.empty()) return invalid_argument<"join: no key columns">();
+    if (left_on.size() != right_on.size())
+        return invalid_argument<
+            "join: left_on and right_on differ in length">();
     if (how == JoinHow::Nest && suffix.empty())
         return invalid_argument<
             "join: a nest join names its list column with `suffix`">();
@@ -1068,24 +1125,67 @@ dstd::Result<HashJoin> HashJoin::make(DataFrame right,
         DFTRACER_UTILS_TRY_VOID(
             check_join_key(right.columns[static_cast<std::size_t>(ri)].type()));
     }
-    HashJoin out(std::move(right), std::move(left_on), std::move(right_on), how,
-                 std::move(suffix), nulls_equal);
-    if (!index)
-        index = choose_index({&out.right_, 1}, out.right_on_, nulls_equal,
-                             static_cast<std::size_t>(out.right_.num_rows()));
+    return {};
+}
+
+dstd::Result<HashJoin> HashJoin::make_unindexed(
+    DataFrame right, dstd::Vector<dstd::String> left_on,
+    dstd::Vector<dstd::String> right_on, JoinHow how, dstd::String suffix,
+    bool nulls_equal, const memory::Reservation* promise) {
+    DFTRACER_UTILS_TRY_VOID(
+        check(right, left_on, right_on, how, suffix, nulls_equal));
+    if (how == JoinHow::Cross) {
+        left_on.clear();
+        right_on.clear();
+    }
+    return HashJoin(std::move(right), std::move(left_on), std::move(right_on),
+                    how, std::move(suffix), nulls_equal, promise);
+}
+
+dstd::Result<HashJoin> HashJoin::make_unprobed(
+    DataFrame right, dstd::Vector<dstd::String> left_on,
+    dstd::Vector<dstd::String> right_on, JoinHow how, dstd::String suffix,
+    bool nulls_equal, const memory::Reservation* promise) {
+    DFTRACER_UTILS_TRY(HashJoin out,
+                       make_unindexed(std::move(right), std::move(left_on),
+                                      std::move(right_on), how,
+                                      std::move(suffix), nulls_equal, promise));
+    DFTRACER_UTILS_TRY_VOID(named("join", out.make_marks()));
+    return out;
+}
+
+dstd::Result<HashJoin> HashJoin::make(DataFrame right,
+                                      dstd::Vector<dstd::String> left_on,
+                                      dstd::Vector<dstd::String> right_on,
+                                      JoinHow how, dstd::String suffix,
+                                      bool nulls_equal,
+                                      dstd::Optional<JoinIndex> index,
+                                      const memory::Reservation* promise) {
+    DFTRACER_UTILS_TRY(HashJoin out,
+                       make_unindexed(std::move(right), std::move(left_on),
+                                      std::move(right_on), how,
+                                      std::move(suffix), nulls_equal, promise));
+    if (!index) {
+        JoinKeySpan span;
+        if (!nulls_equal) span.add(out.right_, out.right_on_);
+        index = span.index(static_cast<std::size_t>(out.right_.num_rows()));
+    }
+    out.own_ = *index;
     DFTRACER_UTILS_TRY_VOID(named("join", out.build_index(*index)));
     return out;
 }
 
 HashJoin::HashJoin(DataFrame right, dstd::Vector<dstd::String> left_on,
                    dstd::Vector<dstd::String> right_on, JoinHow how,
-                   dstd::String suffix, bool nulls_equal)
+                   dstd::String suffix, bool nulls_equal,
+                   const memory::Reservation* promise)
     : right_(std::move(right)),
       left_on_(std::move(left_on)),
       right_on_(std::move(right_on)),
       how_(how),
       suffix_(suffix.empty() ? DEFAULT_SUFFIX : suffix),
-      nulls_equal_(nulls_equal) {
+      nulls_equal_(nulls_equal),
+      promise_(promise) {
     index_.forms.resize(right_on_.size());
 }
 
@@ -1094,12 +1194,9 @@ const Series& HashJoin::right_key(std::size_t p) const {
         index_of<dstd::SharedString>(right_.names, right_on_[p]))];
 }
 
-dstd::Result<void> HashJoin::build_index(JoinIndex index) {
-    const std::int64_t n = right_.num_rows();
-    const auto rows = static_cast<std::size_t>(n);
-    // Under a hard cap each step asks for the bytes it is sure to take.
-    memory::Reservation room;
-    if (memory::explicit_hard_cap() != 0) {
+dstd::Result<void> HashJoin::make_keys(std::size_t more,
+                                       memory::Reservation& room) {
+    if (asks_room(promise_)) {
         // The sizer reads these columns until it has its sum.
         dstd::Vector<Series> views;
         views.reserve(right_on_.size());
@@ -1107,15 +1204,15 @@ dstd::Result<void> HashJoin::build_index(JoinIndex index) {
         for (std::size_t p = index_.keys.size(); p < right_on_.size(); ++p) {
             DFTRACER_UTILS_TRY(Series view, try_view_rows(right_key(p)));
             const Series& c = views.emplace_back(std::move(view));
-            if (!reads_flat(c)) copied.add(c);
+            if (!reads_in_place(c)) copied.add(c);
             // The FLAT key is there until its other form is made.
             if (index_.forms[p] == KeyForm::Text) copied.add(c);
             if (index_.forms[p] == KeyForm::Double)
                 copied.fixed += sizeof(double);
         }
-        const auto need = dstd::bits::add_sat(
-            copied.spread(n).total, build_row_bytes(rows, how_, index));
-        if (!admit(room, need)) return no_index_room(need);
+        const auto need =
+            dstd::bits::add_sat(copied.spread(right_.num_rows()).total, more);
+        if (!take_room(room, promise_, need)) return no_index_room(need);
     }
     index_.keys.reserve(right_on_.size());
     for (std::size_t p = index_.keys.size(); p < right_on_.size(); ++p) {
@@ -1135,13 +1232,31 @@ dstd::Result<void> HashJoin::build_index(JoinIndex index) {
         }
         index_.keys.push_back(std::move(key));
     }
+    return {};
+}
 
-    if (keeps_unmatched_right(how_) && right_matched_.size() == 0) {
-        DFTRACER_UTILS_TRY(right_matched_,
-                           Scratch<std::atomic<std::uint8_t>>::try_make(rows));
-        std::uninitialized_value_construct_n(right_matched_.data(), rows);
-    }
-    if (how_ == JoinHow::Cross) return dstd::Result<void>{};
+dstd::Result<void> HashJoin::make_marks() {
+    if (!keeps_unmatched_right(how_) || right_matched_.size() != 0) return {};
+    const auto rows = static_cast<std::size_t>(right_.num_rows());
+    DFTRACER_UTILS_TRY(right_matched_,
+                       Scratch<std::atomic<std::uint8_t>>::try_make(rows));
+    std::uninitialized_value_construct_n(right_matched_.data(), rows);
+    return {};
+}
+
+dstd::Result<void> HashJoin::build_index(JoinIndex index) {
+    const std::int64_t n = right_.num_rows();
+    const auto rows = static_cast<std::size_t>(n);
+    memory::Reservation room;
+    DFTRACER_UTILS_TRY_VOID(
+        make_keys(build_row_bytes(rows, how_, index), room));
+    // What a build that was refused left.
+    index_.first = FirstRows{};
+    index_.direct.release();
+
+    DFTRACER_UTILS_TRY_VOID(make_marks());
+    index_.is_typed = how_ == JoinHow::Cross;
+    if (index_.is_typed) return {};
 
     const dstd::Vector<KeyView> views = key_views(index_.keys, nulls_equal_);
     DFTRACER_UTILS_TRY_VOID(index_.next.try_assign(rows, -1));
@@ -1152,6 +1267,8 @@ dstd::Result<void> HashJoin::build_index(JoinIndex index) {
             if (!views[0].is_null(i))
                 index_.next[static_cast<std::size_t>(i)] =
                     std::exchange(index_.direct[0], i);
+        index_.has_repeats = true;
+        index_.is_typed = true;
         return {};
     }
     Scratch<std::uint8_t> null_row;
@@ -1160,10 +1277,12 @@ dstd::Result<void> HashJoin::build_index(JoinIndex index) {
     room.release();
 
     // With no room for the array the hash table serves.
-    if (index.slots && !admit(room, index_bytes(index, rows))) index = {};
+    if (index.slots && !take_room(room, promise_, index_bytes(index, rows)))
+        index = {};
     if (!index.slots) {
         const auto map_bytes = index_bytes(index, rows);
-        if (!admit(room, map_bytes)) return no_index_room(map_bytes);
+        if (!take_room(room, promise_, map_bytes))
+            return no_index_room(map_bytes);
     }
     if (index.slots) {
         index_.direct_base = index.base;
@@ -1172,7 +1291,10 @@ dstd::Result<void> HashJoin::build_index(JoinIndex index) {
             if (null_row[static_cast<std::size_t>(i)]) continue;
             std::int64_t& slot = index_.direct[static_cast<std::size_t>(
                 hashes[static_cast<std::size_t>(i)] - index_.direct_base)];
-            if (slot >= 0) index_.next[static_cast<std::size_t>(i)] = slot;
+            if (slot >= 0) {
+                index_.next[static_cast<std::size_t>(i)] = slot;
+                index_.has_repeats = true;
+            }
             slot = i;
         }
     } else {
@@ -1184,7 +1306,10 @@ dstd::Result<void> HashJoin::build_index(JoinIndex index) {
             const std::int64_t later = index_.first.try_exchange(
                 hashes[static_cast<std::size_t>(i)], i);
             if (later == FirstRows::REFUSED) return index_.first.refusal();
-            if (later >= 0) index_.next[static_cast<std::size_t>(i)] = later;
+            if (later >= 0) {
+                index_.next[static_cast<std::size_t>(i)] = later;
+                index_.has_repeats = true;
+            }
         }
     }
     if (how_ == JoinHow::Lookup &&
@@ -1195,12 +1320,14 @@ dstd::Result<void> HashJoin::build_index(JoinIndex index) {
         // Those that a caller gave need the first row of each key beside it.
         const std::size_t need =
             rows * sizeof(std::int64_t) * (given_conflicts_.empty() ? 1 : 2);
-        if (!admit(room, need)) return no_index_room(need);
+        if (!take_room(room, promise_, need)) return no_index_room(need);
         DFTRACER_UTILS_TRY_VOID(find_conflicts(true, index_.conflicts));
         if (!given_conflicts_.empty())
-            return add_conflicts(true, given_conflicts_, index_.conflicts);
+            DFTRACER_UTILS_TRY_VOID(
+                add_conflicts(true, given_conflicts_, index_.conflicts));
     }
-    return dstd::Result<void>{};
+    index_.is_typed = true;
+    return {};
 }
 
 template <class Name>
@@ -1413,7 +1540,12 @@ dstd::Result<dstd::Vector<Field>> join_out_fields(
 dstd::Result<DataFrame> HashJoin::probe(const DataFrame& left,
                                         dstd::Span<std::uint8_t> left_matched) {
     ProbePlace at;
-    return probe_some(left, at, memory::NO_SPILL_BUDGET, left_matched);
+    auto out = probe_some(left, at, memory::NO_SPILL_BUDGET, left_matched);
+    if (out && at.left < left.num_rows())
+        return invalid_argument<
+            "join: the lists of {} left rows have more than the {} items that "
+            "one list column holds">(left.num_rows(), most_list_items());
+    return out;
 }
 
 const RowSpread& HashJoin::right_spread(
@@ -1434,19 +1566,42 @@ const RowSpread& HashJoin::right_spread(
     return *spread_;
 }
 
+std::uint64_t HashJoin::most_bytes(const DataFrame& left) {
+    const auto l = static_cast<std::uint64_t>(left.num_rows());
+    const auto r = static_cast<std::uint64_t>(right_.num_rows());
+    bool is_once = index_.is_typed && !index_.has_repeats && !left_on_.empty();
+    // Keys of two types are indexed once more, and can be equal then.
+    for (std::size_t p = 0; is_once && p < left_on_.size(); ++p)
+        is_once =
+            left.column(left_on_[p]).data_type() == right_key(p).data_type();
+    // The right rows that a left row meets.
+    const std::uint64_t each = is_once ? 1 : r;
+    const std::uint64_t pairs = mul_sat(l, each);
+    // The row lists, and for each column an offset and a validity byte.
+    const std::uint64_t beside = 3 * sizeof(std::int64_t) +
+                                 (left.columns.size() + right_.columns.size()) *
+                                     (sizeof(std::int64_t) + 1);
+    const std::uint64_t lists = mul_sat(add_sat(pairs, l + r), beside);
+    if (lists > Holder::MOST_FLOOR) return lists;
+    const std::uint64_t left_bytes =
+        mul_sat<std::uint64_t>(spill::columns_bytes(left.columns), each + 1);
+    const std::uint64_t right_bytes = mul_sat<std::uint64_t>(
+        add_sat(pairs, r), right_spread(left.names).widest);
+    return add_sat(lists, add_sat(left_bytes, right_bytes));
+}
+
 dstd::Result<DataFrame> HashJoin::probe_some(
     const DataFrame& left, ProbePlace& at, std::uint64_t bytes,
     dstd::Span<std::uint8_t> left_matched) {
     if (failed_) return *failed_;
     auto out = named("join", probe_rows(left, at, bytes, left_matched));
-    if (!out && (failed_ || keeps_unmatched_right(how_))) failed_ = out.error();
+    if (!out && keeps_unmatched_right(how_)) failed_ = out.error();
     return out;
 }
 
 dstd::Result<DataFrame> HashJoin::probe_rows(
     const DataFrame& left, ProbePlace& at, std::uint64_t bytes,
     dstd::Span<std::uint8_t> left_matched) {
-    bytes = capped_share(bytes);
     auto indices = left_key_indices<dstd::SharedString>(left.names);
     if (!indices) return indices.error();
     const dstd::Vector<std::int64_t>& key_idx = *indices;
@@ -1468,8 +1623,7 @@ dstd::Result<DataFrame> HashJoin::probe_rows(
     }
     std::uint8_t* matched = left_matched.data();
     if (auto kept = keep_keys(left, key_idx, at); !kept) return kept.error();
-    dstd::Vector<Series>& left_keys = at.kept.keys.columns;
-    if (auto met = meet_keys(left_keys); !met) return met.error();
+    const dstd::Vector<Series>& left_keys = at.kept.keys.columns;
     for (std::size_t p = 0; p < key_idx.size(); ++p) {
         const Series& lc = left_keys[p];
         const Series& rc = index_.keys[p];
@@ -1514,8 +1668,9 @@ dstd::Result<DataFrame> HashJoin::probe_rows(
             1));
         most = grown_from(at.kept.gave, most);
         // Each chunk lists one pair at least.
-        while (!admit(
-            room, static_cast<std::size_t>(std::max(most, chunks) * pair))) {
+        while (!take_room(
+            room, promise_,
+            static_cast<std::size_t>(std::max(most, chunks) * pair))) {
             if (most <= chunks) return no_room(chunks * pair);
             most /= 2;
         }
@@ -1925,7 +2080,7 @@ dstd::Result<void> HashJoin::build_value_index() {
     index_.by_value = RowsByKey{};
     index_.value_conflicts.release();
     // Left rows of the key types go on with the index that they had.
-    if (!index_.is_typed) index_.is_typed = build_index(typed).has_value();
+    if (!index_.is_typed) static_cast<void>(build_index(typed));
     return built;
 }
 
@@ -1937,7 +2092,8 @@ dstd::Result<void> HashJoin::index_values() {
     memory::Reservation room;
     const std::size_t need = static_cast<std::size_t>(n) *
                              sizeof(std::int64_t) * (conflicts_given_ ? 2 : 1);
-    if (index_.is_typed && !admit(room, need)) return no_index_room(need);
+    if (index_.is_typed && !take_room(room, promise_, need))
+        return no_index_room(need);
     DFTRACER_UTILS_TRY_VOID(find_conflicts(
         false, index_.is_typed ? index_.value_conflicts : index_.conflicts));
     if (!conflicts_given_) return {};
@@ -2082,35 +2238,71 @@ std::size_t HashJoin::member_count(dstd::Span<const KeyView> views,
 dstd::Result<void> HashJoin::add_members(dstd::Span<const KeyView> views,
                                          std::int64_t head, bool typed,
                                          RowVector& out) const {
+    const std::size_t before = out.size();
+    constexpr std::size_t FIRST_ROWS = 64;
+    // To twice its size, or to what it needs when that has no room.
+    const auto grow = [&](std::size_t size) -> dstd::Result<void> {
+        if (size <= out.capacity()) return {};
+        const std::size_t twice =
+            std::max({size, 2 * out.capacity(), FIRST_ROWS});
+        memory::Reservation room;
+        if (take_room(room, promise_, twice * sizeof(std::int64_t)) &&
+            out.try_reserve(twice))
+            return {};
+        const std::size_t need = size * sizeof(std::int64_t);
+        if (!take_room(room, promise_, need)) return no_room(need);
+        return out.try_reserve(size);
+    };
     if (!typed) {
         const auto& rows =
             index_.by_value.values()[static_cast<std::size_t>(head)].second;
-        const std::size_t before = out.size();
-        DFTRACER_UTILS_TRY_VOID(out.try_resize(before + rows.size()));
+        DFTRACER_UTILS_TRY_VOID(grow(before + rows.size()));
+        out.resize(before + rows.size());
         std::copy(rows.begin(), rows.end(), out.data() + before);
         return {};
     }
-    for (std::int64_t r = head; r >= 0;
-         r = index_.next[static_cast<std::size_t>(r)])
-        if (rows_equal(views, head, views, r))
-            DFTRACER_UTILS_TRY_VOID(out.try_push_back(r));
+    // A slot of the direct table has the rows of one key.
+    const bool is_one_key = !index_.direct.empty();
+    const auto first_match = [&](std::int64_t r) {
+        while (r >= 0 && !is_one_key && !rows_equal(views, head, views, r))
+            r = index_.next[static_cast<std::size_t>(r)];
+        return r;
+    };
+    for (std::int64_t r = first_match(head); r >= 0;) {
+        std::size_t size = out.size();
+        if (size == out.capacity()) {
+            auto grown = grow(size + 1);
+            if (!grown) {
+                out.resize(before);
+                return grown;
+            }
+        }
+        const std::size_t room = out.capacity();
+        out.resize(room);
+        std::int64_t* const rows = out.data();
+        for (; r >= 0 && size < room;
+             r = first_match(index_.next[static_cast<std::size_t>(r)]))
+            rows[size++] = r;
+        out.resize(size);
+    }
     return {};
 }
 
 dstd::Result<void> HashJoin::keep_keys(const DataFrame& left,
                                        dstd::Span<const std::int64_t> key_idx,
-                                       ProbePlace& at) const {
-    if (!at.kept.keys.columns.empty()) return dstd::Result<void>{};
+                                       ProbePlace& at) {
+    // Another chunk may have changed the index.
+    if (!at.kept.keys.columns.empty()) return meet_keys(at.kept.keys.columns);
     memory::Reservation room;
-    if (memory::explicit_hard_cap() != 0) {
+    if (asks_room(promise_)) {
         std::size_t need = 0;
         for (const std::int64_t k : key_idx) {
             DFTRACER_UTILS_TRY(
                 const Series c,
                 try_view_rows(left.columns[static_cast<std::size_t>(k)]));
-            if (!reads_flat(c)) need += spill::flat_bytes(c);
+            if (!reads_in_place(c)) need += spill::flat_bytes(c);
         }
-        if (!admit(room, need)) return no_room(need);
+        if (!take_room(room, promise_, need)) return no_room(need);
     }
     DataFrame keys;
     for (const std::int64_t k : key_idx) {
@@ -2118,6 +2310,14 @@ dstd::Result<void> HashJoin::keep_keys(const DataFrame& left,
                            flat(left.columns[static_cast<std::size_t>(k)]));
         keys.names.push_back(left.names[static_cast<std::size_t>(k)]);
         keys.columns.push_back(std::move(key));
+    }
+    DFTRACER_UTILS_TRY_VOID(meet_keys(keys.columns));
+    if (promise_) {
+        spill::BufferExtents seen;
+        for (const std::int64_t k : key_idx)
+            spill::new_buffer_bytes(
+                {&left.columns[static_cast<std::size_t>(k)], 1}, seen);
+        at.kept.key_bytes = spill::new_buffer_bytes(keys.columns, seen);
     }
     at.kept.keys = std::move(keys);
     return dstd::Result<void>{};
@@ -2157,28 +2357,37 @@ bool HashJoin::has_own_keys() const {
 }
 
 dstd::Result<void> HashJoin::index_as(dstd::Vector<KeyForm> forms) {
-    index_ = {};
-    index_.forms = std::move(forms);
-    auto built = build_index({});
-    if (!built) {
-        // A later probe can have the room, and it must not read this one.
-        index_ = {};
+    if (index_.is_there() && (has_own_keys() || !spare_.is_there()))
         std::swap(index_, spare_);
-        if (index_.forms.empty()) failed_ = built.error();
+    for (;;) {
+        index_ = {};
+        index_.forms = forms;
+        const JoinIndex own = has_own_keys() ? own_ : JoinIndex{};
+        auto built = build_index(own);
+        if (built) return built;
+        index_ = {};
+        index_.forms.resize(forms.size());
+        if (!spare_.is_there()) return built;
+        if (!built.error().is(dstd::Condition::OutOfMemory)) {
+            std::swap(index_, spare_);
+            return built;
+        }
+        spare_ = {};
     }
-    return built;
 }
 
 namespace {
 
 // A key with no value on one side still needs the type of the other side.
-dstd::Result<Series> null_key_of(const Series& like, std::int64_t rows) {
+dstd::Result<Series> null_key_of(const Series& like, std::int64_t rows,
+                                 const memory::Reservation* promise) {
     const DataType type = like.data_type();
-    auto room = join_room(
+    const std::size_t need =
         type.fields.empty()
             ? nulls_bytes(type, rows)
-            : spill::null_rows_bytes(like, static_cast<std::size_t>(rows)));
-    if (!room) return room.error();
+            : spill::null_rows_bytes(like, static_cast<std::size_t>(rows));
+    memory::Reservation room;
+    if (!take_room(room, promise, need)) return no_room(need);
     return lazy_internal::null_column_of(Field{"key", type, true}, rows, "join",
                                          "a side has only nulls");
 }
@@ -2186,24 +2395,25 @@ dstd::Result<Series> null_key_of(const Series& like, std::int64_t rows) {
 }  // namespace
 
 dstd::Result<void> HashJoin::meet_keys(dstd::Span<Series> left_keys) {
-    const auto is_int = [](TypeId t) {
-        return t == TypeId::Int64 || t == TypeId::Uint64;
-    };
     dstd::Vector<KeyForm> forms(left_keys.size());
-    bool is_retyped = false;
     for (std::size_t p = 0; p < left_keys.size(); ++p) {
+        memory::Reservation room;
         Series& lc = left_keys[p];
         const Series& rc = right_key(p);
-        const bool are_texts =
-            narrow_varwidth_type(lc.type()) == TypeId::String &&
-            narrow_varwidth_type(rc.type()) == TypeId::String;
-        if (are_texts && lc.is_json() != rc.is_json()) {
-            if (rc.is_json()) {
-                forms[p] = KeyForm::Text;
-                continue;
-            }
-            auto room = join_room(spill::flat_bytes(lc));
-            if (!room) return room.error();
+        forms[p] = form_beside(lc.data_type(), rc, how_);
+        if (forms[p] != KeyForm::Own) continue;
+        const auto ask = [&](std::size_t bytes) -> dstd::Result<void> {
+            if (!take_room(room, promise_, bytes)) return no_room(bytes);
+            return {};
+        };
+        const auto words = [&] {
+            return static_cast<std::size_t>(lc.length()) *
+                   sizeof(std::uint64_t);
+        };
+        if (narrow_varwidth_type(lc.type()) == TypeId::String &&
+            narrow_varwidth_type(rc.type()) == TypeId::String) {
+            if (!lc.is_json() || rc.is_json()) continue;
+            DFTRACER_UTILS_TRY_VOID(ask(spill::flat_bytes(lc)));
             DFTRACER_UTILS_TRY(lc, to_plain_text(lc));
             continue;
         }
@@ -2211,48 +2421,33 @@ dstd::Result<void> HashJoin::meet_keys(dstd::Span<Series> left_keys) {
         if (by_value(how_) || lc.type() == rc.type()) continue;
         // Nulls with no type of their own match no value of any type.
         if (lc.data_type().is_untyped()) {
-            auto nulls = null_key_of(rc, lc.length());
-            if (!nulls) return nulls.error();
-            lc = std::move(*nulls);
+            DFTRACER_UTILS_TRY(lc, null_key_of(rc, lc.length(), promise_));
         } else if (rc.data_type().is_untyped()) {
-            auto nulls = null_key_of(lc, rc.length());
-            if (!nulls) return nulls.error();
-            right_.columns[static_cast<std::size_t>(
-                index_of<dstd::SharedString>(right_.names, right_on_[p]))] =
-                std::move(*nulls);
-            is_retyped = true;
-        } else if (is_int(lc.type()) && is_int(rc.type())) {
+            DFTRACER_UTILS_TRY(
+                right_.columns[static_cast<std::size_t>(
+                    index_of<dstd::SharedString>(right_.names, right_on_[p]))],
+                null_key_of(lc, rc.length(), promise_));
+            index_ = {};
+            index_.forms.resize(left_keys.size());
+            spare_ = {};
+            own_ = {};
+        } else if (is_wide_int(lc.type()) && is_wide_int(rc.type())) {
             if (absent_.empty()) absent_.resize(left_keys.size());
             if (!absent_[p]) {
                 DFTRACER_UTILS_TRY(const Series right, flat(rc));
                 DFTRACER_UTILS_TRY(absent_[p], absent_word(right));
             }
-            auto room = join_room(static_cast<std::size_t>(lc.length()) *
-                                  sizeof(std::uint64_t));
-            if (!room) return room.error();
+            DFTRACER_UTILS_TRY_VOID(ask(words()));
             DFTRACER_UTILS_TRY(lc, as_other_int(lc, rc.type(), *absent_[p]));
-        } else if (is_int(lc.type()) && rc.type() == TypeId::Float64) {
-            auto room = join_room(static_cast<std::size_t>(lc.length()) *
-                                  sizeof(double));
-            if (!room) return room.error();
+        } else if (is_wide_int(lc.type()) && rc.type() == TypeId::Float64) {
+            DFTRACER_UTILS_TRY_VOID(ask(words()));
             DFTRACER_UTILS_TRY(
                 lc, try_series([&] { return lc.cast(TypeId::Float64); }));
-        } else if (lc.type() == TypeId::Float64 && is_int(rc.type())) {
-            forms[p] = KeyForm::Double;
         }
     }
-    if (is_retyped) {
-        spare_ = {};
-        auto built = index_as(dstd::Vector<KeyForm>(forms.size()));
-        if (!built) return built.error();
-    }
-    if (forms == index_.forms) return {};
-    if (forms != spare_.forms) {
-        // The keys in their own types stay, so no left chunk indexes them
-        // again.
-        if (has_own_keys()) std::swap(index_, spare_);
+    if (index_.is_there() && forms == index_.forms) return {};
+    if (!spare_.is_there() || forms != spare_.forms)
         return index_as(std::move(forms));
-    }
     std::swap(index_, spare_);
     return {};
 }
@@ -2260,13 +2455,16 @@ dstd::Result<void> HashJoin::meet_keys(dstd::Span<Series> left_keys) {
 template <class Idx>
 std::size_t HashJoin::joined_bytes(dstd::Span<const std::size_t> columns,
                                    dstd::Span<const Idx> idx) {
-    if (is_ordered(idx)) return 0;
+    const auto is_chunked = [&](std::size_t at) {
+        return right_.columns[at].encoding() == Encoding::Chunked;
+    };
+    if (std::ranges::none_of(columns, is_chunked) || is_ordered(idx)) return 0;
     chunk_joins_.resize(right_.columns.size());
     std::size_t total = 0;
     for (const std::size_t at : columns) {
+        if (!is_chunked(at)) continue;
         const Series& c = right_.columns[at];
         const dftu_series& h = *c.handle();
-        if (h.encoding != Encoding::Chunked) continue;
         dstd::Optional<ChunkJoin>& join = chunk_joins_[at];
         if (!join) {
             const auto all = [&](auto fits) {
@@ -2301,7 +2499,7 @@ dstd::Result<std::size_t> HashJoin::fit(const DataFrame& left, ProbePlace& at,
                                         dstd::Span<const Idx> right_idx,
                                         std::size_t limit,
                                         memory::Reservation& room) {
-    const bool capped = memory::explicit_hard_cap() != 0;
+    const bool asks = asks_room(promise_);
     const bool sliced = left_idx.empty();
     const std::int64_t n = left.num_rows();
     const RowSpread& spread = right_spread(left.names);
@@ -2337,11 +2535,27 @@ dstd::Result<std::size_t> HashJoin::fit(const DataFrame& left, ProbePlace& at,
         const dstd::Span<const Idx> picked = picked_by(pairs);
         const RowSizer& l = left_whole ? lefts.shared : lefts.copied;
         const RowSizer& r = right_whole ? rights.shared : rights.copied;
-        if (!capped &&
-            dstd::bits::mul_sat(
-                pairs, left_widest(l) +
-                           (r.varies() ? spread.widest : r.at(-1))) <= limit)
-            return pairs;
+        // What the first `k` pairs take besides their rows.
+        const auto beside = [&](std::size_t k) -> std::size_t {
+            if (!asks) return 0;
+            // The mask of a filter of the left rows.
+            std::size_t more =
+                left_whole || sliced ? 0 : static_cast<std::size_t>(n / 8);
+            if (!right_whole)
+                more +=
+                    joined_bytes(dstd::Span<const std::size_t>(spread.columns),
+                                 picked_by(k));
+            return more;
+        };
+        // An upper bound saves the look at each pair.
+        if (!asks || promise_) {
+            const std::size_t most = dstd::bits::mul_sat(
+                pairs,
+                left_widest(l) + (r.varies() ? spread.widest : r.at(-1)));
+            if (most <= limit &&
+                take_room(room, promise_, most + beside(pairs)))
+                return pairs;
+        }
         const Fit f = fit_pairs(l, r, left_at, picked, pairs, limit);
         const bool cut = f.pairs < pairs;
         pairs = f.pairs;
@@ -2349,16 +2563,8 @@ dstd::Result<std::size_t> HashJoin::fit(const DataFrame& left, ProbePlace& at,
         if (cut && (left_whole != left_leaves_whole(pairs) ||
                     right_whole != right_leaves_whole(pairs)))
             continue;
-        std::size_t need = f.bytes;
-        if (capped) {
-            // The mask of a filter of the left rows.
-            if (!left_whole && !sliced) need += static_cast<std::size_t>(n / 8);
-            if (!right_whole)
-                need +=
-                    joined_bytes(dstd::Span<const std::size_t>(spread.columns),
-                                 picked_by(pairs));
-        }
-        if (admit(room, need)) return pairs;
+        const std::size_t need = f.bytes + beside(pairs);
+        if (take_room(room, promise_, need)) return pairs;
         if (pairs == 1) return dstd::Unexpected(no_room(need));
         pairs /= 2;
     }
@@ -2371,12 +2577,11 @@ dstd::Result<DataFrame> HashJoin::probe_values(
     const std::int64_t n = left.num_rows();
     const std::int64_t from = at.left;
     const bool bounded = bytes != memory::NO_SPILL_BUDGET;
-    const bool capped = bounded && memory::explicit_hard_cap() != 0;
+    const bool is_priced = bounded && asks_room(promise_);
     // A probe with no bound asks for all of its rows at once.
     const dstd::StringView asks = bounded ? "" : "join";
     if (auto kept = keep_keys(left, key_idx, at); !kept) return kept.error();
-    dstd::Vector<Series>& left_keys = at.kept.keys.columns;
-    if (auto met = meet_keys(left_keys); !met) return met.error();
+    const dstd::Vector<Series>& left_keys = at.kept.keys.columns;
     bool typed = index_.is_typed;
     for (std::size_t p = 0; p < key_idx.size(); ++p) {
         const Series& lc = left_keys[p];
@@ -2397,8 +2602,9 @@ dstd::Result<DataFrame> HashJoin::probe_values(
             at.kept.gave,
             std::min(taken, static_cast<std::int64_t>(std::max<std::uint64_t>(
                                 bytes / PAIR_BYTES, 1))));
-    while (capped && taken > 0 &&
-           !admit(room, static_cast<std::size_t>(taken) * PAIR_BYTES)) {
+    while (is_priced && taken > 0 &&
+           !take_room(room, promise_,
+                      static_cast<std::size_t>(taken) * PAIR_BYTES)) {
         if (taken == 1) return no_room(PAIR_BYTES);
         taken /= 2;
     }
@@ -2410,6 +2616,18 @@ dstd::Result<DataFrame> HashJoin::probe_values(
         else
             at.kept = {};
         return out;
+    };
+    // The key of right row `row` and its columns, for an error.
+    const auto key_of = [&](std::int64_t row) -> dstd::Result<dstd::String> {
+        dstd::String key;
+        if (auto made = value_key(key, index_.keys, row); !made.has_value())
+            return made.error();
+        // The text of the key and the error copy it.
+        DFTRACER_UTILS_TRY_VOID(
+            dstd::detail::probe_allocation(3 * key.size(), alignof(char)));
+        dstd::String on;
+        dstd::fmt_append_join<", ">(on, right_on_);
+        return dstd::fmt<"{} of '{}'">(duql::key_text(key), on);
     };
     // The left columns of the rows that leave.
     auto left_rows = [&]() -> dstd::Result<DataFrame> {
@@ -2448,6 +2666,9 @@ dstd::Result<DataFrame> HashJoin::probe_values(
         if (!left_matched.empty())
             DFTRACER_UTILS_TRY_VOID(
                 kept.try_reserve(static_cast<std::size_t>(taken)));
+        // The lists are there now, and the one of the right rows asks as it
+        // grows.
+        room.release();
         // The rows that leave, as far as they fit.
         struct Fitted {
             std::int64_t left = 0;
@@ -2460,6 +2681,7 @@ dstd::Result<DataFrame> HashJoin::probe_values(
         // Whether `rows` may still become every right row in order, which is
         // shared and not copied.
         bool in_order = true;
+        const std::size_t most_items = most_list_items();
         for (std::int64_t i = 0; i < taken; ++i) {
             const std::int64_t h = hs[static_cast<std::size_t>(i)];
             if (!left_matched.empty() && h < 0) {
@@ -2468,16 +2690,28 @@ dstd::Result<DataFrame> HashJoin::probe_values(
             }
             const std::size_t before = rows.size();
             if (h >= 0) {
-                // A list this long grows its row index to three times that.
-                if (capped) {
-                    const std::size_t need =
-                        (before + member_count(views, h, typed)) * PAIR_BYTES;
-                    if (!admit(room, need)) {
-                        if (fitted.left > 0) break;
-                        return no_room(need);
-                    }
+                // No list is longer than the right side.
+                const bool can_pass =
+                    before + static_cast<std::size_t>(nright) > most_items;
+                const std::size_t more =
+                    can_pass ? member_count(views, h, typed) : 0;
+                if (before + more > most_items) {
+                    if (fitted.left > 0) break;
+                    DFTRACER_UTILS_TRY(
+                        const dstd::String key,
+                        key_of(typed
+                                   ? h
+                                   : index_.by_value
+                                         .values()[static_cast<std::size_t>(h)]
+                                         .second.front()));
+                    return invalid_argument<
+                        "join: nest key {} has {} right rows, and one list "
+                        "column holds {}">(key, more, most_items);
                 }
-                DFTRACER_UTILS_TRY_VOID(add_members(views, h, typed, rows));
+                if (auto added = add_members(views, h, typed, rows); !added) {
+                    if (bounded && fitted.left > 0) break;
+                    return added.error();
+                }
             }
             offsets.push_back(static_cast<std::int32_t>(rows.size()));
             if (!left_matched.empty()) kept.push_back(from + i);
@@ -2513,14 +2747,14 @@ dstd::Result<DataFrame> HashJoin::probe_values(
         offsets.resize((left_matched.empty() ? static_cast<std::size_t>(taken)
                                              : kept.size()) +
                        1);
-        if (capped) {
+        if (is_priced) {
             const dstd::Span<const std::int64_t> listed(rows);
             std::size_t need = fitted.bytes;
             if (!every_row(listed, nright))
                 need +=
                     joined_bytes(dstd::Span<const std::size_t>(all), listed);
             // Fewer rows when they have no room, down to one.
-            if (!admit(room, need)) {
+            if (!take_room(room, promise_, need)) {
                 if (taken <= 1) return no_room(need);
                 return probe_values(left, key_idx, at,
                                     std::min<std::uint64_t>(bytes, need) / 2,
@@ -2544,6 +2778,12 @@ dstd::Result<DataFrame> HashJoin::probe_values(
             dstd::Vector<Series> parts,
             named(asks, try_take_all(right_.columns, rows.data(),
                                      static_cast<std::int64_t>(rows.size()))));
+        // A view keeps, and counts, the text of all right rows.
+        for (Series& part : parts) {
+            if (!bounded || part.encoding() != Encoding::View) continue;
+            DFTRACER_UTILS_TRY(part,
+                               named(asks, try_materialize(*part.handle())));
+        }
         out.names.push_back(dstd::SharedString{suffix_});
         DFTRACER_UTILS_TRY(
             BufferView ends,
@@ -2570,19 +2810,11 @@ dstd::Result<DataFrame> HashJoin::probe_values(
     for (std::int64_t i = 0; i < taken; ++i) {
         const std::int64_t h = hs[static_cast<std::size_t>(i)];
         if (h < 0 || conflicts[static_cast<std::size_t>(h)] < 0) continue;
-        dstd::String key;
-        if (auto made = value_key(key, index_.keys, h); !made.has_value())
-            return made.error();
-        // The text of the key and the error copy it.
-        DFTRACER_UTILS_TRY_VOID(
-            dstd::detail::probe_allocation(3 * key.size(), alignof(char)));
-        dstd::String on;
-        dstd::fmt_append_join<", ">(on, right_on_);
+        DFTRACER_UTILS_TRY(const dstd::String key, key_of(h));
         return invalid_argument<
-            "join: lookup key {} of '{}' has right rows with different "
-            "values of '{}'">(duql::key_text(key), on,
-                              right_.names[static_cast<std::size_t>(
-                                  conflicts[static_cast<std::size_t>(h)])]);
+            "join: lookup key {} has right rows with different values of "
+            "'{}'">(key, right_.names[static_cast<std::size_t>(
+                             conflicts[static_cast<std::size_t>(h)])]);
     }
     const JoinRightLayout layout =
         right_layout<dstd::SharedString, dstd::SharedString>(
@@ -2638,10 +2870,8 @@ dstd::Result<DataFrame> HashJoin::flush_rows(
     std::uint64_t bytes) {
     DataFrame out;
     if (!keeps_unmatched_right(how_)) return out;
-    if (!has_own_keys()) std::swap(index_, spare_);
     if (left_templates.size() != left_names.size())
         dstd::fatal("join: left templates do not match the left column count");
-    bytes = capped_share(bytes);
     const bool bounded = bytes != memory::NO_SPILL_BUDGET;
     const auto n = static_cast<std::int64_t>(right_matched_.size());
     const auto is_unmatched = [&](std::int64_t r) {
@@ -2659,6 +2889,15 @@ dstd::Result<DataFrame> HashJoin::flush_rows(
             left_names, right_.names, left_on_, right_on_, how_, suffix_);
     std::int64_t most = n - from;
     memory::Reservation room;
+    // Only the keys in their own types are read from here on.
+    if (!has_own_keys()) std::swap(index_, spare_);
+    spare_ = {};
+    index_.forms.resize(right_on_.size());
+    for (std::size_t li = 0; li < left_names.size(); ++li) {
+        if (shared_key_of(left_names, li) < 0) continue;
+        DFTRACER_UTILS_TRY_VOID(make_keys(0, room));
+        break;
+    }
     SideSizer rights;
     RowVector right_idx;
     if (bounded) {
@@ -2679,8 +2918,9 @@ dstd::Result<DataFrame> HashJoin::flush_rows(
             most, grown_from(at.gave,
                              static_cast<std::int64_t>(std::max<std::uint64_t>(
                                  bytes / rights.copied.fixed, 1))));
-        while (!admit(room,
-                      static_cast<std::size_t>(most) * sizeof(std::int64_t))) {
+        while (
+            !take_room(room, promise_,
+                       static_cast<std::size_t>(most) * sizeof(std::int64_t))) {
             if (most == 1) return no_room(sizeof(std::int64_t));
             most /= 2;
         }
@@ -2701,7 +2941,7 @@ dstd::Result<DataFrame> HashJoin::flush_rows(
         const std::size_t need = static_cast<std::int64_t>(f.pairs) == n
                                      ? rights.shared.spread(n).total
                                      : f.bytes;
-        if (admit(room, need)) break;
+        if (take_room(room, promise_, need)) break;
         if (f.pairs == 1) return no_room(need);
         right_idx.resize(f.pairs / 2);
     }
@@ -2733,78 +2973,160 @@ dstd::Result<DataFrame> HashJoin::flush_rows(
     return out;
 }
 
-static dstd::Result<DataFrame> join_raw(const DataFrame& left,
-                                        const DataFrame& right,
-                                        dstd::Span<const dstd::String> left_on,
-                                        dstd::Span<const dstd::String> right_on,
-                                        JoinHow how, dstd::StringView suffix,
-                                        bool nulls_equal,
-                                        std::uint64_t most = 0) {
-    // Before the hash table, which a hard cap can refuse.
-    const auto found_budget = lazy_internal::eager_budget(most);
-    if (!found_budget) return found_budget.error();
-    dstd::Vector<Series> shared;
-    shared.reserve(right.columns.size());
-    for (const Series& c : right.columns) shared.push_back(c.share());
-    auto hj = HashJoin::make(
-        DataFrame{right.names, std::move(shared)},
-        dstd::Vector<dstd::String>(left_on.begin(), left_on.end()),
-        dstd::Vector<dstd::String>(right_on.begin(), right_on.end()), how,
-        dstd::String(suffix), nulls_equal);
-    if (!hj) return hj.error();
+namespace {
+
+// A join of two tables in memory. What the spans and the text are of must
+// outlive it.
+struct EagerJoin {
+    const DataFrame& left;
+    const DataFrame& right;
+    dstd::Span<const dstd::String> left_on;
+    dstd::Span<const dstd::String> right_on;
+    JoinHow how;
+    dstd::StringView suffix;
+    bool nulls_equal;
+    dstd::Vector<Field> left_fields{};
+    dstd::Vector<Field> out_fields{};
+
+    /// Finds each error that the rows do not decide.
+    dstd::Result<void> prepare();
+    /// The rows. `work` holds nothing yet.
+    dstd::Result<DataFrame> run(exec::EagerWork& work) const;
+
+   private:
+    // What the probe makes of the left keys.
+    std::size_t left_key_bytes() const;
+};
+
+dstd::Result<void> EagerJoin::prepare() {
+    DFTRACER_UTILS_TRY_VOID(
+        HashJoin::check(right, left_on, right_on, how, suffix, nulls_equal));
     // A cross join has no keys, whatever the caller names.
     if (how == JoinHow::Cross) left_on = right_on = {};
-    const auto fields = join_out_fields(fields_of(left), fields_of(right),
-                                        left_on, right_on, how, suffix);
-    if (!fields) return fields.error();
-    // A lookup or nest gives each left row once.
-    const std::uint64_t budget =
-        by_value(how) ? memory::NO_SPILL_BUDGET : *found_budget;
-    const std::uint64_t share = lazy_internal::output_share(budget);
-    exec::PartHolder parts(budget);
+    left_fields = fields_of(left);
+    DFTRACER_UTILS_TRY(out_fields,
+                       join_out_fields(left_fields, fields_of(right), left_on,
+                                       right_on, how, suffix));
+    return {};
+}
+
+std::size_t EagerJoin::left_key_bytes() const {
+    std::size_t bytes = 0;
+    for (std::size_t k = 0; k < left_on.size(); ++k) {
+        const std::int64_t l = left.column_index(left_on[k]);
+        if (l < 0) continue;
+        const Series& key = left.columns[static_cast<std::size_t>(l)];
+        const Series other = right.column(right_on[k]);
+        const std::size_t flat_bytes = spill::flat_bytes(key);
+        if (!reads_in_place(key)) bytes = add_sat(bytes, flat_bytes);
+        // In the type of the right key it is made once more.
+        if (key.data_type() != other.data_type())
+            bytes = add_sat(bytes, flat_bytes);
+    }
+    return bytes;
+}
+
+dstd::Result<DataFrame> EagerJoin::run(exec::EagerWork& work) const {
+    JoinBuildPrice price(left_fields, left_on, right_on, how, nulls_equal);
+    price.add(right);
+    const std::uint64_t kept = add_sat(price.kept_bytes(), left_key_bytes());
+    DFTRACER_UTILS_TRY_VOID(work.take(kept, "index the right rows"));
+    DFTRACER_UTILS_TRY(
+        auto hj,
+        HashJoin::make(
+            right.share(),
+            dstd::Vector<dstd::String>(left_on.begin(), left_on.end()),
+            dstd::Vector<dstd::String>(right_on.begin(), right_on.end()), how,
+            dstd::String(suffix), nulls_equal, price.index(), work.promise()));
+    work.hold(kept);
+    work.expect(hj.most_bytes(left));
+    hj.count_against(work.promise());
+    // The lists of a nest stay in memory in any case, so they leave whole.
+    const bool is_cut = how != JoinHow::Nest && work.is_counted() &&
+                        work.left() != memory::NO_SPILL_BUDGET;
+    const std::uint64_t piece =
+        is_cut ? work.piece_bytes() : memory::NO_SPILL_BUDGET;
+    exec::PartHolder parts(is_cut ? dstd::bits::sub_sat(work.left(), piece)
+                                  : memory::NO_SPILL_BUDGET);
+    std::uint64_t share = piece;
+    const auto take_piece = [&]() -> dstd::Result<void> {
+        if (!is_cut) return {};
+        work.hold(kept + parts.held_bytes());
+        DFTRACER_UTILS_TRY(
+            share,
+            work.take(std::min<std::uint64_t>(
+                          lazy_internal::least_output_piece(piece), piece),
+                      piece, "make its rows"));
+        return {};
+    };
     // The first piece has the types of a result with no row.
     dstd::Optional<DataFrame> no_rows;
     ProbePlace at;
     do {
         const bool is_first = at.left == 0 && at.right < 0;
-        auto piece = hj->probe_some(left, at, share);
-        if (!piece) return piece.error();
-        if (piece->num_rows() == 0) {
-            if (is_first) no_rows = std::move(*piece);
+        DFTRACER_UTILS_TRY_VOID(take_piece());
+        DFTRACER_UTILS_TRY(DataFrame rows, hj.probe_some(left, at, share));
+        if (rows.num_rows() == 0) {
+            if (is_first) no_rows = std::move(rows);
             continue;
         }
         no_rows.reset();
-        auto added = parts.add(std::move(*piece), "join");
-        if (!added) return added.error();
+        DFTRACER_UTILS_TRY_VOID(parts.add(std::move(rows), "join"));
     } while (at.left < left.num_rows());
     FlushPlace rest_at;
-    while (true) {
-        auto rest = hj->flush_some(left.names, left.columns, rest_at, share);
-        if (!rest) return rest.error();
-        if (rest->num_rows() == 0) break;
-        const auto fits = match_offsets(*rest, *fields);
-        if (!fits) return fits.error();
+    while (keeps_unmatched_right(how)) {
+        DFTRACER_UTILS_TRY_VOID(take_piece());
+        DFTRACER_UTILS_TRY(
+            DataFrame rows,
+            hj.flush_some(left.names, left.columns, rest_at, share));
+        if (rows.num_rows() == 0) break;
+        DFTRACER_UTILS_TRY_VOID(match_offsets(rows, out_fields));
         no_rows.reset();
-        auto added = parts.add(std::move(*rest), "join");
-        if (!added) return added.error();
+        DFTRACER_UTILS_TRY_VOID(parts.add(std::move(rows), "join"));
     }
-    if (no_rows) {
-        auto added = parts.add(std::move(*no_rows), "join");
-        if (!added) return added.error();
-    }
+    if (no_rows)
+        DFTRACER_UTILS_TRY_VOID(parts.add(std::move(*no_rows), "join"));
     // The hash table goes before the pieces are joined.
     {
-        const HashJoin done = std::move(*hj);
+        const HashJoin done = std::move(hj);
+        at = {};
     }
-    auto out = exec::join_held(std::move(parts), "join");
-    if (!out) return out.error();
+    work.hold(0);
+    // A nest gives more than one piece when its lists do not fit one column.
+    DFTRACER_UTILS_TRY(DataFrame out,
+                       how == JoinHow::Nest
+                           ? named("join", exec::join_parts_now(parts.take()))
+                           : work.join(std::move(parts)));
     // The concat joins text as views of the narrow type.
-    const auto typed = match_offsets(*out, *fields);
-    if (!typed) return typed.error();
+    DFTRACER_UTILS_TRY_VOID(match_offsets(out, out_fields));
     return out;
 }
 
-namespace {
+dstd::Result<DataFrame> join_raw(const DataFrame& left, const DataFrame& right,
+                                 dstd::Span<const dstd::String> left_on,
+                                 dstd::Span<const dstd::String> right_on,
+                                 JoinHow how, dstd::StringView suffix,
+                                 bool nulls_equal) {
+    DFTRACER_UTILS_TRY(const std::uint64_t budget,
+                       lazy_internal::eager_budget(0));
+    EagerJoin join{left, right, left_on, right_on, how, suffix, nulls_equal};
+    DFTRACER_UTILS_TRY_VOID(join.prepare());
+    DFTRACER_UTILS_TRY(
+        DataFrame out,
+        exec::run_eager(
+            "join", left, right, budget,
+            [&](exec::EagerWork& work) { return join.run(work); },
+            [&](const LazyFrame& l, LazyFrame r) {
+                return l.join(
+                    std::move(r),
+                    dstd::Vector<dstd::String>(left_on.begin(), left_on.end()),
+                    dstd::Vector<dstd::String>(right_on.begin(),
+                                               right_on.end()),
+                    how, dstd::String(suffix), nulls_equal);
+            }));
+    DFTRACER_UTILS_TRY_VOID(match_offsets(out, join.out_fields));
+    return out;
+}
 
 DataFrame prefix_metrics(const DataFrame& b, std::size_t n_key,
                          dstd::StringView prefix) {
@@ -2821,12 +3143,74 @@ DataFrame prefix_metrics(const DataFrame& b, std::size_t n_key,
     return out;
 }
 
-}  // namespace
+// The rows of `outer` by its first `nk` columns, with the columns that compare
+// the metrics of `base`.
+dstd::Result<DataFrame> compare_sorted(const DataFrame& base, std::size_t nk,
+                                       DataFrame outer, exec::EagerWork& work) {
+    dstd::Vector<const Series*> by;
+    for (std::size_t i = 0; i < nk; ++i)
+        by.push_back(&outer.columns[static_cast<std::size_t>(
+            outer.column_index(base.names[i]))]);
+    DFTRACER_UTILS_TRY_VOID(
+        work.take(sort_peak_bytes(outer, nk), "sort its rows"));
+    DFTRACER_UTILS_TRY(DataFrame joined,
+                       sort_in_memory(outer, std::move(by), {}, {}));
+    outer = {};
+    work.hold(spill::columns_bytes(joined.columns));
+    const auto put = [&joined](dstd::StringView prefix, dstd::StringView metric,
+                               const Series& col) {
+        const dstd::String name = dstd::fmt<"{}{}">(prefix, metric);
+        const std::int64_t at = joined.column_index(name);
+        if (at >= 0) {
+            joined.columns[static_cast<std::size_t>(at)] = col.share();
+            return;
+        }
+        joined.names.emplace_back(name);
+        joined.columns.push_back(col.share());
+    };
 
-static dstd::Result<DataFrame> compare_agg_raw(const DataFrame& base,
-                                               const DataFrame& variant,
-                                               std::int64_t n_key,
-                                               std::uint64_t budget) {
+    // A column of numbers and its validity.
+    const std::uint64_t column_bytes = mul_sat<std::uint64_t>(
+        static_cast<std::uint64_t>(joined.num_rows()), sizeof(double) + 1);
+    for (std::size_t i = nk; i < base.names.size(); ++i) {
+        const dstd::StringView m{base.names[i]};
+        if (joined.column_index(dstd::fmt<"r_{}">(m)) < 0) continue;
+        DFTRACER_UTILS_TRY(
+            const Series l,
+            try_materialize(*joined.column(dstd::fmt<"l_{}">(m)).handle()));
+        DFTRACER_UTILS_TRY(
+            const Series r,
+            try_materialize(*joined.column(dstd::fmt<"r_{}">(m)).handle()));
+        if (!is_numeric_dispatchable(l.type()) ||
+            !is_numeric_dispatchable(r.type()))
+            continue;
+        // `delta` to `pct` are there at once, and two of them stay.
+        DFTRACER_UTILS_TRY_VOID(
+            work.take(5 * column_bytes, "compare its metrics"));
+        DFTRACER_UTILS_TRY(const Series delta,
+                           try_series([&] { return r.sub(l); }));
+        const auto as_reals = [](const Series& v) {
+            return try_series([&] { return v.cast(TypeId::Float64); });
+        };
+        DFTRACER_UTILS_TRY(const Series change, as_reals(delta));
+        DFTRACER_UTILS_TRY(const Series before, as_reals(l));
+        DFTRACER_UTILS_TRY(const Series ratio,
+                           try_series([&] { return change.div(before); }));
+        DFTRACER_UTILS_TRY(const Series pct,
+                           try_series([&] { return ratio * 100.0; }));
+        put("delta_", m, delta);
+        put("pct_", m, pct);
+        work.hold(work.data() + 2 * column_bytes);
+    }
+    return joined;
+}
+
+dstd::Result<DataFrame> compare_agg_raw(const DataFrame& base,
+                                        const DataFrame& variant,
+                                        std::int64_t n_key,
+                                        std::uint64_t most) {
+    DFTRACER_UTILS_TRY(const std::uint64_t budget,
+                       lazy_internal::eager_budget(most));
     if (n_key < 1) return invalid_argument<"compare_agg: n_key < 1">();
     const auto nk = static_cast<std::size_t>(n_key);
     if (nk > base.names.size() || nk > variant.names.size())
@@ -2841,63 +3225,25 @@ static dstd::Result<DataFrame> compare_agg_raw(const DataFrame& base,
                 dstd::StringView{variant.names[i]});
         keys.emplace_back(base.names[i].view());
     }
-
-    auto outer = join_raw(prefix_metrics(base, nk, "l_"),
-                          prefix_metrics(variant, nk, "r_"), keys, keys,
-                          JoinHow::Outer, "_right", false, budget);
-    if (!outer) return outer.error();
-    const auto sort_it = [&]() -> dstd::Result<DataFrame> {
-        if (budget != memory::NO_SPILL_BUDGET)
-            return sort_by_multi(*outer, keys, false);
-        dstd::Vector<const Series*> by;
-        for (const dstd::String& key : keys)
-            by.push_back(&outer->columns[static_cast<std::size_t>(
-                outer->column_index(key))]);
-        return sort_in_memory(*outer, std::move(by), {}, {});
-    };
-    auto sorted = sort_it();
-    if (!sorted) return sorted.error();
-    DataFrame joined = std::move(*sorted);
-    const auto put = [&joined](dstd::StringView prefix, dstd::StringView metric,
-                               const Series& col) {
-        const dstd::String name = dstd::fmt<"{}{}">(prefix, metric);
-        const std::int64_t at = joined.column_index(name);
-        if (at >= 0) {
-            joined.columns[static_cast<std::size_t>(at)] = col.share();
-            return;
-        }
-        joined.names.emplace_back(name);
-        joined.columns.push_back(col.share());
-    };
-
-    for (std::size_t i = nk; i < base.names.size(); ++i) {
-        const dstd::StringView m{base.names[i]};
-        if (joined.column_index(dstd::fmt<"r_{}">(m)) < 0) continue;
-        DFTRACER_UTILS_TRY(
-            const Series l,
-            try_materialize(*joined.column(dstd::fmt<"l_{}">(m)).handle()));
-        DFTRACER_UTILS_TRY(
-            const Series r,
-            try_materialize(*joined.column(dstd::fmt<"r_{}">(m)).handle()));
-        if (!is_numeric_dispatchable(l.type()) ||
-            !is_numeric_dispatchable(r.type()))
-            continue;
-        DFTRACER_UTILS_TRY(const Series delta,
-                           try_series([&] { return r.sub(l); }));
-        const auto as_reals = [](const Series& v) {
-            return try_series([&] { return v.cast(TypeId::Float64); });
-        };
-        DFTRACER_UTILS_TRY(const Series change, as_reals(delta));
-        DFTRACER_UTILS_TRY(const Series before, as_reals(l));
-        DFTRACER_UTILS_TRY(const Series ratio,
-                           try_series([&] { return change.div(before); }));
-        DFTRACER_UTILS_TRY(const Series pct,
-                           try_series([&] { return ratio * 100.0; }));
-        put("delta_", m, delta);
-        put("pct_", m, pct);
-    }
-    return joined;
+    const DataFrame left = prefix_metrics(base, nk, "l_");
+    const DataFrame right = prefix_metrics(variant, nk, "r_");
+    EagerJoin join{left, right, keys, keys, JoinHow::Outer, "_right", false};
+    DFTRACER_UTILS_TRY_VOID(join.prepare());
+    return exec::run_eager(
+        "compare_agg", left, right, budget,
+        [&](exec::EagerWork& work) -> dstd::Result<DataFrame> {
+            DFTRACER_UTILS_TRY(DataFrame outer, join.run(work));
+            return compare_sorted(base, nk, std::move(outer), work);
+        },
+        [&](const LazyFrame& l, LazyFrame r) {
+            const auto fields = fields_of(base);
+            return lazy_internal::compose_compared(
+                l, std::move(r), dstd::Span<const Field>(fields).subspan(nk),
+                keys);
+        });
 }
+
+}  // namespace
 
 dstd::Result<DataFrame> join(const DataFrame& left, const DataFrame& right,
                              dstd::Span<const dstd::String> left_on,

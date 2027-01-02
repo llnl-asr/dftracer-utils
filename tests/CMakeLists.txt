@@ -533,6 +533,9 @@ add_test(NAME param_ownership_self
 add_test(NAME explicit_hard_cap_reads
          COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -P
                  ${CMAKE_SOURCE_DIR}/cmake/scripts/check_explicit_hard_cap_reads.cmake)
+add_test(NAME step_loop_answers
+         COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -P
+                 ${CMAKE_SOURCE_DIR}/cmake/scripts/check_step_loop_answers.cmake)
 add_test(NAME no_raw_new
          COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR}
                  -DWORK_DIR=${CMAKE_BINARY_DIR}/no_raw_new -P
@@ -849,6 +852,7 @@ endif()
 # These read counters that exist only when DFTRACER_UTILS_TEST_PROBES is ON.
 if(DFTRACER_UTILS_TEST_PROBES)
   list(APPEND TEST_CPP_SOURCES
+    trace/index/test_build_cap.cpp
     trace/index/test_build_memory.cpp
     trace/index/test_concurrent_build.cpp
     trace/index/test_design_a.cpp
@@ -869,9 +873,10 @@ endif()
 # arguments that follow, in parts after PART_ENDS, as add_test_parts() says.
 # DEBUG_PART_ENDS is for the debug page heap. On the system heap a debug run and
 # one in WebAssembly leave out SLOW_ON_DEBUG, which the page heap covers.
+# SLOW_PART_ENDS counts the cases that they keep.
 function(add_heap_tests name target)
   cmake_parse_arguments(PARSE_ARGV 2 arg "" "SLOW_ON_DEBUG"
-                        "PART_ENDS;DEBUG_PART_ENDS")
+                        "PART_ENDS;DEBUG_PART_ENDS;SLOW_PART_ENDS")
   foreach(heap system page_heap)
     foreach(debug "" _debug)
       # Such a test takes too long in WebAssembly and under TSan.
@@ -891,7 +896,7 @@ function(add_heap_tests name target)
         endif()
       endif()
       if(heap STREQUAL "system" AND arg_SLOW_ON_DEBUG AND (debug OR EMSCRIPTEN))
-        set(part_ends)
+        set(part_ends ${arg_SLOW_PART_ENDS})
         list(APPEND debug_args "--test-case-exclude=${arg_SLOW_ON_DEBUG}")
       endif()
       if(part_ends)
@@ -910,8 +915,9 @@ function(add_heap_tests name target)
   endforeach()
 endfunction()
 
-# The last part also runs any cases added at the end of the file. FILTER is a
-# doctest filter, and the parts then count only the cases that it keeps.
+# The last part also runs any cases added at the end of the file. A case added
+# before an end moves that end and the later ones by one. FILTER is a doctest
+# filter, and the parts then count only the cases that it keeps.
 function(add_test_parts name target ends)
   cmake_parse_arguments(PARSE_ARGV 3 arg "" "FILTER" "PROPERTIES")
   set(part 0)

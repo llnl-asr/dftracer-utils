@@ -32,6 +32,11 @@ inline bool bit_at(const P* p, std::int64_t j) noexcept {
             std::uint32_t{1}) != 0;
 }
 
+/// Whether `t` is an integer type with values that no double equals.
+inline bool is_wide_int(TypeId t) {
+    return t == TypeId::Int64 || t == TypeId::Uint64;
+}
+
 /// Whether a value of type `t` is read as a double (@ref read_f64), the types
 /// with no integer physical layout, where read_i64 would give 0 for every row.
 inline bool is_double_decoded(TypeId t) {

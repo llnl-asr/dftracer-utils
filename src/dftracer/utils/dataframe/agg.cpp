@@ -195,6 +195,32 @@ std::size_t set_bytes(const AggState::StringSet& set) {
     return total;
 }
 
+// Three buckets for each item of a table, which has 2.5 at most, and the four
+// that the smallest one has.
+constexpr std::size_t ITEM_BUCKET_BYTES = 3 * BUCKET_BYTES;
+constexpr std::size_t LEAST_TABLE_BYTES = 4 * BUCKET_BYTES;
+
+// What copies of the items of a growing `Cell` take.
+template <class Cell>
+struct ItemBytes {
+    using Item = typename Cell::value_type;
+    static constexpr bool IS_TABLE =
+        requires(const Cell& cell) { cell.bucket_count(); };
+    static constexpr std::size_t CONTAINER = IS_TABLE ? LEAST_TABLE_BYTES : 0;
+    static constexpr std::size_t EACH =
+        sizeof(Item) + (IS_TABLE ? ITEM_BUCKET_BYTES : 0);
+    static constexpr bool HAS_TEXT =
+        std::is_same_v<Item, dstd::String> || std::is_same_v<Item, ListItem>;
+
+    // What `item` holds outside its place.
+    static std::size_t text(const Item& item) {
+        if constexpr (std::is_same_v<Item, ListItem>)
+            return text_bytes(item.second);
+        else
+            return text_bytes(item);
+    }
+};
+
 std::size_t kmv_bytes(const KmvMap& map) {
     std::size_t total = 0;
     for (const auto& [h, v] : map)
@@ -494,6 +520,8 @@ std::size_t agg_item_bytes(const AggState& st) {
     std::size_t total = 0;
     for (const ListItems& items : st.lst) total += list_bytes(items);
     for (const AggState::StringSet& set : st.sets) total += set_bytes(set);
+    for (const AggState::OccDeltas& points : st.occ_deltas)
+        total += table_bytes(points);
     return total;
 }
 
@@ -526,15 +554,72 @@ bool agg_has_inner(const AggState& st) {
 
 AggInner agg_inner_bytes(const AggState& st, std::size_t g) {
     AggInner out;
-    each_inner(st,
-               [&](const auto& cells, std::size_t stride, const auto& bytes) {
-                   if (cells.empty()) return;
-                   for (std::size_t i = g * stride; i < (g + 1) * stride; ++i)
-                       out.rest += bytes(cells[i]);
-               });
-    if (st.has_qv)
-        for (std::size_t i = g * st.n_qv; i < (g + 1) * st.n_qv; ++i)
-            out.values += cap_bytes(st.qv[i]);
+    each_inner(st, [&](const auto& cells, std::size_t stride,
+                       const auto& bytes) {
+        using Cell = typename std::remove_cvref_t<decltype(cells)>::value_type;
+        if constexpr (!std::is_same_v<Cell, ListItems> &&
+                      !std::is_same_v<Cell, AggState::StringSet> &&
+                      !std::is_same_v<Cell, AggState::OccDeltas>) {
+            if (cells.empty()) return;
+            for (std::size_t i = g * stride; i < (g + 1) * stride; ++i)
+                out.rest += bytes(cells[i]);
+        }
+    });
+    for (std::size_t i = 0; i < st.n_lst; ++i)
+        if (st.lst_k[i] != 0) out.rest += list_bytes(st.lst[g * st.n_lst + i]);
+    agg_each_growing(st, [&](auto cells, std::size_t stride, std::size_t i) {
+        const auto& cell = (st.*cells)[g * stride + i];
+        using Bytes = ItemBytes<std::remove_cvref_t<decltype(cell)>>;
+        const auto& items = agg_items_of(cell);
+        std::size_t texts = 0;
+        std::size_t longest = 0;
+        if constexpr (Bytes::HAS_TEXT)
+            for (const auto& item : items) {
+                const std::size_t text = Bytes::text(item);
+                texts += text;
+                longest = std::max(longest, text);
+            }
+        out.values += cap_bytes(items) + texts;
+        if constexpr (Bytes::IS_TABLE)
+            out.values += cell.bucket_count() * BUCKET_BYTES;
+        if (items.empty()) return;
+        out.copied += Bytes::CONTAINER + items.size() * Bytes::EACH + texts;
+        out.item = std::max(out.item, Bytes::CONTAINER + Bytes::EACH + longest);
+    });
+    return out;
+}
+
+dstd::Optional<AggItems> agg_next_items(const AggState& st, std::size_t g,
+                                        const AggItems& last,
+                                        std::size_t limit) {
+    dstd::Optional<AggItems> out;
+    std::size_t at = 0;
+    agg_each_growing(st, [&](auto cells, std::size_t stride, std::size_t i) {
+        const std::size_t slot = at++;
+        if (out || slot < last.slot) return;
+        const auto& cell = (st.*cells)[g * stride + i];
+        using Bytes = ItemBytes<std::remove_cvref_t<decltype(cell)>>;
+        const auto& items = agg_items_of(cell);
+        const std::size_t begin = slot == last.slot ? last.end : 0;
+        if (begin == items.size()) return;
+        std::size_t bytes = Bytes::CONTAINER + Bytes::EACH;
+        std::size_t end = begin + 1;
+        if constexpr (Bytes::HAS_TEXT) {
+            bytes += Bytes::text(items[begin]);
+            for (; end < items.size(); ++end) {
+                const std::size_t more = Bytes::EACH + Bytes::text(items[end]);
+                if (bytes + more > limit) break;
+                bytes += more;
+            }
+        } else {
+            const std::size_t more =
+                std::min(dstd::bits::sub_sat(limit, bytes) / Bytes::EACH,
+                         items.size() - end);
+            end += more;
+            bytes += more * Bytes::EACH;
+        }
+        out = AggItems{slot, begin, end, bytes};
+    });
     return out;
 }
 
@@ -846,8 +931,7 @@ void StateBytes::walk(const memory::Pool& pool, States live,
             const std::uint64_t all = in.rest + in.values;
             known += all;
             widest = std::max(widest, all);
-            piece = std::max<std::uint64_t>(
-                piece, in.rest + std::min<std::uint64_t>(in.values, limit));
+            piece = std::max<std::uint64_t>(piece, in.rest + in.slice(limit));
         }
     }
     held = in(pool);

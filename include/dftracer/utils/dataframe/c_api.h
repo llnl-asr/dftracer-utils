@@ -392,10 +392,13 @@ DFTU_EXPORT dftu_series* dftu_series_share(const dftu_series* col);
  * in place; VIEW, DICTIONARY and SELECTION columns keep their layout and share
  * their blobs, child or base. A string slice copies nothing: it shares the
  * parent's offsets and data, so its offsets may start above 0; a bit-packed
- * Bool or validity range off a byte boundary is repacked. The result is owned
- * by the caller (free with dftu_series_free) and keeps the base buffers alive
- * after `col` is freed. NULL for a NULL `col` and for a LIST, MAP, STRUCT or
- * CONSTANT column. */
+ * Bool or validity range off a byte boundary is repacked. A list, map or struct
+ * shares its children, each a slice in turn: the offsets start at 0, made anew
+ * when those of `col` do not at `offset`, and the child holds exactly the items
+ * of these rows. The result is owned by the caller (free with dftu_series_free)
+ * and keeps the base buffers alive after `col` is freed. A column or child of
+ * no rows keeps none of them but its dictionary. NULL for a NULL `col` and for
+ * a CONSTANT column or a nested one with a CONSTANT one below it. */
 DFTU_EXPORT dftu_series* dftu_series_slice(const dftu_series* col,
                                            int64_t offset, int64_t len);
 
@@ -2854,8 +2857,9 @@ DFTU_EXPORT dftu_lazyframe* dftu_lazyframe_asof(
     double tolerance);
 
 /** dftu_dataframe_interval over the two plans, streamed under a memory budget
- * as dftu_lazyframe_asof is: the ranges open at the current point stay in
- * memory and the pairs of one point leave in morsels within the budget.
+ * as dftu_lazyframe_asof is: the ranges open at the current point go to disk
+ * when they pass a quarter of it, and the pairs of one point leave in morsels
+ * within the budget.
  * Ownership and error behavior are those of dftu_lazyframe_asof. */
 DFTU_EXPORT dftu_lazyframe* dftu_lazyframe_interval(
     const dftu_lazyframe* lf, const dftu_lazyframe* other, const char* point,

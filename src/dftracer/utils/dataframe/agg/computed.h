@@ -45,9 +45,22 @@ inline bool is_missing(const Series* c) { return c == nullptr || !c->valid(); }
 /// The roots of `c`, none for a null `c`.
 dstd::Result<Computed> compile_computed(const AggComputed* c);
 
+/// The rows of a group-by: those of a key, else of a value column, else of
+/// `computed`, which can be null.
+std::int64_t fold_rows(dstd::Span<const Series* const> keys,
+                       dstd::Span<const Series* const> values,
+                       const Computed* computed);
+
 /// @ref group_agg over `values` some of which @p computed supplies. With no key
-/// it stays in memory.
+/// it goes to disk only for an exact quantile or the time of intervals, as no
+/// other state of one group gets smaller there.
 dstd::Result<DataFrame> group_agg_computed(
+    dstd::Span<const Series* const> keys,
+    dstd::Span<const Series* const> values, dstd::Vector<AggSpec> specs,
+    dstd::Span<const dstd::String> key_names, const AggComputed& computed);
+
+/// The same, with an OutOfMemory error where that goes to disk.
+dstd::Result<DataFrame> group_agg_computed_in_memory(
     dstd::Span<const Series* const> keys,
     dstd::Span<const Series* const> values, dstd::Vector<AggSpec> specs,
     dstd::Span<const dstd::String> key_names, const AggComputed& computed);

@@ -179,11 +179,27 @@ struct FrontBytes {
 FrontBytes agg_front_bytes(const AggState& st, std::size_t n,
                            std::size_t loose);
 
-/// A state of the one group `g` of `st` that holds only the values [begin, end)
-/// that the exact-quantile `slot` keeps, for a group too large to copy whole.
-/// With `rest` it also holds all the group has but its kept values, of any
-/// slot. Pieces that cover the values of every slot, one of them with `rest`,
-/// merge in any order to the content of @ref agg_extract_group.
+/// Items of one growing slot of a group: what it keeps for exact quantiles,
+/// unbounded lists, sets and points in time, which has as many items as the
+/// rows gave. @ref agg_each_growing numbers the slots.
+struct AggItems {
+    std::size_t slot = 0;
+    std::size_t begin = 0;
+    std::size_t end = 0;
+    /// What a copy of them takes, its container included.
+    std::size_t bytes = 0;
+};
+/// The items of group `g` after `last`, of at most `limit` bytes or else one
+/// alone. None after the last ones; a default `last` starts at the first.
+dstd::Optional<AggItems> agg_next_items(const AggState& st, std::size_t g,
+                                        const AggItems& last,
+                                        std::size_t limit);
+
+/// A state of the one group `g` of `st` that holds only the items [begin, end)
+/// of the growing `slot`, for a group too large to copy whole. With `rest` it
+/// also holds all the group has outside its growing slots. Pieces that cover
+/// the items of every slot, one of them with `rest`, merge in any order to the
+/// content of @ref agg_extract_group.
 dstd::Result<AggStatePtr> agg_extract_slice(const AggState& st, std::int64_t g,
                                             std::size_t slot, std::size_t begin,
                                             std::size_t end, bool rest);
@@ -212,6 +228,42 @@ using SortedValues =
 dstd::Result<void> agg_finalize_sorted(const AggState& st, std::size_t slot,
                                        std::size_t count, SortedValues next,
                                        dstd::Span<dstd::Optional<double>> row);
+
+/// The type whose texts the set of spec `spec` holds: String for text, for a
+/// set that gives one joined text and for one that saw no value.
+TypeId agg_set_value_type(const AggState& st, std::size_t spec);
+/// The type of the items that the typed set of spec `spec` gives.
+DataType agg_set_item_type(const AggState& st, std::size_t spec);
+/// The values of `texts`, items of that set, as a column of that type.
+dstd::Result<Series> agg_set_items(const AggState& st, std::size_t spec,
+                                   dstd::Span<const dstd::StringView> texts);
+
+/// A walk over the changes of the depth of some intervals in the order of time,
+/// one for each time.
+class DepthSweep {
+   public:
+    void add(std::uint64_t time, std::int64_t change) {
+        if (depth_ > 0) busy_ += time - last_;
+        depth_ += change;
+        if (depth_ > 0)
+            peak_ = std::max(peak_, static_cast<std::uint64_t>(depth_));
+        last_ = time;
+    }
+    /// The time that the intervals cover, and the most of them at once.
+    std::uint64_t busy() const { return busy_; }
+    std::uint64_t peak() const { return peak_; }
+
+   private:
+    std::int64_t depth_ = 0;
+    std::uint64_t last_ = 0;
+    std::uint64_t busy_ = 0;
+    std::uint64_t peak_ = 0;
+};
+
+/// What the occupancy spec `s` of `st` gives for group `g`, whose points
+/// `sweep` has seen.
+double agg_occupancy(const AggState& st, std::size_t s, std::int64_t g,
+                     const DepthSweep& sweep);
 
 // Give the leading key columns of `out` their input `types` back where the
 // fold keyed a narrow number by its 64-bit form.
@@ -291,8 +343,9 @@ std::size_t agg_cell_bytes(const AggState& st);
 /// What a state holds that is of no one group.
 std::size_t agg_fixed_bytes(const AggState& st);
 
-/// The part of agg_approx_bytes in the values that lists and sets keep, which
-/// grows with the rows and not with the groups alone.
+/// The part of agg_approx_bytes in the values that lists and sets keep and in
+/// the points of intervals, which grows with the rows and not with the groups
+/// alone.
 std::size_t agg_item_bytes(const AggState& st);
 
 /// The part of agg_approx_bytes in the table of the dyn names.
@@ -301,9 +354,19 @@ std::size_t agg_name_bytes(const AggState& st);
 /// The bytes that one group holds outside its cells, but for the memory that
 /// its UDAF states allocate.
 struct AggInner {
-    /// The values that the exact quantiles keep.
+    /// What its growing slots hold (see @ref AggItems).
     std::size_t values = 0;
     std::size_t rest = 0;
+    /// What a copy of `values` takes, which has no spare room.
+    std::size_t copied = 0;
+    /// The largest item of them.
+    std::size_t item = 0;
+    /// The most that a slice of them takes, of `limit` bytes or one item. It
+    /// counts spare room, which fills with no change of the pool.
+    std::size_t slice(std::uint64_t limit) const {
+        return static_cast<std::size_t>(std::min<std::uint64_t>(
+            std::max(values, copied), std::max<std::uint64_t>(limit, item)));
+    }
 };
 AggInner agg_inner_bytes(const AggState& st, std::size_t g);
 /// A bound of the bytes that a group of `st` holds so: the longest cell of each
@@ -431,7 +494,7 @@ struct StateBytes {
     /// The most bytes of one group outside its cells at the last walk, or a
     /// little more when that is small.
     std::uint64_t widest = 0;
-    /// The same with at most `limit` bytes of its values for exact quantiles.
+    /// The same with one slice of its growing slots.
     std::uint64_t piece = 0;
     /// As in @ref AggSketches, for all states.
     std::uint64_t spread = 0;
@@ -454,8 +517,7 @@ struct StateBytes {
     }
     /// The most bytes that a group holds outside its cells.
     std::uint64_t most_inner() const { return bound_of(widest); }
-    /// The same in a blob, with the values for exact quantiles cut as in
-    /// `piece`.
+    /// The same in a blob, with the growing slots cut as in `piece`.
     std::uint64_t most_piece() const {
         return dstd::bits::add_sat(bound_of(piece), most_spread);
     }
@@ -603,12 +665,10 @@ AggWindowProbe& agg_window_probe();
 
 /// Limits of size that a test lowers; 0 for the real one.
 struct AggSizeProbe {
-    /// The values of one list in a stored state.
+    /// The values of one list or set in a stored state.
     std::atomic<std::uint64_t> list{0};
     /// The values of all lists of one result column.
     std::atomic<std::uint64_t> list_column{0};
-    /// The bytes of one group in a run of an AggSpiller.
-    std::atomic<std::uint64_t> run_group{0};
 };
 AggSizeProbe& agg_size_probe();
 #endif
@@ -736,6 +796,10 @@ bool in_place_keep(const Series& c);
 /// layout, any other type FLAT, whole or in chunks.
 bool read_in_place(const dftu_series& c);
 
+/// The rows of `c` as a FLAT column. An InvalidArgument error when it has none,
+/// such as with a dictionary code out of range.
+dstd::Result<Series> flat_copy(const Series& c);
+
 /// The rows of `in` as a FLAT column, shared when it is one. A `key` held by
 /// reference stays as it is.
 dstd::Result<Series> flat_or_ref(const Series& in, bool key);
@@ -850,6 +914,12 @@ inline std::size_t agg_param_k(double param, std::size_t fallback) {
         2.0;
     return param >= 1.0 && param < LIMIT ? static_cast<std::size_t>(param)
                                          : fallback;
+}
+
+/// Whether `op` is one of the four aggregates of the time of intervals.
+inline bool agg_is_occupancy(AggOp op) {
+    return op == AggOp::Busy || op == AggOp::Concurrency ||
+           op == AggOp::Utilization || op == AggOp::Active;
 }
 
 /// Whether `op` is one of the three bitwise reductions.
@@ -1015,6 +1085,17 @@ inline void replace_text(dstd::String& old, dstd::StringView text) {
     dstd::String fresh(text);
     old.swap(fresh);
 }
+
+/// Two numbers that say the place of an item, the first one before the second.
+/// Items with the same two are in the order of their texts.
+struct ItemWords {
+    std::uint64_t first = 0;
+    std::uint64_t second = 0;
+};
+/// For an item of a set with the @ref agg_set_value_type `type`.
+ItemWords agg_set_words(TypeId type, dstd::StringView text);
+/// For an item of a ListSorted.
+ItemWords agg_list_words(const OrderKey& by);
 
 using ListItem = dstd::Pair<OrderKey, dstd::String>;
 using ListItems = dstd::Vector<ListItem>;
@@ -2440,9 +2521,7 @@ class AggState : public dstd::HeapObject {
         n_occ = 0;
         for (std::size_t s = 0; s < specs.size(); ++s) {
             const AggSpec& sp = specs[s];
-            if (sp.op != AggOp::Busy && sp.op != AggOp::Concurrency &&
-                sp.op != AggOp::Utilization && sp.op != AggOp::Active)
-                continue;
+            if (!agg_is_occupancy(sp.op)) continue;
             const std::uint64_t cell = static_cast<std::uint64_t>(sp.param);
             int slot = find_slot(n_occ, [&](std::size_t k) {
                 return occ_val_col[k] == sp.value_col &&
@@ -3450,6 +3529,29 @@ class AggState : public dstd::HeapObject {
         udaf_adopt(other);
     }
 };
+
+/// Calls `each(cells, stride, i)` for each growing slot, in the order of their
+/// numbers: cell `i` of each group in the member `cells`, which has `stride` of
+/// them a group. The bounded lists are not among them.
+template <class Each>
+void agg_each_growing(const AggState& st, Each&& each) {
+    for (std::size_t i = 0; i < st.n_qv; ++i) each(&AggState::qv, st.n_qv, i);
+    for (std::size_t i = 0; i < st.n_lst; ++i)
+        if (st.lst_k[i] == 0) each(&AggState::lst, st.n_lst, i);
+    for (std::size_t i = 0; i < st.n_set; ++i)
+        each(&AggState::sets, st.n_set, i);
+    for (std::size_t i = 0; i < st.n_occ; ++i)
+        each(&AggState::occ_deltas, st.n_occ, i);
+}
+
+/// The items of a growing cell by index: a table has them in an array too.
+template <class Cell>
+const auto& agg_items_of(const Cell& cell) {
+    if constexpr (requires { cell.bucket_count(); })
+        return cell.values();
+    else
+        return cell;
+}
 
 /// `st` with its light accumulators folded into fstats (a representation
 /// change only, so a const reader may ask for it).

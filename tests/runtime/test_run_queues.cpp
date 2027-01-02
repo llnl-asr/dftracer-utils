@@ -3,6 +3,7 @@
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/thread.h>
 #include <dftracer/utils/dstd/vector.h>
+#include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/runtime/scheduler/run_queues.h>
 #include <doctest/doctest.h>
 
@@ -30,9 +31,11 @@ TEST_SUITE("RunQueues") {
         std::size_t next_out = 0;
         std::size_t next_in = 0;
         for (int round = 0; round < 40; ++round) {
-            for (int i = 0; i < 100; ++i) queue.push(token(next_in++));
+            for (std::size_t i = 0; i < InjectQueue::START_CAPACITY / 8; ++i)
+                queue.push(token(next_in++));
             std::size_t count = 0;
-            while (queue.size_approx() > 10 * static_cast<std::size_t>(round) &&
+            while (queue.size_approx() >
+                       200 * static_cast<std::size_t>(round) &&
                    (count = queue.pop_batch(out, 64)) != 0) {
                 for (std::size_t i = 0; i < count; ++i) {
                     REQUIRE(value_of(out[i]) == next_out++);
@@ -47,6 +50,19 @@ TEST_SUITE("RunQueues") {
         CHECK(next_out == next_in);
         CHECK(queue.size_approx() == 0);
         CHECK(queue.pop_batch(out, 64) == 0);
+    }
+
+    TEST_CASE("an inject queue takes no memory until its first ring is full") {
+        const auto held = [] {
+            return memory::detail::Manager::get().general().live();
+        };
+        InjectQueue queue;
+        const auto before = held();
+        for (std::size_t i = 0; i < InjectQueue::START_CAPACITY; ++i)
+            queue.push(token(i));
+        CHECK(held() == before);
+        queue.push(token(InjectQueue::START_CAPACITY));
+        CHECK(held() > before);
     }
 
     TEST_CASE(

@@ -162,7 +162,7 @@ class GroupByDynamicCursor : public EndingCursor {
         }
         ops::GroupByOp& op = *stages_.front().op;
         if (!sent_ || !op.empty()) {
-            auto making = memory_->run([&](bool has_waited) {
+            auto making = memory_->loop().run([&](bool has_waited) {
                 auto more = op.make_piece(max_rows, has_waited);
                 limit();
                 return more;
@@ -225,13 +225,15 @@ class GroupByDynamicCursor : public EndingCursor {
                                                     dstd::StringView what) {
         std::uint64_t got = 0;
         if (want == 0) co_return got;
-        auto asking = memory_->run([&](bool has_waited) -> dstd::Result<bool> {
-            const auto room = memory_->room(least, want, what, has_waited);
-            limit();
-            if (!room) return room.error();
-            got = room->value_or(0);
-            return room->has_value();
-        });
+        auto asking =
+            memory_->loop().run([&](bool has_waited) -> dstd::Result<bool> {
+                const auto room =
+                    memory_->loop().room(least, want, what, has_waited);
+                limit();
+                if (!room) return room.error();
+                got = room->value_or(0);
+                return room->has_value();
+            });
         auto asked = co_await std::move(asking);
         if (!asked) co_return asked.error();
         co_return got;
@@ -298,7 +300,7 @@ class GroupByDynamicCursor : public EndingCursor {
         if (listed_ >= std::numeric_limits<std::int64_t>::min() + period_)
             stages_.front().op->close_through(listed_ - period_);
         for (std::size_t s = 0; s < stages_.size(); ++s) {
-            auto folding = memory_->run([&](bool has_waited) {
+            auto folding = memory_->loop().run([&](bool has_waited) {
                 return stages_[s].op->advance(has_waited);
             });
             auto folded = co_await std::move(folding);

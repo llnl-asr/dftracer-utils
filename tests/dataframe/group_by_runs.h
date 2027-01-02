@@ -5,6 +5,7 @@
 #include <dataframe/builders_types.h>
 #include <dataframe/frame_values.h>
 #include <dataframe/heap_room.h>
+#include <dataframe/peak_sampler.h>
 #include <dftracer/utils/dataframe/internal/byte_writer.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/lazy/common.h>
@@ -24,12 +25,14 @@
 #include <doctest/doctest.h>
 #include <scoped_env.h>
 #include <span_list.h>
+#include <spill_folders.h>
 #include <task_result.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -105,6 +108,7 @@ struct Forced {
         ops::group_by_probe().piece_limit = 0;
         ops::group_by_probe().refused_outputs = 0;
         ops::group_by_probe().refused_merges = 0;
+        ops::group_by_probe().refused_samples = 0;
         ops::group_by_probe().output_room = 0;
     }
     Forced(const Forced&) = delete;
@@ -345,6 +349,80 @@ inline std::int64_t key_beside_zero() {
         if (dftu_utils_test::ok(op->finish_next(1))->num_rows() == 2)
             return other;
     }
+}
+
+/// A part never splits, and its sort has the least room that it can go with.
+struct OneLevel : Forced {
+    explicit OneLevel(std::uint64_t sort_bytes = 1) {
+        ops::group_by_probe().max_depth = 0;
+        ops::group_by_probe().sort_bytes = sort_bytes;
+    }
+};
+
+inline const dstd::Vector<dstd::String> NO_KEYS{};
+
+/// The groups of a plan in the order of their keys.
+inline dstd::Result<DataFrame> lazy_groups(const DataFrame& in,
+                                           dstd::Span<const dstd::String> keys,
+                                           dstd::Vector<GroupAgg> aggs,
+                                           std::uint64_t budget) {
+    dstd::Vector<dstd::String> by(keys.begin(), keys.end());
+    auto got = collected(scan(in, {1000})
+                             .group_by(std::move(by), std::move(aggs))
+                             .memory_budget(budget),
+                         4096);
+    if (!got || keys.empty()) return got;
+    return by_key(*got);
+}
+
+/// The same groups of the table in memory.
+inline DataFrame table_groups(const DataFrame& in,
+                              dstd::Span<const dstd::String> keys,
+                              dstd::Span<const GroupAgg> aggs) {
+    using dftu_utils_test::ok;
+    return keys.empty() ? ok(in.reduce(aggs))
+                        : by_key(ok(in.group_by(keys, aggs)));
+}
+
+/// Checks that the one group of all rows is sorted on disk one time, and keeps
+/// to `budget` until it leaves.
+inline void check_one_group_peak(const DataFrame& in,
+                                 dstd::Span<const GroupAgg> aggs,
+                                 std::int64_t morsel, std::size_t budget) {
+    const DataFrame want = table_groups(in, NO_KEYS, aggs);
+    const SpillDir dir;
+    std::size_t start = 0;
+    dstd::Optional<dftu_utils_test::PeakSampler> sampler;
+    const LazyFrame plan = scan(in, {morsel},
+                                [&](std::int64_t i) -> dstd::Result<void> {
+                                    if (i == 0) {
+                                        start = dftu_utils_test::live();
+                                        sampler.emplace();
+                                    }
+                                    return {};
+                                })
+                               .group_by(NO_KEYS, {aggs.begin(), aggs.end()})
+                               .memory_budget(budget);
+    const Counts before;
+    const DataFrame got = dftu_utils_test::ok(collected(plan, morsel));
+    const std::size_t most = sampler->stop() - start;
+    CAPTURE(most);
+    CHECK(most <= budget * 5 / 4);
+    CHECK(before.since().sorted == 1);
+    check_same(got, want);
+}
+
+/// Fills the first folder, which sends the files of the one group to the next,
+/// and lets the second one fail from then on.
+inline void fill_folders(dftu_utils_test::SpillFolders& folders,
+                         const DataFrame& in, dstd::Span<const GroupAgg> aggs,
+                         std::uint64_t budget, const DataFrame& want) {
+    folders.first.room = 16 << 10;
+    check_same(dftu_utils_test::ok(lazy_groups(
+                   in, NO_KEYS, {aggs.begin(), aggs.end()}, budget)),
+               want);
+    CHECK(folders.first.refused > 0);
+    folders.second.error = EIO;
 }
 
 }  // namespace dftracer::utils::dataframe::group_runs

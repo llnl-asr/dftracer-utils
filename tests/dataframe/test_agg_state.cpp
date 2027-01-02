@@ -6547,7 +6547,7 @@ TEST_CASE("the price of some rows is that of a copy of them") {
     }
 }
 
-TEST_CASE("lists of more values than a count can hold are an error") {
+TEST_CASE("lists and sets of more values than a count holds are an error") {
     dstd::Vector<std::int64_t> ids(100), values(100);
     std::iota(values.begin(), values.end(), std::int64_t{1});
     for (std::size_t i = 0; i < ids.size(); ++i)
@@ -6560,13 +6560,15 @@ TEST_CASE("lists of more values than a count can hold are an error") {
                             dstd::Vector<const Series*>{&v}, {spec}));
     };
     const AggSpec list{AggOp::ListSorted, 0, "l", 0.0, 0};
-    for (const std::uint64_t limit : {49, 50}) {
-        const AggStatePtr st = fold(list);
-        agg_size_probe().list = limit;
-        const auto blob = agg_serialize(*st, true);
-        agg_size_probe().list = 0;
-        CHECK(blob.has_value() == (limit == 50));
-    }
+    for (const AggSpec& spec : {list, AggSpec{AggOp::SetUnion, 0, "l"}})
+        for (const std::uint64_t limit : {49, 50}) {
+            INFO("op " << static_cast<int>(spec.op));
+            const AggStatePtr st = fold(spec);
+            agg_size_probe().list = limit;
+            const auto blob = agg_serialize(*st, true);
+            agg_size_probe().list = 0;
+            CHECK(blob.has_value() == (limit == 50));
+        }
     for (const AggSpec& spec :
          {list, AggSpec{AggOp::Hist, 0, "l"},
           AggSpec{AggOp::ApproxTopK, 0, "l", 50},

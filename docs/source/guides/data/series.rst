@@ -450,6 +450,7 @@ Select and test rows
          order = dur.argsort()         # Int64 row order; df.take(order) reorders a frame
          worst = dur.top_k(10)         # also bottom_k(k), reverse()
          first10 = dur.head(10)
+         part = dur.slice(20, 5)       # shares the values, also those of a list, map or struct
          mask = dur.is_in(other)       # also isna(), notna(), is_nan(), is_finite(), is_infinite()
          nonnull = dur.drop_nulls()
          sorted_ok = dur.is_sorted()   # also compare(other)
@@ -465,6 +466,7 @@ Select and test rows
          Series order = dur.argsort();  // Int64 row order for take()
          Series worst = dur.top_k(10);
          Series first10 = dur.head(10);
+         Series part = dur.slice(20, 5);  // shares the values, as in Python
          Series mask = dur.is_in(other);
          Series nonnull = dur.drop_nulls();
          bool sorted_ok = dur.is_sorted();

@@ -62,18 +62,23 @@ set(DATAFRAME_TEST_SOURCES test_mask.cpp test_series.cpp test_series_math_bitwis
                            test_validate.cpp test_reader_probe.cpp
                            test_plugin_frame.cpp test_udf_adapter.cpp
                            test_timestamp_histogram.cpp test_tz.cpp
-                           test_tz_kernels.cpp test_step_room.cpp test_fallible_storage.cpp)
+                           test_tz_kernels.cpp test_step_room.cpp test_fallible_storage.cpp
+                           test_value_writer.cpp)
 # They read counters that exist only when DFTRACER_UTILS_TEST_PROBES is ON.
 if(DFTRACER_UTILS_TEST_PROBES)
   list(APPEND DATAFRAME_TEST_SOURCES test_group_windows.cpp test_group_op.cpp
                                      test_group_memory.cpp
+                                     test_group_lists.cpp
+                                     test_group_points.cpp
                                      test_group_refused.cpp
                                      test_rows_refused.cpp test_first_error.cpp
                                      test_group_dynamic.cpp
                                      test_spill_full_disk.cpp
                                      test_spool_gather.cpp
                                      test_eager_budget.cpp
-                                     test_query_run.cpp)
+                                     test_eager_joins.cpp
+                                     test_query_run.cpp
+                                     test_join_room.cpp)
 endif()
 # Under a sanitizer or in WebAssembly it takes half an hour, and its counts say
 # nothing new.
@@ -134,6 +139,8 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
                    "a spilled join in order under*"
                    "a nest splits the keys of a bucket*"
                    "text chunks that a gather joins*")
+  elseif(bin_exec STREQUAL "test_eager_joins")
+    set(slow_cases "a join by one key of*" "an outer*" "a join by order of*")
   elseif(bin_exec STREQUAL "test_group_windows")
     set(slow_cases "views folded by window equal a flat copy*"
                    "a cap that refuses the flat copy still*")
@@ -169,6 +176,7 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
   endif()
   # Too slow under a sanitizer for one time limit.
   set(part_ends)
+  set(slow_part_ends)
   if(bin_exec STREQUAL "test_spill"
      AND (DFTRACER_UTILS_ENABLE_TSAN OR DFTRACER_UTILS_ENABLE_ASAN
           OR DFTRACER_UTILS_ENABLE_UBSAN))
@@ -176,7 +184,8 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
   elseif(bin_exec STREQUAL "test_rows_refused"
          AND (DFTRACER_UTILS_ENABLE_TSAN OR DFTRACER_UTILS_ENABLE_ASAN
               OR DFTRACER_UTILS_ENABLE_UBSAN))
-    set(part_ends 3 4 21 22 23 24)
+    set(part_ends 3 4 23 24 25 26 31 32 33)
+    set(slow_part_ends 2 20 21 22)
   elseif(bin_exec STREQUAL "test_group_refused"
          AND (DFTRACER_UTILS_ENABLE_TSAN OR DFTRACER_UTILS_ENABLE_ASAN
               OR DFTRACER_UTILS_ENABLE_UBSAN))
@@ -244,7 +253,8 @@ foreach(test_file ${DATAFRAME_TEST_SOURCES})
     add_heap_tests(
       dataframe/${bin_exec} ${target_name}
       PART_ENDS ${part_ends}
-      DEBUG_PART_ENDS 3 4 21 22 23 24
+      DEBUG_PART_ENDS 3 4 23 24 25 26 31 32 33
+      SLOW_PART_ENDS ${slow_part_ends}
       SLOW_ON_DEBUG
       "*of four threads*,*plan with*files*,*of a group transform*")
   endif()

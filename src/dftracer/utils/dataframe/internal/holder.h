@@ -47,6 +47,11 @@ struct Reply {
  */
 class Holder final : public memory::detail::Reclaimer {
    public:
+    /// What an operation may always take, also past a smaller budget.
+    static constexpr std::uint64_t LEAST_FLOOR = std::uint64_t{64} << 10;
+    /// The same under a large budget, of which it is an eighth at most.
+    static constexpr std::uint64_t MOST_FLOOR = std::uint64_t{1} << 20;
+
     /// Whether a spill can leave memory. Asked once, before the first spill.
     using CanSpill = bool (*)();
 
@@ -81,6 +86,8 @@ class Holder final : public memory::detail::Reclaimer {
     /// Adds `bytes` of work when the budgets of the operation and of the query
     /// have them free, and the process twice as much. It asks no other holder.
     bool add_spare(std::uint64_t bytes) noexcept;
+    /// Gives back `bytes` of add_spare() before the step ends.
+    void drop_spare(std::uint64_t bytes) noexcept;
 
     /// After Answer::Wait, waits until the hard limit has room for `bytes`, or
     /// for its end. Granted: the next ask() for it says Yes when no hold() came

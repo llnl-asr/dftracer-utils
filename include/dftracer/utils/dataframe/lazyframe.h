@@ -889,8 +889,9 @@ class LazyFrame {
     /// `outer` keeps an unmatched row once with null right values. The output
     /// keeps every column of this plan, then those of `other` but `lo`, `hi`
     /// and `by`. Runs as asof does: sorted and merged under the plan's budget,
-    /// holding the ranges that are open at the current point (the output of
-    /// one point is cut into morsels within the budget).
+    /// holding the ranges that are open at the current point, which go to disk
+    /// when they pass a quarter of it (the output of one point is cut into
+    /// morsels within the budget).
     LazyFrame interval(LazyFrame other, dstd::String point, dstd::String lo,
                        dstd::String hi, dstd::Vector<dstd::String> by,
                        bool outer = false) const;

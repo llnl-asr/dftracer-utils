@@ -39,6 +39,7 @@ class SpillFolders {
         std::atomic<int> create_error{0};
         std::atomic<int> cut_error{0};
         std::atomic<int> close_error{0};
+        std::atomic<int> map_error{0};
         std::atomic<int> creates{0};
         std::atomic<int> closes{0};
     };
@@ -105,6 +106,8 @@ class SpillFolders {
             case Step::Close:
                 ++folder.closes;
                 return folder.close_error.load();
+            case Step::Map:
+                return folder.map_error.load();
         }
         return 0;
     }

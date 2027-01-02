@@ -6,14 +6,15 @@
 
 namespace dftracer::utils::runtime::scheduler {
 
+InjectQueue::InjectQueue() { grow_locked(START_CAPACITY); }
+
 void InjectQueue::grow_locked(std::size_t needed) {
     const std::size_t size = size_.load(std::memory_order_relaxed);
     if (size + needed <= ring_.size()) return;
     // The ring outlives the pool scope of whoever made it grow.
     memory::detail::Scope bookkeeping{memory::detail::Manager::get().general(),
                                       nullptr};
-    dstd::Vector<void*> bigger(std::max<std::size_t>(
-        {std::size_t{512}, ring_.size() * 2, size + needed}));
+    dstd::Vector<void*> bigger(std::max(ring_.size() * 2, size + needed));
     for (std::size_t i = 0; i < size; ++i) {
         bigger[i] = ring_[(head_ + i) % ring_.size()];
     }

@@ -2,10 +2,12 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <dataframe/cap_guard.h>
 #include <dftracer/utils/common/constants.h>
+#include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/memory_config.h>
 #include <dftracer/utils/dataframe/internal/governor.h>
 #include <dftracer/utils/dataframe/internal/holder.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
+#include <dftracer/utils/dataframe/internal/step_loop.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/string.h>
@@ -534,6 +536,23 @@ TEST_CASE("spare room is within each budget and asks no other holder") {
     CHECK(slot.take_request() == 0);
 }
 
+TEST_CASE("spare room goes back before the step ends") {
+    Query query(1024 * MIB, 0);
+    Holder h("op", 16 * MIB, on_disk);
+    h.settle();
+    h.hold({10 * MIB, 0, 0});
+    REQUIRE(h.ask(MIB, MIB).answer == Answer::Yes);
+    for (int i = 0; i < 4; ++i) {
+        REQUIRE(h.add_spare(4 * MIB));
+        CHECK(h.bytes() == 15 * MIB);
+        h.drop_spare(4 * MIB);
+        CHECK(h.bytes() == 11 * MIB);
+    }
+    // The work of the step stays promised.
+    CHECK(h.ask(4 * MIB, 4 * MIB).answer == Answer::Yes);
+    CHECK(h.bytes() == 15 * MIB);
+}
+
 TEST_CASE("a neighbour that never answers does not let a holder grow on") {
     Query query(64 * MIB, 64 * MIB);
     Holder asleep("asleep", 64 * MIB, on_disk);
@@ -711,6 +730,78 @@ TEST_CASE("a spill write asks for what its promise lacks past the budget") {
     CHECK(refused.error().condition() == dstd::Condition::OutOfMemory);
 }
 
+TEST_CASE("a spool writes and reads beside its promise") {
+    const Text row(4 * MIB);
+    const auto files_of = [] {
+        return dstd::make_shared<spill::RunFiles>(1, 0);
+    };
+    for (const bool shares_a_file : {false, true}) {
+        CAPTURE(shares_a_file);
+        // Room for the copies once, so the promise and a second ask do not fit.
+        Query query(0, 0, 16 * MIB);
+        Holder h("op", 0, on_disk);
+        REQUIRE(h.ask(14 * MIB, 14 * MIB).answer == Answer::Yes);
+        h.settle();
+        h.hold({0, 0, 14 * MIB});
+        // A spool of its own keeps the first morsel in memory.
+        const auto add = [&](spill::Spool& spool) {
+            dstd::Result<void> added;
+            for (int i = 0; added && i < 2; ++i) {
+                dstd::Vector<Series> columns;
+                columns.push_back(row.columns[0].share());
+                added = spool.add(std::move(columns), 1);
+            }
+            return added;
+        };
+        const auto read_all = [](spill::Spool& spool) -> dstd::Result<int> {
+            DFTRACER_UTILS_TRY(const auto reader, spool.reader());
+            for (int rows = 0;; ++rows) {
+                DFTRACER_UTILS_TRY(const auto read,
+                                   dftu_utils_test::run_here(reader->next(1)));
+                if (!read) return rows;
+            }
+        };
+        const auto files = files_of();
+        spill::Spool alone(0);
+        spill::Spool alone_in_file(0, files_of());
+        const auto refused = add(shares_a_file ? alone_in_file : alone);
+        REQUIRE_FALSE(refused);
+        CHECK(refused.error().condition() == dstd::Condition::OutOfMemory);
+
+        spill::Spool own(0);
+        own.set_promise(&h.promise());
+        files->set_promise(&h.promise());
+        spill::Spool in_file(0, files);
+        spill::Spool& spool = shares_a_file ? in_file : own;
+        REQUIRE(add(spool));
+        CHECK(h.promise().bytes() == 14 * MIB);
+        const memory::Reservation other = PoolAccess::reserve(
+            memory::detail::current_pool(),
+            static_cast<std::size_t>(Query::hard_left() - 2 * MIB));
+        const auto read = read_all(spool);
+        REQUIRE(read);
+        CHECK(*read == 2);
+        own.set_promise(nullptr);
+        files->set_promise(nullptr);
+        CHECK_FALSE(read_all(spool));
+    }
+}
+
+TEST_CASE("a spool counts what it keeps for each small write") {
+    constexpr std::int64_t WRITES = 4096;
+    spill::Spool spool(0);
+    for (std::int64_t i = 0; i < WRITES; ++i) {
+        dstd::Vector<Series> columns;
+        columns.push_back(Series::flat_i64(&i, 1));
+        REQUIRE(spool.add(std::move(columns), 1));
+    }
+    // It keeps the first one.
+    CHECK(spool.memory_bytes() == sizeof(std::int64_t));
+    CHECK(spool.spillable_bytes() == sizeof(std::int64_t));
+    // The place of each write in the file.
+    CHECK(spool.resident_bytes() >= WRITES * sizeof(std::uint64_t));
+}
+
 TEST_CASE("a run with a promise is cut where its rows find no room") {
     constexpr std::int64_t ROWS = 64;
     const dstd::Vector<dstd::String> values(ROWS, dstd::String(128 * KIB, 'v'));
@@ -744,4 +835,124 @@ TEST_CASE("a run with a promise is cut where its rows find no room") {
     }
     CHECK(rows == ROWS);
     CHECK(morsels > 1);
+}
+
+namespace {
+
+// Data that one spill frees.
+struct Kept final : Offer {
+    Holder::Room held() const noexcept override { return {data, data, 0}; }
+    bool is_settled() const noexcept override { return false; }
+    std::uint64_t next_spill() const noexcept override { return data; }
+    dstd::Result<void> spill() override {
+        ++spills;
+        if (is_broken)
+            return common::make_error(common::ErrorCode::InvalidArgument,
+                                      "broken");
+        if (!is_stuck) data = 0;
+        return {};
+    }
+
+    std::uint64_t data = 0;
+    int spills = 0;
+    bool is_broken = false;
+    // A spill frees nothing.
+    bool is_stuck = false;
+};
+
+using Price = dstd::Result<dstd::Optional<StepLoop::Ask>>;
+
+}  // namespace
+
+TEST_CASE("a step that spills asks for its new price") {
+    Query query(16 * MIB);
+    Kept kept;
+    StepLoop loop("op", 16 * MIB, kept, false, on_disk);
+    kept.data = 15 * MIB;
+    loop.hold();
+    int asks = 0;
+    const auto price = [&]() -> Price {
+        ++asks;
+        const std::uint64_t bytes = kept.data != 0 ? 4 * MIB : MIB;
+        return dstd::Optional<StepLoop::Ask>({bytes, bytes, "work"});
+    };
+    SUBCASE("with what the spill left") {
+        const auto got = loop.step(price, false);
+        REQUIRE(got);
+        REQUIRE(*got);
+        CHECK(**got == MIB);
+        CHECK(asks == 2);
+        CHECK(kept.spills == 1);
+    }
+    SUBCASE("and ends with the error of the spill") {
+        kept.is_broken = true;
+        const auto got = loop.step(price, false);
+        REQUIRE_FALSE(got);
+        CHECK(got.error().is(dstd::Condition::InvalidArgument));
+        CHECK(asks == 1);
+    }
+    SUBCASE("and ends when no step is left") {
+        const auto got = loop.step(
+            [&]() -> Price {
+                return kept.data == 0 ? Price(dstd::nullopt) : price();
+            },
+            false);
+        REQUIRE(got);
+        CHECK_FALSE(*got);
+        CHECK(asks == 1);
+        CHECK(kept.spills == 1);
+    }
+}
+
+TEST_CASE("room that a loop gave is counted until its rows are held") {
+    Query query(64 * MIB);
+    Kept kept;
+    StepLoop loop("op", 64 * MIB, kept, false, on_disk);
+    const auto got = loop.room(MIB, 8 * MIB, "rows", false);
+    REQUIRE(got);
+    REQUIRE(*got);
+    CHECK(**got == 8 * MIB);
+    CHECK(loop.given() == 8 * MIB);
+    kept.data = 8 * MIB;
+    loop.hold();
+    CHECK(loop.given() == 0);
+    CHECK(loop.bytes() >= 8 * MIB);
+    CHECK(kept.spills == 0);
+}
+
+TEST_CASE("a loop answers the request of another holder one time") {
+    Query query(64 * MIB, 64 * MIB);
+    Kept kept;
+    StepLoop loop("op", 64 * MIB, kept, false, on_disk);
+    kept.data = 48 * MIB;
+    loop.hold();
+    REQUIRE(loop.answer_request());
+    CHECK(kept.spills == 0);
+    Holder other("other", 64 * MIB, on_disk);
+    static_cast<void>(other.ask(56 * MIB, 56 * MIB));
+    CHECK(loop.has_request());
+    REQUIRE(loop.answer_request());
+    CHECK(kept.spills == 1);
+    CHECK_FALSE(loop.has_request());
+    REQUIRE(loop.answer_request());
+    CHECK(kept.spills == 1);
+}
+
+TEST_CASE("a request that no spill can answer ends in an error with a name") {
+    Query query(64 * MIB, 0, 64 * MIB);
+    Kept kept;
+    kept.is_stuck = true;
+    StepLoop loop("op", 64 * MIB, kept, false, on_disk);
+    kept.data = 40 * MIB;
+    loop.hold();
+    dstd::Optional<dstd::Error> error;
+    for (int i = 0; i < 10 && !error; ++i) {
+        Holder other("other", 64 * MIB, on_disk);
+        static_cast<void>(other.ask(32 * MIB, 32 * MIB));
+        const auto got = loop.answer_request();
+        if (!got) error = got.error();
+    }
+    REQUIRE(error);
+    CHECK(dstd::StringView(error->c_str()) ==
+          "op: no memory for 0 bytes to answer another query");
 }

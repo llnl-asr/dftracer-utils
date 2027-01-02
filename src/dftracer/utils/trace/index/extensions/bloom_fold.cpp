@@ -1119,6 +1119,16 @@ BloomFold::Lane BloomFold::open(const trace::views::detail::FoldBatch& batch,
     return lane;
 }
 
+std::uint64_t BloomFold::open_bytes(std::uint64_t cp) const {
+    if (last_state_ && last_state_->chunks.contains(cp)) return 0;
+    return sizeof(ChunkState) +
+           (BV::BfCount + config_.extra_dimensions.size()) *
+               (BloomFilter::optimal_bit_count(
+                    config_.expected_entries_per_chunk,
+                    config_.false_positive_rate) /
+                8);
+}
+
 void BloomFold::observe(const Lane& lane,
                         const trace::views::detail::FoldBatch& batch) {
     const std::size_t before = lane.auto_chunk_->size();

@@ -10,18 +10,26 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstdlib>
 
 namespace dftu_utils_test {
 
+// All workers of a pool start with it. One that starts when a task has to wait
+// takes memory in the middle of a count.
+inline const int FULL_POOLS = ::setenv("DFTRACER_UTILS_ELASTIC", "0", 0);
+
 inline std::size_t live() {
+    [[maybe_unused]] static const auto& started =
+        dftracer::utils::default_runtime();
     return dftracer::utils::memory::detail::Manager::get().root().live();
 }
 
-// The highest live() that a thread polling it, or the end, sees while the
-// object exists.
+// The highest live(), or other `read`, that a thread polling it, or the end,
+// sees while the object exists.
 class PeakSampler {
    public:
-    PeakSampler() : peak_(live()), thread_([this] { run(); }) {
+    explicit PeakSampler(std::size_t (*read)() = live)
+        : read_(read), peak_(read()), thread_([this] { run(); }) {
         started_.wait(false, std::memory_order_acquire);
     }
     ~PeakSampler() { stop(); }
@@ -29,7 +37,7 @@ class PeakSampler {
         if (thread_.joinable()) {
             stop_.store(true, std::memory_order_release);
             thread_.join();
-            peak_ = std::max(peak_.load(), live());
+            peak_ = std::max(peak_.load(), read_());
         }
         return peak_.load(std::memory_order_acquire);
     }
@@ -40,11 +48,12 @@ class PeakSampler {
         started_.notify_one();
         std::size_t high = peak_.load(std::memory_order_relaxed);
         while (!stop_.load(std::memory_order_acquire)) {
-            high = std::max(high, live());
+            high = std::max(high, read_());
             peak_.store(high, std::memory_order_release);
             DFTRACER_UTILS_CPU_PAUSE();
         }
     }
+    std::size_t (*read_)();
     std::atomic<bool> started_{false};
     std::atomic<bool> stop_{false};
     std::atomic<std::size_t> peak_;

@@ -47,6 +47,7 @@ class ByteWriter {
     }
     const char* data() const { return bytes_.data(); }
     std::size_t size() const { return bytes_.size(); }
+    std::size_t capacity() const { return bytes_.capacity(); }
     dstd::RawBuffer<char> take() && { return std::move(bytes_); }
 
    private:

@@ -62,6 +62,10 @@ class Block {
     const std::uint8_t* data() const noexcept { return data_; }
     std::size_t size() const noexcept { return size_; }
     Kind kind() const noexcept { return kind_; }
+    /// Whether borrow() got @p other, which tells whose memory this is.
+    bool is_released_by(Release other) const noexcept {
+        return release_ == other;
+    }
 
    private:
     friend class BlockRef;

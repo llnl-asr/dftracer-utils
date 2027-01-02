@@ -47,6 +47,8 @@ class IndexVisitor {
     /// Drain accumulated work via async ops (e.g. channel send). Suspends
     /// the calling coroutine when downstream is full -- real backpressure
     /// without blocking an executor thread.
+    /// Also called when the reader finds no room under a hard limit: the
+    /// visitor gives back what memory it can.
     virtual coro::CoroTask<dstd::Result<void>> drain_pending() {
         co_return dstd::Result<void>{};
     }

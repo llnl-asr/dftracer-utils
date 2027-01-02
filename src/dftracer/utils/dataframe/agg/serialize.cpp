@@ -428,19 +428,24 @@ constexpr char DYN_LIGHT_MAGIC[4] = {'D', 'F', 'T', 'E'};
 
 namespace {
 
-dstd::Result<void> check_lists(const AggState& st) {
-    std::uint64_t most = LIST_HAS_KINDS - 1;
+dstd::Result<void> check_counts(const AggState& st) {
+    const auto check = [](const auto& slots, dstd::StringView what,
+                          std::uint64_t most) -> dstd::Result<void> {
 #if DFTRACER_UTILS_TEST_PROBES
-    if (const std::uint64_t set = agg_size_probe().list) most = set;
+        if (const std::uint64_t set = agg_size_probe().list) most = set;
 #endif
-    for (const ListItems& items : st.lst)
-        if (items.size() > most)
-            return dstd::Unexpected(dstd::Error::from_format<
-                                    "group_by: a list of one group holds {} "
-                                    "values, more than the {} that a stored "
-                                    "state can hold">(
-                dstd::Condition::InvalidArgument, items.size(), most));
-    return {};
+        for (const auto& items : slots)
+            if (items.size() > most)
+                return dstd::Unexpected(
+                    dstd::Error::from_format<
+                        "group_by: a {} of one group holds {} values, more "
+                        "than the {} that a stored state can hold">(
+                        dstd::Condition::InvalidArgument, what, items.size(),
+                        most));
+        return {};
+    };
+    DFTRACER_UTILS_TRY_VOID(check(st.lst, "list", LIST_HAS_KINDS - 1));
+    return check(st.sets, "set", std::numeric_limits<std::uint32_t>::max());
 }
 
 struct UdafSizes {
@@ -758,7 +763,7 @@ dstd::Result<dstd::String> serialize_state(const AggState& st, bool compact,
                                            std::size_t in_use) {
     const memory::detail::GrantedScope granted;
     DFTRACER_UTILS_TRY_VOID(agg_check(st));
-    DFTRACER_UTILS_TRY_VOID(check_lists(st));
+    DFTRACER_UTILS_TRY_VOID(check_counts(st));
     ByteCount count;
     put_state(count, st, compact);
     UdafSizes sizes;

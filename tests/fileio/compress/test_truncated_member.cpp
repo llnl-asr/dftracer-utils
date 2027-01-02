@@ -49,17 +49,31 @@ dstd::String lines(int n) {
     return s;
 }
 
+using fileio::compress::GzipDecode;
+
+// What is kept of `comp` in a buffer of `out_cap` bytes, which the decode does
+// not write past.
+GzipDecode decode(dstd::Span<const std::uint8_t> comp, std::size_t out_cap,
+                  dstd::String& kept) {
+    constexpr char GUARD = '\x7f';
+    dstd::String out(out_cap + 64, GUARD);
+    std::size_t keep = 0;
+    const auto status = fileio::compress::decode_truncated_member(
+        comp.data(), comp.size(), out.data(), out_cap, keep);
+    CHECK(out.find_first_not_of(GUARD, out_cap) == dstd::String::npos);
+    if (status == GzipDecode::Ok) kept = out.substr(0, keep);
+    return status;
+}
+
+constexpr std::size_t ROOM = std::size_t{4} << 20;
+
 }  // namespace
 
 TEST_CASE("a complete member keeps all output") {
     const auto text = lines(500);
-    const auto comp = gzip(text);
-    dstd::Vector<std::uint8_t> out;
-    auto keep = fileio::compress::decode_truncated_member(comp.data(),
-                                                          comp.size(), out);
-    REQUIRE(keep.has_value());
-    CHECK(*keep == text.size());
-    CHECK(dstd::String(out.begin(), out.begin() + *keep) == text);
+    dstd::String kept;
+    REQUIRE(decode(gzip(text), ROOM, kept) == GzipDecode::Ok);
+    CHECK(kept == text);
 }
 
 TEST_CASE("a cut member keeps the complete lines of the prefix") {
@@ -71,17 +85,14 @@ TEST_CASE("a cut member keeps the complete lines of the prefix") {
             comp.begin(),
             comp.begin() + static_cast<std::ptrdiff_t>(
                                static_cast<double>(comp.size()) * frac));
-        dstd::Vector<std::uint8_t> out;
-        auto keep = fileio::compress::decode_truncated_member(cut.data(),
-                                                              cut.size(), out);
-        REQUIRE(keep.has_value());
+        dstd::String kept;
+        REQUIRE(decode(cut, ROOM, kept) == GzipDecode::Ok);
         const auto kept_lines = static_cast<std::size_t>(
-            std::count(out.begin(), out.begin() + *keep, '\n'));
+            std::count(kept.begin(), kept.end(), '\n'));
         CHECK(kept_lines == reference_complete_lines(cut));
         CHECK(kept_lines > 0);
-        CHECK(out[*keep - 1] == '\n');
-        CHECK(dstd::String(out.begin(), out.begin() + *keep) ==
-              text.substr(0, *keep));
+        CHECK(kept.ends_with('\n'));
+        CHECK(text.starts_with(kept));
     }
 }
 
@@ -89,18 +100,29 @@ TEST_CASE("a cut inside the first line keeps nothing") {
     const dstd::String text(200000, 'x');
     const auto comp = gzip(dstd::fmt<"{}\n">(text));
     dstd::Vector<std::uint8_t> cut(comp.begin(), comp.begin() + 40);
-    dstd::Vector<std::uint8_t> out;
-    auto keep =
-        fileio::compress::decode_truncated_member(cut.data(), cut.size(), out);
-    REQUIRE(keep.has_value());
-    CHECK(*keep == 0);
+    dstd::String kept;
+    REQUIRE(decode(cut, ROOM, kept) == GzipDecode::Ok);
+    CHECK(kept.empty());
+}
+
+TEST_CASE("text that fills the buffer fits, and one byte more does not") {
+    const auto text = lines(5000);
+    const auto whole = gzip(text);
+    dstd::Vector<std::uint8_t> cut(whole.begin(), whole.end() - 8);
+    for (const auto& comp : {whole, cut}) {
+        CAPTURE(comp.size());
+        dstd::String kept;
+        REQUIRE(decode(comp, text.size(), kept) == GzipDecode::Ok);
+        CHECK(kept == text);
+        for (const std::size_t out_cap :
+             {text.size() - 1, text.size() / 2, std::size_t{1}, std::size_t{0}})
+            CHECK(decode(comp, out_cap, kept) == GzipDecode::InsufficientSpace);
+    }
 }
 
 TEST_CASE("invalid deflate data is not recovered") {
     auto comp = gzip(lines(100));
     std::fill(comp.begin() + 10, comp.end(), 0xFF);  // reserved block type
-    dstd::Vector<std::uint8_t> out;
-    CHECK_FALSE(
-        fileio::compress::decode_truncated_member(comp.data(), comp.size(), out)
-            .has_value());
+    dstd::String kept;
+    CHECK(decode(comp, ROOM, kept) == GzipDecode::BadData);
 }

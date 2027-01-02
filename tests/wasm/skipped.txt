@@ -36,6 +36,7 @@ coro/test_process_timers: a forked child's process timers fire and stop
 coro/test_process_timers: a shutdown inside the first use leaves the timers stopped
 coro/test_process_timers: first use after shutdown starts nothing
 coro/test_process_timers: the timer thread stays stopped once shutdown stopped it
+dataframe/test_group_points: a forked child leaves the sort of its parent as it is
 dataframe/test_holder: a fork leaves an open holder usable in both processes
 dataframe/test_op_peak_memory: each op stays within its bound at a small budget
 dataframe/test_query_run: a fork at the first use of the queries leaves a child that works
@@ -179,6 +180,7 @@ dataframe/test_spill: an aggregate drains more runs than files it may open
 dataframe/test_spill: sorts that open their runs at once share the files
 dataframe/test_spill: two sorts at once share the files a process may open
 dataframe/test_spill_full_disk: a file size limit is an error and not the end of the process
+dataframe/test_value_writer: a file size limit is an error at once
 dstd/test_fs: a failed write_file is an error and the next one is whole
 dstd/test_random: random bits need no open file
 dstd/test_random: unique bits differ for each call and need no open file
@@ -206,13 +208,19 @@ trace/writer/test_output_writer: a full disk is an error, keeps the old output a
 trace/writer/test_trace_writer: every call gives the first error
 
 # A result that goes to a mapped file: wasm keeps it in memory
+dataframe/test_collect_spill: a second collect writes no nested values again
 dataframe/test_collect_spill: a single oversized part and an eager sort need a spill file
 dataframe/test_collect_spill: an unusable directory fails naming it and the variable
+dataframe/test_collect_spill: nested columns past the budget are in the file
+dataframe/test_collect_spill: the items of a list keep their file after the list is gone
+dataframe/test_collect_spill: the last part of a collect keeps no items that it does not show
 dataframe/test_eager_budget: a direct call before any runtime reads the memory settings
 dataframe/test_eager_budget: a filtering join past the budget keeps its rows
 dataframe/test_eager_budget: a join past the budget keeps its rows and their order
 dataframe/test_eager_budget: a join with many matches keeps the heap near the budget
 dataframe/test_eager_budget: a list of structs past the budget leaves as columns
+dataframe/test_eager_budget: a lookup of many rows keeps the heap near the budget
+dataframe/test_eager_budget: a lookup past the budget keeps its rows and their order
 dataframe/test_eager_budget: a sample of a column in chunks does not join it
 dataframe/test_eager_budget: an explode of empty lists counts the rows it makes
 dataframe/test_eager_budget: an explode of uneven lists cuts its pieces by the rows they make
@@ -222,16 +230,55 @@ dataframe/test_eager_budget: one long list among short ones is cut out of its sl
 dataframe/test_eager_budget: the dummies of many values stay whole columns
 dataframe/test_eager_budget: the ops that make rows go past the budget to disk
 dataframe/test_eager_budget: the unmatched right rows of a join past the budget leave in order
+dataframe/test_eager_joins: a join by one key of eight budgets stays near the budget
+dataframe/test_eager_joins: a join by order of eight budgets stays near the budget
+dataframe/test_eager_joins: an interval join of many pairs stays near the budget
+dataframe/test_eager_joins: an outer, cut or cross join stays near the budget
+dataframe/test_eager_joins: small parts that come in order are joined
+dataframe/test_group_lists: a list on disk outlives its operator and a slice shares its file
+dataframe/test_group_lists: a part with lists past one column leaves in ranges of its rows
+dataframe/test_group_lists: a sort of lists with no disk is an error and leaves no file
+dataframe/test_group_lists: each list and set of one large group is read from disk
+dataframe/test_group_lists: each request for room of a sort of lists that is refused ends well
+dataframe/test_group_lists: lists of blobs that come after a sort has begun change no answer
+dataframe/test_group_lists: lists, sets, points and quantiles of a group are sorted together
+dataframe/test_group_lists: one list of 20 times the budget keeps to it until it leaves
+dataframe/test_group_lists: one list past the most of a column names the column and the key
+dataframe/test_group_lists: the lists of a table in memory go to disk past the budget
 dataframe/test_join_spill: a join counts each retained text buffer up to its largest extent
 dataframe/test_join_spill: a spill stores a repeated text view once per part
+dataframe/test_join_spill: parts past the budget stay in memory when there is no disk
 dataframe/test_join_spill: small parts of a collect lie side by side on disk
+dataframe/test_rows_refused: a refused request of a lookup that spills gives its error
 dataframe/test_sort_room: a spilled sort writes repeated long strings in small batches
 dataframe/test_sort_room: eager sort spills rows larger than its room and keeps ties in order
+dataframe/test_spill: a file part drops row labels that have no slice
 dataframe/test_spill: the file of a few small parts is no larger than twice them
 dataframe/test_spill_full_disk: a collect goes on in the next folder and keeps what it needs
 dataframe/test_spill_full_disk: a collected frame holds its spill bytes until it is destroyed
 dataframe/test_spill_full_disk: a full disk is the error of a collect past its budget
 dataframe/test_spill_full_disk: the spill limit is the error of each step that spills
+dataframe/test_value_writer: a batch ends before the row that passes the item limit
+dataframe/test_value_writer: a close, a map or a write that fails gives no column
+dataframe/test_value_writer: a column of many buffers closes each file after a write
+dataframe/test_value_writer: a column written in blocks equals the one made in memory
+dataframe/test_value_writer: a copy never returns to a folder that was full
+dataframe/test_value_writer: a file that something cut gives no column
+dataframe/test_value_writer: a finished column is mapped and outlives its writer
+dataframe/test_value_writer: a folder that fills at any block sends its buffers to the next
+dataframe/test_value_writer: a stop ends the offsets that are written again
+dataframe/test_value_writer: a stop ends the work and leaves no file
+dataframe/test_value_writer: a stop in a move to another folder leaves no file
+dataframe/test_value_writer: a writer holds its least bytes and one block
+dataframe/test_value_writer: items of a list written as texts one by one
+dataframe/test_value_writer: many calls make the bytes of one row of a text column
+dataframe/test_value_writer: offsets go on after bytes that leave no room for one
+dataframe/test_value_writer: one list past the item limit is an error that names the column
+dataframe/test_value_writer: pieces with both widths of text offsets keep their text in place
+dataframe/test_value_writer: text past the limit of 32-bit offsets gets 64-bit ones
+dataframe/test_value_writer: texts that are all empty stay in their file
+dataframe/test_value_writer: the batches of a column share its file
+dataframe/test_value_writer: the next folder can fill in the middle of a copy
 
 # The memory of the process: the page heap, resident bytes, /proc and the debug heap
 memory/test_cap_charge: a request takes the cached span that a purge held

@@ -2648,7 +2648,8 @@ class Compiler {
         memo_;
 };
 
-// A slice is invalid for List and Struct; a gather handles those instead.
+// A Constant column, also below a nested one, has no slice; a gather handles
+// it instead.
 dstd::Result<Series> load_slice(const Series& in, std::int64_t offset,
                                 std::int64_t len) {
     DFTRACER_UTILS_TRY(Series s, try_slice(*in.handle(), offset, len));
@@ -4504,8 +4505,9 @@ std::size_t op_room(const SlotOp& op, dstd::Span<const Series> s,
         case OpUdf:
             return 0;
         case OpLoad: {
-            // A flat, view, dictionary or selection slice is shared; chunks
-            // are joined and a flat nested column is taken, both copies.
+            // A flat, view, dictionary or selection slice is shared and chunks
+            // are joined. A flat nested column counts as a copy, which is more
+            // than the offsets and bits of its slice.
             const Series& in = inputs[static_cast<std::size_t>(op.param)];
             const Encoding e = in.encoding();
             const bool shared = e == Encoding::Selection ||

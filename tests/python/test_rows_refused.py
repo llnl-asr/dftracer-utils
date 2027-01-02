@@ -199,11 +199,11 @@ _AT = {
     12: ["head", "tail", "past the end", "sort"],
     16: ["take", "take of a list", "ops reverse", "drop_nulls", "drop_nans", "sample"],
     18: ["reverse", "head", "tail"],
+    20: ["filter", "head", "tail"],
     22: ["filter", "ops reverse", "take"],
     24: ["reverse", "drop_nans", "take of a list"],
     26: ["filter", "sample"],
-    30: ["filter", "head", "tail"],
-    32: ["head", "tail", "drop_nulls"],
+    32: ["head", "tail", "drop_nulls", "reverse"],
     120: ["unstack"],
 }
 # The calls at every limit of _LIMITS: which of them is refused moves with the
@@ -274,6 +274,8 @@ _REFUSED = [
 _ALWAYS = ["item of a dictionary chunk", "item of a struct"]
 # The step that asks for the memory, where it is not the call itself.
 _STEPS = {
+    "sort": ("scan", "sort"),
+    "tail": ("positions", "tail"),
     "sample of a frame": ("with_row_index", "sample"),
     "take of a frame": ("with_row_index", "take"),
     "tail of a frame": ("positions", "tail"),
@@ -287,11 +289,11 @@ _STEPS = {
     "to_ipc of a frame": ("arrow ipc write",),
     "join of categories": ("from_arrow",),
     "join of category chunks": ("joined_dictionary",),
-    "add of moved labels": ("align: join", "align", "add"),
+    "add of moved labels": ("align: join: sort", "align: join", "align", "add"),
     "nlargest of a frame": ("nlargest", "take"),
     "nsmallest of a frame": ("nsmallest", "take"),
-    "align": ("align: join", "align"),
-    "align of frames": ("align: join", "align"),
+    "align": ("align: join: sort", "align: join", "align"),
+    "align of frames": ("align: join: sort", "align: join", "align"),
 }
 _WANT = {
     "take": "2499999",
@@ -398,7 +400,7 @@ def test_a_refused_call_gives_a_memory_error_that_names_it(mib):
         if name == "past the end":
             assert text.startswith("IndexError|take: "), text
             continue
-        steps = ("scan", "sort") if name == "sort" else (name.replace("ops ", "").split(" of ")[0],)
+        steps = _STEPS.get(name, (name.replace("ops ", "").split(" of ")[0],))
         assert text == f"OK|{_WANT[name]}" or text.startswith(
             tuple(f"MemoryError|{step}: no memory for " for step in steps)
         ), (name, text)

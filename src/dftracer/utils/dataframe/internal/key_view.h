@@ -42,8 +42,8 @@ struct KeyView {
     // every NaN equals every NaN.
     bool is_float = false;
 
-    explicit KeyView(const Series& c) {
-        const dftu_series& h = *c.handle();
+    explicit KeyView(const Series& c) : KeyView(*c.handle()) {}
+    explicit KeyView(const dftu_series& h) {
         if (!is_orderable_type(h.type))
             dstd::fatal(
                 "join: a key column with no per-row value reached a "
@@ -192,6 +192,12 @@ struct KeyView {
         return false;
     }
 };
+
+// Whether a KeyView reads the rows of `c` where they are.
+inline bool reads_in_place(const Series& c) {
+    return c.encoding() == Encoding::Flat ||
+           (c.encoding() == Encoding::View && is_string_column(*c.handle()));
+}
 
 }  // namespace dftracer::utils::dataframe
 

@@ -7,6 +7,7 @@
 #include <dataframe/peak_sampler.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/memory_config.h>
+#include <dftracer/utils/common/spill_dir.h>
 #include <dftracer/utils/coro/async_event.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/task.h>
@@ -15,8 +16,10 @@
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/exec/parts.h>
 #include <dftracer/utils/dataframe/expr.h>
+#include <dftracer/utils/dataframe/grace_join.h>
 #include <dftracer/utils/dataframe/internal/cell_ops.h>
 #include <dftracer/utils/dataframe/internal/governor.h>
+#include <dftracer/utils/dataframe/internal/holder.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dataframe/lazyframe.h>
@@ -200,15 +203,6 @@ Asked run_asked(const Plan& plan, dstd::StringView tail, bool typed = true,
     r.asked = dftu_utils_test::ok(dftu_utils_test::run_here(
         plan(LazyFrame::scan(source)).memory_budget(query_budget).collect()));
     return r;
-}
-
-// The state of `r` went to disk on the request, and the rows are the same.
-void check_gave_back(const Asked& r) {
-    CHECK(r.before > 0);
-    CHECK(r.status == memory::Status::Pending);
-    CHECK(r.after == 0);
-    CHECK(r.plain.num_rows() > 0);
-    CHECK(rows_of(r.asked, true) == rows_of(r.plain, true));
 }
 
 LazyFrame window_of(const LazyFrame& plan,
@@ -495,22 +489,23 @@ TEST_CASE(
                                           4, ROWS, nullptr, false)),
                                       1);
             },
-            "plan/compare_agg");
+            "root/query/plan");
         CHECK(r.before > 0);
         CHECK(r.status == memory::Status::Pending);
-        CHECK(r.after == 0);
+        CHECK(r.after < r.before / 2);
         CHECK(rows_of(r.asked, true) == rows_of(r.plain, true));
     }
     SUBCASE("the join of the types of each column") {
         const Asked r = run_asked([](LazyFrame lf) { return lf.sort_by("v"); },
-                                  "root/query", false);
+                                  "root/query/plan", false);
         CHECK(r.status == memory::Status::Pending);
         CHECK(r.after < r.before / 2);
         CHECK(rows_of(r.asked, false) == rows_of(r.plain, false));
     }
     SUBCASE("the join of the types, after its later rows went to disk") {
-        const Asked r = run_asked([](LazyFrame lf) { return lf.sort_by("v"); },
-                                  "root/query", false, BUDGET, MORSELS - 8);
+        const Asked r =
+            run_asked([](LazyFrame lf) { return lf.sort_by("v"); },
+                      "root/query/plan", false, BUDGET, MORSELS - 8);
         CHECK(r.status == memory::Status::Pending);
         CHECK(r.after < r.before / 2);
         CHECK(rows_of(r.asked, false) == rows_of(r.plain, false));
@@ -561,8 +556,28 @@ TEST_CASE("a request posted to a join's build side turns it to grace") {
     left.columns.push_back(Series::flat_i64(w.data(), n));
     const Asked r = run_asked(
         [&](LazyFrame right) { return left.lazy().join(right, {"k"}); },
-        "plan/join");
-    check_gave_back(r);
+        "root/query/plan");
+    CHECK(r.before > 0);
+    CHECK(r.status == memory::Status::Pending);
+    // The rows that wait for the next write are in the same pool.
+    CHECK(r.after < r.before / 4);
+    CHECK(r.plain.num_rows() > 0);
+    CHECK(rows_of(r.asked, true) == rows_of(r.plain, true));
+}
+
+TEST_CASE("a request makes a cross join write its right rows") {
+    Budget budget(BUDGET);
+    const DataFrame left = Hooked(1, 3, nullptr).whole();
+    const Asked r = run_asked(
+        [&](LazyFrame right) {
+            return left.lazy().join(right, {}, JoinHow::Cross);
+        },
+        "root/query/plan");
+    CHECK(r.before > 0);
+    CHECK(r.status == memory::Status::Pending);
+    CHECK(r.after < r.before / 4);
+    CHECK(r.plain.num_rows() == 3 * MORSELS * ROWS);
+    CHECK(rows_of(r.asked, true) == rows_of(r.plain, true));
 }
 
 namespace {
@@ -578,41 +593,85 @@ LazyFrame large_right() {
 }  // namespace
 
 TEST_CASE("a request makes a join on disk write the rows that wait") {
-    Budget budget(BUDGET);
-    const LazyFrame right = large_right();
-    const Asked r = run_asked(
-        [&](LazyFrame left) { return left.join(right, {"k"}); }, "plan/join");
-    check_gave_back(r);
+    // So large that more rows wait than a request leaves to an operation.
+    constexpr std::uint64_t LARGE = 64 * MIB;
+    constexpr std::int64_t LEFT_MORSELS = 32;
+    constexpr std::int64_t LEFT_ROWS = 4096;
+    Budget budget(LARGE);
+    DataFrame right;
+    right.names = dstd::make_shared_strings({"k"});
+    dstd::Vector<std::int64_t> keys(static_cast<std::size_t>(KEYS));
+    std::iota(keys.begin(), keys.end(), 0);
+    right.columns.push_back(Series::flat_i64(keys.data(), KEYS));
+    const DataFrame left = Hooked(LEFT_MORSELS, LEFT_ROWS, nullptr).whole();
+    const auto join = dftu_utils_test::ok(
+        GraceJoin::make(dstd::to_strings(left.names), {"k"}, {"k"}, {"k"},
+                        JoinHow::Inner, "_r", LARGE));
+    dftu_utils_test::ok(join->add_right(right));
+    std::uint64_t before = 0;
+    for (std::int64_t i = 0; i < LEFT_MORSELS; ++i) {
+        if (i == LEFT_MORSELS - 1) {
+            before = join->waiting_bytes();
+            CHECK(before > MIB);
+            CHECK(join->resident_bytes() >= before);
+            CHECK(join->resident_bytes() < before * 3 / 2);
+            const std::size_t held =
+                memory::detail::Manager::get().root().reserved();
+            CHECK(hog(LARGE - held / 2) == memory::Status::Pending);
+        }
+        dftu_utils_test::ok(
+            join->add_left(left.slice(i * LEFT_ROWS, LEFT_ROWS)));
+    }
+    CHECK(join->waiting_bytes() < before / 2);
+    dstd::Vector<Series> templates;
+    for (const Series& c : left.columns) templates.push_back(c.share());
+    join->start(std::move(templates));
+    dstd::Vector<std::int64_t> rows;
+    for (;;) {
+        const auto out = dftu_utils_test::ok(
+            dftu_utils_test::run_here(join->next(LEFT_ROWS)));
+        if (!out) break;
+        for (const std::int64_t v : ints(*out, "v")) rows.push_back(v);
+    }
+    std::ranges::sort(rows);
+    const bool is_same = rows == ints(left, "v");
+    CHECK(is_same);
 }
 
-TEST_CASE("a join on disk reserves only the rows that wait") {
+TEST_CASE("the rows of a join on disk that wait count once") {
     Budget budget(16 * BUDGET);
     constexpr std::int64_t LEFTS = 32;
     constexpr std::int64_t LEFT_ROWS = 256;
-    dstd::Vector<std::size_t> reserved;
-    // One key, so one part gets every row: a morsel waits, and the next one
-    // makes a write with it.
+    std::size_t of_cursor = 0;
+    std::size_t most = 0;
     const LazyFrame left =
         LazyFrame::scan(dstd::make_shared<test_types::HookedSource>(
             LEFTS, LEFT_ROWS, std::initializer_list<dstd::StringView>{"k", "l"},
             [](std::int64_t c, std::int64_t row) { return c == 0 ? 0 : row; },
             [&](std::int64_t) {
-                const auto pools = pools_named("plan/join");
-                REQUIRE(pools.size() == 1);
-                reserved.push_back(pools.front().reserved);
+                for (const auto& p : pools_named("plan/join"))
+                    of_cursor += p.reserved;
+                const auto plans = pools_named("root/query/plan");
+                REQUIRE(plans.size() == 1);
+                most = std::max(most, plans.front().reserved);
             }));
     const DataFrame out = dftu_utils_test::ok(dftu_utils_test::run_here(
         left.memory_budget(BUDGET).join(large_right(), {"k"}).collect()));
     CHECK(out.num_rows() == LEFTS * LEFT_ROWS);
-    REQUIRE(reserved.size() == LEFTS);
-    // The right side is written before the left rows come.
-    CHECK(reserved.front() == 0);
-    CHECK(std::ranges::max(reserved) > 0);
-    CHECK(std::count(reserved.begin() + 1, reserved.end(), std::size_t{0}) >=
-          LEFTS / 4);
+    CHECK(of_cursor == 0);
+    CHECK(most > 0);
+    // An eighth for what waits, and the room of the next ask.
+    CHECK(most < BUDGET / 2);
 }
 
 namespace {
+
+// A Scope on a pool of its own at the top, as a query has.
+struct QueryPool {
+    memory::PoolHandle pool =
+        memory::detail::Manager::get().root().child("query");
+    memory::detail::Scope scope{*pool};
+};
 
 // Spill files go to a folder of this test while it lives.
 struct SpillFolder {
@@ -640,6 +699,64 @@ struct SpillFolder {
 };
 
 }  // namespace
+
+TEST_CASE("a join splits its right rows while they come for another query") {
+    // The keys alone are then more than a request leaves to an operation.
+    constexpr std::uint64_t LARGE = 4 * BUDGET;
+    constexpr std::int64_t LATE = MORSELS * 3 / 4;
+    Budget budget(LARGE);
+    DataFrame left;
+    left.names = dstd::make_shared_strings({"k", "l"});
+    dstd::Vector<std::int64_t> keys(static_cast<std::size_t>(KEYS / 5));
+    std::iota(keys.begin(), keys.end(), KEYS - KEYS / 10);
+    const auto n = static_cast<std::int64_t>(keys.size());
+    for (int c = 0; c < 2; ++c)
+        left.columns.push_back(Series::flat_i64(keys.data(), n));
+    for (const JoinHow how :
+         {JoinHow::Inner, JoinHow::Left, JoinHow::Right, JoinHow::Outer,
+          JoinHow::Semi, JoinHow::Anti, JoinHow::Nest}) {
+        CAPTURE(static_cast<int>(how));
+        const auto joined = [&](test_types::HookedSource::Hook hook) {
+            const LazyFrame right = LazyFrame::scan(
+                dstd::make_shared<Hooked>(MORSELS, 4 * ROWS, std::move(hook)));
+            return dftu_utils_test::ok(
+                dftu_utils_test::run_here(left.lazy()
+                                              .join(right, {"k"}, how)
+                                              .memory_budget(LAZY_BUDGET)
+                                              .collect()));
+        };
+        const SpillFolder folder;
+        const DataFrame plain = joined(nullptr);
+        QueryPool query;
+        dstd::Optional<Holder> other;
+        std::size_t before = 0;
+        std::size_t files_before = 0;
+        std::size_t files_after = 0;
+        std::size_t after = SIZE_MAX;
+        const DataFrame got = joined([&](std::int64_t i) {
+            const auto plans = pools_named("root/query/plan");
+            REQUIRE(plans.size() == 1);
+            if (i == LATE) {
+                before = plans.front().reserved;
+                files_before = folder.files();
+                const memory::detail::Scope scope{*query.pool};
+                other.emplace("other", LAZY_BUDGET);
+                // It has nothing to spill, so it goes on past the budget.
+                const Reply reply = other->ask(LARGE, LARGE);
+                CHECK(reply.answer == Answer::Yes);
+            }
+            if (i != MORSELS - 1) return;
+            files_after = folder.files();
+            after = plans.front().reserved;
+        });
+        CHECK(before > 0);
+        CHECK(files_before == 0);
+        CHECK(files_after > 0);
+        // More rows came meanwhile.
+        CHECK(after < before);
+        CHECK(rows_of(got, true) == rows_of(plain, true));
+    }
+}
 
 TEST_CASE("unique and head_by keep their results when a grow is refused") {
     // The external path opens a spill directory of its own while it runs;
@@ -819,13 +936,6 @@ TEST_CASE("a request goes to state that can spill, not to state that cannot") {
 
 namespace {
 
-// A Scope on a pool of its own at the top, as a query has.
-struct QueryPool {
-    memory::PoolHandle pool =
-        memory::detail::Manager::get().root().child("query");
-    memory::detail::Scope scope{*pool};
-};
-
 // Holds `bytes` of the budget in a pool of its own until released.
 struct Neighbour {
     explicit Neighbour(std::size_t bytes)
@@ -914,13 +1024,15 @@ TEST_CASE("a join whose build side fits the budget does not turn to grace") {
     constexpr std::uint64_t SIDE_BYTES =
         SIDE_MORSELS * SIDE_ROWS * 3 * sizeof(std::int64_t);
     static_assert(SIDE_BYTES == 15 * MIB);
-    Budget budget(16 * MIB);
+    // The joined copy of the morsels and the index are beside them.
+    Budget budget(2 * SIDE_BYTES + 2 * MIB);
+    const std::uint64_t written = common::spill_bytes().written;
     std::uint64_t reserved = 0;
     const auto right =
         dstd::make_shared<Hooked>(SIDE_MORSELS, SIDE_ROWS, [&](std::int64_t i) {
             if (i != SIDE_MORSELS - 1) return;
             const dstd::Vector<memory::detail::PoolStats> joins =
-                pools_named("plan/join");
+                pools_named("root/query/plan");
             REQUIRE(joins.size() == 1);
             reserved = joins.front().reserved;
         });
@@ -935,6 +1047,7 @@ TEST_CASE("a join whose build side fits the budget does not turn to grace") {
                                       .collect()));
     CHECK(got.num_rows() == 1);
     CHECK(reserved >= SIDE_BYTES / SIDE_MORSELS * (SIDE_MORSELS - 1));
+    CHECK(common::spill_bytes().written == written);
 }
 
 TEST_CASE("a peer that can give is still asked") {
@@ -1326,13 +1439,21 @@ TEST_CASE("a step that gives out its rows does not offer them") {
         return LazyFrame::scan(
             dstd::make_shared<Hooked>(MORSELS, 4 * ROWS, nullptr, typed));
     };
-    const dstd::Pair<Plan, dstd::String> cases[] = {
+    struct Case {
+        Plan plan;
+        dstd::String tail;
+        std::size_t least = 4 * MIB;
+    };
+    const Case cases[] = {
         {[](LazyFrame lf) { return lf.sort_by("k"); }, "root/query/plan"},
-        {[&](LazyFrame lf) { return lf.join(scanned(), {"v"}); }, "plan/join"},
+        {[&](LazyFrame lf) { return lf.join(scanned(), {"v"}); },
+         "root/query/plan"},
         {[](LazyFrame lf) { return lf.pivot("k", "p", "v"); },
          "root/query/plan"},
         {[&](LazyFrame lf) { return lf.compare_agg(scanned(false), 1); },
-         "plan/compare_agg"},
+         "root/query/plan",
+         // The join and the sort under it have taken the rows, mostly to disk.
+         2 * MIB},
         {window_variance, "plan/window"},
         {window_extremes, "plan/window"},
         // Every right row is active at the one point, the last of them too.
@@ -1344,14 +1465,14 @@ TEST_CASE("a step that gives out its rows does not offer them") {
              return points.lazy().interval(
                  lf.with_column("hi", col(1) + lit(at)), "at", "v", "hi", {});
          },
-         "plan/interval"}};
-    for (const auto& [plan, tail] : cases) {
+         "root/query/plan"}};
+    for (const auto& [plan, tail, least] : cases) {
         CAPTURE(tail);
         const AfterFirst r = dftu_utils_test::ok(
             ask_after_first(plan(scanned()).memory_budget(LAZY_BUDGET), tail)
                 .get());
         // An offer of it would go before the smaller one of the peer.
-        CHECK(r.reserved > 4 * MIB);
+        CHECK(r.reserved > least);
         CHECK(r.peer_asked > 0);
     }
     // The state of a group-by is gone before its first rows leave.

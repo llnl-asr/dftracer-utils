@@ -6,8 +6,10 @@
 #include <dftracer/utils/dataframe/internal/op_failure.h>
 #include <dftracer/utils/dataframe/kernels/cast.h>
 #include <dftracer/utils/dataframe/kernels/order.h>
+#include <dftracer/utils/dataframe/lazy/common.h>
 #include <dftracer/utils/dataframe/ops/ops_common.h>
 #include <dftracer/utils/dstd/optional.h>
+#include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
@@ -23,38 +25,102 @@ bool ops::asof_as_doubles(const DataType& a, const DataType& b) {
     return !asof_as_is(a.id, b.id) && holds_numbers(a) && holds_numbers(b);
 }
 
-// Joins the rows of `left_in` and `right_in`, whose keys and times `left` and
-// `right` hold in the types that compare.
-static dstd::Result<DataFrame> asof_raw(
-    const DataFrame& left_in, const DataFrame& right_in, const DataFrame& left,
-    const DataFrame& right, dstd::StringView on,
-    dstd::Span<const dstd::String> by, AsofDirection direction,
-    dstd::Optional<double> tolerance) {
-    const dstd::Result<std::size_t> lt = ops::column_named(left, on, "asof");
-    if (!lt) return lt.error();
-    const dstd::Result<std::size_t> rt = ops::column_named(right, on, "asof");
-    if (!rt) return rt.error();
-    const std::size_t lt_at = *lt;
-    const std::size_t rt_at = *rt;
-    if (!ops::asof_as_is(left.columns[lt_at].type(),
-                         right.columns[rt_at].type()))
-        return invalid_argument<"asof: ts column types differ">();
-    dstd::Vector<std::size_t> skip{rt_at};
-    if (auto added = ops::add_equi_columns(left, right, by, "asof", skip, true);
-        !added)
-        return added.error();
-    if (!ColumnReader::supports(left.columns[lt_at].type()))
-        return invalid_argument<"asof: ts column must be numeric">();
+namespace {
 
+// Where the two tables of an as-of join have what it reads, and what it gives.
+struct AsofPlan {
+    std::size_t left_on = 0;
+    std::size_t right_on = 0;
+    // The pairs of columns that compare as doubles.
+    dstd::Vector<dstd::Pair<std::size_t, std::size_t>> doubles;
+    ops::JoinColumns columns;
+};
+
+// Finds each error that the rows do not decide.
+dstd::Result<AsofPlan> plan_asof(const DataFrame& left, const DataFrame& right,
+                                 dstd::StringView on,
+                                 dstd::Span<const dstd::String> by) {
+    AsofPlan plan;
+    dstd::Vector<std::size_t> skip;
+    const auto find = [&](dstd::StringView name) -> dstd::Result<void> {
+        DFTRACER_UTILS_TRY(const std::size_t l,
+                           ops::column_named(left, name, "asof"));
+        DFTRACER_UTILS_TRY(const std::size_t r,
+                           ops::column_named(right, name, "asof"));
+        if (ops::asof_as_doubles(left.columns[l].data_type(),
+                                 right.columns[r].data_type()))
+            plan.doubles.emplace_back(l, r);
+        if (skip.empty()) {
+            plan.left_on = l;
+            plan.right_on = r;
+        }
+        skip.push_back(r);
+        return {};
+    };
+    DFTRACER_UTILS_TRY_VOID(find(on));
+    for (const dstd::String& key : by) DFTRACER_UTILS_TRY_VOID(find(key));
+
+    const auto meets = [&](std::size_t l, std::size_t r) {
+        const Series& a = left.columns[l];
+        const Series& b = right.columns[r];
+        return ops::asof_as_is(a.type(), b.type()) ||
+               ops::asof_as_doubles(a.data_type(), b.data_type());
+    };
+    const Series& time = left.columns[plan.left_on];
+    const bool is_cast = ops::asof_as_doubles(
+        time.data_type(), right.columns[plan.right_on].data_type());
+    if (!meets(plan.left_on, plan.right_on))
+        return invalid_argument<"asof: ts column types differ">();
+    for (std::size_t k = 0; k < by.size(); ++k)
+        if (!meets(static_cast<std::size_t>(left.column_index(by[k])),
+                   skip[k + 1]))
+            return invalid_argument<"asof: equi column types differ">();
+    if (!is_cast && !ColumnReader::supports(time.type()))
+        return invalid_argument<"asof: ts column must be numeric">();
+    for (const DataFrame* side : {&left, &right})
+        for (const dstd::String& key : by) {
+            const TypeId type =
+                side->columns[static_cast<std::size_t>(side->column_index(key))]
+                    .type();
+            if (!ColumnReader::supports(type))
+                return invalid_argument<
+                    "asof: column '{}' of type {} has no order">(
+                    key, type_name(type));
+        }
+    if (!is_cast && is_bytes_type(time.type()))
+        return invalid_argument<"asof: ts column must be numeric">();
+    DFTRACER_UTILS_TRY(plan.columns,
+                       ops::join_columns(left, right, skip, "asof"));
+    return plan;
+}
+
+dstd::Result<DataFrame> asof_in_memory(
+    const DataFrame& left_in, const DataFrame& right_in, const AsofPlan& at,
+    dstd::Span<const dstd::String> by, AsofDirection direction,
+    dstd::Optional<double> tolerance, exec::EagerWork& work) {
+    DataFrame left = left_in.share();
+    DataFrame right = right_in.share();
+    for (const auto& [l, r] : at.doubles) {
+        for (Series* c : {&left.columns[l], &right.columns[r]}) {
+            // A number and its validity.
+            const std::uint64_t bytes =
+                static_cast<std::uint64_t>(c->length()) * (sizeof(double) + 1);
+            DFTRACER_UTILS_TRY_VOID(work.take(bytes, "compare its rows"));
+            DFTRACER_UTILS_TRY(*c,
+                               named("asof", try_cast(*c, TypeId::Float64)));
+            work.hold(work.data() + bytes);
+        }
+    }
     dstd::Result<ops::EquiPlan> plan =
-        ops::equi_plan(left, right, by, lt_at, rt_at, "asof");
+        ops::equi_plan(left, right, by, at.left_on, at.right_on, "asof", work);
     if (!plan) return plan.error();
-    const auto& [lequi, requi, lkeys, rkeys, lorder, rorder, rparts] = *plan;
+    auto& [lequi, requi, lkeys, rkeys, lorder, rorder, rparts] = *plan;
     const ColumnReader& lts = lkeys.back();
     const ColumnReader& rts = rkeys.back();
-    if (lts.is_bytes())
-        return invalid_argument<"asof: ts column must be numeric">();
     const std::int64_t L = left.num_rows();
+    // Two lists of the left rows.
+    DFTRACER_UTILS_TRY_VOID(
+        work.take(2 * ops::list_bytes(L), "match its rows"));
 
     RowVector match;
     DFTRACER_UTILS_TRY_VOID(
@@ -112,35 +178,39 @@ static dstd::Result<DataFrame> asof_raw(
     for (std::size_t i = 0; i < right_rows.size(); ++i)
         right_rows[i] = match[static_cast<std::size_t>(lorder[i])];
     match.release();
-    return ops::join_columns(left_in, right_in, skip, lorder, right_rows,
-                             "asof");
+    work.hold(work.data() + ops::list_bytes(right_rows) -
+              ops::list_bytes(rorder));
+    rorder.release();
+    return ops::gather_joined(at.columns, lorder, right_rows, "asof", work);
 }
+
+}  // namespace
 
 dstd::Result<DataFrame> asof(const DataFrame& left, const DataFrame& right,
                              dstd::StringView on,
                              dstd::Span<const dstd::String> by,
                              AsofDirection direction,
                              dstd::Optional<double> tolerance) {
-    DataFrame l = left.share();
-    DataFrame r = right.share();
-    const auto meet = [&](dstd::StringView name) -> dstd::Result<void> {
-        const auto lc = ops::column_named(left, name, "asof");
-        if (!lc) return lc.error();
-        const auto rc = ops::column_named(right, name, "asof");
-        if (!rc) return rc.error();
-        Series& a = l.columns[*lc];
-        Series& b = r.columns[*rc];
-        if (!ops::asof_as_doubles(a.data_type(), b.data_type())) return {};
-        DFTRACER_UTILS_TRY(a, named("asof", try_cast(a, TypeId::Float64)));
-        DFTRACER_UTILS_TRY(b, named("asof", try_cast(b, TypeId::Float64)));
-        return {};
-    };
-    if (auto met = meet(on); !met) return met.error();
-    for (const dstd::String& key : by)
-        if (auto met = meet(key); !met) return met.error();
-    dstd::Result<DataFrame> out =
-        asof_raw(left, right, l, r, on, by, direction, tolerance);
-    if (out) index_keep<"asof">(left, *out);
+    DFTRACER_UTILS_TRY(const std::uint64_t budget,
+                       lazy_internal::eager_budget(0));
+    DFTRACER_UTILS_TRY(const AsofPlan plan, plan_asof(left, right, on, by));
+    DFTRACER_UTILS_TRY(
+        DataFrame out,
+        exec::run_eager(
+            "asof", left, right, budget,
+            [&](exec::EagerWork& work) {
+                return asof_in_memory(left, right, plan, by, direction,
+                                      tolerance, work);
+            },
+            [&](const LazyFrame& l, const LazyFrame& r) {
+                // A tolerance below zero matches nothing, and a plan takes
+                // none.
+                const bool is_none = tolerance && !(*tolerance >= 0);
+                return l.asof(is_none ? r.head(0) : r, dstd::String(on),
+                              dstd::Vector<dstd::String>(by.begin(), by.end()),
+                              direction, is_none ? dstd::nullopt : tolerance);
+            }));
+    index_keep<"asof">(left, out);
     return out;
 }
 

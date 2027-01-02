@@ -62,6 +62,34 @@ dstd::StringView NestedPiece::field_name(std::int64_t i) const noexcept {
     return {n.data(), n.size()};
 }
 
+dstd::Optional<ValueRange> child_rows_of(const dftu_series& col,
+                                         std::int64_t first,
+                                         std::int64_t count) noexcept {
+    if (col.type == TypeId::Struct) return ValueRange{first, first + count};
+    if (!col.child()) return dstd::nullopt;
+    if (count == 0) return ValueRange{};
+    if (col.type != TypeId::FixedSizeList && !col.offsets.block())
+        return dstd::nullopt;
+    return ValueRange{list_values(col, first).lo,
+                      list_values(col, first + count - 1).hi};
+}
+
+bool is_own_slice(const dftu_series& col) noexcept {
+    if (col.length == 0 || col.encoding == Encoding::Constant) return false;
+    const bool is_chunked = col.is_chunked();
+    if (!is_chunked && (col.encoding != Encoding::Flat || !is_nested(col.type)))
+        return true;
+    dstd::Optional<ValueRange> rows;
+    if (!is_chunked) {
+        rows = child_rows_of(col, 0, col.length);
+        if (!rows || rows->lo != 0) return false;
+    }
+    return std::ranges::all_of(col.nested, [&](const dftu_nested& child) {
+        return (!rows || child.series->length == rows->hi) &&
+               is_own_slice(*child.series);
+    });
+}
+
 dstd::Result<NestedPiece> nested_whole(const dftu_series& col) {
     if (!is_list_like(col.type) && col.type != TypeId::Struct)
         return invalid_argument<"not a nested column">();

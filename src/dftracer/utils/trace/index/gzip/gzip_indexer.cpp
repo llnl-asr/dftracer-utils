@@ -9,6 +9,7 @@
 #include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/coro/task.h>
+#include <dftracer/utils/dstd/buffer_room.h>
 #include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -27,7 +28,9 @@
 #include <dftracer/utils/fileio/compress/zero_run.h>
 #include <dftracer/utils/fileio/file_helpers.h>
 #include <dftracer/utils/memory/detail/manager.h>
+#include <dftracer/utils/memory/pool.h>
 #include <dftracer/utils/trace/index/build/index_visitor.h>
+#include <dftracer/utils/trace/index/cap_room.h>
 #include <dftracer/utils/trace/index/gzip/checkpoint_size.h>
 #include <dftracer/utils/trace/index/gzip/gzip_indexer.h>
 #include <dftracer/utils/trace/index/gzip/gzip_member_scanner.h>
@@ -92,6 +95,10 @@ struct ParallelInflateMsg {
     bool range_start = false;
     // Ends the range: the bytes after it could not be read.
     dstd::Optional<dstd::Error> failure;
+    // Not null in a message that says only that the worker found no room under
+    // the hard limit. The dispatcher gives a permit at the turn of the range,
+    // once the visitors gave back what they can.
+    dstd::SharedPtr<dftracer::utils::coro::AsyncSemaphore> starved;
 };
 
 using ParallelChan = dftracer::utils::coro::Channel<ParallelInflateMsg>;
@@ -103,6 +110,20 @@ static std::uint64_t message_charge(const ParallelInflateMsg& msg,
     return msg.data ? std::min<std::uint64_t>(msg.data->capacity(), cap) : 0;
 }
 
+using Bytes = dftracer::utils::dstd::RawBuffer<unsigned char>;
+
+// A streamed member goes to the dispatcher in pieces of about this size, apart
+// from its restart points, so a file in flight holds a few pieces and not a
+// checkpoint's worth of text per message.
+constexpr std::size_t SHIP_BYTES = std::size_t{1} << 20;
+// The output a streamed member grows its piece by.
+constexpr std::size_t OUT_STEP = std::size_t{1} << 20;
+// The input read at once.
+constexpr std::size_t READ_CHUNK = std::size_t{1} << 20;
+
+// The range the dispatcher reads once it stopped early.
+constexpr std::size_t NO_RANGE = std::numeric_limits<std::size_t>::max();
+
 // A worker's end of its range's channel. With a budget, a message that carries
 // text waits until the dispatcher has consumed enough earlier text of the
 // range, so what a range holds is bounded by bytes, not by messages.
@@ -110,8 +131,54 @@ struct Outbox {
     dftracer::utils::coro::ChannelProducer<ParallelInflateMsg> producer;
     dstd::SharedPtr<dftracer::utils::coro::AsyncSemaphore> budget;
     std::uint64_t cap = 0;
+    std::size_t range = 0;
+    // The range the dispatcher reads.
+    const std::atomic<std::size_t>* turn = nullptr;
+    dstd::SharedPtr<dftracer::utils::coro::AsyncSemaphore> answers;
+    // What measures the file, or null.
+    trace::index::FileCharge* meter = nullptr;
 
     auto guard() { return producer.guard(); }
+
+    // Under a hard limit, room for `bytes` of the next step, a small one too,
+    // as its texts add up. A range ahead of the dispatcher leaves room for the
+    // range that is read, and waits for its turn when it finds none. Then the
+    // wait has an end, so the worker always sends its text or an error.
+    dftracer::utils::coro::CoroTask<dstd::Result<void>> ask(
+        dftracer::utils::memory::Reservation& room, std::size_t bytes) {
+        static constexpr dstd::StringView STEP = "the text of a gzip range";
+        constexpr std::size_t KEPT = READ_CHUNK + SHIP_BYTES + OUT_STEP;
+        if (bytes == 0 || !dstd::has_hard_limit())
+            co_return dstd::Result<void>{};
+        const auto past_ticket = [this](std::size_t want) -> std::size_t {
+            return meter ? meter->past_ticket(want) : want;
+        };
+        const bool is_ahead = range > turn->load(std::memory_order_acquire);
+        const auto past = [&] {
+            return past_ticket(bytes + (is_ahead ? KEPT : 0));
+        };
+        if (admit_step(meter, room, past, STEP, 0))
+            co_return dstd::Result<void>{};
+        ParallelInflateMsg msg;
+        msg.starved = answers;
+        const bool is_sent = co_await send(std::move(msg));
+        if (is_sent) co_await answers->acquire(1);
+        if (!is_sent || turn->load(std::memory_order_acquire) == NO_RANGE)
+            co_return dstd::no_memory(STEP, bytes);
+        auto waiting = wait_step(room, past_ticket(bytes), STEP, 0);
+        co_return co_await std::move(waiting);
+    }
+
+    // Under a hard limit, makes `b` hold `n` bytes once there is room.
+    dftracer::utils::coro::CoroTask<dstd::Result<void>> grow(Bytes& b,
+                                                             std::size_t n) {
+        if (n <= b.capacity() || !dstd::has_hard_limit())
+            co_return dstd::Result<void>{};
+        dftracer::utils::memory::Reservation room;
+        auto asked = co_await ask(room, n);
+        if (asked) b.reserve(n);
+        co_return asked;
+    }
 
     dftracer::utils::coro::CoroTask<bool> send(ParallelInflateMsg msg) {
         const std::uint64_t charge = budget ? message_charge(msg, cap) : 0;
@@ -120,8 +187,6 @@ struct Outbox {
         co_return static_cast<bool>(ok);
     }
 };
-
-using Bytes = dftracer::utils::dstd::RawBuffer<unsigned char>;
 
 constexpr dstd::StringView GZIP_MAGIC("\x1f\x8b\x08", 3);
 
@@ -136,6 +201,9 @@ static void drop_front(Bytes& b, std::size_t n) noexcept {
 // that ends inside the buffer leaves the bytes after it for the next member,
 // so no input byte is read twice by one worker.
 struct ReadBuf {
+    explicit ReadBuf(Outbox& worker) : outbox(&worker) {}
+
+    Outbox* outbox;
     Bytes data;
     std::uint64_t off = 0;
     std::size_t pos = 0;
@@ -187,6 +255,8 @@ static dftracer::utils::coro::CoroTask<dstd::Result<void>> read_more(
         static_cast<std::size_t>(std::min<std::uint64_t>(want, file_size - at));
     in.compact();
     const std::size_t old = in.data.size();
+    auto grown = co_await in.outbox->grow(in.data, old + want);
+    if (!grown) co_return grown;
     in.data.resize(old + want);
     const ssize_t n = co_await dftracer::utils::runtime::io::pread(
         fd, in.data.data() + old, want, at);
@@ -221,38 +291,41 @@ decode_member_at(int fd, dstd::PathView path, std::uint64_t c_off,
                  std::size_t stream_input) {
     using Consumed = dstd::Optional<std::uint64_t>;
     truncated = false;
-    constexpr std::size_t READ_CHUNK = 1u << 20;
     // All it holds: a member one byte longer than `out` is decoded twice.
-    out.resize(std::max<std::size_t>(out.capacity(), 1u << 20));
+    const std::size_t first_size = std::max(out.capacity(), OUT_STEP);
+    auto grown = co_await in.outbox->grow(out, first_size);
+    if (!grown) co_return grown.error();
+    out.resize(first_size);
     in.seek(c_off);
+    using fileio::compress::GzipDecode;
     fileio::compress::DecompressResult res{};
     while (true) {
-        if (in.avail() > 0) {
-            const std::size_t out_cap = std::min(out.size(), max_out);
-            const fileio::compress::GzipDecode status = dec.decompress_status(
-                in.cur(), in.avail(), out.data(), out_cap, res);
-            if (status == fileio::compress::GzipDecode::Ok) break;
-            if (status == fileio::compress::GzipDecode::InsufficientSpace) {
-                if (out_cap >= max_out || in.avail() >= stream_input)
-                    co_return Consumed{};
-                out.resize(std::min(out.size() * 2, max_out));
-                continue;
-            }
-            // BadData may just mean the member is not fully buffered yet.
-        }
         const std::uint64_t at = in.end_off();
-        if (at >= file_size) {
-            dstd::Vector<std::uint8_t> cut;
-            auto keep = fileio::compress::decode_truncated_member(
-                in.cur(), in.avail(), cut);
-            if (!keep) co_return Consumed{};
-            out.resize(cut.size());
-            std::memcpy(out.data(), cut.data(), cut.size());
-            out_size = *keep;
-            truncated = true;
-            const std::uint64_t used = in.avail();
-            in.pos = in.data.size();
-            co_return Consumed(used);
+        const std::size_t out_cap = std::min(out.size(), max_out);
+        GzipDecode status = GzipDecode::BadData;
+        if (in.avail() > 0)
+            status = dec.decompress_status(in.cur(), in.avail(), out.data(),
+                                           out_cap, res);
+        if (status == GzipDecode::Ok) break;
+        // BadData may just mean the member is not fully buffered yet.
+        if (status != GzipDecode::InsufficientSpace && at >= file_size) {
+            status = fileio::compress::decode_truncated_member(
+                in.cur(), in.avail(), out.data(), out_cap, res.out_bytes);
+            if (status == GzipDecode::BadData) co_return Consumed{};
+            if (status == GzipDecode::Ok) {
+                res.in_bytes = in.avail();
+                truncated = true;
+                break;
+            }
+        }
+        if (status == GzipDecode::InsufficientSpace) {
+            if (out_cap >= max_out || in.avail() >= stream_input)
+                co_return Consumed{};
+            const std::size_t next_size = std::min(out.size() * 2, max_out);
+            grown = co_await in.outbox->grow(out, next_size);
+            if (!grown) co_return grown.error();
+            out.resize(next_size);
+            continue;
         }
         if (at >= read_limit) co_return Consumed{};
         // libdeflate restarts the member on each retry, so at least double
@@ -287,10 +360,6 @@ static std::uint64_t count_newlines(const unsigned char* p, std::size_t n) {
 // Deflate random-access points follow Mark Adler's zran.c from zlib's examples
 // (zlib license): https://github.com/madler/zlib/blob/master/examples/zran.c
 constexpr std::size_t RESTART_WINDOW = 32768;
-// A streamed member goes to the dispatcher in pieces of about this size, apart
-// from its restart points, so a file in flight holds a few pieces and not a
-// checkpoint's worth of text per message.
-constexpr std::size_t SHIP_BYTES = std::size_t{1} << 20;
 // A member that inflates past this is streamed rather than decoded whole, so a
 // file in flight does not hold several whole members at once.
 constexpr std::size_t WHOLE_MEMBER_BYTES = std::size_t{8} << 20;
@@ -395,6 +464,11 @@ class InflateBuffers {
         if (free_.size() < keep_) free_.push_back(std::move(b));
     }
 
+    void trim() {
+        std::lock_guard<std::mutex> lock(mu_);
+        free_.clear();
+    }
+
    private:
     std::mutex mu_;
     dstd::Vector<InflateBuffer> free_;
@@ -412,13 +486,17 @@ static InflateBuffer copy_text(const unsigned char* text, std::size_t n) {
 // of it. Buffers double as they grow, so members of like sizes fill more.
 constexpr std::size_t MIN_FILL_DIVISOR = 4;
 
+static bool is_copied(const Bytes& buf, std::size_t text) noexcept {
+    return text < buf.capacity() / MIN_FILL_DIVISOR;
+}
+
 // The text of `buf` from `start` on, for a message; null when there is none.
 // Moves the buffer and takes another one, or copies a small text and keeps it.
 static InflateBuffer take_text(InflateBuffer& buf, std::size_t start,
                                InflateBuffers& buffers) {
     const std::size_t n = buf->size() - start;
     if (n == 0) return nullptr;
-    if (n < buf->capacity() / MIN_FILL_DIVISOR) {
+    if (is_copied(*buf, n)) {
 #if DFTRACER_UTILS_TEST_PROBES
         g_texts_copied.fetch_add(1, std::memory_order_relaxed);
 #endif
@@ -443,8 +521,6 @@ static dftracer::utils::coro::CoroTask<dstd::Result<void>> stream_member(
     const dstd::Span<const GzipMember>* candidates, std::uint64_t range_c_end,
     bool strip_leading_partial, bool ship_bytes, InflateBuffers& buffers,
     Outbox& producer, ReadBuf& in, std::uint64_t& in_bytes, bool& stop) {
-    constexpr std::size_t READ_CHUNK = 1u << 20;
-    constexpr std::size_t OUT_STEP = 1u << 20;
     const std::size_t split_at = static_cast<std::size_t>(
         std::max<std::uint64_t>(ckpt_size, RESTART_WINDOW));
 
@@ -457,6 +533,8 @@ static dftracer::utils::coro::CoroTask<dstd::Result<void>> stream_member(
     InflateBuffer buf = buffers.take();
     buf->clear();
     // Growing a piece by doubling would leave a buffer twice the piece.
+    auto grown = co_await producer.grow(*buf, SHIP_BYTES + OUT_STEP);
+    if (!grown) co_return grown;
     buf->reserve(SHIP_BYTES + OUT_STEP);
     std::uint64_t next_read = in.end_off();
     std::size_t past_step = PAST_END_FIRST_STEP;
@@ -465,6 +543,8 @@ static dftracer::utils::coro::CoroTask<dstd::Result<void>> stream_member(
     bool cut = false;
     std::uint64_t since_newline = 0;
     std::uint64_t since_restart = 0;
+    // The text sent since the last restart point, which no record holds yet.
+    std::uint64_t unrecorded = 0;
     // The last RESTART_WINDOW bytes of output already shipped, for the window
     // of a restart point whose piece holds less than that.
     dstd::String shipped_tail;
@@ -482,6 +562,12 @@ static dftracer::utils::coro::CoroTask<dstd::Result<void>> stream_member(
             shipped_tail.erase(0, shipped_tail.size() - RESTART_WINDOW);
     };
 
+    // What emit() makes: a copy of the piece, or the buffer after it.
+    auto emit_bytes = [&]() -> std::size_t {
+        if (!ship_bytes) return 0;
+        return is_copied(*buf, buf->size()) ? buf->size()
+                                            : SHIP_BYTES + OUT_STEP;
+    };
     auto emit = [&](ParallelInflateMsg& msg) {
         Bytes& data = *buf;
         remember(data);
@@ -502,6 +588,7 @@ static dftracer::utils::coro::CoroTask<dstd::Result<void>> stream_member(
         since_newline = last > start ? data.size() - last
                                      : since_newline + (data.size() - start);
         msg.data_size = data.size() - start;
+        unrecorded = msg.restart ? 0 : unrecorded + msg.data_size;
         if (ship_bytes) {
             msg.data = take_text(buf, start, buffers);
             buf->reserve(SHIP_BYTES + OUT_STEP);
@@ -563,6 +650,10 @@ static dftracer::utils::coro::CoroTask<dstd::Result<void>> stream_member(
             msg.restart = true;
             msg.bits = static_cast<std::uint8_t>(data_type & 7);
             msg.member_c_end = c_off + gz.total_in();
+            memory::Reservation room;
+            auto asked =
+                co_await producer.ask(room, RESTART_WINDOW + emit_bytes());
+            if (!asked) co_return asked;
             const char* bytes = reinterpret_cast<const char*>(piece.data());
             if (piece.size() >= RESTART_WINDOW) {
                 msg.window.assign(bytes + piece.size() - RESTART_WINDOW,
@@ -575,6 +666,7 @@ static dftracer::utils::coro::CoroTask<dstd::Result<void>> stream_member(
             }
             since_restart = 0;
             emit(msg);
+            room.release();
             const auto send_ok = co_await producer.send(std::move(msg));
             if (!send_ok) {
                 stop = true;
@@ -582,7 +674,11 @@ static dftracer::utils::coro::CoroTask<dstd::Result<void>> stream_member(
             }
         } else if (piece.size() >= SHIP_BYTES) {
             ParallelInflateMsg msg;
+            memory::Reservation room;
+            auto asked = co_await producer.ask(room, emit_bytes());
+            if (!asked) co_return asked;
             emit(msg);
+            room.release();
             const auto send_ok = co_await producer.send(std::move(msg));
             if (!send_ok) {
                 stop = true;
@@ -596,21 +692,27 @@ static dftracer::utils::coro::CoroTask<dstd::Result<void>> stream_member(
     if (cut) {
         std::size_t keep = piece.size();
         while (keep > 0 && piece[keep - 1] != '\n') --keep;
+        msg.truncated = true;
         if (keep == 0) {
-            msg.truncated = true;
-            msg.drop_tail = since_newline;
-            co_await producer.send(std::move(msg));
-            stop = true;
-            co_return dstd::Result<void>{};
+            msg.drop_tail = std::exchange(since_newline, 0);
+            if (unrecorded <= msg.drop_tail) {
+                co_await producer.send(std::move(msg));
+                stop = true;
+                co_return dstd::Result<void>{};
+            }
         }
         piece.resize(keep);
-        msg.truncated = true;
         in_bytes = file_size - c_off;
     } else {
         in_bytes = gz.total_in();
         in.pos = in.data.size() - gz.avail_in();
     }
-    emit(msg);
+    {
+        memory::Reservation room;
+        auto asked = co_await producer.ask(room, emit_bytes());
+        if (!asked) co_return asked;
+        emit(msg);
+    }
     buffers.give(std::move(buf));
     msg.member_ended = true;
     msg.has_open_line = since_newline > 0;
@@ -715,7 +817,7 @@ static dftracer::utils::coro::CoroTask<dstd::Result<void>> read_range(
             common::ErrorCode::Compression, path);
 
     InflateBuffer buf = buffers.take();
-    ReadBuf in;
+    ReadBuf in(producer);
     std::uint64_t c_off = range_c_start;
     bool first = true;
     // Past a range end only a member that began before it is read to its end.
@@ -783,8 +885,12 @@ static dftracer::utils::coro::CoroTask<dstd::Result<void>> read_range(
             // A buffer shorter than the member's ISIZE would make the decode
             // start over. The last member has no ISIZE to trust, since a cut
             // can end it anywhere.
-            if (size_known && out.size() <= known->isize)
-                out.resize(std::size_t{known->isize} + 1);
+            if (size_known && out.size() <= known->isize) {
+                const std::size_t size = std::size_t{known->isize} + 1;
+                auto grown = co_await producer.grow(out, size);
+                if (!grown) co_return grown;
+                out.resize(size);
+            }
             const auto decoded = co_await decode_member_at(
                 fd, path, c_off, file_size, read_limit, dec, out, in, out_size,
                 truncated, bound, STREAM_INPUT_BYTES);
@@ -855,6 +961,10 @@ static dftracer::utils::coro::CoroTask<dstd::Result<void>> read_range(
         msg.has_open_line = out_size > 0 && out[out_size - 1] != '\n';
         if (ship_bytes) {
             out.resize(out_size);
+            memory::Reservation room;
+            auto asked = co_await producer.ask(
+                room, is_copied(out, emit_size) ? emit_size : 0);
+            if (!asked) co_return asked;
             msg.data = take_text(buf, emit_start, buffers);
         }
         note_member(*in_bytes);
@@ -891,7 +1001,11 @@ static dftracer::utils::coro::CoroTask<dstd::Result<void>> read_range(
         ParallelInflateMsg msg;
         msg.lines = count_newlines(out.data(), take);
         msg.data_size = take;
+        memory::Reservation room;
+        auto asked = co_await producer.ask(room, ship_bytes ? take : 0);
+        if (!asked) co_return asked;
         if (ship_bytes) msg.data = copy_text(out.data(), take);
+        room.release();
         msg.member_ended = false;
         co_await producer.send(std::move(msg));
     }
@@ -972,15 +1086,16 @@ static std::uint64_t lazy_range_bytes(std::uint64_t ckpt_size) {
                     common::constants::indexer::INDEX_RANGE_MIN_BYTES);
 }
 
-// A message without bytes is small, so a worker may run far ahead of the
-// dispatcher when nothing reads the text.
-constexpr std::size_t UNSHIPPED_MESSAGES = 1024;
+// A message without bytes is small, so a worker may run this far ahead of the
+// dispatcher. The channel allocates a slot for each.
+constexpr std::size_t MOST_MESSAGES = 1024;
 
 struct RangeSlot {
     dstd::SharedPtr<ParallelChan> chan;
     dstd::SharedPtr<dftracer::utils::coro::AsyncSemaphore> budget;
     dstd::Optional<dftracer::utils::coro::ChannelProducer<ParallelInflateMsg>>
         producer;
+    dstd::SharedPtr<dftracer::utils::coro::AsyncSemaphore> answers;
 };
 
 // How the bytes [c_begin, c_end) of a file are cut into the ranges that the
@@ -1026,6 +1141,7 @@ struct InflatePlan {
     std::uint64_t file_size = 0;
     std::uint64_t ckpt_size = 0;
     bool ship_bytes = false;
+    trace::index::FileCharge* charge = nullptr;
     bool strip_first = false;
     bool extend_last = false;
     const InflateCut& cut;
@@ -1040,6 +1156,8 @@ struct InflatePlan {
     dstd::Vector<RangeSlot> ring;
     InflateBuffers buffers;
     std::atomic<std::size_t> next{0};
+    // The range the dispatcher reads.
+    std::atomic<std::size_t> turn{0};
 
     const dstd::Span<const GzipMember>* candidates() const {
         return lazy ? nullptr : &cut.members;
@@ -1070,16 +1188,27 @@ struct InflatePlan {
         return dstd::make_shared<dftracer::utils::coro::AsyncSemaphore>(
             byte_cap);
     }
+    // One permit that the dispatcher holds: a semaphore clamps what it gives
+    // and takes to its capacity, so one of 0 makes no one wait.
+    static dstd::SharedPtr<dftracer::utils::coro::AsyncSemaphore>
+    make_answers() {
+        auto answers =
+            dstd::make_shared<dftracer::utils::coro::AsyncSemaphore>(1);
+        answers->try_acquire(1);
+        return answers;
+    }
     dstd::SharedPtr<ParallelChan> channel(std::size_t r) const {
         return dftracer::utils::coro::make_channel<ParallelInflateMsg>(
-            ship_bytes && !lazy ? cut.range(r).messages + 1
-                                : UNSHIPPED_MESSAGES);
+            ship_bytes && !lazy
+                ? std::min(cut.range(r).messages + 1, MOST_MESSAGES)
+                : MOST_MESSAGES);
     }
     void open(std::size_t r) {
         RangeSlot& slot = ring[r % ring.size()];
         slot.chan = channel(r);
         slot.budget = make_budget();
         slot.producer.emplace(slot.chan->producer());
+        slot.answers = make_answers();
     }
     bool extend(std::size_t r) const {
         return extend_last && r + 1 == cut.count();
@@ -1087,13 +1216,17 @@ struct InflatePlan {
     // Ends every worker when the dispatcher stops early: a send to a closed
     // channel fails, and a worker woken by the permits finds no range left.
     void abandon(ParallelChan* redo,
-                 dftracer::utils::coro::AsyncSemaphore* redo_budget) {
+                 dftracer::utils::coro::AsyncSemaphore* redo_budget,
+                 dftracer::utils::coro::AsyncSemaphore* redo_answers) {
         next.store(cut.count());
+        turn.store(NO_RANGE, std::memory_order_release);
         for (RangeSlot& slot : ring) {
             if (slot.chan) slot.chan->close();
             if (slot.budget) slot.budget->release(byte_cap);
+            if (slot.answers) slot.answers->release(1);
         }
         if (redo) redo->close();
+        if (redo_answers) redo_answers->release(1);
         if (redo_budget) redo_budget->release(byte_cap);
         permits.release(ring.size());
     }
@@ -1116,7 +1249,13 @@ static dftracer::utils::coro::CoroTask<void> range_worker(InflatePlan* plan) {
             co_return;
         }
         RangeSlot& slot = plan->ring[r % plan->ring.size()];
-        Outbox outbox{std::move(*slot.producer), slot.budget, plan->byte_cap};
+        Outbox outbox{std::move(*slot.producer),
+                      slot.budget,
+                      plan->byte_cap,
+                      r,
+                      &plan->turn,
+                      slot.answers,
+                      plan->charge};
         slot.producer.reset();
         const InflateRange range = plan->cut.range(r);
         co_await parallel_worker(
@@ -1135,6 +1274,8 @@ class MemberLog {
     MemberLog(const MemberLog&) = delete;
     MemberLog& operator=(const MemberLog&) = delete;
 
+    trace::index::FileCharge* charge() const { return sink_.charge; }
+
     // Adds a record, and the window of a Restart one. `member_ended` closes the
     // member the record is in.
     coro::CoroTask<dstd::Result<void>> add(const GzipMemberRecord& record,
@@ -1151,6 +1292,22 @@ class MemberLog {
                 if (!made) co_return made.error();
                 room = std::move(*made);
             }
+        }
+        memory::Reservation asked;
+        const auto past = [&] {
+            const std::uint64_t bytes = growth(restart, window.size());
+            return sink_.charge ? sink_.charge->past_ticket(bytes, room.bytes())
+                                : bytes;
+        };
+        // The records and windows add up over the file, so each one asks.
+        if (!admit_step(sink_.charge, asked, past, STEP, 0)) {
+            // Another unit can need the token that the allowance holds.
+            room.end();
+            auto wrote = co_await write_finished();
+            if (!wrote) co_return wrote;
+            auto waiting = wait_step(asked, past(), STEP, 0);
+            auto waited = co_await std::move(waiting);
+            if (!waited) co_return waited;
         }
         dstd::Optional<memory::detail::Scope> kept;
         if (sink_.pool != nullptr) kept.emplace(*sink_.pool);
@@ -1196,6 +1353,7 @@ class MemberLog {
 
    private:
     static constexpr std::size_t FIRST_RECORDS = 16;
+    static constexpr dstd::StringView STEP = "the member records of a file";
 
     // The capacity one more item grows a full vector to, 0 while it has room.
     static std::size_t next_capacity(std::size_t size, std::size_t capacity) {
@@ -1226,21 +1384,24 @@ class MemberLog {
         return bytes;
     }
 
-    // The records found no room: the finished ones go first, then what the
-    // rest of the file can release.
+    // The records found no room: the finished ones go first when they can, then
+    // what the rest of the file can release.
     coro::CoroTask<dstd::Result<trace::index::FileCharge::Allowance>> make_room(
         bool restart, std::size_t window) {
         auto wrote = co_await write_finished();
         if (!wrote) co_return wrote.error();
         const std::uint64_t bytes = growth(restart, window);
-        co_return co_await trace::index::unit_room(
-            sink_.charge, bytes, "the member records of a file", nullptr);
+        co_return co_await trace::index::unit_room(sink_.charge, bytes, STEP,
+                                                   nullptr);
     }
 
+    // Moves the finished records to where the sink puts them. With a reader of
+    // `members` and no build they stay.
     coro::CoroTask<dstd::Result<void>> write_finished() {
         auto& members = out_->members;
         auto& windows = out_->restart_windows;
-        if (finished_ == 0) co_return dstd::Result<void>{};
+        if (finished_ == 0 || (sink_.build == nullptr && !sink_.is_unread))
+            co_return dstd::Result<void>{};
 #if DFTRACER_UTILS_TEST_PROBES
         g_member_flushes.fetch_add(1, std::memory_order_relaxed);
 #endif
@@ -1439,10 +1600,25 @@ static dftracer::utils::coro::CoroTask<dstd::Result<bool>> parallel_dispatcher(
     };
 
     using Budget = dftracer::utils::coro::AsyncSemaphore;
+    dstd::Optional<dstd::Error> drain_error;
+    // The next message of a range, after an answer to each that found no room.
+    auto receive = [&](ParallelChan& chan)
+        -> dftracer::utils::coro::CoroTask<dstd::Optional<ParallelInflateMsg>> {
+        for (;;) {
+            auto msg = co_await chan.receive();
+            if (!msg || !msg->starved) co_return msg;
+            plan->buffers.trim();
+            for (auto& v : visitors) {
+                auto drained = co_await v.get().drain_pending();
+                if (!drained && !drain_error) drain_error = drained.error();
+            }
+            msg->starved->release(1);
+        }
+    };
     auto consume = [&](ParallelChan& chan, Budget* budget)
         -> dftracer::utils::coro::CoroTask<dstd::Result<void>> {
         for (;;) {
-            auto msg_opt = co_await chan.receive();
+            auto msg_opt = co_await receive(chan);
             if (!msg_opt) break;
             const std::uint64_t charge =
                 budget ? message_charge(*msg_opt, plan->byte_cap) : 0;
@@ -1459,7 +1635,7 @@ static dftracer::utils::coro::CoroTask<dstd::Result<bool>> parallel_dispatcher(
         [&](ParallelChan& chan,
             Budget* budget) -> dftracer::utils::coro::CoroTask<void> {
         while (true) {
-            auto msg_opt = co_await chan.receive();
+            auto msg_opt = co_await receive(chan);
             if (!msg_opt) co_return;
             const std::uint64_t charge =
                 budget ? message_charge(*msg_opt, plan->byte_cap) : 0;
@@ -1470,15 +1646,19 @@ static dftracer::utils::coro::CoroTask<dstd::Result<bool>> parallel_dispatcher(
 
     dstd::SharedPtr<ParallelChan> redo;
     dstd::SharedPtr<Budget> redo_budget;
+    dstd::SharedPtr<dftracer::utils::coro::AsyncSemaphore> redo_answers;
     // Inflates the rest of range `r` from `start`, the end of the member
     // before, when the range's own start was not that.
     auto redo_range = [&](std::size_t r, std::uint64_t start)
         -> dftracer::utils::coro::CoroTask<dstd::Result<void>> {
         redo = plan->channel(r);
         redo_budget = plan->make_budget();
+        redo_answers = plan->make_answers();
         scope->spawn_future([plan, r, start,
-                             outbox = Outbox{redo->producer(), redo_budget,
-                                             plan->byte_cap}]() mutable {
+                             outbox =
+                                 Outbox{redo->producer(), redo_budget,
+                                        plan->byte_cap, r, &plan->turn,
+                                        redo_answers, plan->charge}]() mutable {
             const InflateRange rg = plan->cut.range(r);
             return parallel_worker(plan->fd, plan->path, plan->file_size, start,
                                    rg.c_end, 0, plan->ckpt_size,
@@ -1490,12 +1670,14 @@ static dftracer::utils::coro::CoroTask<dstd::Result<bool>> parallel_dispatcher(
         if (!consumed) co_return consumed;
         redo.reset();
         redo_budget.reset();
+        redo_answers.reset();
         co_return dstd::Result<void>{};
     };
     auto run_ranges =
         [&]() -> dftracer::utils::coro::CoroTask<dstd::Result<void>> {
         const std::size_t ranges = plan->cut.count();
         for (std::size_t r = 0; r < ranges; ++r) {
+            plan->turn.store(r, std::memory_order_release);
             const InflateRange range = plan->cut.range(r);
             RangeSlot& slot = plan->ring[r % plan->ring.size()];
             auto chan = slot.chan;
@@ -1505,7 +1687,7 @@ static dftracer::utils::coro::CoroTask<dstd::Result<bool>> parallel_dispatcher(
                 // ended elsewhere, that header is false or follows bytes that
                 // no member covers, so the range is inflated from that end.
                 // Only zeros leave the end short of the range.
-                auto first = co_await chan->receive();
+                auto first = co_await receive(*chan);
                 const std::uint64_t from =
                     std::max(member_c_start, range.c_start);
                 if (first.has_value() && first->range_start &&
@@ -1536,6 +1718,7 @@ static dftracer::utils::coro::CoroTask<dstd::Result<bool>> parallel_dispatcher(
                 auto consumed = co_await consume(*chan, budget.get());
                 if (!consumed) co_return consumed;
             }
+            if (drain_error) co_return *drain_error;
             if (r + plan->ring.size() < ranges)
                 plan->open(r + plan->ring.size());
             plan->permits.release(1);
@@ -1544,7 +1727,7 @@ static dftracer::utils::coro::CoroTask<dstd::Result<bool>> parallel_dispatcher(
     };
     auto ran = co_await run_ranges();
     if (!ran) {
-        plan->abandon(redo.get(), redo_budget.get());
+        plan->abandon(redo.get(), redo_budget.get(), redo_answers.get());
         // Visitors finish their own tasks, which may hold their state.
         for (auto& v : visitors) {
             auto flushed = co_await v.get().flush();
@@ -1555,7 +1738,7 @@ static dftracer::utils::coro::CoroTask<dstd::Result<bool>> parallel_dispatcher(
                     "{}",
                     flushed.error().format());
         }
-        co_return ran.error();
+        co_return drain_error ? *drain_error : ran.error();
     }
 
     if (has_visitors) {
@@ -1612,6 +1795,7 @@ process_chunks_parallel(int fd, dstd::PathView path, const InflateCut& cut,
     // Without visitors a message carries no bytes, so its channel is
     // unbounded.
     plan.ship_bytes = !visitors.empty();
+    plan.charge = log.charge();
     plan.strip_first = strip_slice_leading_partial;
     // The last range of a non-last slice extends past its end to capture the
     // line that straddles the slice boundary.

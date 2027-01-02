@@ -150,6 +150,10 @@ dstd::Result<DataFrame> with_columns_at(const DataFrame& b,
 dstd::Result<DataFrame> sort_by(const DataFrame& b, dstd::StringView name,
                                 bool descending, bool nulls_last = true);
 
+/// What a sort of `frame` by `key_count` columns in memory takes at most beside
+/// it.
+std::size_t sort_peak_bytes(const DataFrame& frame, std::size_t key_count);
+
 /// Sort with no spill. Keys point into b.columns. `who` is as for @ref
 /// try_take: empty for a run that already has room. `rows` gets the row of `b`
 /// that each row of the result was.

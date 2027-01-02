@@ -84,9 +84,11 @@ dstd::Vector<Series> take_all(dstd::Span<const Series> columns,
 dstd::Result<dstd::Vector<Series>> try_take_all(
     dstd::Span<const Series> columns, const std::int64_t* idx, std::int64_t n);
 /// The same for indices known to rise with no null sentinel (a mask's
-/// positions), so the index list is not scanned at all.
+/// positions), so the index list is not scanned at all. `Idx` is std::int64_t
+/// or std::int32_t.
+template <class Idx>
 dstd::Result<dstd::Vector<Series>> try_take_all_ascending(
-    dstd::Span<const Series> columns, const std::int64_t* idx, std::int64_t n);
+    dstd::Span<const Series> columns, const Idx* idx, std::int64_t n);
 /// Every column of a frame of `n` rows filtered by the flat mask `bits`,
 /// whose set rows are the rising `idx` (`count` of them). A FLAT column of
 /// 4- or 8-byte cells is copied from the bits, the rest gathered by `idx`,

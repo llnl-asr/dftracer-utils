@@ -109,11 +109,60 @@ void FileCharge::Allowance::end() noexcept {
 FileCharge::FileCharge(std::uint64_t cap, dstd::SharedPtr<FileCharge> parent,
                        Level level) noexcept
     : cap_(cap),
+      ticket_(cap),
       parent_(std::move(parent)),
       level_(level),
       root_(parent_ ? parent_->root_ : this) {
     register_report();
     if (level_ == Level::Build) event_cost::note_max(g_build_cap, cap);
+}
+
+std::uint64_t FileCharge::past_ticket(std::uint64_t bytes,
+                                      std::uint64_t opened) const noexcept {
+    std::uint64_t used = sat_add(ticket_use(false), open_bytes());
+    used -= std::min(used, opened);
+    const std::uint64_t left =
+        std::min(ticket_ > used ? ticket_ - used : 0,
+                 promised_bytes_.load(std::memory_order_relaxed));
+    return bytes > left ? bytes - left : 0;
+}
+
+std::uint64_t FileCharge::ticket_use(bool exact) const noexcept {
+    using memory::detail::PoolAccess;
+    std::uint64_t used = exact ? pool_exact() : pool_fast();
+    if (const memory::Pool* pool = reader_.load(std::memory_order_acquire))
+        used = sat_add(used,
+                       non_negative(exact ? PoolAccess::own_bytes(*pool)
+                                          : PoolAccess::flushed_bytes(*pool)));
+    if (parent_)
+        used = sat_add(
+            used, sat_add(exact ? parent_->pool_exact() : parent_->pool_fast(),
+                          parent_->outside()));
+    return used;
+}
+
+void FileCharge::hold(memory::Reservation ticket) noexcept {
+    std::lock_guard<std::mutex> lock(ticket_mutex_);
+    promised_ = std::move(ticket);
+    promised_bytes_.store(promised_.bytes(), std::memory_order_relaxed);
+}
+
+void FileCharge::end_ticket() noexcept {
+    std::lock_guard<std::mutex> lock(ticket_mutex_);
+    promised_.release();
+    in_memory_ = {};
+    promised_bytes_.store(0, std::memory_order_relaxed);
+}
+
+bool FileCharge::settle_ticket() noexcept {
+    std::lock_guard<std::mutex> lock(ticket_mutex_);
+    const std::uint64_t used = ticket_use(true);
+    const std::uint64_t left = ticket_ > used ? ticket_ - used : 0;
+    const std::uint64_t promised = promised_.bytes();
+    if (promised <= left) return false;
+    memory::detail::PoolAccess::to_held(in_memory_, promised_, promised - left);
+    promised_bytes_.store(promised_.bytes(), std::memory_order_relaxed);
+    return true;
 }
 
 FileCharge::~FileCharge() {

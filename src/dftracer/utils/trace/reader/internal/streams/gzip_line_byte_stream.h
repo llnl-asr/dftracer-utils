@@ -299,7 +299,7 @@ class GzipLineByteStream : public GzipStream {
         // ends.
         do {
             auto aligned = co_await read_line_aligned_data();
-            if (!aligned.has_value()) co_return aligned.error();
+            if (!aligned.has_value()) co_return stop(aligned.error());
             valid_bytes_ = *aligned;
         } while (valid_bytes_ == 0 && !is_finished_);
 

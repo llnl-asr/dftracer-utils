@@ -9,6 +9,7 @@
 #include <dftracer/utils/dataframe/dataframe.h>
 #include <dftracer/utils/dataframe/udaf.h>
 #include <dftracer/utils/dataframe/udaf_adapter.h>
+#include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
 #include <dftracer/utils/dstd/span.h>
@@ -20,14 +21,15 @@
 #include <task_result.h>
 
 #include <algorithm>
-#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <numeric>
+#include <utility>
 
-// One group whose exact-quantile values pass the memory limit: it goes out in
-// slices, and its quantiles are read from a sorted stream.
+// One group whose kept values pass the memory limit: it goes out in slices, and
+// its quantiles are read from a sorted stream.
 
 using namespace dftracer::utils;
 using namespace dftracer::utils::dataframe;
@@ -71,6 +73,15 @@ AggStatePtr over_the_wire(const AggState& st) {
 dstd::String content(AggState& st) {
     for (auto& values : st.qv)
         std::sort(values.begin(), values.end(), ranks_before);
+    for (std::size_t i = 0; i < st.lst.size(); ++i)
+        list_bound(st.lst[i], st.lst_kind[i % st.n_lst], 0);
+    for (auto& points : st.occ_deltas) {
+        dstd::Vector<dstd::Pair<std::uint64_t, std::int64_t>> all(
+            points.begin(), points.end());
+        std::sort(all.begin(), all.end());
+        points.clear();
+        points.insert(all.begin(), all.end());
+    }
     return dftu_utils_test::ok(agg_serialize(st));
 }
 
@@ -142,26 +153,48 @@ TEST_CASE("the slices of a group merge in any order to the whole group") {
     for (const AggOp op : {AggOp::ArgMax, AggOp::ListSorted, AggOp::TopK})
         specs.push_back({op, 2, "y", 3.0, 1});
     specs.push_back({AggOp::Corr, 1, "c", 0.0, 1});
+    // Sets of texts and of a type, and points that meet in one time.
+    specs.push_back({AggOp::SetUnion, 2, "t"});
+    specs.push_back(
+        {AggOp::SetUnion, 1, "d", 1.0 + static_cast<double>(TypeId::Int64)});
+    specs.push_back({AggOp::Busy, 1, "b", 0.0, 1});
     AggSpec udaf{AggOp::Udaf, 1, "u"};
     udaf.fn = Total::NAME;
     specs.push_back(udaf);
     const AggStatePtr st = folded(specs, key, values);
 
     constexpr std::int64_t G = 1;
-    const std::size_t n0 = st->qv[G * 2].size(), n1 = st->qv[G * 2 + 1].size();
-    REQUIRE(n0 > 3);
-    REQUIRE(n1 == 20);
+    REQUIRE(st->qv[G * 2].size() > 3);
+    REQUIRE(st->qv[G * 2 + 1].size() == 20);
+    // Two quantiles, a list, three sets and the points.
+    constexpr std::size_t SLOTS = 7;
+    dstd::Vector<AggItems> parts;
+    AggItems last;
+    while (const auto next = agg_next_items(*st, G, last, 256)) {
+        // The items of a slot come whole and in order, and no slot is left out.
+        if (!parts.empty() && next->slot != last.slot)
+            CHECK(next->slot == last.slot + 1);
+        CHECK(next->begin == (next->slot == last.slot ? last.end : 0));
+        CHECK(next->end > next->begin);
+        CHECK(next->bytes <= 256);
+        last = *next;
+        parts.push_back(last);
+    }
+    REQUIRE(last.slot == SLOTS - 1);
+    REQUIRE(parts.size() > 2 * SLOTS);
     dstd::Vector<AggStatePtr> slices;
-    slices.push_back(
-        dftu_utils_test::ok(agg_extract_slice(*st, G, 0, 0, 3, false)));
-    slices.push_back(
-        dftu_utils_test::ok(agg_extract_slice(*st, G, 0, 3, n0, false)));
-    slices.push_back(
-        dftu_utils_test::ok(agg_extract_slice(*st, G, 1, 0, 5, true)));
-    slices.push_back(
-        dftu_utils_test::ok(agg_extract_slice(*st, G, 1, 5, n1, false)));
-    CHECK(slices[1]->qv[0].size() == n0 - 3);
-    CHECK(slices[2]->qv[0].empty());
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        const auto& [slot, begin, end, bytes] = parts[i];
+        slices.push_back(dftu_utils_test::ok(
+            agg_extract_slice(*st, G, slot, begin, end, i == 5)));
+        // The one with the rest of the group has no other item either.
+        std::size_t items = 0;
+        agg_each_growing(*slices.back(),
+                         [&](auto cells, std::size_t, std::size_t at) {
+                             items += ((*slices.back()).*cells)[at].size();
+                         });
+        CHECK(items == end - begin);
+    }
 
     // A piece with no list leaves the list as it is, and does not sort it.
     const AggStatePtr held = folded(specs, key, values);
@@ -173,15 +206,64 @@ TEST_CASE("the slices of a group merge in any order to the whole group") {
     dftu_utils_test::ok(agg_merge(*want, *over_the_wire(*dftu_utils_test::ok(
                                              agg_extract_group(*st, G)))));
     const dstd::String wanted = content(*want);
-    std::array<std::size_t, 4> order{0, 1, 2, 3};
-    do {
-        CAPTURE(order[0] * 1000 + order[1] * 100 + order[2] * 10 + order[3]);
+    dstd::Vector<std::size_t> order(slices.size());
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::uint64_t seed = 3;
+    for (int round = 0; round < 24; ++round) {
+        CAPTURE(round);
         AggStatePtr got = agg_new(specs);
         for (const std::size_t i : order)
             dftu_utils_test::ok(agg_merge(*got, *over_the_wire(*slices[i])));
         REQUIRE(agg_group_count(*got) == 1);
         CHECK(content(*got) == wanted);
-    } while (std::next_permutation(order.begin(), order.end()));
+        for (std::size_t i = order.size(); i-- > 1;) {
+            seed = mmix_lcg_step(seed);
+            std::swap(order[i], order[(seed >> 33) % (i + 1)]);
+        }
+    }
+}
+
+TEST_CASE("a text longer than a slice is a slice of its own") {
+    constexpr std::size_t LIMIT = 4096;
+    constexpr std::size_t LONG = 20 * LIMIT;
+    constexpr std::int64_t ROWS = 400;
+    dstd::Vector<dstd::String> text;
+    dstd::Vector<std::int64_t> by;
+    for (std::int64_t i = 0; i < ROWS; ++i) {
+        by.push_back(i * 7 % ROWS);
+        text.push_back(dstd::fmt<"text {} ">(i));
+        text.back().resize(i == ROWS / 2 ? LONG : 8 + i * 13 % 90, 'x');
+    }
+    const Series key = test_types::i64s(dstd::Vector<std::int64_t>(
+                     static_cast<std::size_t>(ROWS))),
+                 texts = Series::strings(text), at = test_types::i64s(by);
+    const dstd::Vector<const Series*> values{&texts, &at};
+    const AggStatePtr st =
+        folded({{AggOp::ListSorted, 0, "l", 0.0, 1}, {AggOp::SetUnion, 0, "s"}},
+               key, values);
+    const std::size_t empty = agg_approx_bytes(*agg_new(st->specs)) + 1024;
+    std::size_t alone = 0;
+    std::size_t copied = 0;
+    AggItems last;
+    while (const auto next = agg_next_items(*st, 0, last, LIMIT)) {
+        last = *next;
+        copied += last.bytes;
+        const bool is_long = last.bytes > LIMIT;
+        if (is_long) {
+            ++alone;
+            CHECK(last.end == last.begin + 1);
+        }
+        const AggStatePtr piece = dftu_utils_test::ok(
+            agg_extract_slice(*st, 0, last.slot, last.begin, last.end, false));
+        CHECK(agg_approx_bytes(*piece) <= empty + last.bytes);
+        CHECK(dftu_utils_test::ok(agg_serialize(*piece, true)).size() <=
+              empty + last.bytes);
+    }
+    CHECK(alone == 2);
+    const AggInner inner = agg_inner_bytes(*st, 0);
+    CHECK(inner.item > LONG);
+    CHECK(inner.slice(LIMIT) == inner.item);
+    CHECK(inner.copied <= copied);
 }
 
 TEST_CASE("a UDAF is refused only when JSON joins two of its groups") {

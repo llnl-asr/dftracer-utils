@@ -3,16 +3,16 @@
 #define DFTRACER_UTILS_DATAFRAME_OPS_GROUP_BY_H
 
 #include <dftracer/utils/common/external_sort.h>
-#include <dftracer/utils/coro/task.h>
 #include <dftracer/utils/dataframe/agg.h>
 #include <dftracer/utils/dataframe/agg/computed.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
+#include <dftracer/utils/dataframe/agg/group_sample.h>
 #include <dftracer/utils/dataframe/internal/holder.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
+#include <dftracer/utils/dataframe/internal/step_loop.h>
 #include <dftracer/utils/dataframe/lazy/cursors.h>
 #include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/deque.h>
-#include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/pair.h>
@@ -93,6 +93,62 @@ struct KeptOrder {
 
 using KeptSorter = common::ExternalSorter<KeptValue, KeptOrder>;
 
+/// How the depth of the intervals of a group changes at a time. `slot` is the
+/// number that @ref agg_each_growing has for the points.
+struct KeptPoint {
+    std::uint32_t slot;
+    std::uint32_t group;
+    std::uint64_t time;
+    std::int64_t change;
+};
+struct PointOrder {
+    bool operator()(const KeptPoint& x, const KeptPoint& y) const {
+        if (x.slot != y.slot) return x.slot < y.slot;
+        if (x.group != y.group) return x.group < y.group;
+        return x.time < y.time;
+    }
+};
+struct AddChanges {
+    void operator()(KeptPoint& into, const KeptPoint& next) const {
+        into.change += next.change;
+    }
+};
+
+using PointSorter = common::ExternalSorter<KeptPoint, PointOrder, AddChanges>;
+
+/// An item of a list or a set that a group keeps, with its text behind it.
+/// `slot` is the number that @ref agg_each_growing has, and SET for a set.
+struct KeptItem {
+    static constexpr std::uint32_t SET = std::uint32_t{1} << 31;
+
+    std::uint32_t slot;
+    std::uint32_t group;
+    std::uint64_t first;
+    std::uint64_t second;
+    std::uint64_t text_bytes;
+};
+struct ItemOrder {
+    using Item = common::Texted<KeptItem>;
+
+    bool operator()(const Item& a, const Item& b) const {
+        const KeptItem& x = a.record;
+        const KeptItem& y = b.record;
+        if (x.slot != y.slot) return x.slot < y.slot;
+        if (x.group != y.group) return x.group < y.group;
+        if (x.first != y.first) return x.first < y.first;
+        if (x.second != y.second) return x.second < y.second;
+        return a.text() < b.text();
+    }
+};
+/// A set has each text one time, and a list has them all.
+struct DropSame {
+    bool operator()(const ItemOrder::Item&, const ItemOrder::Item& next) const {
+        return (next.record.slot & KeptItem::SET) != 0;
+    }
+};
+
+using ItemSorter = common::ExternalSorter<KeptItem, ItemOrder, DropSame>;
+
 /// The bytes that the rows of `m` take. A column that gives a few rows of
 /// values it shares counts those rows, as the others stay without it.
 std::uint64_t rows_bytes(const Morsel& m);
@@ -123,40 +179,24 @@ struct GroupWork {
 
 /// What a group-by holds in memory, or the two of a dynamic one together, as
 /// one operation that asks for it. For one thread at a time.
-class GroupMemory {
+class GroupMemory final : private Offer {
    public:
-    /// `budget` and `can_spill` are as for @ref Holder. Who gives `can_wait`
-    /// awaits @ref wait after Answer::Wait.
+    /// As for @ref StepLoop.
     GroupMemory(std::uint64_t budget, bool can_wait,
-                Holder::CanSpill can_spill = common::detail::has_spill_disk);
+                Holder::CanSpill can_spill = common::detail::has_spill_disk)
+        : loop_("group_by", budget, *this, can_wait, can_spill) {}
 
     /// Raises the budget to what the group-bys need together at least.
     void add(GroupByOp& op);
     void remove(const GroupByOp& op);
 
-    /// The room of a write.
-    const memory::Reservation& promise() noexcept { return holder_.promise(); }
-    /// Whether the promise covers the write of the states.
-    bool pays_writes() const noexcept { return !holder_.knows_no_disk(); }
+    StepLoop& loop() noexcept { return loop_; }
+    /// What to ask for before `work`.
+    StepLoop::Ask ask_for(const GroupWork& work);
 
-    /// Asks for the bytes of `work`. Yes: do it, with at least its least bytes,
-    /// then @ref hold. Spill: states went to disk, or no disk was found, so the
-    /// work has another price. Wait: await @ref wait and ask for the same
-    /// again. When `has_waited` it is an error to wait once more.
-    dstd::Result<Reply> step(const GroupWork& work, bool has_waited);
-    /// Asks for room for rows that are copied next, `least` of the `want` bytes
-    /// once no state can go to disk for more. Gives what it got, and none when
-    /// it must wait, as for @ref step.
-    dstd::Result<dstd::Optional<std::uint64_t>> room(std::uint64_t least,
-                                                     std::uint64_t want,
-                                                     dstd::StringView what,
-                                                     bool has_waited);
-    /// Calls `go_on(has_waited)` until that is true, and waits after each false
-    /// until other queries leave room for the last step.
-    coro::CoroTask<dstd::Result<void>> run(
-        dstd::Function<dstd::Result<bool>(bool)> go_on);
     /// Says how many bytes of rows the caller holds, beside those that it gave
-    /// a group-by. What @ref room gave for them is then theirs, or free.
+    /// a group-by. What @ref StepLoop::room gave for them is then theirs, or
+    /// free.
     void keep(std::uint64_t bytes) noexcept {
         kept_ = bytes;
         hold();
@@ -166,19 +206,19 @@ class GroupMemory {
     /// waits for these states ends the batch.
     bool has_room(std::uint64_t rows, std::uint64_t partials,
                   std::uint64_t next) noexcept;
-    std::uint64_t bound() const noexcept { return holder_.bound(); }
-    /// The bytes that a step waits for while a write makes room.
-    std::uint64_t waiting() const noexcept { return least_; }
     /// The part of the promise that is for the write of `op` alone.
     std::uint64_t write_room(const GroupByOp& op) const noexcept;
-    /// Whether another query waits for these states.
-    bool has_request() noexcept { return holder_.has_request(); }
+    dstd::Result<void> check_stop() const {
+        return loop_.check_stop("group by");
+    }
 
-    /// Tells the bytes that the group-bys hold now, with `beside` more that no
-    /// write frees.
-    void hold(std::uint64_t beside = 0) noexcept;
-
-    std::uint64_t bytes() const { return holder_.bytes(); }
+    // As in the loop.
+    void hold() noexcept { loop_.hold(); }
+    const memory::Reservation& promise() noexcept { return loop_.promise(); }
+    bool pays_writes() const noexcept { return loop_.pays_writes(); }
+    std::uint64_t bound() const noexcept { return loop_.bound(); }
+    std::uint64_t bytes() const noexcept { return loop_.bytes(); }
+    std::uint64_t waiting() const noexcept { return loop_.waiting(); }
 
 #if DFTRACER_UTILS_TEST_PROBES
     /// Call it after a fold: whether a test wants the states on disk then.
@@ -187,22 +227,18 @@ class GroupMemory {
 
    private:
     GroupByOp* largest_on_offer() const noexcept;
+    Holder::Room held() const noexcept override;
+    bool is_settled() const noexcept override;
+    std::uint64_t next_spill() const noexcept override;
+    dstd::Result<void> spill() override;
 #if DFTRACER_UTILS_TEST_PROBES
-    dstd::Optional<dstd::Result<Reply>> refused_by_test(const GroupWork& work);
     std::uint64_t folds_ = 0;
     std::uint64_t asks_ = 0;
 #endif
 
-    Holder holder_;
+    StepLoop loop_;
     dstd::Vector<GroupByOp*> ops_;
-    // The part of the promise that is for a write, and the least of the last
-    // step.
-    std::uint64_t write_work_ = 0;
-    std::uint64_t least_ = 0;
-    // What room() gave since the last hold().
-    std::uint64_t copies_ = 0;
     std::uint64_t kept_ = 0;
-    bool can_wait_;
 };
 
 /// The group-by of a morsel stream. With nothing on disk the groups come in the
@@ -212,7 +248,9 @@ class GroupMemory {
 /// memory on its own and given as one piece. When it does not fit, the states
 /// merged so far go to a new split by another hash, and so does the rest of it.
 /// A part that no split makes small enough, such as one group with more values
-/// of an exact quantile than the budget, sorts those values on disk.
+/// of an exact quantile than the budget, sorts those values on disk, and so the
+/// points in time of its intervals and the items of its lists and sets. The
+/// lists that it then gives are in files too.
 class GroupByOp final {
     struct Bound {};
 
@@ -242,7 +280,7 @@ class GroupByOp final {
     bool take(Morsel m);
     /// Folds the rows in hand, writes the state to disk when it must, and then
     /// closes groups for @ref close_through. False when it waits for other
-    /// queries: call it as GroupMemory::run() does.
+    /// queries: call it as StepLoop::run() does.
     dstd::Result<bool> advance(bool has_waited);
     bool has_rows() const { return !rows_.empty(); }
 
@@ -256,7 +294,7 @@ class GroupByOp final {
     /// @ref take_piece. With nothing on disk and room for all groups there is
     /// one. For a reader of `rows` groups no more are made once there are as
     /// many. False when it waits for other queries: call it as
-    /// GroupMemory::run() does.
+    /// StepLoop::run() does.
     dstd::Result<bool> make_piece(std::int64_t rows, bool has_waited);
     /// The next piece, nullopt after the last one.
     dstd::Result<dstd::Optional<DataFrame>> take_piece();
@@ -286,8 +324,8 @@ class GroupByOp final {
     /// Whether it has nothing to give: no group in memory or on disk, and no
     /// piece or error for @ref take_piece.
     bool empty() const {
-        return !spilled_ && ready_.empty() && small_.empty() && !output_ &&
-               (!base_ || agg_group_count(*base_) == 0);
+        return !spilled_ && ready_.empty() && small_.empty() &&
+               output_.empty() && (!base_ || agg_group_count(*base_) == 0);
     }
 
     /// What the states held when they were last counted.
@@ -350,13 +388,30 @@ class GroupByOp final {
         dstd::SharedPtr<common::SpillFile> file;
         dstd::Vector<Part> parts;
     };
-    // The values for exact quantiles of a state, sorted on disk.
+    // What the groups of a state keep, sorted on disk: the values for exact
+    // quantiles, the points of intervals and the items of lists and sets. Each
+    // sort holds `each` bytes at most.
     struct KeptSort {
-        explicit KeptSort(std::uint64_t share) : values({}, share) {}
+        KeptSort(std::uint64_t each, const GroupMemory& memory)
+            : values({}, each, [&memory] { return memory.check_stop(); }),
+              points({}, each, [&memory] { return memory.check_stop(); }),
+              items({}, each, [&memory] { return memory.check_stop(); }) {}
+
+        std::uint64_t held_bytes() const {
+            return values.held_bytes() + points.held_bytes() +
+                   items.held_bytes() + counts.capacity() * sizeof(std::size_t);
+        }
+        // The lists of the runs, which come on top of `each`.
+        std::uint64_t list_bytes() const {
+            return values.list_bytes() + points.list_bytes() +
+                   items.list_bytes();
+        }
 
         KeptSorter values;
         // How many values each group has in each slot.
         dstd::Vector<std::size_t> counts;
+        PointSorter points;
+        ItemSorter items;
     };
     // One walk over the rows of the input, or over the blobs of a part, into
     // the base.
@@ -372,9 +427,9 @@ class GroupByOp final {
         std::uint64_t end = 0;
         // Whether the states have the form of all parts.
         bool is_met = false;
-        // Where the states go when they do not fit: to a split, or their values
-        // to a sort. `share` is the least that this sort holds, or what it got,
-        // and 0 for a pass with no sort.
+        // Where the states go when they do not fit: to a split, or what their
+        // groups keep to a sort. `share` is the least that this sort holds, or
+        // what it got, and 0 for a pass with no sort.
         Split split;
         std::uint64_t share = 0;
         dstd::UniquePtr<KeptSort> sort;
@@ -402,8 +457,8 @@ class GroupByOp final {
         const memory::Reservation* promise;
         // What that lacks.
         memory::Reservation room;
-        // The most bytes of a piece of two groups, and of the values in a
-        // slice.
+        // The most bytes of a piece of two groups, and of the items in a slice
+        // that has two.
         std::uint64_t limit = 0;
         // The most that all the groups take, or no limit when that is not
         // known.
@@ -545,8 +600,33 @@ class GroupByOp final {
     // `rows`.
     Added alone(const Morsel& m, std::uint64_t made,
                 const AggSketches& rows) const;
-    // What a partial of `m` takes, as the last ones did.
-    Added expected(const Morsel& m) const;
+    // What a partial of `m` takes, as the last ones did, or with `groups`
+    // groups when those are more.
+    Added expected(const Morsel& m, std::uint64_t groups = 0) const;
+    std::uint64_t borrowed_rows() const;
+    // How many of the first `count` morsels, which take `all` as the last ones
+    // did, the grant of `bytes` and the free budget hold when their own rows
+    // show more groups.
+    std::size_t within_budget(std::size_t count, const Added& all,
+                              std::uint64_t bytes) const;
+    // Whether `batch` fits `room` with each row a group of its own.
+    bool fits_any_keys(dstd::Span<const Morsel> batch, const Added& all,
+                       std::uint64_t room) const;
+    // Whether it fits with the groups of the base and the few new ones that
+    // some of its rows allow.
+    bool fits_known_keys(dstd::Span<const Morsel> batch,
+                         std::uint64_t room) const;
+    // How many of its first morsels fit with the groups that samples of their
+    // rows show.
+    std::size_t sampled_count(dstd::Span<const Morsel> batch,
+                              std::uint64_t room, std::uint64_t bytes) const;
+    // Samples the morsels `which` of `batch` into `seen` with `picks` rows
+    // each. False when a sample has no room beside the grant of `bytes`, or
+    // when a key cannot be read.
+    bool sample_round(dstd::Span<const Morsel> batch,
+                      dstd::Span<const std::size_t> which, std::size_t picks,
+                      std::uint64_t bytes,
+                      dstd::Span<dstd::Optional<GroupSample>> seen) const;
     // The first morsels in hand whose partials fit `bytes`, and what they
     // bring.
     dstd::Pair<std::size_t, Added> side_by_side(std::uint64_t bytes) const;
@@ -622,10 +702,41 @@ class GroupByOp final {
     // the values of `groups` groups.
     std::uint64_t sort_held_bytes() const;
     std::uint64_t sort_work(std::uint64_t share, std::uint64_t groups) const;
-    // Sorts the values of the base on disk from here on.
+    // Whether groups keep sets or lists with no bound.
+    bool has_items() const;
+    // Whether the sort takes them. The result needs files that can be mapped.
+    bool sorts_items() const;
+    // How many sorts there are, and the least share of them, 0 with none.
+    std::uint64_t sort_count() const {
+        return (shape_->has_qv ? 1U : 0U) + (shape_->n_occ != 0 ? 1U : 0U) +
+               (sorts_items() ? 1U : 0U);
+    }
+    std::uint64_t least_sort_bytes() const;
+    // Sorts what the groups of the base keep on disk from here on.
     dstd::Result<void> open_sort();
     dstd::Result<void> sort_values();
-    dstd::Result<DataFrame> finalize_sorted();
+    // What the output of a sort takes beside the columns.
+    std::uint64_t sorted_read_bytes() const;
+    // The same for the columns of lists and sets, and all that helps them.
+    struct ItemsWork {
+        std::uint64_t least = 0;
+        std::uint64_t want = 0;
+    };
+    ItemsWork items_work() const;
+    struct SortedColumn;
+    using Batches = dstd::Vector<Series>;
+    // `spare` bytes are there beside the least of items_work(). The rows come
+    // in more than one frame when a list column needs that.
+    dstd::Result<dstd::Deque<DataFrame>> finalize_sorted(std::uint64_t spare);
+    dstd::Result<void> read_quantiles(dstd::Span<SortedColumn> columns);
+    dstd::Result<void> sweep_points(dstd::Span<SortedColumn> columns);
+    // Reads the items into the columns of `out`, which has the keys. A column
+    // has its rows in the batches of its spec.
+    dstd::Result<dstd::Vector<Batches>> read_items(const DataFrame& out,
+                                                   std::uint64_t spare);
+    // `out` in ranges of rows that have one batch of each column in `columns`.
+    dstd::Result<dstd::Deque<DataFrame>> in_ranges(
+        DataFrame out, dstd::Vector<Batches> columns) const;
     dstd::Result<bool> next_groups(dstd::Optional<DataFrame>& out,
                                    bool has_waited);
     void queue_small();
@@ -710,11 +821,13 @@ class GroupByOp final {
     KeySpan range_;
     AggDynLayout layout_;
     bool has_layout_ = false;
-    // The groups of the base that left, and those of the last step.
+    // How many groups of the base left, and the frames of the last step.
     std::size_t given_ = 0;
-    dstd::Optional<DataFrame> output_;
+    dstd::Deque<DataFrame> output_;
     // Of the states on disk.
     PartForms forms_{PartForms::Meet::Hash};
+    // Before the pass, whose sort asks it whether to stop.
+    dstd::SharedPtr<GroupMemory> memory_;
     Pass pass_;
     dstd::Vector<Part> todo_;
     // Pieces of few groups, which leave together, and their bytes and rows.
@@ -723,7 +836,6 @@ class GroupByOp final {
     std::int64_t small_rows_ = 0;
     // The pieces that leave next, in order.
     dstd::Deque<dstd::Result<DataFrame>> ready_;
-    dstd::SharedPtr<GroupMemory> memory_;
 };
 
 /// The group-by of whole columns, run by a GroupByOp on this thread, which
@@ -786,7 +898,7 @@ struct GroupByProbe {
     Count blobs_written{0}, blobs_read{0};
     /// Reads whose states took more than their price.
     Count reads_past_price{0};
-    /// Parts whose quantile values went to a sort on disk, and the runs of the
+    /// Parts whose values or points went to a sort on disk, and the runs of the
     /// sorts that ended.
     Count sorted_parts{0}, sorted_runs{0};
     /// The splits a part may take, below 0 for the default, and the bytes of
@@ -798,6 +910,9 @@ struct GroupByProbe {
     /// Set by a test: the next asks for the room of a merge that send states to
     /// disk.
     std::atomic<int> refused_merges{0};
+    /// Set by a test: the next asks for the room of a sample of keys that get
+    /// none.
+    std::atomic<int> refused_samples{0};
     /// Set by a test: the room that an output gets past its least, 0 for no
     /// limit.
     Count output_room{0};

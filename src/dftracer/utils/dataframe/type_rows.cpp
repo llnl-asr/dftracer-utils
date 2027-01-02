@@ -450,9 +450,6 @@ void set_top_bits(dftu_series& c) {
                     static_cast<std::size_t>(c.length) * sizeof(std::int64_t));
 }
 
-// Types of which a concat reads the top bit of a value.
-bool is_int64(TypeId t) { return t == TypeId::Int64 || t == TypeId::Uint64; }
-
 bool is_list(TypeId t) {
     return t == TypeId::List || t == TypeId::LargeList ||
            t == TypeId::FixedSizeList;
@@ -461,7 +458,7 @@ bool is_list(TypeId t) {
 // Whether a list at some level of `type` has 64-bit integers for items.
 bool has_int_items(const DataType& type) {
     return std::ranges::any_of(type.fields, [&](const Field& f) {
-        return (is_list(type.id) && is_int64(f.type.id)) ||
+        return (is_list(type.id) && is_wide_int(f.type.id)) ||
                has_int_items(f.type);
     });
 }
@@ -495,7 +492,7 @@ dstd::Result<void> set_item_bits(dftu_series& to, const Series* from) {
                 items,
                 try_head(items, rows.length() * rows.handle()->fixed_size()));
         }
-        if (!is_list(type) || !is_int64(into.type))
+        if (!is_list(type) || !is_wide_int(into.type))
             DFTRACER_UTILS_TRY_VOID(
                 set_item_bits(into, from ? &items : nullptr));
         else if (!from || int_top_bit(items))
@@ -541,7 +538,7 @@ dstd::Result<bool> StreamTypes::Column::add(const Series& c) {
     const std::size_t now = fact_count(shape);
     bool is_new = std::exchange(facts, now) != now;
     for (std::size_t k = 0; k < has_top_bit.size(); ++k)
-        if (!has_top_bit[k] && is_int64(type_at(c, k)) &&
+        if (!has_top_bit[k] && is_wide_int(type_at(c, k)) &&
             int_top_bit(is_spread ? field_rows(*c.handle(), k) : c.share()))
             has_top_bit[k] = is_new = true;
     return is_new;
@@ -619,7 +616,7 @@ dstd::Result<DataFrame> full_rows(const DataFrame& like) {
         shapes.push_back(full_shape(*c.handle()));
     DFTRACER_UTILS_TRY(DataFrame out, stand_ins("full_rows", like, shapes));
     for (Series& c : out.columns) {
-        if (is_int64(c.type())) set_top_bits(*c.handle());
+        if (is_wide_int(c.type())) set_top_bits(*c.handle());
         DFTRACER_UTILS_TRY_VOID(set_item_bits(*c.handle(), nullptr));
     }
     return out;
@@ -640,7 +637,7 @@ dstd::Result<DataFrame> type_rows(const DataFrame& b) {
                          refusals.run([&] {
                              refusals.granted(scan_all(*c.handle(), shapes[i]));
                              has_top_bit[i] =
-                                 is_int64(c.type()) && int_top_bit(c);
+                                 is_wide_int(c.type()) && int_top_bit(c);
                          });
                      }
                  });

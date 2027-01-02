@@ -36,14 +36,10 @@ std::atomic<std::uint64_t> g_next_name{0};
 using Step = detail::SpillStep;
 
 // `done`, or the error that a test wants there.
-dstd::Result<void> faked(dstd::Result<void> done, [[maybe_unused]] Step step,
-                         [[maybe_unused]] dstd::PathView dir) {
-#if DFTRACER_UTILS_TEST_PROBES
-    const auto* fakes = detail::g_spill_fakes.load();
-    const int error = done && fakes && fakes->step ? fakes->step(step, dir) : 0;
-    if (error != 0)
+dstd::Result<void> faked(dstd::Result<void> done, Step step,
+                         dstd::PathView dir) {
+    if (const int error = done ? detail::fake_errno(step, dir) : 0; error != 0)
         return dstd::Unexpected(dstd::internal::errno_error(error, "spill"));
-#endif
     return done;
 }
 
@@ -67,6 +63,8 @@ SpillPart::~SpillPart() {
 SpillFile::SpillFile(Key, Name name,
                      dstd::SharedPtr<const detail::SpillDirs> dirs)
     : name_(name), dirs_(std::move(dirs)) {}
+
+SpillFile::~SpillFile() = default;
 
 dstd::Result<dstd::UniquePtr<SpillFile>> SpillFile::create(Name name) {
     auto dirs = detail::spill_dirs();
@@ -196,6 +194,8 @@ dstd::Result<void> SpillFile::publish(dstd::SharedPtr<SpillPart> part,
                                       std::uint64_t to) {
     dstd::SharedPtr<SpillPart> last = parts_.back();
     const bool is_new = part != last;
+    // The last one has no bytes, or `part` has them too.
+    const bool is_in_place = part->base == last->base;
     if (is_new && name_ == Name::Kept) {
         // The blocks before may not all be on the disk.
         auto closed = close_part(*last);
@@ -207,7 +207,7 @@ dstd::Result<void> SpillFile::publish(dstd::SharedPtr<SpillPart> part,
     std::lock_guard<std::mutex> lock(mu_);
     part->size_ = to;
     const std::uint64_t end = part->base + to;
-    if (is_new && last->size_ == 0)
+    if (is_new && is_in_place)
         parts_.back() = std::move(part);
     else if (is_new)
         parts_.push_back(std::move(part));
@@ -215,18 +215,62 @@ dstd::Result<void> SpillFile::publish(dstd::SharedPtr<SpillPart> part,
     return {};
 }
 
+dstd::Result<dstd::Optional<SpillFile::Failure>> SpillFile::copy_last(
+    SpillPart& to, const Move& move) {
+    SpillPart& from = *parts_.back();
+    if (from.size_ == 0) return dstd::Optional<Failure>();
+    if (name_ == Name::Kept)
+        // The blocks before may not all be on the disk.
+        if (auto closed = close_part(from); !closed)
+            return dstd::Unexpected(std::move(closed).error());
+    Pin held;
+    for (std::uint64_t at = 0; at < from.size_;) {
+        if (move.stop)
+            if (auto go_on = move.stop(); !go_on)
+                return dstd::Unexpected(std::move(go_on).error());
+        const auto n = static_cast<std::size_t>(
+            std::min<std::uint64_t>(move.buffer.size(), from.size_ - at));
+        auto got = read_pinned(held, from.base + at, move.buffer.data(), n);
+        if (!got) return dstd::Unexpected(std::move(got).error());
+        const dstd::ByteView block(move.buffer.data(), n);
+        if (auto failure = write(to, at, {&block, 1}, n)) return failure;
+        at += n;
+    }
+    return dstd::Optional<Failure>();
+}
+
 dstd::Result<std::uint64_t> SpillFile::append_blocks(
     dstd::Span<const dstd::ByteView> blocks, std::size_t align) {
+    return append_to(blocks, align, nullptr);
+}
+
+dstd::Result<std::uint64_t> SpillFile::append_whole(dstd::ByteView block,
+                                                    const Move& move) {
+    return append_to({&block, 1}, 1, &move);
+}
+
+dstd::Result<std::uint64_t> SpillFile::append_to(
+    dstd::Span<const dstd::ByteView> blocks, std::size_t align,
+    const Move* move) {
     if (!is_maker()) return forked("write");
     std::uint64_t n = 0;
     for (const dstd::ByteView& block : blocks) n += block.size();
     std::lock_guard<std::mutex> lock(write_mu_);
     if (n == 0) return size();
-    dstd::SharedPtr<SpillPart> part = parts_.back();
-    dstd::Vector<detail::SpillTry> tried;
+    const dstd::SharedPtr<SpillPart> last = parts_.back();
+    dstd::SharedPtr<SpillPart> part = last;
+    dstd::Vector<detail::SpillTry> tried_now;
+    dstd::Vector<detail::SpillTry>& tried = move ? left_ : tried_now;
     for (;;) {
-        const std::uint64_t at = dstd::bits::align_up(part->size_, align);
-        auto failure = write(*part, at, blocks, n);
+        const std::uint64_t at =
+            dstd::bits::align_up(move ? last->size_ : part->size_, align);
+        dstd::Optional<Failure> failure;
+        if (part != last && move) {
+            auto copied = copy_last(*part, *move);
+            if (!copied) return dstd::Unexpected(std::move(copied).error());
+            failure = std::move(*copied);
+        }
+        if (!failure) failure = write(*part, at, blocks, n);
         if (!failure) {
             const std::uint64_t offset = part->base + at;
             auto done = publish(std::move(part), at + n);
@@ -236,6 +280,7 @@ dstd::Result<std::uint64_t> SpillFile::append_blocks(
         const dstd::Path dir = part->dir;
         const bool is_last =
             failure->next == Failure::Next::Stop ||
+            (move && failure->next == Failure::Next::FreshFile) ||
             (name_ == Name::None && parts_.size() >= MAX_UNNAMED_PARTS);
         if (is_last) return spill_error(WRITE, dir, failure->cause);
         if (failure->next == Failure::Next::NextDir)
@@ -245,6 +290,7 @@ dstd::Result<std::uint64_t> SpillFile::append_blocks(
         auto next = next_part(tried);
         if (!next) return dstd::Unexpected(std::move(next).error());
         part = std::move(*next);
+        if (move) part->base = last->base;
     }
 }
 
@@ -267,6 +313,23 @@ SpillFile::Place SpillFile::place(std::uint64_t offset) const {
     return {part, offset - part->base};
 }
 
+dstd::Result<dstd::File> SpillFile::open_to_read(const SpillPart& part,
+                                                 std::uint64_t size) {
+    auto file = dstd::File::open(part.path, {});
+    if (!file) return spill_error("open a file in", part.dir, file.error());
+    const auto there = file->size();
+    if (!there) return spill_error(READ, part.dir, there.error());
+    if (auto whole = check_spill_size(part.path, size, *there); !whole)
+        return dstd::Unexpected(std::move(whole).error());
+    return std::move(*file);
+}
+
+dstd::Result<dstd::File> SpillFile::open_whole() const {
+    if (!is_maker()) return forked("read");
+    std::lock_guard<std::mutex> lock(mu_);
+    return open_to_read(*parts_.back(), parts_.back()->size_);
+}
+
 dstd::Result<void> SpillFile::pin(Pin& held, std::uint64_t offset) const {
     std::lock_guard<std::mutex> lock(mu_);
     const auto& part = part_of(offset);
@@ -283,12 +346,8 @@ dstd::Result<void> SpillFile::pin(Pin& held, std::uint64_t offset) const {
         held = std::move(fresh);
         return {};
     }
-    auto file = dstd::File::open(part->path, {});
-    if (!file) return spill_error("open a file in", part->dir, file.error());
-    const auto there = file->size();
-    if (!there) return spill_error(READ, part->dir, there.error());
-    if (auto whole = check_spill_size(part->path, fresh.size, *there); !whole)
-        return whole;
+    auto file = open_to_read(*part, fresh.size);
+    if (!file) return dstd::Unexpected(std::move(file).error());
     fresh.kept = dstd::adopt_shared_ptr<const dstd::File>(
         dstd::make_unique<const dstd::File>(std::move(*file)).release(),
         [weak =

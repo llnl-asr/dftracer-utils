@@ -12,11 +12,13 @@
 #include <dataframe/morsel_stream.h>
 #include <dataframe/peak_sampler.h>
 #include <dataframe/query_waits.h>
+#include <dftracer/utils/dataframe/agg/group_sample.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
 #include <dftracer/utils/dataframe/expr.h>
 #include <dftracer/utils/dataframe/internal/budget_share.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/holder.h>
+#include <dftracer/utils/dataframe/kernels/dictionary.h>
 #include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/lazy/common.h>
 #include <dftracer/utils/dataframe/ops/group_by.h>
@@ -62,12 +64,13 @@ struct Fed {
               dstd::make_shared<ops::GroupMemory>(budget, false, can_spill)) {}
     // Beside the other operators of `shared`.
     Fed(const DataFrame& in, dstd::Vector<GroupAgg> aggs, std::uint64_t budget,
-        dstd::SharedPtr<ops::GroupMemory> shared)
+        dstd::SharedPtr<ops::GroupMemory> shared,
+        dstd::Vector<dstd::String> keys = by_k())
         : memory(std::move(shared)) {
         ops::GroupBySpec spec;
         for (const dstd::SharedString& name : in.names)
             spec.columns.emplace_back(name.view());
-        spec.keys = by_k();
+        spec.keys = std::move(keys);
         spec.aggs = std::move(aggs);
         if (spec.columns.back().starts_with(DYN)) {
             spec.dyn = {{AggOp::Sum, 0.0, "s_"}};
@@ -144,6 +147,26 @@ DataFrame numbers(std::int64_t rows, std::int64_t groups) {
     }
     return test_types::frame({"k", "v"}, Series::flat_i64(k.data(), rows),
                              Series::flat_f64(v.data(), rows));
+}
+
+// The keys of `of` beside eight columns of its values.
+DataFrame eight_values(const DataFrame& of) {
+    DataFrame out;
+    out.names.emplace_back("k");
+    out.columns.push_back(of.columns[0].share());
+    for (int c = 0; c < 8; ++c) {
+        out.names.emplace_back(dstd::fmt<"v{}">(c));
+        out.columns.push_back(of.columns[1].share());
+    }
+    return out;
+}
+
+// A wide state for each group of eight_values().
+dstd::Vector<GroupAgg> skews() {
+    dstd::Vector<GroupAgg> out;
+    for (int c = 0; c < 8; ++c)
+        out.push_back(agg(Agg::Skew, dstd::fmt<"v{}">(c), dstd::fmt<"w{}">(c)));
+    return out;
 }
 
 DataFrame texts(dstd::Span<const dstd::String> k) {
@@ -1144,25 +1167,12 @@ TEST_CASE("the merge of states with new groups has its room") {
     constexpr std::int64_t ROWS = 65536;
     const SpillDir dir;
     const Threads threads(4);
-    const auto wide = [](const DataFrame& of) {
-        DataFrame out;
-        out.names.emplace_back("k");
-        out.columns.push_back(of.columns[0].share());
-        for (int c = 0; c < 8; ++c) {
-            out.names.emplace_back(dstd::fmt<"v{}">(c));
-            out.columns.push_back(of.columns[1].share());
-        }
-        return out;
-    };
-    dstd::Vector<GroupAgg> aggs;
-    for (int c = 0; c < 8; ++c)
-        aggs.push_back(
-            agg(Agg::Skew, dstd::fmt<"v{}">(c), dstd::fmt<"s{}">(c)));
-    const DataFrame few = wide(numbers(ROWS, 100));
+    const dstd::Vector<GroupAgg> aggs = skews();
+    const DataFrame few = eight_values(numbers(ROWS, 100));
     constexpr std::size_t BUDGET = 40 * MIB;
-    for (const std::int64_t groups : {10000, 16000}) {
+    for (const std::int64_t groups : {10000, 16000, 17000, 24000}) {
         CAPTURE(groups);
-        const DataFrame many = wide(numbers(2 * ROWS, groups));
+        const DataFrame many = eight_values(numbers(2 * ROWS, groups));
         Fed run(few, aggs, BUDGET);
         ok(run.give(few));
         ok(run.fold());
@@ -1174,6 +1184,289 @@ TEST_CASE("the merge of states with new groups has its room") {
         });
         CHECK(held + peak <= BUDGET + BUDGET / 5);
     }
+}
+
+TEST_CASE("morsels whose rows are all groups keep the budget after others") {
+    constexpr std::int64_t ROWS = 8192;
+    constexpr std::int64_t MORSELS = 12;
+    constexpr std::size_t BUDGET = 16 * MIB;
+    const SpillDir dir;
+    const DataFrame few = numbers(MORSELS * ROWS, 100);
+    const DataFrame many = numbers(MORSELS * ROWS, MORSELS * ROWS);
+    const DataFrame* const parts[] = {&few, &many};
+    const DataFrame in = eight_values(ok(concat(parts)));
+    // The sums are exact in any order.
+    dstd::Vector<GroupAgg> aggs{agg(Agg::Sum, "v0", "s"),
+                                agg(Agg::Count, "", "n")};
+    const DataFrame want = answer(in, aggs);
+    const dstd::Vector<dstd::String> want_names{"k", "s", "n"};
+    for (GroupAgg& each : skews()) aggs.push_back(std::move(each));
+    for (const std::size_t count : {std::size_t{8}, std::size_t{16}}) {
+        CAPTURE(count);
+        const Threads threads(count);
+        Fed run(in, aggs, BUDGET);
+        const Counts before;
+        const std::size_t peak =
+            dftu_utils_test::peak_of([&] { ok(run.give_all(in, ROWS)); });
+        CHECK(peak <= BUDGET + BUDGET / 4);
+        CHECK(before.since().partials >= MORSELS - 1);
+        CHECK(before.since().spills > 0);
+        check_same(ok(ok(run.groups()).select(want_names)), want);
+    }
+}
+
+TEST_CASE("busy keys do not hide the new ones of a morsel") {
+    // Of the later rows half are in 2048 keys and each other one is a group.
+    constexpr std::int64_t ROWS = 65536;
+    constexpr std::int64_t ALL = 3 * ROWS;
+    // The state of one such morsel takes about 90 MB while it grows.
+    constexpr std::size_t BUDGET = 80 * MIB;
+    dstd::Vector<std::int64_t> keys;
+    for (std::int64_t i = 0; i < ALL; ++i)
+        keys.push_back(i < ROWS     ? i % 100
+                       : i % 2 == 0 ? i * 7919 % 4096
+                                    : 4096 + i);
+    DataFrame in = numbers(ALL, 1);
+    in.columns[0] = Series::flat_i64(keys.data(), ALL);
+    in = eight_values(in);
+    const SpillDir dir;
+    const Threads threads(8);
+    Fed run(in, skews(), BUDGET);
+    const std::size_t peak =
+        dftu_utils_test::peak_of([&] { ok(run.give_all(in, ROWS)); });
+    CHECK(peak <= BUDGET + BUDGET / 4);
+}
+
+TEST_CASE("morsels of few groups fold side by side in a small budget") {
+    constexpr std::int64_t ROWS = 8192;
+    constexpr std::int64_t MORSELS = 24;
+    const SpillDir dir;
+    const Threads threads(8);
+    const DataFrame in = eight_values(numbers(MORSELS * ROWS, 100));
+    Fed run(in, skews(), 16 * MIB);
+    const Counts before;
+    ok(run.give_all(in, ROWS));
+    // The first one folds alone and shows the groups.
+    CHECK(before.since().partials == MORSELS - 1);
+    CHECK(before.since().spills == 0);
+}
+
+TEST_CASE("the keys of a row stay together in a sample of a morsel") {
+    // A key that is read in place beside one that is not, 100 pairs in all.
+    constexpr std::int64_t ROWS = 8192;
+    constexpr std::int64_t MORSELS = 24;
+    const SpillDir dir;
+    const Threads threads(8);
+    DataFrame in = eight_values(numbers(MORSELS * ROWS, 100));
+    dstd::Vector<dstd::String> texts;
+    for (const std::int64_t k : in.columns[0].values<std::int64_t>())
+        texts.push_back(dstd::fmt<"key {}">(k));
+    in.names.emplace_back("t");
+    in.columns.push_back(Series::strings(texts).dictionary_encode());
+    constexpr std::size_t BUDGET = 16 * MIB;
+    Fed run(in, skews(), BUDGET,
+            dstd::make_shared<ops::GroupMemory>(BUDGET, false), {"k", "t"});
+    const auto give = [&](std::int64_t at) {
+        Morsel m = flat_morsel(in.slice(at, ROWS));
+        m.columns.back() = in.columns.back().slice(at, ROWS);
+        if (!run.op->take(std::move(m))) ok(run.fold());
+    };
+    give(0);
+    ok(run.fold());
+    const Counts before;
+    for (std::int64_t z = 1; z < MORSELS; ++z) give(z * ROWS);
+    ok(run.fold());
+    CHECK(before.since().partials == MORSELS - 1);
+    CHECK(ok(run.groups()).num_rows() == 100);
+}
+
+TEST_CASE("samples of dictionary keys keep to a hard limit") {
+    // The first rows show few groups, and each later row has a new long text.
+    constexpr std::int64_t MORSEL = 16384;
+    constexpr std::int64_t ROWS = 9 * MORSEL;
+    dstd::Vector<dstd::String> k;
+    for (std::int64_t r = 0; r < ROWS; ++r)
+        k.push_back(dstd::fmt<"{} {}">(r < MORSEL ? r % 16 : r,
+                                       dstd::String(200, 't')));
+    DataFrame in = texts(k);
+    in.columns[0] = in.columns[0].dictionary_encode();
+    const DataFrame want = answer(in, sums());
+    const SpillDir dir;
+    const Threads threads(8);
+    int answers = 0;
+    for (std::size_t room = 8; room <= 128; room += 8) {
+        CAPTURE(room);
+        const std::size_t cap = cap_with(room * MIB);
+        const dstd::Result<DataFrame> got = [&] {
+            const CapGuard guard(cap);
+            return collected(scan(in, {MORSEL}).group_by(by_k(), sums()),
+                             MORSEL);
+        }();
+        if (got) {
+            ++answers;
+            check_same(by_key(*got), want);
+        } else {
+            CHECK(got.error().is(dstd::Condition::OutOfMemory));
+        }
+    }
+    CHECK(answers > 0);
+}
+
+// Folds the rows of `in`, `rows` at a time and the first ones alone. Their
+// columns keep their encoding.
+static dstd::Result<void> give_slices(Fed& run, const DataFrame& in,
+                                      std::int64_t rows) {
+    for (std::int64_t at = 0; at < in.num_rows(); at += rows) {
+        Morsel m;
+        m.rows = rows;
+        for (const Series& c : in.columns)
+            m.columns.push_back(c.slice(at, rows));
+        if (run.op->take(std::move(m)) && at != 0) continue;
+        DFTRACER_UTILS_TRY_VOID(run.fold());
+    }
+    return run.fold();
+}
+
+TEST_CASE("samples of long texts in a dictionary keep to the budget") {
+    // The sampled rows take 16 KiB each once they are gathered.
+    constexpr std::int64_t ROWS = 8192;
+    constexpr std::int64_t MORSELS = 9;
+    constexpr int TEXTS = 200;
+    constexpr std::size_t BUDGET = 32 * MIB;
+    DataFrame in = eight_values(numbers(MORSELS * ROWS, 1));
+    dstd::Vector<dstd::String> entries;
+    for (int i = 0; i < TEXTS; ++i)
+        entries.push_back(dstd::fmt<"{} {}">(i, dstd::String(16 * 1024, 't')));
+    dstd::Vector<std::int32_t> codes;
+    for (std::int32_t r = 0; r < MORSELS * ROWS; ++r)
+        codes.push_back(r < ROWS ? r % 2 : r % TEXTS);
+    in.columns[0] =
+        dictionary_from_codes(codes, Series::strings(entries), nullptr);
+    const SpillDir dir;
+    const Threads threads(8);
+    Fed run(in, skews(), BUDGET);
+    const std::size_t peak =
+        dftu_utils_test::peak_of([&] { ok(give_slices(run, in, ROWS)); });
+    CHECK(peak <= BUDGET + BUDGET / 4);
+    CHECK(ok(run.groups()).num_rows() == TEXTS);
+}
+
+// `rows` rows of 100 keys in a dictionary of numbers, with the code `bad` in
+// some rows from `from` on.
+static DataFrame with_bad_code(std::int64_t rows, std::int64_t from,
+                               std::int32_t bad) {
+    DataFrame out = eight_values(numbers(rows, 100));
+    dstd::Vector<std::int64_t> entries(100);
+    std::iota(entries.begin(), entries.end(), std::int64_t{1000});
+    dstd::Vector<std::int32_t> codes;
+    for (const std::int64_t k : out.columns[0].values<std::int64_t>())
+        codes.push_back(static_cast<std::int32_t>(k));
+    for (auto r = static_cast<std::size_t>(from); r < codes.size(); r += 3)
+        codes[r] = bad;
+    out.columns[0] = dictionary_from_codes(
+        codes, Series::flat_i64(entries.data(), 100), nullptr);
+    out.columns[0].handle()->type = TypeId::Int64;
+    return out;
+}
+
+TEST_CASE("a bad code of a dictionary key is an error and no crash") {
+    constexpr std::int64_t MORSEL = 8192;
+    constexpr std::int64_t ROWS = 9 * MORSEL;
+    const SpillDir dir;
+    for (const std::int32_t bad : {100, -7}) {
+        CAPTURE(bad);
+        const DataFrame in = with_bad_code(ROWS, MORSEL, bad);
+        const auto error_of = [&](std::size_t count) {
+            const Threads threads(count);
+            Fed run(in, skews(), 32 * MIB);
+            const auto got = give_slices(run, in, MORSEL);
+            REQUIRE_FALSE(got.has_value());
+            return got.error().format();
+        };
+        CHECK(error_of(8) == error_of(1));
+    }
+}
+
+TEST_CASE("a bad code of a dictionary key is an error of a frame too") {
+    // The row counts take the routes that probe the keys.
+    const SpillDir dir;
+    for (const std::int64_t rows : {100000, 200000})
+        for (const std::int32_t bad : {100, -7})
+            for (const std::size_t count : {1, 8}) {
+                CAPTURE(rows);
+                CAPTURE(bad);
+                CAPTURE(count);
+                const Threads threads(count);
+                CHECK_FALSE(with_bad_code(rows, 0, bad)
+                                .group_by(by_k(), skews())
+                                .has_value());
+            }
+}
+
+TEST_CASE("a sample of no rows shows no groups") {
+    for (const bool is_most : {false, true})
+        CHECK(estimate_hidden_groups({}, 1000, is_most) == 0);
+}
+
+TEST_CASE("morsels with no room for a sample fold one at a time") {
+    constexpr std::int64_t ROWS = 65536;
+    constexpr std::int64_t MORSELS = 6;
+    const SpillDir dir;
+    const Threads threads(8);
+    const DataFrame few = numbers(ROWS, 100);
+    // Each later morsel has 2000 groups of its own.
+    DataFrame many = numbers((MORSELS - 1) * ROWS, 2000);
+    {
+        const auto k = many.columns[0].values<std::int64_t>();
+        dstd::Vector<std::int64_t> fresh(k.begin(), k.end());
+        for (std::size_t r = 0; r < fresh.size(); ++r)
+            fresh[r] += 2000 * static_cast<std::int64_t>(r / ROWS);
+        many.columns[0] = Series::flat_i64(
+            fresh.data(), static_cast<std::int64_t>(fresh.size()));
+    }
+    const DataFrame* const parts[] = {&few, &many};
+    const DataFrame in = eight_values(ok(concat(parts)));
+    // The sums are exact in any order.
+    dstd::Vector<GroupAgg> aggs{agg(Agg::Sum, "v0", "s"),
+                                agg(Agg::Count, "", "n")};
+    const DataFrame want = answer(in, aggs);
+    const dstd::Vector<dstd::String> want_names{"k", "s", "n"};
+    for (GroupAgg& each : skews()) aggs.push_back(std::move(each));
+    for (const bool is_refused : {false, true}) {
+        CAPTURE(is_refused);
+        const Forced forced;
+        Fed run(in, aggs, 40 * MIB);
+        ok(run.give(in.slice(0, ROWS)));
+        ok(run.fold());
+        if (is_refused) ops::group_by_probe().refused_samples = 1000;
+        const Counts before;
+        ok(run.give_all(in.slice(ROWS, (MORSELS - 1) * ROWS), ROWS));
+        CHECK((before.since().partials == 0) == is_refused);
+        check_same(ok(ok(run.groups()).select(want_names)), want);
+    }
+}
+
+TEST_CASE("known keys of a dictionary need no sample") {
+    constexpr std::int64_t ROWS = 65536;
+    DataFrame in = eight_values(numbers(6 * ROWS, 1));
+    dstd::Vector<dstd::String> entries;
+    for (int i = 0; i < 1999; ++i)
+        entries.push_back(dstd::fmt<"a longer text key {}">(i));
+    dstd::Vector<std::int32_t> codes;
+    for (std::int32_t r = 0; r < 6 * ROWS; ++r) codes.push_back(r % 1999);
+    const dstd::Vector<std::uint8_t> valid(6 * ROWS / 8, 0x7f);
+    in.columns[0] =
+        dictionary_from_codes(codes, Series::strings(entries), valid.data());
+    const SpillDir dir;
+    const Threads threads(8);
+    const Forced forced;
+    ops::group_by_probe().refused_samples = 1000;
+    const Counts before;
+    Fed run(in, skews(), 64 * MIB);
+    ok(give_slices(run, in, ROWS));
+    CHECK(ops::group_by_probe().refused_samples == 1000);
+    CHECK(before.since().partials > 0);
+    CHECK(ok(run.groups()).num_rows() == 2000);
 }
 
 TEST_CASE("a small budget folds the values of a median many rows at a time") {
@@ -2264,8 +2557,11 @@ TEST_CASE("a group of a list past the budget gives its rows and one warning") {
     const std::int64_t key[] = {7};
     const DataFrame in = values_of(key, ROWS);
     const dstd::Vector<GroupAgg> aggs{
-        agg(Agg::ListSorted, "v", "l", static_cast<double>(ROWS), "v")};
+        agg(Agg::TopK, "v", "l", static_cast<double>(ROWS), "v")};
     const DataFrame want = answer(in, aggs);
+    const dstd::Vector<GroupAgg> whole{
+        agg(Agg::ListSorted, "v", "l", 0.0, "v")};
+    const DataFrame want_whole = answer(in, whole);
     const SpillDir dir;
     {
         // A query warns one time, and other cases ran in the pool of this one.
@@ -2288,10 +2584,92 @@ TEST_CASE("a group of a list past the budget gives its rows and one warning") {
     Fed run(in, aggs, 2 * MIB);
     ok(run.give_all(in, 16384));
     static_cast<void>(ok(run.op->spill()));
-    const CapGuard guard(cap_with(3 * MIB));
-    if (!cap_holds()) return;
-    const auto refused = run.groups();
-    dftu_utils_test::expect_condition(refused, dstd::Condition::OutOfMemory);
+    Fed on_disk(in, whole, 2 * MIB);
+    ok(on_disk.give_all(in, 16384));
+    static_cast<void>(ok(on_disk.op->spill()));
+    dstd::Optional<DataFrame> got;
+    {
+        const CapGuard guard(cap_with(3 * MIB));
+        if (!cap_holds()) return;
+        const auto refused = run.groups();
+        dftu_utils_test::expect_condition(refused,
+                                          dstd::Condition::OutOfMemory);
+        // A list with no bound is sorted on disk.
+        got = ok(on_disk.groups());
+    }
+    check_same(*got, want_whole);
+}
+
+// One key with a number and a text of each row that no other row has.
+static DataFrame one_large_group(std::int64_t rows) {
+    dstd::Vector<std::int64_t> k(static_cast<std::size_t>(rows), 7);
+    dstd::Vector<std::int64_t> at, dur;
+    dstd::Vector<double> v;
+    dstd::Vector<dstd::String> t;
+    for (std::int64_t r = 0; r < rows; ++r) {
+        at.push_back(r * 7919 % rows * 10);
+        dur.push_back(1 + r % 6);
+        v.push_back(static_cast<double>(r * 104729 % 1'000'003) / 4);
+        t.push_back(dstd::fmt<"text of {}">(r * 31 % rows));
+    }
+    return test_types::frame(
+        {"k", "at", "dur", "v", "t"}, Series::flat_i64(k.data(), rows),
+        Series::flat_i64(at.data(), rows), Series::flat_i64(dur.data(), rows),
+        Series::flat_f64(v.data(), rows), Series::strings(t));
+}
+
+TEST_CASE("one group of 20 times the budget needs no second copy to leave") {
+    constexpr std::int64_t ROWS = 160'000;
+    constexpr std::size_t BUDGET = 2 * MIB;
+    const DataFrame in = one_large_group(ROWS);
+    dstd::Vector<GroupAgg> aggs = medians();
+    aggs.push_back(agg(Agg::ListSorted, "t", "list", 0.0, "v"));
+    aggs.push_back(agg(Agg::SetUnion, "t", "texts"));
+    aggs.push_back(agg(Agg::SetUnion, "at", "times", 1.0));
+    aggs.push_back(agg(Agg::Busy, "at", "busy", 0.0, "dur"));
+    const DataFrame want = answer(in, aggs);
+    const SpillDir dir;
+    Fed run(in, aggs, BUDGET);
+    const Counts before;
+    const std::size_t peak = dftu_utils_test::peak_of([&] {
+        ok(run.give_all(in, 16384));
+        static_cast<void>(ok(run.op->spill()));
+    });
+    CHECK(peak <= BUDGET * 5 / 4);
+    const Counts did = before.since();
+    CHECK(did.sliced == did.written);
+    // The states that left were 20 times the budget.
+    CHECK(did.written >= 20);
+    check_same(ok(run.groups()), want);
+}
+
+TEST_CASE("one text longer than the limit of a slice leaves between others") {
+    constexpr std::int64_t ROWS = 30'000;
+    const DataFrame some = one_large_group(ROWS);
+    dstd::Vector<dstd::String> t;
+    for (std::int64_t r = 0; r < ROWS; ++r)
+        t.push_back(r == ROWS / 2 ? dstd::String(MIB, 'x')
+                                  : dstd::fmt<"text {}">(r % 9000));
+    const DataFrame in =
+        test_types::frame({"k", "v", "t"}, some.columns[0].share(),
+                          some.columns[3].share(), Series::strings(t));
+    dstd::Vector<GroupAgg> aggs = sums();
+    aggs.push_back(agg(Agg::ListSorted, "t", "list", 0.0, "v"));
+    aggs.push_back(agg(Agg::SetUnion, "t", "texts"));
+    aggs.push_back(agg(Agg::SetUnion, "t", "list_of_texts", 1.0));
+    const DataFrame want = answer(in, aggs);
+    const SpillDir dir;
+    const Forced forced;
+    ops::group_by_probe().piece_limit = 64 << 10;
+    Fed run(in, aggs, 64 * MIB);
+    ok(run.give_all(in, ROWS));
+    const Counts before;
+    const std::size_t peak = dftu_utils_test::peak_of(
+        [&] { static_cast<void>(ok(run.op->spill())); });
+    // The long text and its blob, one slot after another.
+    CHECK(peak < 3 * MIB);
+    CHECK(before.since().slices > 3 * 9);
+    check_same(ok(run.groups()), want);
 }
 
 TEST_CASE("a column with no slice behind its first row is copied in parts") {

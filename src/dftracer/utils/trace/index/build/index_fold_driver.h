@@ -6,6 +6,7 @@
 #include <dftracer/utils/common/test_probes.h>
 #include <dftracer/utils/coro/async_semaphore.h>
 #include <dftracer/utils/coro/scope.h>
+#include <dftracer/utils/dstd/buffer_room.h>
 #include <dftracer/utils/dstd/deque.h>
 #include <dftracer/utils/dstd/fatal.h>
 #include <dftracer/utils/dstd/hash/constants.h>
@@ -29,6 +30,7 @@
 #include <dftracer/utils/trace/index/build/parse_gate.h>
 #include <dftracer/utils/trace/index/build/parser_cache.h>
 #include <dftracer/utils/trace/index/build/table_rows.h>
+#include <dftracer/utils/trace/index/cap_room.h>
 #include <dftracer/utils/trace/index/extensions/bloom_fold.h>
 #include <dftracer/utils/trace/index/extensions/extension_registry.h>
 #include <dftracer/utils/trace/index/file_charge.h>
@@ -43,6 +45,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -373,6 +376,8 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
     /// and its events, not a chunk.
     static constexpr std::size_t PARSE_PIECE_BYTES = 4u << 20;
     static constexpr std::size_t PARSE_PIECE_LINES = 8192;
+    /// Under a hard limit with no room for a piece, a piece shrinks to this.
+    static constexpr std::size_t MIN_PARSE_PIECE_BYTES = std::size_t{64} << 10;
     /// A growth of this many bytes or more asks the meter before it lands.
     static constexpr std::uint64_t BIG_BLOCK_BYTES = std::uint64_t{1} << 20;
 
@@ -429,6 +434,11 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
         return flush_task();
     }
 
+    coro::CoroTask<dstd::Result<void>> drain_pending() override {
+        StateScope in_state(state_pool_);
+        return drain_task();
+    }
+
    private:
     // The reader asks too, for its records, from its own pool. The holder of a
     // claim may be a task that these steps wait for, so it gets no more, and
@@ -457,7 +467,8 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
                                                   std::size_t checkpoint_idx) {
         const std::size_t chunk_begin = plain_offset_;
         plain_offset_ += chunk.size();
-        if (!table_probed_) probe_table_header(chunk);
+        if (!table_probed_) co_await probe_table_header(chunk);
+        if (error_) co_return co_await chunk_end();
         // A line straddling this chunk's end is carried into the next chunk, so
         // it is parsed once and attributed to the chunk where it completes.
         const std::size_t cut = chunk.rfind('\n');
@@ -466,7 +477,7 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
             co_return co_await chunk_end();
         }
         const std::size_t whole = cut + 1;
-        const bool dynamic = scope_ && gate_;
+        const bool dynamic = ahead();
         std::size_t off = 0;
         while (off < whole) {
 #if DFTRACER_UTILS_TEST_PROBES
@@ -476,16 +487,11 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
                 co_await relieve(ParseGate::piece_bytes(PARSE_PIECE_BYTES),
                                  "a piece edge");
             if (error_) co_return co_await chunk_end();
-            const Cut piece_cut = cut_piece(chunk, off, whole);
-            const std::size_t end = piece_cut.end;
-            const std::uint64_t bytes = piece_room(piece_cut, end - off);
-            Admit admit;
-            if (dynamic) {
-                admit = co_await admit_piece(bytes);
-            } else {
-                admit.room = co_await make_room(bytes, "a parse piece");
-            }
+            Start start = co_await start_piece(chunk, off, whole);
             if (error_) co_return co_await chunk_end();
+            const Cut& piece_cut = start.cut;
+            const std::size_t end = piece_cut.end;
+            Admit& admit = start.admit;
             auto piece = dstd::make_unique<Parsed>();
             piece->checkpoint_idx = checkpoint_idx;
             piece->chunk_begin = chunk_begin;
@@ -494,7 +500,8 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
             piece->line_count = piece_cut.lines;
             lines_cut_ += piece_cut.lines;
             piece->room = std::move(admit.room);
-            piece->batch = buffers_->take();
+            piece->asked = std::move(start.asked);
+            piece->batch = std::move(start.batch);
             piece->buf = dstd::make_shared<dstd::String>();
             piece->buf->reserve(partial_.size() + (end - off) +
                                 simdjson::SIMDJSON_PADDING);
@@ -550,6 +557,9 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
         } else {
             std::size_t grown =
                 std::max<std::size_t>(want, 2 * partial_.capacity());
+            memory::Reservation asked;
+            co_await ask(asked, grown, "a carried line");
+            if (error_) co_return;
             FileCharge::Allowance room;
             carry_unasked_ += grown;
             if (charge_ && carry_unasked_ >= BIG_BLOCK_BYTES) {
@@ -585,19 +595,40 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
 
     /// Reads line 1 of the file once it is whole, to learn whether the file is
     /// a dftu.table. The first chunk of a file starts at its first line.
-    void probe_table_header(dstd::StringView chunk) {
+    coro::CoroTask<void> probe_table_header(dstd::StringView chunk) {
         static constexpr std::size_t MAX_HEADER_LINE = std::size_t{16} << 20;
         const std::size_t nl = chunk.find('\n');
         if (nl == dstd::StringView::npos) {
             if (partial_.size() + chunk.size() > MAX_HEADER_LINE)
                 table_probed_ = true;
-            return;
+            co_return;
         }
         table_probed_ = true;
-        if (decoder_ != trace::index::Decoder::Dftracer) return;
-        dstd::String line = partial_;
-        line.append(chunk.substr(0, nl));
+        if (decoder_ != trace::index::Decoder::Dftracer) co_return;
+        static constexpr dstd::StringView STEP = "the header of a table";
+        dstd::StringView line = chunk.substr(0, nl);
+        memory::Reservation copied;
+        dstd::String joined;
+        if (!partial_.empty()) {
+            const std::size_t size = partial_.size() + line.size();
+            co_await ask(copied, size, STEP);
+            if (error_) co_return;
+            joined.reserve(size);
+            joined.append(partial_);
+            joined.append(line);
+            line = joined;
+        }
+        memory::Reservation read;
+        co_await ask(read, TableShape::read_bytes(line), STEP);
+        if (error_) co_return;
         table_ = TableShape::from_header_line(line);
+    }
+
+    coro::CoroTask<dstd::Result<void>> drain_task() {
+        if (!error_) co_await free_idle();
+        if (!error_) co_await free_folds();
+        if (error_) co_return *error_;
+        co_return dstd::Result<void>{};
     }
 
     coro::CoroTask<dstd::Result<void>> flush_task() {
@@ -768,6 +799,9 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
         // then is measured, and it may wait for the pieces before it.
         FileCharge::Allowance room;
         memory::Reservation held;
+        // Room under a hard limit for what the parse makes, and then for what
+        // the folds do.
+        memory::Reservation asked;
         ParseGate* extra = nullptr;
         std::atomic<std::size_t>* alive = nullptr;
     };
@@ -800,9 +834,18 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
         std::size_t lines;
     };
 
+    // A piece that may start: where it ends, its room and the buffer of its
+    // events.
+    struct Start {
+        Cut cut;
+        Admit admit;
+        memory::Reservation asked;
+        dstd::UniquePtr<EventBuffer> batch;
+    };
+
     static Cut cut_piece(dstd::StringView data, std::size_t off,
-                         std::size_t whole) {
-        const std::size_t limit = std::min(whole, off + PARSE_PIECE_BYTES);
+                         std::size_t whole, std::size_t piece_bytes) {
+        const std::size_t limit = std::min(whole, off + piece_bytes);
         Cut cut{off, 0, 0, 0};
         while (cut.end < limit && cut.lines < PARSE_PIECE_LINES) {
             const void* nl =
@@ -832,6 +875,23 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
         const std::uint64_t freed =
             partial_.capacity() > PARSE_PIECE_BYTES ? partial_.capacity() : 0;
         return bytes + parser - std::min(parser, freed);
+    }
+
+    // What a parse of `cut` takes, of which its allowance is `bytes`: also the
+    // events that `batch` has no slot for, next to the slots they replace, and
+    // the parser of a batch, which piece_room() counts only for a long line.
+    std::uint64_t parse_bytes(const Cut& cut, std::uint64_t bytes,
+                              const EventBuffer* batch) const {
+        const std::size_t had = batch ? batch->slot_capacity() : 0;
+        if (cut.lines > had) {
+            const std::size_t slots = std::bit_ceil(cut.lines);
+            bytes +=
+                (slots + slots / 2) * sizeof(trace::views::detail::FoldEvent);
+        }
+        if (std::max(partial_.size() + cut.first, cut.longest) <=
+            trace::PARSE_BATCH_BYTES)
+            bytes += json::dom_parser_bytes(trace::PARSE_BATCH_BYTES);
+        return bytes;
     }
 
     dstd::SharedPtr<const ParseConfig> config() {
@@ -875,6 +935,7 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
         }
         mark_roles(c);
         c.room.end();
+        c.asked.release();
     }
 
     static constexpr std::uint8_t ROLE_KEY = 1;
@@ -1231,6 +1292,9 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
         {
             const Raised stepping(in_step_);
             if (!error_ && piece->local) co_await commit(*piece);
+            if (!error_)
+                co_await ask(piece->asked, fold_bytes(*piece),
+                             "the folds of a piece");
             if (!error_ && chained_)
                 co_await step_ahead(std::move(piece));
             else if (!error_)
@@ -1461,7 +1525,52 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
             room = co_await make_room(texts, "the texts of a long line");
             if (error_) co_return;
         }
+        memory::Reservation asked;
+        // A table doubles its chunks and its lookup table as it grows.
+        const std::uint64_t growth = values_->intern.allocated_bytes() +
+                                     intern_->allocated_bytes() + 2 * texts;
+        if (!admit_step(
+                charge_.get(), asked, [&] { return past_ticket(growth); },
+                COMMIT_STEP)) {
+            // Another unit can need the token that the allowance holds.
+            room.end();
+            co_await copy_texts(c);
+            if (error_) co_return;
+        }
         commit_ids(c);
+    }
+
+    // Puts the strings of a piece in the tables, in the order commit_ids()
+    // does, with an ask for each new one.
+    coro::CoroTask<void> copy_texts(Parsed& c) {
+        const std::size_t had = values_->intern.entry_count();
+        struct Target {
+            std::uint8_t role;
+            dftracer::utils::dstd::StringIntern* table;
+        };
+        const Target targets[] = {{ROLE_KEY, intern_},
+                                  {ROLE_VALUE, &values_->intern}};
+        for (std::size_t n = 0; n < c.local->entry_count(); ++n) {
+            const std::uint32_t id = c.local->entry_id(n);
+            const dstd::StringView text = c.local->resolve(id);
+            for (const Target& target : targets) {
+                if ((c.roles[id] & target.role) == 0 ||
+                    target.table->find(text) != NO_TEXT)
+                    continue;
+                // One shard of a table grows: its texts by a chunk twice the
+                // last one, and its lookup table, with room for an uneven
+                // spread of the strings.
+                const std::size_t held = target.table->allocated_bytes();
+                const std::size_t chunk = std::max(
+                    text.size(), std::min(dstd::StringIntern::CHUNK_BYTES,
+                                          2 * (held + text.size())));
+                memory::Reservation asked;
+                co_await ask(asked, chunk + held / 16, COMMIT_STEP);
+                if (error_) co_return;
+                target.table->get_or_insert(text);
+            }
+        }
+        values_new_ += values_->intern.entry_count() - had;
     }
 
     // value_turn_due(), or the line a test sets.
@@ -1575,7 +1684,7 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
             if (in_flight_.empty()) {
                 const bool first = alive_.load(std::memory_order_acquire) == 0;
                 if (first || gate_->try_piece(bytes, a.mem)) {
-                    a.room = co_await make_room(bytes, "a parse piece");
+                    a.room = co_await make_room(bytes, PIECE_STEP);
                     if (error_) {
                         if (!first) gate_->drop_piece();
                         co_return Admit{};
@@ -1607,6 +1716,121 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
         }
     }
 
+    // The next piece of `chunk` from `off` on, with its room under the budget
+    // and under a hard limit. When the limit has none, the pieces before it
+    // step, what is idle goes, the piece shrinks, and last it waits. Nothing of
+    // the piece is held meanwhile, as another step can need it.
+    coro::CoroTask<Start> start_piece(dstd::StringView chunk, std::size_t off,
+                                      std::size_t whole) {
+        bool is_idle_freed = false;
+        memory::Reservation waited;
+        for (;;) {
+            Start s;
+            s.cut = cut_piece(chunk, off, whole, piece_limit_);
+            const std::size_t fresh = s.cut.end - off;
+            const std::uint64_t bytes = piece_room(s.cut, fresh);
+            if (ahead())
+                s.admit = co_await admit_piece(bytes);
+            else
+                s.admit.room = co_await make_room(bytes, PIECE_STEP);
+            if (error_) co_return Start{};
+            s.batch = buffers_->take();
+            if (!dstd::has_hard_limit()) co_return s;
+            if (waited) {
+                s.asked = std::move(waited);
+                co_return s;
+            }
+            const std::uint64_t need = parse_bytes(s.cut, bytes, s.batch.get());
+            const auto past = [&] {
+                return s.admit.mem ? need - bytes
+                                   : past_ticket(need, s.admit.room.bytes());
+            };
+            if (admit_step(charge_.get(), s.asked, past, PIECE_STEP)) {
+                piece_limit_ = std::min(2 * piece_limit_, PARSE_PIECE_BYTES);
+                co_return s;
+            }
+            give_back(s);
+            if (!in_flight_.empty()) {
+                co_await step_oldest();
+            } else if (!is_idle_freed) {
+                is_idle_freed = true;
+                co_await free_idle();
+            } else if (s.cut.lines > 1 &&
+                       piece_limit_ > MIN_PARSE_PIECE_BYTES) {
+                piece_limit_ = std::max(std::min(piece_limit_, fresh) / 2,
+                                        MIN_PARSE_PIECE_BYTES);
+            } else {
+                co_await free_folds();
+                if (error_) co_return Start{};
+                auto waiting = wait_step(
+                    waited, past_ticket(parse_bytes(s.cut, bytes, nullptr)),
+                    PIECE_STEP);
+                auto got = co_await std::move(waiting);
+                if (!got) error_ = got.error();
+            }
+            if (error_) co_return Start{};
+        }
+    }
+
+    // Undoes the start of a piece that found no room.
+    void give_back(Start& s) {
+        s.admit.room.end();
+        s.admit.mem.release();
+        if (s.admit.extra) gate_->drop_piece();
+        if (ahead()) gate_->give_slot();
+        buffers_->give(std::move(s.batch));
+    }
+
+    // Holds room in `room` for `bytes` that the next step makes under a hard
+    // limit: at once, once this file gave back what it can, or once others did.
+    // Sets error_ when none came. The caller holds no allowance.
+    coro::CoroTask<void> ask(memory::Reservation& room, std::uint64_t bytes,
+                             dstd::StringView step) {
+        const auto past = [&] { return past_ticket(bytes); };
+        if (admit_step(charge_.get(), room, past, step)) co_return;
+        co_await free_idle();
+        if (!error_) co_await free_folds();
+        if (error_) co_return;
+        auto waiting = wait_step(room, past(), step);
+        auto got = co_await std::move(waiting);
+        if (!got && !error_) error_ = got.error();
+    }
+
+    // Ends the pieces that are not on their way through the folds, and frees
+    // the idle buffers and parsers.
+    coro::CoroTask<void> free_idle() {
+        if (in_step_)
+            co_await drain_held();
+        else
+            co_await drain_all();
+        buffers_->trim();
+        trim_idle_parsers();
+    }
+
+    // Writes what the folds of a measured file can give to disk.
+    coro::CoroTask<void> free_folds() {
+        if (charge_ && !releasing_) co_await run_ladder(EVERYTHING);
+    }
+
+    // The part of `bytes` that the ticket of the file has no room for. An open
+    // allowance holds `opened` of them.
+    std::uint64_t past_ticket(std::uint64_t bytes,
+                              std::uint64_t opened = 0) const {
+        if (!dstd::has_hard_limit()) return 0;
+        return charge_ ? charge_->past_ticket(bytes, opened) : bytes;
+    }
+
+    // What the folds keep of a piece, and the filters of a new checkpoint.
+    std::uint64_t fold_bytes(const Parsed& c) const {
+        using common::constants::file_admission::AGG_PERCENT;
+        using common::constants::file_admission::ELASTIC_PERCENT;
+        if (!dstd::has_hard_limit()) return 0;
+        const std::uint64_t percent =
+            ELASTIC_PERCENT + (agg_ ? AGG_PERCENT : 0);
+        return c.buf->size() * percent / 100 +
+               (bloom_ ? bloom_->open_bytes(c.checkpoint_idx) : 0);
+    }
+
     // Steps the folds with the oldest chunk in flight.
     coro::CoroTask<void> step_oldest() {
         // A stop of this wait must leave the piece in the queue for its parse.
@@ -1618,7 +1842,15 @@ class IndexFoldDriver : public trace::index::build::IndexVisitor,
         co_await step_parsed(std::move(piece));
     }
 
+    static constexpr dstd::StringView PIECE_STEP = "a parse piece";
+    static constexpr dstd::StringView COMMIT_STEP = "the strings of a piece";
+    static constexpr std::uint32_t NO_TEXT =
+        dftracer::utils::dstd::StringIntern::NO_ID;
+
     dstd::SharedPtr<const ParseConfig> config_;
+    // The most text of a piece, less than PARSE_PIECE_BYTES after a hard limit
+    // had no room for one.
+    std::size_t piece_limit_ = PARSE_PIECE_BYTES;
     coro::Scope* scope_ = nullptr;
     ParseGate* gate_ = nullptr;
     // Once a piece goes to the fold chains every later piece follows it, so a

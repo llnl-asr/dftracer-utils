@@ -22,6 +22,7 @@
 #include <small_files.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
+#include <task_result.h>
 #include <testing_utilities.h>
 #include <unistd.h>
 #if DFTRACER_UTILS_TEST_PROBES
@@ -563,6 +564,52 @@ TEST_CASE("a sort goes on in the second folder") {
     CHECK(bad == 0);
     CHECK(folders.first.refused == 1);
     CHECK(folders.second.writes > 0);
+}
+
+TEST_CASE(
+    "a pass of a sort goes on in the second folder or ends with an error") {
+    struct Less {
+        bool operator()(std::uint64_t a, std::uint64_t b) const {
+            return a < b;
+        }
+    };
+    constexpr std::uint64_t COUNT = 80 * 256;
+    // Full runs, so the first write of the merge is that of a pass, and a pass
+    // passes the room of its file.
+    for (const bool has_second : {true, false}) {
+        CAPTURE(has_second);
+        const std::uint64_t before = live();
+        SpillFolders folders;
+        {
+            common::ExternalSorter<std::uint64_t, Less> sorter(Less{}, 2 << 10);
+            for (std::uint64_t i = 0; i < COUNT; ++i)
+                REQUIRE(sorter.add(i * 7919 % COUNT).has_value());
+            const int writes = folders.first.writes;
+            REQUIRE(folders.first.refused == 0);
+            folders.first.room = COUNT * sizeof(std::uint64_t) / 2;
+            if (!has_second) folders.first.error = EIO;
+            std::uint64_t next = 0;
+            std::uint64_t bad = 0;
+            const auto drained =
+                sorter.drain([&](std::uint64_t v) { bad += v != next++; });
+            CHECK(folders.first.writes > writes + 1);
+            CHECK(folders.first.refused >= 1);
+            CHECK(bad == 0);
+            if (has_second) {
+                REQUIRE(drained.has_value());
+                CHECK(next == COUNT);
+                CHECK(folders.second.writes > 0);
+            } else {
+                dftu_utils_test::expect_error(drained, common::ErrorCode::Io);
+                CHECK(next == 0);
+                CHECK(folders.second.writes == 0);
+                std::uint64_t one = 0;
+                CHECK_FALSE(sorter.next({&one, 1}).has_value());
+                CHECK(folders.first.refused == 1);
+            }
+        }
+        CHECK(live() == before);
+    }
 }
 
 TEST_CASE("old folders of dead processes go from each spill folder") {

@@ -1117,8 +1117,9 @@ class LazyFrame(_LazyReduceVerbs, SinkVerbs, _ext.LazyFrame):
         outer: bool = False,
     ) -> LazyFrame:
         """:meth:`DataFrame.interval` over the two plans. Both sides are sorted
-        and merged under the plan's budget, holding the ranges open at the
-        current point and leaving in morsels within the budget."""
+        and merged under the plan's budget. The ranges open at the current point
+        go to disk when they pass a quarter of it, and the rows leave in morsels
+        within the budget."""
         right, keys = _as_plan(other), as_names(by)
         out = _ext.LazyFrame.interval(self, right, point, lo, hi, keys, bool(outer))
         return _join_marks(self._new(out), self, right, "asof", [lo, hi, *keys])

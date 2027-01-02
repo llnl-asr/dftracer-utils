@@ -84,8 +84,10 @@ Collect past the budget
 until they pass the memory budget. Every later part is written to one spill
 file and read back through read-only mappings, so the resident set stays near
 the budget plus one part. The returned frame has the same values, nulls and
-types as a collect with no budget. A nested column (list, struct, map) stays in
-memory. ``NO_SPILL_BUDGET`` never spills.
+types as a collect with no budget. A nested column (list, struct, map) goes to
+the file too, with all the columns below it. What stays in memory is the distinct
+values of a dictionary, a constant, and a nested column that has a constant,
+repeated text, a column in chunks or one of picked rows below it. ``NO_SPILL_BUDGET`` never spills.
 
 The spill file is unlinked as soon as it is created, so nothing stays in the
 spill directory while the frame lives or after it is freed. The mappings keep
@@ -116,7 +118,9 @@ network file system, and ``~/.cache/dftracer-utils/spill`` is last, because a ho
 folder has a quota. A RAM-backed directory is never chosen, since
 the spilled data would stay in memory.
 
-With no usable directory the first spill fails. When the variable is set, only the
+With no usable directory the first spill fails. When all that is found is
+RAM-backed, a sort, a join, a group-by and the result of a collect or of an operation on
+a table stay in memory up to the hard limit instead. When the variable is set, only the
 directories in it are used, and the error names each one and its cause.
 
 A query stops before it fills a disk. By default a directory is full once 80% of
@@ -171,23 +175,26 @@ The rows, their order and their types are the same as with no budget.
 
 These operations write to disk past the budget:
 
-- ``join``, ``explode``, ``unnest``, ``unpivot`` and ``to_dummies`` make their result in pieces.
+- ``join`` with each ``how``, ``asof``, ``interval`` and ``compare_agg`` run in memory while their index, their row lists and their result fit the budget.
+  Past it they run again as the plan does, which writes its rows to disk.
+- ``explode``, ``unnest``, ``unpivot`` and ``to_dummies`` make their result in pieces.
   The pieces past the budget go to a spill file like those of a ``collect``.
 - ``group_by`` with at least one key writes its groups to disk when a sample of the rows shows that they pass the budget.
   A group-by of many rows with few groups stays in memory.
   When a few hundred rows or their groups already take more than a quarter of the budget, it goes to disk with no sample.
+- A group-by or a ``reduce`` with no key goes to disk in the same way when it has an exact ``quantile`` or ``median``, a ``list_sorted``, a ``set_union``, or one of ``busy``, ``concurrency``, ``utilization`` and ``active``.
 - ``sort_by`` and ``sort_by_multi`` sort on disk.
 
 These stay in memory whatever the budget:
 
-- A nested column (list, struct, map) of a result, and the output of ``gap_fill``.
+- The output of ``gap_fill``, and a nested column that a collect keeps in memory too, as `Collect past the budget`_ says.
+- The list that a ``join`` with ``nest`` makes for one row.
 - The output of one input row of an ``explode`` or ``unnest``, such as one list that is longer than the budget, until it is whole.
   Then it can go to disk.
-- A ``join`` with ``lookup`` or ``nest``.
 - A ``group_by`` with ``col("v").arg_max()`` or ``col("v").arg_min()``, the position of a value in its group, or with a user-defined aggregate that must see the rows in turn.
   ``col("name").argmax(by)`` and ``col("name").argmin(by)`` follow the budget.
 - A ``group_by`` that aggregates the result of a volatile user-defined function, because a sample would call the function again for some rows.
-- ``pivot``, ``group_by_dynamic`` and a reduction with no key.
+- ``pivot``, ``group_by_dynamic`` and a reduction with no key that has other aggregates only.
 
 A sum or mean of floats that goes through disk adds the rows in other groups of rows, so its last digits can differ.
 
@@ -320,7 +327,7 @@ They come out in morsels of a quarter of the budget.
 The pairs of one point that lies in more ranges than fit that share are cut into several morsels.
 A plan with no budget runs under the automatic one.
 When a plan's columns are only known after it runs (a ``pivot``, a ``to_dummies``), both plans are collected and the eager op runs.
-When the open ranges pass the budget, their rows go to disk.
+When the open ranges pass a quarter of the budget, or when another query needs the memory, their rows go to disk.
 So ``interval`` over ranges that all contain one point stays near the budget too, but it reads those rows again for each batch of points.
 
 Some ops do not follow the budget.
@@ -351,15 +358,19 @@ An op that needs one contiguous column (a sort, a rank, a running op) copies tha
 The op also makes its whole result in memory, so such an op holds one column and its whole result.
 
 A ``group_by`` splits a spill part that is too large up to three times.
-A part that is still too large with an exact ``quantile`` or ``median`` has the values of these sorted on disk.
-So one group may keep more values than the budget.
-The sort buffer takes at least 1 MiB, so a budget alone never sends a part to the sort that takes less than that in memory.
-Under a hard limit, a part that has no room in memory goes to the sort at any size.
+When a part is still too large, the values of an exact ``quantile`` or ``median`` are sorted on disk.
+So are the start and end times of ``busy``, ``concurrency``, ``utilization`` and ``active``, and the items of ``list_sorted`` and ``set_union``.
+So one group may keep more values, intervals or items than the budget, and so may a group-by with no key.
+A part that fits in memory is never sorted.
 It gives an out-of-memory error when the sort has no room either.
-A budget of a few MiB still gives an out-of-memory error for a group of hundreds of MiB, because the sort has no room to merge that many runs.
+With a budget of a few MiB, the sort of a group of hundreds of MiB merges its runs in several passes.
+Its files then take up to twice the space of the sorted values, times and items.
 With other aggregates only, such a part stays in memory, and a group is never split.
-``list_sorted`` and ``set_union`` keep every value of a group.
-Their result for the group is as large as the group, so the budget cannot bound them.
+The result of ``list_sorted`` and ``set_union`` for a group is as large as the group.
+A part that was sorted on disk gives these columns from a mapped file, so they cost memory only while you read them.
+The file goes away with the last column that uses it.
+An eager ``group_by`` with keys then puts its groups in order, and that copies these columns to memory.
+One ``list_sorted`` or typed ``set_union`` holds at most 2,147,483,647 items, and a longer one is an error that names the column and the group.
 ``distinct`` and ``pct`` keep a sketch of fixed size.
 A ``group_by`` that spills finds equal keys by value, also when a key column has two types in two parts of the input.
 It refuses two integers that round to one ``float64`` beside floats.

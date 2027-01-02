@@ -6,6 +6,7 @@
 #include <dftracer/utils/common/spill_dir.h>
 #include <dftracer/utils/dstd/byte_view.h>
 #include <dftracer/utils/dstd/file.h>
+#include <dftracer/utils/dstd/function.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
 #include <dftracer/utils/dstd/path.h>
@@ -83,6 +84,7 @@ class SpillFile {
         Name name = Name::None);
     /// Use @ref create.
     SpillFile(Key, Name name, dstd::SharedPtr<const detail::SpillDirs> dirs);
+    ~SpillFile();
     SpillFile(const SpillFile&) = delete;
     SpillFile& operator=(const SpillFile&) = delete;
 
@@ -95,6 +97,27 @@ class SpillFile {
         dstd::Span<const dstd::ByteView> blocks, std::size_t align = 1);
     /// @ref append_blocks of one block.
     dstd::Result<std::uint64_t> append(const void* data, std::size_t n);
+
+    /// Asked between blocks. Its error ends the work.
+    using StopCheck = dstd::Function<dstd::Result<void>()>;
+    /// What a file needs to go to another directory.
+    struct Move {
+        /// For the copy of its bytes, not empty.
+        dstd::Span<std::uint8_t> buffer;
+        /// Asked before each block of the copy, when it is not empty. It must
+        /// not use the file.
+        const StopCheck& stop;
+    };
+    /// append() for a file that stays one part, so that it can be mapped as
+    /// one buffer. When its directory is full all its bytes go to the next one
+    /// that was not full for this file before, and the file there goes. The
+    /// errors of append_blocks(), and that of `move.stop`; past the file size
+    /// limit of the process a move cannot help, so it is the Io error.
+    dstd::Result<std::uint64_t> append_whole(dstd::ByteView block,
+                                             const Move& move);
+    /// A closed kept file of one part, open for reading. Io error when it was
+    /// cut.
+    dstd::Result<dstd::File> open_whole() const;
 
     /// Reads exactly `n` bytes at `offset`, also over the border of two parts.
     /// Io error past the end, or when a kept file was cut.
@@ -143,6 +166,8 @@ class SpillFile {
     dstd::Result<void> pin(Pin& held, std::uint64_t offset) const;
     dstd::Result<void> read_pinned(Pin& held, std::uint64_t offset, void* out,
                                    std::size_t n) const;
+    static dstd::Result<dstd::File> open_to_read(const SpillPart& part,
+                                                 std::uint64_t size);
     static void cut(SpillPart& part) noexcept;
     // The others need write_mu_.
     dstd::Result<dstd::SharedPtr<SpillPart>> make_part(dstd::PathView dir);
@@ -151,6 +176,13 @@ class SpillFile {
     dstd::Optional<Failure> write(SpillPart& part, std::uint64_t at,
                                   dstd::Span<const dstd::ByteView> blocks,
                                   std::uint64_t n);
+    dstd::Result<std::uint64_t> append_to(
+        dstd::Span<const dstd::ByteView> blocks, std::size_t align,
+        const Move* move);
+    // Copies the bytes of the last part to `to`. The Failure of a write, or
+    // none.
+    dstd::Result<dstd::Optional<Failure>> copy_last(SpillPart& to,
+                                                    const Move& move);
     dstd::Result<void> publish(dstd::SharedPtr<SpillPart> part,
                                std::uint64_t to);
     dstd::Result<void> close_part(SpillPart& part);
@@ -161,6 +193,8 @@ class SpillFile {
     // One append, rewind or close at a time, until its bytes are on the disk.
     std::mutex write_mu_;
     dstd::Optional<dstd::Error> close_error_;  // needs write_mu_
+    // The directories that append_whole() left. Needs write_mu_.
+    dstd::Vector<detail::SpillTry> left_;
     // For the list of parts and their sizes. Never held while bytes move. A
     // writer also holds write_mu_, so it reads them without this one.
     mutable std::mutex mu_;

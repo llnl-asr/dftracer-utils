@@ -4,10 +4,14 @@
 
 #include <dftracer/utils/common/spill_file.h>
 #include <dftracer/utils/common/test_probes.h>
-#include <dftracer/utils/dataframe/agg.h>        // AggState, AggStatePtr
+#include <dftracer/utils/dataframe/agg.h>  // AggState, AggStatePtr
+#include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/byte_writer.h>
+#include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
 #include <dftracer/utils/dataframe/lazyframe.h>  // Cursor, Morsel
 #include <dftracer/utils/dataframe/series.h>
+#include <dftracer/utils/dstd/byte_view.h>
+#include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/dstd/memory.h>
 #include <dftracer/utils/dstd/optional.h>
@@ -15,6 +19,7 @@
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/ptr_hash.h>
 #include <dftracer/utils/dstd/result.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/pool.h>
@@ -159,9 +164,13 @@ std::size_t groups_gain_bytes(const AggState& state, std::int64_t rows,
                               dstd::Span<const Series* const> values,
                               std::size_t dyn_names);
 using BufferExtents = dstd::HashMap<const void*, std::size_t, dstd::PtrHash>;
-/// Bytes each part adds, including growth of shared buffers.
+/// Bytes each part adds, including growth of shared buffers. A buffer in the
+/// file of a @ref PartFile adds none.
 std::size_t new_buffer_bytes(dstd::Span<const Series> cols,
                              BufferExtents& seen);
+
+/// Whether the bytes of `view` are in such a file.
+bool is_in_part_file(const BufferView& view);
 
 /// Give the private codes of a spill, or its views, the encoding and the shared
 /// values of `original`.
@@ -182,11 +191,21 @@ class PartFile {
     /// Flat values, dictionary codes and the views of much repeated text are
     /// windows over a mapped segment of the file, which small parts share. The
     /// last window to be released unmaps it. A view column of one repeated text
-    /// has that text in the file once. Constants, the values behind codes and
-    /// other views and nested columns stay shared in memory. A
+    /// has that text in the file once. A nested column is in the file when each
+    /// of its levels is flat or a dictionary. Constants, the values behind
+    /// codes and other views and other nested columns stay shared in memory.
+    /// Bytes that are in such a file already are not written again. A
     /// common::spill_error() on a write or mapping failure. Call it from one
     /// thread at a time.
     dstd::Result<dstd::Vector<Series>> append(dstd::Span<const Series> cols);
+
+    /// The 32-bit offsets of each FLAT text column of `texts` as 64-bit ones,
+    /// for columns whose text stays where it is. They are written block by
+    /// block to a file of their own, as a @ref BufferWriter does. `stop` is
+    /// asked at each block, and its error comes back. Call it from any thread.
+    static dstd::Result<dstd::Vector<BufferView>> widen_offsets(
+        dstd::Span<const dftu_series* const> texts,
+        const common::SpillFile::StopCheck& stop);
 
     /// Mapped bytes of a part of the file from `at` on. A mapping keeps the
     /// whole part on the disk, so it holds the charge of that part too.
@@ -216,6 +235,63 @@ class PartFile {
     dstd::SharedPtr<const common::SpillPart> mapped_part_;
 };
 
+/// Writes one buffer of a column that can be larger than memory. Its bytes
+/// wait in a write buffer, and a full one goes to a file that stays one file in
+/// one directory (see common::SpillFile::append_whole), so a short buffer makes
+/// none. Needs files that can be mapped. For one thread.
+class BufferWriter {
+   public:
+    using Move = common::SpillFile::Move;
+
+    /// `block` bytes wait, a multiple of the width of what the caller writes
+    /// at @ref next. With `closes` the file is closed after each write.
+    static dstd::Result<BufferWriter> try_make(std::size_t block,
+                                               bool closes = false);
+
+    /// Each call that writes asks `move.stop` once a block.
+    dstd::Result<void> put(dstd::ByteView bytes, const Move& move);
+    /// @ref move_offsets to the end of the buffer.
+    template <class To, class From, class By>
+    dstd::Result<void> put_offsets(const From* from, std::int64_t n, By by,
+                                   const Move& move) {
+        while (n > 0) {
+            if (room() < sizeof(To)) DFTRACER_UTILS_TRY_VOID(flush(move));
+            const std::int64_t some =
+                std::min(n, static_cast<std::int64_t>(room() / sizeof(To)));
+            move_offsets(from, some, by, reinterpret_cast<To*>(next()));
+            DFTRACER_UTILS_TRY_VOID(
+                wrote(static_cast<std::size_t>(some) * sizeof(To), move));
+            from += some;
+            n -= some;
+        }
+        return {};
+    }
+    /// Where the next bytes go and how many fit, at least one, for a caller
+    /// that writes them itself and then adds their count with @ref wrote.
+    std::uint8_t* next() noexcept { return writable(wait_) + used_; }
+    std::size_t room() const noexcept { return wait_.size() - used_; }
+    dstd::Result<void> wrote(std::size_t bytes, const Move& move) {
+        used_ += bytes;
+        return room() == 0 ? flush(move) : dstd::Result<void>{};
+    }
+
+    /// The bytes, and the end of the writer: a copy in memory of its size, or
+    /// the file, closed and mapped. The space of the file goes with the last
+    /// window over them, and its name at once.
+    dstd::Result<BufferView> finish(const Move& move);
+
+   private:
+    BufferWriter(BufferView wait, bool closes)
+        : wait_(std::move(wait)), closes_(closes) {}
+    dstd::Result<void> flush(const Move& move);
+    dstd::Result<void> write(dstd::ByteView block, const Move& move);
+
+    BufferView wait_;
+    std::size_t used_ = 0;
+    bool closes_;
+    dstd::UniquePtr<common::SpillFile> file_;
+};
+
 /// Appends morsels (columns + row count) to a spill file of its own.
 class Writer {
    public:
@@ -241,6 +317,8 @@ class Writer {
     /// The bytes written so far: where the next morsel starts.
     std::uint64_t bytes() const noexcept { return file_->size(); }
     std::uint64_t morsel_count() const noexcept { return morsel_count_; }
+    /// What it keeps in memory between two writes.
+    std::uint64_t buffer_bytes() const noexcept { return blob_.capacity(); }
 
    private:
     explicit Writer(dstd::SharedPtr<common::SpillFile> file)
@@ -300,6 +378,12 @@ class Reader : public Cursor {
     dstd::Result<void> seek(std::uint64_t pos);
     /// Frees the read buffer, which the next call of next() makes again.
     void drop_buffer() noexcept;
+    /// Takes the read buffer of `from`, which makes its own again.
+    void take_buffer(Reader& from) noexcept { raw_ = std::move(from.raw_); }
+    std::uint64_t buffer_bytes() const noexcept { return raw_.capacity(); }
+    /// What the next call of next() takes beside the buffer that it has, and 0
+    /// at the end. The errors of next().
+    dstd::Result<std::uint64_t> next_bytes();
     /// Whether a morsel is left to read.
     bool has_next() const noexcept { return pos_ < in_.end(); }
     /// As @ref Writer::set_promise, for the buffers and columns of a read.
@@ -308,9 +392,21 @@ class Reader : public Cursor {
     }
 
    private:
+    // The sizes before the payload of a morsel.
+    struct Head {
+        std::int64_t stored = 0;
+        std::int64_t raw = 0;
+    };
+    // Reads head_ of the morsel at pos_, when that is not done yet.
+    dstd::Result<void> read_head();
+    // What the morsel of head_ takes beside raw_.
+    std::size_t head_bytes() const noexcept;
+    dstd::Result<void> read(std::uint64_t from, void* to, std::size_t n);
+
     common::SpillFile::Reader in_;
     const memory::Reservation* promise_ = nullptr;
     std::uint64_t pos_ = 0;
+    dstd::Optional<Head> head_;
     dstd::RawBuffer<char> raw_;
 };
 
@@ -379,10 +475,11 @@ class AggRunReader {
 };
 
 /// The columns of `pieces`, at least one, each joined into one FLAT column, or
-/// none when there is no room for the `bytes` they take or they cannot be
-/// joined. The pieces have the types of the first.
+/// none when there is no room for the `bytes` they take beside `promise` or
+/// they cannot be joined. The pieces have the types of the first.
 dstd::Optional<dstd::Vector<Series>> join_flat(
-    dstd::Span<const dstd::Vector<Series>* const> pieces, std::size_t bytes);
+    dstd::Span<const dstd::Vector<Series>* const> pieces, std::size_t bytes,
+    const memory::Reservation* promise = nullptr);
 
 /// Whether the columns of `a` and `b` have the same types, one by one.
 bool same_types(dstd::Span<const Series> a, dstd::Span<const Series> b);
@@ -415,8 +512,17 @@ class RunFiles {
 
     /// The memory of the morsels that wait, of every spool.
     std::uint64_t waiting_bytes() const noexcept { return waiting_bytes_; }
+    /// The rows in memory of every spool, those that wait with them, and what
+    /// the spools keep about their files, as @ref Spool::resident_bytes.
+    std::uint64_t resident_bytes() const noexcept {
+        return held_ + waiting_bytes_ + place_bytes_;
+    }
     /// Writes them. No reader may be open.
     dstd::Result<void> write_waiting();
+    /// As @ref Writer::set_promise, for the files of all spools here and their
+    /// readers, and for the joins of the morsels that wait. It must outlive
+    /// them.
+    void set_promise(const memory::Reservation* promise) noexcept;
 
    private:
     friend class Spool;
@@ -439,8 +545,10 @@ class RunFiles {
     std::uint64_t waiting_bytes_ = 0;
     dstd::Vector<Spool*> waiting_;  // those with morsels that wait
     std::uint64_t held_ = 0;
+    std::uint64_t place_bytes_ = 0;
     std::size_t taken_ = 0;
     dstd::Vector<File> files_;
+    const memory::Reservation* promise_ = nullptr;
 };
 
 #if DFTRACER_UTILS_TEST_PROBES
@@ -474,6 +582,9 @@ class Spool {
     /// Call after all adds, as often as needed. Returns an Io error if the
     /// run cannot be closed or opened. A read that failed can be called again.
     dstd::Result<dstd::UniquePtr<Cursor>> reader();
+    /// As reader(), but the last one: each morsel in memory leaves the spool
+    /// when it is read. Fatal on RunFiles.
+    dstd::Result<dstd::UniquePtr<Cursor>> last_reader();
     enum class Reverse { Blocks, Pieces };
     /// Replay the last block first. By default the rows of each block stay
     /// in order. Use Reverse::Pieces to walk backwards through the rows of
@@ -488,9 +599,15 @@ class Spool {
     /// Let every morsel and the run file go. No reader may be left, and no
     /// call may follow but this one.
     void drop() noexcept;
+    /// As @ref Writer::set_promise, for the writes and for each reader opened
+    /// from then on. A spool on RunFiles has the promise of those.
+    void set_promise(const memory::Reservation* promise) noexcept;
+    /// The rows in memory.
     std::uint64_t memory_bytes() const noexcept {
         return bytes_ + waiting_bytes_;
     }
+    /// Those and what it keeps about its file, which no spill frees.
+    std::uint64_t resident_bytes() const noexcept;
     /// The bytes that @ref spill would free: none after a reader.
     std::uint64_t spillable_bytes() const noexcept {
         return read_ ? 0 : bytes_;
@@ -501,9 +618,12 @@ class Spool {
     std::uint64_t total_bytes() const noexcept { return total_bytes_; }
     /// The rows of every morsel added.
     std::int64_t rows() const noexcept { return rows_; }
+    /// The bytes of the largest morsel that a reader gives.
+    std::uint64_t largest_bytes() const noexcept { return largest_bytes_; }
 
    private:
     friend class RunFiles;
+    dstd::Result<dstd::UniquePtr<Cursor>> make_reader(bool is_last);
     // The work of add(). `bytes` are those of the columns.
     dstd::Result<void> keep(dstd::Vector<Series> columns, std::int64_t rows,
                             std::size_t bytes);
@@ -521,6 +641,7 @@ class Spool {
     dstd::Result<void> write_waiting();
     void forget_waiting() noexcept;
     void set_waiting_bytes(std::size_t bytes) noexcept;
+    std::size_t place_bytes() const noexcept;
     dstd::Result<void> open_run();
     dstd::Result<void> close_run();
     // Closes the run and opens a reader on it, or none when nothing spilled.
@@ -529,6 +650,7 @@ class Spool {
     std::uint64_t budget_;
     std::size_t bytes_ = 0;
     std::uint64_t total_bytes_ = 0;
+    std::uint64_t largest_bytes_ = 0;
     std::int64_t rows_ = 0;
     bool spilling_ = false;
     bool read_ = false;  // reader() ran: the spool no longer takes morsels
@@ -543,6 +665,7 @@ class Spool {
     dstd::Vector<Morsel> waiting_;         // on their way to the file
     std::size_t waiting_bytes_ = 0;
     dstd::Optional<dstd::Error> failed_;   // of the first add() that failed
+    const memory::Reservation* promise_ = nullptr;
 };
 
 /// `count` spools for the parts of a hash split, which hold no row in memory.
@@ -551,6 +674,9 @@ class Spool {
 /// the first read, and with a `budget` small morsels are written together.
 dstd::Vector<dstd::UniquePtr<Spool>> make_part_spools(std::size_t count,
                                                       std::uint64_t budget = 0);
+/// The same on `files`.
+dstd::Vector<dstd::UniquePtr<Spool>> make_part_spools(
+    std::size_t count, const dstd::SharedPtr<RunFiles>& files);
 
 }  // namespace dftracer::utils::dataframe::spill
 

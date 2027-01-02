@@ -32,6 +32,7 @@
 #include <dftracer/utils/dataframe/ops/group_by.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/query/vectorize.h>
+#include <dftracer/utils/dstd/clock.h>
 #include <dftracer/utils/dstd/fmt.h>
 #include <dftracer/utils/dstd/hash/partition.h>
 #include <dftracer/utils/dstd/hash_map.h>
@@ -42,6 +43,7 @@
 #include <dftracer/utils/dstd/to_chars.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/memory/budget.h>
+#include <dftracer/utils/memory/settings.h>
 #include <dftracer/utils/runtime/runtime.h>
 #include <doctest/doctest.h>
 #include <few_files.h>
@@ -265,6 +267,16 @@ dstd::Vector<dstd::String> nest_rows_of(const DataFrame& f) {
     std::sort(out.begin(), out.end());
     return out;
 }
+
+#if DFTRACER_UTILS_TEST_PROBES
+// Lets the lists of one nest batch hold at most `most` items.
+struct MostItems {
+    explicit MostItems(std::size_t most) { g_join_most_items.store(most); }
+    ~MostItems() { g_join_most_items.store(0); }
+    MostItems(const MostItems&) = delete;
+    MostItems& operator=(const MostItems&) = delete;
+};
+#endif
 
 // The right side of a spilled join must outgrow the budget, at three times the
 // largest budget below, at 16 bytes a row.
@@ -816,6 +828,47 @@ TEST_SUITE("join spill") {
             CHECK(twice.columns[0].string_at(i + 48) == want);
             if (i >= 20 && i < 40) CHECK(piece.string_at(i - 20) == want);
         }
+    }
+
+    TEST_CASE("parts past the budget stay in memory when there is no disk") {
+        constexpr std::int64_t PARTS = 64;
+        constexpr std::int64_t ROWS = 1000;
+        static int asked;
+        asked = 0;
+        const auto before = test_types::spill_slot_bytes();
+        const auto held_parts = [](std::uint64_t budget) {
+            auto held = dstd::make_unique<exec::PartHolder>(budget, [] {
+                ++asked;
+                return false;
+            });
+            for (std::int64_t i = 0; i < PARTS; ++i)
+                dftu_utils_test::ok(held->add(
+                    test_types::frame({"v"}, numbered_rows(ROWS, i * ROWS))));
+            return held;
+        };
+        const auto check = [](const DataFrame& got) {
+            REQUIRE(got.num_rows() == PARTS * ROWS);
+            const Series flat = got.columns[0].materialize();
+            std::int64_t wrong = 0;
+            for (std::int64_t i = 0; i < PARTS * ROWS; ++i)
+                wrong += flat.data<std::int64_t>()[i] != i;
+            CHECK(wrong == 0);
+        };
+        auto over = held_parts(4096);
+        CHECK(asked == 1);
+        CHECK(test_types::spill_slot_bytes() == before);
+        check(dftu_utils_test::ok(exec::join_parts_now(over->take())));
+        // A copy of all parts would hold them twice.
+        const DataFrame joined = dftu_utils_test::ok(
+            exec::join_held(std::move(*held_parts(4096)), "collect"));
+        CHECK(joined.columns[0].encoding() == Encoding::Chunked);
+        check(joined);
+        CHECK(asked == 2);
+        const DataFrame fits = dftu_utils_test::ok(
+            exec::join_held(std::move(*held_parts(MIB)), "collect"));
+        CHECK(fits.columns[0].encoding() == Encoding::Flat);
+        check(fits);
+        CHECK(asked == 2);
     }
 
     TEST_CASE("small parts of a collect lie side by side on disk") {
@@ -1909,14 +1962,20 @@ TEST_SUITE("join spill") {
         // Two keys of 16 MiB in fixed-width columns, and 200 small ones.
         constexpr std::uint64_t BUDGET = MIB;
         constexpr std::int64_t KEYS = 202;
-        const dstd::Vector<std::int64_t> keys = keys_no_split_cuts(KEYS, 32);
+        const dstd::Vector<std::int64_t> keys = keys_no_split_cuts(KEYS, 64);
         const DataFrame right = fixed_rows(keys, 2, 32 * MIB);
         const DataFrame left =
             test_types::frame({"k"}, Series::flat_i64(keys.data(), KEYS));
         auto join = spilled_nest(left, right, BUDGET, 16'000);
+#if DFTRACER_UTILS_TEST_PROBES
+        const std::uint64_t splits = g_grace_split_count.load();
+#endif
         NestCount seen;
         const std::size_t peak = dftu_utils_test::peak_of(
             [&] { seen = dftu_utils_test::ok(drained(*join)); });
+#if DFTRACER_UTILS_TEST_PROBES
+        CHECK(g_grace_split_count.load() - splits == 1);
+#endif
         CHECK(seen.rows == KEYS);
         CHECK(seen.listed == right.num_rows());
         CAPTURE(peak);
@@ -2115,7 +2174,7 @@ TEST_SUITE("join spill") {
         constexpr std::int64_t KEYS = 203;
         constexpr std::size_t STEP = 2 * MIB;
         constexpr int RUNS = 30;
-        const dstd::Vector<std::int64_t> keys = keys_no_split_cuts(KEYS, 32);
+        const dstd::Vector<std::int64_t> keys = keys_no_split_cuts(KEYS, 64);
         const DataFrame left =
             test_types::frame({"k"}, Series::flat_i64(keys.data(), KEYS));
         DataFrame right;
@@ -2128,17 +2187,19 @@ TEST_SUITE("join spill") {
                 auto join = spilled_nest(left, right, MIB, morsel);
                 const CapGuard cap(
                     cap_with(static_cast<std::size_t>(run) * STEP));
+                const std::uint64_t splits = g_grace_split_count.load();
                 const auto seen = drained(*join);
                 if (seen.has_value()) {
                     ++fitted;
+                    CHECK(g_grace_split_count.load() - splits == 1);
                     CHECK(seen->rows == KEYS);
                     CHECK(seen->listed == right.num_rows());
                 } else {
                     ++refused;
                     dftu_utils_test::expect_condition(
                         seen, dstd::Condition::OutOfMemory);
-                    // With 40 MiB of room nothing is refused.
-                    CHECK(run * STEP < 40 * MIB);
+                    // The rows of the key are there once, beside their index.
+                    CHECK(run * STEP < 26 * MIB);
                 }
             }
             CHECK(fitted > 0);
@@ -2149,6 +2210,49 @@ TEST_SUITE("join spill") {
             right = fixed_rows(keys, large, large * 16 * MIB);
             check(16'000);
             check(large == 1 ? right.num_rows() : 32'768);
+        }
+    }
+
+    TEST_CASE("the rows that a nest has read count once for other queries") {
+        // Of the key of 16 MiB in a right side with one such key, and of each
+        // of three, which are written by key first.
+        constexpr std::int64_t KEYS = 203;
+        const dstd::Vector<std::int64_t> keys = keys_no_split_cuts(KEYS, 64);
+        const DataFrame left =
+            test_types::frame({"k"}, Series::flat_i64(keys.data(), KEYS));
+        // Bytes on the heap beside a promise for them are there two times. The
+        // thread can stop between the reads, and must not mix the bytes of one
+        // key with the promise for the next, so a slow read is done again.
+        struct Read {
+            std::uint64_t took = dstd::steady_now_ns();
+            std::size_t before = memory::detail::admitted_reservations();
+            std::size_t live = dftu_utils_test::live();
+            std::size_t after = memory::detail::admitted_reservations();
+            Read() { took = dstd::steady_now_ns() - took; }
+        };
+        const auto taken = [] {
+            static const std::uint64_t most = [] {
+                std::uint64_t least = Read().took;
+                for (int i = 0; i < 16; ++i)
+                    least = std::min(least, Read().took);
+                return std::max<std::uint64_t>(8 * least, 1'000'000);
+            }();
+            Read read;
+            while (read.took > most) read = Read();
+            return read.live + std::min(read.before, read.after);
+        };
+        for (const std::size_t large : {1, 3}) {
+            CAPTURE(large);
+            const DataFrame right = fixed_rows(keys, large, large * 16 * MIB);
+            auto join = spilled_nest(left, right, MIB, 16'000);
+            default_runtime().wait_all();
+            const std::size_t before = taken();
+            dftu_utils_test::PeakSampler sampler(taken);
+            const auto seen = dftu_utils_test::ok(drained(*join));
+            const std::size_t peak = sampler.stop() - before;
+            CHECK(seen.listed == right.num_rows());
+            CAPTURE(peak);
+            CHECK(peak < 26 * MIB);
         }
     }
 
@@ -2260,6 +2364,27 @@ TEST_SUITE("join spill") {
         const DataFrame rf = frame_of(r, "rk", "rv");
         for (const JoinHow how : HOWS)
             CHECK(rows_of(join(lf, rf, how, 256)) == reference(l, r, how));
+    }
+
+    TEST_CASE("a spilled join in order takes a right side of one row") {
+        const DataFrame left = test_types::frame(
+            {"k", "l"}, numbered_rows(64, 0), numbered_rows(64, 1));
+        const DataFrame right = test_types::frame({"k"}, numbered_rows(1, 5));
+        const auto ends = [&](JoinHow how, std::uint64_t budget) {
+            return rows_of(collected(
+                left.share()
+                    .lazy()
+                    .memory_budget(budget)
+                    .join(right.share().lazy(), {"k"}, how)
+                    .with_column(
+                        "p", dftracer::utils::dataframe::lit(std::int64_t{1}))
+                    .group_by("p", {GroupAgg{Agg::First, "l", "first"},
+                                    GroupAgg{Agg::Last, "l", "last"}})));
+        };
+        for (const JoinHow how : {JoinHow::Left, JoinHow::Right}) {
+            CAPTURE(static_cast<int>(how));
+            CHECK(ends(how, 1) == ends(how, memory::NO_SPILL_BUDGET));
+        }
     }
 
     TEST_CASE("a right side of no rows keeps its columns under a budget") {
@@ -4390,6 +4515,95 @@ TEST_SUITE("join spill") {
         CHECK(g_join_list_bytes.load() > 0);
         CHECK(g_join_list_bytes.load() <= SHARE);
         set_parallel_backend(nullptr, nullptr);
+    }
+
+    TEST_CASE("a nest ends a batch before its lists pass the limit") {
+        Rng rng{5};
+        const Table l = random_table(rng, 200, 12, 0, 1);
+        const Table r = random_table(rng, 600, 12, 0, 1);
+        const DataFrame lf = frame_of(l, "lk", "lv");
+        const DataFrame rf = frame_of(r, "rk", "rv");
+        const DataFrame by_value =
+            test_types::frame({"rk", "rv"}, rf.columns[0].cast(TypeId::Uint64),
+                              rf.columns[1].share());
+        std::size_t longest = 0;
+        for (const Cell& key : l.key)
+            if (key)
+                longest =
+                    std::max(longest, static_cast<std::size_t>(std::count(
+                                          r.key.begin(), r.key.end(), key)));
+        const dstd::Vector<dstd::String> left_on{"lk"};
+        const dstd::Vector<dstd::String> right_on{"rk"};
+        for (const DataFrame* right : {&rf, &by_value}) {
+            CAPTURE(right == &by_value);
+            const auto want = nest_rows_of(
+                join(lf, *right, JoinHow::Nest, memory::NO_SPILL_BUDGET, "m"));
+            const auto make = [&] {
+                return dftu_utils_test::ok(HashJoin::make(
+                    right->share(), left_on, right_on, JoinHow::Nest, "m"));
+            };
+            for (const std::size_t most : {longest, longest + 10}) {
+                CAPTURE(most);
+                const MostItems guard(most);
+                for (const std::uint64_t bytes :
+                     {memory::NO_SPILL_BUDGET, std::uint64_t{1} << 30}) {
+                    HashJoin once = make();
+                    dstd::Vector<DataFrame> parts =
+                        probe_in_parts(once, lf, bytes);
+                    CHECK(parts.size() > 1);
+                    std::size_t widest = 0;
+                    for (const DataFrame& part : parts)
+                        widest = std::max(
+                            widest, static_cast<std::size_t>(
+                                        part.column("m").child(0).length()));
+                    CHECK(widest <= most);
+                    CHECK(nest_rows_of(dftu_utils_test::ok(
+                              exec::join_parts_now(std::move(parts)))) == want);
+                }
+                // All rows at once do not fit one batch.
+                CHECK_FALSE(make().probe(lf).has_value());
+                const DataFrame eager = dftu_utils_test::ok(
+                    lf.join(*right, left_on, right_on, JoinHow::Nest, "m"));
+                CHECK(nest_rows_of(eager) == want);
+                const Series lv = eager.column("lv").materialize();
+                CHECK(std::is_sorted(lv.data<std::int64_t>(),
+                                     lv.data<std::int64_t>() + lv.length()));
+                // The last one also probes block by block.
+                for (const std::uint64_t budget :
+                     {memory::NO_SPILL_BUDGET, std::uint64_t{4096},
+                      std::uint64_t{256}})
+                    CHECK(nest_rows_of(join(lf, *right, JoinHow::Nest, budget,
+                                            "m")) == want);
+            }
+            const MostItems guard(longest - 1);
+            for (const std::uint64_t budget :
+                 {memory::NO_SPILL_BUDGET, std::uint64_t{4096}})
+                CHECK_FALSE(join_result(lf, *right, JoinHow::Nest, budget, "m")
+                                .has_value());
+        }
+    }
+
+    TEST_CASE("a nest list longer than the limit is an error with its key") {
+        const dstd::Vector<dstd::StringView> lt{"none", "short", "long"};
+        const dstd::Vector<dstd::StringView> rt{"long", "short", "long",
+                                                "long"};
+        const dstd::Vector<dstd::String> on{"k"};
+        const MostItems guard(2);
+        dftu_utils_test::expect_error(
+            test_types::frame({"k"}, Series::strings(lt))
+                .join(test_types::frame({"k"}, Series::strings(rt)), on, on,
+                      JoinHow::Nest, "m"),
+            common::ErrorCode::InvalidArgument,
+            "join: nest key \"long\" of 'k' has 3 right rows, and one list "
+            "column "
+            "holds 2");
+        dftu_utils_test::expect_error(
+            test_types::frame({"k"}, test_types::f64s({7.0}))
+                .join(test_types::frame({"k"}, test_types::i64s({7, 7, 7})), on,
+                      on, JoinHow::Nest, "m"),
+            common::ErrorCode::InvalidArgument,
+            "join: nest key 7 of 'k' has 3 right rows, and one list column "
+            "holds 2");
     }
 #endif
 }

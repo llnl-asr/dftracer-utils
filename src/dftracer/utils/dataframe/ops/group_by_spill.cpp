@@ -4,6 +4,7 @@
 #include <dftracer/utils/dataframe/agg/detail.h>
 #include <dftracer/utils/dataframe/agg/lower.h>
 #include <dftracer/utils/dataframe/batch_ops.h>
+#include <dftracer/utils/dataframe/exec/parts.h>
 #include <dftracer/utils/dataframe/internal/budget_share.h>
 #include <dftracer/utils/dataframe/internal/holder.h>
 #include <dftracer/utils/dataframe/internal/quantile_lerp.h>
@@ -21,6 +22,7 @@
 #include <cstddef>
 #include <iterator>
 #include <limits>
+#include <type_traits>
 #include <utility>
 
 namespace dftracer::utils::dataframe {
@@ -50,8 +52,7 @@ constexpr std::size_t GROUP_SPILL_PARTS = 64;
 // to its file, so the lists of a long input stay small.
 constexpr std::size_t MAX_HELD_BLOBS = 128;
 
-// The least a sort of kept values holds. Its merge reads 1 KiB of each run, so
-// a share of a small budget would hold too few runs.
+// The room kept for a sort of a large part. With less it takes more passes.
 constexpr std::uint64_t MIN_SORT_BYTES = std::uint64_t{1} << 20;
 
 // The fewest values of a slice, whatever the room.
@@ -60,15 +61,8 @@ constexpr std::uint64_t MIN_SLICE_BYTES = 1024 * sizeof(double);
 constexpr std::uint64_t MIN_PIECE_LIMIT = std::uint64_t{64} << 10;
 constexpr std::uint64_t MAX_PIECE_LIMIT = std::uint64_t{4} << 20;
 
-// The sorted values read at a time.
-constexpr std::size_t SORTED_BLOCK = 4096;
-
-std::size_t kept_bytes(dstd::Span<const dstd::Vector<double>> lists) {
-    std::size_t bytes = 0;
-    for (const dstd::Vector<double>& values : lists)
-        bytes += values.size() * sizeof(double);
-    return bytes;
-}
+// The sorted records read at a time.
+constexpr std::size_t SORTED_BLOCK = 1024;
 
 int max_depth() {
 #if DFTRACER_UTILS_TEST_PROBES
@@ -77,14 +71,14 @@ int max_depth() {
     return GROUP_SPILL_MAX_DEPTH;
 }
 
-// The most bytes that a sort of the values of a part of `bytes` bytes holds. A
-// share near all of them would free nothing.
+// The most bytes that the sorts of what the groups keep in a part of `bytes`
+// bytes hold. A share near all of them would free nothing.
 std::uint64_t sort_bytes(std::uint64_t budget, std::uint64_t bytes) {
 #if DFTRACER_UTILS_TEST_PROBES
     if (const std::uint64_t set = group_by_probe().sort_bytes) return set;
 #endif
-    return std::clamp(bytes / 4, MIN_SORT_BYTES,
-                      std::max(budget / share::SMALL, MIN_SORT_BYTES));
+    return std::min(bytes / 4, std::max(budget / share::SMALL,
+                                        std::min(budget / 2, MIN_SORT_BYTES)));
 }
 
 // The groups of a state in the order of their parts, as write_state() holds
@@ -218,15 +212,16 @@ dstd::Result<void> GroupByOp::spill_base() {
     return write_state(*base_, *room);
 }
 
-// The most bytes of a piece that has more than one group, and of the values in
-// a slice, which are fewer where less room may be left to read them back.
+// The most bytes of a piece that has more than one group, and of a slice that
+// has more than one item, which is less where less room may be left to read it
+// back.
 std::uint64_t GroupByOp::piece_limit() const {
 #if DFTRACER_UTILS_TEST_PROBES
     if (const std::uint64_t set = group_by_probe().piece_limit) return set;
 #endif
     return std::clamp(
         budget_ / share::SMALL, MIN_PIECE_LIMIT,
-        shape_ && shape_->has_qv ? MIN_SORT_BYTES : MAX_PIECE_LIMIT);
+        shape_ && sort_count() != 0 ? MIN_SORT_BYTES : MAX_PIECE_LIMIT);
 }
 
 std::size_t GroupByOp::cells_of_group(bool is_light) const {
@@ -297,7 +292,9 @@ std::uint64_t GroupByOp::write_work(const Added& more) const {
     count(base_);
     if (groups == 0) return 0;
     if (pass_.share != 0) {
-        const std::uint64_t work = sort_work(pass_.share, groups);
+        const std::uint64_t work =
+            dstd::bits::add_sat(sort_work(pass_.share, groups),
+                                pass_.sort ? pass_.sort->list_bytes() : 0);
         return dstd::bits::sub_sat<std::uint64_t>(work, sort_held_bytes());
     }
     WriteRoom write = write_shape(*any);
@@ -310,8 +307,8 @@ std::uint64_t GroupByOp::write_work(const Added& more) const {
 
 // The room for the write of `state`, one of the `live` states: that of the
 // promise, and what the smallest pieces lack beside it. With less room the
-// pieces are smaller, down to the largest group, whose values for exact
-// quantiles go out in slices.
+// pieces are smaller, down to the largest group, whose growing slots go out in
+// slices.
 dstd::Result<GroupByOp::WriteRoom> GroupByOp::ask_write(
     const AggState& state, StateBytes::States live) const {
     const std::size_t groups = agg_group_count(state);
@@ -423,7 +420,7 @@ dstd::Result<void> GroupByOp::write_state(const AggState& state,
         std::size_t end = 0;
         // Of the state that it becomes, or of its blob when that is more.
         std::size_t bytes = 0;
-        // One group whose values go out in slices.
+        // One group whose growing slots go out in slices.
         bool is_sliced = false;
     };
     const bool has_inner = agg_has_inner(state);
@@ -432,10 +429,6 @@ dstd::Result<void> GroupByOp::write_state(const AggState& state,
         of.groups = count;
         of.cells = cells_of_group(state.light_on);
         return of;
-    };
-    const auto values_of = [&](std::size_t g) {
-        return dstd::Span<const dstd::Vector<double>>(state.qv).subspan(
-            g * state.n_qv, state.n_qv);
     };
     const std::uint64_t longest =
         has_inner && state.n_qv == 0 ? agg_longest_inner(state) : 0;
@@ -461,11 +454,10 @@ dstd::Result<void> GroupByOp::write_state(const AggState& state,
             std::size_t bytes = room.group + room.loose_each;
             if (has_inner) {
                 const auto g = static_cast<std::size_t>(order[piece.end]);
-                const std::size_t values = kept_bytes(values_of(g));
-                piece.is_sliced = values > room.limit;
-                bytes += agg_inner_bytes(state, g).rest +
-                         agg_sketch_spill_bytes(state, g) +
-                         (piece.is_sliced ? 0 : values);
+                const AggInner inner = agg_inner_bytes(state, g);
+                piece.is_sliced = inner.copied > room.limit;
+                bytes += inner.rest + agg_sketch_spill_bytes(state, g) +
+                         (piece.is_sliced ? 0 : inner.copied);
             }
             const bool is_first = piece.end == piece.begin;
             if (!is_first &&
@@ -496,40 +488,37 @@ dstd::Result<void> GroupByOp::write_state(const AggState& state,
                       dstd::bits::add_sat(in_order, bytes));
         return more.has_value();
     };
-    // The kept values of one group. The first slice has the rest of the group,
-    // so that it merges one time.
+    // The growing slots of one group. The first slice has the rest of the
+    // group, so that it merges one time.
     const auto write_sliced = [&](const Piece& piece) -> dstd::Result<void> {
         const std::int64_t g = order[piece.begin];
-        const std::size_t most = room.limit / sizeof(double);
         bool rest = true;
 #if DFTRACER_UTILS_TEST_PROBES
         group_by_probe().sliced_groups.fetch_add(1);
 #endif
-        for (std::size_t slot = 0; slot < state.n_qv; ++slot) {
-            const std::size_t count =
-                values_of(static_cast<std::size_t>(g))[slot].size();
-            for (std::size_t from = 0; from < count; from += most) {
-                const std::size_t end = std::min(from + most, count);
-                const std::size_t need = dstd::bits::mul_sat(
-                    room.copies,
-                    (rest ? piece.bytes : room.empty + room.group) +
-                        (end - from) * sizeof(double));
-                if (!has_room(need)) return merge_out_of_memory(need);
-                DFTRACER_UTILS_TRY(
-                    const AggStatePtr slice,
-                    agg_extract_slice(state, g, slot, from, end, rest));
-                rest = false;
-                DFTRACER_UTILS_TRY(dstd::String blob, blob_of(*slice));
-                const dstd::Pair<std::size_t, Blob> target{piece.part,
-                                                           groups_of(1)};
-                auto wrote = append_blobs({&blob, 1}, {&target, 1});
-                if (!wrote) return wrote;
+        AggItems items;
+        while (true) {
+            const auto next = agg_next_items(state, static_cast<std::size_t>(g),
+                                             items, room.limit);
+            if (!next) return {};
+            items = *next;
+            const std::size_t need = dstd::bits::mul_sat(
+                room.copies,
+                (rest ? piece.bytes : room.empty + room.group) + items.bytes);
+            if (!has_room(need)) return merge_out_of_memory(need);
+            DFTRACER_UTILS_TRY(const AggStatePtr slice,
+                               agg_extract_slice(state, g, items.slot,
+                                                 items.begin, items.end, rest));
+            rest = false;
+            DFTRACER_UTILS_TRY(dstd::String blob, blob_of(*slice));
+            const dstd::Pair<std::size_t, Blob> target{piece.part,
+                                                       groups_of(1)};
+            auto wrote = append_blobs({&blob, 1}, {&target, 1});
+            if (!wrote) return wrote;
 #if DFTRACER_UTILS_TEST_PROBES
-                group_by_probe().slices.fetch_add(1);
+            group_by_probe().slices.fetch_add(1);
 #endif
-            }
         }
-        return {};
     };
 
     // Several pieces are made at once and written side by side while they stay
@@ -682,16 +671,12 @@ dstd::Result<void> GroupByOp::open_pass() {
         if (!in) return in.error();
         pass_.in.emplace(std::move(*in));
     }
-    // No split makes a part of one key smaller, but a sort of its values does.
+    // No split makes a part of one key smaller, but a sort does.
     const bool splits = part.depth < max_depth() && part.has_more;
-    std::uint64_t share = sort_bytes(budget_, part.bytes);
-    if (!splits && shape_->has_qv && part.bytes > share) {
-        // A record is two values long.
-        while (share / 2 >= MIN_SORT_BYTES &&
-               KeptSorter::merge_fits(2 * part.bytes, share / 2))
-            share /= 2;
-        pass_.share = share;
-    }
+    if (!splits && sort_count() != 0)
+        pass_.share =
+            std::max(std::min(sort_bytes(budget_, part.bytes), MIN_SORT_BYTES),
+                     least_sort_bytes());
     can_write_ = splits || pass_.share != 0;
     return load_list();
 }
@@ -857,8 +842,25 @@ dstd::Result<void> GroupByOp::meet_states() {
     return {};
 }
 
-// The buffer of the sort doubles until it has its share, and its readers get
-// one share after that.
+bool GroupByOp::has_items() const {
+    const AggState& st = *shape_;
+    return st.n_set != 0 ||
+           std::find(st.lst_k.begin(), st.lst_k.end(), 0U) != st.lst_k.end();
+}
+
+bool GroupByOp::sorts_items() const {
+    return exec::CAN_MAP_FILES && has_items();
+}
+
+std::uint64_t GroupByOp::least_sort_bytes() const {
+    std::uint64_t each = shape_->has_qv ? KeptSorter::least_bytes() : 0;
+    if (shape_->n_occ != 0) each = std::max(each, PointSorter::least_bytes());
+    if (sorts_items()) each = std::max(each, ItemSorter::least_bytes());
+    return each * sort_count();
+}
+
+// The buffers of the sorts double until they have their share, and the merges
+// keep to one share after that. The lists of the runs come on top.
 std::uint64_t GroupByOp::sort_work(std::uint64_t share,
                                    std::uint64_t groups) const {
     using dstd::bits::mul_sat;
@@ -870,26 +872,33 @@ std::uint64_t GroupByOp::sort_work(std::uint64_t share,
 }
 
 // No key of the part can go elsewhere, so what its groups keep leaves the state
-// for a sort on disk, and so do the values of each blob that is read later.
+// for a sort on disk, and so does that of each blob that is read later.
 dstd::Result<void> GroupByOp::open_sort() {
     can_write_ = false;
     const auto groups = static_cast<std::uint64_t>(agg_group_count(*base_));
-    std::uint64_t share = sort_bytes(budget_, pass_.part.bytes);
-    // The step that waits takes the room of the values too.
-    const std::uint64_t waiting = dstd::bits::sub_sat<std::uint64_t>(
-        memory_->waiting(), kept_bytes(base_->qv));
+    const std::uint64_t least = least_sort_bytes();
+    std::uint64_t share =
+        std::max(sort_bytes(budget_, pass_.part.bytes), least);
+    std::uint64_t leaves = 0;
+    // Items that stay are in these bytes too.
+    if (sorts_items() == has_items())
+        for (std::size_t g = 0; g < groups; ++g)
+            leaves += agg_inner_bytes(*base_, g).values;
+    // The step that waits takes the room of what leaves too.
+    const std::uint64_t waiting =
+        dstd::bits::sub_sat(memory_->waiting(), leaves);
     dstd::Optional<memory::Reservation> room;
     while (true) {
-        const bool is_least = share <= pass_.share;
+        const bool is_least = share == least;
         const std::uint64_t work = sort_work(share, groups);
         room = room_beside(&memory_->promise(),
                            dstd::bits::add_sat(work, is_least ? 0 : waiting));
         if (room) break;
         if (is_least) return merge_out_of_memory(work);
-        share /= 2;
+        share = std::max(share / 2, least);
     }
     pass_.share = share;
-    pass_.sort = dstd::make_unique<KeptSort>(share);
+    pass_.sort = dstd::make_unique<KeptSort>(share / sort_count(), *memory_);
 #if DFTRACER_UTILS_TEST_PROBES
     group_by_probe().sorted_parts.fetch_add(1);
 #endif
@@ -898,41 +907,134 @@ dstd::Result<void> GroupByOp::open_sort() {
     return {};
 }
 
-// Moves the kept values of the base into the sort.
+// Moves what the groups of the base keep into the sorts.
 dstd::Result<void> GroupByOp::sort_values() {
     KeptSort& sort = *pass_.sort;
-    const std::size_t slots = base_->n_qv;
     base_->changed();
     sort.counts.resize(base_->qv.size());
-    for (std::size_t i = 0; i < sort.counts.size(); ++i) {
-        const dstd::Vector<double> values = std::move(base_->qv[i]);
-        for (const double v : values) {
-            auto added = sort.values.add({static_cast<std::uint32_t>(i / slots),
-                                          static_cast<std::uint32_t>(i % slots),
-                                          sortable_key(v)});
-            if (!added) return added;
+    dstd::Vector<TypeId> set_types(base_->n_set, TypeId::String);
+    for (std::size_t s = 0; s < base_->specs.size(); ++s)
+        if (base_->spec_set[s] >= 0)
+            set_types[static_cast<std::size_t>(base_->spec_set[s])] =
+                agg_set_value_type(*base_, s);
+    dstd::Result<void> added;
+    std::uint32_t slot = 0;
+    const auto take = [&](auto cells, std::size_t stride, std::size_t i) {
+        auto& all = (*base_).*cells;
+        using Cell = typename std::remove_cvref_t<decltype(all)>::value_type;
+        const std::uint32_t number = slot++;
+        for (std::size_t at = i; added && at < all.size(); at += stride) {
+            const auto group = static_cast<std::uint32_t>(at / stride);
+            if constexpr (std::is_same_v<Cell, dstd::Vector<double>>) {
+                const Cell values = std::exchange(all[at], Cell{});
+                for (const double v : values) {
+                    added = sort.values.add({group, number, sortable_key(v)});
+                    if (!added) return;
+                }
+                sort.counts[at] += values.size();
+            } else if constexpr (std::is_same_v<Cell, AggState::OccDeltas>) {
+                const Cell points = std::exchange(all[at], Cell{});
+                for (const auto& [time, change] : points) {
+                    added = sort.points.add({number, group, time, change});
+                    if (!added) return;
+                }
+            } else if constexpr (std::is_same_v<Cell, ListItems>) {
+                if (!sorts_items()) return;
+                const Cell items = std::exchange(all[at], Cell{});
+                for (const auto& [by, text] : items) {
+                    const ItemWords words = agg_list_words(by);
+                    added = sort.items.add(
+                        {number, group, words.first, words.second, 0}, text);
+                    if (!added) return;
+                }
+            } else {
+                static_assert(std::is_same_v<Cell, AggState::StringSet>);
+                if (!sorts_items()) return;
+                const Cell items = std::exchange(all[at], Cell{});
+                for (const dstd::String& text : items) {
+                    const ItemWords words = agg_set_words(set_types[i], text);
+                    added = sort.items.add({number | KeptItem::SET, group,
+                                            words.first, words.second, 0},
+                                           text);
+                    if (!added) return;
+                }
+            }
         }
-        sort.counts[i] += values.size();
-    }
-    if (!sort.values.merge_fits())
-        return dstd::Unexpected(
-            dstd::Error::from_format<"group by: no memory to merge {} "
-                                     "sorted runs in {} bytes">(
-                dstd::Condition::OutOfMemory, sort.values.runs(), pass_.share));
-    return {};
+    };
+    agg_each_growing(*base_, take);
+    return added;
 }
 
-// The groups of the base, with each exact quantile read from the sorted values.
-dstd::Result<DataFrame> GroupByOp::finalize_sorted() {
-    // The blobs are read, and the sort has a file of its own.
+// The values of an aggregate that come from a sort.
+struct GroupByOp::SortedColumn {
+    dstd::Vector<double> cells;
+    dstd::Vector<std::uint8_t> valid;
+
+    void set(std::size_t g, double value) {
+        cells[g] = value;
+        valid[g >> 3] |= static_cast<std::uint8_t>(1U << (g & 7));
+    }
+};
+
+std::uint64_t GroupByOp::sorted_read_bytes() const {
+    constexpr std::size_t RECORD =
+        std::max(sizeof(KeptPoint), sizeof(KeptValue) + sizeof(double));
+    // A column is in memory two times while it gets its form.
+    return dstd::bits::add_sat<std::uint64_t>(
+        SORTED_BLOCK * RECORD,
+        dstd::bits::mul_sat<std::uint64_t>(
+            static_cast<std::uint64_t>(agg_group_count(*base_)),
+            sizeof(double) + 1));
+}
+
+// The groups of the base, with what the sorts took read from them.
+dstd::Result<dstd::Deque<DataFrame>> GroupByOp::finalize_sorted(
+    std::uint64_t spare) {
+    // The blobs are read, and the sorts have files of their own.
     pass_.in.reset();
     pass_.part.file.reset();
     auto out = finalize(*base_);
-    if (!out) return out;
+    if (!out) return out.error();
 
     const AggState& merged = *base_;
+    const auto groups = static_cast<std::size_t>(agg_group_count(merged));
+    const auto is_sorted = [&](std::size_t s) {
+        return merged.spec_qv[s] >= 0 || merged.spec_occ[s] >= 0;
+    };
+    dstd::Vector<SortedColumn> columns(specs_.size());
+    for (std::size_t s = 0; s < columns.size(); ++s) {
+        if (!is_sorted(s)) continue;
+        // It is empty, as the state gave its values to the sort.
+        out->columns[in_.keys.size() + s] = Series{};
+        columns[s].cells.resize(groups);
+        columns[s].valid.resize((groups + 7) / 8);
+    }
+    if (merged.has_qv)
+        if (auto read = read_quantiles(columns); !read) return read.error();
+    if (merged.n_occ != 0)
+        if (auto read = sweep_points(columns); !read) return read.error();
+    for (std::size_t s = 0; s < columns.size(); ++s) {
+        if (!is_sorted(s)) continue;
+        out->columns[in_.keys.size() + s] = Series::flat_f64(
+            columns[s].cells.data(), static_cast<std::int64_t>(groups),
+            columns[s].valid.data());
+        columns[s] = {};
+    }
+    dstd::Vector<Batches> items;
+    if (sorts_items()) {
+        DFTRACER_UTILS_TRY(items, read_items(*out, spare));
+    }
+#if DFTRACER_UTILS_TEST_PROBES
+    group_by_probe().sorted_runs.fetch_add(pass_.sort->values.runs() +
+                                           pass_.sort->points.runs() +
+                                           pass_.sort->items.runs());
+#endif
+    return in_ranges(std::move(*out), std::move(items));
+}
+
+dstd::Result<void> GroupByOp::read_quantiles(dstd::Span<SortedColumn> columns) {
     KeptSort& sort = *pass_.sort;
-    const std::size_t slots = merged.n_qv;
+    const std::size_t slots = base_->n_qv;
     dstd::Vector<KeptValue> records(SORTED_BLOCK);
     dstd::Vector<double> values(SORTED_BLOCK);
     std::size_t left = 0;
@@ -945,42 +1047,64 @@ dstd::Result<DataFrame> GroupByOp::finalize_sorted() {
             values[i] = key_value(records[i].key);
         return dstd::Span<const double>(values.data(), *got);
     };
-    const auto groups = static_cast<std::size_t>(agg_group_count(merged));
-    dstd::Vector<dstd::Vector<double>> cells(specs_.size());
-    dstd::Vector<dstd::Vector<std::uint8_t>> valid(specs_.size());
-    for (std::size_t s = 0; s < specs_.size(); ++s) {
-        if (merged.spec_qv[s] < 0) continue;
-        // It is all null, as the state gave its values to the sort.
-        out->columns[in_.keys.size() + s] = Series{};
-        cells[s].resize(groups);
-        valid[s].resize((groups + 7) / 8);
-    }
-    dstd::Vector<dstd::Optional<double>> row(specs_.size());
-    for (std::size_t g = 0; g < groups; ++g) {
+    dstd::Vector<dstd::Optional<double>> row(columns.size());
+    for (std::size_t at = 0; at < sort.counts.size(); ++at) {
+        left = sort.counts[at];
+        if (left == 0) continue;
         std::fill(row.begin(), row.end(), dstd::nullopt);
-        for (std::size_t slot = 0; slot < slots; ++slot) {
-            left = sort.counts[g * slots + slot];
-            if (left == 0) continue;
-            auto done = agg_finalize_sorted(merged, slot, left, next, row);
-            if (!done) return done.error();
-        }
-        for (std::size_t s = 0; s < row.size(); ++s) {
-            if (!row[s]) continue;
-            cells[s][g] = *row[s];
-            valid[s][g >> 3] |= static_cast<std::uint8_t>(1U << (g & 7));
-        }
+        auto done = agg_finalize_sorted(*base_, at % slots, left, next, row);
+        if (!done) return done;
+        for (std::size_t s = 0; s < row.size(); ++s)
+            if (row[s]) columns[s].set(at / slots, *row[s]);
     }
-    for (std::size_t s = 0; s < specs_.size(); ++s) {
-        if (merged.spec_qv[s] < 0) continue;
-        out->columns[in_.keys.size() + s] =
-            Series::flat_f64(cells[s].data(), static_cast<std::int64_t>(groups),
-                             valid[s].data());
-        dstd::Vector<double>().swap(cells[s]);
-    }
-#if DFTRACER_UTILS_TEST_PROBES
-    group_by_probe().sorted_runs.fetch_add(sort.values.runs());
-#endif
-    return out;
+    return {};
+}
+
+dstd::Result<void> GroupByOp::sweep_points(dstd::Span<SortedColumn> columns) {
+    const AggState& st = *base_;
+    dstd::Vector<KeptPoint> block(SORTED_BLOCK);
+    std::size_t count = block.size();
+    std::size_t at = count;
+    // The points of one group in one slot, which come next or are none.
+    const auto sweep = [&](std::uint32_t slot,
+                           std::uint32_t group) -> dstd::Result<DepthSweep> {
+        DepthSweep out;
+        while (true) {
+            for (; at < count; ++at) {
+                const KeptPoint& p = block[at];
+                if (p.slot != slot || p.group != group) return out;
+                out.add(p.time, p.change);
+            }
+            if (count < block.size()) return out;
+            DFTRACER_UTILS_TRY(count, pass_.sort->points.next(block));
+            at = 0;
+        }
+    };
+    const std::int64_t groups = agg_group_count(st);
+    dstd::Result<void> done;
+    std::uint32_t slot = 0;
+    agg_each_growing(st, [&](auto cells, std::size_t, std::size_t i) {
+        using Cell =
+            typename std::remove_cvref_t<decltype(st.*cells)>::value_type;
+        const std::uint32_t number = slot++;
+        if constexpr (std::is_same_v<Cell, AggState::OccDeltas>)
+            for (std::int64_t g = 0; done && g < groups; ++g) {
+                const auto depths =
+                    sweep(number, static_cast<std::uint32_t>(g));
+                if (!depths) {
+                    done = dstd::Unexpected(depths.error());
+                    return;
+                }
+                for (std::size_t s = 0; s < columns.size(); ++s)
+                    if (st.spec_occ[s] == static_cast<int>(i))
+                        columns[s].set(static_cast<std::size_t>(g),
+                                       agg_occupancy(st, s, g, *depths));
+            }
+    });
+    if (done && at < count)
+        return common::make_error<"group_by: a sorted point has no group">(
+            common::ErrorCode::Internal);
+    return done;
 }
 
 // Gives the groups of the rows when none went to disk, else those of the next
@@ -988,13 +1112,17 @@ dstd::Result<DataFrame> GroupByOp::finalize_sorted() {
 dstd::Result<bool> GroupByOp::next_groups(dstd::Optional<DataFrame>& out,
                                           bool has_waited) {
     while (true) {
-        const auto done = advance(has_waited);
-        if (!done.has_value()) return done.error();
-        if (!*done) return false;
+        if (output_.empty()) {
+            const auto done = advance(has_waited);
+            if (!done.has_value()) return done.error();
+            if (!*done) return false;
+        }
         has_waited = false;
-        if (output_) {
-            out = std::exchange(output_, dstd::nullopt);
-            if (given_ == static_cast<std::size_t>(agg_group_count(*base_))) {
+        if (!output_.empty()) {
+            out = std::move(output_.front());
+            output_.pop_front();
+            if (output_.empty() &&
+                given_ == static_cast<std::size_t>(agg_group_count(*base_))) {
                 pass_ = Pass{};
                 drop_base();
             }

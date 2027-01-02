@@ -27,6 +27,7 @@
 #include <climits>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <thread>
 
 namespace dftracer::utils::runtime::io {
@@ -1134,7 +1135,12 @@ void IoUringBackend::attach_thread() {
             return;
         }
     }
-    auto node = dstd::make_unique<WorkerRing>();
+    // A worker starts also when a hard limit is full. Without this block it
+    // uses the owner's ring, as one whose ring the kernel refuses does.
+    void* const raw = memory::detail::try_allocate_kept(sizeof(WorkerRing),
+                                                        alignof(WorkerRing));
+    if (raw == nullptr) return;
+    dstd::UniquePtr<WorkerRing> node(::new (raw) WorkerRing());
     WorkerRing* const worker = node.get();
     worker->claimed.store(true, std::memory_order_relaxed);
     worker->next = worker_rings_.load(std::memory_order_relaxed);

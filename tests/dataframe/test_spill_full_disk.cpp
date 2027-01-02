@@ -287,6 +287,43 @@ TEST_CASE("each step that spills goes on in the next folder") {
     }
 }
 
+TEST_CASE("each kind of join on disk goes on in the next folder") {
+    const DataFrame df = input();
+    const DataFrame left = df.slice(0, ROWS / 2);
+    const dstd::String names[] = {dstd::String("k"), dstd::String("v")};
+    DataFrame right = ok(df.slice(ROWS / 4, ROWS / 2).select(names));
+    right.names[1] = dstd::SharedString{"w"};
+    for (const JoinHow how :
+         {JoinHow::Inner, JoinHow::Left, JoinHow::Right, JoinHow::Outer,
+          JoinHow::Semi, JoinHow::Anti, JoinHow::Lookup, JoinHow::Nest}) {
+        CAPTURE(static_cast<int>(how));
+        const auto joined = [&](std::uint64_t budget) {
+            return rows_of(ok(run(drain(left.lazy().memory_budget(budget).join(
+                right.lazy(), {"k"}, how)))));
+        };
+        auto want = joined(memory::NO_SPILL_BUDGET);
+        std::sort(want.begin(), want.end());
+        int both_count = 0;
+        for (const std::int64_t room : {0, 4 << 10, 16 << 10}) {
+            CAPTURE(room);
+            SpillFolders folders;
+            folders.first.room = room;
+            const std::uint64_t before = common::spill_bytes().live;
+            auto got = joined(BUDGET);
+            std::sort(got.begin(), got.end());
+            const bool is_same = got == want;
+            CHECK(is_same);
+            CHECK(folders.first.refused > 0);
+            CHECK(folders.second.writes > 0);
+            both_count += folders.first.writes > folders.first.refused;
+            CHECK(common::spill_bytes().live == before);
+            for (const auto* folder : {&folders.first, &folders.second})
+                CHECK(dftu_utils_test::list_dir(folder->path).empty());
+        }
+        CHECK(both_count > 0);
+    }
+}
+
 TEST_CASE("a step names each folder when all are full") {
     const DataFrame df = input();
     for (const Step& step : STEPS) {

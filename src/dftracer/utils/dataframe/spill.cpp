@@ -6,6 +6,7 @@
 #include <dftracer/utils/common/env.h>
 #include <dftracer/utils/common/error.h>
 #include <dftracer/utils/common/filesystem_info.h>
+#include <dftracer/utils/common/spill_dir_internal.h>
 #include <dftracer/utils/common/spill_file.h>
 #include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
@@ -17,7 +18,9 @@
 #include <dftracer/utils/dataframe/internal/child_range.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/internal/holder.h>
+#include <dftracer/utils/dataframe/internal/nested_view.h>
 #include <dftracer/utils/dataframe/internal/spill.h>
+#include <dftracer/utils/dataframe/internal/varwidth_offsets.h>
 #include <dftracer/utils/dataframe/internal/view_builder.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dataframe/types.h>
@@ -30,6 +33,7 @@
 #include <dftracer/utils/dstd/os.h>
 #include <dftracer/utils/dstd/path.h>
 #include <dftracer/utils/dstd/ptr_hash.h>
+#include <dftracer/utils/dstd/scope_exit.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/try_reserve.h>
 #include <dftracer/utils/dstd/vector.h>
@@ -110,21 +114,27 @@ std::size_t validity_size(std::int64_t rows) {
 
 // Writes the validity bitmap of the FLAT column `s`, which has nulls, to `to`.
 // The bits past the last row are 0.
-void write_validity(const Series& s, void* to) {
-    const std::int64_t n = s.length();
+void write_validity(const dftu_series& s, void* to) {
+    const std::int64_t n = s.length;
     auto* const bits = static_cast<std::uint8_t*>(to);
-    std::memcpy(bits, s.handle()->validity.data(), validity_size(n));
+    std::memcpy(bits, s.validity.data(), validity_size(n));
     if (n % 8 != 0)
         bits[n / 8] &= static_cast<std::uint8_t>((1u << (n % 8)) - 1);
 }
 
+void release_use(void* context);
+
 }  // namespace
+
+bool is_in_part_file(const BufferView& view) {
+    return view.block() && view.block().get()->is_released_by(release_use);
+}
 
 namespace {
 void add_new_bytes(const dftu_series* c, BufferExtents& seen,
                    std::size_t& total) {
     auto add = [&](const BufferView& b) {
-        if (!b.block()) return;
+        if (!b.block() || is_in_part_file(b)) return;
         auto& extent = seen[b.data()];
         if (b.size() <= extent) return;
         total = dstd::bits::add_sat(total, b.size() - extent);
@@ -149,6 +159,23 @@ std::size_t new_buffer_bytes(dstd::Span<const Series> cols,
     return total;
 }
 
+namespace {
+// The bytes the rows of `h` hold. A slice of a FLAT text keeps the text before
+// its rows too, which does not count.
+std::size_t held_by_rows(const dftu_series& h) {
+    if (h.encoding != Encoding::Flat)
+        return static_cast<std::size_t>(dftu_series_buffer_bytes(&h));
+    std::size_t total = h.validity.size() + h.offsets.size();
+    total = dstd::bits::add_sat(total, is_text_field_type(h.type)
+                                           ? text_bytes(h, 0, h.length)
+                                           : h.data.size());
+    for (const dftu_nested& n : h.nested)
+        if (n.series)
+            total = dstd::bits::add_sat(total, held_by_rows(*n.series));
+    return total;
+}
+}  // namespace
+
 std::size_t columns_bytes(dstd::Span<const Series> cols) {
     std::size_t total = 0;
     for (const Series& c : cols) {
@@ -169,9 +196,7 @@ std::size_t columns_bytes(dstd::Span<const Series> cols) {
                    c.encoding() == Encoding::Chunked ||
                    c.encoding() == Encoding::Selection || nested) {
             // A nested column's bytes are mostly in its children.
-            total = dstd::bits::add_sat<std::size_t>(
-                total,
-                static_cast<std::size_t>(dftu_series_buffer_bytes(c.handle())));
+            total = dstd::bits::add_sat(total, held_by_rows(*c.handle()));
         } else if (c.encoding() == Encoding::Constant && n > 0 &&
                    (t == TypeId::String || t == TypeId::Binary ||
                     is_wide_offset_type(t))) {
@@ -224,9 +249,10 @@ namespace {
 // Cursor replaying a Spool: in-memory morsels first, then the spilled run.
 class SpoolReader : public Cursor {
    public:
-    SpoolReader(const dstd::Vector<Morsel>* mem, dstd::SharedPtr<Reader> disk,
-                const dstd::Vector<std::uint64_t>* offsets)
-        : mem_(mem), disk_(std::move(disk)), offsets_(offsets) {}
+    // With `held`, the bytes of `mem`, each morsel of it goes as it is read.
+    SpoolReader(dstd::Vector<Morsel>* mem, dstd::SharedPtr<Reader> disk,
+                const dstd::Vector<std::uint64_t>* offsets, std::size_t* held)
+        : mem_(mem), disk_(std::move(disk)), offsets_(offsets), held_(held) {}
     // Other spools can keep the reader of a shared file for long.
     ~SpoolReader() override {
         if (disk_) disk_->drop_buffer();
@@ -249,7 +275,13 @@ class SpoolReader : public Cursor {
     // next() must do the awaiting.
     bool try_next(std::int64_t, MorselResult& out) override {
         if (pos_ >= mem_->size()) return false;
-        const Morsel& m = (*mem_)[pos_++];
+        Morsel& m = (*mem_)[pos_++];
+        if (held_) {
+            *held_ -= columns_bytes(m.columns);
+            out = std::move(m);
+            m.rows = 0;
+            return true;
+        }
         Morsel o;
         o.rows = m.rows;
         o.columns.reserve(m.columns.size());
@@ -259,11 +291,12 @@ class SpoolReader : public Cursor {
     }
 
    private:
-    const dstd::Vector<Morsel>* mem_;
+    dstd::Vector<Morsel>* mem_;
     std::size_t pos_ = 0;
     dstd::SharedPtr<Reader> disk_;
     const dstd::Vector<std::uint64_t>* offsets_;
     std::size_t at_ = 0;
+    std::size_t* held_;
 };
 
 // Cursor replaying two spool cursors in turn, the first to its end.
@@ -435,7 +468,7 @@ dstd::Result<void> put_series(ByteWriter& out, const Series& s_in) {
     put_pod<std::int64_t>(out, nulls);
     if (nulls > 0)
         if (char* const to = out.extend(validity_size(n)))
-            write_validity(s, to);
+            write_validity(*s.handle(), to);
     if (t == TypeId::FixedSizeList) {
         const std::int32_t width = s.handle()->fixed_size();
         put_pod<std::int32_t>(out, width);
@@ -664,6 +697,35 @@ struct SegmentUse : dftracer::utils::dstd::HeapObject {
 
 void release_use(void* context) { delete static_cast<SegmentUse*>(context); }
 
+// The `bytes` bytes from `at` of the file in `segment`, which keep it mapped.
+BufferView window_of(dstd::SharedPtr<const PartFile::Segment> segment,
+                     std::uint64_t at, std::size_t bytes) {
+    auto* const start =
+        static_cast<std::uint8_t*>(segment->addr) + (at - segment->at);
+    return BufferView(memory::Block::borrow(
+        start, bytes, release_use, new SegmentUse{{}, std::move(segment)}));
+}
+
+// Maps the `bytes` bytes of `file`, a file of `part`, from the page at `from`
+// on.
+dstd::Result<dstd::SharedPtr<const PartFile::Segment>> map_file(
+    const dstd::File& file, const common::SpillPart& part, std::uint64_t from,
+    std::size_t bytes) {
+    void* const map = ::mmap(nullptr, bytes, PROT_READ, MAP_SHARED,
+                             file.native_handle(), static_cast<off_t>(from));
+    const int error = map == MAP_FAILED
+                          ? errno
+                          : common::detail::fake_errno(
+                                common::detail::SpillStep::Map, part.dir);
+    if (error == 0)
+        return dstd::SharedPtr<const PartFile::Segment>(
+            dstd::make_shared<PartFile::Segment>(map, bytes, from,
+                                                 part.charge));
+    if (map != MAP_FAILED) ::munmap(map, bytes);
+    return common::spill_error("map a file in", part.dir,
+                               dstd::internal::errno_error(error, "mmap"));
+}
+
 // The end of the segment at `from` of a file with `end` bytes: at least `end`,
 // and past it no further than the largest file the process may make.
 std::uint64_t segment_end(std::uint64_t from, std::uint64_t end) {
@@ -677,18 +739,184 @@ std::uint64_t segment_end(std::uint64_t from, std::uint64_t end) {
 }
 
 struct Piece {
-    const void* src = nullptr;
     std::size_t bytes = 0;
     std::size_t at = 0;
+    // The bytes when they are in a file already.
+    BufferView in_file;
+};
+
+// The bytes that one append() writes, each piece at REGION_ALIGN.
+struct Region {
+    dstd::Vector<dstd::ByteView> blocks;
+    std::size_t bytes = 0;
+
+    void place(Piece& p, const BufferView& from, std::size_t at,
+               std::size_t n) {
+        static constexpr char PADDING[REGION_ALIGN] = {};
+        p.bytes = n;
+        if (n == 0) return;
+        if (is_in_part_file(from)) {
+            p.in_file = from.slice(at, n);
+            return;
+        }
+        p.at = bytes;
+        blocks.emplace_back(reinterpret_cast<const char*>(from.data()) + at, n);
+        bytes = dstd::bits::align_up(bytes + n, REGION_ALIGN);
+        if (const std::size_t gap = bytes - p.at - n; gap != 0)
+            blocks.emplace_back(PADDING, gap);
+    }
 };
 
 struct ColumnPlan {
-    Series flat;
-    // Whether the values behind the rows of `flat` stay in memory.
+    // The column to write, null for one that stays as it is.
+    const dftu_series* from = nullptr;
+    // The owner of `from` when it is not a part of the input.
+    Series made;
+    // Whether the values behind the rows of `from` stay in memory.
     bool is_shared = false;
     Piece text, validity, offsets, data;
     BufferView bits, rebased_offsets;
+    // One for each child of a nested column.
+    dstd::Vector<ColumnPlan> children;
 };
+
+bool is_whole_in_part_file(const dftu_series& s) {
+    const auto is_there = [](const BufferView& b) {
+        return b.size() == 0 || is_in_part_file(b);
+    };
+    return (s.is_chunked() || is_there(s.data)) && is_there(s.offsets) &&
+           is_there(s.validity) &&
+           (!s.blobs || std::ranges::all_of(*s.blobs, is_there)) &&
+           std::ranges::all_of(s.nested, [](const dftu_nested& n) {
+               return is_whole_in_part_file(*n.series);
+           });
+}
+
+// Whether every level of the nested column `s` is FLAT or a dictionary, so that
+// it goes to a file with no copy of its values.
+bool has_flat_levels(const dftu_series& s) {
+    if (s.encoding == Encoding::Dictionary)
+        return s.length == 0 || s.data.block();
+    if (s.encoding != Encoding::Flat) return false;
+    return !is_nested(s.type) ||
+           (child_rows_of(s, 0, s.length).has_value() &&
+            std::ranges::all_of(s.nested, [](const dftu_nested& n) {
+                return has_flat_levels(*n.series);
+            }));
+}
+
+dstd::Result<void> plan_validity(ColumnPlan& cp, Region& region) {
+    const dftu_series& s = *cp.from;
+    if (dftu_series_null_count(&s) == 0) return {};
+    const std::size_t bytes = validity_size(s.length);
+    if (is_in_part_file(s.validity)) {
+        region.place(cp.validity, s.validity, 0, bytes);
+        return {};
+    }
+    DFTRACER_UTILS_TRY(cp.bits, try_make_buffer(bytes));
+    write_validity(s, writable(cp.bits));
+    region.place(cp.validity, cp.bits, 0, bytes);
+    return {};
+}
+
+// Places the buffers of the FLAT column `cp.from`, which has rows and is not
+// nested.
+dstd::Result<void> plan_values(ColumnPlan& cp, Region& region) {
+    const dftu_series& s = *cp.from;
+    const std::int64_t n = s.length;
+    DFTRACER_UTILS_TRY_VOID(plan_validity(cp, region));
+    std::size_t first = 0;
+    std::size_t bytes = 0;
+    const auto place_offsets = [&](const auto* offs) -> dstd::Result<void> {
+        first = static_cast<std::size_t>(offs[0]);
+        bytes = static_cast<std::size_t>(offs[n] - offs[0]);
+        const BufferView* from = &s.offsets;
+        if (first != 0) {
+            DFTRACER_UTILS_TRY(cp.rebased_offsets, offsets_from_zero(offs, n));
+            from = &cp.rebased_offsets;
+        }
+        region.place(cp.offsets, *from, 0, offsets_bytes(s.type, n));
+        return {};
+    };
+    if (is_wide_offset_type(s.type)) {
+        DFTRACER_UTILS_TRY_VOID(place_offsets(dftu_series_offsets64(&s)));
+    } else if (is_text_field_type(s.type)) {
+        DFTRACER_UTILS_TRY_VOID(place_offsets(dftu_series_offsets(&s)));
+    } else if (s.type == TypeId::FixedSizeBinary) {
+        bytes = static_cast<std::size_t>(n) *
+                static_cast<std::size_t>(s.fixed_size());
+    } else {
+        bytes = buffer_bytes(s.type, n);
+    }
+    region.place(cp.data, s.data, first, bytes);
+    return {};
+}
+
+// Places the buffers of `s` and of each level below it. See has_flat_levels().
+dstd::Result<void> plan_levels(const dftu_series& s, ColumnPlan& cp,
+                               Region& region) {
+    if (s.length == 0) return {};
+    if (s.encoding == Encoding::Dictionary) {
+        cp.made = Series{dftu_series_dictionary_codes(&s)};
+        cp.from = cp.made.handle();
+        cp.is_shared = true;
+        return plan_values(cp, region);
+    }
+    cp.from = &s;
+    if (!is_nested(s.type)) return plan_values(cp, region);
+    if (!is_own_slice(s)) {
+        // The slice starts its offsets and its children at 0. The labels, which
+        // the file does not keep, may have none.
+        const Series rows = Series{dftu_series_share(&s)}.without_index();
+        DFTRACER_UTILS_TRY(cp.made, try_slice(*rows.handle(), 0, s.length));
+        cp.from = cp.made.handle();
+        if (cp.from == nullptr) return {};
+    }
+    DFTRACER_UTILS_TRY_VOID(plan_validity(cp, region));
+    if (cp.from->offsets.block())
+        region.place(cp.offsets, cp.from->offsets, 0,
+                     offsets_bytes(s.type, s.length));
+    cp.children = dstd::Vector<ColumnPlan>(cp.from->nested.size());
+    for (std::size_t i = 0; i < cp.children.size(); ++i)
+        DFTRACER_UTILS_TRY_VOID(
+            plan_levels(*cp.from->nested[i].series, cp.children[i], region));
+    return {};
+}
+
+// The column of `cp` over the written `region`, for the column `original` that
+// it was made of.
+dftu_series* mapped_column(const ColumnPlan& cp, const dftu_series& original,
+                           const BufferView& region) {
+    const auto window = [&](const Piece& p) -> BufferView {
+        if (p.bytes == 0) return new_buffer(0);
+        if (p.in_file.block()) return p.in_file;
+        return region.slice(p.at, p.bytes);
+    };
+    const dftu_series& h = *cp.from;
+    auto* col = new dftu_series();
+    col->type = h.type;
+    col->length = h.length;
+    col->encoding = h.encoding;
+    if (h.blobs)
+        col->blobs = dstd::make_shared<const dstd::Vector<BufferView>>(
+            h.blobs->size(), window(cp.text));
+    col->null_count = h.null_count;
+    col->params = h.params;
+    if (!is_nested(h.type)) col->data = window(cp.data);
+    if (cp.offsets.bytes != 0) col->offsets = window(cp.offsets);
+    if (cp.validity.bytes != 0) col->validity = window(cp.validity);
+    col->nested.reserve(cp.children.size());
+    for (std::size_t i = 0; i < cp.children.size(); ++i) {
+        const dftu_nested& child = h.nested[i];
+        col->nested.push_back({cp.children[i].from
+                                   ? adopt_series(mapped_column(
+                                         cp.children[i], *child.series, region))
+                                   : child.series,
+                               child.name});
+    }
+    if (cp.is_shared) restore_shared(*col, original);
+    return col;
+}
 
 // The views of a VIEW column, or the row numbers of a selection over one, when
 // a flat copy of `c` would take far more than it holds in memory, else an
@@ -722,7 +950,8 @@ bool is_one_text(const Series& c) {
 
 // The rows of `c`, all one text, as views of one copy of it.
 dstd::Result<Series> views_of_one_text(const Series& c) {
-    DFTRACER_UTILS_TRY(Series one, try_slice(*c.handle(), 0, 1));
+    DFTRACER_UTILS_TRY(Series one,
+                       try_slice(*c.without_index().handle(), 0, 1));
     DFTRACER_UTILS_TRY(one, try_materialize(*one.handle()));
     ViewBuilder views;
     views.reserve(c.length());
@@ -784,121 +1013,144 @@ dstd::Result<dstd::SharedPtr<const PartFile::Segment>> PartFile::map_segment(
     if (!resized)
         return common::spill_error("extend a file in", part->dir,
                                    resized.error());
-    auto bytes = static_cast<std::size_t>(to - from);
-    const auto map_it = [&] {
-        return ::mmap(nullptr, bytes, PROT_READ, MAP_SHARED,
-                      part->file.native_handle(), static_cast<off_t>(from));
-    };
-    void* map = map_it();
-    if (map == MAP_FAILED && to != end) {
-        bytes = static_cast<std::size_t>(end - from);
-        map = map_it();
+    auto mapped =
+        map_file(part->file, *part, from, static_cast<std::size_t>(to - from));
+    if (!mapped && to != end)
+        mapped = map_file(part->file, *part, from,
+                          static_cast<std::size_t>(end - from));
+    return mapped;
+}
+
+dstd::Result<dstd::Vector<BufferView>> PartFile::widen_offsets(
+    dstd::Span<const dftu_series* const> texts,
+    const common::SpillFile::StopCheck& stop) {
+    DFTRACER_UTILS_TRY(BufferView spare, try_make_buffer(SPOOL_WRITE_BYTES));
+    const BufferWriter::Move move{{writable(spare), spare.size()}, stop};
+    DFTRACER_UTILS_TRY(BufferWriter out,
+                       BufferWriter::try_make(SPOOL_WRITE_BYTES));
+    constexpr std::int32_t NO_ROWS = 0;
+    for (const dftu_series* text : texts) {
+        const std::int32_t* from =
+            text->length > 0 ? dftu_series_offsets(text) : &NO_ROWS;
+        DFTRACER_UTILS_TRY_VOID(out.put_offsets<std::int64_t>(
+            from, text->length + 1, std::int64_t{0}, move));
     }
-    if (map == MAP_FAILED)
-        return common::spill_error("map a file in", part->dir,
-                                   dstd::internal::errno_error(errno, "mmap"));
-    return dstd::SharedPtr<const Segment>(
-        dstd::make_shared<Segment>(map, bytes, from, part->charge));
+    DFTRACER_UTILS_TRY(const BufferView all, out.finish(move));
+    dstd::Vector<BufferView> each;
+    each.reserve(texts.size());
+    std::size_t at = 0;
+    for (const dftu_series* text : texts) {
+        const std::size_t bytes =
+            offsets_bytes(TypeId::LargeString, text->length);
+        each.push_back(all.slice(at, bytes));
+        at += bytes;
+    }
+    return each;
+}
+
+dstd::Result<BufferWriter> BufferWriter::try_make(std::size_t block,
+                                                  bool closes) {
+    DFTRACER_UTILS_TRY(BufferView wait, try_make_buffer(block));
+    return BufferWriter(std::move(wait), closes);
+}
+
+dstd::Result<void> BufferWriter::put(dstd::ByteView bytes, const Move& move) {
+    while (!bytes.empty()) {
+        const std::size_t n = std::min(bytes.size(), room());
+        if (n == wait_.size()) {
+            DFTRACER_UTILS_TRY_VOID(write(bytes.subspan(0, n), move));
+        } else {
+            std::memcpy(next(), bytes.data(), n);
+            DFTRACER_UTILS_TRY_VOID(wrote(n, move));
+        }
+        bytes = bytes.subspan(n);
+    }
+    return {};
+}
+
+dstd::Result<void> BufferWriter::flush(const Move& move) {
+    const std::size_t n = std::exchange(used_, 0);
+    return write({wait_.data(), n}, move);
+}
+
+dstd::Result<void> BufferWriter::write(dstd::ByteView block, const Move& move) {
+    if (move.stop) DFTRACER_UTILS_TRY_VOID(move.stop());
+    coro::BlockingRegion blocking;
+    if (!file_) {
+        DFTRACER_UTILS_TRY(
+            file_, common::SpillFile::create(common::SpillFile::Name::Kept));
+    }
+    const auto at = file_->append_whole(block, move);
+    if (!at) return at.error();
+    return closes_ ? file_->close() : dstd::Result<void>{};
+}
+
+dstd::Result<BufferView> BufferWriter::finish(const Move& move) {
+    if (!file_) {
+        DFTRACER_UTILS_TRY(BufferView out,
+                           try_copy_buffer(wait_.data(), used_));
+        wait_ = {};
+        return out;
+    }
+    if (used_ != 0) DFTRACER_UTILS_TRY_VOID(flush(move));
+    wait_ = {};
+    coro::BlockingRegion blocking;
+    DFTRACER_UTILS_TRY_VOID(file_->close());
+    DFTRACER_UTILS_TRY(const dstd::File in, file_->open_whole());
+    const auto bytes = static_cast<std::size_t>(file_->size());
+    DFTRACER_UTILS_TRY(auto mapped,
+                       map_file(in, *file_->place(0).part, 0, bytes));
+    // The mapping keeps the bytes and their charge.
+    file_.reset();
+    return window_of(std::move(mapped), 0, bytes);
 }
 
 dstd::Result<dstd::Vector<Series>> PartFile::append(
     dstd::Span<const Series> cols) {
     dstd::Vector<ColumnPlan> plans(cols.size());
-    std::size_t at = 0;
-    const auto place = [&at](Piece& p, const void* src, std::size_t bytes) {
-        p.src = src;
-        p.bytes = bytes;
-        p.at = at;
-        at = dstd::bits::align_up(at + bytes, REGION_ALIGN);
-    };
+    Region region;
+    // Four pieces for each column, with a gap after each.
+    region.blocks.reserve(8 * plans.size());
     for (std::size_t i = 0; i < cols.size(); ++i) {
         const Series& c = cols[i];
+        const dftu_series& h = *c.handle();
         ColumnPlan& cp = plans[i];
-        if (is_nested(c.type()) || c.length() == 0 ||
-            c.encoding() == Encoding::Constant)
+        if (c.length() == 0 || c.encoding() == Encoding::Constant ||
+            is_whole_in_part_file(h))
             continue;
+        if (is_nested(c.type()) || c.encoding() == Encoding::Dictionary) {
+            if (has_flat_levels(h))
+                DFTRACER_UTILS_TRY_VOID(plan_levels(h, cp, region));
+            continue;
+        }
         if (is_one_text(c)) {
-            DFTRACER_UTILS_TRY(cp.flat, views_of_one_text(c));
-            const dftu_series& views = *cp.flat.handle();
+            DFTRACER_UTILS_TRY(cp.made, views_of_one_text(c));
+            cp.from = cp.made.handle();
+            const dftu_series& views = *cp.from;
             if (!views.blobs->empty())
-                place(cp.text, views.blobs->front().data(),
-                      views.blobs->front().size());
-            place(cp.data, views.data.data(), views.data.size());
+                region.place(cp.text, views.blobs->front(), 0,
+                             views.blobs->front().size());
+            region.place(cp.data, views.data, 0, views.data.size());
             continue;
         }
-        if (c.encoding() == Encoding::Dictionary)
-            cp.flat = Series{dftu_series_dictionary_codes(c.handle())};
-        else
-            cp.flat = repeated_views(c);
-        cp.is_shared = cp.flat.valid();
+        cp.made = repeated_views(c);
+        cp.is_shared = cp.made.valid();
         if (!cp.is_shared) {
-            DFTRACER_UTILS_TRY(cp.flat, try_materialize(*c.handle()));
+            DFTRACER_UTILS_TRY(cp.made, try_materialize(h));
         }
-        const Series& s = cp.flat;
-        const TypeId t = s.type();
-        const std::int64_t n = s.length();
-        if (s.null_count() > 0) {
-            DFTRACER_UTILS_TRY(cp.bits, try_make_buffer(validity_size(n)));
-            write_validity(s, writable(cp.bits));
-            place(cp.validity, cp.bits.data(), cp.bits.size());
-        }
-        std::size_t nbytes;
-        const std::uint8_t* data =
-            static_cast<const std::uint8_t*>(dftu_series_data(s.handle()));
-        const auto place_offsets = [&](const auto* offs) -> dstd::Result<void> {
-            using Off = std::remove_const_t<
-                std::remove_pointer_t<std::remove_reference_t<decltype(offs)>>>;
-            place(cp.offsets, offs,
-                  static_cast<std::size_t>(n + 1) * sizeof(Off));
-            const Off base = offs[0];
-            nbytes = static_cast<std::size_t>(offs[n] - base);
-            if (base == 0) return {};
-            DFTRACER_UTILS_TRY(cp.rebased_offsets,
-                               try_make_buffer(cp.offsets.bytes));
-            Off* dst = reinterpret_cast<Off*>(writable(cp.rebased_offsets));
-            for (std::int64_t k = 0; k <= n; ++k) dst[k] = offs[k] - base;
-            cp.offsets.src = dst;
-            data += base;
-            return {};
-        };
-        if (is_wide_offset_type(t)) {
-            DFTRACER_UTILS_TRY_VOID(place_offsets(s.offsets64()));
-        } else if (!byte_width(t) && t != TypeId::FixedSizeBinary &&
-                   t != TypeId::Decimal128 && t != TypeId::Decimal256) {
-            DFTRACER_UTILS_TRY_VOID(
-                place_offsets(dftu_series_offsets(s.handle())));
-        } else if (t == TypeId::FixedSizeBinary) {
-            nbytes =
-                static_cast<std::size_t>(n) *
-                static_cast<std::size_t>(dftu_series_fixed_size(s.handle()));
-        } else {
-            nbytes = buffer_bytes(t, n);
-        }
-        place(cp.data, data, nbytes);
+        cp.from = cp.made.handle();
+        DFTRACER_UTILS_TRY_VOID(plan_values(cp, region));
     }
 
-    const std::size_t region_bytes = at;
     dstd::Vector<Series> out;
     out.reserve(cols.size());
-    if (region_bytes == 0) {
+    if (region.bytes == 0) {
         for (const Series& c : cols) out.push_back(c.share());
         return out;
     }
-    static constexpr char PADDING[REGION_ALIGN] = {};
-    dstd::Vector<dstd::ByteView> blocks;
-    // Four pieces for each column, with a gap after each.
-    blocks.reserve(8 * plans.size());
-    for (const ColumnPlan& cp : plans)
-        for (const Piece* p : {&cp.text, &cp.validity, &cp.offsets, &cp.data}) {
-            if (p->bytes == 0) continue;
-            blocks.emplace_back(static_cast<const char*>(p->src), p->bytes);
-            const std::size_t gap =
-                dstd::bits::align_up(p->bytes, REGION_ALIGN) - p->bytes;
-            if (gap != 0) blocks.emplace_back(PADDING, gap);
-        }
     const auto wrote = [&] {
         coro::BlockingRegion blocking;
-        return file_->append_blocks(blocks, REGION_ALIGN);
+        return file_->append_blocks(region.blocks, REGION_ALIGN);
     }();
     if (!wrote) {
         // The file may be shorter than this mapping now.
@@ -906,7 +1158,7 @@ dstd::Result<dstd::Vector<Series>> PartFile::append(
         return wrote.error();
     }
     const common::SpillFile::Place room = file_->place(*wrote);
-    const std::uint64_t end = room.at + region_bytes;
+    const std::uint64_t end = room.at + region.bytes;
     if (!segment_ || room.part != mapped_part_ ||
         end > segment_->at + segment_->bytes) {
         auto mapped = map_segment(room.part, room.at, end);
@@ -915,35 +1167,11 @@ dstd::Result<dstd::Vector<Series>> PartFile::append(
         segment_ = std::move(*mapped);
         mapped_part_ = room.part;
     }
-    const BufferView region(memory::Block::borrow(
-        static_cast<std::uint8_t*>(segment_->addr) + (room.at - segment_->at),
-        region_bytes, release_use, new SegmentUse{{}, segment_}));
-    const auto window = [&](const Piece& p) -> BufferView {
-        if (p.bytes == 0) return new_buffer(0);
-        return region.slice(p.at, p.bytes);
-    };
-    for (std::size_t i = 0; i < cols.size(); ++i) {
-        const ColumnPlan& cp = plans[i];
-        if (!cp.flat.valid()) {
-            out.push_back(cols[i].share());
-            continue;
-        }
-        const dftu_series& h = *cp.flat.handle();
-        auto* col = new dftu_series();
-        col->type = h.type;
-        col->length = h.length;
-        col->encoding = h.encoding;
-        if (h.blobs)
-            col->blobs = dstd::make_shared<const dstd::Vector<BufferView>>(
-                h.blobs->size(), window(cp.text));
-        col->null_count = h.null_count;
-        col->params = h.params;
-        col->data = window(cp.data);
-        if (cp.offsets.bytes != 0) col->offsets = window(cp.offsets);
-        if (cp.validity.bytes != 0) col->validity = window(cp.validity);
-        if (cp.is_shared) restore_shared(*col, *cols[i].handle());
-        out.emplace_back(col);
-    }
+    const BufferView written = window_of(segment_, room.at, region.bytes);
+    for (std::size_t i = 0; i < cols.size(); ++i)
+        out.push_back(plans[i].from ? Series{mapped_column(
+                                          plans[i], *cols[i].handle(), written)}
+                                    : cols[i].share());
     return out;
 }
 
@@ -1150,8 +1378,8 @@ dstd::Result<RunSize> write_pieces(Writer& w, dstd::Span<const Series> cols,
     RunSize largest;
     const bool can_cut = offsets || w.promise();
     rows_per_morsel = std::max<std::int64_t>(rows_per_morsel, 1);
-    // A frame slice gathers the columns a plain slice cannot cut (constant
-    // and nested). Other runs slice each column in place.
+    // A frame slice gathers the columns a plain slice cannot cut: a constant,
+    // also below a nested one. Other runs slice each column in place.
     const bool has_gathered =
         std::any_of(cols.begin(), cols.end(), [](auto& c) {
             return c.encoding() == Encoding::Constant || is_nested(c.type());
@@ -1214,41 +1442,60 @@ dstd::Result<void> Reader::seek(std::uint64_t pos) {
         return common::make_error<"spill: cannot seek in a run file">(
             common::ErrorCode::Io);
     pos_ = pos;
+    head_.reset();
     return {};
 }
 
 void Reader::drop_buffer() noexcept { raw_.release(); }
 
-coro::CoroTask<MorselResult> Reader::next(std::int64_t /*max_rows*/) {
-    const std::uint64_t end = in_.end();
-    if (pos_ == end) co_return dstd::nullopt;
-    std::int64_t sizes[2] = {0, 0};
-    if (end - pos_ < sizeof(sizes)) co_return short_run_read();
-    const auto read = [&](std::uint64_t from, void* to, std::size_t n) {
-        coro::BlockingRegion blocking;
-        return in_.read(from, to, n);
-    };
-    if (auto got = read(pos_, sizes, sizeof(sizes)); !got)
-        co_return got.error();
-    const std::uint64_t at = pos_ + sizeof(sizes);
-    if (sizes[0] < 0 || sizes[1] < 0 ||
-        static_cast<std::uint64_t>(sizes[0]) > end - at)
-        co_return common::make_error<
-            "spill: corrupt run file (bad morsel size)">(
+dstd::Result<void> Reader::read(std::uint64_t from, void* to, std::size_t n) {
+    coro::BlockingRegion blocking;
+    return in_.read(from, to, n);
+}
+
+dstd::Result<void> Reader::read_head() {
+    if (head_) return {};
+    const std::uint64_t left = in_.end() - pos_;
+    Head head;
+    if (left < sizeof(head)) return short_run_read();
+    DFTRACER_UTILS_TRY_VOID(read(pos_, &head, sizeof(head)));
+    if (head.stored < 0 || head.raw < 0 ||
+        static_cast<std::uint64_t>(head.stored) > left - sizeof(head))
+        return common::make_error<"spill: corrupt run file (bad morsel size)">(
             common::ErrorCode::Parse);
-    const auto stored = static_cast<std::size_t>(sizes[0]);
-    const auto raw = static_cast<std::size_t>(sizes[1]);
-    // Under a hard cap or a promise a read asks room for the buffers it grows
-    // and the columns it decodes, about one raw copy, and drops it once they
-    // exist. The stored bytes and the decompressor go before the columns are
-    // made.
+    head_ = head;
+    return {};
+}
+
+// The buffers it grows and the columns it decodes, about one raw copy. The
+// stored bytes and the decompressor go before the columns are made.
+std::size_t Reader::head_bytes() const noexcept {
+    const auto stored = static_cast<std::size_t>(head_->stored);
+    const auto raw = static_cast<std::size_t>(head_->raw);
+    const std::size_t need =
+        stored == raw ? raw : std::max(raw, decompress_bytes(stored));
+    return raw > raw_.capacity() ? dstd::bits::add_sat(need, raw) : need;
+}
+
+dstd::Result<std::uint64_t> Reader::next_bytes() {
+    if (!has_next()) return std::uint64_t{0};
+    DFTRACER_UTILS_TRY_VOID(read_head());
+    return std::uint64_t{head_bytes()};
+}
+
+coro::CoroTask<MorselResult> Reader::next(std::int64_t /*max_rows*/) {
+    if (pos_ == in_.end()) co_return dstd::nullopt;
+    if (auto got = read_head(); !got) co_return got.error();
+    const std::uint64_t at = pos_ + sizeof(Head);
+    const auto stored = static_cast<std::size_t>(head_->stored);
+    const auto raw = static_cast<std::size_t>(head_->raw);
+    // Under a hard cap or a promise a read asks room for what it takes, and
+    // drops it once that exists.
     dstd::Optional<memory::Reservation> room;
     // A buffer too small for this morsel goes first, so its bytes are room too.
     if (raw > raw_.capacity()) drop_buffer();
     if (asks_room(promise_)) {
-        std::size_t need = raw;
-        if (stored != raw) need = std::max(need, decompress_bytes(stored));
-        if (raw > raw_.capacity()) need = dstd::bits::add_sat(need, raw);
+        const std::size_t need = head_bytes();
         room = room_beside(promise_, need);
         if (!room) co_return no_room(need, "read a run");
     }
@@ -1297,14 +1544,16 @@ coro::CoroTask<MorselResult> Reader::next(std::int64_t /*max_rows*/) {
         m.columns.push_back(std::move(*column));
     }
     pos_ = at + stored;
+    head_.reset();
     co_return std::move(m);
 }
 
 dstd::Optional<dstd::Vector<Series>> join_flat(
-    dstd::Span<const dstd::Vector<Series>* const> pieces, std::size_t bytes) {
-    memory::Reservation room;
-    if (memory::explicit_hard_cap() != 0) {
-        room = memory::detail::current_pool().try_reserve(bytes);
+    dstd::Span<const dstd::Vector<Series>* const> pieces, std::size_t bytes,
+    const memory::Reservation* promise) {
+    dstd::Optional<memory::Reservation> room;
+    if (asks_room(promise)) {
+        room = room_beside(promise, bytes);
         if (!room) return dstd::nullopt;
     }
     dstd::Vector<Series> out;
@@ -1349,6 +1598,7 @@ dstd::Result<std::size_t> RunFiles::take() {
     if (at == files_.size()) {
         auto writer = Writer::create();
         if (!writer) return writer.error();
+        writer->set_promise(promise_);
         auto file = writer->file();
         files_.push_back({std::move(file),
                           dstd::make_unique<Writer>(std::move(*writer)),
@@ -1372,8 +1622,17 @@ dstd::Result<dstd::SharedPtr<Reader>> RunFiles::reader(std::size_t file) {
         auto opened = Reader::open(f.file);
         if (!opened) return opened.error();
         f.reader = dstd::to_shared_ptr(std::move(*opened));
+        f.reader->set_promise(promise_);
     }
     return f.reader;
+}
+
+void RunFiles::set_promise(const memory::Reservation* promise) noexcept {
+    promise_ = promise;
+    for (File& f : files_) {
+        if (f.writer) f.writer->set_promise(promise);
+        if (f.reader) f.reader->set_promise(promise);
+    }
 }
 
 dstd::Result<void> RunFiles::write_waiting() {
@@ -1397,6 +1656,7 @@ Spool::Spool(std::uint64_t budget, dstd::SharedPtr<RunFiles> files)
     : budget_(budget), files_(std::move(files)) {}
 
 void Spool::drop() noexcept {
+    if (files_) files_->place_bytes_ -= place_bytes();
     mem_ = dstd::Vector<Morsel>();
     offsets_ = dstd::Vector<std::uint64_t>();
     splits_ = dstd::Vector<dstd::Pair<std::size_t, std::size_t>>();
@@ -1409,9 +1669,32 @@ void Spool::drop() noexcept {
     run_.reset();
 }
 
+void Spool::set_promise(const memory::Reservation* promise) noexcept {
+    if (files_) return;
+    promise_ = promise;
+    if (writer_) writer_->set_promise(promise);
+    if (prefix_) prefix_->set_promise(promise);
+}
+
+std::size_t Spool::place_bytes() const noexcept {
+    return offsets_.capacity() * sizeof(offsets_[0]) +
+           splits_.capacity() * sizeof(splits_[0]);
+}
+
+std::uint64_t Spool::resident_bytes() const noexcept {
+    return memory_bytes() + place_bytes() +
+           (prefix_ ? prefix_->resident_bytes() : 0);
+}
+
 dstd::Result<void> Spool::write(Writer& writer,
                                 dstd::Span<const Series> columns,
                                 std::int64_t rows) {
+    const std::size_t before = place_bytes();
+    const auto places = dstd::defer([&] {
+        if (files_) files_->place_bytes_ += place_bytes() - before;
+    });
+    largest_bytes_ =
+        std::max<std::uint64_t>(largest_bytes_, columns_bytes(columns));
     std::int64_t piece_rows = rows;
 #if DFTRACER_UTILS_TEST_PROBES
     const auto limit = g_spool_row_limit.load(std::memory_order_relaxed);
@@ -1464,6 +1747,7 @@ dstd::Result<void> Spool::keep(dstd::Vector<Series> columns, std::int64_t rows,
     }
     if (!spilling_) {
         bytes_ += bytes;
+        largest_bytes_ = std::max<std::uint64_t>(largest_bytes_, bytes);
         if (files_) files_->held_ += bytes;
         Morsel m;
         m.rows = rows;
@@ -1585,8 +1869,9 @@ void Spool::join_from(std::size_t first) {
         bytes += kept_bytes(m);
     }
     // A null map takes a byte a row while it is made.
-    auto joined = join_flat(pieces, bytes + pieces.front()->size() *
-                                                static_cast<std::size_t>(rows));
+    auto joined = join_flat(
+        pieces, bytes + pieces.front()->size() * static_cast<std::size_t>(rows),
+        files_->promise_);
     if (!joined) return;
 #if DFTRACER_UTILS_TEST_PROBES
     g_spool_joined_rows.fetch_add(static_cast<std::uint64_t>(rows),
@@ -1650,6 +1935,7 @@ dstd::Result<void> Spool::open_run() {
     }
     auto writer = Writer::create();
     if (!writer) return writer.error();
+    writer->set_promise(promise_);
     run_ = writer->file();
     writer_ = dstd::make_unique<Writer>(std::move(*writer));
     spilling_ = true;
@@ -1660,6 +1946,7 @@ dstd::Result<std::uint64_t> Spool::spill() {
     if (failed_) return *failed_;
     if (read_ || files_ || (spilling_ && mem_.empty())) return std::uint64_t{0};
     auto prefix = dstd::make_unique<Spool>(0);
+    prefix->set_promise(promise_);
     auto opened = prefix->open_run();
     if (!opened) return opened.error();
     for (const Morsel& m : mem_) {
@@ -1702,16 +1989,26 @@ dstd::Result<dstd::SharedPtr<Reader>> Spool::open_disk() {
     if (!run_) return dstd::SharedPtr<Reader>();
     auto opened = Reader::open(run_);
     if (!opened) return opened.error();
+    (*opened)->set_promise(promise_);
     return dstd::to_shared_ptr(std::move(*opened));
 }
 
 dstd::Result<dstd::UniquePtr<Cursor>> Spool::reader() {
+    return make_reader(false);
+}
+
+dstd::Result<dstd::UniquePtr<Cursor>> Spool::last_reader() {
+    if (files_) dstd::fatal("spool: the files of others count its morsels");
+    return make_reader(true);
+}
+
+dstd::Result<dstd::UniquePtr<Cursor>> Spool::make_reader(bool is_last) {
     auto disk = open_disk();
     if (!disk) return disk.error();
-    dstd::UniquePtr<Cursor> suffix =
-        dstd::make_unique<SpoolReader>(&mem_, std::move(*disk), &offsets_);
+    dstd::UniquePtr<Cursor> suffix = dstd::make_unique<SpoolReader>(
+        &mem_, std::move(*disk), &offsets_, is_last ? &bytes_ : nullptr);
     if (!prefix_) return suffix;
-    auto first = prefix_->reader();
+    auto first = prefix_->make_reader(is_last);
     if (!first) return first.error();
     return dstd::UniquePtr<Cursor>(
         dstd::make_unique<SpoolRunPair>(std::move(*first), std::move(suffix)));
@@ -1738,8 +2035,13 @@ dstd::Result<dstd::UniquePtr<Cursor>> Spool::reverse_reader(Reverse order) {
 
 dstd::Vector<dstd::UniquePtr<Spool>> make_part_spools(std::size_t count,
                                                       std::uint64_t budget) {
-    const auto files = dstd::make_shared<RunFiles>(
-        std::size_t{1}, std::uint64_t{0}, budget, count);
+    return make_part_spools(
+        count, dstd::make_shared<RunFiles>(std::size_t{1}, std::uint64_t{0},
+                                           budget, count));
+}
+
+dstd::Vector<dstd::UniquePtr<Spool>> make_part_spools(
+    std::size_t count, const dstd::SharedPtr<RunFiles>& files) {
     dstd::Vector<dstd::UniquePtr<Spool>> out;
     out.reserve(count);
     for (std::size_t i = 0; i < count; ++i)
@@ -1805,10 +2107,6 @@ dstd::Result<AggRun> write_agg_run(AggState& state, common::SpillFile& file) {
         used += bytes.size();
         return {};
     };
-    std::uint64_t most = std::numeric_limits<std::uint32_t>::max();
-#if DFTRACER_UTILS_TEST_PROBES
-    if (const std::uint64_t set = agg_size_probe().run_group) most = set;
-#endif
     const auto put_groups = [&]() -> dstd::Result<void> {
         const std::int64_t ng = agg_group_count(state);
         for (std::int64_t g = 0; g < ng; ++g) {
@@ -1816,11 +2114,7 @@ dstd::Result<AggRun> write_agg_run(AggState& state, common::SpillFile& file) {
                                agg_extract_group(state, g));
             DFTRACER_UTILS_TRY(const dstd::String blob,
                                agg_serialize(*one, true));
-            if (blob.size() > most)
-                return common::make_error<
-                    "agg spill: a group state is over 4 GiB">(
-                    common::ErrorCode::Io);
-            const auto len = static_cast<std::uint32_t>(blob.size());
+            const std::uint64_t len = blob.size();
             auto wrote =
                 put({reinterpret_cast<const char*>(&len), sizeof(len)});
             if (wrote) wrote = put(dstd::ByteView(blob));
@@ -1909,24 +2203,30 @@ dstd::Result<void> AggRunReader::read_group() {
         valid_ = false;
         return {};
     }
-    std::uint32_t len = 0;
-    if (end_ - pos_ < sizeof(len))
+    std::uint64_t stored = 0;
+    if (end_ - pos_ < sizeof(stored))
         return common::make_error<"agg spill: truncated run">(
             common::ErrorCode::Io);
-    if (auto got = read({reinterpret_cast<std::uint8_t*>(&len), sizeof(len)});
+    if (auto got =
+            read({reinterpret_cast<std::uint8_t*>(&stored), sizeof(stored)});
         !got)
         return got;
-    if (len > end_ - pos_)
+    if (stored > end_ - pos_)
         return common::make_error<"agg spill: corrupt run (bad state size)">(
             common::ErrorCode::Parse);
+    if (!std::in_range<std::size_t>(stored))
+        return dstd::Unexpected(
+            dstd::Error::from_format<"agg spill: a state of {} bytes is too "
+                                     "large to read">(
+                dstd::Condition::OutOfMemory, stored));
+    const auto len = static_cast<std::size_t>(stored);
     // Under the hard cap the blob and the one-group state it builds are asked
     // first and held until the state exists. Dyn cells grow the most when
     // read back, so every blob is asked as if it held them.
     memory::Reservation room;
     if (memory::explicit_hard_cap() != 0) {
         const std::size_t need = dstd::bits::add_sat(
-            dstd::bits::mul_sat(std::size_t{len}, 1 + DYN_GROWTH),
-            group_fixed_);
+            dstd::bits::mul_sat(len, 1 + DYN_GROWTH), group_fixed_);
         room = memory::detail::current_pool().try_reserve(need);
         if (!room)
             return dstd::Unexpected(

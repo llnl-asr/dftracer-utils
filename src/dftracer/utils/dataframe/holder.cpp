@@ -18,14 +18,13 @@ using memory::detail::PoolAccess;
 
 namespace {
 
-constexpr std::uint64_t KIB = std::uint64_t{1} << 10;
 constexpr std::uint64_t MIB = std::uint64_t{1} << 20;
 // The part of a bound that the state may always take, or pass it by while the
 // others give back.
 constexpr std::uint64_t SMALL_PART = 8;
 // Below this a run is so short that the merges cost more than the memory.
-constexpr std::uint64_t FLOOR_MIN = 64 * KIB;
-constexpr std::uint64_t FLOOR_MAX = MIB;
+constexpr std::uint64_t FLOOR_MIN = Holder::LEAST_FLOOR;
+constexpr std::uint64_t FLOOR_MAX = Holder::MOST_FLOOR;
 constexpr std::uint64_t STEP_MIN = MIB;
 constexpr std::uint64_t STEP_MAX = 4 * MIB;
 constexpr int USELESS_SPILLS = 3;
@@ -291,6 +290,13 @@ bool Holder::add_spare(std::uint64_t bytes) noexcept {
         return false;
     grant(bytes);
     return true;
+}
+
+void Holder::drop_spare(std::uint64_t bytes) noexcept {
+    bytes = std::min({bytes, room_.work, std::uint64_t{promise_.bytes()}});
+    room_.work -= bytes;
+    memory::Reservation rest;
+    PoolAccess::take_from(rest, promise_, bytes);
 }
 
 coro::CoroTask<WaitEnd> Holder::wait(std::uint64_t bytes, std::uint64_t least,

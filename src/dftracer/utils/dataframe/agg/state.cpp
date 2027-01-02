@@ -4444,14 +4444,14 @@ class ReadColumns {
     dstd::Vector<const Series*> out_;
 };
 
+}  // namespace
+
 dstd::Result<Series> flat_copy(const Series& c) {
     DFTRACER_UTILS_TRY(Series flat, try_materialize(*c.handle()));
     if (flat.valid()) return flat;
     return common::make_error<"group_by: a {} column cannot be made flat">(
         common::ErrorCode::InvalidArgument, type_name(c.type()));
 }
-
-}  // namespace
 
 namespace {
 

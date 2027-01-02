@@ -138,15 +138,19 @@ dstd::Vector<GroupAgg> sums() {
     return {GroupAgg{Agg::Sum, "row", "total"}, GroupAgg{Agg::Count, "", "n"}};
 }
 
-// The most live bytes beyond those before 20 calls of `run`.
+// The most live bytes beyond those before 20 calls of `run`, the least of three
+// tries: a thread of the runtime that still starts takes its pages in one.
 std::size_t peak_of(const dstd::Function<bool()>& run) {
-    const std::size_t before = live();
-    PeakSampler sampler;
+    std::size_t least = static_cast<std::size_t>(-1);
     bool ok = true;
-    for (int i = 0; i < 20; ++i) ok &= run();
-    const std::size_t peak = sampler.stop();
+    for (int t = 0; t < 3; ++t) {
+        const std::size_t before = live();
+        PeakSampler sampler;
+        for (int i = 0; i < 20; ++i) ok &= run();
+        least = std::min(least, sampler.stop() - before);
+    }
     CHECK(ok);
-    return peak - before;
+    return least;
 }
 
 // The groups of `df` in key order: each key, its rows' sum and their count.

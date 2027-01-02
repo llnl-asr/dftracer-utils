@@ -251,6 +251,30 @@ TEST_SUITE("chunked nested export") {
         CHECK(kids.string_at(2) == LONG_B);
     }
 
+    TEST_CASE("list parts export a whole child that starts late") {
+        // Each inner list shows the last of two texts.
+        const auto part = [](dstd::CStringView last) {
+            return list_of(
+                {0, 1, 1},
+                list_of({1, 2}, make_string(Cells{"x", dstd::String(last)})));
+        };
+        const auto check = [](const Series& col, const Cells& want) {
+            const Series items = round_trip(col).child(0);
+            REQUIRE(items.length() == std::ssize(want));
+            const Series flat = items.materialize();
+            for (std::size_t i = 0; i < want.size(); ++i) {
+                const std::int32_t* at = flat.offsets() + i;
+                REQUIRE(at[1] - at[0] == 1);
+                CHECK(flat.child(0).materialize().string_at(at[0]) == want[i]);
+            }
+        };
+        check(part("a"), {"a"});
+        check(chunked_of(part("a"), part("b")), {"a", "b"});
+        const Series both = chunked_of(part("a"), part("b"));
+        check(both.slice(0, 2), {"a"});
+        check(both.slice(1, 3), {"b"});
+    }
+
     TEST_CASE("list parts that differ in child layout export their text") {
         const dstd::Vector<std::int32_t> off{0, 1};
         Series col =

@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: MIT
-#include <dftracer/utils/coro/executor.h>
 #include <dftracer/utils/dataframe/agg/detail.h>
+#include <dftracer/utils/dataframe/agg/group_sample.h>
 #include <dftracer/utils/dataframe/agg/lower.h>
 #include <dftracer/utils/dataframe/exec/parts.h>
 #include <dftracer/utils/dataframe/internal/budget_share.h>
+#include <dftracer/utils/dataframe/internal/column_read.h>
 #include <dftracer/utils/dataframe/internal/errors.h>
+#include <dftracer/utils/dataframe/internal/key_view.h>
+#include <dftracer/utils/dataframe/join.h>  // gathered_bytes
+#include <dftracer/utils/dataframe/kernels/filter.h>
 #include <dftracer/utils/dataframe/lazy/common.h>
 #include <dftracer/utils/dataframe/ops/group_by.h>
 #include <dftracer/utils/dataframe/parallel.h>
 #include <dftracer/utils/dstd/bits.h>
+#include <dftracer/utils/dstd/hash/splitmix64.h>
 #include <dftracer/utils/dstd/hash_map.h>
 #include <dftracer/utils/memory/detail/manager.h>
 #include <dftracer/utils/memory/detail/pool_access.h>
@@ -17,6 +22,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <limits>
 #include <numeric>
 #include <utility>
@@ -54,6 +60,15 @@ constexpr std::int64_t LOOK_GROWTH = 8;
 // Until then a morsel is taken to become this many times its bytes.
 constexpr std::uint64_t FIRST_GUESS = 3;
 
+// The rows of a first sample of a morsel, and of a batch that are looked up in
+// the groups so far: with none new of them, about one row in 40 can be.
+constexpr std::size_t FIRST_SAMPLE = 128;
+// A last sample has this many rows for each root of the groups. About 500 pairs
+// of them then share a group. With half of that, a guess beside busy keys is
+// often too low by more than CLEARLY_MORE.
+constexpr double LAST_SAMPLE = 32.0;
+constexpr std::size_t SAMPLE_GROWTH = 4;
+
 constexpr double SUM_LIMIT = std::numeric_limits<double>::max();
 
 std::atomic<std::uint64_t> g_group_columns_runs{0};
@@ -77,6 +92,21 @@ std::size_t flat_rows_bytes(const Series& c, std::int64_t first,
         static_cast<std::size_t>(rows) * sizeof(std::int64_t));
 }
 
+// The keys of `m`, or nothing when the rows of one have no hash, which the fold
+// reports.
+dstd::Optional<dstd::Vector<const Series*>> hashed_keys(
+    const Morsel& m, dstd::Span<const int> keys) {
+    dstd::Vector<const Series*> out;
+    out.reserve(keys.size());
+    for (const int k : keys) {
+        const Series& c = m.columns[static_cast<std::size_t>(k)];
+        if (!is_orderable_type(c.type()) || c.length() != m.rows)
+            return dstd::nullopt;
+        out.push_back(&c);
+    }
+    return out;
+}
+
 struct PartBytes {
     std::size_t bytes = 0;
     bool is_copy = false;
@@ -93,7 +123,7 @@ PartBytes part_bytes(const Series& c, std::int64_t first, std::int64_t rows) {
 }
 
 // The rows [first, first + rows) of `c`, invalid when it has no slice. That
-// takes no more than a new null map.
+// takes no more than new null maps and offsets.
 dstd::Result<Series> slice_of(const Series& c, std::int64_t first,
                               std::int64_t rows) {
     if (rows == c.length()) return c.share();
@@ -139,6 +169,125 @@ bool can_cut(const Morsel& m, std::int64_t rows) {
                         });
 }
 
+// The row of the sample that is `pick` of 2^32 into `m`.
+std::int64_t row_at(const Morsel& m, std::uint32_t pick) {
+    return static_cast<std::int64_t>(
+        (pick * static_cast<std::uint64_t>(m.rows)) >> 32);
+}
+
+std::uint32_t share_of_pick(std::size_t i) {
+    return static_cast<std::uint32_t>(dstd::hash::splitmix64(i) >> 32);
+}
+
+// What sample_morsel() takes for `picks` rows, or nothing when a key has no
+// hash.
+dstd::Optional<std::size_t> sample_bytes(const Morsel& m,
+                                         dstd::Span<const int> keys,
+                                         std::size_t picks) {
+    const auto columns = hashed_keys(m, keys);
+    if (!columns) return dstd::nullopt;
+    std::size_t bytes = picks * (SAMPLE_ROW_BYTES + sizeof(std::int64_t));
+    if (std::all_of(columns->begin(), columns->end(),
+                    [](const Series* c) { return reads_in_place(*c); }))
+        return bytes;
+    // A gather of a dictionary has codes and an index too.
+    bytes += picks * columns->size() * 2 * sizeof(std::int64_t);
+    std::int64_t rows[FIRST_SAMPLE];
+    for (std::size_t first = 0; first < picks; first += FIRST_SAMPLE) {
+        const std::size_t n = std::min(FIRST_SAMPLE, picks - first);
+        for (std::size_t i = 0; i < n; ++i)
+            rows[i] = row_at(m, share_of_pick(first + i));
+        for (const Series* c : *columns)
+            bytes = dstd::bits::add_sat(
+                bytes, gathered_bytes(dstd::Span<const Series>(c, 1),
+                                      dstd::Span<const std::int64_t>(rows, n)));
+    }
+    return bytes;
+}
+
+// The groups of the rows of `m` at the shares `at` of it, which ascend. Nothing
+// when a key cannot be read or memory is refused.
+dstd::Optional<GroupSample> sample_morsel(const Morsel& m,
+                                          dstd::Span<const int> keys,
+                                          dstd::Span<const std::uint32_t> at) {
+    const auto columns = hashed_keys(m, keys);
+    if (!columns) return dstd::nullopt;
+    auto rows = Scratch<std::int64_t>::try_make(at.size());
+    if (!rows) return dstd::nullopt;
+    std::transform(at.begin(), at.end(), rows->data(),
+                   [&](std::uint32_t pick) { return row_at(m, pick); });
+    auto sample = sample_groups(
+        *columns, dstd::Span<const std::int64_t>(rows->data(), at.size()));
+    if (!sample) return dstd::nullopt;
+    return *sample;
+}
+
+// The cells of a key where they are, also those of a dictionary or a selection.
+class KeyCells {
+   public:
+    static bool can_read(const Series& c) {
+        const dftu_series& h = *c.handle();
+        return reads_in_place(c) ||
+               (has_base(h) && (h.child()->encoding == Encoding::Flat ||
+                                h.child()->encoding == Encoding::View));
+    }
+    explicit KeyCells(const Series& c)
+        : values_(has_base(*c.handle()) ? *c.handle()->child() : *c.handle()) {
+        if (has_base(*c.handle())) rows_.emplace(*c.handle());
+    }
+    // As AggState::key_hash() takes it.
+    std::size_t hash(std::int64_t row) const {
+        if (rows_) row = (*rows_)(row);
+        return static_cast<std::size_t>(row < 0 || values_.is_null(row)
+                                            ? dstd::hash::GOLDEN_RATIO
+                                            : values_.hash(row));
+    }
+
+   private:
+    static bool has_base(const dftu_series& h) {
+        return (h.encoding == Encoding::Dictionary ||
+                h.encoding == Encoding::Selection) &&
+               h.child();
+    }
+    KeyView values_;
+    dstd::Optional<BaseRows> rows_;
+};
+
+// The most of the rows of `batch` that are likely to have a group that `known`
+// lacks, as a share of them when each morsel is as long as the longest.
+double most_new(dstd::Span<const Morsel> batch, dstd::Span<const int> keys,
+                const AggState& known) {
+    const memory::detail::GrantedScope granted;
+    const std::size_t each = FIRST_SAMPLE / batch.size() + 1;
+    dstd::Vector<KeyCells> cells;
+    cells.reserve(keys.size());
+    std::uint64_t pick = 0;
+    double fresh = 0.0;
+    for (const Morsel& m : batch) {
+        cells.clear();
+        const auto columns = hashed_keys(m, keys);
+        if (!columns) return 1.0;
+        for (const Series* c : *columns) {
+            if (!KeyCells::can_read(*c)) return 1.0;
+            cells.emplace_back(*c);
+        }
+        for (std::size_t i = 0; i < each; ++i) {
+            const auto row = static_cast<std::int64_t>(
+                ((dstd::hash::splitmix64(pick++) >> 32) *
+                 static_cast<std::uint64_t>(m.rows)) >>
+                32);
+            // One that differs from AggState::key_hash() is only new.
+            std::size_t hash = 0;
+            for (const KeyCells& key : cells)
+                dstd::hash_combine(hash, key.hash(row));
+            fresh += known.key_buckets.contains(hash) ? 0.0 : 1.0;
+        }
+    }
+    return std::min(
+        (fresh + 2.0 * std::sqrt(fresh) + 3.0) / static_cast<double>(pick),
+        1.0);
+}
+
 #if DFTRACER_UTILS_TEST_PROBES
 bool is_chosen(std::int64_t at, std::uint64_t fold) {
     return at == GroupByProbe::EVERY || at == static_cast<std::int64_t>(fold);
@@ -170,15 +319,11 @@ GroupByProbe& group_by_probe() {
 }
 #endif
 
-GroupMemory::GroupMemory(std::uint64_t budget, bool can_wait,
-                         Holder::CanSpill can_spill)
-    : holder_("group_by", budget, can_spill), can_wait_(can_wait) {}
-
 void GroupMemory::add(GroupByOp& op) {
     ops_.push_back(&op);
     std::uint64_t least = 0;
     for (const GroupByOp* each : ops_) least += each->least_budget();
-    holder_.raise_budget(least);
+    loop_.raise_budget(least);
 }
 
 void GroupMemory::remove(const GroupByOp& op) {
@@ -186,9 +331,8 @@ void GroupMemory::remove(const GroupByOp& op) {
     hold();
 }
 
-void GroupMemory::hold(std::uint64_t beside) noexcept {
-    Holder::Room now{beside, 0, 0};
-    write_work_ = copies_ = 0;
+Holder::Room GroupMemory::held() const noexcept {
+    Holder::Room now;
     // No write makes the rows in hand fewer. When they alone fill the bound,
     // the states still get their share of it, or each fold writes a few groups.
     std::uint64_t rows = kept_;
@@ -196,23 +340,23 @@ void GroupMemory::hold(std::uint64_t beside) noexcept {
         rows += op->row_bytes();
         now.resident += op->held_bytes();
         if (op->can_write()) now.spillable += op->held_bytes();
-        if (pays_writes())
-            write_work_ = std::max(write_work_, op->write_work());
+        if (pays_writes()) now.work = std::max(now.work, op->write_work());
     }
     now.resident += std::min(rows, bound() / share::SPILL_STATE);
-    now.work = write_work_;
-    holder_.settle(!ops_.empty() &&
-                   std::all_of(ops_.begin(), ops_.end(), [](const auto* op) {
-                       return op->is_leaving();
-                   }));
-    holder_.hold(now);
+    return now;
+}
+
+bool GroupMemory::is_settled() const noexcept {
+    return !ops_.empty() &&
+           std::all_of(ops_.begin(), ops_.end(),
+                       [](const auto* op) { return op->is_leaving(); });
 }
 
 std::uint64_t GroupMemory::write_room(const GroupByOp& op) const noexcept {
     std::uint64_t others = 0;
     for (const GroupByOp* other : ops_)
         if (other != &op) others = std::max(others, other->write_work());
-    return dstd::bits::sub_sat<std::uint64_t>(write_work_, others);
+    return dstd::bits::sub_sat<std::uint64_t>(loop_.kept_work(), others);
 }
 
 GroupByOp* GroupMemory::largest_on_offer() const noexcept {
@@ -224,125 +368,63 @@ GroupByOp* GroupMemory::largest_on_offer() const noexcept {
     return largest;
 }
 
-dstd::Result<Reply> GroupMemory::step(const GroupWork& work, bool has_waited) {
-#if DFTRACER_UTILS_TEST_PROBES
-    if (auto refused = refused_by_test(work)) return std::move(*refused);
-#endif
-    // States that came out larger than foreseen leave a write short of room.
-    const std::uint64_t lack = dstd::bits::sub_sat<std::uint64_t>(
-        write_work_, holder_.promise().bytes());
-    least_ = dstd::bits::add_sat(work.least, lack);
-    const bool knew = holder_.knows_no_disk();
-    const Reply got = holder_.ask(least_, dstd::bits::add_sat(work.want, lack));
-    if (got.answer == Answer::Yes) {
-        least_ = 0;
-        return got;
-    }
-    // With no disk the price has no room for a write.
-    holder_.can_spill();
-    if (!knew && holder_.knows_no_disk()) {
-        hold();
-        return Reply{Answer::Spill, 0};
-    }
-    GroupByOp* const largest = largest_on_offer();
-    if (got.answer == Answer::Spill && largest) {
-        auto wrote = largest->spill();
-        if (!wrote.has_value()) return wrote.error();
-#if DFTRACER_UTILS_TEST_PROBES
-        group_by_probe().spills.fetch_add(*wrote ? 1 : 0);
-#endif
-        hold();
-        return got;
-    }
-    if (got.answer == Answer::Wait && can_wait_ && !has_waited) return got;
-    return holder_.refused(work.what, least_);
+std::uint64_t GroupMemory::next_spill() const noexcept {
+    const GroupByOp* const largest = largest_on_offer();
+    return largest ? largest->held_bytes() : 0;
 }
 
-dstd::Result<dstd::Optional<std::uint64_t>> GroupMemory::room(
-    std::uint64_t least, std::uint64_t want, dstd::StringView what,
-    bool has_waited) {
-    using Room = dstd::Optional<std::uint64_t>;
-    while (true) {
-        const GroupByOp* const largest = largest_on_offer();
-        // A write is worth its files when it gives more room than there is.
-        const std::uint64_t some =
-            largest && pays_writes() ? std::clamp(largest->held_bytes(), least,
-                                                  std::max(least, want))
-                                     : least;
-        const auto got = step({some, want, what}, has_waited);
-        if (!got) return got.error();
-        if (got->answer == Answer::Wait) return Room{};
-        has_waited = false;
-        if (got->answer == Answer::Spill) continue;
-        copies_ += got->bytes;
-        return Room{got->bytes};
-    }
-}
-
-coro::CoroTask<dstd::Result<void>> GroupMemory::run(
-    dstd::Function<dstd::Result<bool>(bool)> go_on) {
-    bool has_waited = false;
-    while (true) {
-        const auto done = go_on(has_waited);
-        if (!done.has_value()) co_return done.error();
-        if (*done) co_return dstd::Result<void>{};
-        auto waiting = holder_.wait(least_, least_);
-        const WaitEnd end = co_await std::move(waiting);
-        if (end == WaitEnd::Ending) co_await coro::stop_here();
-        if (end == WaitEnd::Stopped) co_return holder_.refused("go on");
-        has_waited = true;
-    }
+dstd::Result<void> GroupMemory::spill() {
+    const auto wrote = largest_on_offer()->spill();
+    if (!wrote.has_value()) return wrote.error();
+#if DFTRACER_UTILS_TEST_PROBES
+    group_by_probe().spills.fetch_add(*wrote ? 1 : 0);
+#endif
+    return {};
 }
 
 bool GroupMemory::has_room(std::uint64_t rows, std::uint64_t partials,
                            std::uint64_t next) noexcept {
     using dstd::bits::add_sat;
-    if (holder_.has_request() ||
-        add_sat(
-            add_sat(dstd::bits::sub_sat<std::uint64_t>(bytes(), copies_), rows),
-            add_sat(partials, next)) > bound())
+    const std::uint64_t held =
+        dstd::bits::sub_sat<std::uint64_t>(bytes(), loop_.given());
+    if (loop_.has_request() ||
+        add_sat(add_sat(held, rows), add_sat(partials, next)) > bound())
         return false;
     // The source asks for the room of the next morsel, up to twice its bytes.
     return PoolAccess::free_room(memory::detail::AdmitMode::PastBudget) / 2 >=
            next;
 }
 
+StepLoop::Ask GroupMemory::ask_for(const GroupWork& work) {
+    StepLoop::Ask ask{work.least, work.want, work.what};
 #if DFTRACER_UTILS_TEST_PROBES
-dstd::Optional<dstd::Result<Reply>> GroupMemory::refused_by_test(
-    const GroupWork& work) {
     GroupByProbe& probe = group_by_probe();
     if (work.kind == GroupWork::Kind::Output) {
-        const std::uint64_t most =
-            dstd::bits::add_sat(work.least, probe.output_room.load());
-        if (probe.refused_outputs <= 0 && probe.output_room != 0 &&
-            most < work.want)
-            return step({work.least, most, work.what}, false);
-        if (probe.refused_outputs <= 0) return dstd::nullopt;
+        if (probe.refused_outputs <= 0) {
+            if (const std::uint64_t most = probe.output_room; most != 0)
+                ask.want =
+                    std::min(ask.want, dstd::bits::add_sat(ask.least, most));
+            return ask;
+        }
         --probe.refused_outputs;
     } else if (work.kind == GroupWork::Kind::Merge) {
-        if (probe.refused_merges <= 0) return dstd::nullopt;
+        if (probe.refused_merges <= 0) return ask;
         --probe.refused_merges;
     } else if (work.kind == GroupWork::Kind::Fold) {
         probe.most_asks = std::max(probe.most_asks.load(), ++asks_);
         if (!is_chosen(probe.refuse_at, folds_) || asks_ > probe.refusals)
-            return dstd::nullopt;
+            return ask;
     } else {
-        return dstd::nullopt;
+        return ask;
     }
-    if (GroupByOp* const largest = largest_on_offer()) {
-        auto wrote = largest->spill();
-        if (!wrote.has_value()) return dstd::Result<Reply>(wrote.error());
-        probe.spills.fetch_add(1);
-        hold();
-        return dstd::Result<Reply>(Reply{Answer::Spill, 0});
-    }
-    if (probe.refusals == GroupByProbe::ALWAYS)
-        return dstd::Result<Reply>(holder_.refused(work.what, work.least));
-    const Reply got = holder_.ask(work.least, work.least);
-    if (got.answer != Answer::Yes) return dstd::nullopt;
-    return dstd::Result<Reply>(got);
+    ask.refusal = probe.refusals == GroupByProbe::ALWAYS
+                      ? StepLoop::Ask::Refusal::Always
+                      : StepLoop::Ask::Refusal::Once;
+#endif
+    return ask;
 }
 
+#if DFTRACER_UTILS_TEST_PROBES
 bool GroupMemory::ends_fold_with_spill() {
     asks_ = 0;
     return is_chosen(group_by_probe().spill_at, folds_++);
@@ -465,10 +547,7 @@ AggStatePtr GroupByOp::new_state() const {
 std::size_t GroupByOp::state_bytes() const { return StateBytes::in(*states_); }
 
 std::uint64_t GroupByOp::sort_held_bytes() const {
-    if (!pass_.sort) return 0;
-    const KeptSort& sort = *pass_.sort;
-    return sort.values.held_bytes() +
-           sort.counts.capacity() * sizeof(std::size_t);
+    return pass_.sort ? pass_.sort->held_bytes() : 0;
 }
 
 void GroupByOp::read_states(std::uint64_t gain) {
@@ -1189,7 +1268,8 @@ dstd::Result<GroupByOp::Added> GroupByOp::worst_front(
     return out;
 }
 
-GroupByOp::Added GroupByOp::expected(const Morsel& m) const {
+GroupByOp::Added GroupByOp::expected(const Morsel& m,
+                                     std::uint64_t least_groups) const {
     using dstd::bits::add_sat;
     const auto rows = static_cast<std::uint64_t>(m.rows);
     const RowGroups own{m.rows, m.rows};
@@ -1203,10 +1283,16 @@ GroupByOp::Added GroupByOp::expected(const Morsel& m) const {
     const auto scaled = [](std::uint64_t of, double by) {
         return static_cast<std::uint64_t>(static_cast<double>(of) * by);
     };
-    const std::uint64_t groups = std::min(rows, scaled(measured_.groups, more));
+    const std::uint64_t as_last =
+        std::min(rows, scaled(measured_.groups, more));
+    const std::uint64_t groups = std::max(as_last, least_groups);
     std::uint64_t gain = scaled(measured_.gain, more);
-    // Fewer rows have no more to keep than their own values.
-    if (gain != 0 && m.rows < measured_rows_)
+    if (groups > as_last)
+        gain = scaled(
+            gain, static_cast<double>(groups) /
+                      static_cast<double>(std::max<std::uint64_t>(as_last, 1)));
+    // The rows have no more to keep than their own values.
+    if (gain != 0 && (m.rows < measured_rows_ || groups > as_last))
         gain = std::min<std::uint64_t>(
             gain, add_sat(fold_gain(m, 0, true),
                           agg_sketch_bytes({}, sketches_of(m, own))));
@@ -1247,6 +1333,201 @@ dstd::Pair<std::size_t, GroupByOp::Added> GroupByOp::side_by_side(
         (count < rows_.size() || asks_room(nullptr)))
         return {1, first};
     return {count, all};
+}
+
+// The rows in hand that no fold frees, as something else holds their values
+// too, such as the frame that the plan reads. The memory counts them as its
+// own.
+std::uint64_t GroupByOp::borrowed_rows() const {
+    dstd::HashMap<const void*, std::int64_t> uses;
+    const auto each_block = [&](auto&& fn) {
+        for (const Morsel& m : rows_)
+            for (const Series& c : m.columns)
+                if (!c.handle()->child() && c.handle()->data.block())
+                    fn(c, c.handle()->data.block());
+    };
+    each_block([&](const Series&, const auto& block) { ++uses[block.get()]; });
+    std::uint64_t bytes = 0;
+    each_block([&](const Series& c, const auto& block) {
+        if (block.use_count() > uses[block.get()])
+            bytes = dstd::bits::add_sat<std::uint64_t>(
+                bytes, spill::columns_bytes(dstd::Span<const Series>(&c, 1)));
+    });
+    const std::uint64_t most = memory_->bound() / share::SPILL_STATE;
+    return std::min(rows_in_hand_, most) -
+           std::min(dstd::bits::sub_sat(rows_in_hand_, bytes), most);
+}
+
+std::size_t GroupByOp::within_budget(std::size_t count, const Added& all,
+                                     std::uint64_t bytes) const {
+    if (count < 2 || !has_cap(budget_) || measured_rows_ == 0) return count;
+    const auto batch = dstd::Span<const Morsel>(rows_).first(count);
+    const std::uint64_t room = dstd::bits::add_sat(
+        bytes, std::min<std::uint64_t>(
+                   dstd::bits::sub_sat(memory_->bound(), memory_->bytes()),
+                   PoolAccess::free_room(memory::detail::AdmitMode::Budget)));
+    if (fits_any_keys(batch, all, room) || fits_known_keys(batch, room))
+        return count;
+    return sampled_count(batch, room, bytes);
+}
+
+bool GroupByOp::fits_any_keys(dstd::Span<const Morsel> batch, const Added& all,
+                              std::uint64_t room) const {
+    std::int64_t rows = 0;
+    std::int64_t longest = 0;
+    for (const Morsel& m : batch) {
+        rows += m.rows;
+        longest = std::max(longest, m.rows);
+    }
+    // Arrays that double can take twice as much for it.
+    const std::uint64_t times =
+        2 * (static_cast<std::uint64_t>(std::min(longest, measured_rows_)) /
+                 std::max<std::uint64_t>(measured_.groups, 1) +
+             1);
+    return price({static_cast<std::uint64_t>(rows),
+                  dstd::bits::mul_sat(all.bytes, times),
+                  dstd::bits::mul_sat(all.gain, times), all.settles}) <= room;
+}
+
+bool GroupByOp::fits_known_keys(dstd::Span<const Morsel> batch,
+                                std::uint64_t room) const {
+    // A spill leaves no groups.
+    if (!base_ || agg_group_count(*base_) == 0) return false;
+    std::int64_t longest = 0;
+    for (const Morsel& m : batch) longest = std::max(longest, m.rows);
+    const std::uint64_t groups =
+        static_cast<std::uint64_t>(agg_group_count(*base_)) +
+        static_cast<std::uint64_t>(most_new(batch, key_idx_, *base_) *
+                                   static_cast<double>(longest));
+    Added real;
+    for (const Morsel& m : batch)
+        real.add(
+            expected(m, std::min(groups, static_cast<std::uint64_t>(m.rows))));
+    return price(real) <= room;
+}
+
+bool GroupByOp::sample_round(
+    dstd::Span<const Morsel> batch, dstd::Span<const std::size_t> which,
+    std::size_t picks, std::uint64_t bytes,
+    dstd::Span<dstd::Optional<GroupSample>> seen) const {
+#if DFTRACER_UTILS_TEST_PROBES
+    if (group_by_probe().refused_samples.load() > 0 &&
+        group_by_probe().refused_samples.fetch_sub(1) > 0)
+        return false;
+#endif
+    std::size_t most = 0;
+    for (const std::size_t z : which) {
+        const auto need = sample_bytes(batch[z], key_idx_, picks);
+        if (!need) return false;
+        most = std::max(most, *need);
+    }
+    // The grant is for the fold, which starts after the samples are gone.
+    const auto lack = [&](std::size_t workers) {
+        return dstd::bits::sub_sat<std::uint64_t>(
+            dstd::bits::add_sat<std::uint64_t>(
+                dstd::bits::mul_sat<std::uint64_t>(workers, most),
+                picks * sizeof(std::uint32_t)),
+            bytes);
+    };
+    std::size_t workers =
+        std::min(which.size(), static_cast<std::size_t>(parallel_threads()));
+    while (workers != 0 && lack(workers) != 0 &&
+           !memory_->loop().add_spare(lack(workers)))
+        workers /= 2;
+    if (workers == 0) return false;
+    bool has_all = false;
+    {
+        const memory::detail::GrantedScope granted;
+        if (auto shares = Scratch<std::uint32_t>::try_make(picks)) {
+            std::uint32_t* const at = shares->data();
+            for (std::size_t i = 0; i < picks; ++i) at[i] = share_of_pick(i);
+            // Rows that ascend share their pages, and a take of them joins no
+            // chunks.
+            std::sort(at, at + picks);
+            std::atomic<bool> has_failed{false};
+            parallel_for(
+                static_cast<std::int64_t>(which.size()),
+                static_cast<std::int64_t>((which.size() + workers - 1) /
+                                          workers),
+                [&](std::int64_t b, std::int64_t e) {
+                    const memory::detail::GrantedScope in_worker;
+                    for (auto i = static_cast<std::size_t>(b);
+                         i < static_cast<std::size_t>(e); ++i) {
+                        if (auto sample = sample_morsel(
+                                batch[which[i]], key_idx_,
+                                dstd::Span<const std::uint32_t>(at, picks)))
+                            seen[which[i]] = *sample;
+                        else
+                            has_failed.store(true, std::memory_order_relaxed);
+                    }
+                });
+            has_all = !has_failed.load(std::memory_order_relaxed);
+        }
+    }
+    memory_->loop().drop_spare(lack(workers));
+    return has_all;
+}
+
+std::size_t GroupByOp::sampled_count(dstd::Span<const Morsel> batch,
+                                     std::uint64_t room,
+                                     std::uint64_t bytes) const {
+    const std::size_t count = batch.size();
+    dstd::Vector<Added> each;
+    each.reserve(count);
+    for (const Morsel& m : batch) each.push_back(expected(m));
+    std::size_t picks = FIRST_SAMPLE;
+    dstd::Vector<dstd::Optional<GroupSample>> seen(count);
+    dstd::Vector<std::size_t> next(count);
+    std::iota(next.begin(), next.end(), std::size_t{0});
+    const auto groups_of = [&](std::size_t z, bool is_most) {
+        return estimate_hidden_groups(*seen[z], batch[z].rows, is_most);
+    };
+    // The first morsels with a sample that fit, with the most groups that are
+    // likely or with those that the samples show.
+    const auto fitting = [&](bool is_most) {
+        Added real;
+        for (std::size_t z = 0; z < count; ++z) {
+            if (!seen[z]) return z;
+            const std::size_t groups = groups_of(z, is_most);
+            const bool has_more =
+                is_most ||
+                static_cast<double>(groups) >
+                    CLEARLY_MORE * static_cast<double>(each[z].groups);
+            real.add(has_more ? expected(batch[z], groups) : each[z]);
+            if (price(real) > room) return z;
+        }
+        return count;
+    };
+    bool has_borrowed = false;
+    while (!next.empty()) {
+        const bool has_all = sample_round(batch, next, picks, bytes, seen);
+        if (fitting(true) == count) return count;
+        if (!std::exchange(has_borrowed, true)) {
+            room = dstd::bits::add_sat(room, borrowed_rows());
+            if (fitting(true) == count) return count;
+        }
+        if (!has_all) return fitting(true);
+        // Those that seem to have the most groups ask for a larger sample,
+        // until it says enough.
+        next.clear();
+        std::int64_t largest = 0;
+        std::size_t most = 0;
+        for (const bool is_last : {false, true})
+            for (std::size_t z = 0; z < count; ++z) {
+                const std::size_t groups = groups_of(z, true);
+                if (static_cast<double>(seen[z]->rows) >=
+                    LAST_SAMPLE * std::sqrt(static_cast<double>(groups)))
+                    continue;
+                if (!is_last) {
+                    most = std::max(most, groups);
+                } else if (groups >= most / 2) {
+                    next.push_back(z);
+                    largest = std::max(largest, seen[z]->rows);
+                }
+            }
+        picks = static_cast<std::size_t>(largest) * SAMPLE_GROWTH;
+    }
+    return fitting(false);
 }
 
 // What the first `states` of the base and the partials take to become one.
@@ -1505,6 +1786,13 @@ GroupWork GroupByOp::output_work() const {
         work.least =
             std::min(work.want, std::max(largest, slice_from(0, limit).second));
     }
+    if (pass_.sort) {
+        const std::uint64_t others =
+            dstd::bits::add_sat(work.want, sorted_read_bytes());
+        const ItemsWork items = items_work();
+        work.least = dstd::bits::add_sat(others, items.least);
+        work.want = dstd::bits::add_sat(others, items.want);
+    }
     // The groups are written or given, and not both.
     if (!pass_.sort) work.has = memory_->write_room(*this);
     work.least = dstd::bits::sub_sat<std::uint64_t>(work.least, work.has);
@@ -1518,9 +1806,16 @@ dstd::Result<void> GroupByOp::give_groups(const GroupWork& work,
                                           std::uint64_t bytes) {
     const auto groups = static_cast<std::size_t>(agg_group_count(*base_));
     can_write_ = false;
+    if (pass_.sort) {
+        given_ = groups;
+        DFTRACER_UTILS_TRY(
+            output_,
+            finalize_sorted(bytes > work.least ? bytes - work.least : 0));
+        return {};
+    }
     dstd::Result<DataFrame> out{DataFrame{}};
     if (given_ == 0 && bytes >= work.want) {
-        out = pass_.sort ? finalize_sorted() : finalize(*base_);
+        out = finalize(*base_);
         given_ = groups;
     } else {
         const std::size_t end =
@@ -1538,7 +1833,7 @@ dstd::Result<void> GroupByOp::give_groups(const GroupWork& work,
         given_ = end;
     }
     if (!out) return out.error();
-    output_ = std::move(*out);
+    output_.push_back(std::move(*out));
     return {};
 }
 
@@ -1695,7 +1990,8 @@ dstd::Result<void> GroupByOp::fold_rows(const GroupWork& work,
     std::size_t count = 1;
     memory::Reservation room;
     if (can_part) {
-        count = std::max<std::size_t>(side_by_side(bytes).first, 1);
+        const auto [most, taken] = side_by_side(bytes);
+        count = std::max<std::size_t>(within_budget(most, taken, bytes), 1);
         room = partials_room(count, bytes);
     } else if (done_ == 0) {
         for (count = std::max<std::size_t>(in_look(), 1);
@@ -1787,7 +2083,7 @@ bool GroupByOp::take(Morsel m) {
     if (m.rows == 0) {
         if (!any_morsel_ && rows_.empty()) typed_ = std::move(m);
         // A source can go on for long with no row.
-        return !can_write() || !memory_->has_request();
+        return !can_write() || !memory_->loop().has_request();
     }
     // A value wraps a sum one time at most, so a few rows need no look at
     // theirs.
@@ -1832,15 +2128,19 @@ dstd::Result<bool> GroupByOp::advance(bool has_waited) {
     bool should_spill = false;
 #endif
     while (true) {
-        DFTRACER_UTILS_TRY(const dstd::Optional<GroupWork> work, next_work());
-        if (!work) break;
-        const auto got = memory_->step(*work, has_waited);
+        dstd::Optional<GroupWork> work;
+        const auto price =
+            [&]() -> dstd::Result<dstd::Optional<StepLoop::Ask>> {
+            DFTRACER_UTILS_TRY(work, next_work());
+            if (!work) return dstd::Optional<StepLoop::Ask>();
+            return dstd::Optional<StepLoop::Ask>(memory_->ask_for(*work));
+        };
+        const auto got = memory_->loop().step(price, has_waited);
         if (!got) return got.error();
-        if (got->answer == Answer::Wait) return false;
+        if (!work) break;
+        if (!*got) return false;
         has_waited = false;
-        // The states or the disk changed, so the work has another price.
-        if (got->answer == Answer::Spill) continue;
-        if (auto done = do_work(*work, got->bytes); !done) return done.error();
+        if (auto done = do_work(*work, **got); !done) return done.error();
         memory_->hold();
         if (work->kind == GroupWork::Kind::Output) return true;
 #if DFTRACER_UTILS_TEST_PROBES
@@ -1854,10 +2154,7 @@ dstd::Result<bool> GroupByOp::advance(bool has_waited) {
         }
 #endif
     }
-    if (can_write() && memory_->has_request()) {
-        const auto wrote = memory_->step({}, true);
-        if (!wrote) return wrote.error();
-    }
+    if (can_write()) DFTRACER_UTILS_TRY_VOID(memory_->loop().answer_request());
     return true;
 }
 
@@ -1969,7 +2266,7 @@ class ColumnRows {
         for (const dstd::Span<const Series* const> in : {keys, values})
             for (const Series* c : in)
                 if (c) columns_.push_back(c->share());
-        if (!columns_.empty()) left_ = columns_.front().length();
+        left_ = fold_rows(keys, values, &computed);
     }
 
     // Rows that memory refuses are asked for again once the rows in hand are
@@ -2006,7 +2303,6 @@ class ColumnRows {
     // What the next `n` rows take beside the columns.
     std::size_t copy_bytes(std::int64_t n) const {
         std::size_t bytes = 0;
-        if (n == columns_.front().length()) return bytes;
         for (const Series& c : columns_)
             bytes = dstd::bits::add_sat(bytes, part_bytes(c, at_, n).bytes);
         return bytes;
@@ -2015,7 +2311,8 @@ class ColumnRows {
     // The next `n` rows, with a place for each value.
     dstd::Result<Morsel> take(std::int64_t n) {
         if (const std::size_t bytes = n > 0 ? copy_bytes(n) : 0; bytes != 0) {
-            const auto room = memory_.room(bytes, bytes, "copy rows", false);
+            const auto room =
+                memory_.loop().room(bytes, bytes, "copy rows", false);
             if (!room) return room.error();
         }
         Morsel out;
@@ -2077,7 +2374,8 @@ dstd::Result<DataFrame> group_columns(dstd::Span<const Series* const> keys,
     const auto memory = dstd::make_shared<GroupMemory>(budget, false);
     // The lists and the empty states are made with no way to fail, each at
     // worst on a heap page of its own.
-    const auto start = memory->room(WORKER_BYTES, WORKER_BYTES, "start", false);
+    const auto start =
+        memory->loop().room(WORKER_BYTES, WORKER_BYTES, "start", false);
     if (!start) return start.error();
     auto bound = GroupByOp::bind(key_names, values.size() + (in_order ? 1 : 0),
                                  std::move(specs), budget, memory);
@@ -2102,7 +2400,8 @@ dstd::Result<DataFrame> group_columns(dstd::Span<const Series* const> keys,
     }
     const bool sorted = !in_order || !op->spilled();
     op.reset();
-    auto out = exec::join_parts_now(parts.take());
+    auto out = exec::join_parts_now(parts.take(),
+                                    [&memory] { return memory->check_stop(); });
     if (out && !sorted) out = sort_by(*out, first_row, false);
     if (out && in_order) {
         out->names.pop_back();

@@ -51,7 +51,6 @@ from .random_queries_common import (  # noqa: E402
     SERIES,
     STEPS,
     TRACES,
-    Case,
     Fault,
     Near,
     OneOf,
@@ -111,28 +110,8 @@ def wide(data: Any) -> Any:
     return data.pivot("i", "on", "v", "sum")
 
 
-def sorted_joins(case: Case) -> bool:
-    """Whether a sort came after two joins."""
-    at = [i for i, s in enumerate(case.steps) if s == "join"]
-    return len(at) > 1 and bool({"sort", "sort_one"} & {*case.steps[at[1] :]})
-
-
-def over_two_joins(_: Path) -> list[str]:
-    left, rows = lazy(r=[0, 1, 2, 3], k=[1] * 4), lazy(r=[0, 1, 2, 3], a=[1] * 4)
-    joined = left.memory_budget(2**20).join(rows, on=["r"]).join(lazy(k=[1], b=[1]), on=["k"])
-    return cells(joined.sort("k").with_column("c", col("a").sum().over(["k"])).collect())["r"]
-
-
-FAULTS = {
-    "over-two-joins": Fault(
-        "with a budget that all fits in, over() after two joins and a sort moves equal rows",
-        lambda c: c.op in ("scan_over", "agg_over") and sorted_joins(c),
-        over_two_joins,
-        ["0", "1", "2", "3"],
-        "['1', '3', '",
-        "budget",
-    ),
-}
+# The faults that the search leaves out until they are fixed, by name.
+FAULTS: dict[str, Fault] = {}
 
 
 @pytest.fixture
@@ -686,6 +665,13 @@ def test_an_eager_row_index_or_join_drops_the_index_of_a_pivot() -> None:
 
 class StillWrong(Exception):
     """The engine has the known fault, as the table describes it."""
+
+
+def test_over_after_two_joins_and_a_sort_keeps_the_order_of_equal_rows() -> None:
+    left, rows = lazy(r=[0, 1, 2, 3], k=[1] * 4), lazy(r=[0, 1, 2, 3], a=[1] * 4)
+    joined = left.memory_budget(2**20).join(rows, on=["r"]).join(lazy(k=[1], b=[1]), on=["k"])
+    plan = joined.sort("k").with_column("c", col("a").sum().over(["k"]))
+    assert cells(plan.collect())["r"] == ["0", "1", "2", "3"]
 
 
 @pytest.mark.parametrize("name", [*FAULTS])

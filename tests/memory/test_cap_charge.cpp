@@ -20,9 +20,13 @@
 #include <memory/child.h>
 #include <memory/fallible_full.h>
 #include <memory/fresh_process.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -526,6 +530,32 @@ TEST_CASE("a reallocate on a cold thread at a full hard cap names its size") {
     CHECK(result.aborted_with("out of memory allocating 4096 bytes"));
 }
 
+#if defined(__linux__)
+TEST_CASE("the room a cap keeps on one processor" * doctest::skip()) {
+    fresh_process::announce();
+    constexpr std::size_t HEAPS = 3;
+    constexpr std::size_t CAP = 8 * MIB;
+    REQUIRE(page_heap_count() <= HEAPS);
+    CHECK(CAP - fallible_cap_for(CAP) ==
+          std::max(CAP / 8, HEAPS * HEAP_FATAL_PAGES * HEAP_PAGE_SIZE));
+}
+
+TEST_CASE("the cap keeps room only for the processors a process may use") {
+    cpu_set_t before;
+    REQUIRE(::sched_getaffinity(0, sizeof(before), &before) == 0);
+    int cpu = 0;
+    while (!CPU_ISSET(cpu, &before)) ++cpu;
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    CPU_SET(cpu, &one);
+    REQUIRE(::sched_setaffinity(0, sizeof(one), &one) == 0);
+    const auto child =
+        fresh_process::run("the room a cap keeps on one processor", 60000);
+    CHECK(::sched_setaffinity(0, sizeof(before), &before) == 0);
+    CHECK(child.ok());
+}
+#endif
+
 TEST_CASE("a required C block takes the room a fallible one may not") {
     trim(Mode::All);
     FallibleFull full;
@@ -672,6 +702,38 @@ TEST_CASE("granted work uses the kept room and is refused at the hard cap") {
         CHECK(root().try_reserve(MIB).status() == Status::OverCap);
     }
     CHECK(try_allocate(MIB, 16) == nullptr);
+}
+
+TEST_CASE("threads share half of the kept room, which counts each promise") {
+    // A larger cap keeps more room than the heaps of the threads take.
+    void* const filler = allocate(64 * MIB, 16);
+    FallibleFull full(16 * MIB);
+    const std::size_t middle =
+        fallible_cap() + (hard_cap() - fallible_cap()) / 2;
+    constexpr std::size_t THREADS = 4;
+    constexpr std::size_t PARTS = 16;
+    const std::size_t part =
+        (middle - backed_total() - admitted_reservations()) / PARTS;
+    std::atomic<std::size_t> given{0};
+    std::atomic<std::size_t> tried{0};
+    std::thread threads[THREADS];
+    for (std::thread& thread : threads)
+        thread = std::thread([&] {
+            Reservation held[PARTS];
+            for (Reservation& room : held) {
+                room = PoolAccess::try_reserve_kept(root(), part);
+                if (room) ++given;
+            }
+            ++tried;
+            while (tried.load() < THREADS) std::this_thread::yield();
+        });
+    for (std::thread& thread : threads) thread.join();
+    CHECK(given.load() <= PARTS);
+    // A thread heap can take a little of the room.
+    CHECK(given.load() >= PARTS / 2);
+    CHECK(PoolAccess::try_reserve_kept(root(), part));
+    CHECK_FALSE(PoolAccess::try_reserve_kept(root(), middle));
+    deallocate(filler);
 }
 
 TEST_CASE("the cap admits its exact room and refuses one byte more") {

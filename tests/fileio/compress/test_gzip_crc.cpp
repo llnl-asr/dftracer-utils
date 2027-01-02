@@ -219,15 +219,17 @@ PathResult truncated_decoder(dstd::CStringView path) {
     while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0)
         in.insert(in.end(), buf, buf + n);
     std::fclose(f);
-    dstd::Vector<std::uint8_t> out;
-    dstd::Optional<std::size_t> keep;
+    dstd::String out(2 * FULL_TEXT_SIZE, '\0');
+    std::size_t keep = 0;
+    auto status = fileio::compress::GzipDecode::BadData;
     {
         CrcWindow window;
-        keep = fileio::compress::decode_truncated_member(in.data(), in.size(),
-                                                         out);
+        status = fileio::compress::decode_truncated_member(
+            in.data(), in.size(), out.data(), out.size(), keep);
     }
-    if (!keep) return dstd::nullopt;
-    return dstd::String(out.begin(), out.begin() + *keep);
+    if (status != fileio::compress::GzipDecode::Ok) return dstd::nullopt;
+    out.resize(keep);
+    return out;
 }
 
 PathResult rechunker(dstd::CStringView path) {

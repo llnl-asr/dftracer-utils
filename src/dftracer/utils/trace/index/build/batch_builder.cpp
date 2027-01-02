@@ -123,7 +123,9 @@ struct FilePoolMeter {
     FilePoolMeter(const FilePoolMeter&) = delete;
     FilePoolMeter& operator=(const FilePoolMeter&) = delete;
     ~FilePoolMeter() {
-        if (charge) charge->measure(nullptr);
+        if (!charge) return;
+        charge->measure(nullptr);
+        charge->read_in(nullptr);
     }
 };
 
@@ -369,7 +371,10 @@ static coro::CoroTask<void> parse_and_write_worker(
                     read_pool = state_pool->child("index read",
                                                   memory::PoolKind::Results);
                 measured.charge = ticket.charge();
-                if (measured.charge) measured.charge->measure(state_pool.get());
+                if (measured.charge) {
+                    measured.charge->measure(state_pool.get());
+                    measured.charge->read_in(read_pool.get());
+                }
                 {
                     dstd::Optional<memory::detail::Scope> file_scope;
                     if (state_pool) file_scope.emplace(*state_pool);
@@ -606,6 +611,7 @@ static coro::CoroTask<void> parse_and_write_worker(
                     member_sink.pool = state_pool.get();
                     member_sink.charge = ticket.charge().get();
                     // A tier build leaves the records the file has.
+                    member_sink.is_unread = tier_only;
                     if (!tier_only) member_sink.build = &*build;
                     if (is_appending) {
                         member_sink.uc_base = stored->max_bytes;

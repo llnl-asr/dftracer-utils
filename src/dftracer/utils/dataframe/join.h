@@ -89,6 +89,9 @@ struct ProbePlace {
     struct Kept {
         std::int64_t gave = 0;
         DataFrame keys;
+        /// Those of `keys` that the left rows do not hold, for a join that
+        /// counts against a promise: the owner of the place counts them.
+        std::uint64_t key_bytes = 0;
         dstd::Optional<std::size_t> mean;
         dstd::Optional<std::size_t> widest;
     } kept;
@@ -110,23 +113,22 @@ std::uint64_t join_probe_pauses();
 /// probe held.
 extern std::atomic<std::uint64_t> g_join_pairs_listed;
 extern std::atomic<std::uint64_t> g_join_list_bytes;
+/// Stands for the most items that the lists of one nest batch hold when it is
+/// not 0.
+extern std::atomic<std::size_t> g_join_most_items;
 #endif
 
 /// An InvalidArgument error for a key type with no value for each row.
 dstd::Result<void> check_join_key(TypeId type);
 
-/// Room for `bytes` of rows under the hard cap the caller set, an empty
-/// reservation when there is no such cap, or the OutOfMemory error. Release it
-/// once the bytes are taken, or they count twice.
-dstd::Result<memory::Reservation> join_room(std::size_t bytes);
-
 /// Gives each column, and the columns inside it, the offset widths of the field
 /// of its name. A column with no such field stays as it is, and so does a
-/// difference in more than the offsets. An OutOfMemory error as
-/// @ref join_room gives, and an InvalidArgument one for more text than 32-bit
+/// difference in more than the offsets. An OutOfMemory error when there is no
+/// room beside `promise`, and an InvalidArgument one for more text than 32-bit
 /// offsets hold.
 dstd::Result<void> match_offsets(DataFrame& frame,
-                                 dstd::Span<const Field> fields);
+                                 dstd::Span<const Field> fields,
+                                 const memory::Reservation* promise = nullptr);
 
 /// The bytes the rows `picks` of `columns` take once gathered FLAT.
 std::size_t gathered_bytes(dstd::Span<const Series> columns,
@@ -144,6 +146,8 @@ class RowBytes {
     /// All the columns but the one at `left_out`, if any.
     RowBytes(dstd::Span<const Series> columns, std::int64_t rows,
              dstd::Optional<std::size_t> left_out = {});
+    /// Whether all rows have one size.
+    bool is_fixed() const noexcept { return !size_rows_; }
     std::size_t operator[](std::int64_t row) {
         if (!size_rows_) return fixed_;
         const auto sized = static_cast<std::int64_t>(window_.size());
@@ -196,18 +200,86 @@ struct RowSpread {
     std::size_t mean = 0;
 };
 
+/// How an index reads a right key: as it is, an integer as a double, or JSON as
+/// plain text.
+enum class KeyForm : std::uint8_t { Own, Double, Text };
+
 // Zero slots selects the hash map.
 struct JoinIndex {
     std::uint64_t base = 0;
     std::size_t slots = 0;
 };
 
-std::size_t join_build_peak(dstd::Span<const DataFrame> parts,
-                            std::size_t column_bytes,
-                            dstd::Span<const Field> left_fields,
-                            dstd::Span<const dstd::String> left_on,
-                            dstd::Span<const dstd::String> right_on,
-                            JoinHow how, bool nulls_equal, JoinIndex& index);
+/// The least and the most of one integer key of some right parts, for an index
+/// by its value.
+class JoinKeySpan {
+   public:
+    void add(const DataFrame& part, dstd::Span<const dstd::String> keys);
+    /// The index of their `rows` rows: the hash map when the keys are far apart
+    /// or none came.
+    JoinIndex index(std::size_t rows) const;
+
+   private:
+    bool is_dense_ = true;
+    TypeId type_ = TypeId::Unknown;
+    std::uint64_t least_ = ~std::uint64_t{0};
+    std::uint64_t most_ = 0;
+};
+
+/// What a join of some right parts holds at most before its first probe ends:
+/// the rows, their index, and a second one when a declared left key needs it.
+/// With `frees_columns` the parts lose each column once it is joined. What it
+/// is made of must outlive it.
+class JoinBuildPrice {
+   public:
+    JoinBuildPrice(dstd::Span<const Field> left_fields,
+                   dstd::Span<const dstd::String> left_on,
+                   dstd::Span<const dstd::String> right_on, JoinHow how,
+                   bool nulls_equal, bool frees_columns = false)
+        : left_fields_(left_fields),
+          left_on_(left_on),
+          right_on_(right_on),
+          how_(how),
+          nulls_equal_(nulls_equal),
+          frees_columns_(frees_columns) {}
+
+    void add(const DataFrame& part);
+    /// What the parts take at most, when their columns have `column_bytes`.
+    std::size_t peak(std::size_t column_bytes) const;
+    /// What stays beside the joined rows.
+    std::size_t kept_bytes() const;
+    JoinIndex index() const { return span_.index(rows_); }
+
+   private:
+    struct Merge {
+        std::size_t bytes = 0;
+        std::size_t codes = 0;
+        // Whether every part has the dictionary of the first one.
+        bool keeps_codes = false;
+    };
+    void add_merge(const DataFrame& part);
+
+    dstd::Span<const Field> left_fields_;
+    dstd::Span<const dstd::String> left_on_;
+    dstd::Span<const dstd::String> right_on_;
+    JoinHow how_;
+    bool nulls_equal_;
+    bool frees_columns_;
+    bool has_value_index_ = false;
+    bool has_typed_overlap_ = false;
+    bool has_second_index_ = false;
+    dstd::Optional<DataFrame> first_;
+    std::size_t part_count_ = 0;
+    std::size_t rows_ = 0;
+    std::size_t copies_ = 0;
+    // The views of a key that only a join of one part makes.
+    std::size_t lone_views_ = 0;
+    std::size_t views_ = 0;
+    std::size_t value_keys_ = 0;
+    std::size_t second_keys_ = 0;
+    dstd::Vector<Merge> merges_;
+    JoinKeySpan span_;
+};
 
 /// The build side of a hash join, probed by one or more left chunks. The
 /// right frame is hashed once on `right_on`; each probe() joins one left chunk
@@ -222,12 +294,30 @@ class HashJoin {
     /// another null key cell (never a value); it is refused for a cross, lookup
     /// or nest join. A NotFound or InvalidArgument error naming the offending
     /// key.
-    static dstd::Result<HashJoin> make(DataFrame right,
-                                       dstd::Vector<dstd::String> left_on,
-                                       dstd::Vector<dstd::String> right_on,
-                                       JoinHow how, dstd::String suffix,
-                                       bool nulls_equal = false,
-                                       dstd::Optional<JoinIndex> index = {});
+    ///
+    /// All that the join makes counts against `promise`, which must outlive
+    /// it, and only what is more is asked for. With none it asks under a hard
+    /// cap that the user set. An OutOfMemory error when there is no room: a
+    /// caller that goes on in a smaller form keeps shares of the right columns.
+    static dstd::Result<HashJoin> make(
+        DataFrame right, dstd::Vector<dstd::String> left_on,
+        dstd::Vector<dstd::String> right_on, JoinHow how, dstd::String suffix,
+        bool nulls_equal = false, dstd::Optional<JoinIndex> index = {},
+        const memory::Reservation* promise = nullptr);
+
+    /// As @ref make for right rows that no left row can match, so without an
+    /// index: call nothing but the flush.
+    static dstd::Result<HashJoin> make_unprobed(
+        DataFrame right, dstd::Vector<dstd::String> left_on,
+        dstd::Vector<dstd::String> right_on, JoinHow how, dstd::String suffix,
+        bool nulls_equal, const memory::Reservation* promise);
+
+    /// The checks of @ref make.
+    static dstd::Result<void> check(const DataFrame& right,
+                                    dstd::Span<const dstd::String> left_on,
+                                    dstd::Span<const dstd::String> right_on,
+                                    JoinHow how, dstd::StringView suffix,
+                                    bool nulls_equal);
 
     /// join_out_names over this build side's column names.
     dstd::Result<dstd::Vector<dstd::String>> out_names(
@@ -252,8 +342,10 @@ class HashJoin {
     /// the other, are the rows of probe() in their order. One can hold no row.
     /// A pair, or the list of a Nest row, larger than `bytes` leaves alone.
     /// NO_SPILL_BUDGET sets no limit. An OutOfMemory error, with `at` not
-    /// moved, when a hard cap the caller set has no room for one row. A Right
-    /// or Outer join keeps this error: each later probe and flush gives it.
+    /// moved, when there is no room for one row. A Right or Outer join keeps
+    /// this error: each later probe and flush gives it. A Nest also stops
+    /// before its lists pass the items that 32-bit offsets count, and one
+    /// longer list is an InvalidArgument error.
     dstd::Result<DataFrame> probe_some(
         const DataFrame& left, ProbePlace& at, std::uint64_t bytes,
         dstd::Span<std::uint8_t> left_matched = {});
@@ -278,7 +370,7 @@ class HashJoin {
     /// As @ref flush, from `at` on and for at most `bytes` of rows, one row at
     /// least; `at` moves past them. Empty once all rows have left.
     /// NO_SPILL_BUDGET sets no limit. An OutOfMemory error, with `at` not
-    /// moved, when a hard cap the caller set has no room for one row.
+    /// moved, when there is no room for one row.
     dstd::Result<DataFrame> flush_some(
         dstd::Span<const dstd::SharedString> left_names,
         dstd::Span<const Series> left_templates, FlushPlace& at,
@@ -286,15 +378,25 @@ class HashJoin {
 
     JoinHow how() const noexcept { return how_; }
     const DataFrame& right() const noexcept { return right_; }
+    /// Up to Holder::MOST_FLOOR, a bound on what the join with `left` makes, as
+    /// far as the index tells. More says only that it can pass that floor.
+    std::uint64_t most_bytes(const DataFrame& left);
+    /// From here on its memory counts against `promise`, as for @ref make.
+    void count_against(const memory::Reservation* promise) noexcept {
+        promise_ = promise;
+    }
 
    private:
-    // How an index reads a right key: as it is, an integer as a double, or
-    // JSON as plain text.
-    enum class KeyForm : std::uint8_t { Own, Double, Text };
-
     HashJoin(DataFrame right, dstd::Vector<dstd::String> left_on,
              dstd::Vector<dstd::String> right_on, JoinHow how,
-             dstd::String suffix, bool nulls_equal);
+             dstd::String suffix, bool nulls_equal,
+             const memory::Reservation* promise);
+    static dstd::Result<HashJoin> make_unindexed(
+        DataFrame right, dstd::Vector<dstd::String> left_on,
+        dstd::Vector<dstd::String> right_on, JoinHow how, dstd::String suffix,
+        bool nulls_equal, const memory::Reservation* promise);
+    /// Marks no right row as matched.
+    dstd::Result<void> make_marks();
     /// @ref probe_some and @ref flush_some without the name in an error.
     dstd::Result<DataFrame> probe_rows(const DataFrame& left, ProbePlace& at,
                                        std::uint64_t bytes,
@@ -303,8 +405,10 @@ class HashJoin {
         dstd::Span<const dstd::SharedString> left_names,
         dstd::Span<const Series> left_templates, FlushPlace& at,
         std::uint64_t bytes);
-    /// Copies the right keys flat where needed and indexes the right rows.
-    /// An OutOfMemory error when a hard cap the caller set has no room.
+    /// Makes the keys that `index_` lacks, each FLAT and in its form. `room`
+    /// has them and `more` bytes.
+    dstd::Result<void> make_keys(std::size_t more, memory::Reservation& room);
+    /// Makes those keys and indexes the right rows by them.
     dstd::Result<void> build_index(JoinIndex index);
     const Series& right_key(std::size_t p) const;
     template <class Name>
@@ -317,21 +421,23 @@ class HashJoin {
                                          dstd::Span<std::uint8_t> left_matched);
     const RowSpread& right_spread(
         dstd::Span<const dstd::SharedString> left_names);
-    /// The left key columns FLAT, read once a chunk.
+    /// The left key columns FLAT, read once a chunk, in the types of
+    /// @ref meet_keys.
     dstd::Result<void> keep_keys(const DataFrame& left,
                                  dstd::Span<const std::int64_t> key_idx,
-                                 ProbePlace& at) const;
+                                 ProbePlace& at);
     /// Gives each left key the type of its right key: two integers match by
     /// their exact value, an integer and a float as doubles, JSON and text as
     /// plain text. A lookup and a nest leave numbers of two types to the value
     /// index. The right keys are indexed once more for a float beside an
-    /// integer right key and for text beside a JSON one, and both indexes stay,
-    /// so no left chunk changes what a later one matches.
+    /// integer right key and for text beside a JSON one. Both indexes stay
+    /// while there is room, and no left chunk changes what a later one matches.
     dstd::Result<void> meet_keys(dstd::Span<Series> left_keys);
     /// Whether the index reads the right keys in the types they have.
     bool has_own_keys() const;
-    /// Puts an index of the keys in `forms` in place of `index_`. After an
-    /// error `index_` is the one that was spare, or the join has `failed_`.
+    /// Makes `index_` one of the keys in `forms`. The one of the keys in their
+    /// own types stays beside it, or goes when there is no room for both. After
+    /// an OutOfMemory error there is none, and a later probe makes its own.
     dstd::Result<void> index_as(dstd::Vector<KeyForm> forms);
     /// What a gather of right rows `idx` makes before it starts: it joins the
     /// chunks of some columns that it reads out of order. One row is always in
@@ -340,8 +446,8 @@ class HashJoin {
     std::size_t joined_bytes(dstd::Span<const std::size_t> columns,
                              dstd::Span<const Idx> idx);
     /// How many of the first pairs leave in `limit` bytes, one at least.
-    /// Under a hard cap the caller set their bytes are held in `room`, and
-    /// fewer pairs are tried until they fit. A side that leaves whole and in
+    /// The bytes that it asks for are held in `room`, and fewer pairs are tried
+    /// until they fit. A side that leaves whole and in
     /// order is shared, and a cut makes it a copy. With no `left_idx` pair k
     /// holds left row `at.left` + k, and the left rows leave as a slice.
     template <class Idx>
@@ -359,7 +465,7 @@ class HashJoin {
     /// read the right keys.
     std::size_t member_count(dstd::Span<const KeyView> views, std::int64_t head,
                              bool typed) const;
-    /// Adds them to `out`.
+    /// Adds them to `out`, or none of them when there is no room.
     dstd::Result<void> add_members(dstd::Span<const KeyView> views,
                                    std::int64_t head, bool typed,
                                    RowVector& out) const;
@@ -389,6 +495,7 @@ class HashJoin {
     JoinHow how_;
     dstd::String suffix_;
     bool nulls_equal_ = false;  // a null key matches a null key
+    const memory::Reservation* promise_ = nullptr;
     // The right rows by their keys, each key in one form.
     struct KeyIndex {
         dstd::Vector<KeyForm> forms;
@@ -405,21 +512,26 @@ class HashJoin {
         RowVector next;
         // Whether the index above is there: the one by value takes its place
         // when it holds every right row with a key.
-        bool is_typed = true;
+        bool is_typed = false;
         // Lookup and Nest by value: the rows of each value key, in order.
         dstd::StringViewMap<dstd::Vector<std::int64_t>> by_value;
         bool has_values = false;
+        // Whether some right rows have one typed key.
+        bool has_repeats = false;
         RowVector conflicts;
         // Those of the groups by value, while the typed index stays beside
         // them.
         RowVector value_conflicts;
+
+        bool is_there() const { return is_typed || has_values; }
     };
     KeyIndex index_;
-    // Another one, or none. One of the two has the right keys in their own
-    // types.
+    // Another one, or none.
     KeyIndex spare_;
-    // The error that left neither of the two, or of a probe that set flags for
-    // rows it did not give. Each later call gives it.
+    // For an index of the keys in their own types.
+    JoinIndex own_;
+    // The error of a probe that set flags for rows it did not give. Each later
+    // call gives it.
     dstd::Optional<dstd::Error> failed_;
     // Per key: a word that no right key holds, once a left key needed it.
     dstd::Vector<dstd::Optional<std::uint64_t>> absent_;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <checkpoint_indexer_helpers.h>
+#include <dataframe/cap_guard.h>
 #include <dftracer/utils/coro/scope.h>
 #include <dftracer/utils/dstd/file.h>
 #include <dftracer/utils/dstd/fs.h>
@@ -11,21 +12,25 @@
 #include <dftracer/utils/dstd/temp_dir.h>
 #include <dftracer/utils/dstd/vector.h>
 #include <dftracer/utils/fileio/compress/gzip_member_reader.h>
+#include <dftracer/utils/memory/settings.h>
 #include <dftracer/utils/runtime/io/backend.h>
 #include <dftracer/utils/runtime/io/thread_pool_file_ops.h>
 #include <dftracer/utils/runtime/runtime.h>
+#include <dftracer/utils/trace/index/cap_room.h>
 #include <dftracer/utils/trace/index/gzip/gzip_indexer.h>
 #include <dftracer/utils/trace/reader/internal/gzip_reader.h>
 #include <dftracer/utils/trace/reader/internal/inflater.h>
 #include <dftracer/utils/trace/reader/internal/member_decode_cache.h>
 #include <dftracer/utils/trace/reader/internal/stream_config.h>
 #include <doctest/doctest.h>
+#include <memory/fresh_process.h>
 #include <task_result.h>
 #include <testing_runtime.h>
 #include <testing_utilities.h>
 #include <trace/gzip_member_helpers.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -41,6 +46,15 @@ namespace {
 constexpr std::uint64_t CKPT = 128u << 10;
 constexpr std::size_t LINES_BYTES = 512u << 10;
 constexpr std::size_t LONG_LINE_BYTES = 6u << 20;
+
+#if DFTRACER_UTILS_TEST_PROBES
+std::atomic<std::uint64_t> g_large_requests{0};
+
+bool note_large(std::size_t bytes, bool) noexcept {
+    if (bytes > trace::index::UNASKED_BYTES) ++g_large_requests;
+    return true;
+}
+#endif
 
 // Fails the pread number `fail_at` with EIO and runs every other operation.
 struct Fault {
@@ -514,6 +528,95 @@ TEST_SUITE("read errors") {
             }
         }
     }
+
+    TEST_CASE("a stream that failed gives its error and no later bytes") {
+        const dstd::String text = long_line_text();
+        IndexedFile file(gzip_member_helpers::gzip_member(text));
+        for (const StreamType type :
+             {StreamType::Bytes, StreamType::MultiLinesBytes}) {
+            CAPTURE(static_cast<int>(type));
+            int failures = 0;
+            for (int failed = 0;; ++failed) {
+                CAPTURE(failed);
+                Fault fault{.fail_at = failed};
+                Runtime rt(ExecutorConfig{.thread_count = 1,
+                                          .io_backend_factory = &make_fault,
+                                          .io_backend_context = &fault});
+                trace::reader::internal::GzipReader reader(file.indexer);
+                auto stream = dftu_utils_test::ok(
+                    reader.stream(bytes_of(type, 0, text.size())
+                                      .buffer_size(std::size_t{5} << 20)));
+                dstd::String got;
+                auto body = [&]() -> coro::CoroTask<void> {
+                    for (int errors = 0; errors < 3;) {
+                        auto reading = stream->read_async();
+                        const auto read = co_await reading;
+                        if (!read) {
+                            ++errors;
+                            ++failures;
+                            continue;
+                        }
+                        if (read->empty()) break;
+                        got.append(read->data(), read->size());
+                    }
+                };
+                dftu_utils_test::ok(rt.block_on(body()));
+                CHECK(text.starts_with(got));
+                if (fault.preads <= failed) {
+                    CHECK((got == text));
+                    break;
+                }
+            }
+            CHECK(failures > 3);
+        }
+    }
+
+#if DFTRACER_UTILS_TEST_PROBES
+    TEST_CASE("the text of a failed read" * doctest::skip()) {
+        fresh_process::announce();
+        const dstd::String text = long_line_text();
+        const gzip_member_helpers::TempFile file(
+            gzip_member_helpers::gzip_member(text));
+        const auto opened = dftu_utils_test::ok(
+            dstd::File::open(dstd::PathView(file.path), {}));
+        ConfigGuard guard(
+            CapGuard::with(std::size_t{4} << 30, std::size_t{4} << 30));
+        // The first round makes what zlib keeps for the process.
+        for (const bool is_counted : {false, true}) {
+            Fault fault{.fail_at = 2};
+            Runtime rt(ExecutorConfig{.thread_count = 1,
+                                      .io_backend_factory = &make_fault,
+                                      .io_backend_context = &fault});
+            trace::index::g_cap_asks = 0;
+            g_large_requests = 0;
+            memory::detail::set_request_probe(is_counted ? note_large
+                                                         : nullptr);
+            auto body = [&]() -> coro::CoroTask<void> {
+                trace::reader::internal::ReaderInflater inflater;
+                inflater.set_member_bound(std::size_t{1} << 20);
+                off_t offset = 0;
+                const int fd = opened.native_handle();
+                dftu_utils_test::ok(co_await inflater.initialize(fd, offset));
+                dstd::Vector<unsigned char> buffer(1u << 16);
+                bool has_failed = false;
+                while (!has_failed) {
+                    std::size_t n = 0;
+                    const auto read = co_await inflater.read(
+                        fd, offset, buffer.data(), buffer.size(), n);
+                    has_failed = !read.has_value();
+                }
+            };
+            dftu_utils_test::ok(rt.block_on(body()));
+            memory::detail::set_request_probe(nullptr);
+            CHECK(trace::index::g_cap_asks.load() > 2);
+            CHECK(g_large_requests.load() <= trace::index::g_cap_asks.load());
+        }
+    }
+
+    TEST_CASE("a failed read asks for the room of the text it keeps") {
+        CHECK(fresh_process::run("the text of a failed read").ok());
+    }
+#endif
 
     TEST_CASE("a failed read of a member reader gives its cause") {
         const dstd::String text = hex_lines(LONG_LINE_BYTES, 1);

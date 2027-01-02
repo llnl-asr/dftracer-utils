@@ -4,19 +4,27 @@
 
 #include <dataframe/builders_types.h>
 #include <dataframe/series_reprs.h>
+#include <dftracer/utils/dataframe/internal/buffers.h>
 #include <dftracer/utils/dataframe/internal/column_data.h>
 #include <dftracer/utils/dataframe/series.h>
+#include <dftracer/utils/dstd/span.h>
 #include <dftracer/utils/dstd/string.h>
 #include <dftracer/utils/dstd/vector.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <utility>
 
 namespace dftracer::utils::dataframe::test_types {
 
-inline Series with_nulls(Series c, std::uint8_t valid) {
-    set_validity(c.handle(), &valid, c.length());
+/// `c` with the nulls of `valid`, a bit a row.
+inline Series with_valid(Series c, dstd::Span<const std::uint8_t> valid) {
+    set_validity(c.handle(), valid.data(), c.length());
     return c;
+}
+
+inline Series with_nulls(Series c, std::uint8_t valid) {
+    return with_valid(std::move(c), {&valid, 1});
 }
 
 inline Series one_field(dstd::StringView name, Series field) {
@@ -37,6 +45,33 @@ inline Series map_of(dstd::Vector<std::int32_t> offsets, Series values) {
         offsets, Series::structs({"key", "value"}, std::move(fields)));
     out.handle()->type = TypeId::Map;
     return out;
+}
+
+/// Whether every level of `c` is in a file: no buffer is on the heap but chunk
+/// starts and the values behind dictionary codes.
+inline bool is_in_file(const dftu_series& c) {
+    if (!c.is_chunked() && c.data.size() > 0 && is_owned(c.data)) return false;
+    for (const BufferView* b : {&c.offsets, &c.validity})
+        if (b->size() > 0 && is_owned(*b)) return false;
+    if (c.encoding == Encoding::Dictionary) return true;
+    for (const dftu_nested& n : c.nested)
+        if (!is_in_file(*n.series)) return false;
+    return true;
+}
+
+/// The bytes of the heap blocks that `c` keeps, whole, but those of a
+/// dictionary.
+inline std::size_t kept_block_bytes(const dftu_series& c) {
+    std::size_t total = 0;
+    const auto add = [&](const BufferView& b) {
+        if (b.block() && is_owned(b)) total += b.block().get()->size();
+    };
+    for (const BufferView* b : {&c.data, &c.offsets, &c.validity}) add(*b);
+    if (c.blobs)
+        for (const BufferView& b : *c.blobs) add(b);
+    if (c.encoding == Encoding::Dictionary) return total;
+    for (const dftu_nested& n : c.nested) total += kept_block_bytes(*n.series);
+    return total;
 }
 
 /// Row `i` of `c` and all cells below it as text.

@@ -603,7 +603,9 @@ TEST_SUITE("FileCharge") {
                                  .submit(admission.admit(SMALL_FILE))
                                  .get();
         REQUIRE_FALSE(refused.has_value());
-        CHECK(refused.error().is_code(common::ErrorCode::MemoryBudgetExceeded));
+        CHECK(refused.error().is(dstd::Condition::OutOfMemory));
+        CHECK_FALSE(
+            refused.error().is_code(common::ErrorCode::MemoryBudgetExceeded));
         CHECK(admission.max_in_flight() == 0);
     }
 

@@ -7,11 +7,14 @@
 
 #ifdef DFTRACER_UTILS_HAVE_IO_URING
 
+#include <dftracer/utils/common/platform_compat.h>
 #include <dftracer/utils/memory/config.h>
 #include <dftracer/utils/memory/detail/heap.h>
 #include <dftracer/utils/memory/settings.h>
+#include <dftracer/utils/runtime/io/io_uring_backend.h>
 #include <dftracer/utils/runtime/io/io_uring_register.h>
 #include <dftracer/utils/runtime/io/io_uring_wrapper.h>
+#include <runtime/cap_wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -110,6 +113,34 @@ TEST_CASE("ring charge: a ring the kernel refuses gives back its regions") {
     options.flags |= 1U << 31;
     CHECK_FALSE(ring.init(RING_ENTRIES, options));
     CHECK(backed_total() == before);
+}
+
+TEST_CASE("ring charge: a worker starts with no room for its ring") {
+    runtime::io::IoUringBackend backend;
+    if (!backend.probe()) return;
+    REQUIRE(backend.start());
+    cap_wait::StepThread worker;
+    bool had_room = true;
+    {
+        // The heap of a new thread has no page yet, and the cap gives none.
+        CapSettings settings(backed_total());
+        worker.run([&] {
+            void* const block = memory::detail::try_allocate_kept(
+                256, DFTRACER_UTILS_OPTIMAL_ALIGNMENT);
+            had_room = block != nullptr;
+            if (had_room) memory::detail::deallocate(block);
+            backend.attach_thread();
+        });
+    }
+    CHECK_FALSE(had_room);
+    // It has no ring of its own, so it has nothing to wait for or to end.
+    worker.run([&] {
+        CHECK(backend.prepare_park() == nullptr);
+        backend.detach_thread();
+        backend.attach_thread();
+        backend.detach_thread();
+    });
+    backend.stop();
 }
 
 TEST_CASE("ring charge: a provided buffer ring is charged by the page") {
